@@ -627,9 +627,69 @@ async fn drain_is_make_before_break_and_removal_fences_the_node() {
     assert_eq!(c.join["overlay_address"], "10.90.0.3");
     let events: Vec<String> =
         admin_audit(&app, &owner, "node.").await.iter().map(|e| e["action"].as_str().unwrap().to_owned()).collect();
-    for action in ["node.joined", "node.ready", "node.drain_started", "node.removed"] {
+    for action in ["node.joined", "node.ready", "node.draining", "node.removed"] {
         assert!(events.iter().any(|e| e == action), "{action} missing from {events:?}");
     }
+}
+
+/// A report locks its node row, then updates its instances. A scheduler pass
+/// that deleted a retired instance and only then bumped the node deadlocked
+/// with it (seen against real agents: Postgres aborted the pass after
+/// `deadlock_timeout`). Every writer of instance rows now locks their nodes
+/// first, so the pass waits on the node and the report goes through.
+#[tokio::test]
+async fn scheduler_passes_lock_nodes_before_instances_like_reports() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
+    create_workload(&app, &owner, "proxy", "edge", 1, 1 << 30).await;
+    schedule(&app).await;
+    let a_id = a.node_id.unwrap();
+    a.report_running(&a.desired(0, 0).await.body).await.assert(200, "");
+    let b = app.ready_node(&fleet, &owner.auth, "edge", "edge-b").await;
+    app.post_empty(&format!("/v1/admin/nodes/{a_id}/drain"), &owner.auth).await.assert(StatusCode::OK, "");
+    schedule(&app).await;
+    b.report_running(&b.desired(0, 0).await.body).await.assert(200, "");
+    // The next pass deletes a's retired instance and bumps a. Meanwhile a
+    // report from a holds its node row...
+    let mut report = app.db.begin().await.unwrap();
+    sqlx::query("UPDATE nodes SET last_report_at = now() WHERE id = $1")
+        .bind(a_id)
+        .execute(&mut *report)
+        .await
+        .unwrap();
+    let pass = tokio::spawn({
+        let state = app.state.clone();
+        async move { scheduler::run_pass(&state, true).await }
+    });
+    let waiting = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while waiting().await == 0 {
+        assert!(Instant::now() < deadline, "the scheduler pass never waited on the report's node lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // ...and then updates its instances: the pass must not hold them yet.
+    let started = Instant::now();
+    sqlx::query("UPDATE instances SET reported_at = now() WHERE node_id = $1")
+        .bind(a_id)
+        .execute(&mut *report)
+        .await
+        .expect("the report's instance update failed (deadlock)");
+    assert!(started.elapsed() < Duration::from_millis(500), "the report waited on the scheduler pass");
+    report.commit().await.unwrap();
+    let outcome = pass.await.unwrap().expect("the scheduler pass failed (deadlock)");
+    assert!(!outcome.skipped);
+    assert_eq!(outcome.plan.deletes.len(), 1);
+    assert!(a.desired(0, 0).await.body["instances"].as_array().unwrap().is_empty());
+    assert_eq!(node(&app, &owner, a_id).await["drained"], true);
 }
 
 #[tokio::test]

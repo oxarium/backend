@@ -408,12 +408,13 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
     let workloads = repo::workloads::load_sched_workloads(&mut tx).await?;
     let instances = repo::workloads::load_sched_instances(&mut tx).await?;
     let plan = plan(&nodes, &workloads, &instances, OffsetDateTime::now_utc(), &mut Uuid::now_v7);
+    let pending: bool =
+        sqlx::query_scalar("SELECT peers_version <> peers_applied FROM fleet_state").fetch_one(&mut *tx).await?;
+    lock_rows(&mut tx, &plan, &instances, pending && propagate_peers).await?;
     let mut touched: BTreeSet<Uuid> = repo::workloads::apply_plan(&mut tx, &plan).await?.into_iter().collect();
     touched.extend(repo::workloads::expire_operations(&mut tx).await?);
 
     let mut peers_pending = false;
-    let pending: bool =
-        sqlx::query_scalar("SELECT peers_version <> peers_applied FROM fleet_state").fetch_one(&mut *tx).await?;
     if pending {
         if propagate_peers {
             sqlx::query("UPDATE fleet_state SET peers_applied = peers_version").execute(&mut *tx).await?;
@@ -444,6 +445,42 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
         );
     }
     Ok(PassOutcome { skipped: false, plan, bumped: bumped.len(), peers_pending })
+}
+
+/// Takes, in the fleet's lock order (see [`repo::fleet::lock_nodes`]), the
+/// workload and node rows of everything the pass is about to write: workloads
+/// that get instances or a new `unschedulable_reason`, then the nodes of every
+/// instance and expiring operation it changes (all nodes when the peer set is
+/// propagated). Without this, a pass that deletes an instance and then bumps
+/// its node deadlocks with that node's report, which locks the node and then
+/// updates the instance.
+async fn lock_rows(
+    tx: &mut sqlx::PgConnection,
+    plan: &Plan,
+    instances: &[SchedInstance],
+    all_nodes: bool,
+) -> AppResult<()> {
+    let workloads: BTreeSet<Uuid> =
+        plan.creates.iter().map(|c| c.workload_id).chain(plan.reasons.iter().map(|(id, _)| *id)).collect();
+    repo::workloads::lock_many(tx, &workloads.into_iter().collect::<Vec<_>>()).await?;
+    if all_nodes {
+        repo::fleet::lock_all_nodes(tx).await?;
+        return Ok(());
+    }
+    let node_of: HashMap<Uuid, Uuid> = instances.iter().map(|i| (i.id, i.node_id)).collect();
+    let mut nodes: BTreeSet<Uuid> = plan.touched_nodes.iter().copied().collect();
+    nodes.extend(plan.creates.iter().map(|c| c.node_id));
+    nodes.extend(
+        plan.deletes
+            .iter()
+            .chain(&plan.unretire)
+            .chain(plan.retire.iter().map(|(old, _)| old))
+            .chain(&plan.upgrades)
+            .filter_map(|id| node_of.get(id).copied()),
+    );
+    nodes.extend(repo::workloads::expiring_operation_nodes(tx).await?);
+    repo::fleet::lock_nodes(tx, &nodes.into_iter().collect::<Vec<_>>()).await?;
+    Ok(())
 }
 
 /// Scheduler loop: a pass on every kick (NOTIFY `oxarium_sched`, local

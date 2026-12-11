@@ -240,6 +240,31 @@ pub async fn notify_scheduler(conn: &mut PgConnection) -> Result<(), sqlx::Error
     sqlx::query("SELECT pg_notify($1, '')").bind(SCHEDULER_CHANNEL).execute(conn).await.map(|_| ())
 }
 
+/// Lock order of the fleet tables: workload rows, then node rows in id order,
+/// then instance and operation rows. A report locks its node row first (it
+/// updates `last_report_at`) and then its instances, so any transaction that
+/// writes instance or operation rows must hold their nodes' locks before it
+/// touches them, or the two deadlock. `FOR NO KEY UPDATE` is the lock an
+/// `UPDATE` of non-key columns takes, so it does not block foreign-key checks.
+pub async fn lock_nodes(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT id FROM nodes WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(ids)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// [`lock_nodes`] for every node that is not removed.
+pub async fn lock_all_nodes(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT id FROM nodes WHERE status <> 'removed' ORDER BY id FOR NO KEY UPDATE")
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
 /// Bumps the generation of each node (skipping removed ones unless
 /// `include_removed`) and queues the NOTIFY; returns the new generations.
 pub async fn bump_generations(

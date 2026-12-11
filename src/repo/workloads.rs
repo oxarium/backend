@@ -143,8 +143,28 @@ pub async fn delete(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Uuid>, sqlx
         .bind(id)
         .fetch_all(&mut *conn)
         .await?;
+    // The cascade deletes instance rows: their nodes first (lock order).
+    super::fleet::lock_nodes(&mut *conn, &nodes).await?;
     sqlx::query("DELETE FROM system_workloads WHERE id = $1").bind(id).execute(conn).await?;
     Ok(nodes)
+}
+
+/// Locks workload rows in id order (before any node row, see
+/// [`super::fleet::lock_nodes`]).
+pub async fn lock_many(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT id FROM system_workloads WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(ids)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Node of an instance (unlocked; callers lock the node, then the instance).
+pub async fn instance_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT node_id FROM instances WHERE id = $1").bind(id).fetch_optional(conn).await
 }
 
 pub async fn counts(db: impl PgExecutor<'_>) -> Result<(i64, i64), sqlx::Error> {
@@ -214,6 +234,17 @@ pub async fn insert_operation(
 }
 
 /// Fails open operations past their deadline; returns the affected nodes.
+/// Nodes with open operations past their deadline (what
+/// [`expire_operations`] will touch in the same transaction: `now()` is the
+/// transaction's start time).
+pub async fn expiring_operation_nodes(conn: &mut PgConnection) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT node_id FROM operations WHERE state IN ('pending', 'running') AND deadline <= now()",
+    )
+    .fetch_all(conn)
+    .await
+}
+
 pub async fn expire_operations(conn: &mut PgConnection) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "UPDATE operations SET state = 'failed', message = 'deadline exceeded', updated_at = now(), \

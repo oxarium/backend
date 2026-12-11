@@ -178,7 +178,7 @@ impl NodeAction {
         match self {
             Self::Cordon => "node.cordoned",
             Self::Uncordon => "node.uncordoned",
-            Self::Drain => "node.drain_started",
+            Self::Drain => "node.draining",
         }
     }
 
@@ -502,6 +502,9 @@ pub async fn delete_workload(state: &AppState, caller: &Caller, id: Uuid, req: C
 /// instance; the agent runs each operation id at most once).
 pub async fn restart_instance(state: &AppState, caller: &Caller, instance_id: Uuid) -> AppResult<Operation> {
     let mut tx = state.db.begin().await?;
+    // Lock order: the node row before the instance row (as reports do).
+    let node_id = repo::workloads::instance_node(&mut tx, instance_id).await?.ok_or_else(AppError::not_found)?;
+    repo::fleet::lock_nodes(&mut tx, &[node_id]).await?;
     let target = repo::workloads::lock_instance(&mut tx, instance_id).await?.ok_or_else(AppError::not_found)?;
     if target.node_status == NodeStatus::Removed {
         return Err(AppError::conflict(ErrorCode::Conflict, "The instance's node has been removed."));
