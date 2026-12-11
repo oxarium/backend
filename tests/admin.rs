@@ -49,7 +49,7 @@ async fn admin_area_is_for_signed_in_operators_only() {
         app.get(path, &member.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
         app.get(path, &token).await.assert(StatusCode::NOT_FOUND, "not_found");
         app.get(path, &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
-        app.get(path, &Auth::Bearer("plt_nope".into())).await.assert(StatusCode::UNAUTHORIZED, "");
+        app.get(path, &Auth::Bearer("oxt_nope".into())).await.assert(StatusCode::UNAUTHORIZED, "");
     }
     app.post("/v1/admin/join-tokens", &member.auth, json!({ "pool": "edge" }))
         .await
@@ -281,7 +281,7 @@ async fn the_api_runs_as_a_dml_only_database_role() {
         "UPDATE audit_events SET action = 'tampered'",
         "DELETE FROM audit_events",
         "DELETE FROM _sqlx_migrations",
-        "SELECT paas_grant_runtime('paas_test_runtime')",
+        "SELECT oxarium_grant_runtime('oxarium_test_runtime')",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
     ] {
         let result = sqlx::raw_sql(sqlx::AssertSqlSafe(ddl)).execute(&app.db).await;

@@ -132,7 +132,7 @@ impl ServerCertVerifier for CaptureChain {
 }
 
 async fn fetch_ca(addr: SocketAddr, pin: &str) -> CertificateDer<'static> {
-    let provider = paas_backend::fleet::tls::provider();
+    let provider = oxarium_backend::fleet::tls::provider();
     let capture = Arc::new(CaptureChain { seen: Mutex::new(Vec::new()), provider: provider.clone() });
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -145,7 +145,7 @@ async fn fetch_ca(addr: SocketAddr, pin: &str) -> CertificateDer<'static> {
     let _ = connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.expect("TLS");
     let seen = capture.seen.lock().unwrap().clone();
     seen.into_iter()
-        .find(|c| paas_backend::fleet::pki::spki_pin(c).as_deref() == Some(pin))
+        .find(|c| oxarium_backend::fleet::pki::spki_pin(c).as_deref() == Some(pin))
         .expect("no certificate in the server chain matches the CA pin")
 }
 

@@ -87,7 +87,7 @@ pub fn enforce_mfa(parts: &Parts, account: &AccountPrincipal) -> AppResult<()> {
     Ok(())
 }
 
-/// Any authenticated caller: an API token (`Authorization: Bearer plt_...`,
+/// Any authenticated caller: an API token (`Authorization: Bearer oxt_...`,
 /// takes precedence) or a session cookie.
 pub struct Auth(pub Caller);
 

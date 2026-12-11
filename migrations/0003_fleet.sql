@@ -27,7 +27,7 @@ CREATE TABLE fleet_state (
 );
 INSERT INTO fleet_state DEFAULT VALUES;
 
--- Join tokens `pjt_<base32 id>_<base62 secret>`: only SHA-256(secret) is stored.
+-- Join tokens `oxj_<base32 id>_<base62 secret>`: only SHA-256(secret) is stored.
 CREATE TABLE join_tokens (
     id              uuid PRIMARY KEY,
     secret_hash     bytea NOT NULL,

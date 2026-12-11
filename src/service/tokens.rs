@@ -1,4 +1,4 @@
-//! API tokens: `plt_` + 256 random bits, only a SHA-256 hash and a short
+//! API tokens: `oxt_` + 256 random bits, only a SHA-256 hash and a short
 //! display prefix are stored. Scopes are capped by the creator's role.
 
 use serde::Deserialize;

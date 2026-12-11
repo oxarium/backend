@@ -6,7 +6,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use crate::config::LogFormat;
 
 /// Installs the global subscriber. `filter` uses the `target=level,...`
-/// syntax (`info`, `warn,paas_backend=debug`).
+/// syntax (`info`, `warn,oxarium_backend=debug`).
 pub fn init(format: LogFormat, filter: &str) -> Result<(), String> {
     let targets: Targets = filter.parse().map_err(|err| format!("invalid LOG_LEVEL {filter:?}: {err}"))?;
     let result = match format {

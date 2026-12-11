@@ -29,7 +29,7 @@ CREATE INDEX audit_events_instance_action_idx ON audit_events (action text_patte
 -- application tables, SELECT + INSERT only on the audit log, nothing on the
 -- migration bookkeeping, no DDL (it owns nothing, and gets no CREATE on the
 -- schema). Run by the migration (owner) role after every migration; idempotent.
-CREATE FUNCTION paas_grant_runtime(runtime_role name) RETURNS void
+CREATE FUNCTION oxarium_grant_runtime(runtime_role name) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
     t record;
@@ -53,4 +53,4 @@ BEGIN
     END LOOP;
 END;
 $$;
-REVOKE ALL ON FUNCTION paas_grant_runtime(name) FROM PUBLIC;
+REVOKE ALL ON FUNCTION oxarium_grant_runtime(name) FROM PUBLIC;

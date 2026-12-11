@@ -271,7 +271,7 @@ async fn fresh_code(app: &TestApp, owner: &User, secret: &str) -> String {
         .await
         .unwrap();
     loop {
-        let step = i64::try_from(paas_backend::totp::now_unix() / 30).unwrap();
+        let step = i64::try_from(oxarium_backend::totp::now_unix() / 30).unwrap();
         if used.is_none_or(|u| step > u) {
             return totp_now(secret);
         }

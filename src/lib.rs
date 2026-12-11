@@ -1,4 +1,4 @@
-//! PaaS control plane API.
+//! Oxarium control plane API.
 //!
 //! Layering: `http` (extract, call a service, shape the response) →
 //! `service` (business rules, transactions, audit) → `repo` (SQL only).
@@ -44,7 +44,7 @@ pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Er
 
 async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<PgPool, sqlx::Error> {
     let options: PgConnectOptions = url.parse()?;
-    let options = options.application_name("paas-backend");
+    let options = options.application_name("oxarium-backend");
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let attempt = PgPoolOptions::new()
@@ -86,7 +86,7 @@ pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> R
                     "MIGRATION_DATABASE_URL and DATABASE_URL use the same role: the API keeps schema-owner rights"
                 );
             } else {
-                sqlx::query("SELECT paas_grant_runtime($1::name)")
+                sqlx::query("SELECT oxarium_grant_runtime($1::name)")
                     .bind(&runtime_role)
                     .execute(&owner)
                     .await

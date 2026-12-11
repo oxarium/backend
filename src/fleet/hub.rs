@@ -1,7 +1,7 @@
 //! Wake-ups for held long-polls. One `watch` channel per node with at least
 //! one waiting request holds the newest known generation. Writers publish
 //! locally right after commit; every replica also LISTENs on
-//! `paas_fleet` (payload `id:gen,…` or `*`) and re-reads the generations of
+//! `oxarium_fleet` (payload `id:gen,…` or `*`) and re-reads the generations of
 //! its subscribed nodes every few seconds and after a lost LISTEN
 //! connection, so a missed notification costs at most that interval.
 

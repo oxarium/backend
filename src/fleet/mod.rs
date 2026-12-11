@@ -126,9 +126,9 @@ impl Fleet {
         self.report_limiter.prune();
     }
 
-    /// `paas-node join …` as shown once to the operator.
+    /// `oxarium-node join …` as shown once to the operator.
     pub fn join_command(&self, public_url: &str, token: &str) -> String {
-        format!("paas-node join --server {public_url} --token {token} --ca-pin {}", self.ca.pin)
+        format!("oxarium-node join --server {public_url} --token {token} --ca-pin {}", self.ca.pin)
     }
 }
 

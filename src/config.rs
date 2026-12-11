@@ -304,7 +304,7 @@ impl Config {
             }
         }
 
-        let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "PaaS".into());
+        let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "Oxarium".into());
         if totp_issuer.len() > 64 || totp_issuer.contains(':') {
             errors.push("TOTP_ISSUER must be at most 64 characters and must not contain ':'".into());
         }

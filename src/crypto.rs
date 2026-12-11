@@ -18,11 +18,11 @@ const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop
 /// Unambiguous lowercase alphabet for recovery codes (no i, l, o, 0, 1).
 const RECOVERY_ALPHABET: &[u8; 31] = b"abcdefghjkmnpqrstuvwxyz23456789";
 
-pub const API_TOKEN_PREFIX: &str = "plt_";
+pub const API_TOKEN_PREFIX: &str = "oxt_";
 /// 43 base62 characters carry 256 bits of entropy.
 pub const API_TOKEN_RANDOM_LEN: usize = 43;
 pub const API_TOKEN_LEN: usize = API_TOKEN_PREFIX.len() + API_TOKEN_RANDOM_LEN;
-/// Characters of the token shown in listings (`plt_` + 4).
+/// Characters of the token shown in listings (`oxt_` + 4).
 pub const API_TOKEN_DISPLAY_PREFIX_LEN: usize = 8;
 
 pub fn fill_random(buf: &mut [u8]) -> AppResult<()> {
@@ -73,7 +73,7 @@ pub fn looks_like_opaque_token(value: &str) -> bool {
     value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// `plt_` + 43 base62 characters.
+/// `oxt_` + 43 base62 characters.
 pub fn new_api_token() -> AppResult<String> {
     Ok(format!("{API_TOKEN_PREFIX}{}", random_string(API_TOKEN_RANDOM_LEN, BASE62)?))
 }
@@ -93,7 +93,7 @@ pub fn looks_like_invitation_token(value: &str) -> bool {
     value.len() == API_TOKEN_RANDOM_LEN && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-pub const JOIN_TOKEN_PREFIX: &str = "pjt_";
+pub const JOIN_TOKEN_PREFIX: &str = "oxj_";
 /// Crockford base32, lowercase (ULID alphabet: no i, l, o, u).
 const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -118,7 +118,7 @@ pub fn parse_base32_uuid(text: &str) -> Option<Uuid> {
     Some(Uuid::from_u128(v))
 }
 
-/// A new join token `pjt_<26 base32 id>_<43 base62 secret>` for `id`; returns
+/// A new join token `oxj_<26 base32 id>_<43 base62 secret>` for `id`; returns
 /// the token and SHA-256 of the secret (the only part stored).
 pub fn new_join_token(id: Uuid) -> AppResult<(String, [u8; 32])> {
     let secret = random_string(API_TOKEN_RANDOM_LEN, BASE62)?;
@@ -285,7 +285,7 @@ mod tests {
     fn token_formats() {
         let Ok(token) = new_api_token() else { panic!("rng") };
         assert!(looks_like_api_token(&token));
-        assert!(!looks_like_api_token("plt_short"));
+        assert!(!looks_like_api_token("oxt_short"));
         let Ok(code) = new_recovery_code() else { panic!("rng") };
         assert_eq!(code.len(), 19);
         assert_eq!(normalize_recovery_code(&code.to_uppercase()).map(|c| c.len()), Some(16));
@@ -311,9 +311,9 @@ mod tests {
         assert_eq!(parse_base32_uuid(&base32_uuid(Uuid::max())), Some(Uuid::max()));
         assert_eq!(parse_base32_uuid(&base32_uuid(Uuid::nil())), Some(Uuid::nil()));
         assert!(
-            parse_join_token("pjt_8zzzzzzzzzzzzzzzzzzzzzzzzz_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none()
+            parse_join_token("oxj_8zzzzzzzzzzzzzzzzzzzzzzzzz_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none()
         );
-        assert!(parse_join_token("pjt_short_x").is_none());
-        assert!(parse_join_token(&token.replace("pjt_", "plt_")).is_none());
+        assert!(parse_join_token("oxj_short_x").is_none());
+        assert!(parse_join_token(&token.replace("oxj_", "oxt_")).is_none());
     }
 }

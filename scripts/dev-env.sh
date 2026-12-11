@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Creates backend/.env with random secrets (once) and starts the local stack:
 # API on http://127.0.0.1:8480, agent listener https://127.0.0.1:8490,
-# Postgres on 127.0.0.1:5480 (compose project "paas").
+# Postgres on 127.0.0.1:5480 (compose project "oxarium").
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -37,5 +37,5 @@ docker compose up -d --build --wait
 echo
 echo "API:       http://127.0.0.1:8480  (try: curl -s http://127.0.0.1:8480/v1/meta)"
 echo "Agents:    https://127.0.0.1:8490  (mutual TLS; join commands come from the dashboard / POST /v1/admin/join-tokens)"
-echo "Postgres:  127.0.0.1:5480 (superuser paas; runtime role paas_app, owner paas_owner; passwords in .env)"
+echo "Postgres:  127.0.0.1:5480 (superuser oxarium; runtime role oxarium_app, owner oxarium_owner; passwords in .env)"
 echo "First-run setup token: see SETUP_TOKEN in $(pwd)/.env"

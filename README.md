@@ -1,4 +1,4 @@
-# PaaS control plane API (iteration 2: fleet)
+# Oxarium control plane API (iteration 2: fleet)
 
 Rust implementation of `../contract/openapi.yaml` and `../contract/fleet-protocol.md`:
 accounts with TOTP MFA (required for owners, admins and operators), workspaces, roles and
@@ -26,9 +26,9 @@ curl -s http://127.0.0.1:8480/v1/meta
   | --- | --- |
   | 8480 | public API (HTTP; put TLS in front in production) |
   | 8490 | agent listener (TLS 1.3, mutual TLS; container port 8443) |
-  | 5480 | Postgres (`paas` superuser for maintenance/tests; the API uses `paas_app`, migrations `paas_owner`) |
+  | 5480 | Postgres (`oxarium` superuser for maintenance/tests; the API uses `oxarium_app`, migrations `oxarium_owner`) |
   | 8481 / 8484 + 8494 | only while `scripts/loadtest.sh` / `scripts/fleet-scaletest.sh` run |
-- Compose project `paas`: `postgres`, the one-shot `db-roles` (creates/updates the two roles
+- Compose project `oxarium`: `postgres`, the one-shot `db-roles` (creates/updates the two roles
   from `scripts/db-roles.sql`, idempotent) and `backend`. Older `.env` files get the two new
   role passwords appended by `scripts/dev-env.sh`.
 - First run: `GET /v1/meta` reports `setup_required: true`; `POST /v1/auth/setup` needs the
@@ -65,9 +65,9 @@ All variables are read once and validated at startup; every problem is reported 
 | `PASSWORD_HASH_CONCURRENCY` | `2` | concurrent Argon2id hashes (~19 MiB each) |
 | `DASHBOARD_DIR` | empty | serve a built SPA from this directory (index fallback) |
 | `LOG_FORMAT` | `json` | `json` or `pretty` |
-| `LOG_LEVEL` (or `RUST_LOG`) | `info` | `info`, `warn,paas_backend=debug`, ... |
+| `LOG_LEVEL` (or `RUST_LOG`) | `info` | `info`, `warn,oxarium_backend=debug`, ... |
 | `ACCESS_LOG` | `true` | one line per request (method, route template, status, latency, request id) |
-| `TOTP_ISSUER` | `PaaS` | issuer in `otpauth://` URIs |
+| `TOTP_ISSUER` | `Oxarium` | issuer in `otpauth://` URIs |
 | `REQUIRE_MFA` | `true` | WS-04: owners/admins/operators must turn on TOTP before changing anything; `false` logs a warning |
 | `AGENT_BIND_ADDR` | `0.0.0.0:8443` | agent listener (must differ from `BIND_ADDR`'s port) |
 | `AGENT_PUBLIC_HOSTS` | `localhost,127.0.0.1` | names/IPs in the listener's server certificate (≤ 32) |
@@ -77,7 +77,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `FLEET_OVERLAY_CIDR` | `10.90.0.0/16` | one overlay `/32` per node, never reused |
 | `FLEET_INSTANCE_CIDR` | `10.96.0.0/12` | one instance `/24` per node, never reused; must not overlap |
 
-`.env.example` documents the same set. `paas-backend healthcheck` probes `GET /healthz` on
+`.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
 `BIND_ADDR` (used by the image's `HEALTHCHECK`, since the image has no shell).
 
 ## Architecture
@@ -99,7 +99,7 @@ src/
   password.rs    Argon2id on spawn_blocking behind a semaphore
   totp.rs, ratelimit.rs, cache.rs, state.rs, jobs.rs, telemetry.rs, models.rs, domain.rs
 migrations/0001_init.sql   schema, indexes, append-only audit triggers (embedded, run at startup)
-migrations/0002_*.sql      operators, approval reasons, paas_grant_runtime(); 0003_fleet.sql: fleet tables
+migrations/0002_*.sql      operators, approval reasons, oxarium_grant_runtime(); 0003_fleet.sql: fleet tables
 ```
 
 **Request path.** Middleware, outermost first: `envelope` (request id, problem+json
@@ -110,7 +110,7 @@ extract and call one service function. Services load the resource, resolve the c
 workspace), ask the policy (`require` / `require_in_project`), and run the change plus its audit
 event in one transaction.
 
-**Authentication.** `Authorization: Bearer plt_...` (takes precedence) or the session cookie.
+**Authentication.** `Authorization: Bearer oxt_...` (takes precedence) or the session cookie.
 Both are 256-bit random values stored as SHA-256. Lookups are cached for 5 s per instance; any
 revocation on this instance (logout, session revoke, password change, token revoke, role change,
 member removal, project/workspace deletion) removes the cached entries, with an epoch counter so a
@@ -177,7 +177,7 @@ overdue approvals as `expired` immediately, and deciding one expires it first.
 ## Database roles
 
 The API never needs DDL at runtime. With `MIGRATION_DATABASE_URL` set, startup connects as the
-schema owner, applies the embedded migrations, then runs `paas_grant_runtime(<runtime role>)`
+schema owner, applies the embedded migrations, then runs `oxarium_grant_runtime(<runtime role>)`
 (migration 0002): `USAGE` on schema `public` (no `CREATE`), `SELECT/INSERT/UPDATE/DELETE` on the
 application tables, only `SELECT/INSERT` on `audit_events`, nothing on `_sqlx_migrations`, no
 `TRUNCATE`/`REFERENCES`/`TRIGGER` anywhere. The audit triggers stay as a second layer. Startup
@@ -185,8 +185,8 @@ warns if `MIGRATION_DATABASE_URL` is unset (single role), if both URLs use the s
 the runtime role is a superuser.
 
 - Compose: `db-roles` runs `scripts/db-roles.sql` as the bootstrap superuser before the API
-  starts (every `up`; idempotent): creates/updates `paas_owner` and `paas_app` (no superuser,
-  createdb, createrole, replication, bypassrls), makes `paas_owner` the database owner and moves
+  starts (every `up`; idempotent): creates/updates `oxarium_owner` and `oxarium_app` (no superuser,
+  createdb, createrole, replication, bypassrls), makes `oxarium_owner` the database owner and moves
   ownership of existing objects to it (upgrades from the single-role setup of iteration 1).
 - Self-hosting: run the same script once per deploy with your superuser
   (`psql ... -v owner_password=... -v app_password=... -f scripts/db-roles.sql`), or create
@@ -211,7 +211,7 @@ SubjectPublicKeyInfo DER. Each replica issues its own server certificate (30 day
 `AGENT_PUBLIC_HOSTS`, chain = server + CA so agents can pin) at startup and re-issues it when a
 third of its lifetime is left (checked hourly, swapped without dropping connections).
 
-**Node identity.** Node certificates: 24 h, `CN=<node id>`, SAN URI `urn:paas:node:<id>`, EKU
+**Node identity.** Node certificates: 24 h, `CN=<node id>`, SAN URI `urn:oxarium:node:<id>`, EKU
 clientAuth, P-256 CSRs only (the agent keeps its key). The mTLS identity is the certificate, never
 a request parameter: a node can only read its own desired state and report on its own instances
 and operations (reports naming others' ids are ignored). Every call checks the node record
@@ -219,7 +219,7 @@ and operations (reports naming others' ids are ignored). Every call checks the n
 unknown → `403 node_revoked`. No certificate → `401 client_certificate_required`; expired →
 `401 certificate_expired`.
 
-**Join** (`pjt_<26 Crockford base32 of the token UUID>_<43 base62>`, only SHA-256 of the
+**Join** (`oxj_<26 Crockford base32 of the token UUID>_<43 base62>`, only SHA-256 of the
 secret stored): per-IP rate limit, field validation (`422`), then in one transaction: lock the
 token row, check unused/unrevoked/unexpired and the secret (constant time), allocate the next
 IPAM index under an advisory lock (overlay `/32` + instance `/24`, never reused while the node
@@ -228,7 +228,7 @@ used, issue the certificate, bump the peer-set version and audit `node.joined`. 
 problem is the same `401 join_token_invalid`. Concurrent joins with one token: exactly one wins.
 
 **Desired state.** Every node has a `generation`; anything that changes its desired state bumps
-it in the same transaction and `NOTIFY`s `paas_fleet` with `id:generation` pairs. Each replica
+it in the same transaction and `NOTIFY`s `oxarium_fleet` with `id:generation` pairs. Each replica
 keeps one `LISTEN` connection and a watch channel per waiting node: a held `GET
 /agent/v1/desired?since=&wait=` answers as soon as the generation passes `since` (in-process
 wake on the replica that made the change, `NOTIFY` on the others), or `204` after `wait`
@@ -248,7 +248,7 @@ so a flapping network does not flood the log.
 
 **Scheduler.** One pass at a time fleet-wide (`pg_try_advisory_xact_lock` per pass; any replica
 may run it, so there is no leader to fail over), triggered by changes (local kick or `NOTIFY
-paas_sched`) and every 5 s. The placement function (`scheduler::plan`) is pure and
+oxarium_sched`) and every 5 s. The placement function (`scheduler::plan`) is pure and
 deterministic: only `ready` + `healthy` nodes of the workload's pool (or `system`, which accepts
 every kind); memory fit with the pool's overcommit (`db-free` 4.0, others 1.0), CPU 1.0; spread
 first (own pool before `system`, fewest replicas of the workload, most free memory, id); instances on `down`
@@ -277,7 +277,7 @@ long-poll ends with `403` at once) and drops it from every peer list.
 
 1. Dashboard → Servers → "Add server" (or `POST /v1/admin/join-tokens {"pool": "compute"}`),
    pick the pool; the response shows the token once and the full command:
-   `paas-node join --server <AGENT_PUBLIC_URL> --token pjt_... --ca-pin sha256:...`.
+   `oxarium-node join --server <AGENT_PUBLIC_URL> --token oxj_... --ca-pin sha256:...`.
 2. Run it on the new machine within the token's lifetime (15 min default, 5–1440). The agent
    pins the CA by its key hash, sends a CSR, receives its certificate, overlay address and
    instance subnet, and starts long-polling.
@@ -295,7 +295,7 @@ from them (TCP passthrough). Back up the database: it holds the sealed CA key, a
 - Join token ids are the token UUID in lowercase Crockford base32 (26 chars); unknown,
   malformed, wrong-secret, expired, revoked and used tokens all answer `401
   join_token_invalid`. A missing token or invalid fields answer `422 validation_failed` (labels:
-  ≤ 16, key pattern from the protocol, `pool`, `node_id` and `paas.*` reserved, values ≤ 63 chars).
+  ≤ 16, key pattern from the protocol, `pool`, `node_id` and `oxarium.*` reserved, values ≤ 63 chars).
 - An expired but genuine certificate may still call `POST /agent/v1/certificate` for 7 days, so
   a node that was offline for a while recovers without a new join token; every other endpoint
   answers `401 certificate_expired`.
@@ -324,7 +324,7 @@ cargo audit && cargo deny check
 
 Integration tests (`tests/`) create a fresh database per test (`TEST_DATABASE_URL`, set by
 `scripts/test.sh` from `.env`), migrate it as the owner and run the app as the DML-only role
-`paas_test_runtime` (like production), and drive the real router in-process. Fleet tests also
+`oxarium_test_runtime` (like production), and drive the real router in-process. Fleet tests also
 start the real agent listener on an ephemeral port and talk to it with a simulated agent
 (`tests/common/agent.rs`: rustls client, TLS 1.3, client certificates from `/agent/v1/join`,
 hyper HTTP/1.1). Iteration 2 (`tests/fleet.rs`, `tests/admin.rs`): join (valid, reused,
@@ -373,7 +373,7 @@ Final image: `scratch` + one static binary, UID 65532, `HEALTHCHECK` via the bin
 8080 (API) and 8443 (agent listener). Image size: 13.0 MB (iteration 1: 10.2 MB; rustls server
 side, rcgen and x509-parser add ~2.8 MB).
 
-`compose.yaml` (project `paas`): `postgres:18-alpine` (named volume, `pg_isready` healthcheck),
+`compose.yaml` (project `oxarium`): `postgres:18-alpine` (named volume, `pg_isready` healthcheck),
 the one-shot `db-roles`, and the backend (`depends_on: service_healthy` +
 `service_completed_successfully`, `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, 2 CPU /
 256 MiB / 256 pids), all ports bound to 127.0.0.1 only.
@@ -392,7 +392,7 @@ then five 100-replica `compute` workloads fan out one instance to every node. It
 error, missed wake-up, server `ERROR` log line, restart or OOM kill. RSS and CPU are sampled
 from `/proc` every second.
 
-Results (2026-12-11, 500 nodes, image `paas-backend:dev` 13.0 MB, same shared laptop as the load
+Results (2026-12-11, 500 nodes, image `oxarium-backend:dev` 13.0 MB, same shared laptop as the load
 test below; the simulator ran on the same 4 threads):
 
 | metric | result |
@@ -419,13 +419,13 @@ per node; together these took steady RSS from ~47 MiB (max 50.2) to ~43 MiB.
 `scripts/loadtest.sh` (needs [oha](https://github.com/hatoo/oha)) starts a separate backend
 container from the compose image with the same hardening and limits (2 CPUs, 256 MiB, access
 log on) on `127.0.0.1:8481`, against a throwaway database in the compose Postgres (migrated by
-`paas_owner`, served by `paas_app`; `REQUIRE_MFA=false` so the scripted owner can seed), so the
+`oxarium_owner`, served by `oxarium_app`; `REQUIRE_MFA=false` so the scripted owner can seed), so the
 dev instance is untouched. It performs first-run setup, seeds 20 projects, then sends 100 000
 requests at concurrency 100 to each endpoint and fails on any non-2xx. Memory is sampled with
 `docker stats` every 0.5 s and read from `/proc/<pid>/status` (VmRSS / VmHWM).
 
-Results (2026-12-11, iteration 2 image `paas-backend:dev`, 13.0 MB; the API now runs as the
-DML-only `paas_app` role):
+Results (2026-12-11, iteration 2 image `oxarium-backend:dev`, 13.0 MB; the API now runs as the
+DML-only `oxarium_app` role):
 
 | endpoint | requests | concurrency | req/s | p50 | p95 | p99 | non-2xx |
 | --- | --- | --- | --- | --- | --- | --- | --- |

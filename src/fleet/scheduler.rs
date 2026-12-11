@@ -446,7 +446,7 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
     Ok(PassOutcome { skipped: false, plan, bumped: bumped.len(), peers_pending })
 }
 
-/// Scheduler loop: a pass on every kick (NOTIFY `paas_sched`, local
+/// Scheduler loop: a pass on every kick (NOTIFY `oxarium_sched`, local
 /// changes) and every 5 s. Runs until aborted.
 pub async fn run(state: AppState) {
     let mut last_peers = Instant::now().checked_sub(PEERS_DEBOUNCE).unwrap_or_else(Instant::now);

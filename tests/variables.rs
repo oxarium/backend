@@ -279,7 +279,7 @@ async fn approvals_expire() {
     assert!(vars.body["data"].as_array().unwrap().is_empty());
 
     // The background sweep expires the rest and records it.
-    paas_backend::jobs::run_once(&app.state).await;
+    oxarium_backend::jobs::run_once(&app.state).await;
     let rows: Vec<(String, Option<Vec<u8>>)> =
         sqlx::query_as("SELECT status, value_sealed FROM approvals ORDER BY id").fetch_all(&app.db).await.unwrap();
     assert!(rows.iter().all(|(s, v)| s == "expired" && v.is_none()), "{rows:?}");
@@ -452,24 +452,32 @@ async fn encrypted_values_are_bound_to_their_slot() {
     let sealed = app
         .state
         .keyring
-        .seal(b"value", paas_backend::crypto::Aad::Variable { environment_id: env_a, key: "K" })
+        .seal(b"value", oxarium_backend::crypto::Aad::Variable { environment_id: env_a, key: "K" })
         .unwrap();
     let ok = app.state.keyring.open(
         &sealed.key_id,
         &sealed.blob,
-        paas_backend::crypto::Aad::Variable { environment_id: env_a, key: "K" },
+        oxarium_backend::crypto::Aad::Variable { environment_id: env_a, key: "K" },
     );
     assert_eq!(ok.unwrap(), b"value");
     assert!(
         app.state
             .keyring
-            .open(&sealed.key_id, &sealed.blob, paas_backend::crypto::Aad::Variable { environment_id: env_b, key: "K" })
+            .open(
+                &sealed.key_id,
+                &sealed.blob,
+                oxarium_backend::crypto::Aad::Variable { environment_id: env_b, key: "K" }
+            )
             .is_err()
     );
     assert!(
         app.state
             .keyring
-            .open(&sealed.key_id, &sealed.blob, paas_backend::crypto::Aad::Variable { environment_id: env_a, key: "J" })
+            .open(
+                &sealed.key_id,
+                &sealed.blob,
+                oxarium_backend::crypto::Aad::Variable { environment_id: env_a, key: "J" }
+            )
             .is_err()
     );
 }

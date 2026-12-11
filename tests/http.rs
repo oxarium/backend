@@ -222,7 +222,7 @@ async fn workspaces_and_audit_filters() {
 
 #[tokio::test]
 async fn serves_the_dashboard_with_spa_fallback() {
-    let dir = std::env::temp_dir().join(format!("paas-spa-{}", uuid::Uuid::now_v7().simple()));
+    let dir = std::env::temp_dir().join(format!("oxarium-spa-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(dir.join("assets")).unwrap();
     std::fs::write(dir.join("index.html"), "<!doctype html><title>dash</title>").unwrap();
     std::fs::write(dir.join("assets/app-3f2a.js"), "console.log(1)").unwrap();

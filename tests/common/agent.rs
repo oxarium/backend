@@ -12,7 +12,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
-use paas_backend::fleet::pki::pem_decode;
+use oxarium_backend::fleet::pki::pem_decode;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
@@ -72,7 +72,7 @@ pub fn csr_pem(key: &rcgen::KeyPair) -> String {
 pub fn connector(ca: &CertificateDer<'static>, client: Option<(&str, &rcgen::KeyPair)>) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(ca.clone()).expect("CA root");
-    let builder = ClientConfig::builder_with_provider(paas_backend::fleet::tls::provider())
+    let builder = ClientConfig::builder_with_provider(oxarium_backend::fleet::tls::provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
         .with_root_certificates(roots);

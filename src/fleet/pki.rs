@@ -1,6 +1,6 @@
 //! Fleet PKI: the fleet CA (ECDSA P-256, 10 years), node client
 //! certificates issued from CSRs (`CN=<node_id>`, SAN URI
-//! `urn:paas:node:<node_id>`, 24 h), and the agent listener's server
+//! `urn:oxarium:node:<node_id>`, 24 h), and the agent listener's server
 //! certificate. The CA pin is SHA-256 over the CA certificate's DER-encoded
 //! SubjectPublicKeyInfo (`sha256:<hex>`).
 
@@ -29,8 +29,8 @@ const CA_LIFETIME: Duration = Duration::days(3650);
 /// Largest CSR (PEM) accepted.
 pub const CSR_PEM_MAX: usize = 8 * 1024;
 
-const CA_COMMON_NAME: &str = "PaaS fleet CA";
-const NODE_URI_PREFIX: &str = "urn:paas:node:";
+const CA_COMMON_NAME: &str = "Oxarium fleet CA";
+const NODE_URI_PREFIX: &str = "urn:oxarium:node:";
 
 #[derive(Debug)]
 pub struct PkiError(pub String);
@@ -169,7 +169,7 @@ impl FleetCa {
     pub fn issue_server_cert(&self, hosts: &[AgentHost], now: OffsetDateTime) -> Result<ServerCert, PkiError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut params = CertificateParams::default();
-        let cn = hosts.first().map(ToString::to_string).unwrap_or_else(|| "paas-agent-listener".into());
+        let cn = hosts.first().map(ToString::to_string).unwrap_or_else(|| "oxarium-agent-listener".into());
         params.distinguished_name = common_name(&cn);
         params.subject_alt_names = hosts
             .iter()
@@ -238,7 +238,7 @@ pub struct NodeIdentity {
     pub not_after: OffsetDateTime,
 }
 
-/// Reads `CN=<uuid>` + SAN URI `urn:paas:node:<same uuid>`; anything else is
+/// Reads `CN=<uuid>` + SAN URI `urn:oxarium:node:<same uuid>`; anything else is
 /// not a node certificate.
 pub fn node_identity(cert_der: &[u8]) -> Option<NodeIdentity> {
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;

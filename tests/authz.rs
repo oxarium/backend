@@ -347,7 +347,7 @@ async fn token_scopes_and_project_restriction() {
     app.get(&format!("/v1/workspaces/{ws}/audit"), &all).await.assert(StatusCode::OK, "");
 
     // Invalid or revoked tokens are unauthenticated.
-    app.get(&format!("/v1/workspaces/{ws}/projects"), &Auth::Bearer("plt_nope".into()))
+    app.get(&format!("/v1/workspaces/{ws}/projects"), &Auth::Bearer("oxt_nope".into()))
         .await
         .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
     let (reader_id, reader2) = app.create_token(&owner.auth, ws, &["projects:read"], None).await;
@@ -376,7 +376,7 @@ async fn token_scopes_and_project_restriction() {
         Auth::Bearer(t) => t.as_str(),
         _ => unreachable!(),
     }));
-    assert!(tokens.body["data"][0]["prefix"].as_str().unwrap().starts_with("plt_"));
+    assert!(tokens.body["data"][0]["prefix"].as_str().unwrap().starts_with("oxt_"));
 }
 
 #[tokio::test]

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use common::agent::{SimAgent, cert_der, csr_pem, new_key};
 use common::{Resp, TestApp, User};
 use http::StatusCode;
-use paas_backend::fleet::pki::NodeCsr;
-use paas_backend::fleet::{health, scheduler};
-use paas_backend::password::PasswordService;
-use paas_backend::state::AppState;
+use oxarium_backend::fleet::pki::NodeCsr;
+use oxarium_backend::fleet::{health, scheduler};
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::state::AppState;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -86,12 +86,12 @@ async fn join_tokens_are_single_use_expiring_and_pool_bound() {
     let created = app.join_token(&owner.auth, "edge").await;
     let token = created.body["token"].as_str().unwrap().to_owned();
     let parts: Vec<&str> = token.splitn(3, '_').collect();
-    assert_eq!((parts[0], parts[1].len(), parts[2].len()), ("pjt", 26, 43), "{token}");
+    assert_eq!((parts[0], parts[1].len(), parts[2].len()), ("oxj", 26, 43), "{token}");
     assert!(parts[1].bytes().all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)));
     assert!(parts[2].bytes().all(|b| b.is_ascii_alphanumeric()));
     assert_eq!(
         created.body["command"].as_str().unwrap(),
-        format!("paas-node join --server https://localhost:8443 --token {token} --ca-pin {}", fleet.pin)
+        format!("oxarium-node join --server https://localhost:8443 --token {token} --ca-pin {}", fleet.pin)
     );
     // The secret is shown once: listings carry no token.
     let listed = app.get("/v1/admin/join-tokens", &owner.auth).await;
@@ -106,8 +106,8 @@ async fn join_tokens_are_single_use_expiring_and_pool_bound() {
     let mut wrong_secret = token.clone();
     let last = wrong_secret.pop().unwrap();
     wrong_secret.push(if last == 'a' { 'b' } else { 'a' });
-    let unknown = format!("pjt_01jabcdefghjkmnpqrstvwxyz0_{}", "a".repeat(43));
-    for bad in ["nope", "pjt_short_x", unknown.as_str(), wrong_secret.as_str()] {
+    let unknown = format!("oxj_01jabcdefghjkmnpqrstvwxyz0_{}", "a".repeat(43));
+    for bad in ["nope", "oxj_short_x", unknown.as_str(), wrong_secret.as_str()] {
         agent.join(bad, "edge-1").await.assert(401, "join_token_invalid");
     }
     agent.join("", "edge-1").await.assert(422, "validation_failed");
@@ -224,11 +224,11 @@ async fn certificates_pin_identity_and_renewal() {
     assert_eq!(ca_der, fleet.ca);
     let (_, ca) = x509_parser::parse_x509_certificate(&ca_der).unwrap();
     let spki = ca.tbs_certificate.subject_pki.raw;
-    let pin = format!("sha256:{}", data_encoding::HEXLOWER.encode(&paas_backend::crypto::sha256(spki)));
+    let pin = format!("sha256:{}", data_encoding::HEXLOWER.encode(&oxarium_backend::crypto::sha256(spki)));
     assert_eq!(pin, fleet.pin);
     assert!(ca.is_ca());
 
-    // Node certificate: CN = node id, SAN URI urn:paas:node:<id>, 24 h, client auth.
+    // Node certificate: CN = node id, SAN URI urn:oxarium:node:<id>, 24 h, client auth.
     let der = cert_der(joined.body["certificate_pem"].as_str().unwrap());
     let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
     let cn = cert.subject().iter_common_name().next().unwrap().as_str().unwrap().to_owned();
@@ -243,7 +243,7 @@ async fn certificates_pin_identity_and_renewal() {
             _ => None,
         })
         .collect();
-    assert_eq!(uris, vec![format!("urn:paas:node:{node_id}")]);
+    assert_eq!(uris, vec![format!("urn:oxarium:node:{node_id}")]);
     let lifetime = cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp();
     assert!((24 * 3600..=24 * 3600 + 600).contains(&lifetime), "{lifetime}");
     assert!(joined.body["renew_after"].is_string());
@@ -252,7 +252,7 @@ async fn certificates_pin_identity_and_renewal() {
     let mut anonymous = app.agent(&fleet);
     anonymous.desired(0, 0).await.assert(401, "client_certificate_required");
     let forged_key = new_key();
-    let mut params = rcgen::CertificateParams::new(vec![format!("urn:paas:node:{node_id}")]).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![format!("urn:oxarium:node:{node_id}")]).unwrap();
     params.distinguished_name.push(rcgen::DnType::CommonName, node_id.to_string());
     let forged = params.self_signed(&forged_key).unwrap().pem();
     anonymous.key = forged_key;
@@ -354,8 +354,8 @@ async fn long_poll_wakes_across_replicas() {
     assert_eq!(replica.fleet.ca.pin, fleet.pin, "replicas share the CA");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     agent.addr = listener.local_addr().unwrap();
-    tokio::spawn(paas_backend::fleet::listener::serve(listener, replica.clone(), std::future::pending()));
-    tokio::spawn(paas_backend::fleet::hub::run_listener(replica.clone()));
+    tokio::spawn(oxarium_backend::fleet::listener::serve(listener, replica.clone(), std::future::pending()));
+    tokio::spawn(oxarium_backend::fleet::hub::run_listener(replica.clone()));
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let generation = agent.desired(0, 0).await.body["generation"].as_i64().unwrap();

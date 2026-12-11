@@ -1,13 +1,13 @@
 //! Test harness: every test gets a fresh, migrated Postgres database and an
 //! in-process router (no network), driven with `tower::ServiceExt::oneshot`.
 //! The schema is migrated by the `TEST_DATABASE_URL` role (owner) and the
-//! application runs as the DML-only runtime role `paas_test_runtime`, like
+//! application runs as the DML-only runtime role `oxarium_test_runtime`, like
 //! production. Fleet tests also start the real agent listener (TLS) on an
 //! ephemeral port and talk to it with [`agent::SimAgent`].
 //!
 //! Requires `TEST_DATABASE_URL` pointing at a Postgres role allowed to create
 //! databases and roles, e.g. the compose instance:
-//! `postgres://paas:<POSTGRES_PASSWORD>@127.0.0.1:5480/postgres`
+//! `postgres://oxarium:<POSTGRES_PASSWORD>@127.0.0.1:5480/postgres`
 //! (`scripts/test.sh` sets it from `.env`).
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
@@ -21,10 +21,10 @@ use axum::Router;
 use axum::body::Body;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
 use http::{HeaderMap, Method, Request, StatusCode};
-use paas_backend::config::Config;
-use paas_backend::http::extract::PeerAddr;
-use paas_backend::password::PasswordService;
-use paas_backend::state::AppState;
+use oxarium_backend::config::Config;
+use oxarium_backend::http::extract::PeerAddr;
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::state::AppState;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
 use tower::ServiceExt;
@@ -34,8 +34,8 @@ pub const ORIGIN_OK: &str = "http://localhost:5180";
 pub const SETUP_TOKEN: &str = "test-setup-token-6f1d2c";
 pub const PASSWORD: &str = "correct horse battery staple";
 pub const OWNER_EMAIL: &str = "owner@example.com";
-pub const RUNTIME_ROLE: &str = "paas_test_runtime";
-const RUNTIME_PASSWORD: &str = "paas-test-runtime-6b0e";
+pub const RUNTIME_ROLE: &str = "oxarium_test_runtime";
+const RUNTIME_PASSWORD: &str = "oxarium-test-runtime-6b0e";
 
 #[derive(Clone)]
 pub struct TestApp {
@@ -58,7 +58,7 @@ pub struct Fleet {
 fn admin_url() -> String {
     std::env::var("TEST_DATABASE_URL").expect(
         "TEST_DATABASE_URL must point at a Postgres superuser connection, \
-         e.g. postgres://paas:<password>@127.0.0.1:5480/postgres (see scripts/test.sh)",
+         e.g. postgres://oxarium:<password>@127.0.0.1:5480/postgres (see scripts/test.sh)",
     )
 }
 
@@ -99,7 +99,7 @@ impl TestApp {
 
     pub async fn spawn_with(customize: impl FnOnce(&mut HashMap<String, String>)) -> Self {
         let admin = admin_url();
-        let name = format!("paas_test_{}", Uuid::now_v7().simple());
+        let name = format!("oxarium_test_{}", Uuid::now_v7().simple());
         let mut conn = PgConnection::connect(&admin).await.expect("connect TEST_DATABASE_URL");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut conn)
@@ -120,13 +120,13 @@ impl TestApp {
         customize(&mut env);
         let config = Config::from_lookup(|k| env.get(k).cloned()).expect("test config");
         let wait = std::time::Duration::from_secs(5);
-        let db = paas_backend::connect(&config, wait).await.expect("connect test db");
-        paas_backend::prepare_database(&config, &db, wait).await.expect("migrate and grant");
+        let db = oxarium_backend::connect(&config, wait).await.expect("connect test db");
+        oxarium_backend::prepare_database(&config, &db, wait).await.expect("migrate and grant");
         let owner_db = PgPool::connect(&database_url(&admin, &name)).await.expect("owner pool");
         // Cheap Argon2 parameters keep the suite fast; production uses OWASP's.
         let passwords = PasswordService::with_params(4, 64, 1, 1).await.expect("password service");
         let state = AppState::new(config, db.clone(), passwords).await.expect("state");
-        let router = paas_backend::http::router(state.clone());
+        let router = oxarium_backend::http::router(state.clone());
         Self { state, router, db, owner_db, peer: "127.0.0.1:40000".parse().unwrap() }
     }
 
@@ -136,8 +136,8 @@ impl TestApp {
     pub async fn start_fleet(&self) -> Fleet {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(paas_backend::fleet::listener::serve(listener, self.state.clone(), std::future::pending()));
-        tokio::spawn(paas_backend::fleet::hub::run_listener(self.state.clone()));
+        tokio::spawn(oxarium_backend::fleet::listener::serve(listener, self.state.clone(), std::future::pending()));
+        tokio::spawn(oxarium_backend::fleet::hub::run_listener(self.state.clone()));
         let ca = self.state.fleet.ca.cert_der.clone();
         Fleet { addr, ca, pin: self.state.fleet.ca.pin.clone() }
     }
@@ -396,6 +396,6 @@ impl Resp {
 
 /// Current TOTP code for a base32 secret.
 pub fn totp_now(secret_b32: &str) -> String {
-    let secret = paas_backend::totp::decode_secret(secret_b32).expect("valid secret");
-    paas_backend::totp::generate(secret, paas_backend::totp::now_unix()).unwrap()
+    let secret = oxarium_backend::totp::decode_secret(secret_b32).expect("valid secret");
+    oxarium_backend::totp::generate(secret, oxarium_backend::totp::now_unix()).unwrap()
 }

@@ -1,5 +1,5 @@
 [package]
-name = "paas-backend"
+name = "oxarium-backend"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
@@ -10,7 +10,7 @@ description = "Control plane API and fleet control plane (iteration 2)"
 path = "src/lib.rs"
 
 [[bin]]
-name = "paas-backend"
+name = "oxarium-backend"
 path = "src/main.rs"
 
 [dependencies]

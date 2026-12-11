@@ -86,7 +86,7 @@ mod tests {
         let secret = [0u8; SECRET_LEN];
         let encoded = encode_secret(&secret);
         assert_eq!(decode_secret(&encoded), Some(secret));
-        let uri = otpauth_uri("My PaaS", "a@b.c", &secret);
-        assert!(uri.starts_with("otpauth://totp/My%20PaaS:a@b.c?secret="));
+        let uri = otpauth_uri("My Oxarium", "a@b.c", &secret);
+        assert!(uri.starts_with("otpauth://totp/My%20Oxarium:a@b.c?secret="));
     }
 }

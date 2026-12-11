@@ -20,18 +20,18 @@ COPY --from=planner /build/recipe.json recipe.json
 # Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
 RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
-RUN cargo build --release --locked --bin paas-backend \
+RUN cargo build --release --locked --bin oxarium-backend \
  && mkdir -p /out \
- && cp target/release/paas-backend /out/paas-backend
+ && cp target/release/oxarium-backend /out/oxarium-backend
 
 FROM scratch
-COPY --from=builder /out/paas-backend /paas-backend
+COPY --from=builder /out/oxarium-backend /oxarium-backend
 USER 65532:65532
 ENV BIND_ADDR=0.0.0.0:8080 \
     AGENT_BIND_ADDR=0.0.0.0:8443 \
     LOG_FORMAT=json
 # 8080: public API (HTTP; terminate TLS in front). 8443: agent listener (TLS 1.3, mTLS).
 EXPOSE 8080 8443
-HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 CMD ["/paas-backend", "healthcheck"]
-ENTRYPOINT ["/paas-backend"]
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 CMD ["/oxarium-backend", "healthcheck"]
+ENTRYPOINT ["/oxarium-backend"]
 CMD ["serve"]

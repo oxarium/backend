@@ -3,17 +3,17 @@
 # Host ports: API 127.0.0.1:8480, agent listener (TLS) 127.0.0.1:8490,
 # Postgres 127.0.0.1:5480.
 #
-# Database roles: `paas` is the bootstrap superuser (tests, maintenance only);
-# `db-roles` (re)creates `paas_owner` (owns the schema, runs migrations) and
-# `paas_app` (the API's DML-only runtime role) before the API starts.
-name: paas
+# Database roles: `oxarium` is the bootstrap superuser (tests, maintenance only);
+# `db-roles` (re)creates `oxarium_owner` (owns the schema, runs migrations) and
+# `oxarium_app` (the API's DML-only runtime role) before the API starts.
+name: oxarium
 
 services:
   postgres:
     image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
     environment:
-      POSTGRES_DB: paas
-      POSTGRES_USER: paas
+      POSTGRES_DB: oxarium
+      POSTGRES_USER: oxarium
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing - run scripts/dev-env.sh}"
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
     volumes:
@@ -21,7 +21,7 @@ services:
     ports:
       - "127.0.0.1:5480:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U paas -d paas"]
+      test: ["CMD-SHELL", "pg_isready -U oxarium -d oxarium"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -43,8 +43,8 @@ services:
         condition: service_healthy
     environment:
       PGHOST: postgres
-      PGUSER: paas
-      PGDATABASE: paas
+      PGUSER: oxarium
+      PGDATABASE: oxarium
       PGPASSWORD: "${POSTGRES_PASSWORD}"
       OWNER_PASSWORD: "${POSTGRES_OWNER_PASSWORD:?POSTGRES_OWNER_PASSWORD missing - run scripts/dev-env.sh}"
       APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD missing - run scripts/dev-env.sh}"
@@ -61,7 +61,7 @@ services:
   backend:
     build:
       context: .
-    image: paas-backend:dev
+    image: oxarium-backend:dev
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,8 +69,8 @@ services:
         condition: service_completed_successfully
     environment:
       # Runtime role: DML only. Migrations run as the schema owner.
-      DATABASE_URL: postgres://paas_app:${POSTGRES_APP_PASSWORD}@postgres:5432/paas
-      MIGRATION_DATABASE_URL: postgres://paas_owner:${POSTGRES_OWNER_PASSWORD}@postgres:5432/paas
+      DATABASE_URL: postgres://oxarium_app:${POSTGRES_APP_PASSWORD}@postgres:5432/oxarium
+      MIGRATION_DATABASE_URL: postgres://oxarium_owner:${POSTGRES_OWNER_PASSWORD}@postgres:5432/oxarium
       DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-20}
       ENCRYPTION_KEY: "${ENCRYPTION_KEY:?ENCRYPTION_KEY missing - run scripts/dev-env.sh}"
       ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
@@ -86,7 +86,7 @@ services:
       # Fleet: nodes connect here (mutual TLS). The server certificate covers
       # every AGENT_PUBLIC_HOSTS name; AGENT_PUBLIC_URL goes into join commands.
       AGENT_BIND_ADDR: 0.0.0.0:8443
-      AGENT_PUBLIC_HOSTS: ${AGENT_PUBLIC_HOSTS:-paas-backend-1,backend,localhost,127.0.0.1}
+      AGENT_PUBLIC_HOSTS: ${AGENT_PUBLIC_HOSTS:-oxarium-backend-1,backend,localhost,127.0.0.1}
       AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL:-https://localhost:8490}
     ports:
       - "127.0.0.1:8480:8080"
@@ -97,7 +97,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "/paas-backend", "healthcheck"]
+      test: ["CMD", "/oxarium-backend", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 3

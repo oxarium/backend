@@ -14,10 +14,10 @@ use crate::fleet::model::{
 
 /// LISTEN/NOTIFY channel for generation changes: payload `id:gen,id:gen…`,
 /// or `*` (re-read every subscribed node).
-pub const GENERATION_CHANNEL: &str = "paas_fleet";
+pub const GENERATION_CHANNEL: &str = "oxarium_fleet";
 /// LISTEN/NOTIFY channel that asks the scheduler for a pass.
-pub const SCHEDULER_CHANNEL: &str = "paas_sched";
-/// Advisory lock keys (namespace "paas", purpose).
+pub const SCHEDULER_CHANNEL: &str = "oxarium_sched";
+/// Advisory lock keys (namespace "oxarium", purpose).
 pub const IPAM_LOCK: i64 = 0x7061_6173_0001;
 pub const SCHEDULER_LOCK: i64 = 0x7061_6173_0002;
 

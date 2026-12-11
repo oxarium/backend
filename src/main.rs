@@ -1,4 +1,4 @@
-//! `paas-backend [serve]` runs the API; `paas-backend healthcheck` probes a
+//! `oxarium-backend [serve]` runs the API; `oxarium-backend healthcheck` probes a
 //! running instance (used by the container HEALTHCHECK: the image has no shell).
 
 use std::io::{Read, Write};
@@ -6,10 +6,10 @@ use std::net::TcpStream;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use paas_backend::config::{Config, healthcheck_target};
-use paas_backend::password::PasswordService;
-use paas_backend::state::AppState;
-use paas_backend::{connect, fleet, http, jobs, prepare_database, server, telemetry};
+use oxarium_backend::config::{Config, healthcheck_target};
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::state::AppState;
+use oxarium_backend::{connect, fleet, http, jobs, prepare_database, server, telemetry};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -19,11 +19,11 @@ fn main() -> ExitCode {
         None | Some("serve") => serve(),
         Some("healthcheck") => healthcheck(),
         Some("version" | "--version") => {
-            println!("paas-backend {}", env!("CARGO_PKG_VERSION"));
+            println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}; usage: paas-backend [serve|healthcheck|version]");
+            eprintln!("unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|version]");
             ExitCode::from(2)
         }
     }
@@ -67,7 +67,7 @@ async fn run(config: Config) -> Result<(), String> {
 
     let passwords =
         PasswordService::new(config.password_hash_concurrency).await.map_err(|e| format!("password hasher: {e}"))?;
-    let open_files = paas_backend::server::raise_open_files_limit();
+    let open_files = oxarium_backend::server::raise_open_files_limit();
     tracing::info!(open_files = ?open_files, "open-files limit");
     let bind_addr = config.bind_addr;
     let agent_addr = config.fleet.bind_addr;

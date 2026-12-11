@@ -6,8 +6,8 @@
 #
 # Runs a dedicated backend container from the compose image (same hardening and
 # limits as compose.yaml) on 127.0.0.1:${LOADTEST_PORT:-8481} against a throwaway
-# database in the compose Postgres (paas_owner migrates, the API runs as the
-# DML-only paas_app), so the dev instance on :8480 is untouched. REQUIRE_MFA is
+# database in the compose Postgres (oxarium_owner migrates, the API runs as the
+# DML-only oxarium_app), so the dev instance on :8480 is untouched. REQUIRE_MFA is
 # off so the scripted owner can seed projects without TOTP.
 # Reports throughput, latency percentiles, idle and peak memory (docker stats,
 # and VmRSS/VmHWM of the server process).
@@ -18,9 +18,9 @@ REQUESTS=${REQUESTS:-100000}
 CONCURRENCY=${CONCURRENCY:-100}
 PORT=${LOADTEST_PORT:-8481}
 OHA=${OHA:-oha}
-IMAGE=${IMAGE:-paas-backend:dev}
-NAME=paas-loadtest
-DB=paas_loadtest
+IMAGE=${IMAGE:-oxarium-backend:dev}
+NAME=oxarium-loadtest
+DB=oxarium_loadtest
 ORIGIN=http://localhost:5180
 EMAIL=loadtest@example.com
 PASSWORD=loadtest-password-123
@@ -33,7 +33,7 @@ env_value() { grep -E "^$1=" .env | cut -d= -f2-; }
 OWNER_PASSWORD=$(env_value POSTGRES_OWNER_PASSWORD)
 APP_PASSWORD=$(env_value POSTGRES_APP_PASSWORD)
 ENCRYPTION_KEY=$(env_value ENCRYPTION_KEY)
-psql_admin() { docker compose exec -T postgres psql -U paas -d postgres -qAt "$@"; }
+psql_admin() { docker compose exec -T postgres psql -U oxarium -d postgres -qAt "$@"; }
 
 cleanup() {
   [[ -n "${SAMPLER:-}" ]] && kill "$SAMPLER" 2>/dev/null || true
@@ -48,14 +48,14 @@ docker compose run --rm db-roles >/dev/null
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker compose build backend
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 psql_admin -c "DROP DATABASE IF EXISTS $DB WITH (FORCE)" >/dev/null
-psql_admin -c "CREATE DATABASE $DB OWNER paas_owner" >/dev/null
+psql_admin -c "CREATE DATABASE $DB OWNER oxarium_owner" >/dev/null
 
-docker run -d --name "$NAME" --network paas_default \
+docker run -d --name "$NAME" --network oxarium_default \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --cpus 2 --memory 256m --pids-limit 256 \
   -p "127.0.0.1:${PORT}:8080" \
-  -e DATABASE_URL="postgres://paas_app:${APP_PASSWORD}@postgres:5432/${DB}" \
-  -e MIGRATION_DATABASE_URL="postgres://paas_owner:${OWNER_PASSWORD}@postgres:5432/${DB}" \
+  -e DATABASE_URL="postgres://oxarium_app:${APP_PASSWORD}@postgres:5432/${DB}" \
+  -e MIGRATION_DATABASE_URL="postgres://oxarium_owner:${OWNER_PASSWORD}@postgres:5432/${DB}" \
   -e REQUIRE_MFA=false \
   -e DB_MAX_CONNECTIONS=20 \
   -e ENCRYPTION_KEY="$ENCRYPTION_KEY" \

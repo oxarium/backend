@@ -90,7 +90,7 @@ fn is_label_key(key: &str) -> bool {
 }
 
 fn is_reserved_label(key: &str) -> bool {
-    key == "pool" || key == "node_id" || key.starts_with("paas.")
+    key == "pool" || key == "node_id" || key.starts_with("oxarium.")
 }
 
 fn short_token(v: &mut Validator, field: &str, value: Option<&str>, max: usize) -> String {
@@ -672,8 +672,8 @@ mod tests {
         assert!(!is_label_key("Region"));
         assert!(!is_label_key(".x"));
         assert!(is_reserved_label("pool"));
-        assert!(is_reserved_label("paas.io/x"));
-        assert!(!is_reserved_label("paasx"));
+        assert!(is_reserved_label("oxarium.io/x"));
+        assert!(!is_reserved_label("oxariumx"));
         assert!(is_hostname("ip-10-0-1-23"));
         assert!(!is_hostname("bad host"));
     }
