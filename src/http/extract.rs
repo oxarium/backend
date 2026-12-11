@@ -1,0 +1,304 @@
+//! Request extractors. All rejections are `AppError`s, so they render as
+//! problem+json like every other error.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::body::Bytes;
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
+use http::request::Parts;
+use http::{HeaderMap, StatusCode};
+use serde::de::DeserializeOwned;
+
+use crate::error::{AppError, AppResult, FieldError};
+use crate::netutil;
+use crate::principal::{AccountPrincipal, Caller, Principal};
+use crate::service::{ClientMeta, auth};
+use crate::state::AppState;
+
+/// Direct peer address, inserted by the connection loop.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+pub fn client_ip(parts: &Parts, state: &AppState) -> Option<IpAddr> {
+    let peer = parts.extensions.get::<PeerAddr>().map(|p| p.0.ip());
+    let forwarded = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    netutil::client_ip(peer, forwarded, &state.config.trusted_proxies)
+}
+
+/// Client address and user agent for unauthenticated endpoints.
+pub struct Client(pub ClientMeta);
+
+impl FromRequestParts<AppState> for Client {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let user_agent = parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        Ok(Client(ClientMeta { ip: client_ip(parts, state), user_agent }))
+    }
+}
+
+/// Raw value of the session cookie, if one was sent.
+pub fn session_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim().to_owned())
+}
+
+fn bearer(headers: &HeaderMap) -> Option<AppResult<&str>> {
+    let value = headers.get(AUTHORIZATION)?;
+    Some(
+        value
+            .to_str()
+            .ok()
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim())
+            .ok_or_else(AppError::unauthenticated),
+    )
+}
+
+/// Whether the request carries an `Authorization: Bearer` header (CSRF exemption).
+pub fn has_bearer(headers: &HeaderMap) -> bool {
+    matches!(bearer(headers), Some(Ok(_)))
+}
+
+/// WS-04: paths that stay writable while an account must still turn on TOTP.
+/// WS-04 exemptions: signing in/out, the account's own security settings,
+/// and accepting invitations.
+fn mfa_exempt(path: &str) -> bool {
+    path.starts_with("/v1/auth/")
+        || path == "/v1/me"
+        || path.starts_with("/v1/me/")
+        || path.starts_with("/v1/invitations/")
+}
+
+/// `403 mfa_setup_required` for unsafe requests of an account that must turn
+/// on TOTP first (reads still work).
+pub fn enforce_mfa(parts: &Parts, account: &AccountPrincipal) -> AppResult<()> {
+    if account.mfa_required && !parts.method.is_safe() && !mfa_exempt(parts.uri.path()) {
+        return Err(AppError::mfa_setup_required());
+    }
+    Ok(())
+}
+
+/// Any authenticated caller: an API token (`Authorization: Bearer plt_...`,
+/// takes precedence) or a session cookie.
+pub struct Auth(pub Caller);
+
+impl FromRequestParts<AppState> for Auth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let ip = client_ip(parts, state);
+        if let Some(token) = bearer(&parts.headers) {
+            let principal = auth::authenticate_token(state, token?, ip).await?;
+            return Ok(Auth(Caller { principal: Principal::Token(principal), ip }));
+        }
+        let cookie =
+            session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
+        let account = auth::authenticate_session(state, &cookie).await?;
+        enforce_mfa(parts, &account)?;
+        Ok(Auth(Caller { principal: Principal::Account(account), ip }))
+    }
+}
+
+/// A human signed in with a session cookie. API tokens get `403 forbidden`
+/// (cookie-only endpoints: `/v1/me/*`, token creation, approval decisions...).
+pub struct Human {
+    pub account: AccountPrincipal,
+    pub caller: Caller,
+    pub cookie: String,
+}
+
+impl FromRequestParts<AppState> for Human {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let ip = client_ip(parts, state);
+        if let Some(token) = bearer(&parts.headers) {
+            // A bad token still reads as 401; a valid one is not allowed here.
+            auth::authenticate_token(state, token?, ip).await?;
+            return Err(AppError::forbidden());
+        }
+        let cookie =
+            session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
+        let account = auth::authenticate_session(state, &cookie).await?;
+        enforce_mfa(parts, &account)?;
+        Ok(Human { caller: Caller { principal: Principal::Account(account.clone()), ip }, account, cookie })
+    }
+}
+
+/// `/v1/admin/*`: a signed-in instance operator (cookie only). A valid API
+/// token or a signed-in non-operator gets `404` (the area does not exist for
+/// them); the operator role is checked against the database on every call.
+/// WS-04 applies: unsafe requests need TOTP turned on.
+pub struct OperatorAuth {
+    pub account: AccountPrincipal,
+    pub caller: Caller,
+}
+
+impl FromRequestParts<AppState> for OperatorAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let ip = client_ip(parts, state);
+        if let Some(token) = bearer(&parts.headers) {
+            auth::authenticate_token(state, token?, ip).await?;
+            return Err(AppError::not_found());
+        }
+        let cookie =
+            session_cookie(&parts.headers, state.config.cookie_name()).ok_or_else(AppError::unauthenticated)?;
+        let account = auth::authenticate_session(state, &cookie).await?;
+        if !crate::repo::operators::is_operator(&state.db, account.account_id).await? {
+            return Err(AppError::not_found());
+        }
+        enforce_mfa(parts, &account)?;
+        Ok(OperatorAuth { caller: Caller { principal: Principal::Account(account.clone()), ip }, account })
+    }
+}
+
+/// The session cookie as presented, resolved if valid; never rejects.
+/// Used by sign-in endpoints (session rotation) and invitation acceptance.
+pub struct MaybeSession {
+    pub cookie: Option<String>,
+    pub account: Option<AccountPrincipal>,
+}
+
+impl FromRequestParts<AppState> for MaybeSession {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let cookie = session_cookie(&parts.headers, state.config.cookie_name());
+        let account = match cookie.as_deref() {
+            Some(value) => match auth::authenticate_session(state, value).await {
+                Ok(account) => Some(account),
+                Err(err) if err.status() == StatusCode::UNAUTHORIZED => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        Ok(MaybeSession { cookie, account })
+    }
+}
+
+pub fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+}
+
+async fn read_body(req: Request) -> AppResult<Bytes> {
+    Bytes::from_request(req, &()).await.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::payload_too_large()
+        } else {
+            AppError::bad_request("The request body could not be read.")
+        }
+    })
+}
+
+fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> AppResult<T> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value: T = serde_path_to_error::deserialize(&mut de).map_err(|err| {
+        let path = err.path().to_string();
+        match err.inner().classify() {
+            serde_json::error::Category::Data => {
+                let field = if path == "." { "body".to_owned() } else { path };
+                AppError::validation(vec![FieldError::new(field, "invalid_type")])
+            }
+            _ => AppError::bad_request("The request body is not valid JSON."),
+        }
+    })?;
+    de.end().map_err(|_| AppError::bad_request("Unexpected data after the JSON body."))?;
+    Ok(value)
+}
+
+/// A required JSON body: `415` without `Content-Type: application/json`,
+/// `400` for malformed JSON, `422` with field paths for wrong types,
+/// `413` above the body limit.
+pub struct ApiJson<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(AppError::unsupported_media_type());
+        }
+        let bytes = read_body(req).await?;
+        if bytes.is_empty() {
+            return Err(AppError::bad_request("A JSON body is required."));
+        }
+        parse_json(&bytes).map(ApiJson)
+    }
+}
+
+/// An optional JSON body: empty bodies yield `T::default()`.
+pub struct OptionalJson<T>(pub T);
+
+impl<T: DeserializeOwned + Default, S: Send + Sync> FromRequest<S> for OptionalJson<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let json = is_json_content_type(req.headers());
+        let bytes = read_body(req).await?;
+        if bytes.is_empty() {
+            return Ok(OptionalJson(T::default()));
+        }
+        if !json {
+            return Err(AppError::unsupported_media_type());
+        }
+        parse_json(&bytes).map(OptionalJson)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Body {
+        name: Option<String>,
+    }
+
+    #[test]
+    fn json_error_classes() {
+        let parsed = parse_json::<Body>(br#"{"name":"x"}"#).ok().and_then(|b| b.name);
+        assert_eq!(parsed.as_deref(), Some("x"));
+        let syntax = parse_json::<Body>(b"{nope").err().map(|e| e.status().as_u16());
+        assert_eq!(syntax, Some(400));
+        let data = parse_json::<Body>(br#"{"name":5}"#).err().map(|e| e.status().as_u16());
+        assert_eq!(data, Some(422));
+        let trailing = parse_json::<Body>(br#"{"name":"x"} x"#).err().map(|e| e.status().as_u16());
+        assert_eq!(trailing, Some(400));
+    }
+
+    #[test]
+    fn mfa_exempt_paths() {
+        assert!(mfa_exempt("/v1/auth/logout"));
+        assert!(mfa_exempt("/v1/me"));
+        assert!(mfa_exempt("/v1/me/mfa/totp/enable"));
+        assert!(!mfa_exempt("/v1/meta"));
+        assert!(!mfa_exempt("/v1/mean"));
+        assert!(!mfa_exempt("/v1/workspaces"));
+        assert!(!mfa_exempt("/v1/admin/operators"));
+        assert!(mfa_exempt("/v1/invitations/inv_abc/accept"));
+        assert!(!mfa_exempt("/v1/workspaces/0193/invitations"));
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, http::HeaderValue::from_static("a=1; sid=abc ; b=2"));
+        assert_eq!(session_cookie(&headers, "sid").as_deref(), Some("abc"));
+        assert_eq!(session_cookie(&headers, "__Host-sid"), None);
+    }
+}

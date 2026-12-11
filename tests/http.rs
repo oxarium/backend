@@ -1,0 +1,255 @@
+//! Protocol-level behaviour: problem+json, request ids, headers, limits,
+//! pagination, projects, workspaces, audit filters.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use axum::body::Body;
+use common::*;
+use http::header::{CONTENT_TYPE, ORIGIN};
+use http::{Method, Request, StatusCode};
+use serde_json::json;
+
+#[tokio::test]
+async fn health_meta_and_headers() {
+    let app = TestApp::spawn().await;
+    let r = app.get("/healthz", &Auth::None).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.text, "ok");
+    app.get("/readyz", &Auth::None).await.assert(StatusCode::OK, "");
+    let meta = app.get("/v1/meta", &Auth::None).await;
+    meta.assert(StatusCode::OK, "");
+    assert!(meta.body["version"].is_string());
+
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        assert_eq!(meta.headers[name], value, "{name}");
+    }
+    assert!(meta.headers["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    // HSTS only with secure cookies.
+    assert!(!meta.headers.contains_key("strict-transport-security"));
+    let id = meta.headers["x-request-id"].to_str().unwrap();
+    assert!(id.len() >= 16);
+
+    // A sane incoming request id is propagated; garbage is replaced.
+    let r =
+        app.send(Request::get("/healthz").header("x-request-id", "trace-abc-123").body(Body::empty()).unwrap()).await;
+    assert_eq!(r.headers["x-request-id"], "trace-abc-123");
+    let r = app.send(Request::get("/healthz").header("x-request-id", "x").body(Body::empty()).unwrap()).await;
+    assert_ne!(r.headers["x-request-id"], "x");
+}
+
+#[tokio::test]
+async fn errors_are_problem_json() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+
+    let r = app.get("/v1/nope", &Auth::None).await;
+    r.assert(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(r.headers[CONTENT_TYPE], "application/problem+json");
+    assert_eq!(r.body["status"], 404);
+    assert_eq!(r.body["type"], "about:blank");
+    assert_eq!(r.body["request_id"], r.headers["x-request-id"].to_str().unwrap());
+
+    // Wrong method.
+    let r = app.call(Method::PUT, "/v1/meta", &owner.auth, Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(r.headers[CONTENT_TYPE], "application/problem+json");
+    // Non-UUID ids cannot exist.
+    app.get("/v1/projects/not-a-uuid", &owner.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    let path = format!("/v1/workspaces/{}/projects", owner.workspace_id);
+    let Auth::Cookie(cookie) = &owner.auth else { unreachable!() };
+    let send = |content_type: &'static str, body: Vec<u8>| {
+        Request::post(path.as_str())
+            .header("cookie", format!("sid={cookie}"))
+            .header(ORIGIN, ORIGIN_OK)
+            .header(CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    app.send(send("application/json", b"{not json".to_vec())).await.assert(StatusCode::BAD_REQUEST, "bad_request");
+    let r = app.send(send("application/json", br#"{"name": 12}"#.to_vec())).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["field"], "name");
+    let r = app.send(send("application/json", br#"{}"#.to_vec())).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0], json!({ "field": "name", "code": "required" }));
+    // Too large (64 KiB limit).
+    let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(70 * 1024));
+    app.send(send("application/json", big.into_bytes()))
+        .await
+        .assert(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+}
+
+#[tokio::test]
+async fn projects_and_pagination() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let mut created = Vec::new();
+    for i in 0..7 {
+        created.push(app.create_project(&owner.auth, ws, &format!("Service {i}")).await.0);
+    }
+    let r = app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "service 0" })).await;
+    r.assert(StatusCode::CONFLICT, "name_taken");
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "!!!" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Walk the list 3 at a time, newest first.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("/v1/workspaces/{ws}/projects?limit=3&cursor={c}"),
+            None => format!("/v1/workspaces/{ws}/projects?limit=3"),
+        };
+        let page = app.get(&path, &owner.auth).await;
+        page.assert(StatusCode::OK, "");
+        let data = page.body["data"].as_array().unwrap();
+        assert!(data.len() <= 3);
+        seen.extend(data.iter().map(|p| p["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap()));
+        match page.body["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+    }
+    created.reverse();
+    assert_eq!(seen, created);
+
+    for bad in ["limit=0", "limit=101", "limit=abc", "cursor=%%%", "cursor=AAAA"] {
+        app.get(&format!("/v1/workspaces/{ws}/projects?{bad}"), &owner.auth)
+            .await
+            .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    let default = app.get(&format!("/v1/workspaces/{ws}/projects"), &owner.auth).await;
+    assert_eq!(default.body["data"].as_array().unwrap().len(), 7);
+    assert!(default.body["next_cursor"].is_null());
+
+    // Rename re-derives the slug; summary counts.
+    let p = created[0];
+    let renamed = app.patch(&format!("/v1/projects/{p}"), &owner.auth, json!({ "name": "Billing API" })).await;
+    renamed.assert(StatusCode::OK, "");
+    assert_eq!(renamed.body["slug"], "billing-api");
+    app.patch(&format!("/v1/projects/{p}"), &owner.auth, json!({ "name": "Service 1" }))
+        .await
+        .assert(StatusCode::CONFLICT, "name_taken");
+    let summary = app.get(&format!("/v1/workspaces/{ws}/summary"), &owner.auth).await;
+    assert_eq!(summary.body, json!({ "projects": 7, "members": 1, "pending_approvals": 0, "active_tokens": 0 }));
+}
+
+#[tokio::test]
+async fn workspaces_and_audit_filters() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let created = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Side Project" })).await;
+    created.assert(StatusCode::CREATED, "");
+    assert_eq!(created.body["role"], "owner");
+    let ws2 = created.id_at("/id");
+    let list = app.get("/v1/workspaces", &owner.auth).await;
+    assert_eq!(list.body["data"].as_array().unwrap().len(), 2);
+    let me = app.get("/v1/me", &owner.auth).await;
+    assert_eq!(me.body["workspaces"].as_array().unwrap().len(), 2);
+    app.patch("/v1/me", &owner.auth, json!({ "name": "Olivia O." })).await.assert(StatusCode::OK, "");
+    assert_eq!(app.get("/v1/me", &owner.auth).await.body["account"]["name"], "Olivia O.");
+
+    let ws = owner.workspace_id;
+    let (project, _) = app.create_project(&owner.auth, ws, "Audited").await;
+    app.create_project(&owner.auth, ws2, "Elsewhere").await;
+    let (_, token) = app.create_token(&owner.auth, ws, &["audit:read", "projects:write"], None).await;
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &token, json!({ "name": "From CI" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    // Failed login for a member shows up in their workspaces.
+    app.login(OWNER_EMAIL, "definitely wrong").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let all = app.get(&format!("/v1/workspaces/{ws}/audit"), &owner.auth).await;
+    all.assert(StatusCode::OK, "");
+    let actions: Vec<&str> =
+        all.body["data"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for expected in
+        ["workspace.created", "project.created", "token.created", "token.used_first", "account.login_failed"]
+    {
+        assert!(actions.contains(&expected), "missing {expected} in {actions:?}");
+    }
+    // Other workspaces' project events are not included.
+    assert!(!all.text.contains("Elsewhere"));
+    let event = all.body["data"].as_array().unwrap().iter().find(|e| e["action"] == "project.created").unwrap();
+    assert_eq!(event["ip"], "127.0.0.1");
+    assert_eq!(event["actor"]["type"], "token");
+
+    let by_prefix = app.get(&format!("/v1/workspaces/{ws}/audit?action=project."), &owner.auth).await;
+    assert!(
+        by_prefix.body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["action"].as_str().unwrap().starts_with("project."))
+    );
+    let by_actor = app.get(&format!("/v1/workspaces/{ws}/audit?actor_type=token"), &owner.auth).await;
+    let token_actions: Vec<&str> =
+        by_actor.body["data"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(token_actions, vec!["project.created", "token.used_first"]);
+    let by_project = app.get(&format!("/v1/workspaces/{ws}/audit?project_id={project}"), &owner.auth).await;
+    assert_eq!(by_project.body["data"].as_array().unwrap().len(), 1);
+    // `%` and `_` in the prefix are literal.
+    let wildcard = app.get(&format!("/v1/workspaces/{ws}/audit?action=%25"), &owner.auth).await;
+    assert!(wildcard.body["data"].as_array().unwrap().is_empty());
+    for bad in ["actor_type=robot", "project_id=nope", &format!("action={}", "a".repeat(65))] {
+        app.get(&format!("/v1/workspaces/{ws}/audit?{bad}"), &owner.auth)
+            .await
+            .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    let paged = app.get(&format!("/v1/workspaces/{ws}/audit?limit=2"), &owner.auth).await;
+    assert_eq!(paged.body["data"].as_array().unwrap().len(), 2);
+    assert!(paged.body["next_cursor"].is_string());
+
+    // The audit log is append-only at the database level.
+    let update = sqlx::query("UPDATE audit_events SET action = 'tampered'").execute(&app.db).await;
+    assert!(update.is_err());
+    let delete = sqlx::query("DELETE FROM audit_events").execute(&app.db).await;
+    assert!(delete.is_err());
+    let truncate = sqlx::query("TRUNCATE audit_events").execute(&app.db).await;
+    assert!(truncate.is_err());
+}
+
+#[tokio::test]
+async fn serves_the_dashboard_with_spa_fallback() {
+    let dir = std::env::temp_dir().join(format!("paas-spa-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html><title>dash</title>").unwrap();
+    std::fs::write(dir.join("assets/app-3f2a.js"), "console.log(1)").unwrap();
+    let dashboard = dir.to_str().unwrap().to_owned();
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DASHBOARD_DIR".into(), dashboard);
+    })
+    .await;
+
+    for path in ["/", "/projects/123", "/invite/abc"] {
+        let r = app.get(path, &Auth::None).await;
+        r.assert(StatusCode::OK, "");
+        assert!(r.text.contains("<title>dash</title>"), "{path}");
+        assert_eq!(r.headers["cache-control"], "no-cache");
+        let csp = r.headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"));
+    }
+    let asset = app.get("/assets/app-3f2a.js", &Auth::None).await;
+    asset.assert(StatusCode::OK, "");
+    assert_eq!(asset.headers["cache-control"], "public, max-age=31536000, immutable");
+    // Missing files are 404, not index.html.
+    app.get("/assets/missing.js", &Auth::None).await.assert(StatusCode::NOT_FOUND, "");
+    app.get("/favicon.ico", &Auth::None).await.assert(StatusCode::NOT_FOUND, "");
+    // API paths never fall through to the dashboard.
+    let api = app.get("/v1/unknown", &Auth::None).await;
+    api.assert(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(api.headers["content-type"], "application/problem+json");
+    assert_eq!(api.headers["cache-control"], "no-store");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1,0 +1,401 @@
+//! Test harness: every test gets a fresh, migrated Postgres database and an
+//! in-process router (no network), driven with `tower::ServiceExt::oneshot`.
+//! The schema is migrated by the `TEST_DATABASE_URL` role (owner) and the
+//! application runs as the DML-only runtime role `paas_test_runtime`, like
+//! production. Fleet tests also start the real agent listener (TLS) on an
+//! ephemeral port and talk to it with [`agent::SimAgent`].
+//!
+//! Requires `TEST_DATABASE_URL` pointing at a Postgres role allowed to create
+//! databases and roles, e.g. the compose instance:
+//! `postgres://paas:<POSTGRES_PASSWORD>@127.0.0.1:5480/postgres`
+//! (`scripts/test.sh` sets it from `.env`).
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+pub mod agent;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::body::Body;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
+use http::{HeaderMap, Method, Request, StatusCode};
+use paas_backend::config::Config;
+use paas_backend::http::extract::PeerAddr;
+use paas_backend::password::PasswordService;
+use paas_backend::state::AppState;
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+pub const ORIGIN_OK: &str = "http://localhost:5180";
+pub const SETUP_TOKEN: &str = "test-setup-token-6f1d2c";
+pub const PASSWORD: &str = "correct horse battery staple";
+pub const OWNER_EMAIL: &str = "owner@example.com";
+pub const RUNTIME_ROLE: &str = "paas_test_runtime";
+const RUNTIME_PASSWORD: &str = "paas-test-runtime-6b0e";
+
+#[derive(Clone)]
+pub struct TestApp {
+    pub state: AppState,
+    pub router: Router,
+    /// The application's pool (runtime role: DML only).
+    pub db: PgPool,
+    /// The schema owner's pool on the same database.
+    pub owner_db: PgPool,
+    pub peer: SocketAddr,
+}
+
+/// The agent listener of a [`TestApp`], on 127.0.0.1:<ephemeral>.
+pub struct Fleet {
+    pub addr: SocketAddr,
+    pub ca: rustls::pki_types::CertificateDer<'static>,
+    pub pin: String,
+}
+
+fn admin_url() -> String {
+    std::env::var("TEST_DATABASE_URL").expect(
+        "TEST_DATABASE_URL must point at a Postgres superuser connection, \
+         e.g. postgres://paas:<password>@127.0.0.1:5480/postgres (see scripts/test.sh)",
+    )
+}
+
+fn database_url(admin: &str, db: &str) -> String {
+    let (base, _) = admin.rsplit_once('/').expect("TEST_DATABASE_URL has no database path");
+    format!("{base}/{db}")
+}
+
+/// `admin` with the runtime role's credentials and database `db`.
+fn runtime_url(admin: &str, db: &str) -> String {
+    let (scheme, rest) = admin.split_once("://").expect("TEST_DATABASE_URL scheme");
+    let (_, host_and_path) = rest.rsplit_once('@').expect("TEST_DATABASE_URL has credentials");
+    let (host, _) = host_and_path.split_once('/').expect("TEST_DATABASE_URL has a database path");
+    format!("{scheme}://{RUNTIME_ROLE}:{RUNTIME_PASSWORD}@{host}/{db}")
+}
+
+pub fn base_env(database_url: &str) -> HashMap<String, String> {
+    let key = data_encoding::BASE64.encode(&[7u8; 32]);
+    HashMap::from([
+        ("DATABASE_URL".to_owned(), database_url.to_owned()),
+        ("ENCRYPTION_KEY".to_owned(), key),
+        ("SETUP_TOKEN".to_owned(), SETUP_TOKEN.to_owned()),
+        ("COOKIE_SECURE".to_owned(), "false".to_owned()),
+        ("ALLOWED_ORIGINS".to_owned(), ORIGIN_OK.to_owned()),
+        ("PUBLIC_DASHBOARD_URL".to_owned(), ORIGIN_OK.to_owned()),
+        ("DB_MAX_CONNECTIONS".to_owned(), "5".to_owned()),
+        ("LOG_FORMAT".to_owned(), "json".to_owned()),
+        // WS-04 has its own tests (`REQUIRE_MFA=true`); elsewhere fixtures
+        // would need TOTP for every owner.
+        ("REQUIRE_MFA".to_owned(), "false".to_owned()),
+    ])
+}
+
+impl TestApp {
+    pub async fn spawn() -> Self {
+        Self::spawn_with(|_| {}).await
+    }
+
+    pub async fn spawn_with(customize: impl FnOnce(&mut HashMap<String, String>)) -> Self {
+        let admin = admin_url();
+        let name = format!("paas_test_{}", Uuid::now_v7().simple());
+        let mut conn = PgConnection::connect(&admin).await.expect("connect TEST_DATABASE_URL");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut conn)
+            .await
+            .expect("create test database");
+        // Shared by every test database; created once (concurrently safe).
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DO $$ BEGIN CREATE ROLE {RUNTIME_ROLE} LOGIN PASSWORD '{RUNTIME_PASSWORD}' NOSUPERUSER NOCREATEDB \
+             NOCREATEROLE; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("create runtime role");
+        conn.close().await.ok();
+
+        let mut env = base_env(&runtime_url(&admin, &name));
+        env.insert("MIGRATION_DATABASE_URL".to_owned(), database_url(&admin, &name));
+        customize(&mut env);
+        let config = Config::from_lookup(|k| env.get(k).cloned()).expect("test config");
+        let wait = std::time::Duration::from_secs(5);
+        let db = paas_backend::connect(&config, wait).await.expect("connect test db");
+        paas_backend::prepare_database(&config, &db, wait).await.expect("migrate and grant");
+        let owner_db = PgPool::connect(&database_url(&admin, &name)).await.expect("owner pool");
+        // Cheap Argon2 parameters keep the suite fast; production uses OWASP's.
+        let passwords = PasswordService::with_params(4, 64, 1, 1).await.expect("password service");
+        let state = AppState::new(config, db.clone(), passwords).await.expect("state");
+        let router = paas_backend::http::router(state.clone());
+        Self { state, router, db, owner_db, peer: "127.0.0.1:40000".parse().unwrap() }
+    }
+
+    /// Starts the agent listener and the LISTEN/NOTIFY fan-out (they end
+    /// with the test's runtime). The scheduler and health sweeps do not run
+    /// on their own: tests call `scheduler::run_pass` / `health::run_once`.
+    pub async fn start_fleet(&self) -> Fleet {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(paas_backend::fleet::listener::serve(listener, self.state.clone(), std::future::pending()));
+        tokio::spawn(paas_backend::fleet::hub::run_listener(self.state.clone()));
+        let ca = self.state.fleet.ca.cert_der.clone();
+        Fleet { addr, ca, pin: self.state.fleet.ca.pin.clone() }
+    }
+
+    /// A simulated agent pointed at `fleet`.
+    pub fn agent(&self, fleet: &Fleet) -> agent::SimAgent {
+        agent::SimAgent::new(fleet.addr, fleet.ca.clone())
+    }
+
+    /// Creates a join token for `pool`; returns the full response.
+    pub async fn join_token(&self, operator: &Auth, pool: &str) -> Resp {
+        let r = self.post("/v1/admin/join-tokens", operator, json!({ "pool": pool })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        r
+    }
+
+    /// Joins a node in `pool` (and reports once, so it is ready).
+    pub async fn ready_node(&self, fleet: &Fleet, operator: &Auth, pool: &str, hostname: &str) -> agent::SimAgent {
+        let token = self.join_token(operator, pool).await.body["token"].as_str().unwrap().to_owned();
+        let mut node = self.agent(fleet);
+        node.join(&token, hostname).await.assert(201, "");
+        node.report(0, json!([]), json!([])).await.assert(200, "");
+        node
+    }
+
+    pub async fn send(&self, req: Request<Body>) -> Resp {
+        self.send_from(self.peer, req).await
+    }
+
+    pub async fn send_from(&self, peer: SocketAddr, mut req: Request<Body>) -> Resp {
+        req.extensions_mut().insert(PeerAddr(peer));
+        let response = self.router.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Resp { status, headers, body, text }
+    }
+
+    /// Sends a request the way the dashboard (cookie) or a CLI (bearer) would.
+    pub async fn call(&self, method: Method, path: &str, auth: &Auth, body: Option<Value>) -> Resp {
+        self.send(build(method, path, auth, body)).await
+    }
+
+    pub async fn get(&self, path: &str, auth: &Auth) -> Resp {
+        self.call(Method::GET, path, auth, None).await
+    }
+    pub async fn post(&self, path: &str, auth: &Auth, body: Value) -> Resp {
+        self.call(Method::POST, path, auth, Some(body)).await
+    }
+    pub async fn post_empty(&self, path: &str, auth: &Auth) -> Resp {
+        self.call(Method::POST, path, auth, None).await
+    }
+    pub async fn patch(&self, path: &str, auth: &Auth, body: Value) -> Resp {
+        self.call(Method::PATCH, path, auth, Some(body)).await
+    }
+    pub async fn put(&self, path: &str, auth: &Auth, body: Value) -> Resp {
+        self.call(Method::PUT, path, auth, Some(body)).await
+    }
+    pub async fn delete(&self, path: &str, auth: &Auth) -> Resp {
+        self.call(Method::DELETE, path, auth, None).await
+    }
+    pub async fn delete_json(&self, path: &str, auth: &Auth, body: Value) -> Resp {
+        self.call(Method::DELETE, path, auth, Some(body)).await
+    }
+
+    // ------------------------------------------------------------- fixtures
+
+    /// First-run setup: returns the owner's session and workspace id.
+    pub async fn setup_owner(&self) -> User {
+        let r = self
+            .post(
+                "/v1/auth/setup",
+                &Auth::None,
+                json!({
+                    "setup_token": SETUP_TOKEN,
+                    "email": OWNER_EMAIL,
+                    "name": "Olivia Owner",
+                    "password": PASSWORD,
+                    "workspace_name": "Acme",
+                }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        User {
+            auth: Auth::Cookie(r.session_cookie().expect("setup sets the session cookie")),
+            account_id: r.id_at("/account/id"),
+            email: OWNER_EMAIL.to_owned(),
+            workspace_id: r.id_at("/workspace/id"),
+        }
+    }
+
+    /// Invites `email` with `role` into `workspace_id` and accepts as a new account.
+    pub async fn add_member(&self, inviter: &Auth, workspace_id: Uuid, email: &str, role: &str) -> User {
+        let r = self
+            .post(
+                &format!("/v1/workspaces/{workspace_id}/invitations"),
+                inviter,
+                json!({ "email": email, "role": role }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let token = invitation_token(&r);
+        let r = self
+            .post(
+                &format!("/v1/invitations/{token}/accept"),
+                &Auth::None,
+                json!({ "name": format!("{role} user"), "password": PASSWORD }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let cookie = r.session_cookie().expect("accept signs in");
+        let auth = Auth::Cookie(cookie);
+        let me = self.get("/v1/me", &auth).await;
+        User { auth, account_id: me.id_at("/account/id"), email: email.to_owned(), workspace_id }
+    }
+
+    pub async fn login(&self, email: &str, password: &str) -> Resp {
+        self.post("/v1/auth/login", &Auth::None, json!({ "email": email, "password": password })).await
+    }
+
+    /// Creates a project; returns (project id, production environment id).
+    pub async fn create_project(&self, auth: &Auth, workspace_id: Uuid, name: &str) -> (Uuid, Uuid) {
+        let r = self.post(&format!("/v1/workspaces/{workspace_id}/projects"), auth, json!({ "name": name })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let project_id = r.id_at("/id");
+        let envs = self.get(&format!("/v1/projects/{project_id}/environments"), auth).await;
+        assert_eq!(envs.status, StatusCode::OK, "{}", envs.text);
+        let production = envs.body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "production")
+            .expect("production environment");
+        (project_id, production["id"].as_str().unwrap().parse().unwrap())
+    }
+
+    pub async fn create_environment(&self, auth: &Auth, project_id: Uuid, name: &str) -> Uuid {
+        let r = self.post(&format!("/v1/projects/{project_id}/environments"), auth, json!({ "name": name })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        r.id_at("/id")
+    }
+
+    /// Creates an API token; returns (token id, bearer auth).
+    pub async fn create_token(
+        &self,
+        auth: &Auth,
+        workspace_id: Uuid,
+        scopes: &[&str],
+        project_id: Option<Uuid>,
+    ) -> (Uuid, Auth) {
+        let mut body = json!({ "name": "ci", "scopes": scopes });
+        if let Some(p) = project_id {
+            body["project_id"] = json!(p);
+        }
+        let r = self.post(&format!("/v1/workspaces/{workspace_id}/tokens"), auth, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        (r.id_at("/id"), Auth::Bearer(r.body["token"].as_str().unwrap().to_owned()))
+    }
+}
+
+pub fn invitation_token(created: &Resp) -> String {
+    let url = created.body["accept_url"].as_str().expect("accept_url");
+    url.rsplit('/').next().unwrap().to_owned()
+}
+
+#[derive(Clone, Debug)]
+pub enum Auth {
+    None,
+    Cookie(String),
+    Bearer(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct User {
+    pub auth: Auth,
+    pub account_id: Uuid,
+    pub email: String,
+    pub workspace_id: Uuid,
+}
+
+pub fn build(method: Method, path: &str, auth: &Auth, body: Option<Value>) -> Request<Body> {
+    let unsafe_method = !matches!(method, Method::GET | Method::HEAD);
+    let mut req = Request::builder().method(method).uri(path);
+    match auth {
+        Auth::None => {}
+        Auth::Cookie(value) => req = req.header(COOKIE, format!("sid={value}")),
+        Auth::Bearer(token) => req = req.header(AUTHORIZATION, format!("Bearer {token}")),
+    }
+    if unsafe_method && !matches!(auth, Auth::Bearer(_)) {
+        req = req.header(ORIGIN, ORIGIN_OK);
+    }
+    let body = match body {
+        Some(value) => {
+            req = req.header(CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
+    req.body(body).unwrap()
+}
+
+#[derive(Debug)]
+pub struct Resp {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
+    pub text: String,
+}
+
+impl Resp {
+    pub fn code(&self) -> &str {
+        self.body["code"].as_str().unwrap_or("")
+    }
+
+    pub fn id_at(&self, pointer: &str) -> Uuid {
+        self.body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("no id at {pointer}: {}", self.text))
+            .parse()
+            .unwrap()
+    }
+
+    pub fn set_cookie_header(&self) -> Option<String> {
+        self.headers.get(SET_COOKIE).map(|v| v.to_str().unwrap().to_owned())
+    }
+
+    /// Value of the `sid` cookie set by this response (None if absent or cleared).
+    pub fn session_cookie(&self) -> Option<String> {
+        self.headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == "sid" || *k == "__Host-sid")
+            .map(|(_, v)| v.to_owned())
+            .filter(|v| !v.is_empty())
+    }
+
+    #[track_caller]
+    pub fn assert(&self, status: StatusCode, code: &str) {
+        assert_eq!(self.status, status, "unexpected status; body: {}", self.text);
+        if !code.is_empty() {
+            assert_eq!(self.code(), code, "unexpected code; body: {}", self.text);
+        }
+    }
+
+    #[track_caller]
+    pub fn ok(&self) {
+        assert!(self.status.is_success(), "expected success, got {}: {}", self.status, self.text);
+    }
+}
+
+/// Current TOTP code for a base32 secret.
+pub fn totp_now(secret_b32: &str) -> String {
+    let secret = paas_backend::totp::decode_secret(secret_b32).expect("valid secret");
+    paas_backend::totp::generate(secret, paas_backend::totp::now_unix()).unwrap()
+}

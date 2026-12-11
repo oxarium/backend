@@ -1,0 +1,648 @@
+//! Configuration from environment variables, validated once at startup.
+//!
+//! Every problem is collected and reported together so an operator can fix a
+//! broken deployment in one pass. Secrets are never echoed back.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use data_encoding::BASE64;
+
+use crate::fleet::ipam::Ipv4Cidr;
+use crate::netutil::IpNet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogFormat {
+    Json,
+    Pretty,
+}
+
+/// A 256-bit key and its identifier (stored next to every ciphertext so keys
+/// can be rotated without re-encrypting everything at once).
+#[derive(Clone)]
+pub struct KeyMaterial {
+    pub id: String,
+    pub key: [u8; 32],
+}
+
+impl fmt::Debug for KeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyMaterial").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+/// Agent listener and fleet settings (`AGENT_*`, `FLEET_*`).
+#[derive(Clone, Debug)]
+pub struct FleetConfig {
+    /// Listen address of the agent listener (mTLS, separate from the API).
+    pub bind_addr: SocketAddr,
+    /// DNS names / IPs the listener's server certificate is issued for.
+    pub public_hosts: Vec<AgentHost>,
+    /// `https://host[:port]` printed in join commands.
+    pub public_url: String,
+    pub overlay_cidr: Ipv4Cidr,
+    pub instance_cidr: Ipv4Cidr,
+    /// Join attempts per source IP and minute (also the burst).
+    pub join_rate_per_minute: u32,
+    /// Concurrent agent connections (TLS sessions) accepted.
+    pub max_connections: usize,
+}
+
+/// One `AGENT_PUBLIC_HOSTS` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentHost {
+    Dns(String),
+    Ip(IpAddr),
+}
+
+impl AgentHost {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if let Ok(ip) = raw.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+            return Some(Self::Ip(ip));
+        }
+        let name = raw.trim_end_matches('.').to_ascii_lowercase();
+        let label_ok = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        // A name made only of digits and dots would be a (bad) IP address.
+        let numeric = name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        (!name.is_empty() && name.len() <= 253 && !numeric && name.split('.').all(label_ok)).then_some(Self::Dns(name))
+    }
+
+    pub fn matches(&self, host: &str) -> bool {
+        AgentHost::parse(host).is_some_and(|other| other == *self)
+    }
+}
+
+impl fmt::Display for AgentHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dns(name) => f.write_str(name),
+            Self::Ip(IpAddr::V6(ip)) => write!(f, "[{ip}]"),
+            Self::Ip(ip) => write!(f, "{ip}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// Runtime connection (DML only in production, see `MIGRATION_DATABASE_URL`).
+    pub database_url: String,
+    /// Owner connection used for migrations; `None` = use `database_url`.
+    pub migration_database_url: Option<String>,
+    pub db_max_connections: u32,
+    pub encryption_key: KeyMaterial,
+    pub previous_encryption_keys: Vec<KeyMaterial>,
+    pub bind_addr: SocketAddr,
+    /// CORS allowlist (exact origins).
+    pub allowed_origins: Vec<String>,
+    pub public_dashboard_url: String,
+    pub cookie_secure: bool,
+    pub setup_token: Option<String>,
+    pub log_format: LogFormat,
+    pub log_level: String,
+    pub access_log: bool,
+    pub dashboard_dir: Option<PathBuf>,
+    pub trusted_proxies: Vec<IpNet>,
+    pub request_timeout: Duration,
+    pub password_hash_concurrency: usize,
+    pub totp_issuer: String,
+    /// WS-04: owners, admins and operators must turn on TOTP before changing anything.
+    pub require_mfa: bool,
+    pub fleet: FleetConfig,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &"<redacted>")
+            .field("migration_database_url", &self.migration_database_url.as_ref().map(|_| "<redacted>"))
+            .field("db_max_connections", &self.db_max_connections)
+            .field("encryption_key", &self.encryption_key)
+            .field("previous_encryption_keys", &self.previous_encryption_keys)
+            .field("bind_addr", &self.bind_addr)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("public_dashboard_url", &self.public_dashboard_url)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("setup_token", &self.setup_token.as_ref().map(|_| "<redacted>"))
+            .field("log_format", &self.log_format)
+            .field("log_level", &self.log_level)
+            .field("access_log", &self.access_log)
+            .field("dashboard_dir", &self.dashboard_dir)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("request_timeout", &self.request_timeout)
+            .field("password_hash_concurrency", &self.password_hash_concurrency)
+            .field("totp_issuer", &self.totp_issuer)
+            .field("require_mfa", &self.require_mfa)
+            .field("fleet", &self.fleet)
+            .finish()
+    }
+}
+
+/// All configuration problems found, one per line.
+#[derive(Debug)]
+pub struct ConfigError(pub Vec<String>);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "invalid configuration:")?;
+        for problem in &self.0 {
+            writeln!(f, "  - {problem}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Builds the configuration from an arbitrary variable source (tests use a map).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let get = |name: &str| lookup(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let mut errors = Vec::new();
+
+        let database_url = get("DATABASE_URL").unwrap_or_else(|| {
+            errors.push("DATABASE_URL is required (postgres://user:pass@host:5432/db)".into());
+            String::new()
+        });
+        if !database_url.is_empty() && !is_postgres_url(&database_url) {
+            errors.push("DATABASE_URL must start with postgres:// or postgresql://".into());
+        }
+        let migration_database_url = get("MIGRATION_DATABASE_URL");
+        if migration_database_url.as_deref().is_some_and(|url| !is_postgres_url(url)) {
+            errors.push("MIGRATION_DATABASE_URL must start with postgres:// or postgresql://".into());
+        }
+
+        let key_id = get("ENCRYPTION_KEY_ID").unwrap_or_else(|| "k1".into());
+        if !valid_key_id(&key_id) {
+            errors.push("ENCRYPTION_KEY_ID must be 1-16 characters of [a-z0-9_-]".into());
+        }
+        let encryption_key = match get("ENCRYPTION_KEY") {
+            None => {
+                errors.push("ENCRYPTION_KEY is required: base64 of 32 random bytes (openssl rand -base64 32)".into());
+                KeyMaterial { id: key_id.clone(), key: [0; 32] }
+            }
+            Some(raw) => match decode_key(&raw) {
+                Some(key) => KeyMaterial { id: key_id.clone(), key },
+                None => {
+                    errors.push("ENCRYPTION_KEY must be base64 of exactly 32 bytes".into());
+                    KeyMaterial { id: key_id.clone(), key: [0; 32] }
+                }
+            },
+        };
+
+        let mut previous_encryption_keys = Vec::new();
+        if let Some(raw) = get("ENCRYPTION_PREVIOUS_KEYS") {
+            for (index, entry) in raw.split(',').map(str::trim).filter(|e| !e.is_empty()).enumerate() {
+                let parsed = entry
+                    .split_once(':')
+                    .filter(|(id, _)| valid_key_id(id) && *id != key_id)
+                    .and_then(|(id, key)| decode_key(key).map(|key| KeyMaterial { id: id.to_owned(), key }));
+                match parsed {
+                    Some(material) => previous_encryption_keys.push(material),
+                    None => errors.push(format!(
+                        "ENCRYPTION_PREVIOUS_KEYS entry #{} must be `<key_id>:<base64 32 bytes>` with an id different from ENCRYPTION_KEY_ID",
+                        index + 1
+                    )),
+                }
+            }
+        }
+
+        let bind_addr = match get("BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8080".into()).parse() {
+            Ok(addr) => addr,
+            Err(_) => {
+                errors.push("BIND_ADDR must be host:port, e.g. 0.0.0.0:8080".into());
+                SocketAddr::from(([0, 0, 0, 0], 8080))
+            }
+        };
+
+        let mut allowed_origins = Vec::new();
+        if let Some(raw) = get("ALLOWED_ORIGINS") {
+            for origin in raw.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+                match normalize_origin(origin) {
+                    Some(o) => allowed_origins.push(o),
+                    None => errors.push(format!(
+                        "ALLOWED_ORIGINS entry `{origin}` must be an origin like https://app.example.com (scheme://host[:port], no path)"
+                    )),
+                }
+            }
+        }
+
+        let public_dashboard_url = match get("PUBLIC_DASHBOARD_URL") {
+            Some(url) => {
+                let trimmed = url.trim_end_matches('/').to_owned();
+                if origin_of(&trimmed).is_none() {
+                    errors.push("PUBLIC_DASHBOARD_URL must be an absolute http(s) URL".into());
+                }
+                trimmed
+            }
+            None => match allowed_origins.first() {
+                Some(first) => first.clone(),
+                None => {
+                    errors.push(
+                        "PUBLIC_DASHBOARD_URL is required when ALLOWED_ORIGINS is empty (used for invitation links)"
+                            .into(),
+                    );
+                    String::new()
+                }
+            },
+        };
+
+        let cookie_secure = parse_bool(get("COOKIE_SECURE"), true, "COOKIE_SECURE", &mut errors);
+        let access_log = parse_bool(get("ACCESS_LOG"), true, "ACCESS_LOG", &mut errors);
+
+        let setup_token = get("SETUP_TOKEN");
+        if let Some(token) = &setup_token
+            && !(16..=128).contains(&token.len())
+        {
+            errors.push("SETUP_TOKEN must be 16-128 characters".into());
+        }
+
+        let log_format = match get("LOG_FORMAT").as_deref() {
+            None | Some("json") => LogFormat::Json,
+            Some("pretty") => LogFormat::Pretty,
+            Some(_) => {
+                errors.push("LOG_FORMAT must be `json` or `pretty`".into());
+                LogFormat::Json
+            }
+        };
+        let log_level = get("LOG_LEVEL").or_else(|| get("RUST_LOG")).unwrap_or_else(|| "info".into());
+
+        let db_max_connections = parse_num(get("DB_MAX_CONNECTIONS"), 10, 1..=500, "DB_MAX_CONNECTIONS", &mut errors);
+        let request_timeout_secs =
+            parse_num(get("REQUEST_TIMEOUT_SECS"), 30, 1..=300, "REQUEST_TIMEOUT_SECS", &mut errors);
+        let password_hash_concurrency =
+            parse_num(get("PASSWORD_HASH_CONCURRENCY"), 2, 1..=64, "PASSWORD_HASH_CONCURRENCY", &mut errors);
+
+        let dashboard_dir = get("DASHBOARD_DIR").map(PathBuf::from);
+        if let Some(dir) = &dashboard_dir {
+            if !dir.join("index.html").is_file() {
+                errors.push(format!("DASHBOARD_DIR {} must contain index.html", dir.display()));
+            } else if let Err(error) = crate::http::spa::HeaderRules::load(dir) {
+                errors.push(format!("DASHBOARD_DIR {error}"));
+            }
+        }
+
+        let mut trusted_proxies = Vec::new();
+        if let Some(raw) = get("TRUSTED_PROXIES") {
+            for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                match IpNet::parse(entry) {
+                    Some(net) => trusted_proxies.push(net),
+                    None => errors.push(format!("TRUSTED_PROXIES entry `{entry}` must be an IP or CIDR")),
+                }
+            }
+        }
+
+        let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "PaaS".into());
+        if totp_issuer.len() > 64 || totp_issuer.contains(':') {
+            errors.push("TOTP_ISSUER must be at most 64 characters and must not contain ':'".into());
+        }
+        let require_mfa = parse_bool(get("REQUIRE_MFA"), true, "REQUIRE_MFA", &mut errors);
+
+        let fleet = parse_fleet(&get, bind_addr, &mut errors);
+
+        if !errors.is_empty() {
+            return Err(ConfigError(errors));
+        }
+
+        Ok(Self {
+            database_url,
+            migration_database_url,
+            db_max_connections,
+            encryption_key,
+            previous_encryption_keys,
+            bind_addr,
+            allowed_origins,
+            public_dashboard_url,
+            cookie_secure,
+            setup_token,
+            log_format,
+            log_level,
+            access_log,
+            dashboard_dir,
+            trusted_proxies,
+            request_timeout: Duration::from_secs(request_timeout_secs),
+            password_hash_concurrency,
+            totp_issuer,
+            require_mfa,
+            fleet,
+        })
+    }
+
+    /// Origins accepted by the CSRF check: the CORS allowlist plus the
+    /// dashboard's own origin (same-origin deployments).
+    pub fn csrf_origins(&self) -> Vec<String> {
+        let mut origins = self.allowed_origins.clone();
+        if let Some(own) = origin_of(&self.public_dashboard_url)
+            && !origins.contains(&own)
+        {
+            origins.push(own);
+        }
+        origins
+    }
+
+    pub fn cookie_name(&self) -> &'static str {
+        if self.cookie_secure { "__Host-sid" } else { "sid" }
+    }
+}
+
+fn is_postgres_url(url: &str) -> bool {
+    url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, errors: &mut Vec<String>) -> FleetConfig {
+    let bind_addr = match get("AGENT_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8443".into()).parse::<SocketAddr>() {
+        Ok(addr) => addr,
+        Err(_) => {
+            errors.push("AGENT_BIND_ADDR must be host:port, e.g. 0.0.0.0:8443".into());
+            SocketAddr::from(([0, 0, 0, 0], 8443))
+        }
+    };
+    if bind_addr.port() != 0 && bind_addr.port() == api_bind.port() {
+        errors.push("AGENT_BIND_ADDR must use a different port than BIND_ADDR".into());
+    }
+
+    let mut public_hosts = Vec::new();
+    let raw_hosts = get("AGENT_PUBLIC_HOSTS").unwrap_or_else(|| "localhost,127.0.0.1".into());
+    for entry in raw_hosts.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match AgentHost::parse(entry) {
+            Some(host) if !public_hosts.contains(&host) => public_hosts.push(host),
+            Some(_) => {}
+            None => errors.push(format!("AGENT_PUBLIC_HOSTS entry `{entry}` must be a DNS name or an IP address")),
+        }
+    }
+    if public_hosts.is_empty() {
+        errors.push("AGENT_PUBLIC_HOSTS must list at least one DNS name or IP address".into());
+    } else if public_hosts.len() > 32 {
+        errors.push("AGENT_PUBLIC_HOSTS may list at most 32 names".into());
+    }
+
+    let public_url = match get("AGENT_PUBLIC_URL") {
+        Some(url) => {
+            let url = url.trim_end_matches('/').to_owned();
+            match agent_url_host(&url) {
+                Some(host) if public_hosts.iter().any(|h| h.matches(&host)) => {}
+                Some(host) => errors.push(format!(
+                    "AGENT_PUBLIC_URL host `{host}` must be listed in AGENT_PUBLIC_HOSTS (the agent verifies it against the server certificate)"
+                )),
+                None => errors.push("AGENT_PUBLIC_URL must look like https://host[:port] (no path)".into()),
+            }
+            url
+        }
+        None => match public_hosts.first() {
+            Some(host) if bind_addr.port() == 443 => format!("https://{host}"),
+            Some(host) => format!("https://{host}:{}", bind_addr.port()),
+            None => String::new(),
+        },
+    };
+
+    let mut cidr = |name: &str, default: &str| -> Ipv4Cidr {
+        let raw = get(name).unwrap_or_else(|| default.into());
+        Ipv4Cidr::parse(&raw).unwrap_or_else(|| {
+            errors.push(format!("{name} must be an IPv4 network in CIDR notation, e.g. {default}"));
+            Ipv4Cidr::parse(default).unwrap_or(Ipv4Cidr::ZERO)
+        })
+    };
+    let overlay_cidr = cidr("FLEET_OVERLAY_CIDR", "10.90.0.0/16");
+    let instance_cidr = cidr("FLEET_INSTANCE_CIDR", "10.96.0.0/12");
+    if overlay_cidr.prefix() > 30 {
+        errors.push("FLEET_OVERLAY_CIDR must be /30 or larger".into());
+    }
+    if instance_cidr.prefix() > 23 {
+        errors.push("FLEET_INSTANCE_CIDR must be /23 or larger (one /24 per node)".into());
+    }
+    if overlay_cidr.overlaps(&instance_cidr) {
+        errors.push("FLEET_OVERLAY_CIDR and FLEET_INSTANCE_CIDR must not overlap".into());
+    }
+
+    let join_rate_per_minute =
+        parse_num(get("AGENT_JOIN_RATE_PER_MINUTE"), 30, 1..=100_000, "AGENT_JOIN_RATE_PER_MINUTE", errors);
+    let max_connections =
+        parse_num(get("AGENT_MAX_CONNECTIONS"), 10_000, 16..=1_000_000, "AGENT_MAX_CONNECTIONS", errors);
+
+    FleetConfig {
+        bind_addr,
+        public_hosts,
+        public_url,
+        overlay_cidr,
+        instance_cidr,
+        join_rate_per_minute,
+        max_connections,
+    }
+}
+
+/// Host of `https://host[:port]` (no path, query, credentials).
+fn agent_url_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
+        return None;
+    }
+    let host = if let Some(stripped) = rest.strip_prefix('[') {
+        let (ip, after) = stripped.split_once(']')?;
+        if !(after.is_empty() || after.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok())) {
+            return None;
+        }
+        ip.to_owned()
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => host.to_owned(),
+            Some(_) => return None,
+            None => rest.to_owned(),
+        }
+    };
+    Some(host)
+}
+
+fn valid_key_id(id: &str) -> bool {
+    (1..=16).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn decode_key(raw: &str) -> Option<[u8; 32]> {
+    BASE64.decode(raw.as_bytes()).ok().and_then(|bytes| bytes.try_into().ok())
+}
+
+fn parse_bool(value: Option<String>, default: bool, name: &str, errors: &mut Vec<String>) -> bool {
+    match value.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None => default,
+        Some("true" | "1" | "yes") => true,
+        Some("false" | "0" | "no") => false,
+        Some(_) => {
+            errors.push(format!("{name} must be true or false"));
+            default
+        }
+    }
+}
+
+fn parse_num<T>(
+    value: Option<String>,
+    default: T,
+    range: std::ops::RangeInclusive<T>,
+    name: &str,
+    errors: &mut Vec<String>,
+) -> T
+where
+    T: std::str::FromStr + PartialOrd + Copy + fmt::Display,
+{
+    match value {
+        None => default,
+        Some(raw) => match raw.parse::<T>() {
+            Ok(v) if range.contains(&v) => v,
+            _ => {
+                errors.push(format!("{name} must be a number between {} and {}", range.start(), range.end()));
+                default
+            }
+        },
+    }
+}
+
+/// Normalises `scheme://host[:port]` (lowercase, no trailing slash, no path).
+pub fn normalize_origin(raw: &str) -> Option<String> {
+    let raw = raw.strip_suffix('/').unwrap_or(raw);
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
+        return None;
+    }
+    Some(format!("{scheme}://{}", rest.to_ascii_lowercase()))
+}
+
+/// Origin (`scheme://authority`) of an absolute http(s) URL.
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    normalize_origin(&format!("{scheme}://{authority}"))
+}
+
+/// Parses the port of `BIND_ADDR` for the `healthcheck` subcommand.
+pub fn healthcheck_target() -> SocketAddr {
+    let bind = std::env::var("BIND_ADDR").ok();
+    let addr: SocketAddr =
+        bind.as_deref().and_then(|b| b.trim().parse().ok()).unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080)));
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        other => other,
+    };
+    SocketAddr::new(ip, addr.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn config(vars: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Config::from_lookup(|k| map.get(k).cloned())
+    }
+
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn requires_database_url_and_key() {
+        let err = config(&[]).err().map(|e| e.0).unwrap_or_default();
+        assert!(err.iter().any(|e| e.contains("DATABASE_URL")));
+        assert!(err.iter().any(|e| e.contains("ENCRYPTION_KEY")));
+    }
+
+    #[test]
+    fn valid_minimal_config() {
+        let cfg = config(&[
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("ALLOWED_ORIGINS", "http://localhost:5180/, HTTP://127.0.0.1:5180"),
+            ("COOKIE_SECURE", "false"),
+        ]);
+        let cfg = match cfg {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(cfg.allowed_origins, vec!["http://localhost:5180", "http://127.0.0.1:5180"]);
+        assert_eq!(cfg.public_dashboard_url, "http://localhost:5180");
+        assert_eq!(cfg.cookie_name(), "sid");
+        assert_eq!(cfg.encryption_key.id, "k1");
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let err = config(&[
+            ("DATABASE_URL", "mysql://x"),
+            ("ENCRYPTION_KEY", "c2hvcnQ="),
+            ("ALLOWED_ORIGINS", "https://ok.example, https://bad.example/path"),
+            ("COOKIE_SECURE", "maybe"),
+            ("SETUP_TOKEN", "short"),
+            ("DB_MAX_CONNECTIONS", "0"),
+        ])
+        .err()
+        .map(|e| e.0)
+        .unwrap_or_default();
+        assert_eq!(err.len(), 6, "{err:?}");
+    }
+
+    #[test]
+    fn fleet_settings() {
+        let base =
+            [("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY), ("COOKIE_SECURE", "false")];
+        let mut vars = base.to_vec();
+        vars.push(("PUBLIC_DASHBOARD_URL", "http://localhost:5180"));
+        let cfg = match config(&vars) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(cfg.require_mfa);
+        assert_eq!(cfg.fleet.public_url, "https://localhost:8443");
+        assert_eq!(cfg.fleet.overlay_cidr.to_string(), "10.90.0.0/16");
+        assert_eq!(cfg.fleet.instance_cidr.to_string(), "10.96.0.0/12");
+        assert!(cfg.migration_database_url.is_none());
+
+        vars.extend([
+            ("AGENT_PUBLIC_HOSTS", "cp.example.com, 10.0.0.5, [::1]"),
+            ("AGENT_PUBLIC_URL", "https://CP.example.com:8443/"),
+            ("REQUIRE_MFA", "false"),
+            ("MIGRATION_DATABASE_URL", "postgres://owner:p@localhost/db"),
+        ]);
+        let cfg = match config(&vars) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(!cfg.require_mfa);
+        assert_eq!(cfg.fleet.public_url, "https://CP.example.com:8443");
+        assert_eq!(cfg.fleet.public_hosts.len(), 3);
+
+        let mut bad = base.to_vec();
+        bad.extend([
+            ("PUBLIC_DASHBOARD_URL", "http://localhost:5180"),
+            ("AGENT_PUBLIC_HOSTS", "cp.example.com,bad_host!"),
+            ("AGENT_PUBLIC_URL", "https://other.example.com"),
+            ("FLEET_OVERLAY_CIDR", "10.96.0.0/16"),
+            ("FLEET_INSTANCE_CIDR", "10.96.0.0/12"),
+            ("AGENT_BIND_ADDR", "0.0.0.0:8080"),
+            ("MIGRATION_DATABASE_URL", "mysql://x"),
+        ]);
+        let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
+        assert_eq!(err.len(), 5, "{err:?}");
+        assert!(config(&[("FLEET_INSTANCE_CIDR", "10.96.0.0/24")]).is_err());
+    }
+
+    #[test]
+    fn origin_helpers() {
+        assert_eq!(origin_of("https://Dash.Example.com/app/").as_deref(), Some("https://dash.example.com"));
+        assert_eq!(normalize_origin("null"), None);
+        assert_eq!(normalize_origin("ftp://x"), None);
+    }
+}

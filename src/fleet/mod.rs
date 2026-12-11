@@ -1,0 +1,198 @@
+//! Fleet: the agent listener and its PKI, node lifecycle, desired-state
+//! fan-out, health and the scheduler (iteration 2, see
+//! `contract/fleet-protocol.md`).
+
+pub mod agent;
+pub mod health;
+pub mod hub;
+pub mod ipam;
+pub mod listener;
+pub mod model;
+pub mod pki;
+pub mod scheduler;
+pub mod tls;
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
+use sqlx::PgPool;
+use time::OffsetDateTime;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::cache::TtlCache;
+use crate::config::Config;
+use crate::crypto::{Aad, Keyring};
+use crate::domain::NodeStatus;
+use crate::error::{AppError, AppResult};
+use crate::ratelimit::Limiter;
+use crate::repo;
+use crate::state::AppState;
+use agent::PeerCache;
+use ipam::Ipam;
+use pki::FleetCa;
+use tls::ServerCertResolver;
+
+/// Node records are re-read at most this often per node and replica.
+pub const NODE_GATE_TTL: Duration = Duration::from_secs(5);
+/// How often the server certificate's remaining lifetime is checked.
+const CERT_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
+
+pub struct Fleet {
+    pub ca: FleetCa,
+    pub ipam: Ipam,
+    pub provider: Arc<CryptoProvider>,
+    pub resolver: Arc<ServerCertResolver>,
+    pub tls: Arc<ServerConfig>,
+    pub hub: hub::Hub,
+    /// Node status per id (mTLS gate), cached ≤ 5 s.
+    pub gate: TtlCache<Uuid, NodeStatus>,
+    pub join_limiter: Limiter<IpAddr>,
+    pub renew_limiter: Limiter<Uuid>,
+    pub report_limiter: Limiter<Uuid>,
+    peers: Mutex<Option<Arc<PeerCache>>>,
+    pub shutdown: watch::Sender<bool>,
+    pub scheduler_kick: Notify,
+}
+
+impl Fleet {
+    /// Loads the fleet CA (creating it on first boot, race-safe across
+    /// replicas) and issues this replica's server certificate.
+    pub async fn init(config: &Config, db: &PgPool, keyring: &Keyring) -> AppResult<Self> {
+        let ca = load_or_create_ca(db, keyring).await?;
+        let provider = tls::provider();
+        let server_cert = ca
+            .issue_server_cert(&config.fleet.public_hosts, OffsetDateTime::now_utc())
+            .map_err(|e| AppError::internal(format_args!("{e}")))?;
+        let resolver = Arc::new(ServerCertResolver::new(server_cert, &provider).map_err(AppError::internal)?);
+        let tls = tls::server_config(&ca, resolver.clone(), provider.clone()).map_err(AppError::internal)?;
+        let join_rate = config.fleet.join_rate_per_minute.max(1);
+        Ok(Self {
+            ipam: Ipam { overlay: config.fleet.overlay_cidr, instances: config.fleet.instance_cidr },
+            ca,
+            provider,
+            resolver,
+            tls,
+            hub: hub::Hub::default(),
+            gate: TtlCache::new(NODE_GATE_TTL, 100_000),
+            join_limiter: Limiter::new(join_rate, Duration::from_secs(60) / join_rate),
+            renew_limiter: Limiter::new(5, Duration::from_secs(60)),
+            report_limiter: Limiter::new(20, Duration::from_millis(500)),
+            peers: Mutex::new(None),
+            shutdown: watch::channel(false).0,
+            scheduler_kick: Notify::new(),
+        })
+    }
+
+    pub fn kick_scheduler(&self) {
+        self.scheduler_kick.notify_one();
+    }
+
+    /// Drops the cached gate entry (status changed here).
+    pub fn forget_node(&self, node_id: Uuid) {
+        self.gate.remove(&node_id);
+    }
+
+    pub fn peer_cache(&self) -> Option<Arc<PeerCache>> {
+        match self.peers.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn set_peer_cache(&self, cache: Arc<PeerCache>) {
+        let mut guard = match self.peers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.as_ref().is_none_or(|current| current.version <= cache.version) {
+            *guard = Some(cache);
+        }
+    }
+
+    /// Ends held long-polls (`204`) so connections can drain.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    pub fn prune(&self) {
+        self.gate.purge_expired();
+        self.join_limiter.prune();
+        self.renew_limiter.prune();
+        self.report_limiter.prune();
+    }
+
+    /// `paas-node join …` as shown once to the operator.
+    pub fn join_command(&self, public_url: &str, token: &str) -> String {
+        format!("paas-node join --server {public_url} --token {token} --ca-pin {}", self.ca.pin)
+    }
+}
+
+async fn load_or_create_ca(db: &PgPool, keyring: &Keyring) -> AppResult<FleetCa> {
+    if repo::fleet::load_ca(db).await?.is_none() {
+        let fresh = FleetCa::generate().map_err(|e| AppError::internal(format_args!("{e}")))?;
+        let sealed = keyring.seal(&fresh.key_pkcs8, Aad::FleetCaKey { ca_id: fresh.ca.id })?;
+        let created = repo::fleet::insert_ca(
+            db,
+            fresh.ca.id,
+            &fresh.ca.cert_pem,
+            &sealed.key_id,
+            &sealed.blob,
+            &fresh.ca.pin,
+            fresh.ca.not_after,
+        )
+        .await?;
+        if created {
+            tracing::info!(pin = %fresh.ca.pin, "created the fleet CA");
+        }
+    }
+    let row = repo::fleet::load_ca(db).await?.ok_or_else(|| AppError::internal("fleet CA vanished"))?;
+    let key = keyring.open(&row.key_key_id, &row.key_sealed, Aad::FleetCaKey { ca_id: row.id })?;
+    let ca = FleetCa::from_parts(row.id, &row.cert_pem, &key).map_err(|e| AppError::internal(format_args!("{e}")))?;
+    if ca.not_after < OffsetDateTime::now_utc() + time::Duration::days(365) {
+        tracing::warn!(not_after = %ca.not_after, "the fleet CA expires within a year");
+    }
+    Ok(ca)
+}
+
+/// Re-issues the server certificate once 2/3 of its lifetime has passed.
+pub fn rotate_server_cert_if_due(state: &AppState) -> AppResult<bool> {
+    let fleet = &state.fleet;
+    let now = OffsetDateTime::now_utc();
+    let remaining = fleet.resolver.not_after() - now;
+    if remaining > pki::SERVER_CERT_LIFETIME / 3 {
+        return Ok(false);
+    }
+    let cert = fleet
+        .ca
+        .issue_server_cert(&state.config.fleet.public_hosts, now)
+        .map_err(|e| AppError::internal(format_args!("{e}")))?;
+    fleet.resolver.replace(cert, &fleet.provider).map_err(AppError::internal)?;
+    tracing::info!("rotated the agent listener's server certificate");
+    Ok(true)
+}
+
+async fn rotate_server_cert(state: AppState) {
+    let mut ticker = tokio::time::interval(CERT_CHECK_INTERVAL);
+    loop {
+        ticker.tick().await;
+        if let Err(err) = rotate_server_cert_if_due(&state) {
+            tracing::error!(error = %err, "server certificate rotation failed");
+        }
+    }
+}
+
+/// Starts the fleet's background tasks (LISTEN fan-out, scheduler, health,
+/// certificate rotation). The caller aborts them on shutdown.
+pub fn spawn_background(state: &AppState) -> Vec<JoinHandle<()>> {
+    vec![
+        tokio::spawn(hub::run_listener(state.clone())),
+        tokio::spawn(scheduler::run(state.clone())),
+        tokio::spawn(health::run(state.clone())),
+        tokio::spawn(rotate_server_cert(state.clone())),
+    ]
+}

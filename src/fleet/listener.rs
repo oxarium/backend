@@ -1,0 +1,273 @@
+//! The agent listener: TLS 1.3 (rustls, client certificates from the fleet
+//! CA), HTTP/1.1 only, 1 MiB bodies, 75 s request timeout (long-polls wait
+//! up to 60 s), problem+json errors. Separate from the public API: no
+//! cookies, no CORS, no `X-Forwarded-For` (agents connect directly).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::http::request::Parts;
+use axum::middleware::from_fn_with_state;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use http::header::CONTENT_TYPE;
+use http::{HeaderValue, StatusCode};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::timeout::TimeoutLayer;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::fleet::agent::{self, AgentConn, Desired};
+use crate::fleet::model::{JoinRequest, RenewRequest, Report};
+use crate::fleet::pki;
+use crate::http::extract::{ApiJson, PeerAddr};
+use crate::http::middleware;
+use crate::state::AppState;
+
+pub const BODY_LIMIT: usize = 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle keep-alive connections close after this (hyper starts the header
+/// timer when a connection goes idle). Shorter than the 10 s report interval
+/// on purpose: a node then holds one connection (its long-poll) instead of
+/// two, which halves per-node memory (~20 KB per idle TLS connection) for one
+/// TLS 1.3 handshake per report (~0.3 ms CPU).
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEADERS: usize = 64;
+const MAX_BUF_SIZE: usize = 64 * 1024;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An authenticated node (mTLS, see [`agent::authenticate`]).
+pub struct NodeCaller(pub Uuid);
+
+fn agent_conn(parts: &Parts) -> AppResult<AgentConn> {
+    parts.extensions.get::<AgentConn>().copied().ok_or_else(AppError::client_certificate_required)
+}
+
+impl FromRequestParts<AppState> for NodeCaller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let conn = agent_conn(parts)?;
+        agent::authenticate(state, &conn, time::Duration::ZERO).await.map(NodeCaller)
+    }
+}
+
+/// Like [`NodeCaller`], but an expired certificate within the renewal grace
+/// is accepted (only for `POST /agent/v1/certificate`).
+pub struct RenewingNode(pub Uuid);
+
+impl FromRequestParts<AppState> for RenewingNode {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let conn = agent_conn(parts)?;
+        agent::authenticate(state, &conn, agent::RENEWAL_GRACE).await.map(RenewingNode)
+    }
+}
+
+async fn join(
+    State(state): State<AppState>,
+    parts: axum::extract::Extension<AgentConn>,
+    ApiJson(req): ApiJson<JoinRequest>,
+) -> AppResult<Response> {
+    let created = agent::join(&state, parts.0.peer.ip(), req).await?;
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+async fn renew(
+    State(state): State<AppState>,
+    RenewingNode(node_id): RenewingNode,
+    ApiJson(req): ApiJson<RenewRequest>,
+) -> AppResult<Response> {
+    Ok(Json(agent::renew(&state, node_id, req).await?).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DesiredQuery {
+    since: Option<String>,
+    wait: Option<String>,
+}
+
+async fn desired(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    Query(query): Query<DesiredQuery>,
+) -> AppResult<Response> {
+    let mut v = crate::validation::Validator::new();
+    let since = match query.since.as_deref() {
+        None | Some("") => 0,
+        Some(raw) => raw.parse::<u64>().ok().and_then(|n| i64::try_from(n).ok()).unwrap_or_else(|| {
+            v.error("since", "invalid_format");
+            0
+        }),
+    };
+    let wait = match query.wait.as_deref() {
+        None | Some("") => agent::DEFAULT_WAIT,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if n <= agent::MAX_WAIT => n,
+            _ => {
+                v.error("wait", "invalid_value");
+                0
+            }
+        },
+    };
+    v.finish()?;
+    match agent::desired(&state, node_id, since, Duration::from_secs(wait)).await? {
+        Desired::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
+        Desired::State(body) => {
+            let mut response = Response::new(axum::body::Body::from(body));
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok(response)
+        }
+    }
+}
+
+async fn report(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    ApiJson(report): ApiJson<Report>,
+) -> AppResult<Response> {
+    Ok(Json(agent::report(&state, node_id, report).await?).into_response())
+}
+
+/// The `/agent/v1` router with its middleware stack.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/agent/v1/join", post(join))
+        .route("/agent/v1/certificate", post(renew))
+        .route("/agent/v1/desired", get(desired))
+        .route("/agent/v1/report", post(report))
+        .fallback(|| async { AppError::not_found().into_response() })
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))
+        .layer(CatchPanicLayer::new())
+        .layer(from_fn_with_state(state.clone(), middleware::envelope))
+        .with_state(state)
+}
+
+/// Descriptors kept back from agents for the API, the database pool and the
+/// rest of the process, so a crowd of agents cannot lock operators out.
+const RESERVED_FILES: u64 = 256;
+
+/// `AGENT_MAX_CONNECTIONS`, lowered to fit the open-files limit.
+fn connection_cap(configured: usize, open_files: Option<u64>) -> usize {
+    let Some(limit) = open_files else { return configured };
+    let fit = usize::try_from(limit.saturating_sub(RESERVED_FILES)).unwrap_or(usize::MAX).max(16);
+    if fit < configured {
+        tracing::warn!(
+            configured,
+            effective = fit,
+            open_files = limit,
+            "AGENT_MAX_CONNECTIONS lowered to fit the open-files limit; raise `ulimit -n` for more agents"
+        );
+        return fit;
+    }
+    configured
+}
+
+/// Accepts agent connections until `shutdown` resolves, then drains.
+pub async fn serve(listener: TcpListener, state: AppState, shutdown: impl std::future::Future<Output = ()>) {
+    let app = router(state.clone());
+    let acceptor = TlsAcceptor::from(state.fleet.tls.clone());
+    let slots =
+        Arc::new(Semaphore::new(connection_cap(state.config.fleet.max_connections, crate::server::open_files_limit())));
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_headers(MAX_HEADERS)
+        .max_buf_size(MAX_BUF_SIZE)
+        .keep_alive(true);
+    let builder = Arc::new(builder);
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "agent listener: accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    tracing::warn!("agent listener: connection limit reached");
+                    continue;
+                };
+                if let Err(err) = stream.set_nodelay(true) {
+                    tracing::debug!(error = %err, "set_nodelay failed");
+                }
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                let builder = builder.clone();
+                let watcher = graceful.watcher();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => tls,
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, peer = %peer, "agent TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    let identity = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|chain| chain.first())
+                        .and_then(|cert| pki::node_identity(cert));
+                    let conn = AgentConn { peer, identity };
+                    let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
+                        req.extensions_mut().insert(conn);
+                        req.extensions_mut().insert(PeerAddr(peer));
+                        app.clone().oneshot(req)
+                    });
+                    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(service));
+                    if let Err(err) = watcher.watch(connection).await {
+                        tracing::debug!(error = %err, "agent connection closed with error");
+                    }
+                });
+            }
+            () = &mut shutdown => break,
+        }
+    }
+
+    drop(listener);
+    // Held long-polls answer 204 right away.
+    state.fleet.begin_shutdown();
+    tokio::select! {
+        () = graceful.shutdown() => {}
+        () = tokio::time::sleep(DRAIN_TIMEOUT) => tracing::warn!("agent listener: drain timeout elapsed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_connections_fit_the_open_files_limit() {
+        assert_eq!(connection_cap(10_000, None), 10_000);
+        assert_eq!(connection_cap(10_000, Some(524_288)), 10_000);
+        assert_eq!(connection_cap(10_000, Some(1024)), 768);
+        assert_eq!(connection_cap(10_000, Some(100)), 16);
+    }
+}

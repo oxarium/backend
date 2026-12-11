@@ -1,0 +1,114 @@
+//! PaaS control plane API.
+//!
+//! Layering: `http` (extract, call a service, shape the response) →
+//! `service` (business rules, transactions, audit) → `repo` (SQL only).
+//! Authorization decisions live in `policy`; errors in `error`.
+
+pub mod cache;
+pub mod config;
+pub mod crypto;
+pub mod domain;
+pub mod error;
+pub mod fleet;
+pub mod http;
+pub mod jobs;
+pub mod models;
+pub mod netutil;
+pub mod password;
+pub mod policy;
+pub mod principal;
+pub mod ratelimit;
+pub mod repo;
+pub mod server;
+pub mod service;
+pub mod state;
+pub mod telemetry;
+pub mod totp;
+pub mod validation;
+
+use std::time::Duration;
+
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+use crate::config::Config;
+
+/// Schema migrations, embedded at compile time and applied at startup.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Opens the connection pool, retrying for up to `wait` while the database
+/// comes up.
+pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Error> {
+    connect_url(&config.database_url, config.db_max_connections, wait).await
+}
+
+async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<PgPool, sqlx::Error> {
+    let options: PgConnectOptions = url.parse()?;
+    let options = options.application_name("paas-backend");
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let attempt = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .min_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .idle_timeout(Duration::from_secs(600))
+            .connect_with(options.clone())
+            .await;
+        match attempt {
+            Ok(pool) => return Ok(pool),
+            Err(err) if tokio::time::Instant::now() < deadline => {
+                tracing::warn!(error = %err, "database not reachable yet, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Applies migrations and the runtime role's grants.
+///
+/// With `MIGRATION_DATABASE_URL` the schema owner runs the migrations and
+/// then grants the `DATABASE_URL` role DML only (no DDL, no
+/// `UPDATE`/`DELETE`/`TRUNCATE` on the audit log). Without it, `DATABASE_URL`
+/// does both and a warning is logged: the API then holds owner rights.
+pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> Result<(), String> {
+    match config.migration_database_url.as_deref() {
+        Some(url) => {
+            let owner = connect_url(url, 2, wait).await.map_err(|e| format!("migration database: {e}"))?;
+            MIGRATOR.run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
+            let (owner_role,): (String,) =
+                sqlx::query_as("SELECT current_user::text").fetch_one(&owner).await.map_err(|e| e.to_string())?;
+            let (runtime_role,): (String,) =
+                sqlx::query_as("SELECT current_user::text").fetch_one(db).await.map_err(|e| e.to_string())?;
+            if owner_role == runtime_role {
+                tracing::warn!(
+                    role = %runtime_role,
+                    "MIGRATION_DATABASE_URL and DATABASE_URL use the same role: the API keeps schema-owner rights"
+                );
+            } else {
+                sqlx::query("SELECT paas_grant_runtime($1::name)")
+                    .bind(&runtime_role)
+                    .execute(&owner)
+                    .await
+                    .map_err(|e| format!("granting the runtime role: {e}"))?;
+                tracing::info!(owner = %owner_role, runtime = %runtime_role, "database roles: grants applied");
+            }
+            owner.close().await;
+        }
+        None => {
+            tracing::warn!(
+                "MIGRATION_DATABASE_URL is not set: the API runs migrations and serves with the same database \
+                 role (schema-owner rights, audit log mutable by that role); set a separate runtime role in production"
+            );
+            MIGRATOR.run(db).await.map_err(|e| format!("migrations: {e}"))?;
+        }
+    }
+    let (superuser,): (bool,) = sqlx::query_as("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+        .fetch_one(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    if superuser {
+        tracing::warn!("DATABASE_URL connects as a superuser: database-level protections do not apply");
+    }
+    Ok(())
+}

@@ -1,0 +1,37 @@
+//! Periodic maintenance: expires approvals (with audit events), deletes dead
+//! sessions and MFA tickets, and trims in-memory caches and rate limiters.
+
+use std::time::Duration;
+
+use crate::repo;
+use crate::state::AppState;
+
+const INTERVAL: Duration = Duration::from_secs(60);
+
+pub async fn run_once(state: &AppState) {
+    match repo::approvals::expire_due(&state.db, None).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "expired pending approvals"),
+        Err(err) => tracing::warn!(error = %err, "approval expiry sweep failed"),
+    }
+    if let Err(err) = repo::sessions::purge_expired(&state.db).await {
+        tracing::warn!(error = %err, "session purge failed");
+    }
+    if let Err(err) = repo::mfa::purge_expired_tickets(&state.db).await {
+        tracing::warn!(error = %err, "mfa ticket purge failed");
+    }
+    state.limits.prune();
+    state.sessions.purge_expired();
+    state.tokens.purge_expired();
+    state.fleet.prune();
+}
+
+/// Runs maintenance forever; the caller aborts the task on shutdown.
+pub async fn run(state: AppState) {
+    let mut ticker = tokio::time::interval(INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        run_once(&state).await;
+    }
+}

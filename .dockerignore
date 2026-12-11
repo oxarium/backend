@@ -1,0 +1,6 @@
+# Only sources, manifests and migrations go into the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!migrations/

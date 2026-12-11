@@ -1,0 +1,59 @@
+//! Node health from report age (healthy < 30 s, suspect < 2 min, down
+//! after). Transitions into and out of `down` are audited (instance level,
+//! actor `system`); `suspect` flapping is only logged, so a noisy network
+//! cannot flood the audit log. Every replica runs this; the conditional
+//! UPDATE makes each transition visible to exactly one of them.
+
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::domain::NodeHealth;
+use crate::error::AppResult;
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::state::AppState;
+
+const INTERVAL: Duration = Duration::from_secs(5);
+
+pub async fn run_once(state: &AppState) -> AppResult<usize> {
+    let changes = repo::fleet::refresh_health(&state.db).await?;
+    let mut reschedule = false;
+    let audit = AuditCtx::system();
+    let mut tx = state.db.begin().await?;
+    for change in &changes {
+        tracing::info!(node_id = %change.id, hostname = %change.hostname, from = %change.old, to = %change.new,
+            "node health changed");
+        if change.new == NodeHealth::Down || change.old == NodeHealth::Down {
+            reschedule = true;
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(None, "node.health_changed")
+                    .resource(Resource::new("node", change.id, &change.hostname))
+                    .meta(json!({ "from": change.old, "to": change.new })),
+            )
+            .await?;
+        }
+    }
+    if reschedule {
+        repo::fleet::notify_scheduler(&mut tx).await?;
+    }
+    tx.commit().await?;
+    if reschedule {
+        state.fleet.kick_scheduler();
+    }
+    Ok(changes.len())
+}
+
+/// Runs forever; the caller aborts the task on shutdown.
+pub async fn run(state: AppState) {
+    let mut ticker = tokio::time::interval(INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        if let Err(err) = run_once(&state).await {
+            tracing::warn!(error = %err, "node health sweep failed");
+        }
+    }
+}

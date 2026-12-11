@@ -1,0 +1,304 @@
+//! Central authorization policy.
+//!
+//! Every handler resolves an [`Access`] for the workspace that owns the
+//! resource and then calls [`Access::require`] / [`Access::require_in_project`]
+//! with an [`Action`]. The single [`rule`] table encodes the contract's role
+//! matrix, token scopes and project restriction; nothing else in the code base
+//! makes authorization decisions.
+//!
+//! Visibility comes first: a workspace the caller does not belong to (or a
+//! project outside a restricted token) yields `404 not_found`, never `403`, so
+//! the existence of foreign resources is not revealed. Only when the resource
+//! is visible does an insufficient role or missing scope yield `403 forbidden`.
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::domain::{Role, Scope, ScopeSet};
+use crate::error::{AppError, AppResult};
+use crate::principal::Principal;
+use crate::repo;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    WorkspaceRead,
+    WorkspaceRename,
+    WorkspaceDelete,
+    WorkspaceSummaryRead,
+    MembersRead,
+    /// Change roles / remove members below owner; read and manage invitations.
+    MembersManage,
+    /// Grant or revoke the owner role (including inviting owners).
+    OwnersManage,
+    ProjectsList,
+    ProjectCreate,
+    ProjectRead,
+    ProjectUpdate,
+    ProjectDelete,
+    EnvironmentRead,
+    EnvironmentWrite,
+    VariableRead,
+    VariableWrite,
+    TokensManage,
+    ApprovalsRead,
+    ApprovalDecide,
+    AuditRead,
+}
+
+/// What API tokens may do for an action.
+#[derive(Clone, Copy, Debug)]
+enum TokenRule {
+    /// Humans only.
+    Denied,
+    /// Any token of the workspace.
+    Any,
+    /// Tokens carrying this scope (after intersecting with the creator's role).
+    Scope(Scope),
+}
+
+/// How a project-restricted token relates to an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Concerns the whole workspace: forbidden for project-restricted tokens.
+    Workspace,
+    /// A listing that is filtered down to the token's project.
+    Listing,
+    /// Targets one project's resources: checked with `require_in_project`.
+    Project,
+}
+
+struct Rule {
+    min_role: Role,
+    token: TokenRule,
+    reach: Reach,
+}
+
+const fn r(min_role: Role, token: TokenRule, reach: Reach) -> Rule {
+    Rule { min_role, token, reach }
+}
+
+/// The role matrix (contract README "Roles") plus token scopes.
+fn rule(action: Action) -> Rule {
+    use Action::*;
+    use Reach::*;
+    use Role::*;
+    use TokenRule::{Any, Denied};
+    match action {
+        WorkspaceRead => r(Viewer, Any, Listing),
+        WorkspaceRename => r(Owner, Denied, Workspace),
+        WorkspaceDelete => r(Owner, Denied, Workspace),
+        WorkspaceSummaryRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Workspace),
+        MembersRead => r(Viewer, TokenRule::Scope(Scope::MembersRead), Workspace),
+        MembersManage => r(Admin, Denied, Workspace),
+        OwnersManage => r(Owner, Denied, Workspace),
+        ProjectsList => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Listing),
+        ProjectCreate => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Workspace),
+        ProjectRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Project),
+        ProjectUpdate => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
+        // Destructive and not covered by approvals in iteration 1: humans only.
+        ProjectDelete => r(Admin, Denied, Project),
+        EnvironmentRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Project),
+        EnvironmentWrite => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
+        VariableRead => r(Viewer, TokenRule::Scope(Scope::VariablesRead), Project),
+        VariableWrite => r(Developer, TokenRule::Scope(Scope::VariablesWrite), Project),
+        TokensManage => r(Admin, Denied, Workspace),
+        ApprovalsRead => r(Admin, TokenRule::Scope(Scope::ApprovalsRead), Listing),
+        ApprovalDecide => r(Admin, Denied, Project),
+        AuditRead => r(Admin, TokenRule::Scope(Scope::AuditRead), Listing),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Grant {
+    Account { account_id: Uuid },
+    Token { scopes: ScopeSet, creator_role: Role, project_id: Option<Uuid> },
+}
+
+/// A caller's resolved access to one workspace.
+#[derive(Clone, Debug)]
+pub struct Access {
+    pub workspace_id: Uuid,
+    /// The caller's role as reported to clients (for tokens: what the scopes map to).
+    pub role: Role,
+    grant: Grant,
+}
+
+impl Access {
+    pub fn for_account(workspace_id: Uuid, account_id: Uuid, role: Role) -> Self {
+        Self { workspace_id, role, grant: Grant::Account { account_id } }
+    }
+
+    pub fn for_token(workspace_id: Uuid, scopes: ScopeSet, creator_role: Role, project_id: Option<Uuid>) -> Self {
+        Self { workspace_id, role: scopes.implied_role(), grant: Grant::Token { scopes, creator_role, project_id } }
+    }
+
+    pub fn account_id(&self) -> Option<Uuid> {
+        match self.grant {
+            Grant::Account { account_id } => Some(account_id),
+            Grant::Token { .. } => None,
+        }
+    }
+
+    pub fn is_token(&self) -> bool {
+        matches!(self.grant, Grant::Token { .. })
+    }
+
+    /// Project a restricted token is pinned to; listings must filter by it.
+    pub fn project_filter(&self) -> Option<Uuid> {
+        match self.grant {
+            Grant::Token { project_id, .. } => project_id,
+            Grant::Account { .. } => None,
+        }
+    }
+
+    /// Checks a workspace-level action (`403 forbidden` when not allowed).
+    pub fn require(&self, action: Action) -> AppResult<()> {
+        let rule = rule(action);
+        match &self.grant {
+            Grant::Account { .. } => {
+                if self.role.at_least(rule.min_role) {
+                    Ok(())
+                } else {
+                    Err(AppError::forbidden())
+                }
+            }
+            Grant::Token { scopes, creator_role, project_id } => {
+                let scope_ok = match rule.token {
+                    TokenRule::Denied => false,
+                    TokenRule::Any => true,
+                    TokenRule::Scope(scope) => scopes.contains(scope) && creator_role.at_least(rule.min_role),
+                };
+                let reach_ok = project_id.is_none() || rule.reach != Reach::Workspace;
+                if scope_ok && reach_ok { Ok(()) } else { Err(AppError::forbidden()) }
+            }
+        }
+    }
+
+    /// Checks an action on a resource of `project_id`: `404` if a restricted
+    /// token cannot see that project, then the same checks as [`Self::require`].
+    pub fn require_in_project(&self, action: Action, project_id: Uuid) -> AppResult<()> {
+        self.ensure_project_visible(project_id)?;
+        self.require(action)
+    }
+
+    pub fn ensure_project_visible(&self, project_id: Uuid) -> AppResult<()> {
+        match self.project_filter() {
+            Some(pinned) if pinned != project_id => Err(AppError::not_found()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Resolves the caller's access to `workspace_id`, or `404` if the workspace
+/// does not exist or is not visible to the caller.
+pub async fn workspace_access(db: &PgPool, principal: &Principal, workspace_id: Uuid) -> AppResult<Access> {
+    match principal {
+        Principal::Account(account) => {
+            let role = repo::members::role_of(db, workspace_id, account.account_id).await?;
+            role.map(|role| Access::for_account(workspace_id, account.account_id, role)).ok_or_else(AppError::not_found)
+        }
+        Principal::Token(token) => {
+            if token.workspace_id == workspace_id {
+                Ok(Access::for_token(workspace_id, token.scopes, token.creator_role, token.project_id))
+            } else {
+                Err(AppError::not_found())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use Action::*;
+
+    fn ok(access: &Access, action: Action) -> bool {
+        access.require(action).is_ok()
+    }
+
+    #[test]
+    fn human_role_matrix() {
+        let ws = Uuid::now_v7();
+        let viewer = Access::for_account(ws, Uuid::now_v7(), Role::Viewer);
+        let dev = Access::for_account(ws, Uuid::now_v7(), Role::Developer);
+        let admin = Access::for_account(ws, Uuid::now_v7(), Role::Admin);
+        let owner = Access::for_account(ws, Uuid::now_v7(), Role::Owner);
+
+        // Read workspace, projects, environments, variable keys, members: everyone.
+        for a in
+            [WorkspaceRead, WorkspaceSummaryRead, ProjectsList, ProjectRead, EnvironmentRead, VariableRead, MembersRead]
+        {
+            assert!(ok(&viewer, a) && ok(&dev, a) && ok(&admin, a) && ok(&owner, a), "{a:?}");
+        }
+        // Create/update projects, environments, variables: developer+.
+        for a in [ProjectCreate, ProjectUpdate, EnvironmentWrite, VariableWrite] {
+            assert!(!ok(&viewer, a) && ok(&dev, a) && ok(&admin, a) && ok(&owner, a), "{a:?}");
+        }
+        // Delete projects; invitations, members, tokens, approvals, audit: admin+.
+        for a in [ProjectDelete, MembersManage, TokensManage, ApprovalsRead, ApprovalDecide, AuditRead] {
+            assert!(!ok(&viewer, a) && !ok(&dev, a) && ok(&admin, a) && ok(&owner, a), "{a:?}");
+        }
+        // Rename/delete workspace, grant or revoke owner: owner only.
+        for a in [WorkspaceRename, WorkspaceDelete, OwnersManage] {
+            assert!(!ok(&viewer, a) && !ok(&dev, a) && !ok(&admin, a) && ok(&owner, a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn token_scopes_and_creator_role() {
+        let ws = Uuid::now_v7();
+        let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
+        for a in [
+            WorkspaceRead,
+            WorkspaceSummaryRead,
+            ProjectsList,
+            ProjectCreate,
+            ProjectRead,
+            ProjectUpdate,
+            EnvironmentRead,
+            EnvironmentWrite,
+            VariableRead,
+            VariableWrite,
+            ApprovalsRead,
+            AuditRead,
+            MembersRead,
+        ] {
+            assert!(ok(&all, a), "{a:?}");
+        }
+        // Humans-only actions stay forbidden whatever the scopes.
+        for a in
+            [WorkspaceRename, WorkspaceDelete, MembersManage, OwnersManage, ProjectDelete, TokensManage, ApprovalDecide]
+        {
+            assert_eq!(all.require(a).err().map(|e| e.code()), Some(ErrorCode::Forbidden), "{a:?}");
+        }
+        let read_only = Access::for_token(ws, [Scope::ProjectsRead].into_iter().collect(), Role::Admin, None);
+        assert!(ok(&read_only, ProjectRead));
+        assert!(!ok(&read_only, ProjectUpdate));
+        assert!(!ok(&read_only, VariableRead));
+        // A token whose creator was demoted loses what the new role cannot do.
+        let demoted =
+            Access::for_token(ws, ScopeSet::all().intersect(Role::Viewer.grantable_scopes()), Role::Viewer, None);
+        assert!(ok(&demoted, VariableRead));
+        assert!(!ok(&demoted, VariableWrite));
+        assert!(!ok(&demoted, AuditRead));
+    }
+
+    #[test]
+    fn project_restriction() {
+        let ws = Uuid::now_v7();
+        let pinned = Uuid::now_v7();
+        let token = Access::for_token(ws, ScopeSet::all(), Role::Admin, Some(pinned));
+        assert!(token.require_in_project(VariableWrite, pinned).is_ok());
+        assert_eq!(
+            token.require_in_project(VariableRead, Uuid::now_v7()).err().map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+        assert!(!ok(&token, ProjectCreate));
+        assert!(!ok(&token, WorkspaceSummaryRead));
+        assert!(ok(&token, ProjectsList));
+        assert_eq!(token.project_filter(), Some(pinned));
+        let human = Access::for_account(ws, Uuid::now_v7(), Role::Viewer);
+        assert!(human.require_in_project(ProjectRead, Uuid::now_v7()).is_ok());
+    }
+}

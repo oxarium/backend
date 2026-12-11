@@ -1,0 +1,23 @@
+//! Repositories: every SQL statement of the application lives here, as
+//! static strings with bound parameters (no string-built SQL).
+//!
+//! Functions taking `impl PgExecutor` run a single statement and accept a pool
+//! or a transaction; functions taking `&mut PgConnection` run several and are
+//! meant to be called inside the caller's transaction.
+
+pub mod accounts;
+pub mod approvals;
+pub mod audit;
+pub mod environments;
+pub mod fleet;
+pub mod invitations;
+pub mod members;
+pub mod mfa;
+pub mod operators;
+pub mod projects;
+pub mod sessions;
+pub mod setup;
+pub mod tokens;
+pub mod variables;
+pub mod workloads;
+pub mod workspaces;

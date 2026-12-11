@@ -1,0 +1,318 @@
+//! The single error type of the API and its RFC 9457 problem+json rendering.
+//!
+//! Handlers and services return `AppError`; `IntoResponse` attaches a
+//! [`Problem`] to the response extensions and the `finalize` middleware
+//! serialises it together with the request id. Anything that produces an
+//! error response without a `Problem` (router 405, body limits, timeouts,
+//! panics) is normalised by the same middleware, so every error the API emits
+//! has the contract's shape.
+
+use std::fmt;
+
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    BadRequest,
+    ValidationFailed,
+    Unauthenticated,
+    InvalidCredentials,
+    MfaInvalid,
+    SessionExpired,
+    CsrfRejected,
+    Forbidden,
+    NotFound,
+    Conflict,
+    AlreadySetUp,
+    SetupTokenInvalid,
+    NameTaken,
+    EmailTaken,
+    SignInRequired,
+    LastOwner,
+    ConfirmationMismatch,
+    ProductionProtected,
+    ApprovalNotPending,
+    MfaSetupRequired,
+    LastOperator,
+    NodeNotDrained,
+    // Agent listener (fleet-protocol.md).
+    JoinTokenInvalid,
+    ClientCertificateRequired,
+    CertificateExpired,
+    NodeRevoked,
+    RateLimited,
+    PayloadTooLarge,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::ValidationFailed => "validation_failed",
+            Self::Unauthenticated => "unauthenticated",
+            Self::InvalidCredentials => "invalid_credentials",
+            Self::MfaInvalid => "mfa_invalid",
+            Self::SessionExpired => "session_expired",
+            Self::CsrfRejected => "csrf_rejected",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::AlreadySetUp => "already_set_up",
+            Self::SetupTokenInvalid => "setup_token_invalid",
+            Self::NameTaken => "name_taken",
+            Self::EmailTaken => "email_taken",
+            Self::SignInRequired => "sign_in_required",
+            Self::LastOwner => "last_owner",
+            Self::ConfirmationMismatch => "confirmation_mismatch",
+            Self::ProductionProtected => "production_protected",
+            Self::ApprovalNotPending => "approval_not_pending",
+            Self::MfaSetupRequired => "mfa_setup_required",
+            Self::LastOperator => "last_operator",
+            Self::NodeNotDrained => "node_not_drained",
+            Self::JoinTokenInvalid => "join_token_invalid",
+            Self::ClientCertificateRequired => "client_certificate_required",
+            Self::CertificateExpired => "certificate_expired",
+            Self::NodeRevoked => "node_revoked",
+            Self::RateLimited => "rate_limited",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Code used when only an HTTP status is known (e.g. a router 405).
+    pub fn for_status(status: StatusCode) -> Self {
+        match status.as_u16() {
+            401 => Self::Unauthenticated,
+            403 => Self::Forbidden,
+            404 => Self::NotFound,
+            409 => Self::Conflict,
+            413 => Self::PayloadTooLarge,
+            422 => Self::ValidationFailed,
+            429 => Self::RateLimited,
+            400..=499 => Self::BadRequest,
+            _ => Self::Internal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: String,
+    pub code: &'static str,
+}
+
+impl FieldError {
+    pub fn new(field: impl Into<String>, code: &'static str) -> Self {
+        Self { field: field.into(), code }
+    }
+}
+
+/// Problem details carried in response extensions until `finalize` renders them.
+#[derive(Clone, Debug)]
+pub struct Problem {
+    pub status: StatusCode,
+    pub code: ErrorCode,
+    pub detail: Option<String>,
+    pub errors: Vec<FieldError>,
+}
+
+#[derive(Serialize)]
+struct ProblemBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'a str,
+    status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
+    code: &'static str,
+    #[serde(skip_serializing_if = "<[FieldError]>::is_empty")]
+    errors: &'a [FieldError],
+    request_id: &'a str,
+}
+
+impl Problem {
+    pub fn from_status(status: StatusCode) -> Self {
+        Self { status, code: ErrorCode::for_status(status), detail: None, errors: Vec::new() }
+    }
+
+    pub fn to_json(&self, request_id: &str) -> Vec<u8> {
+        let body = ProblemBody {
+            kind: "about:blank",
+            title: self.status.canonical_reason().unwrap_or("Error"),
+            status: self.status.as_u16(),
+            detail: self.detail.as_deref(),
+            code: self.code.as_str(),
+            errors: &self.errors,
+            request_id,
+        };
+        // Serialising plain strings and integers cannot fail; fall back to a
+        // minimal body rather than panicking.
+        serde_json::to_vec(&body).unwrap_or_else(|_| br#"{"type":"about:blank","code":"internal"}"#.to_vec())
+    }
+}
+
+#[derive(Debug)]
+pub struct AppError {
+    problem: Problem,
+    retry_after: Option<u64>,
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+impl AppError {
+    pub fn new(status: StatusCode, code: ErrorCode, detail: impl Into<String>) -> Self {
+        Self { problem: Problem { status, code, detail: Some(detail.into()), errors: Vec::new() }, retry_after: None }
+    }
+
+    fn bare(status: StatusCode, code: ErrorCode) -> Self {
+        Self { problem: Problem { status, code, detail: None, errors: Vec::new() }, retry_after: None }
+    }
+
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, detail)
+    }
+
+    pub fn validation(errors: Vec<FieldError>) -> Self {
+        let mut err =
+            Self::new(StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::ValidationFailed, "One or more fields are invalid.");
+        err.problem.errors = errors;
+        err
+    }
+
+    pub fn field(field: impl Into<String>, code: &'static str) -> Self {
+        Self::validation(vec![FieldError::new(field, code)])
+    }
+
+    pub fn unauthenticated() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::Unauthenticated, "Authentication is required.")
+    }
+
+    pub fn session_expired() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::SessionExpired, "The session is invalid or has expired.")
+    }
+
+    pub fn invalid_credentials() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::InvalidCredentials, "Invalid email or password.")
+    }
+
+    pub fn mfa_invalid() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::MfaInvalid, "The verification code is invalid.")
+    }
+
+    pub fn forbidden() -> Self {
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::Forbidden, "You are not allowed to perform this action.")
+    }
+
+    pub fn csrf_rejected() -> Self {
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::CsrfRejected, "Cross-site request rejected.")
+    }
+
+    pub fn mfa_setup_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::MfaSetupRequired,
+            "Turn on two-step verification for your account before making changes.",
+        )
+    }
+
+    pub fn join_token_invalid() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::JoinTokenInvalid, "The join token is invalid or has expired.")
+    }
+
+    pub fn client_certificate_required() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::ClientCertificateRequired,
+            "A client certificate issued by the fleet CA is required.",
+        )
+    }
+
+    pub fn certificate_expired() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::CertificateExpired, "The client certificate has expired.")
+    }
+
+    pub fn node_revoked() -> Self {
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::NodeRevoked, "This node has been removed from the fleet.")
+    }
+
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, "The resource does not exist.")
+    }
+
+    pub fn conflict(code: ErrorCode, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, detail)
+    }
+
+    pub fn unprocessable(code: ErrorCode, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, detail)
+    }
+
+    pub fn rate_limited(retry_after_secs: u64) -> Self {
+        let mut err =
+            Self::new(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited, "Too many attempts, try again later.");
+        err.retry_after = Some(retry_after_secs.max(1));
+        err
+    }
+
+    pub fn payload_too_large() -> Self {
+        Self::bare(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge)
+    }
+
+    pub fn unsupported_media_type() -> Self {
+        Self::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, ErrorCode::BadRequest, "Expected Content-Type: application/json.")
+    }
+
+    /// Logs the cause and returns an opaque 500 (no internals leak to clients).
+    pub fn internal(cause: impl fmt::Display) -> Self {
+        tracing::error!(error = %cause, "internal error");
+        Self::bare(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal)
+    }
+
+    pub fn code(&self) -> ErrorCode {
+        self.problem.code
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.problem.status
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.problem.status.as_u16(), self.problem.code.as_str())?;
+        if let Some(detail) = &self.problem.detail {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<sqlx::Error> for AppError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::internal(format_args!("database: {err}"))
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let mut response = self.problem.status.into_response();
+        if let Some(secs) = self.retry_after
+            && let Ok(value) = http::HeaderValue::from_str(&secs.to_string())
+        {
+            response.headers_mut().insert(http::header::RETRY_AFTER, value);
+        }
+        response.extensions_mut().insert(self.problem);
+        response
+    }
+}
+
+/// Unique-violation helper: returns the violated constraint name.
+pub fn unique_violation(err: &sqlx::Error) -> Option<&str> {
+    match err {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => db.constraint(),
+        _ => None,
+    }
+}

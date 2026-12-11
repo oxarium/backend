@@ -1,0 +1,123 @@
+//! Shared application state.
+
+use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use sqlx::PgPool;
+use time::OffsetDateTime;
+
+use crate::cache::TtlCache;
+use crate::config::Config;
+use crate::crypto::{Keyring, new_opaque_token};
+use crate::error::AppResult;
+use crate::fleet::Fleet;
+use crate::password::PasswordService;
+use crate::principal::{AccountPrincipal, TokenPrincipal};
+use crate::ratelimit::RateLimits;
+use crate::repo;
+
+/// How long authentication lookups are cached on this instance.
+pub const AUTH_CACHE_TTL: Duration = Duration::from_secs(5);
+const AUTH_CACHE_CAPACITY: usize = 10_000;
+
+#[derive(Clone, Debug)]
+pub struct CachedSession {
+    pub principal: AccountPrincipal,
+    pub last_seen_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+}
+
+/// First-run setup gate.
+pub struct SetupGate {
+    done: AtomicBool,
+    token: Option<String>,
+}
+
+impl SetupGate {
+    /// Reads the setup state; while no account exists, uses `SETUP_TOKEN` or
+    /// generates a one-time token and logs it once.
+    pub async fn initialize(db: &PgPool, configured: Option<&str>) -> AppResult<Self> {
+        let done = repo::setup::is_done(db).await?;
+        let token = match (done, configured) {
+            (true, _) => None,
+            (false, Some(token)) => {
+                tracing::warn!("first-run setup required: use the SETUP_TOKEN from the environment");
+                Some(token.to_owned())
+            }
+            (false, None) => {
+                let token = new_opaque_token()?;
+                tracing::warn!(
+                    setup_token = %token,
+                    "first-run setup required: enter this one-time setup token in the dashboard"
+                );
+                Some(token)
+            }
+        };
+        Ok(Self { done: AtomicBool::new(done), token })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    pub fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
+pub struct AppInner {
+    pub db: PgPool,
+    pub config: Config,
+    pub csrf_origins: Vec<String>,
+    pub keyring: Keyring,
+    pub passwords: PasswordService,
+    pub limits: RateLimits,
+    pub sessions: TtlCache<[u8; 32], CachedSession>,
+    pub tokens: TtlCache<[u8; 32], TokenPrincipal>,
+    pub setup: SetupGate,
+    pub fleet: Fleet,
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<AppInner>);
+
+impl Deref for AppState {
+    type Target = AppInner;
+    fn deref(&self) -> &AppInner {
+        &self.0
+    }
+}
+
+impl AppInner {
+    /// Drops this instance's cached sessions of an account (its name, role
+    /// set or TOTP state changed; other replicas catch up within 5 s).
+    pub fn forget_account_sessions(&self, account_id: uuid::Uuid) {
+        self.sessions.remove_where(|s| s.principal.account_id == account_id);
+    }
+}
+
+impl AppState {
+    pub async fn new(config: Config, db: PgPool, passwords: PasswordService) -> AppResult<Self> {
+        let setup = SetupGate::initialize(&db, config.setup_token.as_deref()).await?;
+        let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
+        let fleet = Fleet::init(&config, &db, &keyring).await?;
+        Ok(Self(Arc::new(AppInner {
+            db,
+            csrf_origins: config.csrf_origins(),
+            config,
+            keyring,
+            passwords,
+            limits: RateLimits::new(),
+            sessions: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
+            tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
+            setup,
+            fleet,
+        })))
+    }
+}

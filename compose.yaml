@@ -1,0 +1,114 @@
+# Local stack: Postgres 18 + the API.  Run `scripts/dev-env.sh` (creates .env
+# with random secrets, then `docker compose up -d --build`).
+# Host ports: API 127.0.0.1:8480, agent listener (TLS) 127.0.0.1:8490,
+# Postgres 127.0.0.1:5480.
+#
+# Database roles: `paas` is the bootstrap superuser (tests, maintenance only);
+# `db-roles` (re)creates `paas_owner` (owns the schema, runs migrations) and
+# `paas_app` (the API's DML-only runtime role) before the API starts.
+name: paas
+
+services:
+  postgres:
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    environment:
+      POSTGRES_DB: paas
+      POSTGRES_USER: paas
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing - run scripts/dev-env.sh}"
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:5480:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paas -d paas"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    shm_size: 128m
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 512M
+    restart: unless-stopped
+
+  db-roles:
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: paas
+      PGDATABASE: paas
+      PGPASSWORD: "${POSTGRES_PASSWORD}"
+      OWNER_PASSWORD: "${POSTGRES_OWNER_PASSWORD:?POSTGRES_OWNER_PASSWORD missing - run scripts/dev-env.sh}"
+      APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD missing - run scripts/dev-env.sh}"
+    command:
+      - sh
+      - -c
+      - psql -q -v ON_ERROR_STOP=1 -v owner_password="$$OWNER_PASSWORD" -v app_password="$$APP_PASSWORD" -f /db-roles.sql
+    volumes:
+      - ./scripts/db-roles.sql:/db-roles.sql:ro
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  backend:
+    build:
+      context: .
+    image: paas-backend:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
+    environment:
+      # Runtime role: DML only. Migrations run as the schema owner.
+      DATABASE_URL: postgres://paas_app:${POSTGRES_APP_PASSWORD}@postgres:5432/paas
+      MIGRATION_DATABASE_URL: postgres://paas_owner:${POSTGRES_OWNER_PASSWORD}@postgres:5432/paas
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-20}
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:?ENCRYPTION_KEY missing - run scripts/dev-env.sh}"
+      ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
+      BIND_ADDR: 0.0.0.0:8080
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5180,http://127.0.0.1:5180}
+      PUBLIC_DASHBOARD_URL: ${PUBLIC_DASHBOARD_URL:-http://localhost:5180}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      ACCESS_LOG: ${ACCESS_LOG:-true}
+      REQUIRE_MFA: ${REQUIRE_MFA:-true}
+      # Fleet: nodes connect here (mutual TLS). The server certificate covers
+      # every AGENT_PUBLIC_HOSTS name; AGENT_PUBLIC_URL goes into join commands.
+      AGENT_BIND_ADDR: 0.0.0.0:8443
+      AGENT_PUBLIC_HOSTS: ${AGENT_PUBLIC_HOSTS:-paas-backend-1,backend,localhost,127.0.0.1}
+      AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL:-https://localhost:8490}
+    ports:
+      - "127.0.0.1:8480:8080"
+      - "127.0.0.1:8490:8443"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/paas-backend", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 256M
+          pids: 256
+    restart: unless-stopped
+
+volumes:
+  pgdata:

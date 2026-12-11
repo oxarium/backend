@@ -1,0 +1,32 @@
+//! Thin HTTP handlers: extract, call one service function, shape the response.
+
+pub mod admin;
+pub mod approvals;
+pub mod auth;
+pub mod me;
+pub mod projects;
+pub mod system;
+pub mod workspaces;
+
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::validation::{PageRequest, Validator};
+
+/// Path ids that are not UUIDs cannot name an existing resource.
+pub fn path_id(raw: &str) -> AppResult<Uuid> {
+    Uuid::try_parse(raw).map_err(|_| AppError::not_found())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PageQuery {
+    pub limit: Option<String>,
+    pub cursor: Option<String>,
+}
+
+impl PageQuery {
+    pub fn parse(&self, v: &mut Validator) -> PageRequest {
+        PageRequest::parse(v, self.limit.as_deref(), self.cursor.as_deref())
+    }
+}

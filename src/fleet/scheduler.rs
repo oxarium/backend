@@ -1,0 +1,719 @@
+//! Scheduler for system workloads: a deterministic, pure [`plan`] over the
+//! current fleet state, and [`run_pass`], which loads that state, applies the
+//! plan and wakes the affected nodes, all in one transaction under a
+//! transaction-scoped advisory lock (one writer at a time across replicas).
+//!
+//! Rules (fleet-protocol.md, "Scheduler"):
+//! - eligible nodes are `ready` + `healthy`, in the workload's pool; `system`
+//!   nodes accept every pool (preferred last);
+//! - fit: placed memory ≤ capacity × the node pool's overcommit factor, CPU
+//!   ≤ capacity (retiring instances still count);
+//! - spread: fewest replicas of the workload first, then most free memory,
+//!   then node id;
+//! - instances on `down` or removed nodes are deleted and re-placed;
+//! - draining nodes and spec changes move instances make-before-break: the
+//!   old instance is kept (retiring) until its replacement reports `running`
+//!   at its generation, or for at most 60 s; spec changes roll one instance
+//!   per workload at a time;
+//! - when fewer than `replicas` can be placed, the workload gets an
+//!   `unschedulable_reason` (what could be placed stays placed).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{NodeHealth, NodeStatus, Pool};
+use crate::error::AppResult;
+use crate::repo;
+use crate::state::AppState;
+
+/// Longest wait for a replacement before the old instance goes anyway.
+pub const MOVE_TIMEOUT: time::Duration = time::Duration::seconds(60);
+/// Periodic pass (also catches move timeouts and operation deadlines).
+const PERIOD: Duration = Duration::from_secs(5);
+/// Peer-set changes reach every node's desired state at most this often.
+const PEERS_DEBOUNCE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug)]
+pub struct SchedNode {
+    pub id: Uuid,
+    pub pool: Pool,
+    pub status: NodeStatus,
+    pub health: NodeHealth,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+}
+
+impl SchedNode {
+    fn alive(&self) -> bool {
+        self.status != NodeStatus::Removed && self.health != NodeHealth::Down
+    }
+
+    /// The node's pool runs workloads of `pool` (`system` runs every kind).
+    fn serves(&self, pool: Pool) -> bool {
+        self.pool == pool || self.pool == Pool::System
+    }
+
+    fn accepts(&self, pool: Pool) -> bool {
+        self.status == NodeStatus::Ready && self.health == NodeHealth::Healthy && self.serves(pool)
+    }
+
+    fn memory_limit(&self) -> i64 {
+        // Capacities are far below 2^53: the float round trip is exact enough.
+        (self.memory_bytes as f64 * self.pool.memory_overcommit()) as i64
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SchedWorkload {
+    pub id: Uuid,
+    pub name: String,
+    pub pool: Pool,
+    pub replicas: u32,
+    pub generation: i64,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub unschedulable_reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SchedInstance {
+    pub id: Uuid,
+    pub workload_id: Uuid,
+    pub node_id: Uuid,
+    pub generation: i64,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    /// Reported `running` at its current generation.
+    pub running: bool,
+    pub replaced_by: Option<Uuid>,
+    pub retiring_since: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewInstance {
+    pub id: Uuid,
+    pub workload_id: Uuid,
+    pub node_id: Uuid,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub creates: Vec<NewInstance>,
+    pub deletes: Vec<Uuid>,
+    /// `(old, replacement)`: the old instance retires once the replacement runs.
+    pub retire: Vec<(Uuid, Uuid)>,
+    pub unretire: Vec<Uuid>,
+    /// Instances moved to their workload's generation in place (no room
+    /// for a replacement elsewhere; the agent replaces them locally).
+    pub upgrades: Vec<Uuid>,
+    /// Workloads whose `unschedulable_reason` changes.
+    pub reasons: Vec<(Uuid, Option<String>)>,
+    /// Nodes whose desired state changes (sorted).
+    pub touched_nodes: Vec<Uuid>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.creates.is_empty()
+            && self.deletes.is_empty()
+            && self.retire.is_empty()
+            && self.unretire.is_empty()
+            && self.upgrades.is_empty()
+            && self.reasons.is_empty()
+    }
+}
+
+struct Fleet<'a> {
+    nodes: BTreeMap<Uuid, &'a SchedNode>,
+    /// (cpu, memory) placed per node.
+    used: HashMap<Uuid, (i64, i64)>,
+    /// Active replicas per (workload, node).
+    replicas: HashMap<(Uuid, Uuid), u32>,
+}
+
+/// Why a replica could not be placed: the contract's
+/// `SystemWorkload.status.unschedulable_reason` codes, most specific first.
+/// (`not_enough_nodes_to_spread` never applies: spread is a preference, so
+/// replicas share nodes once every eligible node has one.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoPlacement {
+    /// No node (other than removed) serves the pool.
+    NoNodesInPool,
+    /// Nodes exist, but none is ready and healthy.
+    NoReadyNodes,
+    InsufficientMemory,
+    InsufficientCpu,
+}
+
+impl NoPlacement {
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoNodesInPool => "no_nodes_in_pool",
+            Self::NoReadyNodes => "no_ready_nodes",
+            Self::InsufficientMemory => "insufficient_memory",
+            Self::InsufficientCpu => "insufficient_cpu",
+        }
+    }
+}
+
+impl Fleet<'_> {
+    fn add(&mut self, node: Uuid, cpu: i64, memory: i64) {
+        let entry = self.used.entry(node).or_insert((0, 0));
+        entry.0 += cpu;
+        entry.1 += memory;
+    }
+
+    fn remove(&mut self, node: Uuid, cpu: i64, memory: i64) {
+        let entry = self.used.entry(node).or_insert((0, 0));
+        entry.0 -= cpu;
+        entry.1 -= memory;
+    }
+
+    fn count(&self, workload: Uuid, node: Uuid) -> u32 {
+        self.replicas.get(&(workload, node)).copied().unwrap_or(0)
+    }
+
+    fn adjust(&mut self, workload: Uuid, node: Uuid, delta: i32) {
+        let entry = self.replicas.entry((workload, node)).or_insert(0);
+        *entry = entry.saturating_add_signed(delta);
+    }
+
+    /// Picks a node for one more replica of `w`.
+    fn place(&self, w: &SchedWorkload, exclude: Option<Uuid>) -> Result<Uuid, NoPlacement> {
+        let (mut in_pool, mut eligible) = (false, false);
+        let (mut short_on_cpu_only, mut short_on_memory) = (false, false);
+        let mut best: Option<((u8, u32, i64, Uuid), Uuid)> = None;
+        for node in self.nodes.values() {
+            in_pool |= node.serves(w.pool);
+            if !node.accepts(w.pool) || Some(node.id) == exclude {
+                continue;
+            }
+            eligible = true;
+            let (cpu, memory) = self.used.get(&node.id).copied().unwrap_or((0, 0));
+            let cpu_fits = cpu + w.cpu_millis <= node.cpu_millis;
+            let memory_fits = memory + w.memory_bytes <= node.memory_limit();
+            if !cpu_fits || !memory_fits {
+                short_on_memory |= !memory_fits;
+                short_on_cpu_only |= memory_fits;
+                continue;
+            }
+            let free_memory = node.memory_limit() - memory - w.memory_bytes;
+            let key = (u8::from(node.pool != w.pool), self.count(w.id, node.id), -free_memory, node.id);
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, node.id));
+            }
+        }
+        match best {
+            Some((_, node)) => Ok(node),
+            None if eligible && short_on_cpu_only && !short_on_memory => Err(NoPlacement::InsufficientCpu),
+            None if eligible => Err(NoPlacement::InsufficientMemory),
+            None if in_pool => Err(NoPlacement::NoReadyNodes),
+            None => Err(NoPlacement::NoNodesInPool),
+        }
+    }
+}
+
+/// Computes what to change. Deterministic for a given input and id source.
+pub fn plan(
+    nodes: &[SchedNode],
+    workloads: &[SchedWorkload],
+    instances: &[SchedInstance],
+    now: OffsetDateTime,
+    new_id: &mut dyn FnMut() -> Uuid,
+) -> Plan {
+    let mut out = Plan::default();
+    let mut touched: BTreeSet<Uuid> = BTreeSet::new();
+    let mut fleet =
+        Fleet { nodes: nodes.iter().map(|n| (n.id, n)).collect(), used: HashMap::new(), replicas: HashMap::new() };
+    let known_workloads: HashSet<Uuid> = workloads.iter().map(|w| w.id).collect();
+
+    // Instances on down / removed nodes are gone: delete them (re-placed below).
+    let mut live: Vec<&SchedInstance> = Vec::new();
+    for inst in instances {
+        let alive = fleet.nodes.get(&inst.node_id).is_some_and(|n| n.alive());
+        if alive && known_workloads.contains(&inst.workload_id) {
+            live.push(inst);
+        } else {
+            out.deletes.push(inst.id);
+            touched.insert(inst.node_id);
+        }
+    }
+    for inst in &live {
+        fleet.add(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+    }
+    let live_ids: HashSet<Uuid> = live.iter().map(|i| i.id).collect();
+
+    let mut sorted: Vec<&SchedWorkload> = workloads.iter().collect();
+    sorted.sort_by_key(|w| w.id);
+    for w in sorted {
+        let mine: Vec<&SchedInstance> = live.iter().copied().filter(|i| i.workload_id == w.id).collect();
+        let mut deleted: HashSet<Uuid> = HashSet::new();
+        let mut delete = |fleet: &mut Fleet<'_>, out: &mut Plan, inst: &SchedInstance, deleted: &mut HashSet<Uuid>| {
+            if deleted.insert(inst.id) {
+                out.deletes.push(inst.id);
+                touched.insert(inst.node_id);
+                fleet.remove(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+            }
+        };
+
+        // Retiring instances: finish or cancel the move.
+        let mut active: Vec<&SchedInstance> = Vec::new();
+        let mut in_flight = 0u32;
+        for inst in &mine {
+            match inst.replaced_by {
+                None => active.push(inst),
+                Some(replacement) => {
+                    let successor = mine.iter().find(|i| i.id == replacement);
+                    let expired = inst.retiring_since.is_none_or(|since| now - since >= MOVE_TIMEOUT);
+                    match successor {
+                        _ if w.replicas == 0 => delete(&mut fleet, &mut out, inst, &mut deleted),
+                        None if !live_ids.contains(&replacement) => {
+                            out.unretire.push(inst.id);
+                            active.push(inst);
+                        }
+                        Some(next) if next.running => delete(&mut fleet, &mut out, inst, &mut deleted),
+                        _ if expired => delete(&mut fleet, &mut out, inst, &mut deleted),
+                        _ => in_flight += 1,
+                    }
+                }
+            }
+        }
+        for inst in &active {
+            fleet.adjust(w.id, inst.node_id, 1);
+        }
+
+        // Scale down: drop extras (draining nodes first, then not running,
+        // then the most crowded node, then the newest).
+        let wanted = usize::try_from(w.replicas).unwrap_or(usize::MAX);
+        if active.len() > wanted {
+            let mut ranked = active.clone();
+            ranked.sort_by_key(|i| {
+                let draining = fleet.nodes.get(&i.node_id).is_some_and(|n| n.status == NodeStatus::Draining);
+                (!draining, i.running, std::cmp::Reverse(fleet.count(w.id, i.node_id)), std::cmp::Reverse(i.id))
+            });
+            for inst in ranked.into_iter().take(active.len() - wanted) {
+                fleet.adjust(w.id, inst.node_id, -1);
+                delete(&mut fleet, &mut out, inst, &mut deleted);
+            }
+            active.retain(|i| !deleted.contains(&i.id));
+        }
+
+        let mut failure: Option<NoPlacement> = None;
+        let mut create = |fleet: &mut Fleet<'_>, out: &mut Plan, node: Uuid| -> Uuid {
+            let id = new_id();
+            out.creates.push(NewInstance { id, workload_id: w.id, node_id: node });
+            touched.insert(node);
+            fleet.add(node, w.cpu_millis, w.memory_bytes);
+            fleet.adjust(w.id, node, 1);
+            id
+        };
+
+        // Drain: move instances off draining nodes, make-before-break.
+        let mut count = active.len();
+        for inst in active.clone() {
+            let draining = fleet.nodes.get(&inst.node_id).is_some_and(|n| n.status == NodeStatus::Draining);
+            if !draining {
+                continue;
+            }
+            match fleet.place(w, Some(inst.node_id)) {
+                Ok(node) => {
+                    let id = create(&mut fleet, &mut out, node);
+                    out.retire.push((inst.id, id));
+                    fleet.adjust(w.id, inst.node_id, -1);
+                    in_flight += 1;
+                }
+                Err(why) => failure = Some(why),
+            }
+        }
+
+        // Scale up.
+        while count < wanted {
+            match fleet.place(w, None) {
+                Ok(node) => {
+                    create(&mut fleet, &mut out, node);
+                    count += 1;
+                }
+                Err(why) => {
+                    failure = Some(why);
+                    break;
+                }
+            }
+        }
+
+        // Rolling update: one outdated instance at a time.
+        if in_flight == 0 {
+            let mut outdated: Vec<&&SchedInstance> = active
+                .iter()
+                .filter(|i| i.generation < w.generation && !out.retire.iter().any(|(old, _)| *old == i.id))
+                .collect();
+            outdated.sort_by_key(|i| (i.running, i.id));
+            if let Some(old) = outdated.first() {
+                match fleet.place(w, None) {
+                    Ok(node) => {
+                        let id = create(&mut fleet, &mut out, node);
+                        out.retire.push((old.id, id));
+                        fleet.adjust(w.id, old.node_id, -1);
+                    }
+                    Err(_) => {
+                        // No room for a second copy: replace in place.
+                        out.upgrades.push(old.id);
+                        touched.insert(old.node_id);
+                        fleet.add(old.node_id, w.cpu_millis - old.cpu_millis, w.memory_bytes - old.memory_bytes);
+                    }
+                }
+            }
+        }
+
+        // Missing replicas, or replacements a drain could not place.
+        let reason = if count < wanted {
+            Some(failure.unwrap_or(NoPlacement::InsufficientMemory).code().to_owned())
+        } else {
+            failure.map(|why| why.code().to_owned())
+        };
+        if reason != w.unschedulable_reason {
+            out.reasons.push((w.id, reason));
+        }
+    }
+
+    out.touched_nodes = touched.into_iter().collect();
+    out
+}
+
+/// Result of one scheduler pass.
+#[derive(Debug, Default)]
+pub struct PassOutcome {
+    /// Another replica held the lock; nothing was done.
+    pub skipped: bool,
+    pub plan: Plan,
+    /// Generation bumps that were published.
+    pub bumped: usize,
+    /// The peer set changed but propagation was debounced.
+    pub peers_pending: bool,
+}
+
+/// One pass: plan + apply, operation deadlines, peer-set propagation.
+pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<PassOutcome> {
+    let mut tx = state.db.begin().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(repo::fleet::SCHEDULER_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !locked {
+        return Ok(PassOutcome { skipped: true, ..PassOutcome::default() });
+    }
+    let nodes = repo::workloads::load_sched_nodes(&mut tx).await?;
+    let workloads = repo::workloads::load_sched_workloads(&mut tx).await?;
+    let instances = repo::workloads::load_sched_instances(&mut tx).await?;
+    let plan = plan(&nodes, &workloads, &instances, OffsetDateTime::now_utc(), &mut Uuid::now_v7);
+    let mut touched: BTreeSet<Uuid> = repo::workloads::apply_plan(&mut tx, &plan).await?.into_iter().collect();
+    touched.extend(repo::workloads::expire_operations(&mut tx).await?);
+
+    let mut peers_pending = false;
+    let pending: bool =
+        sqlx::query_scalar("SELECT peers_version <> peers_applied FROM fleet_state").fetch_one(&mut *tx).await?;
+    if pending {
+        if propagate_peers {
+            sqlx::query("UPDATE fleet_state SET peers_applied = peers_version").execute(&mut *tx).await?;
+            sqlx::query("UPDATE nodes SET generation = generation + 1, updated_at = now() WHERE status <> 'removed'")
+                .execute(&mut *tx)
+                .await?;
+            repo::fleet::notify_everyone(&mut tx).await?;
+            // Everyone was bumped already.
+            touched.clear();
+        } else {
+            peers_pending = true;
+        }
+    }
+    let touched: Vec<Uuid> = touched.into_iter().collect();
+    let bumped = repo::fleet::bump_generations(&mut tx, &touched, false).await?;
+    tx.commit().await?;
+    state.fleet.hub.publish_all(&bumped);
+    if pending && propagate_peers {
+        crate::fleet::hub::resync(state).await;
+    }
+    if !plan.is_empty() {
+        tracing::info!(
+            created = plan.creates.len(),
+            deleted = plan.deletes.len(),
+            moving = plan.retire.len(),
+            upgraded = plan.upgrades.len(),
+            "scheduler applied changes"
+        );
+    }
+    Ok(PassOutcome { skipped: false, plan, bumped: bumped.len(), peers_pending })
+}
+
+/// Scheduler loop: a pass on every kick (NOTIFY `paas_sched`, local
+/// changes) and every 5 s. Runs until aborted.
+pub async fn run(state: AppState) {
+    let mut last_peers = Instant::now().checked_sub(PEERS_DEBOUNCE).unwrap_or_else(Instant::now);
+    loop {
+        tokio::select! {
+            () = state.fleet.scheduler_kick.notified() => {}
+            () = tokio::time::sleep(PERIOD) => {}
+        }
+        // Coalesce bursts of kicks.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let propagate = last_peers.elapsed() >= PEERS_DEBOUNCE;
+        match run_pass(&state, propagate).await {
+            Ok(outcome) if outcome.skipped => {
+                // Another replica is mid-pass; look again shortly.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                state.fleet.kick_scheduler();
+            }
+            Ok(outcome) => {
+                if propagate {
+                    last_peers = Instant::now();
+                }
+                if outcome.peers_pending {
+                    let state = state.clone();
+                    let wait = PEERS_DEBOUNCE.saturating_sub(last_peers.elapsed());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        state.fleet.kick_scheduler();
+                    });
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "scheduler pass failed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: i64 = 1024 * 1024 * 1024;
+
+    fn ids() -> impl FnMut() -> Uuid {
+        let mut n = 0u128;
+        move || {
+            n += 1;
+            Uuid::from_u128(0xffff_0000 + n)
+        }
+    }
+
+    fn node(n: u128, pool: Pool, cpu: i64, memory: i64) -> SchedNode {
+        SchedNode {
+            id: Uuid::from_u128(n),
+            pool,
+            status: NodeStatus::Ready,
+            health: NodeHealth::Healthy,
+            cpu_millis: cpu,
+            memory_bytes: memory,
+        }
+    }
+
+    fn workload(n: u128, pool: Pool, replicas: u32, memory: i64) -> SchedWorkload {
+        SchedWorkload {
+            id: Uuid::from_u128(0x1000 + n),
+            name: format!("w{n}"),
+            pool,
+            replicas,
+            generation: 1,
+            cpu_millis: 100,
+            memory_bytes: memory,
+            unschedulable_reason: None,
+        }
+    }
+
+    fn instance(id: Uuid, w: &SchedWorkload, node: &SchedNode, running: bool) -> SchedInstance {
+        SchedInstance {
+            id,
+            workload_id: w.id,
+            node_id: node.id,
+            generation: w.generation,
+            cpu_millis: w.cpu_millis,
+            memory_bytes: w.memory_bytes,
+            running,
+            replaced_by: None,
+            retiring_since: None,
+        }
+    }
+
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+    }
+
+    /// Applies a plan to the inputs (what the database would hold next).
+    fn apply(instances: &[SchedInstance], workloads: &[SchedWorkload], plan: &Plan) -> Vec<SchedInstance> {
+        let mut next: Vec<SchedInstance> =
+            instances.iter().filter(|i| !plan.deletes.contains(&i.id)).cloned().collect();
+        for i in &mut next {
+            if plan.unretire.contains(&i.id) {
+                i.replaced_by = None;
+                i.retiring_since = None;
+            }
+            if let Some((_, new)) = plan.retire.iter().find(|(old, _)| *old == i.id) {
+                i.replaced_by = Some(*new);
+                i.retiring_since = Some(now());
+            }
+        }
+        for c in &plan.creates {
+            let Some(w) = workloads.iter().find(|w| w.id == c.workload_id) else { continue };
+            next.push(SchedInstance {
+                id: c.id,
+                workload_id: w.id,
+                node_id: c.node_id,
+                generation: w.generation,
+                cpu_millis: w.cpu_millis,
+                memory_bytes: w.memory_bytes,
+                running: false,
+                replaced_by: None,
+                retiring_since: None,
+            });
+        }
+        next
+    }
+
+    #[test]
+    fn spreads_and_is_deterministic() {
+        let nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 3, GIB)];
+        let a = plan(&nodes, &w, &[], now(), &mut ids());
+        let b = plan(&nodes, &w, &[], now(), &mut ids());
+        assert_eq!(a, b);
+        assert_eq!(a.creates.len(), 3);
+        let on = |n: u128| a.creates.iter().filter(|c| c.node_id == Uuid::from_u128(n)).count();
+        assert_eq!((on(1), on(2)), (2, 1));
+        assert_eq!(a.touched_nodes, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
+        // Stable afterwards.
+        let next = apply(&[], &w, &a);
+        assert!(plan(&nodes, &w, &next, now(), &mut ids()).is_empty());
+    }
+
+    #[test]
+    fn eligibility_and_pools() {
+        let mut nodes = vec![
+            node(1, Pool::Compute, 4000, 8 * GIB),
+            node(2, Pool::Edge, 4000, 8 * GIB),
+            node(3, Pool::System, 4000, 8 * GIB),
+        ];
+        nodes[0].status = NodeStatus::Cordoned;
+        let w = vec![workload(1, Pool::Compute, 1, GIB)];
+        let p = plan(&nodes, &w, &[], now(), &mut ids());
+        // Cordoned compute node is skipped; the system node accepts any pool.
+        assert_eq!(p.creates.iter().map(|c| c.node_id).collect::<Vec<_>>(), vec![Uuid::from_u128(3)]);
+        nodes[2].health = NodeHealth::Suspect;
+        let p = plan(&nodes, &w, &[], now(), &mut ids());
+        assert!(p.creates.is_empty());
+        assert_eq!(p.reasons, vec![(w[0].id, Some("no_ready_nodes".into()))]);
+        let p = plan(&nodes[..2], &[workload(2, Pool::DbPaid, 1, GIB)], &[], now(), &mut ids());
+        assert_eq!(p.reasons[0].1.as_deref(), Some("no_nodes_in_pool"));
+    }
+
+    #[test]
+    fn memory_fit_and_overcommit() {
+        let nodes = vec![node(1, Pool::Compute, 64_000, 4 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 5, GIB)];
+        let p = plan(&nodes, &w, &[], now(), &mut ids());
+        assert_eq!(p.creates.len(), 4);
+        assert_eq!(p.reasons[0].1.as_deref(), Some("insufficient_memory"));
+        let mut cpu_bound = workload(2, Pool::Compute, 2, GIB);
+        cpu_bound.cpu_millis = 40_000;
+        let p = plan(&nodes, &[cpu_bound], &[], now(), &mut ids());
+        assert_eq!((p.creates.len(), p.reasons[0].1.as_deref()), (1, Some("insufficient_cpu")));
+
+        let db = vec![node(1, Pool::DbFree, 64_000, 4 * GIB)];
+        let w = vec![workload(1, Pool::DbFree, 20, GIB)];
+        let p = plan(&db, &w, &[], now(), &mut ids());
+        assert_eq!(p.creates.len(), 16, "db-free overcommits memory 4x");
+
+        let cpu = vec![node(1, Pool::Compute, 250, 64 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 3, GIB)];
+        assert_eq!(plan(&cpu, &w, &[], now(), &mut ids()).creates.len(), 2, "CPU is never overcommitted");
+    }
+
+    #[test]
+    fn down_node_reschedules() {
+        let mut nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 2, GIB)];
+        let current = vec![
+            instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true),
+            instance(Uuid::from_u128(0xa2), &w[0], &nodes[1], true),
+        ];
+        nodes[0].health = NodeHealth::Down;
+        let p = plan(&nodes, &w, &current, now(), &mut ids());
+        assert_eq!(p.deletes, vec![Uuid::from_u128(0xa1)]);
+        assert_eq!(p.creates.len(), 1);
+        assert_eq!(p.creates[0].node_id, Uuid::from_u128(2));
+        assert_eq!(p.touched_nodes, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
+    }
+
+    #[test]
+    fn drain_is_make_before_break() {
+        let mut nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 1, GIB)];
+        let old = instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true);
+        nodes[0].status = NodeStatus::Draining;
+        let p = plan(&nodes, &w, std::slice::from_ref(&old), now(), &mut ids());
+        assert!(p.deletes.is_empty());
+        assert_eq!(p.creates.len(), 1);
+        assert_eq!(p.retire, vec![(old.id, p.creates[0].id)]);
+        // Replacement not running yet: nothing changes.
+        let mut next = apply(std::slice::from_ref(&old), &w, &p);
+        assert!(plan(&nodes, &w, &next, now(), &mut ids()).is_empty());
+        // Replacement runs: the old one goes.
+        for i in &mut next {
+            if i.id != old.id {
+                i.running = true;
+            }
+        }
+        let p2 = plan(&nodes, &w, &next, now(), &mut ids());
+        assert_eq!(p2.deletes, vec![old.id]);
+        // Or after 60 s even if it never runs.
+        for i in &mut next {
+            i.running = false;
+        }
+        let later = now() + MOVE_TIMEOUT;
+        assert_eq!(plan(&nodes, &w, &next, later, &mut ids()).deletes, vec![old.id]);
+    }
+
+    #[test]
+    fn drain_without_room_keeps_instance_and_reports() {
+        let mut nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 1, GIB)];
+        let old = instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true);
+        nodes[0].status = NodeStatus::Draining;
+        let p = plan(&nodes, &w, &[old], now(), &mut ids());
+        assert!(p.deletes.is_empty() && p.creates.is_empty());
+        assert_eq!(p.reasons[0].1.as_deref(), Some("no_ready_nodes"));
+    }
+
+    #[test]
+    fn rolling_update_one_at_a_time() {
+        let nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];
+        let mut w = vec![workload(1, Pool::Compute, 2, GIB)];
+        let current = vec![
+            instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true),
+            instance(Uuid::from_u128(0xa2), &w[0], &nodes[1], true),
+        ];
+        w[0].generation = 2;
+        let p = plan(&nodes, &w, &current, now(), &mut ids());
+        assert_eq!(p.creates.len(), 1);
+        assert_eq!(p.retire.len(), 1);
+        let next = apply(&current, &w, &p);
+        // In flight: the second instance waits.
+        assert!(plan(&nodes, &w, &next, now(), &mut ids()).creates.is_empty());
+    }
+
+    #[test]
+    fn scale_down_prefers_not_running() {
+        let nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];
+        let mut w = vec![workload(1, Pool::Compute, 2, GIB)];
+        let current = vec![
+            instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true),
+            instance(Uuid::from_u128(0xa2), &w[0], &nodes[1], false),
+        ];
+        w[0].replicas = 1;
+        assert_eq!(plan(&nodes, &w, &current, now(), &mut ids()).deletes, vec![Uuid::from_u128(0xa2)]);
+        w[0].replicas = 0;
+        assert_eq!(plan(&nodes, &w, &current, now(), &mut ids()).deletes.len(), 2);
+    }
+}

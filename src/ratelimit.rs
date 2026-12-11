@@ -1,0 +1,100 @@
+//! Keyed GCRA rate limits for authentication-sensitive endpoints.
+
+use std::hash::Hash;
+use std::net::IpAddr;
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use governor::clock::{Clock, DefaultClock};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+
+pub struct Limiter<K: Hash + Eq + Clone> {
+    inner: DefaultKeyedRateLimiter<K>,
+    clock: DefaultClock,
+}
+
+impl<K: Hash + Eq + Clone> Limiter<K> {
+    /// `burst` immediate attempts, then one more every `period`.
+    pub fn new(burst: u32, period: Duration) -> Self {
+        let burst = NonZeroU32::new(burst.max(1)).unwrap_or(NonZeroU32::MIN);
+        let quota = Quota::with_period(period).unwrap_or_else(|| Quota::per_second(NonZeroU32::MIN));
+        Self { inner: RateLimiter::keyed(quota.allow_burst(burst)), clock: DefaultClock::default() }
+    }
+
+    pub fn check(&self, key: &K) -> AppResult<()> {
+        self.inner.check_key(key).map_err(|not_until| {
+            let wait = not_until.wait_time_from(self.clock.now());
+            AppError::rate_limited(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+        })
+    }
+
+    pub fn prune(&self) {
+        self.inner.retain_recent();
+        self.inner.shrink_to_fit();
+    }
+}
+
+/// Every limiter the API uses, in one place.
+pub struct RateLimits {
+    /// Login + MFA attempts per client IP.
+    pub login_ip: Limiter<IpAddr>,
+    /// Login attempts per (hashed, normalised) email.
+    pub login_email: Limiter<[u8; 32]>,
+    /// MFA code attempts per account (on top of the per-ticket attempt cap).
+    pub mfa_account: Limiter<Uuid>,
+    /// First-run setup attempts per IP.
+    pub setup_ip: Limiter<IpAddr>,
+    /// Invitation preview/accept per IP.
+    pub invitation_ip: Limiter<IpAddr>,
+    /// Password change, TOTP enable/disable per account.
+    pub sensitive_account: Limiter<Uuid>,
+}
+
+impl RateLimits {
+    pub fn new() -> Self {
+        Self {
+            login_ip: Limiter::new(20, Duration::from_secs(6)),
+            login_email: Limiter::new(5, Duration::from_secs(30)),
+            mfa_account: Limiter::new(5, Duration::from_secs(30)),
+            setup_ip: Limiter::new(10, Duration::from_secs(6)),
+            invitation_ip: Limiter::new(30, Duration::from_secs(2)),
+            sensitive_account: Limiter::new(5, Duration::from_secs(30)),
+        }
+    }
+
+    /// Drops state for keys that are back to full capacity (bounded memory).
+    pub fn prune(&self) {
+        self.login_ip.prune();
+        self.login_email.prune();
+        self.mfa_account.prune();
+        self.setup_ip.prune();
+        self.invitation_ip.prune();
+        self.sensitive_account.prune();
+    }
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_then_limited_with_retry_after() {
+        let limiter: Limiter<u8> = Limiter::new(3, Duration::from_secs(10));
+        for _ in 0..3 {
+            assert!(limiter.check(&1).is_ok());
+        }
+        let err = limiter.check(&1).err();
+        assert_eq!(err.map(|e| e.status().as_u16()), Some(429));
+        // Other keys are independent.
+        assert!(limiter.check(&2).is_ok());
+    }
+}

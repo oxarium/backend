@@ -1,0 +1,268 @@
+//! Response bodies, field-for-field as in `contract/openapi.yaml`.
+
+use serde::Serialize;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind, Role, ScopeSet};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Meta {
+    pub version: &'static str,
+    pub setup_required: bool,
+    pub features: &'static [&'static str],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Account {
+    pub id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub mfa_enabled: bool,
+    /// WS-04: TOTP must be turned on before this account may change anything.
+    pub mfa_required: bool,
+    /// Instance operator (manages servers).
+    pub operator: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Workspace {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub role: Role,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceSummary {
+    pub projects: i64,
+    pub members: i64,
+    pub pending_approvals: i64,
+    pub active_tokens: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MeResponse {
+    pub account: Account,
+    pub workspaces: Vec<Workspace>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SetupResponse {
+    pub account: Account,
+    pub workspace: Workspace,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginStatus {
+    Ok,
+    MfaRequired,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LoginResponse {
+    pub status: LoginStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mfa_ticket: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TotpEnrollment {
+    pub secret: String,
+    pub otpauth_uri: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RecoveryCodes {
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Session {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_at: OffsetDateTime,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Member {
+    pub account_id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub role: Role,
+    #[serde(with = "time::serde::rfc3339")]
+    pub joined_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Invitation {
+    pub id: Uuid,
+    pub email: String,
+    pub role: Role,
+    pub invited_by: Actor,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InvitationCreated {
+    #[serde(flatten)]
+    pub invitation: Invitation,
+    pub accept_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InvitationPreview {
+    pub workspace_name: String,
+    pub email: String,
+    pub role: Role,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    pub account_exists: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Project {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub slug: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Environment {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub name: String,
+    pub kind: EnvironmentKind,
+    pub variables_count: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// Variables never carry their value.
+#[derive(Clone, Debug, Serialize)]
+pub struct Variable {
+    pub key: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    pub updated_by: Actor,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiToken {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub scopes: ScopeSet,
+    pub project_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+    pub created_by: Actor,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiTokenCreated {
+    #[serde(flatten)]
+    pub token: ApiToken,
+    /// The secret, returned exactly once.
+    #[serde(rename = "token")]
+    pub secret: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApprovalResource {
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub environment_id: Uuid,
+    pub environment_name: String,
+    pub key: String,
+    pub replaces_existing: bool,
+}
+
+/// Approvals never carry the pending value.
+#[derive(Clone, Debug, Serialize)]
+pub struct Approval {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub status: ApprovalStatus,
+    pub action: ApprovalAction,
+    pub resource: ApprovalResource,
+    pub requested_by: Actor,
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    pub decided_by: Option<Actor>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub decided_at: Option<OffsetDateTime>,
+    pub note: Option<String>,
+    /// The requester's `X-Change-Reason`, if any.
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditResource {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: Option<String>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditEvent {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub occurred_at: OffsetDateTime,
+    pub actor: Actor,
+    pub action: String,
+    pub resource: Option<AuditResource>,
+    pub project_id: Option<Uuid>,
+    pub ip: Option<String>,
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DataList<T> {
+    pub data: Vec<T>,
+}
+
+/// An instance operator (`/v1/admin/operators`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Operator {
+    pub account_id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub mfa_enabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub granted_at: OffsetDateTime,
+}
+
+/// `GET /v1/auth/token`: the calling API token and its workspace.
+#[derive(Clone, Debug, Serialize)]
+pub struct TokenInfo {
+    pub token: ApiToken,
+    pub workspace: Workspace,
+}

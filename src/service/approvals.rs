@@ -1,0 +1,184 @@
+//! Approvals of token-requested production changes. Approve/reject lock the
+//! approval row, re-check that it is still pending and unexpired, and apply
+//! the change in the same transaction.
+
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::crypto::Aad;
+use crate::domain::{Actor, ApprovalAction, ApprovalStatus};
+use crate::error::{AppError, AppResult, ErrorCode};
+use crate::models::Approval;
+use crate::policy::{Access, Action, workspace_access};
+use crate::principal::Caller;
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::state::AppState;
+use crate::validation::{NOTE_MAX, Page, PageRequest};
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RejectRequest {
+    pub note: Option<String>,
+}
+
+pub async fn list(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    status: Option<ApprovalStatus>,
+    page: PageRequest,
+) -> AppResult<Page<Approval>> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::ApprovalsRead)?;
+    let rows = repo::approvals::list(
+        &state.db,
+        workspace_id,
+        access.project_filter(),
+        status,
+        page.before,
+        page.fetch_limit(),
+    )
+    .await?;
+    Ok(Page::from_rows(rows, page, |a| a.id))
+}
+
+async fn approval_access(state: &AppState, caller: &Caller, approval_id: Uuid) -> AppResult<(Approval, Access)> {
+    let approval = repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)?;
+    let access = workspace_access(&state.db, &caller.principal, approval.workspace_id).await?;
+    access.ensure_project_visible(approval.resource.project_id)?;
+    Ok((approval, access))
+}
+
+pub async fn get(state: &AppState, caller: &Caller, approval_id: Uuid) -> AppResult<Approval> {
+    let (approval, access) = approval_access(state, caller, approval_id).await?;
+    access.require_in_project(Action::ApprovalsRead, approval.resource.project_id)?;
+    Ok(approval)
+}
+
+fn not_pending() -> AppError {
+    AppError::conflict(ErrorCode::ApprovalNotPending, "This approval is no longer pending.")
+}
+
+/// Locks the approval and checks it can still be decided. An approval that
+/// expired but was not yet swept is expired here (with its audit event).
+async fn lock_pending(
+    state: &AppState,
+    approval_id: Uuid,
+) -> AppResult<(sqlx::Transaction<'static, sqlx::Postgres>, repo::approvals::Locked)> {
+    let mut tx = state.db.begin().await?;
+    let locked = repo::approvals::lock_for_decision(&mut tx, approval_id).await?.ok_or_else(AppError::not_found)?;
+    if locked.status != ApprovalStatus::Pending {
+        return Err(not_pending());
+    }
+    if locked.is_expired {
+        repo::approvals::expire_due(&mut *tx, Some(approval_id)).await?;
+        tx.commit().await?;
+        return Err(not_pending());
+    }
+    Ok((tx, locked))
+}
+
+pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> AppResult<Approval> {
+    let (approval, access) = approval_access(state, caller, approval_id).await?;
+    access.require_in_project(Action::ApprovalDecide, approval.resource.project_id)?;
+    let audit = AuditCtx::from_caller(caller);
+
+    let (mut tx, locked) = lock_pending(state, approval_id).await?;
+    let env = repo::environments::get_ref(&mut *tx, locked.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let requester =
+        Actor::from_columns(&locked.requested_by_type, locked.requested_by_id, locked.requested_by_name.clone());
+    let applied = match locked.action {
+        ApprovalAction::VariableSet => {
+            let (Some(key_id), Some(blob)) = (locked.value_key_id.as_deref(), locked.value_sealed.as_deref()) else {
+                return Err(AppError::internal("pending approval has no sealed value"));
+            };
+            let value = state.keyring.open(key_id, blob, Aad::ApprovalValue { approval_id })?;
+            let sealed = state.keyring.seal(&value, Aad::Variable { environment_id: env.id, key: &locked.key })?;
+            drop(value);
+            let (_, created) = repo::variables::upsert(&mut *tx, env.id, &locked.key, &sealed, &requester).await?;
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(Some(env.workspace_id), "variable.set")
+                    .resource(Resource { kind: "variable", id: None, name: &locked.key })
+                    .project(env.project_id)
+                    .meta(json!({
+                        "environment_id": env.id,
+                        "environment_name": env.name,
+                        "key": locked.key,
+                        "created": created,
+                        "approval_id": approval_id,
+                        "requested_by": requester,
+                    })),
+            )
+            .await?;
+            json!({ "created": created })
+        }
+        ApprovalAction::VariableDelete => {
+            let existed = repo::variables::delete(&mut *tx, env.id, &locked.key).await?;
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(Some(env.workspace_id), "variable.deleted")
+                    .resource(Resource { kind: "variable", id: None, name: &locked.key })
+                    .project(env.project_id)
+                    .meta(json!({
+                        "environment_id": env.id,
+                        "environment_name": env.name,
+                        "key": locked.key,
+                        "existed": existed,
+                        "approval_id": approval_id,
+                        "requested_by": requester,
+                    })),
+            )
+            .await?;
+            json!({ "existed": existed })
+        }
+    };
+    repo::approvals::decide(&mut *tx, approval_id, ApprovalStatus::Approved, &audit.actor, None).await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(locked.workspace_id), "approval.approved")
+            .resource(Resource::new("approval", approval_id, &locked.key))
+            .project(locked.project_id)
+            .meta(json!({
+                "approval_action": locked.action,
+                "environment_id": locked.environment_id,
+                "key": locked.key,
+                "result": applied,
+            })),
+    )
+    .await?;
+    tx.commit().await?;
+    repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
+}
+
+pub async fn reject(state: &AppState, caller: &Caller, approval_id: Uuid, req: RejectRequest) -> AppResult<Approval> {
+    let (approval, access) = approval_access(state, caller, approval_id).await?;
+    access.require_in_project(Action::ApprovalDecide, approval.resource.project_id)?;
+    let note = req.note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    if note.as_ref().is_some_and(|n| n.chars().count() > NOTE_MAX) {
+        return Err(AppError::field("note", "too_long"));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let (mut tx, locked) = lock_pending(state, approval_id).await?;
+    repo::approvals::decide(&mut *tx, approval_id, ApprovalStatus::Rejected, &audit.actor, note.as_deref()).await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(locked.workspace_id), "approval.rejected")
+            .resource(Resource::new("approval", approval_id, &locked.key))
+            .project(locked.project_id)
+            .meta(json!({
+                "approval_action": locked.action,
+                "environment_id": locked.environment_id,
+                "key": locked.key,
+                "has_note": note.is_some(),
+            })),
+    )
+    .await?;
+    tx.commit().await?;
+    repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
+}

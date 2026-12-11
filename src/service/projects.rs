@@ -1,0 +1,139 @@
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::domain::EnvironmentKind;
+use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
+use crate::models::Project;
+use crate::policy::{Access, Action, workspace_access};
+use crate::principal::Caller;
+use crate::repo::{self, audit::Resource, projects::ProjectRow};
+use crate::service::AuditCtx;
+use crate::service::workspaces::{ConfirmNameRequest, NameRequest, validate_name};
+use crate::state::AppState;
+use crate::validation::{Page, PageRequest, slugify};
+
+/// Loads a project and the caller's access to its workspace (404 if either is invisible).
+pub async fn project_access(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<(ProjectRow, Access)> {
+    let project = repo::projects::get(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
+    let access = workspace_access(&state.db, &caller.principal, project.workspace_id).await?;
+    access.ensure_project_visible(project.id)?;
+    Ok((project, access))
+}
+
+fn name_and_slug(name: Option<&str>) -> AppResult<(String, String)> {
+    let name = validate_name(name)?;
+    let slug = slugify(&name);
+    if slug.is_empty() {
+        return Err(AppError::field("name", "invalid_format"));
+    }
+    Ok((name, slug))
+}
+
+fn name_taken() -> AppError {
+    AppError::conflict(ErrorCode::NameTaken, "A project with this name already exists in the workspace.")
+}
+
+pub async fn list(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    page: PageRequest,
+) -> AppResult<Page<Project>> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::ProjectsList)?;
+    let rows =
+        repo::projects::list(&state.db, workspace_id, access.project_filter(), page.before, page.fetch_limit()).await?;
+    let rows: Vec<Project> = rows.into_iter().map(Project::from).collect();
+    Ok(Page::from_rows(rows, page, |p| p.id))
+}
+
+/// Creates a project together with its `production` environment.
+pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: NameRequest) -> AppResult<Project> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::ProjectCreate)?;
+    let (name, slug) = name_and_slug(req.name.as_deref())?;
+    let mut tx = state.db.begin().await?;
+    let project = match repo::projects::insert(&mut *tx, workspace_id, &name, &slug).await {
+        Ok(p) => p,
+        Err(err) if unique_violation(&err) == Some(repo::projects::SLUG_CONSTRAINT) => return Err(name_taken()),
+        Err(err) => return Err(err.into()),
+    };
+    let production = repo::environments::insert(
+        &mut *tx,
+        workspace_id,
+        project.id,
+        repo::environments::PRODUCTION_NAME,
+        EnvironmentKind::Production,
+    )
+    .await?;
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(workspace_id), "project.created")
+            .resource(Resource::new("project", project.id, &project.name))
+            .project(project.id)
+            .meta(json!({ "slug": project.slug, "production_environment_id": production.id })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(project.into())
+}
+
+pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Project> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::ProjectRead, project.id)?;
+    Ok(project.into())
+}
+
+pub async fn rename(state: &AppState, caller: &Caller, project_id: Uuid, req: NameRequest) -> AppResult<Project> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::ProjectUpdate, project.id)?;
+    let (name, slug) = name_and_slug(req.name.as_deref())?;
+    let mut tx = state.db.begin().await?;
+    let updated = match repo::projects::rename(&mut *tx, project.id, &name, &slug).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err(AppError::not_found()),
+        Err(err) if unique_violation(&err) == Some(repo::projects::SLUG_CONSTRAINT) => return Err(name_taken()),
+        Err(err) => return Err(err.into()),
+    };
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(project.workspace_id), "project.renamed")
+            .resource(Resource::new("project", updated.id, &updated.name))
+            .project(updated.id)
+            .meta(json!({ "from": project.name, "to": updated.name, "slug": updated.slug })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(updated.into())
+}
+
+pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: ConfirmNameRequest) -> AppResult<()> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::ProjectDelete, project.id)?;
+    if req.confirm_name.as_deref() != Some(project.name.as_str()) {
+        return Err(AppError::unprocessable(
+            ErrorCode::ConfirmationMismatch,
+            "Type the project name exactly to confirm deletion.",
+        ));
+    }
+    let mut tx = state.db.begin().await?;
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(project.workspace_id), "project.deleted")
+            .resource(Resource::new("project", project.id, &project.name))
+            .project(project.id)
+            .meta(json!({ "slug": project.slug })),
+    )
+    .await?;
+    repo::projects::delete(&mut *tx, project.id).await?;
+    tx.commit().await?;
+    // Tokens pinned to the project were deleted by the cascade.
+    state.tokens.remove_where(|t| t.project_id == Some(project_id));
+    Ok(())
+}

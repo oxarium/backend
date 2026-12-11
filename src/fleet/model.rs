@@ -1,0 +1,673 @@
+//! Fleet types: the admin API's resources (`openapi.yaml`, fleet section),
+//! the agent protocol's documents (`fleet-protocol.md`) and the container
+//! spec with its validation.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{Actor, InstanceState, NodeHealth, NodeStatus, OperationState, Pool};
+use crate::validation::Validator;
+
+// ------------------------------------------------------------------ admin API
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Capacity {
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub disk_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Node {
+    pub id: Uuid,
+    pub hostname: String,
+    pub pool: Pool,
+    pub status: NodeStatus,
+    pub health: NodeHealth,
+    pub drained: bool,
+    pub labels: Value,
+    pub capacity: Capacity,
+    pub allocated: Capacity,
+    pub usage: Option<Value>,
+    pub advertise_address: Option<String>,
+    pub overlay_address: String,
+    pub instance_subnet: String,
+    pub agent_version: Option<String>,
+    pub arch: Option<String>,
+    pub instances_count: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_report_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub joined_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeDetail {
+    #[serde(flatten)]
+    pub node: Node,
+    pub instances: Vec<Instance>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Instance {
+    pub id: Uuid,
+    pub workload_id: Uuid,
+    pub workload_name: String,
+    pub node_id: Uuid,
+    pub node_hostname: String,
+    pub generation: i64,
+    pub state: InstanceState,
+    pub healthy: Option<bool>,
+    pub address: Option<String>,
+    pub restarts: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeCounts {
+    pub total: i64,
+    pub healthy: i64,
+    pub suspect: i64,
+    pub down: i64,
+    /// Joined but never reported.
+    pub unknown: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PoolSummary {
+    pub pool: Pool,
+    pub nodes: i64,
+    pub capacity: Capacity,
+    pub allocated: Capacity,
+    pub instances: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkloadCounts {
+    pub total: i64,
+    pub unschedulable: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FleetOverview {
+    pub nodes: NodeCounts,
+    pub pools: Vec<PoolSummary>,
+    pub workloads: WorkloadCounts,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JoinToken {
+    pub id: Uuid,
+    pub pool: Pool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    pub created_by: Actor,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JoinTokenCreated {
+    #[serde(flatten)]
+    pub token: JoinToken,
+    #[serde(rename = "token")]
+    pub secret: String,
+    pub command: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkloadStatus {
+    pub placed: i64,
+    pub running: i64,
+    pub unschedulable_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SystemWorkload {
+    pub id: Uuid,
+    pub name: String,
+    pub pool: Pool,
+    pub replicas: i32,
+    pub generation: i64,
+    pub spec: ContainerSpec,
+    pub status: WorkloadStatus,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SystemWorkloadDetail {
+    #[serde(flatten)]
+    pub workload: SystemWorkload,
+    pub instances: Vec<Instance>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Operation {
+    pub id: Uuid,
+    pub kind: String,
+    pub node_id: Uuid,
+    pub state: OperationState,
+    pub message: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+// ------------------------------------------------------------------ container spec
+
+pub const IMAGE_MAX: usize = 512;
+const ARGV_MAX_ITEMS: usize = 64;
+const ARG_MAX: usize = 4096;
+const ENV_MAX_ITEMS: usize = 128;
+const ENV_VALUE_MAX: usize = 32 * 1024;
+const PORTS_MAX: usize = 16;
+pub const CPU_MIN: i64 = 10;
+pub const CPU_MAX: i64 = 64_000;
+pub const MEMORY_MIN: i64 = 8 * 1024 * 1024;
+pub const MEMORY_MAX: i64 = 1 << 40;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resources {
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortSpec {
+    pub name: String,
+    pub container_port: u16,
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthSpec {
+    pub http_path: String,
+    pub port: u16,
+    pub interval_s: u32,
+    pub timeout_s: u32,
+    pub failure_threshold: u32,
+}
+
+/// Normalized container spec (defaults filled in); stored as JSON and sent
+/// to agents as is.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerSpec {
+    pub image: String,
+    pub command: Option<Vec<String>>,
+    pub args: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    pub resources: Resources,
+    pub ports: Vec<PortSpec>,
+    pub sandbox: String,
+    pub health: Option<HealthSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ResourcesInput {
+    pub cpu_millis: Option<i64>,
+    pub memory_bytes: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PortInput {
+    pub name: Option<String>,
+    pub container_port: Option<i64>,
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HealthInput {
+    pub http_path: Option<String>,
+    pub port: Option<i64>,
+    pub interval_s: Option<i64>,
+    pub timeout_s: Option<i64>,
+    pub failure_threshold: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ContainerSpecInput {
+    pub image: Option<String>,
+    pub command: Option<Vec<String>>,
+    pub args: Option<Vec<String>>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub resources: Option<ResourcesInput>,
+    pub ports: Option<Vec<PortInput>>,
+    pub sandbox: Option<String>,
+    pub health: Option<HealthInput>,
+}
+
+fn is_env_name(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && key.len() <= 256
+}
+
+fn is_port_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_lowercase())
+        && name.len() <= 15
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn int_in(v: &mut Validator, field: &str, value: Option<i64>, default: Option<i64>, min: i64, max: i64) -> i64 {
+    match value.or(default) {
+        None => {
+            v.error(field, "required");
+            min
+        }
+        Some(n) if n < min => {
+            v.error(field, "too_small");
+            min
+        }
+        Some(n) if n > max => {
+            v.error(field, "too_large");
+            max
+        }
+        Some(n) => n,
+    }
+}
+
+fn argv(v: &mut Validator, field: &str, items: Option<Vec<String>>) -> Option<Vec<String>> {
+    let items = items?;
+    if items.len() > ARGV_MAX_ITEMS {
+        v.error(field, "too_many");
+    }
+    for (i, item) in items.iter().enumerate() {
+        if item.len() > ARG_MAX {
+            v.error(&format!("{field}[{i}]"), "too_long");
+        } else if item.contains('\0') {
+            v.error(&format!("{field}[{i}]"), "invalid_format");
+        }
+    }
+    Some(items)
+}
+
+impl ContainerSpecInput {
+    /// Validates (errors under `prefix`, e.g. `spec.image`) and normalizes.
+    pub fn validate(self, v: &mut Validator, prefix: &str) -> ContainerSpec {
+        let f = |name: &str| format!("{prefix}.{name}");
+        let image = match self.image.as_deref().map(str::trim) {
+            None | Some("") => {
+                v.error(&f("image"), "required");
+                String::new()
+            }
+            Some(image) if image.len() > IMAGE_MAX => {
+                v.error(&f("image"), "too_long");
+                String::new()
+            }
+            Some(image) if image.chars().any(|c| c.is_whitespace() || c.is_control()) => {
+                v.error(&f("image"), "invalid_format");
+                String::new()
+            }
+            Some(image) => image.to_owned(),
+        };
+        let command = argv(v, &f("command"), self.command);
+        let args = argv(v, &f("args"), self.args);
+
+        let env = self.env.unwrap_or_default();
+        if env.len() > ENV_MAX_ITEMS {
+            v.error(&f("env"), "too_many");
+        }
+        for (key, value) in &env {
+            if !is_env_name(key) {
+                v.error(&format!("{prefix}.env.{key}"), "invalid_format");
+            } else if value.len() > ENV_VALUE_MAX {
+                v.error(&format!("{prefix}.env.{key}"), "too_long");
+            } else if value.contains('\0') {
+                v.error(&format!("{prefix}.env.{key}"), "invalid_format");
+            }
+        }
+
+        let resources = match self.resources {
+            None => {
+                v.error(&f("resources"), "required");
+                Resources { cpu_millis: CPU_MIN, memory_bytes: MEMORY_MIN }
+            }
+            Some(r) => Resources {
+                cpu_millis: int_in(v, &f("resources.cpu_millis"), r.cpu_millis, None, CPU_MIN, CPU_MAX),
+                memory_bytes: int_in(v, &f("resources.memory_bytes"), r.memory_bytes, None, MEMORY_MIN, MEMORY_MAX),
+            },
+        };
+
+        let mut ports = Vec::new();
+        let raw_ports = self.ports.unwrap_or_default();
+        if raw_ports.len() > PORTS_MAX {
+            v.error(&f("ports"), "too_many");
+        }
+        for (i, port) in raw_ports.into_iter().enumerate() {
+            let pf = |name: &str| format!("{prefix}.ports[{i}].{name}");
+            let name = port.name.unwrap_or_default();
+            if name.is_empty() {
+                v.error(&pf("name"), "required");
+            } else if !is_port_name(&name) {
+                v.error(&pf("name"), "invalid_format");
+            } else if ports.iter().any(|p: &PortSpec| p.name == name) {
+                v.error(&pf("name"), "duplicate");
+            }
+            let container_port = int_in(v, &pf("container_port"), port.container_port, None, 1, 65535);
+            let container_port = u16::try_from(container_port).unwrap_or(1);
+            if ports.iter().any(|p: &PortSpec| p.container_port == container_port) {
+                v.error(&pf("container_port"), "duplicate");
+            }
+            let protocol = port.protocol.unwrap_or_else(|| "tcp".into());
+            if protocol != "tcp" {
+                v.error(&pf("protocol"), "invalid_value");
+            }
+            ports.push(PortSpec { name, container_port, protocol });
+        }
+
+        let sandbox = self.sandbox.unwrap_or_else(|| "runc".into());
+        if sandbox != "runc" && sandbox != "gvisor" {
+            v.error(&f("sandbox"), "invalid_value");
+        }
+
+        let health = self.health.map(|h| {
+            let hf = |name: &str| format!("{prefix}.health.{name}");
+            let http_path = h.http_path.unwrap_or_default();
+            if http_path.is_empty() {
+                v.error(&hf("http_path"), "required");
+            } else if http_path.len() > 256 {
+                v.error(&hf("http_path"), "too_long");
+            } else if !http_path.starts_with('/') || http_path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                v.error(&hf("http_path"), "invalid_format");
+            }
+            let port = int_in(v, &hf("port"), h.port, None, 1, 65535);
+            let interval = int_in(v, &hf("interval_s"), h.interval_s, Some(10), 2, 300);
+            let timeout = int_in(v, &hf("timeout_s"), h.timeout_s, Some(2), 1, 60);
+            let threshold = int_in(v, &hf("failure_threshold"), h.failure_threshold, Some(3), 1, 20);
+            HealthSpec {
+                http_path,
+                port: u16::try_from(port).unwrap_or(1),
+                interval_s: u32::try_from(interval).unwrap_or(10),
+                timeout_s: u32::try_from(timeout).unwrap_or(2),
+                failure_threshold: u32::try_from(threshold).unwrap_or(3),
+            }
+        });
+
+        ContainerSpec { image, command, args, env, resources, ports, sandbox, health }
+    }
+}
+
+pub fn is_workload_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name.len() <= 40
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+// ------------------------------------------------------------------ agent protocol
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CapacityInput {
+    pub cpu_millis: Option<i64>,
+    pub memory_bytes: Option<i64>,
+    pub disk_bytes: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WireguardInput {
+    pub public_key: Option<String>,
+    pub listen_port: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct JoinRequest {
+    pub token: Option<String>,
+    pub csr_pem: Option<String>,
+    pub hostname: Option<String>,
+    pub agent_version: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub capacity: Option<CapacityInput>,
+    pub labels: Option<BTreeMap<String, String>>,
+    pub advertise_address: Option<String>,
+    pub wireguard: Option<WireguardInput>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JoinResponse {
+    pub node_id: Uuid,
+    pub pool: Pool,
+    pub certificate_pem: String,
+    pub ca_pem: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub renew_after: OffsetDateTime,
+    pub overlay_address: String,
+    pub instance_subnet: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RenewRequest {
+    pub csr_pem: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RenewResponse {
+    pub certificate_pem: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub renew_after: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DesiredNode {
+    pub id: Uuid,
+    pub pool: Pool,
+    pub status: NodeStatus,
+    pub labels: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DesiredInstance {
+    pub id: Uuid,
+    pub workload_id: Uuid,
+    pub generation: i64,
+    pub kind: String,
+    pub desired_state: String,
+    pub spec: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Peer {
+    pub node_id: Uuid,
+    pub public_key: String,
+    pub endpoint: String,
+    pub allowed_ips: [String; 2],
+}
+
+/// `network` without `peers`: the peer list is shared by every node and
+/// spliced in pre-serialized (see `fleet::agent::PeerCache`).
+#[derive(Debug, Serialize)]
+pub struct Network {
+    pub overlay_cidr: String,
+    pub overlay_address: String,
+    pub instance_cidr: String,
+    pub instance_subnet: String,
+    pub listen_port: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DesiredOperation {
+    pub id: Uuid,
+    pub kind: String,
+    pub params: Value,
+    #[serde(with = "time::serde::rfc3339")]
+    pub deadline: OffsetDateTime,
+}
+
+/// The desired state minus `network.peers`. `network` must stay the last
+/// field: the serialized form ends in `}}`, where the peers are inserted.
+#[derive(Debug, Serialize)]
+pub struct DesiredState {
+    pub generation: i64,
+    pub node: DesiredNode,
+    pub instances: Vec<DesiredInstance>,
+    pub operations: Vec<DesiredOperation>,
+    pub network: Network,
+}
+
+/// Instance states an agent may report.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportedState {
+    Pending,
+    Pulling,
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+impl ReportedState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Pulling => "pulling",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Operation states an agent may report.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportedOperationState {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+impl ReportedOperationState {
+    pub fn as_state(self) -> OperationState {
+        match self {
+            Self::Running => OperationState::Running,
+            Self::Succeeded => OperationState::Succeeded,
+            Self::Failed => OperationState::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Usage {
+    pub cpu_millis_used: u64,
+    pub memory_bytes_used: u64,
+    #[serde(default)]
+    pub memory_bytes_available: u64,
+    pub disk_bytes_used: u64,
+    #[serde(default)]
+    pub disk_bytes_available: u64,
+    pub load1: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstanceReport {
+    pub id: Uuid,
+    pub generation: u64,
+    pub state: ReportedState,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub healthy: Option<bool>,
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OperationReport {
+    pub id: Uuid,
+    pub state: ReportedOperationState,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WireguardReport {
+    pub public_key: String,
+    pub peers_up: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Report {
+    pub observed_generation: u64,
+    pub agent_version: String,
+    pub usage: Usage,
+    #[serde(default)]
+    pub instances: Vec<InstanceReport>,
+    #[serde(default)]
+    pub operations: Vec<OperationReport>,
+    pub wireguard: Option<WireguardReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportResponse {
+    #[serde(with = "time::serde::rfc3339")]
+    pub server_time: OffsetDateTime,
+    pub report_interval_seconds: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_defaults_and_errors() {
+        let input: ContainerSpecInput = match serde_json::from_value(serde_json::json!({
+            "image": "docker.io/traefik/whoami:v1.10",
+            "args": ["--port", "8080"],
+            "env": { "WHOAMI_NAME": "probe" },
+            "resources": { "cpu_millis": 100, "memory_bytes": 33554432 },
+            "ports": [{ "name": "http", "container_port": 8080 }],
+            "health": { "http_path": "/health", "port": 8080 }
+        })) {
+            Ok(i) => i,
+            Err(e) => panic!("{e}"),
+        };
+        let mut v = Validator::new();
+        let spec = input.validate(&mut v, "spec");
+        assert!(v.finish().is_ok());
+        assert_eq!(spec.sandbox, "runc");
+        assert_eq!(spec.ports[0].protocol, "tcp");
+        assert_eq!(spec.health.as_ref().map(|h| (h.interval_s, h.timeout_s, h.failure_threshold)), Some((10, 2, 3)));
+
+        let bad = ContainerSpecInput {
+            image: Some("bad image".into()),
+            env: Some(BTreeMap::from([("1BAD".into(), "x".into())])),
+            resources: Some(ResourcesInput { cpu_millis: Some(5), memory_bytes: Some(1) }),
+            sandbox: Some("kata".into()),
+            ..Default::default()
+        };
+        let mut v = Validator::new();
+        bad.validate(&mut v, "spec");
+        let err = v.finish().err().map(|e| e.status().as_u16());
+        assert_eq!(err, Some(422));
+    }
+
+    #[test]
+    fn names() {
+        assert!(is_workload_name("whoami-probe"));
+        assert!(!is_workload_name("-x"));
+        assert!(!is_workload_name("UPPER"));
+        assert!(is_port_name("http"));
+        assert!(!is_port_name("Http"));
+        assert!(is_env_name("_X1"));
+    }
+}

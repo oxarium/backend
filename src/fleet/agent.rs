@@ -1,0 +1,680 @@
+//! The control plane side of `/agent/v1` (fleet-protocol.md): node
+//! authentication, join, certificate renewal, the desired-state long-poll
+//! and reports.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sqlx::Connection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::{ct_eq_secret, parse_join_token, sha256};
+use crate::domain::{Actor, NodeHealth, NodeStatus};
+use crate::error::{AppError, AppResult, ErrorCode};
+use crate::fleet::model::{
+    Capacity, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer, RenewRequest, RenewResponse, Report,
+    ReportResponse,
+};
+use crate::fleet::pki::{NodeCsr, NodeIdentity};
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::state::AppState;
+use crate::validation::Validator;
+
+/// Report interval the agent is told to use.
+pub const REPORT_INTERVAL_SECONDS: u32 = 10;
+/// Default and maximum long-poll wait.
+pub const DEFAULT_WAIT: u64 = 55;
+pub const MAX_WAIT: u64 = 60;
+/// Concurrent long-polls per node (more answer `429`).
+const MAX_POLLS_PER_NODE: usize = 4;
+/// An expired (but genuine) certificate may still renew for this long, so a
+/// node that was cut off for a while recovers without re-joining.
+pub const RENEWAL_GRACE: time::Duration = time::Duration::days(7);
+const MAX_REPORTED_INSTANCES: usize = 1000;
+const MAX_REPORTED_OPERATIONS: usize = 1000;
+const MESSAGE_MAX: usize = 1024;
+const RESULT_MAX_BYTES: usize = 16 * 1024;
+const LABELS_MAX: usize = 16;
+
+/// Per-connection facts from the TLS layer, attached to every request.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentConn {
+    pub peer: SocketAddr,
+    /// Present when the client sent a certificate that chains to the fleet CA.
+    pub identity: Option<NodeIdentity>,
+}
+
+/// mTLS → node id: certificate present and unexpired (`401`), node known
+/// and not removed (`403 node_revoked`, cached ≤ 5 s).
+pub async fn authenticate(state: &AppState, conn: &AgentConn, grace: time::Duration) -> AppResult<Uuid> {
+    let identity = conn.identity.ok_or_else(AppError::client_certificate_required)?;
+    let now = OffsetDateTime::now_utc();
+    if identity.not_after < now && now - identity.not_after > grace {
+        return Err(AppError::certificate_expired());
+    }
+    let node_id = identity.node_id;
+    let status = match state.fleet.gate.get(&node_id) {
+        Some(status) => status,
+        None => {
+            let epoch = state.fleet.gate.epoch();
+            let status = repo::fleet::node_status(&state.db, node_id).await?.unwrap_or(NodeStatus::Removed);
+            state.fleet.gate.insert_if_epoch(epoch, node_id, status);
+            status
+        }
+    };
+    if status == NodeStatus::Removed {
+        return Err(AppError::node_revoked());
+    }
+    Ok(node_id)
+}
+
+// ------------------------------------------------------------------ join
+
+fn is_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+}
+
+fn is_label_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && key.len() <= 63
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'/'))
+}
+
+fn is_reserved_label(key: &str) -> bool {
+    key == "pool" || key == "node_id" || key.starts_with("paas.")
+}
+
+fn short_token(v: &mut Validator, field: &str, value: Option<&str>, max: usize) -> String {
+    match value {
+        None | Some("") => {
+            v.error(field, "required");
+            String::new()
+        }
+        Some(s) if s.len() > max => {
+            v.error(field, "too_long");
+            String::new()
+        }
+        Some(s) if !s.bytes().all(|b| b.is_ascii_graphic()) => {
+            v.error(field, "invalid_format");
+            String::new()
+        }
+        Some(s) => s.to_owned(),
+    }
+}
+
+fn bounded(v: &mut Validator, field: &str, value: Option<i64>, min: i64, max: i64) -> i64 {
+    match value {
+        None => {
+            v.error(field, "required");
+            min
+        }
+        Some(n) if n < min => {
+            v.error(field, "too_small");
+            min
+        }
+        Some(n) if n > max => {
+            v.error(field, "too_large");
+            max
+        }
+        Some(n) => n,
+    }
+}
+
+pub async fn join(state: &AppState, ip: IpAddr, req: JoinRequest) -> AppResult<JoinResponse> {
+    state.fleet.join_limiter.check(&ip)?;
+
+    let mut v = Validator::new();
+    let token = req.token.unwrap_or_default();
+    if token.is_empty() {
+        v.error("token", "required");
+    }
+    let csr = match req.csr_pem.as_deref() {
+        None | Some("") => {
+            v.error("csr_pem", "required");
+            None
+        }
+        Some(pem) => match NodeCsr::parse(pem) {
+            Ok(csr) => Some(csr),
+            Err(code) => {
+                v.error("csr_pem", code);
+                None
+            }
+        },
+    };
+    let hostname = req.hostname.unwrap_or_default();
+    if hostname.is_empty() {
+        v.error("hostname", "required");
+    } else if !is_hostname(&hostname) {
+        v.error("hostname", "invalid_format");
+    }
+    let agent_version = short_token(&mut v, "agent_version", req.agent_version.as_deref(), 64);
+    let os = short_token(&mut v, "os", req.os.as_deref(), 32);
+    let arch = short_token(&mut v, "arch", req.arch.as_deref(), 32);
+    let capacity = match req.capacity {
+        None => {
+            v.error("capacity", "required");
+            Capacity::default()
+        }
+        Some(c) => Capacity {
+            cpu_millis: bounded(&mut v, "capacity.cpu_millis", c.cpu_millis, 1, 10_000_000),
+            memory_bytes: bounded(&mut v, "capacity.memory_bytes", c.memory_bytes, 1 << 20, 1 << 52),
+            disk_bytes: bounded(&mut v, "capacity.disk_bytes", c.disk_bytes, 0, 1 << 60),
+        },
+    };
+    let labels = req.labels.unwrap_or_default();
+    if labels.len() > LABELS_MAX {
+        v.error("labels", "too_many");
+    }
+    for (key, value) in &labels {
+        let field = format!("labels.{key}");
+        if !is_label_key(key) {
+            v.error(&field, "invalid_format");
+        } else if is_reserved_label(key) {
+            v.error(&field, "reserved");
+        } else if value.chars().count() > 63 {
+            v.error(&field, "too_long");
+        } else if value.chars().any(char::is_control) {
+            v.error(&field, "invalid_format");
+        }
+    }
+    let advertise = match req.advertise_address.as_deref() {
+        None | Some("") => {
+            v.error("advertise_address", "required");
+            None
+        }
+        Some(text) => match text.parse::<IpAddr>() {
+            Ok(ip) if !ip.is_unspecified() && !ip.is_multicast() => Some(ip),
+            _ => {
+                v.error("advertise_address", "invalid_format");
+                None
+            }
+        },
+    };
+    let (wg_key, wg_port) = match req.wireguard {
+        None => {
+            v.error("wireguard", "required");
+            (String::new(), 0)
+        }
+        Some(wg) => {
+            let key = wg.public_key.unwrap_or_default();
+            let decoded = data_encoding::BASE64.decode(key.as_bytes()).ok();
+            if key.is_empty() {
+                v.error("wireguard.public_key", "required");
+            } else if decoded.is_none_or(|bytes| bytes.len() != 32) {
+                v.error("wireguard.public_key", "invalid_format");
+            }
+            let port = bounded(&mut v, "wireguard.listen_port", wg.listen_port, 1, 65535);
+            (key, i32::try_from(port).unwrap_or(0))
+        }
+    };
+    v.finish()?;
+    let (Some(csr), Some(advertise)) = (csr, advertise) else {
+        return Err(AppError::internal("validated join request lacks fields"));
+    };
+    let (token_id, secret) = parse_join_token(&token).ok_or_else(AppError::join_token_invalid)?;
+
+    let ipam = state.fleet.ipam;
+    let mut tx = state.db.begin().await?;
+    let locked = repo::fleet::lock_join_token(&mut tx, token_id).await?.ok_or_else(AppError::join_token_invalid)?;
+    if !locked.usable || !ct_eq_secret(&locked.secret_hash, &sha256(secret.as_bytes())) {
+        return Err(AppError::join_token_invalid());
+    }
+    let index = repo::fleet::allocate_ipam_index(&mut tx, ipam.capacity())
+        .await?
+        .ok_or_else(|| AppError::conflict(ErrorCode::Conflict, "The fleet address plan is full."))?;
+    let slot = u32::try_from(index).map_err(AppError::internal)?;
+    let (Some(overlay), Some(subnet)) = (ipam.overlay_address(slot), ipam.instance_subnet(slot)) else {
+        return Err(AppError::conflict(ErrorCode::Conflict, "The fleet address plan is full."));
+    };
+    let overlay = overlay.to_string();
+    let subnet = subnet.to_string();
+    let node_id = Uuid::now_v7();
+    let labels_json = serde_json::to_value(&labels).map_err(AppError::internal)?;
+    repo::fleet::insert_node(
+        &mut tx,
+        &repo::fleet::NewNode {
+            id: node_id,
+            hostname: &hostname,
+            pool: locked.pool,
+            labels: &labels_json,
+            capacity,
+            advertise_address: &advertise.to_string(),
+            wg_public_key: &wg_key,
+            wg_listen_port: wg_port,
+            ipam_index: index,
+            overlay_address: &overlay,
+            instance_subnet: &subnet,
+            agent_version: &agent_version,
+            os: &os,
+            arch: &arch,
+            join_token_id: token_id,
+        },
+    )
+    .await?;
+    repo::fleet::mark_join_token_used(&mut tx, token_id, node_id).await?;
+    let now = OffsetDateTime::now_utc();
+    let issued =
+        state.fleet.ca.issue_node_cert(&csr, node_id, now).map_err(|e| AppError::internal(format_args!("{e}")))?;
+    repo::fleet::bump_peers_version(&mut tx).await?;
+    let audit = AuditCtx::new(Actor::system(), Some(ip));
+    repo::audit::insert(
+        &mut *tx,
+        &audit.event(None, "node.joined").resource(Resource::new("node", node_id, &hostname)).meta(json!({
+            "pool": locked.pool,
+            "join_token_id": token_id,
+            "overlay_address": overlay,
+            "instance_subnet": subnet,
+            "agent_version": agent_version,
+        })),
+    )
+    .await?;
+    tx.commit().await?;
+    state.fleet.kick_scheduler();
+    tracing::info!(node_id = %node_id, hostname = %hostname, pool = %locked.pool, "node joined");
+
+    Ok(JoinResponse {
+        node_id,
+        pool: locked.pool,
+        certificate_pem: issued.certificate_pem,
+        ca_pem: state.fleet.ca.cert_pem.clone(),
+        renew_after: issued.renew_after,
+        overlay_address: overlay,
+        instance_subnet: subnet,
+    })
+}
+
+// ------------------------------------------------------------------ renewal
+
+pub async fn renew(state: &AppState, node_id: Uuid, req: RenewRequest) -> AppResult<RenewResponse> {
+    state.fleet.renew_limiter.check(&node_id)?;
+    let csr = match req.csr_pem.as_deref() {
+        None | Some("") => return Err(AppError::field("csr_pem", "required")),
+        Some(pem) => NodeCsr::parse(pem).map_err(|code| AppError::field("csr_pem", code))?,
+    };
+    let issued = state
+        .fleet
+        .ca
+        .issue_node_cert(&csr, node_id, OffsetDateTime::now_utc())
+        .map_err(|e| AppError::internal(format_args!("{e}")))?;
+    tracing::info!(node_id = %node_id, "node certificate renewed");
+    Ok(RenewResponse { certificate_pem: issued.certificate_pem, renew_after: issued.renew_after })
+}
+
+// ------------------------------------------------------------------ desired state
+
+/// The WireGuard peer list for one version of the peer set, serialized once
+/// and shared by every snapshot until the set changes: each node's list is
+/// this array minus its own entry, copied in two slices instead of
+/// serializing every peer for every node (O(n) per change, not O(n²)).
+pub struct PeerCache {
+    pub version: i64,
+    /// JSON array of every peer.
+    json: Vec<u8>,
+    /// Byte range of each node's element in `json`.
+    spans: HashMap<Uuid, Range<usize>>,
+}
+
+impl PeerCache {
+    pub fn new(version: i64, peers: &[Peer]) -> Result<Self, serde_json::Error> {
+        let mut json = Vec::with_capacity(2 + peers.len() * 160);
+        let mut spans = HashMap::with_capacity(peers.len());
+        json.push(b'[');
+        for (i, peer) in peers.iter().enumerate() {
+            if i > 0 {
+                json.push(b',');
+            }
+            let start = json.len();
+            serde_json::to_writer(&mut json, peer)?;
+            spans.insert(peer.node_id, start..json.len());
+        }
+        json.push(b']');
+        Ok(Self { version, json, spans })
+    }
+
+    /// Serialized length of the list (upper bound for any node's list).
+    pub fn len(&self) -> usize {
+        self.json.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Appends the JSON array of every peer except `node_id`.
+    pub fn write_without(&self, node_id: Uuid, out: &mut Vec<u8>) {
+        let Some(span) = self.spans.get(&node_id) else {
+            out.extend_from_slice(&self.json);
+            return;
+        };
+        // Cut the element together with one adjacent comma.
+        let (cut_start, cut_end) = if span.start > 1 {
+            (span.start - 1, span.end)
+        } else if self.json.get(span.end) == Some(&b',') {
+            (span.start, span.end + 1)
+        } else {
+            (span.start, span.end)
+        };
+        out.extend_from_slice(self.json.get(..cut_start).unwrap_or_default());
+        out.extend_from_slice(self.json.get(cut_end..).unwrap_or_default());
+    }
+}
+
+async fn peers(state: &AppState, conn: &mut sqlx::PgConnection, version: i64) -> AppResult<Arc<PeerCache>> {
+    if let Some(cached) = state.fleet.peer_cache().filter(|c| c.version == version) {
+        return Ok(cached);
+    }
+    let (version, rows) = repo::fleet::peers(conn).await?;
+    let peers: Vec<Peer> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let ip: IpAddr = r.advertise_address.parse().ok()?;
+            let port = u16::try_from(r.wg_listen_port).ok()?;
+            Some(Peer {
+                node_id: r.id,
+                public_key: r.wg_public_key,
+                endpoint: SocketAddr::new(ip, port).to_string(),
+                allowed_ips: [format!("{}/32", r.overlay_address), r.instance_subnet],
+            })
+        })
+        .collect();
+    let cache = Arc::new(PeerCache::new(version, &peers).map_err(AppError::internal)?);
+    state.fleet.set_peer_cache(cache.clone());
+    Ok(cache)
+}
+
+/// Serializes a node's desired state: `head` with the shared peer list
+/// inserted as `network.peers` (`head` ends in `}}`: `network` is its last
+/// field and `peers` goes last in `network`).
+fn serialize_desired(head: &DesiredState, peers: &PeerCache, node_id: Uuid) -> AppResult<Vec<u8>> {
+    let head = serde_json::to_vec(head).map_err(AppError::internal)?;
+    let Some(open) = head.strip_suffix(b"}}") else {
+        return Err(AppError::internal("desired state does not end with the network object"));
+    };
+    let mut body = Vec::with_capacity(head.len() + peers.len() + 12);
+    body.extend_from_slice(open);
+    body.extend_from_slice(br#","peers":"#);
+    peers.write_without(node_id, &mut body);
+    body.extend_from_slice(b"}}");
+    Ok(body)
+}
+
+/// The full desired state of a node, serialized (`None`: node removed).
+pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u8>>> {
+    let peer_set;
+    let desired;
+    {
+        let mut conn = state.db.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+        let Some(node) = repo::fleet::snapshot_node(&mut tx, node_id).await? else {
+            return Ok(None);
+        };
+        if node.status == NodeStatus::Removed {
+            return Ok(None);
+        }
+        let instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
+        let operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
+        peer_set = peers(state, &mut tx, node.peers_version).await?;
+        tx.commit().await?;
+
+        let ipam = state.fleet.ipam;
+        desired = DesiredState {
+            generation: node.generation,
+            node: DesiredNode { id: node_id, pool: node.pool, status: node.status, labels: node.labels },
+            instances,
+            operations,
+            network: Network {
+                overlay_cidr: ipam.overlay.to_string(),
+                overlay_address: node.overlay_address,
+                instance_cidr: ipam.instances.to_string(),
+                instance_subnet: node.instance_subnet,
+                listen_port: node.wg_listen_port,
+            },
+        };
+    }
+    // Serialized after the connection went back to the pool.
+    serialize_desired(&desired, &peer_set, node_id).map(Some)
+}
+
+pub enum Desired {
+    State(Vec<u8>),
+    /// Nothing newer than `since` within the wait.
+    Unchanged,
+}
+
+/// `GET /agent/v1/desired`: answers at once when the node's generation is
+/// newer than `since`, otherwise holds the request until it is (woken by
+/// [`crate::fleet::hub`]) or `wait` ends.
+pub async fn desired(state: &AppState, node_id: Uuid, since: i64, wait: Duration) -> AppResult<Desired> {
+    // Subscribe before reading so a change in between is not missed.
+    let (mut rx, waiting) = state.fleet.hub.subscribe(node_id);
+    if waiting >= MAX_POLLS_PER_NODE {
+        return Err(AppError::rate_limited(1));
+    }
+    let (generation, status) = repo::fleet::generation(&state.db, node_id).await?.ok_or_else(AppError::node_revoked)?;
+    if status == NodeStatus::Removed {
+        state.fleet.forget_node(node_id);
+        return Err(AppError::node_revoked());
+    }
+    state.fleet.hub.publish(node_id, generation);
+    // A change committed after our read may already have been published:
+    // the hub's value counts too, or that wake-up would be lost.
+    let current = generation.max(*rx.borrow_and_update());
+    if current <= since {
+        let mut shutdown = state.fleet.shutdown.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(Desired::Unchanged);
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow_and_update() > since {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => return Ok(Desired::Unchanged),
+                _ = shutdown.changed() => return Ok(Desired::Unchanged),
+            }
+        }
+    }
+    drop(rx);
+    match snapshot(state, node_id).await? {
+        Some(bytes) => Ok(Desired::State(bytes)),
+        None => {
+            state.fleet.forget_node(node_id);
+            Err(AppError::node_revoked())
+        }
+    }
+}
+
+// ------------------------------------------------------------------ reports
+
+fn clip(text: Option<String>) -> Option<String> {
+    text.map(|t| if t.chars().count() > MESSAGE_MAX { t.chars().take(MESSAGE_MAX).collect() } else { t })
+}
+
+pub async fn report(state: &AppState, node_id: Uuid, report: Report) -> AppResult<ReportResponse> {
+    state.fleet.report_limiter.check(&node_id)?;
+    let mut v = Validator::new();
+    if report.instances.len() > MAX_REPORTED_INSTANCES {
+        v.error("instances", "too_many");
+    }
+    if report.operations.len() > MAX_REPORTED_OPERATIONS {
+        v.error("operations", "too_many");
+    }
+    if report.agent_version.is_empty() || report.agent_version.len() > 64 {
+        v.error("agent_version", "invalid_format");
+    }
+    if !report.usage.load1.is_finite() {
+        v.error("usage.load1", "invalid_format");
+    }
+    v.finish()?;
+
+    let usage = serde_json::to_value(&report.usage).map_err(AppError::internal)?;
+    let wireguard = report.wireguard.as_ref().map(serde_json::to_value).transpose().map_err(AppError::internal)?;
+    let instances: Vec<repo::fleet::InstanceReportRow> = report
+        .instances
+        .into_iter()
+        .map(|i| repo::fleet::InstanceReportRow {
+            id: i.id,
+            generation: i64::try_from(i.generation).unwrap_or(i64::MAX),
+            state: i.state.as_str(),
+            message: clip(i.message),
+            restarts: i32::try_from(i.restarts).unwrap_or(i32::MAX),
+            started_at: i.started_at,
+            healthy: i.healthy,
+            address: i.address.filter(|a| a.parse::<IpAddr>().is_ok()),
+        })
+        .collect();
+    let operations: Vec<(Uuid, &'static str, Option<String>, Option<Value>)> = report
+        .operations
+        .into_iter()
+        .map(|o| {
+            let result = o.result.map(|r| {
+                if serde_json::to_vec(&r).map(|b| b.len()).unwrap_or(usize::MAX) > RESULT_MAX_BYTES {
+                    json!({ "truncated": true })
+                } else {
+                    r
+                }
+            });
+            (o.id, o.state.as_state().as_str(), clip(o.message), result)
+        })
+        .collect();
+
+    let mut tx = state.db.begin().await?;
+    let outcome = repo::fleet::record_report(
+        &mut tx,
+        node_id,
+        &repo::fleet::ReportUpdate {
+            observed_generation: i64::try_from(report.observed_generation).unwrap_or(i64::MAX),
+            agent_version: &report.agent_version,
+            usage: &usage,
+            wireguard: wireguard.as_ref(),
+        },
+    )
+    .await?
+    .ok_or_else(AppError::node_revoked)?;
+    let moved = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
+    let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
+
+    let mut bump = finished > 0;
+    let mut schedule = moved;
+    let audit = AuditCtx::system();
+    if outcome.old_status == NodeStatus::Joining {
+        bump = true;
+        schedule = true;
+        repo::audit::insert(
+            &mut *tx,
+            &audit.event(None, "node.ready").resource(Resource::new("node", node_id, &outcome.hostname)),
+        )
+        .await?;
+    }
+    if outcome.old_health == NodeHealth::Down {
+        schedule = true;
+        repo::audit::insert(
+            &mut *tx,
+            &audit
+                .event(None, "node.health_changed")
+                .resource(Resource::new("node", node_id, &outcome.hostname))
+                .meta(json!({ "from": NodeHealth::Down, "to": NodeHealth::Healthy })),
+        )
+        .await?;
+    }
+    let bumped = if bump { repo::fleet::bump_generations(&mut tx, &[node_id], false).await? } else { Vec::new() };
+    if schedule {
+        repo::fleet::notify_scheduler(&mut tx).await?;
+    }
+    tx.commit().await?;
+    state.fleet.hub.publish_all(&bumped);
+    if outcome.old_status == NodeStatus::Joining {
+        state.fleet.forget_node(node_id);
+    }
+    if schedule {
+        state.fleet.kick_scheduler();
+    }
+    Ok(ReportResponse { server_time: OffsetDateTime::now_utc(), report_interval_seconds: REPORT_INTERVAL_SECONDS })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Pool;
+    use crate::fleet::model::DesiredNode;
+
+    fn peer(n: u8) -> Peer {
+        Peer {
+            node_id: Uuid::from_bytes([n; 16]),
+            public_key: format!("key{n}"),
+            endpoint: format!("192.0.2.{n}:51820"),
+            allowed_ips: [format!("10.90.0.{n}/32"), format!("10.91.{n}.0/24")],
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn shared_peer_list_drops_exactly_the_caller() {
+        for count in 0..=4_u8 {
+            let peers: Vec<Peer> = (1..=count).map(peer).collect();
+            let cache = PeerCache::new(7, &peers).unwrap();
+            // Every member, plus a node that is not in the list.
+            for me in 1..=count + 1 {
+                let me = Uuid::from_bytes([me; 16]);
+                let mut out = Vec::new();
+                cache.write_without(me, &mut out);
+                let expected: Vec<&Peer> = peers.iter().filter(|p| p.node_id != me).collect();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out).unwrap(),
+                    serde_json::to_value(&expected).unwrap(),
+                    "{count} peers, caller {me}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn desired_state_gets_peers_inside_network() {
+        let peers: Vec<Peer> = (1..=3).map(peer).collect();
+        let cache = PeerCache::new(1, &peers).unwrap();
+        let me = Uuid::from_bytes([2; 16]);
+        let head = DesiredState {
+            generation: 5,
+            node: DesiredNode { id: me, pool: Pool::Compute, status: NodeStatus::Ready, labels: json!({"a": "b"}) },
+            instances: Vec::new(),
+            operations: Vec::new(),
+            network: Network {
+                overlay_cidr: "10.90.0.0/16".into(),
+                overlay_address: "10.90.0.2".into(),
+                instance_cidr: "10.91.0.0/16".into(),
+                instance_subnet: "10.91.2.0/24".into(),
+                listen_port: 51820,
+            },
+        };
+        let body: Value = serde_json::from_slice(&serialize_desired(&head, &cache, me).unwrap()).unwrap();
+        let mut expected = serde_json::to_value(&head).unwrap();
+        expected["network"]["peers"] = serde_json::to_value([&peers[0], &peers[2]]).unwrap();
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn label_rules() {
+        assert!(is_label_key("region"));
+        assert!(is_label_key("topology.kubernetes.io/zone"));
+        assert!(!is_label_key("Region"));
+        assert!(!is_label_key(".x"));
+        assert!(is_reserved_label("pool"));
+        assert!(is_reserved_label("paas.io/x"));
+        assert!(!is_reserved_label("paasx"));
+        assert!(is_hostname("ip-10-0-1-23"));
+        assert!(!is_hostname("bad host"));
+    }
+}

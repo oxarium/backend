@@ -1,0 +1,146 @@
+//! HTTP layer: router, middleware stack, extractors and handlers.
+
+pub mod cookies;
+pub mod extract;
+pub mod handlers;
+pub mod middleware;
+pub mod spa;
+
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::middleware::from_fn_with_state;
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post, put};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use http::{HeaderValue, Method, StatusCode};
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::timeout::TimeoutLayer;
+
+use crate::error::AppError;
+use crate::state::AppState;
+use handlers::{admin, approvals, auth, me, projects, system, workspaces};
+
+/// Default request body limit.
+pub const BODY_LIMIT: usize = 64 * 1024;
+/// `PUT .../variables/{key}`: a 32 KiB value can expand up to 6x when
+/// JSON-escaped, so this one route accepts more (the value itself is still
+/// capped at 32768 bytes).
+pub const VARIABLE_BODY_LIMIT: usize = 256 * 1024;
+
+fn cors(state: &AppState) -> CorsLayer {
+    let origins: Vec<HeaderValue> =
+        state.config.allowed_origins.iter().filter_map(|o| HeaderValue::from_str(o).ok()).collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
+        .allow_headers([CONTENT_TYPE, AUTHORIZATION, middleware::REQUEST_ID, middleware::CHANGE_REASON])
+        .expose_headers([middleware::REQUEST_ID, RETRY_AFTER])
+        .max_age(Duration::from_secs(600))
+}
+
+fn api_routes() -> Router<AppState> {
+    Router::new()
+        .route("/healthz", get(system::healthz))
+        .route("/readyz", get(system::readyz))
+        .route("/v1/meta", get(system::meta))
+        // auth
+        .route("/v1/auth/setup", post(auth::setup))
+        .route("/v1/auth/login", post(auth::login))
+        .route("/v1/auth/login/mfa", post(auth::login_mfa))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/token", get(auth::token_info))
+        .route("/v1/invitations/{token}", get(auth::preview_invitation))
+        .route("/v1/invitations/{token}/accept", post(auth::accept_invitation))
+        // me
+        .route("/v1/me", get(me::get).patch(me::update))
+        .route("/v1/me/password", post(me::change_password))
+        .route("/v1/me/mfa/totp", post(me::start_totp))
+        .route("/v1/me/mfa/totp/enable", post(me::enable_totp))
+        .route("/v1/me/mfa/totp/disable", post(me::disable_totp))
+        .route("/v1/me/sessions", get(me::list_sessions))
+        .route("/v1/me/sessions/{session_id}", delete(me::revoke_session))
+        // workspaces
+        .route("/v1/workspaces", get(workspaces::list).post(workspaces::create))
+        .route(
+            "/v1/workspaces/{workspace_id}",
+            get(workspaces::get).patch(workspaces::rename).delete(workspaces::delete),
+        )
+        .route("/v1/workspaces/{workspace_id}/summary", get(workspaces::summary))
+        .route("/v1/workspaces/{workspace_id}/members", get(workspaces::list_members))
+        .route(
+            "/v1/workspaces/{workspace_id}/members/{account_id}",
+            axum::routing::patch(workspaces::change_member_role).delete(workspaces::remove_member),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/invitations",
+            get(workspaces::list_invitations).post(workspaces::create_invitation),
+        )
+        .route("/v1/workspaces/{workspace_id}/invitations/{invitation_id}", delete(workspaces::revoke_invitation))
+        .route("/v1/workspaces/{workspace_id}/tokens", get(workspaces::list_tokens).post(workspaces::create_token))
+        .route("/v1/workspaces/{workspace_id}/tokens/{token_id}", delete(workspaces::revoke_token))
+        .route("/v1/workspaces/{workspace_id}/approvals", get(approvals::list))
+        .route("/v1/workspaces/{workspace_id}/audit", get(workspaces::audit))
+        // projects, environments, variables
+        .route("/v1/workspaces/{workspace_id}/projects", get(projects::list).post(projects::create))
+        .route("/v1/projects/{project_id}", get(projects::get).patch(projects::rename).delete(projects::delete))
+        .route(
+            "/v1/projects/{project_id}/environments",
+            get(projects::list_environments).post(projects::create_environment),
+        )
+        .route("/v1/environments/{environment_id}", delete(projects::delete_environment))
+        .route("/v1/environments/{environment_id}/variables", get(projects::list_variables))
+        .route(
+            "/v1/environments/{environment_id}/variables/{key}",
+            put(projects::set_variable)
+                .layer(DefaultBodyLimit::max(VARIABLE_BODY_LIMIT))
+                .delete(projects::delete_variable),
+        )
+        // approvals
+        .route("/v1/approvals/{approval_id}", get(approvals::get))
+        .route("/v1/approvals/{approval_id}/approve", post(approvals::approve))
+        .route("/v1/approvals/{approval_id}/reject", post(approvals::reject))
+        // admin: operators and fleet
+        .route("/v1/admin/overview", get(admin::overview))
+        .route("/v1/admin/nodes", get(admin::list_nodes))
+        .route("/v1/admin/nodes/{node_id}", get(admin::get_node).delete(admin::remove_node))
+        .route("/v1/admin/nodes/{node_id}/cordon", post(admin::cordon))
+        .route("/v1/admin/nodes/{node_id}/uncordon", post(admin::uncordon))
+        .route("/v1/admin/nodes/{node_id}/drain", post(admin::drain))
+        .route("/v1/admin/join-tokens", get(admin::list_join_tokens).post(admin::create_join_token))
+        .route("/v1/admin/join-tokens/{join_token_id}", delete(admin::revoke_join_token))
+        .route("/v1/admin/workloads", get(admin::list_workloads).post(admin::create_workload))
+        .route(
+            "/v1/admin/workloads/{workload_id}",
+            get(admin::get_workload).patch(admin::update_workload).delete(admin::delete_workload),
+        )
+        .route("/v1/admin/instances/{instance_id}/restart", post(admin::restart_instance))
+        .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
+        .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
+        .route("/v1/admin/audit", get(admin::audit))
+}
+
+/// Builds the application with its full middleware stack.
+pub fn router(state: AppState) -> Router {
+    let routes = api_routes();
+    let routes = match state.config.dashboard_dir.as_deref() {
+        Some(dir) => {
+            let spa = spa::Spa::new(dir);
+            routes.fallback(move |req: Request| spa.clone().serve(req))
+        }
+        None => routes.fallback(|| async { AppError::not_found().into_response() }),
+    };
+    // Layers run outside-in from the last one added.
+    routes
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(axum::middleware::from_fn(middleware::change_reason))
+        .layer(from_fn_with_state(state.clone(), middleware::csrf))
+        .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, state.config.request_timeout))
+        .layer(cors(&state))
+        .layer(CatchPanicLayer::new())
+        .layer(from_fn_with_state(state.clone(), middleware::envelope))
+        .with_state(state)
+}

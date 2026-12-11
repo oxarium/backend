@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+#
+# Static musl binary (mimalloc allocator) on an empty `scratch` image, running
+# as an unprivileged user. Base images are pinned by digest; dependencies are
+# locked (`--locked`) and cached in their own layer with cargo-chef.
+
+ARG CHEF_IMAGE=lukemathwalker/cargo-chef:latest-rust-1.100.1-alpine@sha256:315132933502dc191eeb673883ed3d8ea89828d03f614c60b4fd7c1044c24620
+
+FROM ${CHEF_IMAGE} AS chef
+WORKDIR /build
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+ENV CARGO_TERM_COLOR=never \
+    CARGO_INCREMENTAL=0
+COPY --from=planner /build/recipe.json recipe.json
+# Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
+RUN cargo chef cook --release --locked --recipe-path recipe.json
+COPY . .
+RUN cargo build --release --locked --bin paas-backend \
+ && mkdir -p /out \
+ && cp target/release/paas-backend /out/paas-backend
+
+FROM scratch
+COPY --from=builder /out/paas-backend /paas-backend
+USER 65532:65532
+ENV BIND_ADDR=0.0.0.0:8080 \
+    AGENT_BIND_ADDR=0.0.0.0:8443 \
+    LOG_FORMAT=json
+# 8080: public API (HTTP; terminate TLS in front). 8443: agent listener (TLS 1.3, mTLS).
+EXPOSE 8080 8443
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 CMD ["/paas-backend", "healthcheck"]
+ENTRYPOINT ["/paas-backend"]
+CMD ["serve"]

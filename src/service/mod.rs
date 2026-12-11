@@ -1,0 +1,136 @@
+//! Business rules. Every public function authorizes through
+//! [`crate::policy`], performs multi-step changes in one transaction and
+//! writes the matching audit event inside that same transaction.
+
+pub mod admin;
+pub mod approvals;
+pub mod audit;
+pub mod auth;
+pub mod environments;
+pub mod invitations;
+pub mod me;
+pub mod members;
+pub mod projects;
+pub mod tokens;
+pub mod variables;
+pub mod workspaces;
+
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::domain::Actor;
+use crate::principal::Caller;
+use crate::repo::audit::{NewEvent, Resource};
+
+/// Request metadata for unauthenticated endpoints.
+#[derive(Clone, Debug, Default)]
+pub struct ClientMeta {
+    pub ip: Option<IpAddr>,
+    pub user_agent: Option<String>,
+}
+
+tokio::task_local! {
+    /// The request's `X-Change-Reason` (already normalized), set by the HTTP
+    /// layer for the duration of one request.
+    static CHANGE_REASON: Option<Arc<str>>;
+}
+
+/// Runs `future` with `reason` as the change reason of everything it audits.
+pub async fn with_change_reason<F: Future>(reason: Option<Arc<str>>, future: F) -> F::Output {
+    CHANGE_REASON.scope(reason, future).await
+}
+
+/// The change reason of the current request, if one was sent.
+pub fn change_reason() -> Option<Arc<str>> {
+    CHANGE_REASON.try_with(Clone::clone).ok().flatten()
+}
+
+/// Maximum length of a change reason, in characters.
+pub const CHANGE_REASON_MAX: usize = 500;
+
+/// Normalizes an `X-Change-Reason` value: UTF-8, control characters
+/// stripped, trimmed, at most 500 characters. `Ok(None)` when empty.
+pub fn normalize_change_reason(raw: &[u8]) -> Result<Option<String>, &'static str> {
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid_format")?;
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > CHANGE_REASON_MAX {
+        return Err("too_long");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Who/where for audit events of one request.
+pub struct AuditCtx {
+    pub actor: Actor,
+    pub ip: Option<String>,
+    /// `X-Change-Reason` of the request, recorded as `metadata.reason`.
+    pub reason: Option<Arc<str>>,
+}
+
+impl AuditCtx {
+    pub fn new(actor: Actor, ip: Option<IpAddr>) -> Self {
+        Self { actor, ip: ip.map(|ip| ip.to_string()), reason: change_reason() }
+    }
+
+    /// Background jobs: system actor, no address, no reason.
+    pub fn system() -> Self {
+        Self { actor: Actor::system(), ip: None, reason: None }
+    }
+
+    pub fn from_caller(caller: &Caller) -> Self {
+        Self::new(caller.actor(), caller.ip)
+    }
+
+    pub fn event(&self, workspace_id: Option<Uuid>, action: &'static str) -> NewEvent<'_> {
+        NewEvent {
+            workspace_id,
+            actor: &self.actor,
+            action,
+            resource: None,
+            project_id: None,
+            ip: self.ip.as_deref(),
+            metadata: Value::Object(serde_json::Map::new()),
+            reason: self.reason.as_deref(),
+        }
+    }
+}
+
+impl<'a> NewEvent<'a> {
+    pub fn resource(mut self, resource: Resource<'a>) -> Self {
+        self.resource = Some(resource);
+        self
+    }
+
+    pub fn project(mut self, project_id: Uuid) -> Self {
+        self.project_id = Some(project_id);
+        self
+    }
+
+    pub fn meta(mut self, metadata: Value) -> Self {
+        self.metadata = metadata;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_reason_normalization() {
+        assert_eq!(normalize_change_reason(b"  fix \x07prod\r\n "), Ok(Some("fix prod".to_owned())));
+        assert_eq!(normalize_change_reason(b" \t "), Ok(None));
+        assert_eq!(normalize_change_reason(&[0xff, 0xfe]), Err("invalid_format"));
+        let long = "\u{e9}".repeat(500);
+        assert_eq!(normalize_change_reason(long.as_bytes()).map(|r| r.map(|s| s.chars().count())), Ok(Some(500)));
+        assert_eq!(normalize_change_reason("x".repeat(501).as_bytes()), Err("too_long"));
+    }
+}

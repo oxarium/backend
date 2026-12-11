@@ -1,0 +1,142 @@
+//! `paas-backend [serve]` runs the API; `paas-backend healthcheck` probes a
+//! running instance (used by the container HEALTHCHECK: the image has no shell).
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use paas_backend::config::{Config, healthcheck_target};
+use paas_backend::password::PasswordService;
+use paas_backend::state::AppState;
+use paas_backend::{connect, fleet, http, jobs, prepare_database, server, telemetry};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() -> ExitCode {
+    match std::env::args().nth(1).as_deref() {
+        None | Some("serve") => serve(),
+        Some("healthcheck") => healthcheck(),
+        Some("version" | "--version") => {
+            println!("paas-backend {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("unknown command {other:?}; usage: paas-backend [serve|healthcheck|version]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn serve() -> ExitCode {
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = telemetry::init(config.log_format, &config.log_level) {
+        eprintln!("{err}");
+        return ExitCode::from(2);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "fatal");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(config: Config) -> Result<(), String> {
+    let db = connect(&config, Duration::from_secs(60)).await.map_err(|e| format!("database: {e}"))?;
+    prepare_database(&config, &db, Duration::from_secs(60)).await?;
+    tracing::info!("database migrations applied");
+    if !config.require_mfa {
+        tracing::warn!("REQUIRE_MFA=false: operators and workspace owners/admins may act without TOTP");
+    }
+
+    let passwords =
+        PasswordService::new(config.password_hash_concurrency).await.map_err(|e| format!("password hasher: {e}"))?;
+    let open_files = paas_backend::server::raise_open_files_limit();
+    tracing::info!(open_files = ?open_files, "open-files limit");
+    let bind_addr = config.bind_addr;
+    let agent_addr = config.fleet.bind_addr;
+    let state = AppState::new(config, db, passwords).await.map_err(|e| format!("startup: {e}"))?;
+    let listener =
+        tokio::net::TcpListener::bind(bind_addr).await.map_err(|e| format!("cannot bind {bind_addr}: {e}"))?;
+    let agent_listener =
+        tokio::net::TcpListener::bind(agent_addr).await.map_err(|e| format!("cannot bind {agent_addr}: {e}"))?;
+    tracing::info!(addr = %bind_addr, version = env!("CARGO_PKG_VERSION"), "listening");
+    tracing::info!(
+        addr = %agent_addr,
+        public_url = %state.config.fleet.public_url,
+        ca_pin = %state.fleet.ca.pin,
+        "agent listener ready"
+    );
+
+    let maintenance = tokio::spawn(jobs::run(state.clone()));
+    let background = fleet::spawn_background(&state);
+    // One signal stops both listeners; each drains its own connections
+    // (held agent long-polls answer 204 at once).
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    };
+    let agents = tokio::spawn(fleet::listener::serve(agent_listener, state.clone(), stopped(stop_rx.clone())));
+    tokio::spawn(async move {
+        server::shutdown_signal().await;
+        stop_tx.send_replace(true);
+    });
+    server::serve(listener, http::router(state.clone()), stopped(stop_rx)).await;
+    if let Err(err) = agents.await {
+        tracing::warn!(error = %err, "agent listener task ended abnormally");
+    }
+    for task in background {
+        task.abort();
+    }
+    maintenance.abort();
+    state.db.close().await;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Minimal HTTP/1.1 probe of `GET /healthz` on the configured port.
+fn healthcheck() -> ExitCode {
+    let target = healthcheck_target();
+    let probe = || -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(2))?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut head = [0u8; 16];
+        let mut read = 0;
+        while read < head.len() {
+            match stream.read(&mut head[read..])? {
+                0 => break,
+                n => read += n,
+            }
+        }
+        Ok(head[..read].starts_with(b"HTTP/1.1 200"))
+    };
+    match probe() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("unhealthy: unexpected response from {target}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("unhealthy: {target}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

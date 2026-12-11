@@ -1,0 +1,319 @@
+//! Randomness, hashing, constant-time comparison and authenticated encryption
+//! of secrets at rest (XChaCha20-Poly1305 with key ids for rotation).
+
+use std::collections::HashMap;
+
+use chacha20poly1305::aead::Aead;
+use chacha20poly1305::aead::Payload;
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use data_encoding::BASE64URL_NOPAD;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::config::KeyMaterial;
+use crate::error::{AppError, AppResult};
+
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// Unambiguous lowercase alphabet for recovery codes (no i, l, o, 0, 1).
+const RECOVERY_ALPHABET: &[u8; 31] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+pub const API_TOKEN_PREFIX: &str = "plt_";
+/// 43 base62 characters carry 256 bits of entropy.
+pub const API_TOKEN_RANDOM_LEN: usize = 43;
+pub const API_TOKEN_LEN: usize = API_TOKEN_PREFIX.len() + API_TOKEN_RANDOM_LEN;
+/// Characters of the token shown in listings (`plt_` + 4).
+pub const API_TOKEN_DISPLAY_PREFIX_LEN: usize = 8;
+
+pub fn fill_random(buf: &mut [u8]) -> AppResult<()> {
+    getrandom::fill(buf).map_err(|e| AppError::internal(format_args!("OS randomness unavailable: {e}")))
+}
+
+pub fn random_array<const N: usize>() -> AppResult<[u8; N]> {
+    let mut buf = [0u8; N];
+    fill_random(&mut buf)?;
+    Ok(buf)
+}
+
+/// Uniform random string over `alphabet` (rejection sampling, no modulo bias).
+fn random_string(len: usize, alphabet: &[u8]) -> AppResult<String> {
+    debug_assert!(alphabet.len() <= 256);
+    let limit = 256 - (256 % alphabet.len());
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        fill_random(&mut buf)?;
+        for &b in &buf {
+            if usize::from(b) < limit {
+                out.push(char::from(alphabet[usize::from(b) % alphabet.len()]));
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// Constant-time equality for secrets of possibly different length.
+pub fn ct_eq_secret(a: &[u8], b: &[u8]) -> bool {
+    bool::from(sha256(a).ct_eq(&sha256(b)))
+}
+
+/// 256-bit opaque token for cookies and MFA tickets (base64url, 43 chars).
+pub fn new_opaque_token() -> AppResult<String> {
+    Ok(BASE64URL_NOPAD.encode(&random_array::<32>()?))
+}
+
+pub fn looks_like_opaque_token(value: &str) -> bool {
+    value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `plt_` + 43 base62 characters.
+pub fn new_api_token() -> AppResult<String> {
+    Ok(format!("{API_TOKEN_PREFIX}{}", random_string(API_TOKEN_RANDOM_LEN, BASE62)?))
+}
+
+pub fn looks_like_api_token(value: &str) -> bool {
+    value.len() == API_TOKEN_LEN
+        && value.starts_with(API_TOKEN_PREFIX)
+        && value[API_TOKEN_PREFIX.len()..].bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Invitation link token: 43 base62 characters (URL safe, 256 bits).
+pub fn new_invitation_token() -> AppResult<String> {
+    random_string(API_TOKEN_RANDOM_LEN, BASE62)
+}
+
+pub fn looks_like_invitation_token(value: &str) -> bool {
+    value.len() == API_TOKEN_RANDOM_LEN && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub const JOIN_TOKEN_PREFIX: &str = "pjt_";
+/// Crockford base32, lowercase (ULID alphabet: no i, l, o, u).
+const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+/// 26 Crockford base32 characters for a UUID (the first carries 3 bits).
+pub fn base32_uuid(id: Uuid) -> String {
+    let v = id.as_u128();
+    (0..26).map(|i| char::from(CROCKFORD[((v >> (125 - 5 * i)) & 31) as usize])).collect()
+}
+
+pub fn parse_base32_uuid(text: &str) -> Option<Uuid> {
+    if text.len() != 26 {
+        return None;
+    }
+    let mut v: u128 = 0;
+    for (i, b) in text.bytes().enumerate() {
+        let digit = CROCKFORD.iter().position(|&c| c == b.to_ascii_lowercase())? as u128;
+        if i == 0 && digit > 7 {
+            return None;
+        }
+        v = (v << 5) | digit;
+    }
+    Some(Uuid::from_u128(v))
+}
+
+/// A new join token `pjt_<26 base32 id>_<43 base62 secret>` for `id`; returns
+/// the token and SHA-256 of the secret (the only part stored).
+pub fn new_join_token(id: Uuid) -> AppResult<(String, [u8; 32])> {
+    let secret = random_string(API_TOKEN_RANDOM_LEN, BASE62)?;
+    let hash = sha256(secret.as_bytes());
+    Ok((format!("{JOIN_TOKEN_PREFIX}{}_{secret}", base32_uuid(id)), hash))
+}
+
+/// Splits a join token into its id and secret (format check only).
+pub fn parse_join_token(token: &str) -> Option<(Uuid, &str)> {
+    let rest = token.strip_prefix(JOIN_TOKEN_PREFIX)?;
+    let (id, secret) = rest.split_once('_')?;
+    let id = parse_base32_uuid(id)?;
+    (secret.len() == API_TOKEN_RANDOM_LEN && secret.bytes().all(|b| b.is_ascii_alphanumeric())).then_some((id, secret))
+}
+
+/// Recovery code `xxxx-xxxx-xxxx-xxxx` (16 symbols of 31 = 79 bits).
+pub fn new_recovery_code() -> AppResult<String> {
+    let raw = random_string(16, RECOVERY_ALPHABET)?;
+    Ok(format!("{}-{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12], &raw[12..16]))
+}
+
+/// Canonical form used for hashing: lowercase, separators removed.
+pub fn normalize_recovery_code(input: &str) -> Option<String> {
+    let cleaned: String = input.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
+    (cleaned.len() == 16 && cleaned.bytes().all(|b| RECOVERY_ALPHABET.contains(&b))).then_some(cleaned)
+}
+
+/// A sealed secret: `nonce (24) || ciphertext || tag (16)` plus the key id.
+#[derive(Clone, Debug)]
+pub struct Sealed {
+    pub key_id: String,
+    pub blob: Vec<u8>,
+}
+
+/// What a ciphertext is bound to (AEAD associated data). Binding prevents a
+/// ciphertext from being replayed into another row or column.
+pub enum Aad<'a> {
+    Variable {
+        environment_id: Uuid,
+        key: &'a str,
+    },
+    ApprovalValue {
+        approval_id: Uuid,
+    },
+    TotpSecret {
+        account_id: Uuid,
+    },
+    /// The fleet CA private key (PKCS#8 DER).
+    FleetCaKey {
+        ca_id: Uuid,
+    },
+}
+
+impl Aad<'_> {
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        match self {
+            Self::Variable { environment_id, key } => {
+                out.extend_from_slice(b"variable/v1/");
+                out.extend_from_slice(environment_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(key.as_bytes());
+            }
+            Self::ApprovalValue { approval_id } => {
+                out.extend_from_slice(b"approval-value/v1/");
+                out.extend_from_slice(approval_id.as_bytes());
+            }
+            Self::TotpSecret { account_id } => {
+                out.extend_from_slice(b"totp-secret/v1/");
+                out.extend_from_slice(account_id.as_bytes());
+            }
+            Self::FleetCaKey { ca_id } => {
+                out.extend_from_slice(b"fleet-ca-key/v1/");
+                out.extend_from_slice(ca_id.as_bytes());
+            }
+        }
+        out
+    }
+}
+
+pub struct Keyring {
+    current_id: String,
+    ciphers: HashMap<String, XChaCha20Poly1305>,
+}
+
+impl Keyring {
+    pub fn new(current: &KeyMaterial, previous: &[KeyMaterial]) -> Self {
+        let mut ciphers = HashMap::new();
+        for material in previous.iter().chain(std::iter::once(current)) {
+            ciphers.insert(material.id.clone(), XChaCha20Poly1305::new(&material.key.into()));
+        }
+        Self { current_id: current.id.clone(), ciphers }
+    }
+
+    pub fn seal(&self, plaintext: &[u8], aad: Aad<'_>) -> AppResult<Sealed> {
+        let cipher =
+            self.ciphers.get(&self.current_id).ok_or_else(|| AppError::internal("current encryption key missing"))?;
+        let nonce_bytes = random_array::<24>()?;
+        let nonce = XNonce::from(nonce_bytes);
+        let aad = aad.bytes();
+        let ciphertext = cipher
+            .encrypt(&nonce, Payload { msg: plaintext, aad: &aad })
+            .map_err(|_| AppError::internal("encryption failed"))?;
+        let mut blob = Vec::with_capacity(24 + ciphertext.len());
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ciphertext);
+        Ok(Sealed { key_id: self.current_id.clone(), blob })
+    }
+
+    pub fn open(&self, key_id: &str, blob: &[u8], aad: Aad<'_>) -> AppResult<Vec<u8>> {
+        let cipher = self
+            .ciphers
+            .get(key_id)
+            .ok_or_else(|| AppError::internal(format_args!("unknown encryption key id {key_id}")))?;
+        if blob.len() < 24 + 16 {
+            return Err(AppError::internal("sealed value truncated"));
+        }
+        let (nonce_bytes, ciphertext) = blob.split_at(24);
+        let nonce_arr: [u8; 24] =
+            nonce_bytes.try_into().map_err(|_| AppError::internal("sealed value nonce malformed"))?;
+        let aad = aad.bytes();
+        cipher
+            .decrypt(&XNonce::from(nonce_arr), Payload { msg: ciphertext, aad: &aad })
+            .map_err(|_| AppError::internal("decryption failed (wrong key or tampered ciphertext)"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keyring() -> Keyring {
+        Keyring::new(&KeyMaterial { id: "k2".into(), key: [7; 32] }, &[KeyMaterial { id: "k1".into(), key: [1; 32] }])
+    }
+
+    #[test]
+    fn seal_open_roundtrip_and_aad_binding() {
+        let ring = keyring();
+        let env = Uuid::now_v7();
+        let sealed = ring.seal(b"s3cret", Aad::Variable { environment_id: env, key: "API_KEY" });
+        let Ok(sealed) = sealed else { panic!("seal failed") };
+        assert_eq!(sealed.key_id, "k2");
+        assert!(!sealed.blob.windows(6).any(|w| w == b"s3cret"));
+        let opened = ring.open(&sealed.key_id, &sealed.blob, Aad::Variable { environment_id: env, key: "API_KEY" });
+        assert!(ring.open(&sealed.key_id, &sealed.blob, Aad::FleetCaKey { ca_id: env }).is_err());
+        assert_eq!(opened.ok().as_deref(), Some(&b"s3cret"[..]));
+        // Same ciphertext under another key name or environment must fail.
+        assert!(ring.open(&sealed.key_id, &sealed.blob, Aad::Variable { environment_id: env, key: "OTHER" }).is_err());
+        assert!(
+            ring.open(&sealed.key_id, &sealed.blob, Aad::Variable { environment_id: Uuid::now_v7(), key: "API_KEY" })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn previous_keys_still_decrypt() {
+        let old = Keyring::new(&KeyMaterial { id: "k1".into(), key: [1; 32] }, &[]);
+        let id = Uuid::now_v7();
+        let Ok(sealed) = old.seal(b"x", Aad::TotpSecret { account_id: id }) else { panic!("seal failed") };
+        assert!(keyring().open("k1", &sealed.blob, Aad::TotpSecret { account_id: id }).is_ok());
+    }
+
+    #[test]
+    fn token_formats() {
+        let Ok(token) = new_api_token() else { panic!("rng") };
+        assert!(looks_like_api_token(&token));
+        assert!(!looks_like_api_token("plt_short"));
+        let Ok(code) = new_recovery_code() else { panic!("rng") };
+        assert_eq!(code.len(), 19);
+        assert_eq!(normalize_recovery_code(&code.to_uppercase()).map(|c| c.len()), Some(16));
+        assert!(normalize_recovery_code("0000-0000-0000-0000").is_none());
+        let Ok(opaque) = new_opaque_token() else { panic!("rng") };
+        assert!(looks_like_opaque_token(&opaque));
+    }
+
+    #[test]
+    fn constant_time_compare() {
+        assert!(ct_eq_secret(b"abc", b"abc"));
+        assert!(!ct_eq_secret(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn join_tokens() {
+        let id = Uuid::now_v7();
+        let Ok((token, hash)) = new_join_token(id) else { panic!("token") };
+        assert_eq!(token.len(), 4 + 26 + 1 + 43);
+        let Some((parsed, secret)) = parse_join_token(&token) else { panic!("parse") };
+        assert_eq!(parsed, id);
+        assert_eq!(sha256(secret.as_bytes()), hash);
+        assert_eq!(parse_base32_uuid(&base32_uuid(Uuid::max())), Some(Uuid::max()));
+        assert_eq!(parse_base32_uuid(&base32_uuid(Uuid::nil())), Some(Uuid::nil()));
+        assert!(
+            parse_join_token("pjt_8zzzzzzzzzzzzzzzzzzzzzzzzz_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none()
+        );
+        assert!(parse_join_token("pjt_short_x").is_none());
+        assert!(parse_join_token(&token.replace("pjt_", "plt_")).is_none());
+    }
+}
