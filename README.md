@@ -131,6 +131,11 @@ src/
                  pgwire.rs (protocol 3.0 client), console.rs (SQL console, schema browser),
                  tunnel.rs (WebSocket relay), s3.rs (backup retention), migrations.rs (system
                  migrations), model.rs (API types)
+  compute/       compute and deploy: config.rs (oxarium.toml, ServiceConfig, cron expressions),
+                 hostnames.rs, spec.rs (app instance specs, secret injection), release.rs
+                 (release state machine, pure), controller.rs (deployments and steady state,
+                 runs in the scheduler loop), routes.rs (routes snapshot + long-poll for HTTP
+                 routers, router reports), model.rs (API types)
   policy.rs      the single authorization table (role, token rule, reach per action)
   error.rs       AppError -> RFC 9457 problem+json (stable `code`, `errors[]`, `request_id`)
   config.rs      env parsing/validation      crypto.rs   tokens, hashing, AEAD keyring
@@ -139,6 +144,8 @@ src/
 migrations/0001_init.sql   schema, indexes, append-only audit triggers (embedded, run at startup)
 migrations/0002_*.sql      operators, approval reasons, oxarium_grant_runtime(); 0003_fleet.sql: fleet tables
 migrations/0004_*.sql      databases, roles, sessions, volumes, backups, router reports, approvals for databases
+migrations/0005_compute.sql  project refs, services, runtimes, deployments, app instances, cron runs,
+                           certificates, HTTP router stats, the attention queue
 ```
 
 **Request path.** Middleware, outermost first: `envelope` (request id, problem+json
@@ -754,6 +761,39 @@ rules (wrong node, non-router instance, bad CSR, deleted router fenced) and rout
 tunnel through the real listener (happy path, foreign `Origin` rejected, text frame `1008`,
 per-actor limit); system migrations queued in order with their SQL run on real Postgres; admin
 instance list and node detail with postgres instances.
+
+Iteration 4 (`tests/compute.rs`, 13 tests) runs a cluster per test: the real agent listener, a
+simulated edge node running the `http-router` instance, a simulated `compute` node that
+reports what it is asked to run (healthy, failed, sleeping, stopped, cron runs), and a
+**simulated HTTP router** (`tests/common/http_router.rs`: the instance's real service
+certificate, the routes long-poll, reports; it resolves hosts and internal names from the
+snapshot the way the router does). The controller is driven pass by pass. Covered: deploy of
+images with `oxarium.toml` → services created → rank-ordered release with every spec field
+checked (`secret_env` with user and managed variables, isolation, hosts, health, command) →
+routes snapshot (host, service, upstream address and port, limits, sources, private api only
+internal, workers not routed) → second deployment make-before-break (old `draining`, stopped
+after the drain, gone) → a deployment that never becomes healthy leaves the previous one
+serving → rollback (and `409 no_rollback_target`) → paging and status filter; promote, cancel
+(`409 deployment_in_progress` once releasing), supersede, one deployment at a time; the
+approval path for tokens on production (approve, reject, cancel, supersede, expiry, promote;
+rollback and restart never held; `service.update` / `service.run` / `service.remove`);
+recreate when the new set does not fit and when asked, `insufficient_capacity`,
+`image_pull_failed`; tier limits (`422 tier_limit_exceeded` with `limit`), operator tier and
+resource changes rolled make-before-break without a deployment, replicas, scale to zero,
+`unschedulable`; cron specs, runs recorded (last 100, one row per scheduled time), run now as
+an `instance.run` operation recorded as `manual`; service definitions (limits, `name_taken`,
+`set_by_file`, strict file with the key named, 64 KiB, digest-pinned images,
+`builds_unavailable`, migration files stored and not echoed, delete rules); the permission
+table for viewer/developer/admin/owner, read/write/unrelated/pinned tokens and another
+workspace; `compute_not_ready` without configuration; the project summary and the approvals
+`project_id` filter with paging; the `http-router` identity (node certificates refused on
+router endpoints and the reverse), the operator certificate in the snapshot with its key
+sealed at rest, long-poll wake, router reports, sleeping and unhealthy upstreams; node drain
+and node down (instances placed elsewhere, routes follow), environment and project deletion;
+managed variables in `secret_env` and the restart after a credential rotation; no secret in
+any API answer, audit row, stored spec or TRACE-level log. Unit tests cover hostnames,
+`oxarium.toml` parsing, cron expressions, the release state machine, drains, upstream states,
+the spec builder, compute configuration and the compute permission matrix.
 
 Timing-sensitive tests were made robust against a loaded host without loosening what they
 prove: wake-up latency is measured from the commit of the change (not from the request start),

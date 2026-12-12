@@ -748,12 +748,12 @@ mod tests {
 
     #[test]
     fn memory_fit_and_overcommit() {
-        let nodes = vec![node(1, Pool::Compute, 64_000, 4 * GIB)];
-        let w = vec![workload(1, Pool::Compute, 5, GIB)];
+        let nodes = vec![node(1, Pool::Edge, 64_000, 4 * GIB)];
+        let w = vec![workload(1, Pool::Edge, 5, GIB)];
         let p = plan(&nodes, &w, &[], &[], now(), &mut ids());
         assert_eq!(p.creates.len(), 4);
         assert_eq!(p.reasons[0].1.as_deref(), Some("insufficient_memory"));
-        let mut cpu_bound = workload(2, Pool::Compute, 2, GIB);
+        let mut cpu_bound = workload(2, Pool::Edge, 2, GIB);
         cpu_bound.cpu_millis = 40_000;
         let p = plan(&nodes, &[cpu_bound], &[], &[], now(), &mut ids());
         assert_eq!((p.creates.len(), p.reasons[0].1.as_deref()), (1, Some("insufficient_cpu")));
@@ -762,6 +762,11 @@ mod tests {
         let w = vec![workload(1, Pool::DbFree, 20, GIB)];
         let p = plan(&db, &w, &[], &[], now(), &mut ids());
         assert_eq!(p.creates.len(), 16, "db-free overcommits memory 4x");
+
+        let compute = vec![node(1, Pool::Compute, 64_000, 4 * GIB)];
+        let w = vec![workload(1, Pool::Compute, 20, GIB)];
+        let p = plan(&compute, &w, &[], &[], now(), &mut ids());
+        assert_eq!(p.creates.len(), 8, "compute overcommits memory 2x");
 
         let cpu = vec![node(1, Pool::Compute, 250, 64 * GIB)];
         let w = vec![workload(1, Pool::Compute, 3, GIB)];

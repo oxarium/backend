@@ -1067,7 +1067,12 @@ mod tests {
 
     #[test]
     fn compute_settings() {
-        let base = [("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("COOKIE_SECURE", "false"),
+            ("PUBLIC_DASHBOARD_URL", "http://localhost:5180"),
+        ];
         let cfg = config(&base).unwrap_or_else(|e| panic!("{e}"));
         assert!(!cfg.compute.enabled(), "off until APPS_DOMAIN and HTTP_ROUTER_IMAGE are set");
         assert_eq!(cfg.compute.sandbox, Sandbox::Gvisor);

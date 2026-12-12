@@ -83,8 +83,8 @@ API (humans and tokens), node agents (semi-trusted, trusted only about themselve
 
 ## Dependency review (CVE / RUSTSEC)
 
-Versions are from `Cargo.lock` (279 crates since iteration 3). Checked against the RustSec
-database (1641 advisories, 2026-12-11) with `cargo audit` and `cargo deny check advisories`:
+Versions are from `Cargo.lock` (285 crates since iteration 4). Checked against the RustSec
+database (1641 advisories, 2026-12-12) with `cargo audit` and `cargo deny check advisories`:
 **no known vulnerability applies**. `cargo deny check` reports only duplicate-version warnings
 (base64, block-buffer, cpufeatures, crypto-common, digest, getrandom, hashbrown, rand,
 rand_core, r-efi, sha1, syn, synstructure, windows-sys: the RustCrypto 0.10/0.11 generations
@@ -116,6 +116,7 @@ allow-list.
 | rusty-s3 0.12.0, instant-xml 0.7.9, xmlparser 0.13.6, jiff 1.1.1, md-5 0.11.0, base64 0.23.1, percent-encoding 2.3.2 | none in RustSec | Sans-IO SigV4 signing (query signatures, 5 min). The only XML parsed is `ListObjectsV2` / `DeleteObjects` responses from the configured endpoint, bodies ≤ 8 MiB, 30 s timeout. MD5 only for the `Content-MD5` header S3 requires on `DeleteObjects`. |
 | webpki-roots 1.0.12, rustls-webpki 0.103.17 (now direct), hyper `client` + http-body-util 0.1.5 | see the rustls / hyper rows | Mozilla roots for `https` S3 endpoints (the image has no CA bundle). The router `control` client verifies the router's service certificate with webpki against the fleet CA (no DNS name: it checks the SAN URI of the expected instance). |
 | tokio-postgres, postgres-protocol — **not in the graph** | RUSTSEC-2020-0067 / older postgres crate reports | The console speaks protocol 3.0 itself (`src/db/pgwire.rs`, ~500 lines): extended protocol only (one statement), text results, every message length checked against a 16 MiB cap before allocating, SCRAM-SHA-256 only (no cleartext or MD5 auth accepted), and only ever to a router over mutual TLS. Fuzzing it is a follow-up. |
+| **Iteration 4:** toml 1.2.3 (features `parse`, `serde` only), toml_parser 1.1.7, toml_datetime 1.1.3, serde_spanned 1.1.3, winnow 1.0.5, toml_writer 1.2.0 (in the lock file through toml's manifest, not compiled in: the `display` feature is off) | none in RustSec | Parses the `oxarium.toml` a deployment carries: input capped at 64 KiB before parsing, deserialized into a generic table and then read key by key against a fixed set (unknown keys fail the deployment and are named), never written back. Runs in the request, authenticated (`deployments:write`). |
 | Dev-only: futures-util 0.3.34 | RUSTSEC-2020-0059, RUSTSEC-2020-0062 | Patched; tests only. |
 
 ## Known limitations and follow-ups
