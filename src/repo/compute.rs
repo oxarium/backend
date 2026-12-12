@@ -711,7 +711,7 @@ pub async fn previous_ready(
         "SELECT ",
         deployment_columns!(),
         " FROM deployments \
-         WHERE environment_id = $1 AND status = 'ready' AND ($2::int IS NULL OR number < $2) \
+         WHERE environment_id = $1 AND status = 'ready' AND images_pruned_at IS NULL AND ($2::int IS NULL OR number < $2) \
          ORDER BY number DESC LIMIT 1"
     ))
     .bind(environment_id)

@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod model;
 pub mod registry;
 pub mod release;
+pub mod retention;
 pub mod routes;
 pub mod spec;
 
@@ -45,6 +46,8 @@ pub struct Compute {
     pub signer: tokio::sync::OnceCell<registry::Signer>,
     /// Pull tokens from external registries, kept for a minute.
     pub pulls: registry::PullCache,
+    /// When this process last ran image retention.
+    pub retention_ran: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// The built-in HTTP router workload's name and service identity.
@@ -338,6 +341,7 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = queue_prunes(state).await {
         tracing::warn!(error = ?err, "queueing image prunes failed");
     }
+    retention::maintenance(state).await;
 }
 
 async fn queue_prunes(state: &AppState) -> AppResult<()> {

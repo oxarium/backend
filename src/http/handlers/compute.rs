@@ -20,7 +20,7 @@ use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
-use crate::service::{compute, deployments, registry};
+use crate::service::{compute, deployments, registry, settings};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -340,4 +340,23 @@ pub async fn registry_token(
             response
         }
     }
+}
+
+// ------------------------------------------------------------------ deploy settings
+
+pub async fn get_deploy_settings(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(settings::get(&state, &caller, path_id(&project_id)?).await?))
+}
+
+pub async fn update_deploy_settings(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+    ApiJson(req): ApiJson<settings::UpdateDeploySettingsRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(settings::update(&state, &caller, path_id(&project_id)?, req).await?))
 }

@@ -2337,3 +2337,131 @@ async fn registry_tokens_and_pull_credentials() {
     assert!(!logged.contains("s3cret-pull-password") && !logged.contains("ext-pull-token-1"));
     assert!(!logged.contains(&basic_auth("robot", "s3cret-pull-password")));
 }
+
+/// Deploy settings (admins, humans only), approval before production
+/// deployments, and image retention on the instance's registry.
+#[tokio::test]
+async fn deploy_settings_and_image_retention() {
+    let _ = logs();
+    let registry = common::web::FakeWeb::start().await;
+    let host = registry.host.clone();
+    let c = Cluster::start_with(|env| {
+        env.insert("REGISTRY_HOST".to_owned(), host.clone());
+        env.insert("OUTBOUND_ALLOW_HOSTS".to_owned(), host.clone());
+        env.insert("IMAGE_RETENTION".to_owned(), "2".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let (_, other_prod) = app.create_project(owner, ws, "blog").await;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let admin = app.add_member(owner, ws, "admin@example.com", "admin").await.auth;
+    let (_, token) =
+        app.create_token(owner, ws, &["deployments:read", "deployments:write", "projects:write"], None).await;
+    let settings = format!("/v1/projects/{project}/deploy-settings");
+
+    let defaults = app.get(&settings, &viewer).await;
+    defaults.assert(StatusCode::OK, "");
+    assert_eq!(
+        defaults.body,
+        json!({ "production_deploys": "auto", "preview_variables_from": null, "preview_ttl_days": 7, "preview_limit": 10 })
+    );
+    app.get(&settings, &token).await.assert(StatusCode::OK, "");
+    let change = json!({ "production_deploys": "approval" });
+    app.patch(&settings, &developer, change.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.patch(&settings, &token, change.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for bad in [
+        json!({ "production_deploys": "sometimes" }),
+        json!({ "preview_ttl_days": 0 }),
+        json!({ "preview_ttl_days": 91 }),
+        json!({ "preview_variables_from": other_prod }),
+        json!({ "preview_variables_from": "nope" }),
+        json!({ "preview_variables_from": 7 }),
+    ] {
+        app.patch(&settings, &admin, bad).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    let changed = app
+        .patch(
+            &settings,
+            &admin,
+            json!({ "production_deploys": "approval", "preview_ttl_days": 30, "preview_variables_from": staging }),
+        )
+        .await;
+    changed.assert(StatusCode::OK, "");
+    assert_eq!(changed.body["preview_variables_from"], staging.to_string());
+    assert_eq!(changed.body["preview_ttl_days"], 30);
+    // Absent keys stay; null clears.
+    let cleared = app.patch(&settings, &admin, json!({ "preview_variables_from": null })).await;
+    assert_eq!(cleared.body["preview_variables_from"], Value::Null);
+    assert_eq!(cleared.body["production_deploys"], "approval");
+    assert_eq!(app.patch(&settings, &admin, json!({})).await.body["preview_ttl_days"], 30);
+    let audited = app.get(&format!("/v1/workspaces/{ws}/audit?action=deploy_settings&limit=100"), owner).await;
+    assert_eq!(audited.body["data"].as_array().unwrap().len(), 2, "only real changes: {}", audited.text);
+
+    // `approval`: every production deployment waits for an admin, also a
+    // human's; other environments and rollbacks do not.
+    let project_ref = c.project_ref(project).await;
+    let web = |n: u8| format!("{host}/{project_ref}/web@sha256:{}", format!("{n:02x}").repeat(32));
+    let first = c.released(staging, json!({ "web": web(1) }), Some(WEB_ONLY)).await;
+    let r = c.deploy(owner, prod, json!({ "web": web(1) }), Some(WEB_ONLY)).await;
+    r.assert(StatusCode::CREATED, "");
+    let held = c.finish(uuid_at(&r.body, "/id")).await;
+    assert_eq!(held["status"], "awaiting_approval", "{held}");
+    app.post_empty(&format!("/v1/approvals/{}/approve", uuid_at(&held, "/approval_id")), &admin)
+        .await
+        .assert(StatusCode::OK, "");
+    assert_eq!(c.finish(uuid_at(&held, "/id")).await["status"], "ready");
+    let promoted = app.post_empty(&format!("/v1/deployments/{}/promote", uuid_at(&first, "/id")), owner).await;
+    promoted.assert(StatusCode::CREATED, "");
+    assert_eq!(c.finish(uuid_at(&promoted.body, "/id")).await["status"], "awaiting_approval");
+    app.post_empty(&format!("/v1/deployments/{}/cancel", uuid_at(&promoted.body, "/id")), owner).await;
+    app.patch(&settings, &admin, json!({ "production_deploys": "auto" })).await.assert(StatusCode::OK, "");
+    let r = c.deploy(owner, prod, json!({ "web": web(2) }), Some(WEB_ONLY)).await;
+    assert_eq!(c.finish(uuid_at(&r.body, "/id")).await["status"], "ready");
+
+    // Retention (2 here): older ready deployments stop being rollback and
+    // promote sources; their manifests are deleted unless a kept deployment
+    // still names the image.
+    let second = c.released(staging, json!({ "web": web(2) }), Some(WEB_ONLY)).await;
+    let third = c.released(staging, json!({ "web": web(3) }), Some(WEB_ONLY)).await;
+    c.released(staging, json!({ "web": web(4) }), Some(WEB_ONLY)).await;
+    c.released(staging, json!({ "web": image("web", 9) }), Some(WEB_ONLY)).await;
+    registry.on(|seen| {
+        if seen.method == "DELETE" { common::web::Answer::empty(500) } else { common::web::Answer::empty(404) }
+    });
+    let ran = oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    assert_eq!(ran, (3, 0), "staging #1, #2, #3 are past retention; the registry failed");
+    registry.clear();
+    registry.on(|seen| {
+        if seen.method == "DELETE" { common::web::Answer::empty(202) } else { common::web::Answer::empty(404) }
+    });
+    let ran = oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    assert_eq!(ran, (0, 1), "retried; web(1) and web(2) are still production's");
+    let deletes = registry.requests();
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert_eq!(deletes[0].path, format!("/v2/{project_ref}/web/manifests/sha256:{}", "03".repeat(32)));
+    let bearer = deletes[0].header("authorization").unwrap().strip_prefix("Bearer ").unwrap().to_owned();
+    assert_eq!(
+        jwt_claims(&bearer)["access"],
+        json!([{ "type": "repository", "name": format!("{project_ref}/web"), "actions": ["delete"] }])
+    );
+    assert_eq!(oxarium_backend::compute::retention::run(&app.state).await.unwrap(), (0, 0));
+    for pruned in [&first, &second, &third] {
+        let id = uuid_at(pruned, "/id");
+        app.post(&format!("/v1/environments/{staging}/rollback"), owner, json!({ "deployment_id": id }))
+            .await
+            .assert(StatusCode::CONFLICT, "no_rollback_target");
+        app.post_empty(&format!("/v1/deployments/{id}/promote"), owner)
+            .await
+            .assert(StatusCode::CONFLICT, "deployment_not_promotable");
+    }
+    // The default target is the newest deployment that is still kept.
+    let back = app.post(&format!("/v1/environments/{staging}/rollback"), owner, json!({})).await;
+    back.assert(StatusCode::CREATED, "");
+    assert_eq!(c.finish(uuid_at(&back.body, "/id")).await["status"], "ready");
+    assert_eq!(c.runtime(staging, "web").await["image"], web(4));
+}

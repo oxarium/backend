@@ -513,6 +513,7 @@ pub async fn create(
             })
             .collect()
     };
+    let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let row = insert_plan(
         &mut tx,
         state,
@@ -524,7 +525,7 @@ pub async fn create(
             git,
             config_text: source.config.as_deref(),
             release_command,
-            needs_approval: caller.principal.is_token() && env.kind == EnvironmentKind::Production,
+            needs_approval: env.kind == EnvironmentKind::Production && (caller.principal.is_token() || by_setting),
             schema_newer: false,
             failure,
             services,
@@ -627,10 +628,14 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, target.id).await?.ok_or_else(AppError::not_found)?;
+    if repo::settings::is_pruned(&mut *tx, source.id).await? {
+        return Err(not_promotable("The images of this deployment are past retention."));
+    }
     let services = reuse(&repo::compute::deployment_services(&mut *tx, &[source.id]).await?);
     if services.is_empty() {
         return Err(not_promotable("The deployment has no images to promote."));
     }
+    let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let row = insert_plan(
         &mut tx,
         state,
@@ -646,7 +651,7 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
                 command["state"] = json!("pending");
                 command
             }),
-            needs_approval: caller.principal.is_token() && env.kind == EnvironmentKind::Production,
+            needs_approval: env.kind == EnvironmentKind::Production && (caller.principal.is_token() || by_setting),
             schema_newer: false,
             failure: None,
             services,
@@ -708,7 +713,11 @@ pub async fn rollback(
                 .ok_or_else(no_rollback_target)?
         }
     };
-    if target.status != DeploymentStatus::Ready || Some(target.id) == env.active_deployment_id {
+    if target.status != DeploymentStatus::Ready
+        || Some(target.id) == env.active_deployment_id
+        // Past retention: its images may be gone.
+        || repo::settings::is_pruned(&mut *tx, target.id).await?
+    {
         return Err(no_rollback_target());
     }
     let services = reuse(&repo::compute::deployment_services(&mut *tx, &[target.id]).await?);

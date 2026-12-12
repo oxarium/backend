@@ -470,7 +470,7 @@ async fn exchange(state: &AppState, host: &str, repository: &str, credential: &C
 }
 
 /// Operator-listed hosts are reached as configured, also over plain HTTP.
-fn outbound_plain(state: &AppState, host: &str) -> bool {
+pub(crate) fn outbound_plain(state: &AppState, host: &str) -> bool {
     let (name, port) = match host.rsplit_once(':') {
         Some((name, port)) => (name, port.parse().unwrap_or(80)),
         None => (host, 80),

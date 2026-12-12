@@ -20,6 +20,7 @@ pub mod operators;
 pub mod projects;
 pub mod registry;
 pub mod sessions;
+pub mod settings;
 pub mod setup;
 pub mod tokens;
 pub mod variables;

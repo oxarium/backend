@@ -189,6 +189,10 @@ pub struct ComputeConfig {
     /// The instance's registry (`host[:port]`); repositories are
     /// `<REGISTRY_HOST>/<project ref>/<service>`.
     pub registry_host: Option<String>,
+    /// Successful deployments per environment whose images are kept.
+    pub image_retention: u32,
+    /// Preview environments a project may have.
+    pub preview_limit: u32,
     pub http_router_image: Option<String>,
     pub http_router_replicas: u32,
     /// Operator-supplied certificate for `*.<apps_domain>` (PEM files, read at start).
@@ -823,6 +827,8 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     ComputeConfig {
         apps_domain,
         registry_host,
+        image_retention: parse_num(get("IMAGE_RETENTION"), 10, 1..=100, "IMAGE_RETENTION", errors),
+        preview_limit: parse_num(get("PREVIEW_LIMIT"), 10, 0..=100, "PREVIEW_LIMIT", errors),
         http_router_image,
         http_router_replicas,
         tls_cert_file,

@@ -107,6 +107,8 @@ All variables are read once and validated at startup; every problem is reported 
 | `APP_STATIC_CPU_MILLIS` / `_MEMORY_MB` | `50` / `32` | size of a service with the `static` runtime |
 | `COMPUTE_DRAIN_S` | `30` | seconds an old instance keeps in-flight requests after a release switched (0–300) |
 | `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token` and pull tokens in instance specs |
+| `IMAGE_RETENTION` | `10` | successful deployments per environment whose images are kept (1–100) |
+| `PREVIEW_LIMIT` | `10` | preview environments a project may have (0–100) |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
 | `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
 | `BUILD_ON_SYSTEM_NODE` | `false` | parsed only (builds are a later slice) |
@@ -752,6 +754,22 @@ Deviations: the `registry` system workload is not placed by the control plane ye
 token from an external registry lives as long as that registry says (usually 5 minutes), so a
 node that pulls later than that reports `image_pull_failed` until its desired state is
 rendered again.
+
+### Deploy settings and image retention
+
+`GET/PATCH /v1/projects/{id}/deploy-settings` (PATCH: admins, humans only). With
+`production_deploys: approval` every deployment and promotion to production waits for an
+admin, whoever creates it (rollback and restart never need approval).
+`preview_variables_from` must name an environment of the project; `preview_limit` is
+`PREVIEW_LIMIT`.
+
+Retention runs hourly: ready deployments beyond the `IMAGE_RETENTION` most recent of an
+environment (never the one served) are marked (`images_pruned_at`) and stop being rollback
+(`409 no_rollback_target`) and promote sources; then their manifests on `REGISTRY_HOST` are
+deleted unless a deployment that is kept or still on its way names the same image. A failed
+delete is tried again. Deviation: the registry's weekly garbage collection is not started by
+the control plane yet (the registry workload is not placed by it), so deleted manifests free
+their layers only when the operator runs it.
 
 ## Tests
 
