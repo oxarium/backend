@@ -14,6 +14,7 @@ pub mod databases;
 pub mod domains;
 pub mod environments;
 pub mod fleet;
+pub mod github;
 pub mod invitations;
 pub mod logs;
 pub mod members;
