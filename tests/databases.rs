@@ -2461,3 +2461,199 @@ async fn system_migrations_are_queued_in_order_and_their_sql_runs() {
     }
     c.drop_test_databases().await;
 }
+
+/// `SELECT count(*) FROM <table>` as `role`; `None` when refused.
+async fn count_as(conn: &mut PgConnection, role: &str, table: &str) -> Option<i64> {
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}"))).execute(&mut *tx).await.unwrap();
+    let n = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"))).fetch_one(&mut *tx).await;
+    tx.rollback().await.ok();
+    n.ok()
+}
+
+/// Runs the pending `postgres.system_migration` of the db node as the node
+/// agent would (twice: every script must be idempotent), reports success and
+/// returns the names in the order they were queued.
+async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
+    let rename = |sql: &str| {
+        let mut sql = sql
+            .replace("oxarium_admin", &format!("oxr_{db_ref}_admin"))
+            .replace("oxarium_system", &format!("oxr_{db_ref}_system"))
+            .replace(" TO migration", &format!(" TO {}", pg_role(db_ref, "migration")))
+            .replace("AUTHORIZATION migration", &format!("AUTHORIZATION {}", pg_role(db_ref, "migration")));
+        for role in ["platform", "readonly", "migration", "app"] {
+            sql = sql
+                .replace(&format!("\"{role}\""), &format!("\"{}\"", pg_role(db_ref, role)))
+                .replace(&format!("'{role}'"), &format!("'{}'", pg_role(db_ref, role)));
+        }
+        sql
+    };
+    let mut names = Vec::new();
+    for _ in 0..10 {
+        c.pass().await;
+        let desired = c.db_node.desired(0, 0).await.body;
+        let ops: Vec<Value> = desired["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["kind"] == "postgres.system_migration")
+            .cloned()
+            .collect();
+        let Some(op) = ops.first() else { return names };
+        assert_eq!(ops.len(), 1, "one at a time: {desired}");
+        let name = op["params"]["name"].as_str().unwrap().to_owned();
+        let sql = format!("BEGIN;\n{}\nCOMMIT;", rename(op["params"]["sql"].as_str().unwrap()));
+        assert!(!sql.contains("{{"), "{name}: placeholders are rendered");
+        let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
+        for _ in 0..2 {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&mut admin)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        admin.close().await.ok();
+        c.db_node
+            .report(
+                desired["generation"].as_i64().unwrap(),
+                json!([]),
+                json!([{ "id": op["id"], "state": "succeeded" }]),
+            )
+            .await
+            .assert(200, "");
+        names.push(name);
+    }
+    panic!("system migrations do not end: {names:?}");
+}
+
+#[tokio::test]
+async fn auth_schemas_are_created_when_sign_in_is_enabled() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let ws = c.owner.workspace_id;
+    let r = app.post_empty(&format!("/v1/workspaces/{ws}/database"), &c.owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    let db_ref = r.body["ref"].as_str().unwrap().to_owned();
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+
+    // Without end-user sign-in only the iteration-3 schemas.
+    assert_eq!(run_system_migrations(&c, &db_ref).await, ["0001_platform", "0002_workspace_schemas"]);
+
+    // Sign-in turned on (what `PUT /v1/workspaces/{id}/auth` stores): the
+    // `platform` credential and the auth migrations, in order.
+    sqlx::query("INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, true)")
+        .bind(ws)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    assert!(oxarium_backend::service::databases::ensure_platform_credential(&mut conn, &app.state, id).await.unwrap());
+    assert!(!oxarium_backend::service::databases::ensure_platform_credential(&mut conn, &app.state, id).await.unwrap());
+    drop(conn);
+    // The spec's roles and the routers' logins never carry `platform`; the
+    // routes snapshot has its upstream key (trusted mode on `control`).
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    assert!(!desired.to_string().contains("\"platform\""), "{desired}");
+    let routes = c.sync_routes().await;
+    let route = routes["databases"].as_array().unwrap().iter().find(|d| d["ref"] == db_ref.as_str()).unwrap().clone();
+    assert!(route["roles"].get("platform").is_some(), "{route}");
+    assert!(!route["logins"].as_array().unwrap().iter().any(|l| l["user"] == "platform"), "{route}");
+    let listed = c.get_db(id).await;
+    assert!(!listed.to_string().contains("platform"), "not a tenant role: {listed}");
+
+    assert_eq!(
+        run_system_migrations(&c, &db_ref).await,
+        ["auth_0001_platform_role", oxarium_backend::enduser::schema::LATEST]
+    );
+    assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
+
+    // What each role may see.
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    let platform = pg_role(&db_ref, "platform");
+    let readonly = pg_role(&db_ref, "readonly");
+    let app_role = pg_role(&db_ref, "app");
+    let (login, member): (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT rolcanlogin, pg_has_role('{platform}', 'oxr_{db_ref}_system', 'member') FROM pg_roles \
+          WHERE rolname = '{platform}'"
+    )))
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(login && member);
+    let user_id = Uuid::now_v7();
+    let as_role = |role: &str, sql: &str| format!("BEGIN; SET LOCAL ROLE {role}; {sql}; COMMIT;");
+    // `platform` writes users and their secrets (row security lets it through).
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!(
+            "INSERT INTO auth.users (id, email, email_verified) VALUES ('{user_id}', 'ana@example.com', true); \
+             INSERT INTO auth_private.passwords (user_id, hash) VALUES ('{user_id}', '$argon2id$x')"
+        ),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    for role in [&readonly, &app_role] {
+        // Refused, or (the test kit makes `app` a member of pg_read_all_data,
+        // production does not) no row through row security.
+        for table in ["auth_private.passwords", "auth.users"] {
+            let seen = count_as(&mut admin, role, table).await;
+            assert!(!matches!(seen, Some(n) if n > 0), "{role} must not read {table}: {seen:?}");
+        }
+        assert_eq!(count_as(&mut admin, role, "auth.users_view").await, Some(1), "{role} reads the users view");
+    }
+    assert_eq!(count_as(&mut admin, &readonly, "auth_private.passwords").await, None, "no grant to readonly");
+    assert_eq!(count_as(&mut admin, &platform, "auth_private.passwords").await, Some(1));
+    let readonly_member: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_has_role('{readonly}', 'pg_read_all_data', 'member')"
+    )))
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(!readonly_member, "readonly no longer reads everything");
+    // Row security is the second line: a role granted the table by mistake sees nothing.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA auth_private TO {readonly}; GRANT SELECT ON auth_private.passwords TO {readonly}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(count_as(&mut admin, &readonly, "auth_private.passwords").await, Some(0));
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+          WHERE table_schema = 'auth' AND table_name = 'users_view' ORDER BY ordinal_position",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        ["id", "email", "name", "created_at", "email_verified", "picture_url", "status", "last_seen_at"]
+    );
+    admin.close().await.ok();
+
+    // The schema browser flags both schemas as platform-owned.
+    let schema = app.get(&format!("/v1/databases/{id}/schema"), &c.owner.auth).await;
+    for name in ["auth", "auth_private"] {
+        let found = schema.body["schemas"].as_array().unwrap().iter().find(|s| s["name"] == name).cloned();
+        if let Some(found) = found {
+            assert_eq!(found["locked"], true, "{name}");
+        }
+    }
+    let mut conn = PgConnection::connect(&c.router.pg.admin_url).await.unwrap();
+    for name in ["admin", "system", "platform"] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pg_database(&db_ref))))
+            .execute(&mut conn)
+            .await
+            .ok();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS oxr_{db_ref}_{name}")))
+            .execute(&mut conn)
+            .await
+            .ok();
+    }
+    c.drop_test_databases().await;
+}
