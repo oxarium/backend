@@ -47,6 +47,8 @@ const FAILED_RETRY_S: f64 = 5.0;
 /// A deployment whose job runs is looked at again this often (the job also
 /// queues the environment when it ends).
 const JOB_RECHECK_S: f64 = 5.0;
+/// How long a deployment waits for a database that is being created.
+const DATABASE_WAIT: time::Duration = time::Duration::minutes(15);
 
 /// What one pass left behind.
 #[derive(Debug, Default)]
@@ -381,6 +383,17 @@ async fn advance(
         // is computed against the environment's database.
         S::Queued => {
             if d.migration_plan.is_none() {
+                // A preview's database is created with its first deployment:
+                // the plan waits until it is there.
+                let database = repo::migrations::environment_database(&mut *conn, world.env.id).await?;
+                if database.as_ref().is_some_and(|(_, _, status)| status == "provisioning") {
+                    if cx.now - d.created_at > DATABASE_WAIT {
+                        let detail = "the environment's database did not become ready";
+                        return fail(conn, cx, cap, world, d, "migration_failed", detail).await;
+                    }
+                    cx.again(JOB_RECHECK_S);
+                    return Ok(false);
+                }
                 if repo::compute::deployment_file_count(&mut *conn, d.id).await? == 0 {
                     // No files: nothing to compare with the database.
                     let database =

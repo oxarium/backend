@@ -384,10 +384,26 @@ pub async fn create(
         Some(_) => return Err(AppError::field("source.type", "invalid_format")),
     }
     let mut errors = Vec::new();
-    if req.preview.is_some() {
-        // Preview environments per branch come with the GitHub slice.
-        errors.push(FieldError::new("preview", "not_supported"));
-    }
+    // `preview { branch }` on the production environment: the deployment
+    // goes to that branch's preview environment.
+    let preview_branch = match req.preview.as_ref() {
+        None | Some(Value::Null) => None,
+        Some(_) if env_ref.kind != EnvironmentKind::Production => {
+            errors.push(FieldError::new("preview", "invalid_value"));
+            None
+        }
+        Some(preview) => match preview.get("branch").and_then(Value::as_str) {
+            Some(branch) if crate::service::previews::is_branch(branch) => Some(branch.to_owned()),
+            Some(_) => {
+                errors.push(FieldError::new("preview.branch", "invalid_format"));
+                None
+            }
+            None => {
+                errors.push(FieldError::new("preview.branch", "required"));
+                None
+            }
+        },
+    };
     let images = source.images.unwrap_or_default();
     if images.is_empty() {
         errors.push(FieldError::new("source.images", "required"));
@@ -416,6 +432,13 @@ pub async fn create(
     }
 
     let audit = AuditCtx::from_caller(caller);
+    let env_ref = match preview_branch {
+        Some(branch) => {
+            let id = crate::service::previews::find_or_create(state, &audit, &env_ref, &branch).await?;
+            repo::environments::get_ref(&state.db, id).await?.ok_or_else(AppError::not_found)?
+        }
+        None => env_ref,
+    };
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;

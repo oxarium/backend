@@ -13,6 +13,7 @@ pub mod environments;
 pub mod invitations;
 pub mod me;
 pub mod members;
+pub mod previews;
 pub mod projects;
 pub mod registry;
 pub mod settings;

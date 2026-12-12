@@ -771,6 +771,24 @@ delete is tried again. Deviation: the registry's weekly garbage collection is no
 the control plane yet (the registry workload is not placed by it), so deleted manifests free
 their layers only when the operator runs it.
 
+### Preview environments
+
+`POST /v1/environments/{production id}/deployments` with `preview: { branch }` deploys to
+that branch's preview environment and creates it when missing (`deployments:write` is enough):
+`kind: preview`, `auto_created`, `git_branch`, named after the branch (slug; cut and marked
+with 6 hex characters of the branch's hash when it is long, reserved or taken). At creation
+the user variables of `preview_variables_from` are copied (re-sealed for the new
+environment; never production's unless the project names it), and a free-tier database is
+created when production has one; the first deployment waits for it (up to 15 min), migrates
+and seeds it once. `PREVIEW_LIMIT` counts every preview environment of the project
+(`409 preview_limit`, also for environments created by hand).
+
+An auto-created preview is removed with its instances, database (no confirmation; backups
+follow retention) and variables: by `DELETE /v1/environments/{id}`, when its branch goes
+(`service::previews::remove_for_branch`, called by the GitHub webhook), or by the minute job
+after `preview_ttl_days` without a deployment or a request. Environments created by hand are
+never removed automatically.
+
 ## Tests
 
 ```sh

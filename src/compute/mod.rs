@@ -342,6 +342,9 @@ pub async fn maintenance(state: &AppState) {
         tracing::warn!(error = ?err, "queueing image prunes failed");
     }
     retention::maintenance(state).await;
+    if let Err(err) = crate::service::previews::expire(state).await {
+        tracing::warn!(error = ?err, "removing idle previews failed");
+    }
 }
 
 async fn queue_prunes(state: &AppState) -> AppResult<()> {

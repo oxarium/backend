@@ -51,6 +51,8 @@ pub async fn create(
         Some(name) => name.to_owned(),
     };
     let mut tx = state.db.begin().await?;
+    repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    crate::service::previews::ensure_room(&mut tx, state, project.id).await?;
     let env =
         match repo::environments::insert(&mut *tx, project.workspace_id, project.id, &name, EnvironmentKind::Preview)
             .await
@@ -85,6 +87,10 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
             ErrorCode::ProductionProtected,
             "The production environment cannot be deleted.",
         ));
+    }
+    // An auto-created preview goes with its database (no confirmation).
+    if crate::service::previews::remove(state, &AuditCtx::from_caller(caller), env.id, "deleted").await? {
+        return Ok(());
     }
     let mut tx = state.db.begin().await?;
     // Its app instances leave their nodes with it.

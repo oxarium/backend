@@ -17,6 +17,7 @@ pub mod members;
 pub mod mfa;
 pub mod migrations;
 pub mod operators;
+pub mod previews;
 pub mod projects;
 pub mod registry;
 pub mod sessions;

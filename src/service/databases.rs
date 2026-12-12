@@ -411,6 +411,39 @@ pub async fn create(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
     Ok(Outcome::Applied(reload(state, id).await?))
 }
 
+/// A preview's database, created with the environment (free tier). The
+/// caller holds the transaction that created the environment.
+pub async fn create_for_preview(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &repo::environments::EnvironmentRef,
+) -> AppResult<Effects> {
+    let id = Uuid::now_v7();
+    let db_ref = new_db_ref()?;
+    create_project_database(conn, state, audit, env, id, &db_ref, &audit.actor, None).await
+}
+
+/// Deletes the database of an environment that is being removed (an
+/// auto-created preview): no confirmation, backups follow retention.
+pub async fn delete_for_environment(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    environment_id: Uuid,
+) -> AppResult<Effects> {
+    let mut effects = Effects::default();
+    for id in repo::databases::live_of_environment(&mut *conn, environment_id).await? {
+        let Some(row) = repo::databases::lock_one(conn, id).await? else { continue };
+        if row.status == "deleting" {
+            continue;
+        }
+        effects.merge(delete_locked(conn, state, &row).await?);
+        audit_db(conn, audit, &row, "database.deleted", json!({ "retention_days": spec::RETENTION_DAYS })).await?;
+    }
+    Ok(effects)
+}
+
 fn database_exists() -> AppError {
     AppError::conflict(ErrorCode::DatabaseExists, "This environment already has a database.")
 }

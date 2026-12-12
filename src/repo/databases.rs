@@ -1397,3 +1397,11 @@ pub async fn moving_from(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<i64, 
 pub async fn all_live(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM databases WHERE status <> 'deleting' ORDER BY id").fetch_all(db).await
 }
+
+/// Databases of an environment that are not being deleted.
+pub async fn live_of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM databases WHERE environment_id = $1 AND status <> 'deleting' ORDER BY id")
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}

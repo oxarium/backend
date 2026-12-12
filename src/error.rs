@@ -53,6 +53,7 @@ pub enum ErrorCode {
     DeploymentInProgress,
     DeploymentNotPromotable,
     NoRollbackTarget,
+    PreviewLimit,
     TierLimitExceeded,
     MigrationChanged,
     // Agent listener (fleet-protocol.md).
@@ -106,6 +107,7 @@ impl ErrorCode {
             Self::DeploymentInProgress => "deployment_in_progress",
             Self::DeploymentNotPromotable => "deployment_not_promotable",
             Self::NoRollbackTarget => "no_rollback_target",
+            Self::PreviewLimit => "preview_limit",
             Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::MigrationChanged => "migration_changed",
             Self::JoinTokenInvalid => "join_token_invalid",

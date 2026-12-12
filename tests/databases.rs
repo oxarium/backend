@@ -2151,6 +2151,186 @@ async fn deployments_plan_and_run_migrations_and_the_release_command() {
     c.drop_test_databases().await;
 }
 
+/// A deployment for a branch creates that branch's preview environment:
+/// variables copied from the environment the project names, a database
+/// when production has one (migrated and seeded once), removed with
+/// everything it has when the branch goes or nothing happened for too long.
+#[tokio::test]
+async fn previews_per_branch_with_variables_database_and_removal() {
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), APPS_DOMAIN.to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
+        env.insert("COMPUTE_DRAIN_S".to_owned(), "0".to_owned());
+        env.insert("PREVIEW_LIMIT".to_owned(), "3".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    oxarium_backend::compute::startup(&app.state).await.unwrap();
+    let apps = Apps { c: &c, node: c.node("compute", "compute-1").await };
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let prod_db = c.ready_db(owner, prod).await;
+    let prod_ref = prod_db["ref"].as_str().unwrap().to_owned();
+    c.platform_schema(&prod_ref).await;
+    app.put(&format!("/v1/environments/{staging}/variables/STRIPE_KEY"), owner, json!({ "value": "sk_test_123" }))
+        .await
+        .assert(StatusCode::OK, "");
+    app.put(&format!("/v1/environments/{prod}/variables/STRIPE_KEY"), owner, json!({ "value": "sk_live_999" }))
+        .await
+        .assert(StatusCode::OK, "");
+    app.patch(&format!("/v1/projects/{project}/deploy-settings"), owner, json!({ "preview_variables_from": staging }))
+        .await
+        .assert(StatusCode::OK, "");
+
+    const CONFIG: &str = "[services.web]\nkind = \"web\"\n";
+    let init = ("0001_init.sql", "CREATE TABLE items (id int PRIMARY KEY, name text);");
+    let body = |branch: &str, n: u8| {
+        json!({
+            "source": {
+                "type": "images", "images": { "web": image("web", n) }, "config": CONFIG,
+                "migrations": files(&[init])["files"], "seed": "INSERT INTO items VALUES (1, 'seeded');",
+            },
+            "preview": { "branch": branch },
+        })
+    };
+    let deployments = format!("/v1/environments/{prod}/deployments");
+    // Only on the production environment, only for a branch name.
+    app.post(&format!("/v1/environments/{staging}/deployments"), owner, body("feature/Login", 1))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    for bad in ["", "a b", "a..b", "-x"] {
+        app.post(&deployments, owner, body(bad, 1)).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+
+    // A token that may deploy needs nothing else.
+    let (_, token) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let created = app.post(&deployments, &token, body("feature/Login", 1)).await;
+    created.assert(StatusCode::CREATED, "");
+    let preview = uuid_at(&created.body, "/environment_id");
+    assert_ne!(preview, prod);
+    let d1 = uuid_at(&created.body, "/id");
+    let envs = app.get(&format!("/v1/projects/{project}/environments"), owner).await;
+    let env = envs.body["data"].as_array().unwrap().iter().find(|e| e["id"] == preview.to_string()).unwrap().clone();
+    assert_eq!(env["name"], "feature-login");
+    assert_eq!(env["kind"], "preview");
+    assert_eq!(env["git_branch"], "feature/Login");
+    assert_eq!(env["auto_created"], true);
+
+    // Its database is created with it; the deployment waits for it.
+    let db = app.get(&format!("/v1/environments/{preview}/database"), owner).await;
+    db.assert(StatusCode::OK, "");
+    assert_eq!(db.body["status"], "provisioning");
+    assert_eq!(db.body["tier"], "free");
+    let preview_ref = db.body["ref"].as_str().unwrap().to_owned();
+    oxarium_backend::compute::controller::run_pass(&app.state).await.unwrap();
+    assert_eq!(apps.deployment(d1).await["status"], "queued");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.sync_routes().await;
+    c.platform_schema(&preview_ref).await;
+    let d = apps.finish(d1, None).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(d["migrations"]["pending"][0]["name"], "0001_init.sql");
+    assert_eq!(c.scalar(&preview_ref, "SELECT count(*) FROM items WHERE name = 'seeded'").await, 1);
+    assert_eq!(c.scalar(&prod_ref, "SELECT count(*) FROM pg_tables WHERE tablename = 'items'").await, 0);
+    // Variables of the named environment, never production's.
+    let desired = apps.node.desired(0, 0).await.body;
+    let spec = desired["instances"].as_array().unwrap().iter().find(|i| i["spec"]["image"] == image("web", 1)).unwrap();
+    assert_eq!(spec["spec"]["secret_env"]["STRIPE_KEY"], "sk_test_123");
+    assert!(spec["spec"]["secret_env"]["DATABASE_URL"].as_str().unwrap().contains(&preview_ref));
+    assert_eq!(spec["spec"]["env"]["OXARIUM_ENVIRONMENT"], "feature-login");
+
+    // The next deployment for the branch goes to the same environment; the
+    // seed ran once.
+    app.put(&format!("/v1/environments/{staging}/variables/STRIPE_KEY"), owner, json!({ "value": "changed-later" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let again = app.post(&deployments, owner, body("feature/Login", 2)).await;
+    again.assert(StatusCode::CREATED, "");
+    assert_eq!(uuid_at(&again.body, "/environment_id"), preview);
+    let d = apps.finish(uuid_at(&again.body, "/id"), None).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(c.scalar(&preview_ref, "SELECT count(*) FROM items").await, 1);
+    let desired = apps.node.desired(0, 0).await.body;
+    let spec = desired["instances"].as_array().unwrap().iter().find(|i| i["spec"]["image"] == image("web", 2)).unwrap();
+    assert_eq!(spec["spec"]["secret_env"]["STRIPE_KEY"], "sk_test_123", "copied once, at creation");
+
+    // A branch whose slug is taken gets a hashed name; then the limit (3,
+    // counting the hand-made `staging`).
+    let third = app.post(&deployments, owner, body("staging", 3)).await;
+    third.assert(StatusCode::CREATED, "");
+    let third_env = uuid_at(&third.body, "/environment_id");
+    assert_ne!(third_env, staging);
+    let envs = app.get(&format!("/v1/projects/{project}/environments"), owner).await;
+    let name = envs.body["data"].as_array().unwrap().iter().find(|e| e["id"] == third_env.to_string()).unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(name.starts_with("staging-") && name.len() == 14, "{name}");
+    app.post(&deployments, owner, body("one-more", 4)).await.assert(StatusCode::CONFLICT, "preview_limit");
+    app.post(&format!("/v1/projects/{project}/environments"), owner, json!({ "name": "by-hand" }))
+        .await
+        .assert(StatusCode::CONFLICT, "preview_limit");
+    // An existing preview still deploys at the limit.
+    app.post(&deployments, owner, body("staging", 3)).await.assert(StatusCode::CREATED, "");
+
+    // Deleting an auto-created preview takes its database along (no
+    // confirmation); the hand-made one still refuses while it has one.
+    let third_db = app.get(&format!("/v1/environments/{third_env}/database"), owner).await;
+    third_db.assert(StatusCode::OK, "");
+    app.delete(&format!("/v1/environments/{third_env}"), owner).await.assert(StatusCode::NO_CONTENT, "");
+    app.get(&format!("/v1/environments/{third_env}/database"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    assert!(c.audit_actions("database.deleted").await.iter().any(|e| e["resource"]["id"] == third_db.body["id"]));
+
+    // The branch goes away (pull request closed, branch deleted).
+    let fourth = app.post(&deployments, owner, body("pr/7", 5)).await;
+    fourth.assert(StatusCode::CREATED, "");
+    let system = oxarium_backend::service::AuditCtx::system();
+    let gone = oxarium_backend::service::previews::remove_for_branch(&app.state, &system, project, "pr/7").await;
+    assert!(gone.unwrap());
+    assert!(
+        !oxarium_backend::service::previews::remove_for_branch(&app.state, &system, project, "pr/7").await.unwrap()
+    );
+    app.get(&format!("/v1/deployments/{}", uuid_at(&fourth.body, "/id")), owner)
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Idle: no deployment and no request for `preview_ttl_days` (7).
+    assert_eq!(oxarium_backend::service::previews::expire(&app.state).await.unwrap(), 0);
+    sqlx::query("UPDATE environments SET created_at = created_at - interval '8 days' WHERE project_id = $1")
+        .bind(project)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(oxarium_backend::service::previews::expire(&app.state).await.unwrap(), 0, "it has recent deployments");
+    sqlx::query("UPDATE deployments SET created_at = created_at - interval '8 days' WHERE environment_id = $1")
+        .bind(preview)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(oxarium_backend::service::previews::expire(&app.state).await.unwrap(), 1);
+    let envs = app.get(&format!("/v1/projects/{project}/environments"), owner).await;
+    let names: Vec<&str> = envs.body["data"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["production", "staging"], "hand-made environments are never removed");
+    let desired = apps.node.desired(0, 0).await.body;
+    assert!(
+        desired["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["desired_state"] == "stopped" || i["spec"]["env"]["OXARIUM_ENVIRONMENT"] != "feature-login"),
+        "{desired}"
+    );
+    let removed = c.audit_actions("environment.deleted").await;
+    assert!(removed.iter().any(|e| e["metadata"]["reason"] == "idle" && e["actor"]["type"] == "system"));
+    assert!(removed.iter().any(|e| e["metadata"]["reason"] == "branch_gone"));
+    c.drop_platform(&[&prod_ref, &preview_ref]).await;
+    c.drop_test_databases().await;
+}
+
 // ====================================================================== system migrations
 
 #[tokio::test]
