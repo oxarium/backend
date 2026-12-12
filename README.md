@@ -114,6 +114,9 @@ All variables are read once and validated at startup; every problem is reported 
 | `BUILD_MEMORY_MB` / `BUILD_CPU_MILLIS` | by location | Limits of a build (builder: 4096 / 2000; system: 384 / 1000) |
 | `BUILD_TIMEOUT_S` | `900` | Wall time of a build |
 | `BUILD_RATE_PER_HOUR` | `10` | Builds tokens may start per workspace and hour |
+| `GITHUB_URL` | `https://github.com` | GitHub's web address (GitHub Enterprise) |
+| `GITHUB_API_URL` | `https://api.github.com` | GitHub's API address |
+| `PUBLIC_API_URL` | the dashboard's URL | Where GitHub reaches this API (webhook URL in the app manifest) |
 | `LOG_RETENTION_DAYS` | `7` | Days runtime logs are kept in object storage |
 | `DNS_RESOLVER_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint with JSON answers; checks the records of custom domains |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
@@ -1167,3 +1170,35 @@ authenticated endpoint is bound by Postgres CPU: each request runs two indexed q
 - Behind a proxy: terminate TLS there, keep `COOKIE_SECURE=true`, set `TRUSTED_PROXIES`.
 
 See `SECURITY.md` for the OWASP mapping, dependency review and known limitations.
+
+## GitHub App
+
+One GitHub App per instance, registered by an operator through GitHub's manifest flow.
+
+- `POST /v1/admin/github/app/manifest` (operators, a same-origin form post) answers a small
+  HTML page that posts the manifest to GitHub. Its own policy is `default-src 'none';
+  script-src 'nonce-…'; form-action <GitHub>; frame-ancestors 'none'`, `no-store`.
+  `POST /v1/admin/github/app {code, state}` exchanges the code. The app id, private key,
+  webhook secret and client secret are sealed in `instance_secrets` and never returned.
+- Every state that goes through GitHub is signed (HMAC-SHA-256), bound to the account
+  (and workspace) that asked for it, good for ten minutes and usable once. Any failure is
+  `422 github_state_invalid`.
+- `POST /v1/github/installations {installation_id, state}`: humans only; the account must
+  still be an admin of the state's workspace; GitHub must know the installation as this app's.
+- `PUT /v1/projects/{id}/repository`: admins, humans only; the installation must belong to
+  the workspace and reach the repository.
+- `POST /webhooks/github`: no session; `X-Hub-Signature-256` is checked in constant time
+  over the raw body (at most 1 MiB), deliveries are deduplicated by `X-GitHub-Delivery` for
+  a week. A verified delivery always gets `204`; everything else `401`. `push` to the
+  production branch deploys production, pull requests of the same repository (not forks)
+  get a preview, a closed pull request or deleted branch removes it.
+- Builders clone with an installation token for that one repository (`contents: read`),
+  made when the node fetches its desired state and never stored.
+- All requests to GitHub go through the outbound client (SSRF rules, `OUTBOUND_ALLOW_HOSTS`).
+
+## Parts of Compute in `Meta.features`
+
+`domains` (a certificate issuer is in place), `logs` (object storage is configured),
+`deploys` (deploy settings and previews), `registries`, `builds` (a builder exists),
+`github` (the instance app is registered). Endpoints of `domains`, `logs`, `deploys` and
+`registries` answer `501 not_supported` when their part is off.
