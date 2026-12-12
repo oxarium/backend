@@ -1346,16 +1346,31 @@ pub async fn create_workspace_database(state: &AppState, caller: &Caller, worksp
     access.require(Action::WorkspaceDatabaseAdmin)?;
     ensure_enabled(state)?;
     let audit = AuditCtx::from_caller(caller);
-    let tiers = &state.config.databases;
-    let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
-    let id = Uuid::now_v7();
-    let db_ref = new_db_ref()?;
-    let backup_key = state.keyring.seal(&random_array::<32>()?, Aad::DbBackupKey { database_id: id })?;
     let mut tx = state.db.begin().await?;
     repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
     if repo::databases::lock_workspace_database(&mut tx, workspace_id).await?.is_some() {
         return Err(AppError::conflict(ErrorCode::DatabaseExists, "This workspace already has a Workspace DB."));
     }
+    let id = create_workspace_database_locked(&mut tx, state, &audit, workspace_id).await?;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
+    reload(state, id).await
+}
+
+/// Creates the Workspace DB inside the caller's transaction (the workspace
+/// row is locked and has no Workspace DB). Also used when end-user sign-in
+/// is enabled for a workspace without one (auth.md "Where things are stored").
+pub(crate) async fn create_workspace_database_locked(
+    tx: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    workspace_id: Uuid,
+) -> AppResult<Uuid> {
+    ensure_enabled(state)?;
+    let tiers = &state.config.databases;
+    let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
+    let id = Uuid::now_v7();
+    let db_ref = new_db_ref()?;
+    let backup_key = state.keyring.seal(&random_array::<32>()?, Aad::DbBackupKey { database_id: id })?;
     repo::databases::insert(
         &mut *tx,
         &NewDatabase {
@@ -1384,17 +1399,16 @@ pub async fn create_workspace_database(state: &AppState, caller: &Caller, worksp
         }
     })?;
     for role in DbRole::ALL {
-        store_credential(&mut tx, id, role.as_str(), None, &mint(state, id, role.as_str())?).await?;
+        store_credential(tx, id, role.as_str(), None, &mint(state, id, role.as_str())?).await?;
     }
     let projects = repo::databases::workspace_projects(&mut *tx, workspace_id).await?;
     for project_id in projects {
-        add_project_role(&mut tx, state, id, &db_ref, project_id).await?;
+        add_project_role(tx, state, id, &db_ref, project_id).await?;
     }
     let row = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
-    audit_db(&mut tx, &audit, &row, "database.created", json!({ "tier": DatabaseTier::Free })).await?;
-    repo::fleet::notify_scheduler(&mut tx).await?;
-    Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
-    reload(state, id).await
+    audit_db(tx, audit, &row, "database.created", json!({ "tier": DatabaseTier::Free })).await?;
+    repo::fleet::notify_scheduler(tx).await?;
+    Ok(id)
 }
 
 /// Creates a project's role in the Workspace DB and writes
