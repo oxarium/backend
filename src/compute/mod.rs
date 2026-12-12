@@ -55,6 +55,8 @@ pub struct Compute {
     pub domains: domains::Hooks,
     /// Log storage and live-tail subscribers.
     pub logs: logs::Logs,
+    /// The key that signs GitHub flow states (loaded on first use).
+    pub github_state_key: tokio::sync::OnceCell<[u8; 32]>,
 }
 
 /// The built-in HTTP router workload's name and service identity.
@@ -370,4 +372,45 @@ async fn queue_prunes(state: &AppState) -> AppResult<()> {
     }
     effects.apply(state).await;
     Ok(())
+}
+
+/// The parts of Compute that depend on how this instance is set up
+/// (`Meta.features`): the dashboard hides what is off, and the endpoints
+/// of a part that is off answer `501 not_supported`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Custom domains: needs a certificate issuer.
+    Domains,
+    /// Logs: needs object storage.
+    Logs,
+    /// Deploy settings and previews.
+    Deploys,
+    /// Credentials for private registries.
+    Registries,
+}
+
+impl Part {
+    pub const ALL: [Part; 4] = [Part::Domains, Part::Logs, Part::Deploys, Part::Registries];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Domains => "domains",
+            Part::Logs => "logs",
+            Part::Deploys => "deploys",
+            Part::Registries => "registries",
+        }
+    }
+
+    pub fn on(self, state: &crate::state::AppState) -> bool {
+        state.config.compute.enabled()
+            && match self {
+                Part::Domains => state.compute.domains.can_issue(),
+                Part::Logs => logs::storage(state).is_some(),
+                Part::Deploys | Part::Registries => true,
+            }
+    }
+
+    pub fn require(self, state: &crate::state::AppState) -> crate::error::AppResult<()> {
+        if self.on(state) { Ok(()) } else { Err(crate::error::AppError::not_supported(self.name())) }
+    }
 }

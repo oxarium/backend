@@ -59,6 +59,7 @@ pub enum ErrorCode {
     RepositoryNotLinked,
     GithubNotConfigured,
     GithubStateInvalid,
+    NotSupported,
     TierLimitExceeded,
     MigrationChanged,
     // Agent listener (fleet-protocol.md).
@@ -118,6 +119,7 @@ impl ErrorCode {
             Self::RepositoryNotLinked => "repository_not_linked",
             Self::GithubNotConfigured => "github_not_configured",
             Self::GithubStateInvalid => "github_state_invalid",
+            Self::NotSupported => "not_supported",
             Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::MigrationChanged => "migration_changed",
             Self::JoinTokenInvalid => "join_token_invalid",
@@ -354,6 +356,16 @@ impl AppError {
 
     pub fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, "The resource does not exist.")
+    }
+
+    /// A part of the product this instance is not set up for
+    /// (`Meta.features` does not name it).
+    pub fn not_supported(part: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            ErrorCode::NotSupported,
+            format!("This server is not set up for {part}."),
+        )
     }
 
     pub fn conflict(code: ErrorCode, detail: impl Into<String>) -> Self {

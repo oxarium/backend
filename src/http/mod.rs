@@ -116,6 +116,29 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/approvals/{approval_id}/approve", post(approvals::approve))
         .route("/v1/approvals/{approval_id}/reject", post(approvals::reject))
         // admin: operators and fleet
+        .route("/v1/admin/github/app/manifest", post(handlers::github::manifest))
+        .route(
+            "/v1/admin/github/app",
+            get(handlers::github::get_app).post(handlers::github::register_app).delete(handlers::github::delete_app),
+        )
+        .route("/v1/workspaces/{workspace_id}/github/installations", get(handlers::github::installations))
+        .route("/v1/github/installations", post(handlers::github::link_installation))
+        .route(
+            "/v1/workspaces/{workspace_id}/github/installations/{installation_id}",
+            axum::routing::delete(handlers::github::unlink_installation),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/github/installations/{installation_id}/repositories",
+            get(handlers::github::repositories),
+        )
+        .route(
+            "/v1/projects/{project_id}/repository",
+            get(handlers::github::get_link).put(handlers::github::put_link).delete(handlers::github::delete_link),
+        )
+        .route(
+            "/webhooks/github",
+            post(handlers::github::webhook).layer(DefaultBodyLimit::max(crate::service::github::WEBHOOK_BODY_MAX)),
+        )
         .route("/v1/admin/overview", get(admin::overview))
         .route("/v1/admin/nodes", get(admin::list_nodes))
         .route("/v1/admin/nodes/{node_id}", get(admin::get_node).delete(admin::remove_node))

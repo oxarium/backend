@@ -210,6 +210,11 @@ pub struct ComputeConfig {
     pub static_memory_bytes: i64,
     /// Builds may run on a `system` node.
     pub build_on_system_node: bool,
+    /// GitHub (`GITHUB_URL`, `GITHUB_API_URL`: GitHub Enterprise or tests).
+    pub github_url: String,
+    pub github_api_url: String,
+    /// Where GitHub reaches this API (`PUBLIC_API_URL`; default: the dashboard's URL).
+    pub public_api_url: Option<String>,
     /// The builder image (`BUILDER_IMAGE`): without it no build runs.
     pub builder_image: Option<String>,
     /// The image static services are built on (`STATIC_BASE_IMAGE`).
@@ -798,6 +803,13 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         }
         None => None,
     };
+    let base_url = |name: &str, default: &str, errors: &mut Vec<String>| {
+        let value = text(name).unwrap_or_else(|| default.to_owned()).trim_end_matches('/').to_owned();
+        if !url::Url::parse(&value).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some()) {
+            errors.push(format!("{name} must be an http(s) URL"));
+        }
+        value
+    };
     let builder_image = optional_image("BUILDER_IMAGE");
     let static_base_image = optional_image("STATIC_BASE_IMAGE");
     let http_router_replicas = parse_num(get("HTTP_ROUTER_REPLICAS"), 1, 0..=100, "HTTP_ROUTER_REPLICAS", errors);
@@ -884,6 +896,9 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         static_cpu_millis: small(static_cpu),
         static_memory_bytes: static_memory * MIB,
         build_on_system_node,
+        github_url: base_url("GITHUB_URL", "https://github.com", errors),
+        github_api_url: base_url("GITHUB_API_URL", "https://api.github.com", errors),
+        public_api_url: text("PUBLIC_API_URL").map(|u| u.trim_end_matches('/').to_owned()),
         builder_image,
         static_base_image,
         build_memory_mb: get("BUILD_MEMORY_MB")

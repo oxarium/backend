@@ -129,7 +129,15 @@ fn has_body(headers: &HeaderMap) -> bool {
 /// an allowed `Origin` or carry `Sec-Fetch-Site: same-origin`.
 pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if unsafe_method && !has_bearer(req.headers()) && !csrf_allowed(req.headers(), &state.csrf_origins) {
+    let allowed = match req.uri().path() {
+        // GitHub's deliveries carry no cookie and are verified by their signature.
+        "/webhooks/github" => true,
+        // A same-origin HTML form post (the hand-off page to GitHub): the
+        // origin is checked, the content type is a form's.
+        "/v1/admin/github/app/manifest" => origin_allowed(req.headers(), &state.csrf_origins),
+        _ => has_bearer(req.headers()) || csrf_allowed(req.headers(), &state.csrf_origins),
+    };
+    if unsafe_method && !allowed {
         tracing::warn!("csrf check rejected an unsafe request");
         return AppError::csrf_rejected().into_response();
     }
@@ -163,6 +171,12 @@ pub fn csrf_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
     if declares_body && !is_json_content_type(headers) {
         return false;
     }
+    origin_allowed(headers, allowed_origins)
+}
+
+/// The request comes from the dashboard: an allowed `Origin`, or the
+/// browser says same-origin.
+pub fn origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
     let origin_ok = headers
         .get(ORIGIN)
         .and_then(|v| v.to_str().ok())
