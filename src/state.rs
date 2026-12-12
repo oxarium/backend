@@ -83,6 +83,9 @@ pub struct AppInner {
     pub setup: SetupGate,
     pub fleet: Fleet,
     pub databases: crate::db::Databases,
+    /// Requests in flight on the public API and on the agent listener.
+    pub api_in_flight: crate::http::inflight::InFlight,
+    pub agent_in_flight: crate::http::inflight::InFlight,
 }
 
 #[derive(Clone)]
@@ -109,6 +112,7 @@ impl AppState {
         let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
         let fleet = Fleet::init(&config, &db, &keyring).await?;
         let databases = crate::db::Databases::init(&db, &keyring, &fleet.ca, fleet.provider.clone()).await?;
+        let config_limits = (config.max_in_flight, config.fleet.max_in_flight);
         Ok(Self(Arc::new(AppInner {
             db,
             csrf_origins: config.csrf_origins(),
@@ -119,6 +123,9 @@ impl AppState {
             sessions: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             setup,
+            api_in_flight: crate::http::inflight::InFlight::new("api", "/v1/", config_limits.0),
+            agent_in_flight: crate::http::inflight::InFlight::new("agent", "/agent/v1/", config_limits.1)
+                .with_retryable_writes(),
             fleet,
             databases,
         })))

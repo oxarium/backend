@@ -48,6 +48,9 @@ pub struct FleetConfig {
     pub join_rate_per_minute: u32,
     /// Concurrent agent connections (TLS sessions) accepted.
     pub max_connections: usize,
+    /// Agent requests in flight (`AGENT_MAX_IN_FLIGHT`); more are answered
+    /// `503 overloaded`. Waiting long-polls do not count.
+    pub max_in_flight: usize,
 }
 
 /// S3-compatible backup storage (`BACKUP_S3_*`): one bucket per installation,
@@ -170,6 +173,9 @@ pub struct Config {
     pub dashboard_dir: Option<PathBuf>,
     pub trusted_proxies: Vec<IpNet>,
     pub request_timeout: Duration,
+    /// API requests in flight (`API_MAX_IN_FLIGHT`); more are answered
+    /// `503 overloaded`.
+    pub max_in_flight: usize,
     pub password_hash_concurrency: usize,
     pub totp_issuer: String,
     /// WS-04: owners, admins and operators must turn on TOTP before changing anything.
@@ -197,6 +203,7 @@ impl fmt::Debug for Config {
             .field("dashboard_dir", &self.dashboard_dir)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("request_timeout", &self.request_timeout)
+            .field("max_in_flight", &self.max_in_flight)
             .field("password_hash_concurrency", &self.password_hash_concurrency)
             .field("totp_issuer", &self.totp_issuer)
             .field("require_mfa", &self.require_mfa)
@@ -344,6 +351,7 @@ impl Config {
             parse_num(get("REQUEST_TIMEOUT_SECS"), 30, 1..=300, "REQUEST_TIMEOUT_SECS", &mut errors);
         let password_hash_concurrency =
             parse_num(get("PASSWORD_HASH_CONCURRENCY"), 2, 1..=64, "PASSWORD_HASH_CONCURRENCY", &mut errors);
+        let max_in_flight = parse_num(get("API_MAX_IN_FLIGHT"), 256, 1..=100_000, "API_MAX_IN_FLIGHT", &mut errors);
 
         let dashboard_dir = get("DASHBOARD_DIR").map(PathBuf::from);
         if let Some(dir) = &dashboard_dir {
@@ -394,6 +402,7 @@ impl Config {
             dashboard_dir,
             trusted_proxies,
             request_timeout: Duration::from_secs(request_timeout_secs),
+            max_in_flight,
             password_hash_concurrency,
             totp_issuer,
             require_mfa,
@@ -492,6 +501,7 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         parse_num(get("AGENT_JOIN_RATE_PER_MINUTE"), 30, 1..=100_000, "AGENT_JOIN_RATE_PER_MINUTE", errors);
     let max_connections =
         parse_num(get("AGENT_MAX_CONNECTIONS"), 10_000, 16..=1_000_000, "AGENT_MAX_CONNECTIONS", errors);
+    let max_in_flight = parse_num(get("AGENT_MAX_IN_FLIGHT"), 128, 1..=100_000, "AGENT_MAX_IN_FLIGHT", errors);
 
     FleetConfig {
         bind_addr,
@@ -501,6 +511,7 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         instance_cidr,
         join_rate_per_minute,
         max_connections,
+        max_in_flight,
     }
 }
 

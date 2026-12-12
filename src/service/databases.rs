@@ -405,8 +405,7 @@ pub async fn create(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
     }
     let mut tx = state.db.begin().await?;
     let effects = create_project_database(&mut tx, state, &audit, &env, id, &db_ref, &audit.actor, None).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(Outcome::Applied(reload(state, id).await?))
 }
 
@@ -518,8 +517,7 @@ pub async fn update(
         json!({ "statement_timeout_ms": { "from": row.statement_timeout_ms, "to": ms } }),
     )
     .await?;
-    tx.commit().await?;
-    Effects { bumped, ..Effects::default() }.apply(state).await;
+    Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
     reload(state, row.id).await
 }
 
@@ -563,8 +561,7 @@ pub async fn delete(state: &AppState, caller: &Caller, database_id: Uuid, confir
     }
     let effects = delete_locked(&mut tx, state, &row).await?;
     audit_db(&mut tx, &audit, &row, "database.deleted", json!({ "retention_days": spec::RETENTION_DAYS })).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(())
 }
 
@@ -608,8 +605,7 @@ pub async fn backup_now(state: &AppState, caller: &Caller, database_id: Uuid) ->
     }
     let mut tx = state.db.begin().await?;
     let effects = backup_locked(&mut tx, &audit, row.id, None).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(Outcome::Applied(()))
 }
 
@@ -720,8 +716,7 @@ pub async fn restore(
     }
     let mut tx = state.db.begin().await?;
     let effects = restore_locked(&mut tx, &audit, row.id, &target, None).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(Outcome::Applied(reload(state, row.id).await?))
 }
 
@@ -767,8 +762,7 @@ pub async fn rotate(
     }
     let mut tx = state.db.begin().await?;
     let effects = rotate_locked(&mut tx, state, &audit, row.id, role, None).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(Outcome::Applied(()))
 }
 
@@ -826,8 +820,7 @@ pub async fn add_extension(
     }
     let mut tx = state.db.begin().await?;
     let effects = extension_add_locked(&mut tx, state, &audit, row.id, ext, None).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(Outcome::Applied(installed))
 }
 
@@ -884,8 +877,7 @@ pub async fn remove_extension(
     }
     let mut tx = state.db.begin().await?;
     let effects = extension_remove_locked(&mut tx, state, &audit, row.id, ext, None).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(Outcome::Applied(()))
 }
 
@@ -1091,8 +1083,7 @@ pub async fn create_session(
         json!({ "session_id": session.id, "login": login, "role": role, "ttl_s": ttl, "approval_id": approval_id }),
     )
     .await?;
-    tx.commit().await?;
-    crate::db::routes::changed(state).await;
+    Effects { routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
     Ok(Outcome::Applied(DbSessionCreated {
         session: DbSession::from_row(session, &row.db_ref),
         password: cred.password,
@@ -1125,8 +1116,7 @@ pub async fn revoke_session(state: &AppState, caller: &Caller, database_id: Uuid
         json!({ "session_id": session.id, "login": session.login, "role": session.role }),
     )
     .await?;
-    tx.commit().await?;
-    crate::db::routes::changed(state).await;
+    Effects { routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
     Ok(())
 }
 
@@ -1252,8 +1242,7 @@ pub async fn create_workspace_database(state: &AppState, caller: &Caller, worksp
     let row = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
     audit_db(&mut tx, &audit, &row, "database.created", json!({ "tier": DatabaseTier::Free })).await?;
     repo::fleet::notify_scheduler(&mut tx).await?;
-    tx.commit().await?;
-    Effects { kick: true, routes_changed: true, ..Effects::default() }.apply(state).await;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
     reload(state, id).await
 }
 
@@ -1443,8 +1432,7 @@ pub async fn put_access(
         json!({ "project_id": project_id, "project_name": project.name, "grants": grants_json }),
     )
     .await?;
-    tx.commit().await?;
-    Effects { bumped, ..Effects::default() }.apply(state).await;
+    Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
     let role = repo::databases::project_role(&state.db, row.id, project_id).await?.unwrap_or_default();
     Ok(WorkspaceDatabaseAccess { project_id, project_name: project.name, role, grants: grants_json })
 }
@@ -1586,8 +1574,7 @@ pub async fn admin_update(
     if tier_changed {
         effects.routes_changed = true;
     }
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     admin_get(state, row.id).await
 }
 
@@ -1619,7 +1606,6 @@ pub async fn admin_move(
     audit_db(&mut tx, &audit, &row, "database.move_started", json!({ "node_id": req.node_id, "force": req.force }))
         .await?;
     repo::fleet::notify_scheduler(&mut tx).await?;
-    tx.commit().await?;
-    Effects { kick: true, routes_changed: true, ..Effects::default() }.apply(state).await;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
     admin_get(state, row.id).await
 }

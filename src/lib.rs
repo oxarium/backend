@@ -5,10 +5,12 @@
 //! Authorization decisions live in `policy`; errors in `error`.
 
 pub mod cache;
+pub mod coalesce;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod domain;
+pub mod effects;
 pub mod error;
 pub mod fleet;
 pub mod http;

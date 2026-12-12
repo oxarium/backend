@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
@@ -34,7 +34,7 @@ use crate::fleet::agent::{self, AgentConn, Desired};
 use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
 use crate::http::extract::{ApiJson, PeerAddr};
-use crate::http::middleware;
+use crate::http::{inflight, middleware};
 use crate::state::AppState;
 
 pub const BODY_LIMIT: usize = 1024 * 1024;
@@ -159,6 +159,7 @@ fn json_body(body: Vec<u8>) -> Response {
 
 async fn router_routes(
     State(state): State<AppState>,
+    slot: Option<Extension<inflight::Slot>>,
     RouterCaller(_, _): RouterCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
@@ -166,7 +167,8 @@ async fn router_routes(
     if !state.config.databases.enabled() {
         return Err(AppError::database_not_ready("Managed databases are not configured on this installation."));
     }
-    match crate::db::routes::routes(&state, since, Duration::from_secs(wait)).await? {
+    let slot = slot.as_ref().map(|Extension(slot)| slot);
+    match crate::db::routes::routes(&state, since, Duration::from_secs(wait), slot).await? {
         crate::db::routes::Routes::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
         crate::db::routes::Routes::State(snapshot) => {
             let mut response =
@@ -197,11 +199,13 @@ async fn router_report(
 
 async fn desired(
     State(state): State<AppState>,
+    slot: Option<Extension<inflight::Slot>>,
     NodeCaller(node_id): NodeCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
     let (since, wait) = query.parse()?;
-    match agent::desired(&state, node_id, since, Duration::from_secs(wait)).await? {
+    let slot = slot.as_ref().map(|Extension(slot)| slot);
+    match agent::desired(&state, node_id, since, Duration::from_secs(wait), slot).await? {
         Desired::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
         Desired::State(body) => Ok(json_body(body)),
     }
@@ -228,6 +232,7 @@ pub fn router(state: AppState) -> Router {
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))
+        .layer(from_fn_with_state(state.agent_in_flight.clone(), inflight::limit))
         .layer(CatchPanicLayer::new())
         .layer(from_fn_with_state(state.clone(), middleware::envelope))
         .with_state(state)

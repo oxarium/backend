@@ -253,3 +253,51 @@ async fn serves_the_dashboard_with_spa_fallback() {
     assert_eq!(api.headers["cache-control"], "no-store");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn overload_is_shed_with_503_overloaded_instead_of_queueing() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("API_MAX_IN_FLIGHT".into(), "1".into());
+        env.insert("DB_MAX_CONNECTIONS".into(), "1".into());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let retry_after = |r: &Resp| -> u64 {
+        r.headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0)
+    };
+    // Postgres "stalls": the pool's only connection is busy.
+    let held = app.db.acquire().await.unwrap();
+    let stuck = app.get("/v1/admin/nodes", &owner.auth);
+    let others = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.state.api_in_flight.in_flight() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the first request never started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // The cap is full: answered at once, not queued behind the stall.
+        let started = std::time::Instant::now();
+        let shed = app.get("/v1/admin/nodes", &owner.auth).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Probes and static paths are not capped.
+        let health = app.get("/healthz", &Auth::None).await;
+        (shed, health)
+    };
+    let (stuck, (shed, health)) = tokio::join!(stuck, others);
+    shed.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    assert!((2..=6).contains(&retry_after(&shed)), "{:?}", shed.headers);
+    health.assert(StatusCode::OK, "");
+    // The admitted request gave up waiting for a connection: retryable 503,
+    // not a 500.
+    stuck.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    assert!(retry_after(&stuck) >= 2);
+    assert_eq!(app.state.api_in_flight.in_flight(), 0);
+    // An unsafe request may have committed before a later read timed out:
+    // it stays a (not retryable) 500.
+    let id = uuid::Uuid::now_v7();
+    app.post_empty(&format!("/v1/admin/nodes/{id}/cordon"), &owner.auth)
+        .await
+        .assert(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+
+    drop(held);
+    app.get("/v1/admin/nodes", &owner.auth).await.assert(StatusCode::OK, "");
+}

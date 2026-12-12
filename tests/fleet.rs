@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use common::agent::{SimAgent, cert_der, csr_pem, new_key};
 use common::{Resp, TestApp, User};
 use http::StatusCode;
+use oxarium_backend::effects::Effects;
 use oxarium_backend::fleet::pki::NodeCsr;
 use oxarium_backend::fleet::{health, scheduler};
 use oxarium_backend::password::PasswordService;
@@ -901,4 +902,91 @@ async fn join_rate_is_limited_per_address() {
         agent.join("nope", "edge-1").await.assert(401, "join_token_invalid");
     }
     agent.join("nope", "edge-1").await.assert(429, "rate_limited");
+}
+
+async fn fleet_counters(app: &TestApp) -> (i64, i64, i64) {
+    sqlx::query_as("SELECT peers_version, peers_applied, routes_generation FROM fleet_state")
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn peer_set_changes_bump_after_commit_and_propagate_once() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let fleet = app.start_fleet().await;
+    let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
+    // The join bumped the version after its commit, before it answered.
+    let (version, applied, _) = fleet_counters(&app).await;
+    assert_eq!((version, applied), (1, 0));
+    let before = a.desired(0, 0).await.body["generation"].as_i64().unwrap();
+    let outcome = scheduler::run_pass(&app.state, true).await.unwrap();
+    assert!(outcome.peers_propagated);
+    assert_eq!(fleet_counters(&app).await.1, 1, "recorded after the pass committed");
+    assert!(a.desired(0, 0).await.body["generation"].as_i64().unwrap() > before, "nodes re-read their peers");
+    assert!(!scheduler::run_pass(&app.state, true).await.unwrap().peers_propagated, "nothing pending");
+
+    // A debounced pass leaves the change pending.
+    let b = app.ready_node(&fleet, &owner.auth, "edge", "edge-b").await;
+    assert_eq!(fleet_counters(&app).await.0, 2);
+    let debounced = scheduler::run_pass(&app.state, false).await.unwrap();
+    assert!(debounced.peers_pending && !debounced.peers_propagated);
+    assert!(scheduler::run_pass(&app.state, true).await.unwrap().peers_propagated);
+    assert_eq!(fleet_counters(&app).await.1, 2);
+
+    // A replica that may have missed a bump (it just started, or a bump
+    // failed) propagates once without a version change; a debounced pass
+    // keeps that owed.
+    app.state.fleet.owe_peers();
+    assert!(!scheduler::run_pass(&app.state, false).await.unwrap().peers_propagated);
+    assert!(scheduler::run_pass(&app.state, true).await.unwrap().peers_propagated);
+    assert!(!scheduler::run_pass(&app.state, true).await.unwrap().peers_propagated);
+
+    // Removing a node bumps it too.
+    let b_id = b.node_id.unwrap();
+    app.post_empty(&format!("/v1/admin/nodes/{b_id}/drain"), &owner.auth).await.assert(StatusCode::OK, "");
+    app.delete_json(&format!("/v1/admin/nodes/{b_id}"), &owner.auth, json!({ "confirm_name": "edge-b" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(fleet_counters(&app).await.0, 3);
+}
+
+#[tokio::test]
+async fn a_request_cancelled_mid_commit_still_bumps_routes_and_peers() {
+    let app = TestApp::spawn().await;
+    let (peers, _, routes) = fleet_counters(&app).await;
+    let probe = Uuid::now_v7();
+    let mut tx = app.state.db.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO router_reports (instance_id, node_id, router_version, databases) VALUES ($1, $1, 'probe', 0)",
+    )
+    .bind(probe)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let effects = Effects { routes_changed: true, peers_changed: true, ..Effects::default() };
+    // The request is dropped after the first poll, while its COMMIT is in
+    // flight (a client that went away, a request timeout).
+    let cancelled = tokio::time::timeout(Duration::ZERO, effects.commit(&app.state, tx)).await;
+    assert!(cancelled.is_err(), "the commit finished within its first poll");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (peers_now, _, routes_now) = fleet_counters(&app).await;
+        if peers_now > peers && routes_now > routes {
+            break;
+        }
+        assert!(Instant::now() < deadline, "a cancelled commit lost its bumps: routes {routes_now}, peers {peers_now}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let committed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM router_reports WHERE instance_id = $1)")
+        .bind(probe)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(committed);
+    // Published on this replica too (held route long-polls wake).
+    let (rx, _) = app.state.databases.routes.subscribe();
+    assert!(*rx.borrow() > routes);
 }

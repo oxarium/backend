@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::crypto::new_join_token;
 use crate::domain::{NodeHealth, NodeStatus, Pool};
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
 use crate::fleet::model::{
     ContainerSpec, ContainerSpecInput, FleetOverview, JoinToken, JoinTokenCreated, Node, NodeDetail, Operation,
@@ -252,7 +253,6 @@ pub async fn remove_node(state: &AppState, caller: &Caller, node_id: Uuid, req: 
     repo::fleet::set_status(&mut tx, node_id, NodeStatus::Removed).await?;
     repo::fleet::evict_node(&mut tx, node_id).await?;
     let bumped = repo::fleet::bump_generations(&mut tx, &[node_id], true).await?;
-    repo::fleet::bump_peers_version(&mut tx).await?;
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
@@ -262,10 +262,8 @@ pub async fn remove_node(state: &AppState, caller: &Caller, node_id: Uuid, req: 
             .meta(json!({ "status": node.status, "health": node.health })),
     )
     .await?;
-    tx.commit().await?;
+    Effects { bumped, kick: true, peers_changed: true, ..Effects::default() }.commit(state, tx).await?;
     state.fleet.forget_node(node_id);
-    state.fleet.hub.publish_all(&bumped);
-    state.fleet.kick_scheduler();
     Ok(())
 }
 

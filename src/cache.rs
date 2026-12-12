@@ -110,7 +110,9 @@ mod tests {
 
     #[test]
     fn ttl_capacity_and_removal() {
-        let cache = TtlCache::new(Duration::from_millis(30), 2);
+        // A long TTL where nothing may expire (a loaded test host can pause
+        // the thread for longer than a short one), a short one for expiry.
+        let cache = TtlCache::new(Duration::from_secs(60), 2);
         cache.insert_if_epoch(0, 1, "a");
         cache.insert_if_epoch(0, 2, "b");
         assert_eq!(cache.get(&1), Some("a"));
@@ -118,10 +120,11 @@ mod tests {
         assert_eq!(cache.len(), 1);
         cache.remove_where(|v| *v == "c");
         assert!(cache.is_empty());
-        let epoch = cache.epoch();
-        cache.insert_if_epoch(epoch, 4, "d");
+        let short = TtlCache::new(Duration::from_millis(30), 2);
+        let epoch = short.epoch();
+        short.insert_if_epoch(epoch, 4, "d");
         std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(cache.get(&4), None);
+        assert_eq!(short.get(&4), None);
     }
 
     #[test]

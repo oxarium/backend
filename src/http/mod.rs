@@ -3,6 +3,7 @@
 pub mod cookies;
 pub mod extract;
 pub mod handlers;
+pub mod inflight;
 pub mod middleware;
 pub mod spa;
 
@@ -185,6 +186,7 @@ pub fn router(state: AppState) -> Router {
     // Layers run outside-in from the last one added.
     routes
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(from_fn_with_state(state.api_in_flight.clone(), inflight::limit))
         .layer(axum::middleware::from_fn(middleware::change_reason))
         .layer(from_fn_with_state(state.clone(), middleware::csrf))
         .layer(cors(&state))

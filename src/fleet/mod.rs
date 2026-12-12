@@ -61,6 +61,13 @@ pub struct Fleet {
     /// database instances is ~0.5 MB of JSON; bursts of changes would
     /// otherwise build one per node concurrently).
     pub snapshots: tokio::sync::Semaphore,
+    /// Post-commit `peers_version` bumps, shared by concurrent joins and
+    /// removals ([`peers_changed`]).
+    pub peers_bumper: crate::coalesce::Coalescer,
+    /// A peer-set change may not have been propagated: a failed bump, or
+    /// this replica just started (a crash between a commit and its bump).
+    /// The scheduler then propagates without a version change.
+    pub peers_owed: std::sync::atomic::AtomicBool,
 }
 
 /// See [`Fleet::snapshots`].
@@ -93,11 +100,17 @@ impl Fleet {
             shutdown: watch::channel(false).0,
             scheduler_kick: Notify::new(),
             snapshots: tokio::sync::Semaphore::new(CONCURRENT_SNAPSHOTS),
+            peers_bumper: crate::coalesce::Coalescer::default(),
+            peers_owed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn kick_scheduler(&self) {
         self.scheduler_kick.notify_one();
+    }
+
+    pub fn owe_peers(&self) {
+        self.peers_owed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Drops the cached gate entry (status changed here).
@@ -203,4 +216,24 @@ pub fn spawn_background(state: &AppState) -> Vec<JoinHandle<()>> {
         tokio::spawn(health::run(state.clone())),
         tokio::spawn(rotate_server_cert(state.clone())),
     ]
+}
+
+/// Call after a join or a node removal committed: bumps
+/// `fleet_state.peers_version` (and NOTIFYs the scheduler) in a short
+/// transaction of its own; concurrent changes share one bump
+/// ([`crate::coalesce`]). A failed bump is owed to the next scheduler pass.
+pub async fn peers_changed(state: &AppState) {
+    let bumped = state
+        .fleet
+        .peers_bumper
+        .bump(|| async {
+            let mut tx = state.db.begin().await?;
+            repo::fleet::bump_peers_version(&mut tx).await?;
+            tx.commit().await
+        })
+        .await;
+    if let Err(err) = bumped {
+        tracing::warn!(error = %err, "peer-set version bump failed; the scheduler propagates anyway");
+        state.fleet.owe_peers();
+    }
 }

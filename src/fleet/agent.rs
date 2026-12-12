@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::crypto::{Aad, ct_eq_secret, parse_join_token, sha256};
 use crate::db::spec;
 use crate::domain::{Actor, NodeHealth, NodeStatus};
+use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
     Capacity, DesiredInstance, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer, PostgresReport,
@@ -23,6 +24,7 @@ use crate::fleet::model::{
 };
 use crate::fleet::pki;
 use crate::fleet::pki::{NodeCsr, NodeIdentity, PeerIdentity};
+use crate::http::inflight::Slot;
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::state::AppState;
@@ -275,7 +277,6 @@ pub async fn join(state: &AppState, ip: IpAddr, req: JoinRequest) -> AppResult<J
     let now = OffsetDateTime::now_utc();
     let issued =
         state.fleet.ca.issue_node_cert(&csr, node_id, now).map_err(|e| AppError::internal(format_args!("{e}")))?;
-    repo::fleet::bump_peers_version(&mut tx).await?;
     let audit = AuditCtx::new(Actor::system(), Some(ip));
     repo::audit::insert(
         &mut *tx,
@@ -288,8 +289,8 @@ pub async fn join(state: &AppState, ip: IpAddr, req: JoinRequest) -> AppResult<J
         })),
     )
     .await?;
-    tx.commit().await?;
-    state.fleet.kick_scheduler();
+    // The peer set changed: bumped after the commit (a single hot row).
+    Effects { kick: true, peers_changed: true, ..Effects::default() }.commit(state, tx).await?;
     tracing::info!(node_id = %node_id, hostname = %hostname, pool = %locked.pool, "node joined");
 
     Ok(JoinResponse {
@@ -544,7 +545,13 @@ pub enum Desired {
 /// `GET /agent/v1/desired`: answers at once when the node's generation is
 /// newer than `since`, otherwise holds the request until it is (woken by
 /// [`crate::fleet::hub`]) or `wait` ends.
-pub async fn desired(state: &AppState, node_id: Uuid, since: i64, wait: Duration) -> AppResult<Desired> {
+pub async fn desired(
+    state: &AppState,
+    node_id: Uuid,
+    since: i64,
+    wait: Duration,
+    slot: Option<&Slot>,
+) -> AppResult<Desired> {
     // Subscribe before reading so a change in between is not missed.
     let (mut rx, waiting) = state.fleet.hub.subscribe(node_id);
     if waiting >= MAX_POLLS_PER_NODE {
@@ -560,6 +567,10 @@ pub async fn desired(state: &AppState, node_id: Uuid, since: i64, wait: Duration
     // the hub's value counts too, or that wake-up would be lost.
     let current = generation.max(*rx.borrow_and_update());
     if current <= since {
+        // Waiting costs no database work: the slot serves others meanwhile.
+        if let Some(slot) = slot {
+            slot.release();
+        }
         let mut shutdown = state.fleet.shutdown.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -578,6 +589,9 @@ pub async fn desired(state: &AppState, node_id: Uuid, since: i64, wait: Duration
         }
     }
     drop(rx);
+    if let Some(slot) = slot {
+        slot.reacquire().await?;
+    }
     // Waiting here also coalesces bursts: the snapshot reads the latest state.
     let _permit = state.fleet.snapshots.acquire().await.map_err(AppError::internal)?;
     match snapshot(state, node_id).await? {
@@ -707,16 +721,10 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     if schedule {
         repo::fleet::notify_scheduler(&mut tx).await?;
     }
-    tx.commit().await?;
-    state.fleet.hub.publish_all(&bumped);
-    if changed.routes_changed {
-        crate::db::routes::changed(state).await;
-    }
+    let effects = Effects { bumped, kick: schedule, routes_changed: changed.routes_changed, ..Effects::default() };
+    effects.commit(state, tx).await?;
     if outcome.old_status == NodeStatus::Joining {
         state.fleet.forget_node(node_id);
-    }
-    if schedule {
-        state.fleet.kick_scheduler();
     }
     Ok(ReportResponse { server_time: OffsetDateTime::now_utc(), report_interval_seconds: REPORT_INTERVAL_SECONDS })
 }

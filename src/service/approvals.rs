@@ -163,8 +163,7 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             })),
     )
     .await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
 }
 

@@ -434,10 +434,21 @@ pub struct PassOutcome {
     pub bumped: usize,
     /// The peer set changed but propagation was debounced.
     pub peers_pending: bool,
+    /// Every node was bumped for a peer-set change.
+    pub peers_propagated: bool,
 }
 
 /// One pass: plan + apply, operation deadlines, peer-set propagation.
 pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<PassOutcome> {
+    let owed = state.fleet.peers_owed.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = pass_once(state, propagate_peers, owed).await;
+    if owed && !outcome.as_ref().is_ok_and(|o| o.peers_propagated) {
+        state.fleet.owe_peers();
+    }
+    outcome
+}
+
+async fn pass_once(state: &AppState, propagate_peers: bool, owed: bool) -> AppResult<PassOutcome> {
     let mut tx = state.db.begin().await?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
         .bind(repo::fleet::SCHEDULER_LOCK)
@@ -451,8 +462,11 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
     let instances = repo::workloads::load_sched_instances(&mut tx).await?;
     let reserved = repo::workloads::load_database_usage(&mut tx).await?;
     let plan = plan(&nodes, &workloads, &instances, &reserved, OffsetDateTime::now_utc(), &mut Uuid::now_v7);
-    let pending: bool =
-        sqlx::query_scalar("SELECT peers_version <> peers_applied FROM fleet_state").fetch_one(&mut *tx).await?;
+    // A plain read: the pass never writes the `fleet_state` row inside its
+    // transaction (joins bump `peers_version` there after their commits).
+    let (peers_version, peers_applied): (i64, i64) =
+        sqlx::query_as("SELECT peers_version, peers_applied FROM fleet_state").fetch_one(&mut *tx).await?;
+    let pending = peers_version != peers_applied || owed;
     lock_rows(&mut tx, &plan, &instances, pending && propagate_peers).await?;
     let mut touched: BTreeSet<Uuid> = repo::workloads::apply_plan(&mut tx, &plan).await?.into_iter().collect();
     touched.extend(repo::workloads::expire_operations(&mut tx).await?);
@@ -460,7 +474,6 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
     let mut peers_pending = false;
     if pending {
         if propagate_peers {
-            sqlx::query("UPDATE fleet_state SET peers_applied = peers_version").execute(&mut *tx).await?;
             sqlx::query("UPDATE nodes SET generation = generation + 1, updated_at = now() WHERE status <> 'removed'")
                 .execute(&mut *tx)
                 .await?;
@@ -476,6 +489,16 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
     tx.commit().await?;
     state.fleet.hub.publish_all(&bumped);
     if pending && propagate_peers {
+        // Recorded after the commit, in its own statement. If this fails or a
+        // join bumped the version meanwhile, the next pass propagates again
+        // (harmless: nodes re-read the same peers).
+        let applied = sqlx::query("UPDATE fleet_state SET peers_applied = $1 WHERE peers_applied < $1")
+            .bind(peers_version)
+            .execute(&state.db)
+            .await;
+        if let Err(err) = applied {
+            tracing::warn!(error = %err, "recording the propagated peer-set version failed");
+        }
         crate::fleet::hub::resync(state).await;
     }
     if !plan.is_empty() {
@@ -487,7 +510,13 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
             "scheduler applied changes"
         );
     }
-    Ok(PassOutcome { skipped: false, plan, bumped: bumped.len(), peers_pending })
+    Ok(PassOutcome {
+        skipped: false,
+        plan,
+        bumped: bumped.len(),
+        peers_pending,
+        peers_propagated: pending && propagate_peers,
+    })
 }
 
 /// Takes, in the fleet's lock order (see [`repo::fleet::lock_nodes`]), the
@@ -530,6 +559,9 @@ async fn lock_rows(
 /// changes) and every 5 s. Runs until aborted.
 pub async fn run(state: AppState) {
     let mut last_peers = Instant::now().checked_sub(PEERS_DEBOUNCE).unwrap_or_else(Instant::now);
+    // A replica that crashed between a join's commit and its peer-set bump
+    // owes that propagation: every replica propagates once at start.
+    state.fleet.owe_peers();
     loop {
         tokio::select! {
             () = state.fleet.scheduler_kick.notified() => {}

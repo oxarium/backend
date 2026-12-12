@@ -42,7 +42,7 @@ pub struct Databases {
     /// The controller owes the routers a routes-generation bump.
     pub routes_dirty: controller::RoutesDirty,
     /// Post-commit routes-generation bumps, shared by concurrent changes.
-    pub bumper: routes::RoutesBumper,
+    pub bumper: crate::coalesce::Coalescer,
 }
 
 impl Databases {
@@ -54,7 +54,7 @@ impl Databases {
             scram_mock: load_or_create_scram_mock(db, keyring).await?,
             cursor: std::sync::Mutex::new(None),
             routes_dirty: controller::RoutesDirty::default(),
-            bumper: routes::RoutesBumper::default(),
+            bumper: crate::coalesce::Coalescer::default(),
         })
     }
 }

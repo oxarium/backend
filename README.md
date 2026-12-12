@@ -68,6 +68,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-For` is honoured |
 | `REQUEST_TIMEOUT_SECS` | `30` | per-request timeout (`503`) |
 | `DB_MAX_CONNECTIONS` | `10` | pool size (compose sets 20) |
+| `API_MAX_IN_FLIGHT` | `256` | `/v1/*` requests in progress at once; more are answered `503 overloaded` at once (see "Load shedding") |
 | `PASSWORD_HASH_CONCURRENCY` | `2` | concurrent Argon2id hashes (~19 MiB each) |
 | `DASHBOARD_DIR` | empty | serve a built SPA from this directory (index fallback) |
 | `LOG_FORMAT` | `json` | `json` or `pretty` |
@@ -80,6 +81,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `AGENT_PUBLIC_URL` | `https://<first host>:<port>` | written into join commands; host must be in `AGENT_PUBLIC_HOSTS` |
 | `AGENT_JOIN_RATE_PER_MINUTE` | `30` | joins per source IP per minute (burst of the same size) |
 | `AGENT_MAX_CONNECTIONS` | `10000` | concurrent agent connections; lowered at startup to the open-files limit minus 256 (kept for the API and database). The binary raises its open-files soft limit to the hard limit (Docker: 1024 → 524288) |
+| `AGENT_MAX_IN_FLIGHT` | `128` | `/agent/v1/*` requests in progress at once (waiting long-polls do not count); more are answered `503 overloaded` |
 | `FLEET_OVERLAY_CIDR` | `10.90.0.0/16` | one overlay `/32` per node, never reused |
 | `FLEET_INSTANCE_CIDR` | `10.96.0.0/12` | one instance `/24` per node, never reused; must not overlap |
 | `POSTGRES_IMAGE`, `ROUTER_IMAGE` | empty | images for database instances and the `db-router` system workload (`registry/name:tag[@sha256:…]`). Databases are offered (`databases` in `/v1/meta` `features`) only when both and `BACKUP_S3_*` are set; otherwise database endpoints answer `409 database_not_ready` |
@@ -126,11 +128,25 @@ migrations/0004_*.sql      databases, roles, sessions, volumes, backups, router 
 
 **Request path.** Middleware, outermost first: `envelope` (request id, problem+json
 rendering of every error including router 405s, timeouts and panics, security headers,
-access log) → `CatchPanicLayer` → CORS → timeout → CSRF → body limit → route. Handlers only
+access log) → `CatchPanicLayer` → CORS → CSRF → change reason → in-flight cap → body limit →
+timeout → route. Handlers only
 extract and call one service function. Services load the resource, resolve the caller's
 `Access` for its workspace (`policy::workspace_access`, `404` if not a member or another
 workspace), ask the policy (`require` / `require_in_project`), and run the change plus its audit
 event in one transaction.
+
+**Load shedding.** Each listener caps the requests in progress (`API_MAX_IN_FLIGHT` for
+`/v1/*`, `AGENT_MAX_IN_FLIGHT` for `/agent/v1/*`; probes and dashboard files are not counted).
+A request that finds the cap full is answered at once with `503 overloaded` and a jittered
+`Retry-After` (2–6 s) instead of queueing, so memory stays flat when Postgres stalls and
+requests would otherwise pile up waiting for pool connections. Long-polls give their slot back
+while they wait and take one again (waiting up to 10 s) when they have a snapshot to build. A
+`GET`/`HEAD` that got no pool connection within the 5 s acquire timeout is also `503
+overloaded`; an unsafe API request stays `500` (it may have committed before a later read timed
+out, and the contract lets clients retry `503`s). On the agent listener every such request is
+`503 overloaded`: agents treat all `5xx` alike (fleet-protocol.md). Shed requests are summarized in one `WARN` line per
+10 s, and the access log writes `503`s at `WARN`. The node agent backs off on `503`
+(exponential 1–60 s with jitter, at least `Retry-After`).
 
 **Authentication.** `Authorization: Bearer oxt_...` (takes precedence) or the session cookie.
 Both are 256-bit random values stored as SHA-256. Lookups are cached for 5 s per instance; any
@@ -220,7 +236,7 @@ the runtime role is a superuser.
 **Agent listener** (`AGENT_BIND_ADDR`, separate from the public API): rustls, TLS 1.3 only, ALPN
 `http/1.1`, HTTP/1.1, 1 MiB bodies, 75 s request timeout (long-polls wait up to 60 s), 10 s
 handshake timeout, 5 s idle keep-alive (below the 10 s report interval, so between reports a node
-holds only its long-poll connection; the agent must expect closed idle connections), `AGENT_MAX_CONNECTIONS` cap, no session tickets,
+holds only its long-poll connection; the agent must expect closed idle connections), `AGENT_MAX_CONNECTIONS` cap, `AGENT_MAX_IN_FLIGHT` cap (load shedding), no session tickets,
 problem+json errors with `X-Request-Id`. Client certificates are verified against the fleet CA
 when presented; only `POST /agent/v1/join` works without one. Do not terminate TLS in front of
 it (TCP passthrough only).
@@ -246,7 +262,8 @@ secret stored): per-IP rate limit, field validation (`422`), then in one transac
 token row, check unused/unrevoked/unexpired and the secret (constant time), allocate the next
 IPAM index under an advisory lock (overlay `/32` + instance `/24`, never reused while the node
 record exists, `409 conflict` when the plan is full), insert the node (`joining`), mark the token
-used, issue the certificate, bump the peer-set version and audit `node.joined`. Any token
+used, issue the certificate and audit `node.joined`; after the commit the peer-set version is
+bumped (below). Any token
 problem is the same `401 join_token_invalid`. Concurrent joins with one token: exactly one wins.
 
 **Desired state.** Every node has a `generation`; anything that changes its desired state bumps
@@ -259,8 +276,12 @@ connection cover missed notifications. The snapshot is read in one `REPEATABLE R
 transaction; the peer list (every other non-removed node: endpoint `advertise_address:port`,
 `allowed_ips` = overlay `/32` + instance `/24`) is serialized once per peer-set version and
 spliced into each node's response without that node's own entry (O(n) work per peer-set change,
-not O(n²)). Peer-set changes (join, removal) are propagated to all nodes at most once per
-second. At most 4 snapshots are built at once per replica (a node with hundreds of database
+not O(n²)). A join or removal bumps `fleet_state.peers_version` in a short transaction of its
+own after it committed (concurrent ones share a bump, as for the routes generation below), so
+no join holds that row across its transaction. The scheduler propagates peer-set changes to
+all nodes at most once per second and records `peers_applied` after its pass committed. A
+failed bump, or a crash between a commit and its bump, is covered: every replica propagates
+once after it starts, and a failed bump is owed to the next pass. At most 4 snapshots are built at once per replica (a node with hundreds of database
 instances is ~0.5 MB of JSON), which also coalesces bursts of changes. JSON field order is not significant (`network` comes last).
 
 **Reports and health.** `POST /agent/v1/report` stores usage, WireGuard state, observed
@@ -394,7 +415,9 @@ the change committed: concurrent API changes on a replica share one bump (the re
 once a bump that started after its commit is published), and the controller bumps once per
 pass. Holding that single row across each caller's transaction serialized every database
 change behind the previous commit and exhausted the pool under bulk creation on a slow disk
-(found by the scale test). A failed bump, or a crash between a commit and its bump (the
+(found by the scale test). Request paths run the COMMIT and the bumps that follow it in a task
+of their own (`Effects::commit`): a request cancelled while its COMMIT is in flight (client gone,
+timeout) cannot leave a committed change without its routes or peer-set bump. A failed bump, or a crash between a commit and its bump (the
 controller owes one bump at startup), is caught up by the controller's next pass. Postgres instance specs
 list the routers' overlay addresses in `ingress_from`.
 
@@ -520,10 +543,11 @@ upper bounds that only guard against hangs were widened (e.g. the first desired 
 and the test apps use a 120 s request timeout (an I/O stall on a busy host made the 30 s default
 answer `503` in `auth.rs`).
 
-Results on this machine (2026-12-12, `scripts/test.sh`, host load average ~20): **76 unit +
-58 integration tests, all passing** (12 databases, 15 fleet, 5 admin/close-out, 26 from
-iteration 1; the database tests take 30 s to 7 min on this host depending on its load; at a
-load average of ~70 one harness setup timed out connecting to Postgres and passed on re-run); `cargo fmt --check` and `cargo
+Results on this machine (2026-12-12, `scripts/test.sh`, host load average ~20): **83 unit +
+61 integration tests, all passing** (12 databases, 17 fleet, 5 admin/close-out, 27 from
+iteration 1; the database tests take 30 s to 7 min on this host depending on its load). With
+the disk at 60–95 % I/O pressure, three harness setups timed out on the 5 s pool acquire, and
+those tests passed on re-run; `cargo fmt --check` and `cargo
 clippy --all-targets -- -D warnings` clean; `cargo audit`: 0 vulnerabilities (1641 advisories,
 279 crates); `cargo deny check`: advisories, bans, licenses, sources ok (duplicate-version
 warnings only). Scale and load test results below.
@@ -565,8 +589,29 @@ iteration 2). After that, COMMITs took 3.3 s at p50 and up to 39 s (the host's d
 5 s (9 485 `500`s). With thousands of those requests queued, RSS rose to 60 MiB (median) and
 66 MiB (max). Iteration 3 does not change the fleet path when databases are off, except that at
 most 4 desired-state snapshots are built at once. The iteration 2 numbers below therefore remain
-the reference. Memory growth while Postgres stalls is listed as a known limitation (no global
-cap on in-flight agent requests).
+the reference.
+
+**Postgres stall reproduction.** With `STALL_SECS` set, the script injects a stall:
+`STALL_AFTER_SECS` (default 20) into the steady phase, every transaction that writes `nodes`
+sleeps `STALL_COMMIT_MS` (default 2000) at its COMMIT, for `STALL_SECS`. This uses a deferred
+constraint trigger that fires once per transaction. Reports then need more connections than the
+pool has, so every request waits for one. A stall run passes when RSS stays within 50 MiB from
+the start of the stall until 15 s after its end, with no restart. Errors and missed wake-ups are
+reported but expected. The 500-node rerun was deferred while the host's disk was saturated by
+other workloads (57–95 % I/O pressure). Reduced runs on 2026-12-12 (150 nodes, 40 s of 2 s
+commits, image 16.7 MB, `SIM_STEADY_SECS=90`):
+
+| run | stall | RSS before → during (max) | shed `503 overloaded` | reports p50 / p99 | restarts |
+| --- | --- | --- | --- | --- | --- |
+| caps on (defaults) | 40 s | 22.9 → 27.2 MiB | 326 | 3.8 s / 9.7 s | 0 |
+| caps on, earlier script (the stall ran on while `DROP TRIGGER` waited for row locks) | 105 s | 25.4 → 25.8 MiB | 3 611 | 12.6 s / 68 s | 0 |
+| caps off (`*_MAX_IN_FLIGHT=100000`) | 68 s | 29.9 → 30.8 MiB | 2 140 (pool timeouts only) | 4.6 s / 35 s | 0 |
+
+At 150 nodes the backlog is bounded by the nodes themselves (one report and one long-poll
+each), so the caps save only 3–5 MiB here. What they add is a bound that does not grow with the
+fleet: at most `AGENT_MAX_IN_FLIGHT` + `API_MAX_IN_FLIGHT` requests hold state while they wait
+for Postgres. Everything else is answered at once and backs off for at least `Retry-After`. The
+first 500-node rerun peaked at 66 MiB, while thousands of requests waited on the pool.
 
 Results (2026-12-11, 500 nodes, image `oxarium-backend:dev` 13.0 MB, same shared laptop as the load
 test below; the simulator ran on the same 4 threads):

@@ -32,17 +32,7 @@ pub const KEEP_VOLUME_H: i32 = 24;
 const OP_TIMEOUT: time::Duration = time::Duration::minutes(30);
 const BATCH: i64 = 200;
 
-/// What to do after a transaction committed.
-#[derive(Debug, Default)]
-pub struct Effects {
-    pub bumped: Vec<(Uuid, i64)>,
-    pub kick: bool,
-    /// A routes generation already bumped (the controller's own bump).
-    pub routes: Option<i64>,
-    /// Routers must see a committed change: bump after the commit
-    /// ([`crate::db::routes::changed`]).
-    pub routes_changed: bool,
-}
+pub use crate::effects::Effects;
 
 /// Per-database steps that changed what routers see do not bump the routes
 /// generation in their own transactions (one hot row, held until each
@@ -64,29 +54,6 @@ impl RoutesDirty {
 
     fn take(&self) -> bool {
         self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl Effects {
-    /// Call after the commit.
-    pub async fn apply(self, state: &AppState) {
-        state.fleet.hub.publish_all(&self.bumped);
-        if let Some(generation) = self.routes {
-            state.databases.routes.publish(generation);
-        }
-        if self.kick {
-            state.fleet.kick_scheduler();
-        }
-        if self.routes_changed {
-            crate::db::routes::changed(state).await;
-        }
-    }
-
-    pub fn merge(&mut self, other: Effects) {
-        self.bumped.extend(other.bumped);
-        self.kick |= other.kick;
-        self.routes = self.routes.max(other.routes);
-        self.routes_changed |= other.routes_changed;
     }
 }
 

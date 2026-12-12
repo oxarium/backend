@@ -231,6 +231,8 @@ pub async fn insert_node(conn: &mut PgConnection, n: &NewNode<'_>) -> Result<(),
 }
 
 /// Marks the peer set changed (join, removal); the scheduler propagates it.
+/// Run in its own short transaction after the change committed
+/// ([`crate::fleet::peers_changed`]).
 pub async fn bump_peers_version(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE fleet_state SET peers_version = peers_version + 1").execute(&mut *conn).await?;
     notify_scheduler(conn).await

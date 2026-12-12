@@ -1,0 +1,68 @@
+//! What to publish after a transaction committed, and a commit that cannot
+//! be cancelled half-way.
+//!
+//! Node generations are bumped (and NOTIFYed) inside the transaction; the two
+//! single-row counters (routes generation, peer-set version) are bumped after
+//! the commit through [`crate::coalesce::Coalescer`]. [`Effects::commit`]
+//! runs the COMMIT and those bumps in a task of their own: a request that is
+//! cancelled while its COMMIT is in flight (client gone, timeout) can no longer
+//! leave a committed change without its bump.
+
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+
+#[derive(Debug, Default)]
+pub struct Effects {
+    /// Node generations bumped in the transaction (published locally).
+    pub bumped: Vec<(Uuid, i64)>,
+    pub kick: bool,
+    /// A routes generation already bumped (the controller's own bump).
+    pub routes: Option<i64>,
+    /// Routers must see a committed change ([`crate::db::routes::changed`]).
+    pub routes_changed: bool,
+    /// The peer set changed: a node joined or was removed
+    /// ([`crate::fleet::peers_changed`]).
+    pub peers_changed: bool,
+}
+
+impl Effects {
+    /// Call after the commit (or use [`Effects::commit`]).
+    pub async fn apply(self, state: &AppState) {
+        state.fleet.hub.publish_all(&self.bumped);
+        if let Some(generation) = self.routes {
+            state.databases.routes.publish(generation);
+        }
+        if self.peers_changed {
+            crate::fleet::peers_changed(state).await;
+        }
+        if self.kick {
+            state.fleet.kick_scheduler();
+        }
+        if self.routes_changed {
+            crate::db::routes::changed(state).await;
+        }
+    }
+
+    pub fn merge(&mut self, other: Effects) {
+        self.bumped.extend(other.bumped);
+        self.kick |= other.kick;
+        self.routes = self.routes.max(other.routes);
+        self.routes_changed |= other.routes_changed;
+        self.peers_changed |= other.peers_changed;
+    }
+
+    /// Commits `tx`, then applies the effects, in a detached task: dropping
+    /// the returned future (a cancelled request) does not stop either.
+    pub async fn commit(self, state: &AppState, tx: Transaction<'static, Postgres>) -> AppResult<()> {
+        let state = state.clone();
+        let task = tokio::spawn(async move {
+            tx.commit().await?;
+            self.apply(&state).await;
+            Ok::<_, AppError>(())
+        });
+        task.await.map_err(AppError::internal)?
+    }
+}

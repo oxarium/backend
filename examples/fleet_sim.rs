@@ -12,6 +12,10 @@
 //!   SIM_STEADY_SECS 120   steady-state phase length
 //!   SIM_POOL        compute
 //!
+//! `503 overloaded` answers (load shedding, e.g. during a Postgres stall)
+//! are counted as `shed`, not as errors: the simulated agents back off for
+//! the `Retry-After` delay, as the node agent does.
+//!
 //! Prints a JSON summary on the last line (exit 1 on any error).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -42,6 +46,7 @@ struct Metrics {
     fanout: Mutex<Vec<Duration>>,
     polls_held: AtomicU64,
     timeouts_204: AtomicU64,
+    shed: AtomicU64,
     errors: AtomicU64,
     error_samples: Mutex<Vec<String>>,
     /// node → (change time, expected node status) for wake measurements.
@@ -50,6 +55,14 @@ struct Metrics {
 }
 
 impl Metrics {
+    /// A `503 overloaded`: counted, then the caller waits `Retry-After`.
+    fn shed(&self, r: &AgentResp) -> Option<Duration> {
+        (r.status == 503 && r.code() == "overloaded").then(|| {
+            self.shed.fetch_add(1, Ordering::Relaxed);
+            Duration::from_secs(r.retry_after.unwrap_or(1))
+        })
+    }
+
     fn error(&self, what: String) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         let mut samples = self.error_samples.lock().unwrap();
@@ -68,10 +81,17 @@ async fn send(
     path: &str,
     body: Option<&Value>,
 ) -> Result<AgentResp, AgentError> {
-    if conn.as_ref().is_none_or(Conn::is_closed) {
+    let reused = conn.as_ref().is_some_and(|c| !c.is_closed());
+    if !reused {
         *conn = Some(node.conn().await?);
     }
-    let result = conn.as_mut().unwrap().send(method, path, body).await;
+    let mut result = conn.as_mut().unwrap().send(method, path, body).await;
+    // The server closed the idle connection (5 s) as we reused it: the
+    // request was never sent, so send it again on a new one (as the agent).
+    if reused && matches!(&result, Err(AgentError::Http(e)) if e.is_canceled() || e.is_incomplete_message()) {
+        *conn = Some(node.conn().await?);
+        result = conn.as_mut().unwrap().send(method, path, body).await;
+    }
     if result.is_err() {
         *conn = None;
     }
@@ -115,6 +135,10 @@ async fn poll_loop(node: Arc<SimAgent>, latest: Arc<Mutex<Value>>, metrics: Arc<
                 metrics.timeouts_204.fetch_add(1, Ordering::Relaxed);
             }
             Ok(r) => {
+                if let Some(wait) = metrics.shed(&r) {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
                 metrics.error(format!("desired {}: {}", r.status, r.text));
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -151,6 +175,8 @@ async fn report_loop(
             SimAgent::report_body(desired["generation"].as_i64().unwrap_or(0), Value::Array(instances), json!([]));
         match send(&mut conn, &node, "POST", "/agent/v1/report", Some(&body)).await {
             Ok(r) if r.status == 200 => metrics.reports.lock().unwrap().push(r.elapsed),
+            // The next report is due on the next tick (>= Retry-After here).
+            Ok(r) if metrics.shed(&r).is_some() => {}
             Ok(r) => metrics.error(format!("report {}: {}", r.status, r.text)),
             Err(e) => metrics.error(format!("report transport: {e:?}")),
         }
@@ -254,7 +280,11 @@ async fn main() {
                 metrics.operator_calls.lock().unwrap().push(started.elapsed());
                 if status != 200 {
                     metrics.pending_wake.lock().unwrap().remove(&id);
-                    metrics.error(format!("{action} {status}: {body}"));
+                    if status == 503 && body["code"] == "overloaded" {
+                        metrics.shed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        metrics.error(format!("{action} {status}: {body}"));
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -304,6 +334,7 @@ async fn main() {
         "operator_call": summary(&metrics.operator_calls),
         "fanout": summary(&metrics.fanout),
         "poll_timeouts_204": metrics.timeouts_204.load(Ordering::Relaxed),
+        "shed": metrics.shed.load(Ordering::Relaxed),
         "errors": metrics.errors.load(Ordering::Relaxed),
         "error_samples": *metrics.error_samples.lock().unwrap(),
     });

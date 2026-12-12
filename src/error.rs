@@ -54,6 +54,8 @@ pub enum ErrorCode {
     NodeRevoked,
     RateLimited,
     PayloadTooLarge,
+    /// 503: too many requests in flight, or the database pool is exhausted.
+    Overloaded,
     Internal,
 }
 
@@ -97,6 +99,7 @@ impl ErrorCode {
             Self::NodeRevoked => "node_revoked",
             Self::RateLimited => "rate_limited",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::Overloaded => "overloaded",
             Self::Internal => "internal",
         }
     }
@@ -193,7 +196,16 @@ impl Problem {
 pub struct AppError {
     problem: Problem,
     retry_after: Option<u64>,
+    /// No pool connection within the acquire timeout ([`PoolExhausted`]).
+    pool_exhausted: bool,
 }
+
+/// Response extension of a `500` caused by an exhausted database pool. The
+/// in-flight limiter turns it into `503 overloaded` for safe methods only:
+/// an unsafe request may already have committed (a read after the commit
+/// timed out), and the contract lets clients retry `503`s.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolExhausted;
 
 pub type AppResult<T> = Result<T, AppError>;
 
@@ -209,6 +221,7 @@ impl AppError {
                 position: None,
             },
             retry_after: None,
+            pool_exhausted: false,
         }
     }
 
@@ -222,6 +235,7 @@ impl AppError {
         Self {
             problem: Problem { status, code, detail: None, errors: Vec::new(), sqlstate: None, position: None },
             retry_after: None,
+            pool_exhausted: false,
         }
     }
 
@@ -311,6 +325,19 @@ impl AppError {
         err
     }
 
+    /// `503 overloaded` with a jittered `Retry-After` (2–6 s), so clients
+    /// that were turned away together do not come back together.
+    pub fn overloaded() -> Self {
+        let jitter = crate::crypto::random_array::<1>().map(|b| u64::from(b[0] % 5)).unwrap_or(2);
+        let mut err = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Overloaded,
+            "The server is busy; retry after the delay in Retry-After.",
+        );
+        err.retry_after = Some(2 + jitter);
+        err
+    }
+
     /// `422 query_failed` with the Postgres error (message, SQLSTATE, position).
     pub fn query_failed(message: impl Into<String>, sqlstate: impl Into<String>, position: Option<u32>) -> Self {
         let mut err = Self::unprocessable(ErrorCode::QueryFailed, message);
@@ -370,7 +397,17 @@ impl fmt::Display for AppError {
 
 impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
-        Self::internal(format_args!("database: {err}"))
+        match err {
+            // Every connection stayed busy for the whole acquire timeout
+            // (Postgres stalls): summarized in the log, not one line each.
+            sqlx::Error::PoolTimedOut => {
+                crate::http::inflight::note_shed("database pool exhausted");
+                let mut err = Self::bare(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal);
+                err.pool_exhausted = true;
+                err
+            }
+            err => Self::internal(format_args!("database: {err}")),
+        }
     }
 }
 
@@ -383,6 +420,9 @@ impl IntoResponse for AppError {
             response.headers_mut().insert(http::header::RETRY_AFTER, value);
         }
         response.extensions_mut().insert(self.problem);
+        if self.pool_exhausted {
+            response.extensions_mut().insert(PoolExhausted);
+        }
         response
     }
 }

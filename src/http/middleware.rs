@@ -8,7 +8,7 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, TRANSFER_ENCODING};
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -71,7 +71,10 @@ pub async fn envelope(State(state): State<AppState>, req: Request, next: Next) -
     if state.config.access_log {
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
         span.in_scope(|| {
-            if status.is_server_error() {
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                // Shed or timed out: expected under overload, not a fault.
+                tracing::warn!(status = status.as_u16(), latency_ms, "request completed");
+            } else if status.is_server_error() {
                 tracing::error!(status = status.as_u16(), latency_ms, "request completed");
             } else {
                 tracing::info!(status = status.as_u16(), latency_ms, "request completed");

@@ -1,0 +1,318 @@
+//! Caps the requests in flight per listener (public API, agent listener).
+//!
+//! A request that finds its listener's cap full is answered at once with
+//! `503 overloaded` and a jittered `Retry-After`, instead of queueing. When
+//! Postgres stalls, every request waits for a pool connection; without a cap
+//! those waiting requests (and their buffers) pile up without bound and memory
+//! grows with the backlog. Long-polls give their slot back while they wait
+//! ([`Slot::release`]) and take one again when they have work to do
+//! ([`Slot::reacquire`]). Only paths under the listener's prefix count
+//! (`/v1/` on the API, `/agent/v1/` on the agent listener): probes and the
+//! dashboard's static files are served regardless.
+//!
+//! A safe request (`GET`, `HEAD`) that found no pool connection within the
+//! acquire timeout is answered `503 overloaded` too; on the API an unsafe one
+//! stays `500` (it may have committed before a later read timed out, and the
+//! contract lets clients retry `503`s). Agents treat every `5xx` alike
+//! (fleet-protocol.md: backoff, `Retry-After` as the floor), so the agent
+//! listener answers all of them `503 overloaded`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::error::{AppError, AppResult, PoolExhausted};
+
+/// How long a long-poll that woke up may wait for a slot before it is shed.
+const REACQUIRE_WAIT: Duration = Duration::from_secs(10);
+/// Shed requests are summarized in the log at most this often.
+const LOG_EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+pub struct InFlight {
+    name: &'static str,
+    prefix: &'static str,
+    limit: usize,
+    semaphore: Arc<Semaphore>,
+    reacquire_wait: Duration,
+    /// Pool timeouts of unsafe requests become `503 overloaded` too.
+    retryable_writes: bool,
+}
+
+impl InFlight {
+    /// Caps requests whose path starts with `prefix` at `limit`.
+    pub fn new(name: &'static str, prefix: &'static str, limit: usize) -> Self {
+        Self {
+            name,
+            prefix,
+            limit,
+            semaphore: Arc::new(Semaphore::new(limit)),
+            reacquire_wait: REACQUIRE_WAIT,
+            retryable_writes: false,
+        }
+    }
+
+    /// For clients that retry every `5xx` the same way (node agents).
+    pub fn with_retryable_writes(mut self) -> Self {
+        self.retryable_writes = true;
+        self
+    }
+
+    pub fn with_reacquire_wait(mut self, wait: Duration) -> Self {
+        self.reacquire_wait = wait;
+        self
+    }
+
+    /// Requests holding a slot now.
+    pub fn in_flight(&self) -> usize {
+        self.limit.saturating_sub(self.semaphore.available_permits())
+    }
+}
+
+/// The slot a request holds, as a request extension.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    limiter: InFlight,
+}
+
+impl Slot {
+    fn permit(&self) -> MutexGuard<'_, Option<OwnedSemaphorePermit>> {
+        match self.permit.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Gives the slot back (a long-poll about to wait).
+    pub fn release(&self) {
+        drop(self.permit().take());
+    }
+
+    /// Takes a slot again (a long-poll that has work to do), waiting at most
+    /// [`REACQUIRE_WAIT`]: a woken long-poll was already admitted, so it queues
+    /// briefly instead of being turned away at once.
+    pub async fn reacquire(&self) -> AppResult<()> {
+        if self.permit().is_some() {
+            return Ok(());
+        }
+        let acquired =
+            tokio::time::timeout(self.limiter.reacquire_wait, self.limiter.semaphore.clone().acquire_owned()).await;
+        match acquired {
+            Ok(Ok(permit)) => {
+                *self.permit() = Some(permit);
+                Ok(())
+            }
+            _ => {
+                note_shed(self.limiter.name);
+                Err(AppError::overloaded())
+            }
+        }
+    }
+}
+
+impl InFlight {
+    fn exempt(&self, path: &str) -> bool {
+        !path.starts_with(self.prefix) || matches!(path, "/healthz" | "/readyz")
+    }
+}
+
+/// Middleware: admits a request if its listener has a free slot.
+pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next) -> Response {
+    if limiter.exempt(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let Ok(permit) = limiter.semaphore.clone().try_acquire_owned() else {
+        note_shed(limiter.name);
+        return AppError::overloaded().into_response();
+    };
+    let retryable = req.method().is_safe() || limiter.retryable_writes;
+    let slot = Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter };
+    req.extensions_mut().insert(slot.clone());
+    let response = next.run(req).await;
+    slot.release();
+    if retryable && response.extensions().get::<PoolExhausted>().is_some() {
+        return AppError::overloaded().into_response();
+    }
+    response
+}
+
+static SHED: AtomicU64 = AtomicU64::new(0);
+static LAST_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Counts a shed request; logs a summary at most every [`LOG_EVERY`] (one
+/// line per request would add log I/O exactly when the host is struggling).
+pub fn note_shed(reason: &'static str) {
+    SHED.fetch_add(1, Ordering::Relaxed);
+    let mut last = match LAST_LOG.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if last.is_none_or(|t| t.elapsed() >= LOG_EVERY) {
+        *last = Some(Instant::now());
+        let shed = SHED.swap(0, Ordering::Relaxed);
+        tracing::warn!(latest_reason = reason, shed, "overloaded: requests shed or starved of database connections");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Extension;
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use http::StatusCode;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn app(limiter: InFlight, gate: Arc<Notify>) -> Router {
+        Router::new()
+            .route(
+                "/work",
+                get(move || {
+                    let gate = gate.clone();
+                    async move {
+                        gate.notified().await;
+                        "done"
+                    }
+                }),
+            )
+            .route(
+                "/poll",
+                get(|Extension(slot): Extension<Slot>| async move {
+                    slot.release();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    match slot.reacquire().await {
+                        Ok(()) => "woke".into_response(),
+                        Err(err) => err.into_response(),
+                    }
+                }),
+            )
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/quick", get(|| async { "ok" }))
+            .route(
+                "/starved",
+                get(|| async { AppError::from(sqlx::Error::PoolTimedOut) })
+                    .post(|| async { AppError::from(sqlx::Error::PoolTimedOut) }),
+            )
+            .layer(from_fn_with_state(limiter, limit))
+    }
+
+    async fn call(app: &Router, path: &str) -> Response {
+        let Ok(request) = http::Request::builder().uri(path).body(Body::empty()) else { panic!("request") };
+        let Ok(response) = app.clone().oneshot(request).await;
+        response
+    }
+
+    async fn wait_in_flight(limiter: &InFlight, n: usize) {
+        for _ in 0..200 {
+            if limiter.in_flight() == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("in flight: {} (wanted {n})", limiter.in_flight());
+    }
+
+    #[tokio::test]
+    async fn a_full_listener_answers_503_overloaded_with_retry_after_at_once() {
+        let limiter = InFlight::new("test", "/", 2);
+        let gate = Arc::new(Notify::new());
+        let app = app(limiter.clone(), gate.clone());
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                tokio::spawn({
+                    let app = app.clone();
+                    async move { call(&app, "/work").await.status() }
+                })
+            })
+            .collect();
+        wait_in_flight(&limiter, 2).await;
+
+        let started = Instant::now();
+        let shed = call(&app, "/work").await;
+        assert!(started.elapsed() < Duration::from_secs(1), "shed requests must not queue");
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let Some(problem) = shed.extensions().get::<crate::error::Problem>() else { panic!("no problem") };
+        assert_eq!(problem.code.as_str(), "overloaded");
+        let retry: u64 = shed
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert!((2..=6).contains(&retry), "Retry-After {retry}");
+        // Probes still answer.
+        assert_eq!(call(&app, "/healthz").await.status(), StatusCode::OK);
+
+        gate.notify_waiters();
+        for request in held {
+            assert!(matches!(request.await, Ok(StatusCode::OK)));
+        }
+        wait_in_flight(&limiter, 0).await;
+        // Slots come back: admitted again.
+        let next = tokio::spawn({
+            let app = app.clone();
+            async move { call(&app, "/work").await.status() }
+        });
+        wait_in_flight(&limiter, 1).await;
+        gate.notify_waiters();
+        assert!(matches!(next.await, Ok(StatusCode::OK)));
+    }
+
+    #[tokio::test]
+    async fn long_polls_give_their_slot_back_while_they_wait() {
+        let limiter = InFlight::new("test", "/", 1);
+        let app = app(limiter.clone(), Arc::new(Notify::new()));
+        let poll = tokio::spawn({
+            let app = app.clone();
+            async move { call(&app, "/poll").await.status() }
+        });
+        // While the poll waits, its slot serves another request.
+        wait_in_flight(&limiter, 0).await;
+        assert_eq!(call(&app, "/quick").await.status(), StatusCode::OK);
+        assert!(matches!(poll.await, Ok(StatusCode::OK)));
+        wait_in_flight(&limiter, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_woken_long_poll_without_a_slot_is_shed() {
+        let limiter = InFlight::new("test", "/", 1).with_reacquire_wait(Duration::from_millis(50));
+        let slot = {
+            let Ok(permit) = limiter.semaphore.clone().try_acquire_owned() else { panic!("permit") };
+            Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter: limiter.clone() }
+        };
+        slot.release();
+        let Ok(other) = limiter.semaphore.clone().try_acquire_owned() else { panic!("permit") };
+        let Err(err) = slot.reacquire().await else { panic!("reacquired a slot that was taken") };
+        assert_eq!(err.code().as_str(), "overloaded");
+        drop(other);
+        assert!(slot.reacquire().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn pool_timeouts_are_shed_where_a_retry_is_safe() {
+        async fn status(limiter: InFlight, method: &str) -> StatusCode {
+            let app = app(limiter, Arc::new(Notify::new()));
+            let Ok(request) = http::Request::builder().method(method).uri("/starved").body(Body::empty()) else {
+                panic!("request")
+            };
+            let Ok(response) = app.oneshot(request).await;
+            response.status()
+        }
+        // API: a write may have committed before it was starved.
+        assert_eq!(status(InFlight::new("api", "/", 4), "GET").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(InFlight::new("api", "/", 4), "POST").await, StatusCode::INTERNAL_SERVER_ERROR);
+        // Agents retry every 5xx alike.
+        let agent = || InFlight::new("agent", "/", 4).with_retryable_writes();
+        assert_eq!(status(agent(), "POST").await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}

@@ -32,55 +32,27 @@ use crate::state::AppState;
 /// Waiting long-polls per replica (routers are few; this bounds abuse).
 const MAX_WAITERS: usize = 256;
 
-/// Coalesces post-commit routes-generation bumps on this replica.
-#[derive(Default)]
-pub struct RoutesBumper {
-    requested: std::sync::atomic::AtomicU64,
-    /// Highest request covered by a committed bump; held during a bump.
-    served: tokio::sync::Mutex<u64>,
-}
-
-/// Call after a change routers must see has committed: returns once a bump
-/// that started after this call has committed (and was published), so the
-/// next snapshot includes the change. Concurrent callers share that bump.
-/// Runs in its own task: a cancelled request still bumps. A failed bump is
-/// left to the controller's next pass.
+/// Call after a change routers must see has committed: returns once a bump of
+/// the routes generation that started after this call has committed and was
+/// published, so the next snapshot includes the change (concurrent callers
+/// share it, [`crate::coalesce`]). Request paths reach it through
+/// [`crate::effects::Effects::commit`], which cannot be cancelled half-way. A
+/// failed bump is left to the controller's next pass.
 pub async fn changed(state: &AppState) {
-    let task_state = state.clone();
-    let task = tokio::spawn(async move { task_state.databases.bumper.bump(&task_state).await });
-    if let Err(err) = task.await {
-        tracing::warn!(error = %err, "routes bump task failed");
-        state.databases.routes_dirty.mark();
-    }
-}
-
-impl RoutesBumper {
-    async fn bump(&self, state: &AppState) {
-        use std::sync::atomic::Ordering;
-        let ticket = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut served = self.served.lock().await;
-        if *served >= ticket {
-            return;
-        }
-        // Every request up to here was made after its change committed.
-        let upto = self.requested.load(Ordering::SeqCst);
-        let bumped = async {
+    let bumped = state
+        .databases
+        .bumper
+        .bump(|| async {
             let mut tx = state.db.begin().await?;
             let generation = repo::databases::bump_routes(&mut tx).await?;
             tx.commit().await?;
-            Ok::<_, sqlx::Error>(generation)
-        }
+            state.databases.routes.publish(generation);
+            Ok::<_, sqlx::Error>(())
+        })
         .await;
-        match bumped {
-            Ok(generation) => {
-                *served = upto;
-                state.databases.routes.publish(generation);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "routes generation bump failed; the controller retries");
-                state.databases.routes_dirty.mark();
-            }
-        }
+    if let Err(err) = bumped {
+        tracing::warn!(error = %err, "routes generation bump failed; the controller retries");
+        state.databases.routes_dirty.mark();
     }
 }
 
@@ -390,7 +362,12 @@ pub enum Routes {
 
 /// Long-poll: answers at once when the generation is newer than `since`,
 /// otherwise waits for a bump (or `wait`).
-pub async fn routes(state: &AppState, since: i64, wait: Duration) -> AppResult<Routes> {
+pub async fn routes(
+    state: &AppState,
+    since: i64,
+    wait: Duration,
+    slot: Option<&crate::http::inflight::Slot>,
+) -> AppResult<Routes> {
     let hub = &state.databases.routes;
     let (mut rx, waiting) = hub.subscribe();
     if waiting >= MAX_WAITERS {
@@ -400,6 +377,9 @@ pub async fn routes(state: &AppState, since: i64, wait: Duration) -> AppResult<R
     hub.publish(generation);
     let current = generation.max(*rx.borrow_and_update());
     if current <= since {
+        if let Some(slot) = slot {
+            slot.release();
+        }
         let mut shutdown = state.fleet.shutdown.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -418,6 +398,9 @@ pub async fn routes(state: &AppState, since: i64, wait: Duration) -> AppResult<R
         }
     }
     drop(rx);
+    if let Some(slot) = slot {
+        slot.reacquire().await?;
+    }
     Ok(Routes::State(snapshot(state).await?))
 }
 

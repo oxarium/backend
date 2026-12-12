@@ -26,6 +26,8 @@ pub struct AgentResp {
     pub body: Value,
     pub text: String,
     pub elapsed: Duration,
+    /// `Retry-After` in seconds, if sent.
+    pub retry_after: Option<u64>,
 }
 
 impl AgentResp {
@@ -125,10 +127,12 @@ impl Conn {
         let response =
             self.sender.send_request(req.body(Full::new(payload)).unwrap()).await.map_err(AgentError::Http)?;
         let status = response.status().as_u16();
+        let retry_after =
+            response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
         let bytes = response.into_body().collect().await.map_err(AgentError::Http)?.to_bytes();
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        Ok(AgentResp { status, body, text, elapsed: started.elapsed() })
+        Ok(AgentResp { status, body, text, elapsed: started.elapsed(), retry_after })
     }
 }
 

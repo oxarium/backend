@@ -78,8 +78,7 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     .await?;
     // A role in the Workspace DB and `WORKSPACE_DATABASE_URL` in production.
     let effects = crate::service::databases::on_project_created(&mut tx, state, workspace_id, project.id).await?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     Ok(project.into())
 }
 
@@ -139,8 +138,7 @@ pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: Co
     repo::projects::delete(&mut *tx, project.id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "project"))?;
-    tx.commit().await?;
-    effects.apply(state).await;
+    effects.commit(state, tx).await?;
     // Tokens pinned to the project were deleted by the cascade.
     state.tokens.remove_where(|t| t.project_id == Some(project_id));
     Ok(())
