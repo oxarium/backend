@@ -121,7 +121,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `DNS_RESOLVER_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint with JSON answers; checks the records of custom domains |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
 | `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
-| `BUILD_ON_SYSTEM_NODE` | `false` | parsed only (builds are a later slice) |
+| `BUILD_ON_SYSTEM_NODE` | `false` | builds may run on `system` nodes when there is no `builder` node |
 
 `.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
 `BIND_ADDR` (used by the image's `HEALTHCHECK`, since the image has no shell).

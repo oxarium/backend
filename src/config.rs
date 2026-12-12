@@ -1188,6 +1188,27 @@ mod tests {
         assert_eq!((paid.max_cpu_millis, paid.max_memory_bytes, paid.max_replicas), (4000, 8192 << 20, 10));
         assert_eq!((cfg.compute.static_cpu_millis, cfg.compute.static_memory_bytes), (50, 32 << 20));
 
+        // What compose passes for settings the operator left out: empty
+        // values are the defaults.
+        let mut empty = base.to_vec();
+        empty.extend(
+            [
+                "REGISTRY_HOST",
+                "BUILDER_IMAGE",
+                "STATIC_BASE_IMAGE",
+                "BUILD_MEMORY_MB",
+                "BUILD_CPU_MILLIS",
+                "BUILD_TIMEOUT_S",
+                "BUILD_RATE_PER_HOUR",
+            ]
+            .map(|name| (name, "")),
+        );
+        let cfg = config(&empty).unwrap_or_else(|e| panic!("{e}"));
+        let c = &cfg.compute;
+        assert!(c.registry_host.is_none() && c.builder_image.is_none() && c.static_base_image.is_none());
+        assert!(c.build_memory_mb.is_none() && c.build_cpu_millis.is_none());
+        assert_eq!((c.build_timeout, c.build_rate_per_hour), (Duration::from_secs(900), 10));
+
         // One of the two is not enough.
         let mut half = base.to_vec();
         half.push(("APPS_DOMAIN", "Apps.Example.com"));
