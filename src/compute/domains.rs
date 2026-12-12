@@ -143,11 +143,17 @@ impl Resolver for DohResolver {
 pub struct Hooks {
     resolver: RwLock<Arc<dyn Resolver>>,
     issuer: RwLock<Arc<dyn Issuer>>,
+    /// An issuer other than the placeholder is in place.
+    issuing: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Hooks {
     fn default() -> Self {
-        Self { resolver: RwLock::new(Arc::new(DohResolver)), issuer: RwLock::new(Arc::new(NoIssuer)) }
+        Self {
+            resolver: RwLock::new(Arc::new(DohResolver)),
+            issuer: RwLock::new(Arc::new(NoIssuer)),
+            issuing: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
@@ -158,9 +164,15 @@ impl Hooks {
         }
     }
 
+    /// Certificates can be issued (`Meta.features: domains`).
+    pub fn can_issue(&self) -> bool {
+        self.issuing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set_issuer(&self, issuer: Arc<dyn Issuer>) {
         if let Ok(mut slot) = self.issuer.write() {
             *slot = issuer;
+            self.issuing.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

@@ -258,7 +258,9 @@ pub struct RollbackRequest {
 #[derive(Clone, Debug, Serialize)]
 pub struct SummaryDatabase {
     pub id: Uuid,
+    pub environment_id: Option<Uuid>,
     pub status: String,
+    pub status_message: Option<String>,
     pub tier: String,
     pub size_bytes: Option<i64>,
     pub quota_bytes: i64,
@@ -269,6 +271,7 @@ pub struct SummaryDeployment {
     pub id: Uuid,
     pub number: i32,
     pub status: String,
+    pub status_message: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     pub git_sha: Option<String>,
@@ -303,7 +306,10 @@ pub struct SummaryActivity {
 pub struct ProjectSummary {
     pub project_id: Uuid,
     pub environment_id: Uuid,
+    /// The database of `environment_id`.
     pub database: Option<SummaryDatabase>,
+    /// The database of every environment of the project that has one.
+    pub databases: Vec<SummaryDatabase>,
     pub compute: Option<SummaryCompute>,
     pub auth: Option<()>,
     pub billing: Option<()>,

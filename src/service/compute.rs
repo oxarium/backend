@@ -1072,20 +1072,27 @@ pub async fn project_summary(
     }
     .ok_or_else(AppError::not_found)?;
 
-    let database = if state.config.databases.enabled() && access.allows_in_project(Action::DatabaseRead, project.id) {
-        repo::databases::for_environment(&state.db, env.id).await?.map(|row| {
-            let d = crate::db::model::present(&row);
-            SummaryDatabase {
-                id: d.id,
-                status: d.status,
-                tier: d.tier.as_str().to_owned(),
-                size_bytes: d.size_bytes,
-                quota_bytes: d.quota_bytes,
-            }
-        })
-    } else {
-        None
-    };
+    let databases: Vec<SummaryDatabase> =
+        if state.config.databases.enabled() && access.allows_in_project(Action::DatabaseRead, project.id) {
+            let rows = repo::databases::list_for_project(&state.db, project.id).await?;
+            rows.iter()
+                .map(|row| {
+                    let d = crate::db::model::present(row);
+                    SummaryDatabase {
+                        id: d.id,
+                        environment_id: d.environment_id,
+                        status: d.status,
+                        status_message: d.status_message,
+                        tier: d.tier.as_str().to_owned(),
+                        size_bytes: d.size_bytes,
+                        quota_bytes: d.quota_bytes,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let database = databases.iter().find(|d| d.environment_id == Some(env.id)).cloned();
 
     let compute = if state.config.compute.enabled() && access.allows_in_project(Action::ComputeRead, project.id) {
         let views = runtime_views(state, &env).await?;
@@ -1094,6 +1101,7 @@ pub async fn project_summary(
             id: row.id,
             number: row.number,
             status: row.status.clone(),
+            status_message: row.status_message.clone(),
             created_at: row.created_at,
             git_sha: row.git_sha.clone(),
             git_message: row.git_message.clone(),
@@ -1135,6 +1143,7 @@ pub async fn project_summary(
         project_id: project.id,
         environment_id: env.id,
         database,
+        databases,
         compute,
         auth: None,
         billing: None,

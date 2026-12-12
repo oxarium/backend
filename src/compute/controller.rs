@@ -389,8 +389,11 @@ async fn advance(
             if d.migration_plan.is_none() {
                 // A preview's database is created with its first deployment:
                 // the plan waits until it is there.
+                // Only files need the database: a deployment without any
+                // does not wait for it.
+                let files = repo::compute::deployment_file_count(&mut *conn, d.id).await?;
                 let database = repo::migrations::environment_database(&mut *conn, world.env.id).await?;
-                if database.as_ref().is_some_and(|(_, _, status)| status == "provisioning") {
+                if files > 0 && database.as_ref().is_some_and(|(_, _, status)| status == "provisioning") {
                     if cx.now - d.created_at > DATABASE_WAIT {
                         let detail = "the environment's database did not become ready";
                         return fail(conn, cx, cap, world, d, "migration_failed", detail).await;
@@ -398,7 +401,7 @@ async fn advance(
                     cx.again(JOB_RECHECK_S);
                     return Ok(false);
                 }
-                if repo::compute::deployment_file_count(&mut *conn, d.id).await? == 0 {
+                if files == 0 {
                     // No files: nothing to compare with the database.
                     let database =
                         repo::migrations::environment_database(&mut *conn, world.env.id).await?.map(|(id, ..)| id);

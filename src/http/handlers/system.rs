@@ -44,5 +44,10 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
     if crate::compute::builds::available(&state).await.unwrap_or(false) {
         features.push("builds");
     }
+    features
+        .extend(crate::compute::Part::ALL.into_iter().filter(|part| part.on(&state)).map(crate::compute::Part::name));
+    if crate::service::github::registered(&state).await {
+        features.push("github");
+    }
     Json(Meta { version: env!("CARGO_PKG_VERSION"), setup_required: !state.setup.is_done(), features })
 }

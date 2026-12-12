@@ -277,6 +277,7 @@ pub async fn list_registry_credentials(
     Auth(caller): Auth,
     Path(project_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Registries.require(&state)?;
     Ok(Json(DataList { data: registry::list(&state, &caller, path_id(&project_id)?).await? }))
 }
 
@@ -286,6 +287,7 @@ pub async fn set_registry_credential(
     Path((project_id, host)): Path<(String, String)>,
     ApiJson(req): ApiJson<registry::SetRegistryCredentialRequest>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Registries.require(&state)?;
     registry::set(&state, &caller, path_id(&project_id)?, &host, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -295,6 +297,7 @@ pub async fn delete_registry_credential(
     Auth(caller): Auth,
     Path((project_id, host)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Registries.require(&state)?;
     registry::delete(&state, &caller, path_id(&project_id)?, &host).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -349,6 +352,7 @@ pub async fn get_deploy_settings(
     Auth(caller): Auth,
     Path(project_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Deploys.require(&state)?;
     Ok(Json(settings::get(&state, &caller, path_id(&project_id)?).await?))
 }
 
@@ -358,6 +362,7 @@ pub async fn update_deploy_settings(
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<settings::UpdateDeploySettingsRequest>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Deploys.require(&state)?;
     Ok(Json(settings::update(&state, &caller, path_id(&project_id)?, req).await?))
 }
 
@@ -368,6 +373,7 @@ pub async fn list_domains(
     Auth(caller): Auth,
     Path(environment_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Domains.require(&state)?;
     Ok(Json(DataList { data: domains::list(&state, &caller, path_id(&environment_id)?).await? }))
 }
 
@@ -377,6 +383,7 @@ pub async fn create_domain(
     Path(environment_id): Path<String>,
     ApiJson(req): ApiJson<domains::CreateDomainRequest>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Domains.require(&state)?;
     let domain = domains::create(&state, &caller, path_id(&environment_id)?, req).await?;
     Ok((StatusCode::CREATED, Json(domain)))
 }
@@ -386,6 +393,7 @@ pub async fn get_domain(
     Auth(caller): Auth,
     Path(domain_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Domains.require(&state)?;
     Ok(Json(domains::get(&state, &caller, path_id(&domain_id)?).await?))
 }
 
@@ -394,6 +402,7 @@ pub async fn verify_domain(
     Auth(caller): Auth,
     Path(domain_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Domains.require(&state)?;
     Ok(Json(domains::verify(&state, &caller, path_id(&domain_id)?).await?))
 }
 
@@ -402,6 +411,7 @@ pub async fn delete_domain(
     Auth(caller): Auth,
     Path(domain_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Domains.require(&state)?;
     domains::delete(&state, &caller, path_id(&domain_id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -414,6 +424,7 @@ pub async fn environment_logs(
     Path(environment_id): Path<String>,
     Query(query): Query<logs::LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Logs.require(&state)?;
     Ok(Json(logs::search(&state, &caller, path_id(&environment_id)?, query).await?))
 }
 
@@ -423,6 +434,7 @@ pub async fn deployment_logs(
     Path(deployment_id): Path<String>,
     Query(query): Query<logs::LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
+    crate::compute::Part::Logs.require(&state)?;
     Ok(Json(logs::of_deployment(&state, &caller, path_id(&deployment_id)?, query).await?))
 }
 
@@ -432,5 +444,6 @@ pub async fn stream_logs(
     Path(environment_id): Path<String>,
     Query(query): Query<logs::StreamQuery>,
 ) -> AppResult<axum::response::Response> {
+    crate::compute::Part::Logs.require(&state)?;
     logs::stream(&state, &caller, path_id(&environment_id)?, query).await
 }

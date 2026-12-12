@@ -1630,6 +1630,7 @@ pub struct SummaryDeploymentRow {
     pub id: Uuid,
     pub number: i32,
     pub status: String,
+    pub status_message: Option<String>,
     pub created_at: OffsetDateTime,
     pub git_sha: Option<String>,
     pub git_message: Option<String>,
@@ -1642,7 +1643,7 @@ pub async fn summary_deployments(
     active: Option<Uuid>,
 ) -> Result<Vec<SummaryDeploymentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, number, status, created_at, git->>'sha' AS git_sha, git->>'message' AS git_message \
+        "SELECT id, number, status, status_message, created_at, git->>'sha' AS git_sha, git->>'message' AS git_message \
          FROM deployments \
          WHERE id = $2 OR id = (SELECT id FROM deployments WHERE environment_id = $1 ORDER BY number DESC LIMIT 1) \
          ORDER BY number DESC",

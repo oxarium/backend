@@ -494,7 +494,7 @@ pub async fn create(
         None => env_ref,
     };
     if let Some(build) = upload {
-        return create_build(state, caller, &audit, &env_ref, build, git).await;
+        return create_build(state, caller.principal.is_token(), &audit, &env_ref, build, git).await;
     }
     let input = Images {
         images,
@@ -874,7 +874,7 @@ async fn build_source(
 /// for a git source, for a builder (`queued`).
 async fn create_build(
     state: &AppState,
-    caller: &Caller,
+    by_token: bool,
     audit: &AuditCtx,
     env_ref: &crate::repo::environments::EnvironmentRef,
     mut build: BuildSource,
@@ -893,7 +893,7 @@ async fn create_build(
         git,
         config_text: None,
         release_command: None,
-        needs_approval: env.kind == EnvironmentKind::Production && (caller.principal.is_token() || by_setting),
+        needs_approval: env.kind == EnvironmentKind::Production && (by_token || by_setting),
         schema_newer: false,
         failure: None,
         services: Vec::new(),
@@ -915,7 +915,7 @@ async fn create_build(
             project_id: env.project_id,
             environment_id: env.id,
             source: &build.stored,
-            by_token: caller.principal.is_token(),
+            by_token,
             queued: build.size.is_none(),
         },
     )
@@ -1309,6 +1309,23 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
     .await?;
     let effects = Effects { attention: vec![locked.environment_id], ..Effects::default() };
     Ok((json!({ "applied": applied, "deployment_id": deployment_id }), effects))
+}
+
+/// A deployment of a commit of the project's linked repository, made by a
+/// GitHub event (`trigger`): no caller, the actor is the system with the
+/// GitHub login in `git`.
+pub async fn deploy_git(
+    state: &AppState,
+    environment_id: Uuid,
+    stored: Value,
+    git: Value,
+    trigger: &str,
+) -> AppResult<Uuid> {
+    let env_ref = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
+    let build = BuildSource { stored, size: None };
+    let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, Some(git)).await?;
+    repo::github::set_trigger(&state.db, created.deployment.id, trigger).await?;
+    Ok(created.deployment.id)
 }
 
 #[cfg(test)]
