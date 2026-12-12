@@ -24,6 +24,7 @@ pub async fn run_once(state: &AppState) {
     }
     crate::db::maintenance(state).await;
     crate::compute::maintenance(state).await;
+    crate::enduser::maintenance(state).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();

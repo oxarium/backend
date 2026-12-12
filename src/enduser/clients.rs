@@ -1,0 +1,184 @@
+//! OIDC clients (auth.md "The auth runtime", Clients): every project is one
+//! client, `client_id` = `Project.ref`. Redirect URIs are exact matches of
+//! what the project registered, plus `…/auth/callback` on every default
+//! hostname and active custom domain of the project's services; the root of
+//! the same hostnames is a logout URI. No wildcards.
+
+use std::sync::Arc;
+
+use uuid::Uuid;
+
+use crate::compute::hostnames;
+use crate::domain::EnvironmentKind;
+use crate::error::AppResult;
+use crate::repo;
+use crate::repo::enduser::ProjectAuthRow;
+use crate::service::enduser_auth::{Branding, Methods};
+use crate::state::AppState;
+
+pub const URI_MAX: usize = 500;
+/// Path of the automatic redirect URI on a project's own hostnames.
+pub const CALLBACK_PATH: &str = "/auth/callback";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoUri {
+    pub uri: String,
+    pub env: EnvironmentKind,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Automatic {
+    pub redirect: Vec<AutoUri>,
+    pub logout: Vec<AutoUri>,
+}
+
+/// What a project may register by hand: `https` URLs, `http` on loopback
+/// (development), and private-use schemes of native apps (`com.example.app:/cb`,
+/// RFC 8252). No fragment, no credentials, no wildcard, no whitespace.
+pub fn is_registrable_uri(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > URI_MAX
+        || value.contains(['*', '#', '\\'])
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(value) else { return false };
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => match url.host() {
+            Some(url::Host::Domain(name)) => name == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        // Reverse-domain schemes only: never `javascript:`, `data:`, `file:`.
+        scheme => scheme.contains('.') && url.host_str().is_none(),
+    }
+}
+
+/// The automatic URIs of a project, from its services' hostnames.
+pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult<Automatic> {
+    let mut out = Automatic::default();
+    let mut add = |host: &str, env: EnvironmentKind| {
+        out.redirect.push(AutoUri { uri: format!("https://{host}{CALLBACK_PATH}"), env });
+        out.logout.push(AutoUri { uri: format!("https://{host}/"), env });
+    };
+    if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
+        for service in repo::enduser::service_hosts(&state.db, row.project_id).await? {
+            let Some(kind) = EnvironmentKind::parse(&service.environment_kind) else { continue };
+            let host = hostnames::hostname(
+                &service.service_name,
+                &service.environment_name,
+                kind,
+                &row.project_ref,
+                apps_domain,
+            );
+            add(&host, kind);
+        }
+    }
+    for (hostname, kind) in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
+        if let Some(kind) = EnvironmentKind::parse(&kind) {
+            add(&hostname, kind);
+        }
+    }
+    Ok(out)
+}
+
+/// A client as the runtime uses it.
+#[derive(Debug)]
+pub struct Client {
+    pub row: ProjectAuthRow,
+    pub automatic: Automatic,
+    pub branding: Branding,
+}
+
+impl Client {
+    pub fn id(&self) -> &str {
+        &self.row.project_ref
+    }
+
+    /// The environment kind a redirect URI belongs to, when it is one of the
+    /// client's: registered by hand (production) or automatic.
+    pub fn redirect_env(&self, uri: &str) -> Option<EnvironmentKind> {
+        if let Some(auto) = self.automatic.redirect.iter().find(|a| a.uri == uri) {
+            return Some(auto.env);
+        }
+        self.row.redirect_uris.iter().any(|r| r == uri).then_some(EnvironmentKind::Production)
+    }
+
+    pub fn logout_allowed(&self, uri: &str) -> bool {
+        self.automatic.logout.iter().any(|a| a.uri == uri)
+            || self.row.post_logout_redirect_uris.iter().any(|r| r == uri)
+    }
+
+    /// The methods this project shows.
+    pub fn methods(&self, workspace: Methods) -> Methods {
+        workspace.without(&self.row.disabled_methods)
+    }
+}
+
+/// The client `client_id` of a workspace, cached for a few seconds.
+pub async fn find(state: &AppState, workspace_id: Uuid, client_id: &str) -> AppResult<Option<Arc<Client>>> {
+    // A project ref is 10 characters `[a-z0-9]`; anything else names nothing.
+    if client_id.len() > 32 || !client_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let key = (workspace_id, client_id.to_owned());
+    if let Some(cached) = state.enduser.clients.get(&key) {
+        return Ok(cached);
+    }
+    let epoch = state.enduser.clients.epoch();
+    let found = match repo::enduser::client(&state.db, workspace_id, client_id).await? {
+        Some(row) => {
+            let automatic = automatic_uris(state, &row).await?;
+            let branding = Branding::of(&row);
+            Some(Arc::new(Client { row, automatic, branding }))
+        }
+        None => None,
+    };
+    state.enduser.clients.insert_if_epoch(epoch, key, found.clone());
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registrable_uris() {
+        for ok in [
+            "https://app.example.com/auth/callback",
+            "https://app.example.com:8443/cb?x=1",
+            "http://localhost:3000/auth/callback",
+            "http://127.0.0.1/cb",
+            "http://[::1]:5173/cb",
+            "com.example.app:/oauth2redirect",
+        ] {
+            assert!(is_registrable_uri(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "http://app.example.com/cb",
+            "https://*.example.com/cb",
+            "https://app.example.com/cb#frag",
+            "https://user:pw@app.example.com/cb",
+            "https://user@app.example.com/cb",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/passwd",
+            "/relative",
+            "https://app.example.com/a b",
+            "https://app.example.com/cb\n",
+            "http://localhost.evil.test/cb",
+            "http://10.0.0.1/cb",
+            "myapp://callback",
+        ] {
+            assert!(!is_registrable_uri(bad), "{bad}");
+        }
+        assert!(!is_registrable_uri(&format!("https://a.example/{}", "x".repeat(URI_MAX))));
+    }
+}

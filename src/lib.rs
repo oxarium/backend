@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod db;
 pub mod domain;
 pub mod effects;
+pub mod enduser;
 pub mod error;
 pub mod fleet;
 pub mod http;

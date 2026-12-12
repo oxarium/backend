@@ -10,6 +10,7 @@ pub mod compute;
 pub mod databases;
 pub mod deployments;
 pub mod domains;
+pub mod enduser_auth;
 pub mod environments;
 pub mod github;
 pub mod invitations;

@@ -84,6 +84,8 @@ pub struct AppInner {
     pub fleet: Fleet,
     pub databases: crate::db::Databases,
     pub compute: crate::compute::Compute,
+    /// End-user sign-in: caches of sign-in hosts, signing keys and clients.
+    pub enduser: crate::enduser::EndUser,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -130,6 +132,7 @@ impl AppState {
             fleet,
             databases,
             compute: crate::compute::Compute::default(),
+            enduser: crate::enduser::EndUser::default(),
         })))
     }
 }

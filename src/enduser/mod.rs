@@ -1,0 +1,300 @@
+//! Unified Auth (iteration 5, `contract/auth.md`): sign-in for the end users
+//! of the apps a workspace hosts.
+//!
+//! - [`keys`]: per-workspace ES256 signing keys, JWKS, JWT.
+//! - [`clients`]: projects as OIDC clients (redirect and logout URIs).
+//! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
+//!   workspace brings its own client) is configuration only in this slice.
+
+pub mod clients;
+pub mod keys;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use crate::cache::TtlCache;
+use crate::config::Config;
+use crate::error::AppResult;
+use crate::state::AppState;
+
+/// Sign-in methods (auth.md "Sign-in methods"), in the order pages show them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Google,
+    EmailCode,
+    Password,
+}
+
+impl Method {
+    pub const ALL: [Method; 3] = [Method::Google, Method::EmailCode, Method::Password];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Google => "google",
+            Method::EmailCode => "email_code",
+            Method::Password => "password",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == value)
+    }
+}
+
+/// Words a sign-in host may not use as its label.
+const RESERVED_LABELS: &[&str] = &[
+    "www",
+    "api",
+    "admin",
+    "auth",
+    "login",
+    "signin",
+    "account",
+    "accounts",
+    "mail",
+    "smtp",
+    "static",
+    "assets",
+    "app",
+    "apps",
+    "dashboard",
+    "console",
+    "status",
+    "support",
+    "help",
+    "docs",
+    "oxarium",
+    "internal",
+    "localhost",
+    "root",
+    "system",
+    "platform",
+    "registry",
+    "db",
+    "id",
+    "sso",
+    "oauth",
+    "oidc",
+];
+
+/// `^[a-z][a-z0-9-]{0,29}[a-z0-9]$` and not reserved: the label of a
+/// workspace's sign-in host (auth.md "Hosts").
+pub fn is_sign_in_label(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    (2..=31).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && !slug.ends_with('-')
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !RESERVED_LABELS.contains(&slug)
+}
+
+/// `<slug>.<AUTH_DOMAIN>` (`[D 5]`).
+pub fn sign_in_host(config: &Config, slug: &str) -> Option<String> {
+    config.auth.domain.as_deref().map(|domain| format!("{slug}.{domain}"))
+}
+
+/// The issuer of a workspace: `https://<sign-in host>`.
+pub fn issuer(config: &Config, slug: &str) -> Option<String> {
+    sign_in_host(config, slug).map(|host| format!("https://{host}"))
+}
+
+/// The slug a request's `Host` names, if it is a sign-in host.
+pub fn slug_of_host(config: &Config, host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    // A port is the router's or a test's business, not part of the name.
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host.as_str(),
+    };
+    let label = name.strip_suffix(config.auth.domain.as_deref()?)?.strip_suffix('.')?;
+    is_sign_in_label(label).then(|| label.to_owned())
+}
+
+/// What `WorkspaceAuth.login_url` names: the workspace's sign-in host
+/// (contract question: the document does not say which page).
+pub fn workspace_login_url(issuer: &str) -> String {
+    format!("{issuer}/signin")
+}
+
+/// What `ProjectAuth.login_url` names: the sign-in page branded for the
+/// project. A sign-in itself always starts at the app (`/authorize`).
+pub fn project_login_url(issuer: &str, client_id: &str) -> String {
+    format!("{issuer}/signin?client_id={client_id}")
+}
+
+/// Where Google sends the browser back (to register in the Google console).
+pub fn google_redirect_uri(issuer: &str) -> String {
+    format!("{issuer}/signin/google/callback")
+}
+
+/// A workspace as its sign-in host serves it.
+#[derive(Clone, Debug)]
+pub struct Tenant {
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub slug: String,
+    pub issuer: String,
+    pub settings: crate::repo::enduser::WorkspaceAuthRow,
+}
+
+/// What this replica caches about sign-in hosts, keys and clients.
+pub struct EndUser {
+    /// Sign-in host label → workspace (`None`: no such host), 5 s.
+    pub tenants: TtlCache<String, Option<Arc<Tenant>>>,
+    pub keys: TtlCache<Uuid, Arc<keys::KeySet>>,
+    pub clients: TtlCache<(Uuid, String), Option<Arc<clients::Client>>>,
+}
+
+const LOOKUP_TTL: Duration = Duration::from_secs(5);
+const KEYS_TTL: Duration = Duration::from_secs(60);
+
+impl Default for EndUser {
+    fn default() -> Self {
+        Self {
+            tenants: TtlCache::new(LOOKUP_TTL, 10_000),
+            keys: TtlCache::new(KEYS_TTL, 10_000),
+            clients: TtlCache::new(LOOKUP_TTL, 10_000),
+        }
+    }
+}
+
+impl EndUser {
+    /// Drops what this replica cached about a workspace (settings, keys or
+    /// clients changed); other replicas follow within the TTLs.
+    pub fn forget_workspace(&self, workspace_id: Uuid) {
+        self.keys.remove(&workspace_id);
+        self.tenants.remove_where(|t| t.as_ref().is_some_and(|t| t.workspace_id == workspace_id));
+        self.clients.remove_where(|c| c.as_ref().is_some_and(|c| c.row.workspace_id == workspace_id));
+    }
+
+    pub fn forget_host(&self, slug: &str) {
+        self.tenants.remove(&slug.to_owned());
+    }
+
+    /// Bounded memory: called by the maintenance job.
+    pub fn prune(&self) {
+        self.tenants.purge_expired();
+        self.keys.purge_expired();
+        self.clients.purge_expired();
+    }
+}
+
+/// The workspace a sign-in host label names, with sign-in enabled.
+pub async fn tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenant>>> {
+    let key = slug.to_owned();
+    if let Some(cached) = state.enduser.tenants.get(&key) {
+        return Ok(cached);
+    }
+    let epoch = state.enduser.tenants.epoch();
+    let found = match crate::repo::enduser::host(&state.db, slug).await? {
+        Some(host) => {
+            let settings = crate::repo::enduser::settings(&state.db, host.workspace_id).await?;
+            match (settings, issuer(&state.config, &host.slug)) {
+                (Some(settings), Some(issuer)) if settings.enabled => Some(Arc::new(Tenant {
+                    workspace_id: host.workspace_id,
+                    workspace_name: host.workspace_name,
+                    slug: host.slug,
+                    issuer,
+                    settings,
+                })),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    state.enduser.tenants.insert_if_epoch(epoch, key, found.clone());
+    Ok(found)
+}
+
+/// The workspace's keys, cached for a minute.
+pub async fn key_set(state: &AppState, workspace_id: Uuid) -> AppResult<Arc<keys::KeySet>> {
+    if let Some(cached) = state.enduser.keys.get(&workspace_id) {
+        return Ok(cached);
+    }
+    let epoch = state.enduser.keys.epoch();
+    let loaded = Arc::new(keys::load(state, workspace_id).await?);
+    state.enduser.keys.insert_if_epoch(epoch, workspace_id, loaded.clone());
+    Ok(loaded)
+}
+
+/// Periodic work (from [`crate::jobs`], once a minute): key rotation,
+/// expired secret keys, cache trimming.
+pub async fn maintenance(state: &AppState) {
+    state.enduser.prune();
+    if !state.config.auth_enabled() {
+        return;
+    }
+    match keys::rotate_due(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "rotated end-user signing keys"),
+        Err(err) => tracing::warn!(error = %err, "signing key rotation failed"),
+    }
+    if let Err(err) = crate::repo::enduser::delete_expired_secret_keys(&state.db).await {
+        tracing::warn!(error = %err, "secret key expiry failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_labels() {
+        for ok in ["biome", "a1", "my-team", "x234567890123456789012345678901"] {
+            assert!(is_sign_in_label(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a",
+            "1team",
+            "-team",
+            "team-",
+            "Team",
+            "te_am",
+            "te.am",
+            "www",
+            "api",
+            "admin",
+            "x2345678901234567890123456789012",
+        ] {
+            assert!(!is_sign_in_label(bad), "{bad}");
+        }
+    }
+
+    fn config(domain: &str) -> Config {
+        let key = data_encoding::BASE64.encode(&[7u8; 32]);
+        let vars = [
+            ("DATABASE_URL", "postgres://u:p@h/d"),
+            ("ENCRYPTION_KEY", key.as_str()),
+            ("ALLOWED_ORIGINS", "http://localhost:5180"),
+            ("AUTH_DOMAIN", domain),
+        ];
+        match Config::from_lookup(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())) {
+            Ok(config) => config,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    #[test]
+    fn hosts_select_a_workspace_by_exactly_one_label() {
+        let config = config("auth.example.test");
+        assert_eq!(slug_of_host(&config, "biome.auth.example.test").as_deref(), Some("biome"));
+        assert_eq!(slug_of_host(&config, "Biome.Auth.Example.Test:8443").as_deref(), Some("biome"));
+        assert_eq!(slug_of_host(&config, "biome.auth.example.test.").as_deref(), Some("biome"));
+        for bad in [
+            "auth.example.test",
+            "a.biome.auth.example.test",
+            "biome.auth.example.test.evil.test",
+            "biomeauth.example.test",
+            "biome.xauth.example.test",
+            "www.auth.example.test",
+            "biome.auth.example.test:x",
+            "",
+        ] {
+            assert_eq!(slug_of_host(&config, bad), None, "{bad}");
+        }
+        assert_eq!(issuer(&config, "biome").as_deref(), Some("https://biome.auth.example.test"));
+    }
+}

@@ -1,0 +1,761 @@
+//! Control-plane API of Unified Auth (auth.md "Control-plane API"): the
+//! workspace's sign-in settings, each project's OIDC client settings, and
+//! the secret keys of project backends.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::config::{is_domain_name, is_mail_from};
+use crate::crypto::{Aad, new_secret_key, sha256};
+use crate::effects::Effects;
+use crate::enduser::{self, Method};
+use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
+use crate::policy::{Action, workspace_access};
+use crate::principal::Caller;
+use crate::repo::enduser::{ProjectAuthRow, UserCounts, WorkspaceAuthRow};
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::service::environments::environment_access;
+use crate::service::projects::project_access;
+use crate::state::AppState;
+
+/// A rotated secret key stays valid this long.
+pub const SECRET_KEY_OVERLAP: Duration = Duration::hours(24);
+pub const DEFAULT_ACCENT: &str = "#4f46e5";
+const URI_MAX: usize = 500;
+const URIS_MAX: usize = 20;
+
+pub const VAR_SECRET_KEY: &str = "OXARIUM_SECRET_KEY";
+pub const VAR_ISSUER: &str = "OXARIUM_AUTH_ISSUER";
+pub const VAR_CLIENT_ID: &str = "OXARIUM_CLIENT_ID";
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct Methods {
+    pub google: bool,
+    pub email_code: bool,
+    pub password: bool,
+}
+
+impl Methods {
+    pub fn of(row: &WorkspaceAuthRow) -> Self {
+        Self { google: row.method_google, email_code: row.method_email_code, password: row.method_password }
+    }
+
+    pub fn has(self, method: Method) -> bool {
+        match method {
+            Method::Google => self.google,
+            Method::EmailCode => self.email_code,
+            Method::Password => self.password,
+        }
+    }
+
+    /// What a project shows: the workspace's methods minus the ones it turned off.
+    pub fn without(self, disabled: &[String]) -> Self {
+        let off = |m: Method| disabled.iter().any(|d| d == m.as_str());
+        Self {
+            google: self.google && !off(Method::Google),
+            email_code: self.email_code && !off(Method::EmailCode),
+            password: self.password && !off(Method::Password),
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.google || self.email_code || self.password
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GoogleView {
+    pub client_id: Option<String>,
+    pub has_client_secret: bool,
+    pub redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SenderView {
+    pub source: &'static str,
+    pub from: Option<String>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<i32>,
+    pub smtp_username: Option<String>,
+    pub has_smtp_password: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceAuth {
+    pub workspace_id: Uuid,
+    pub enabled: bool,
+    pub slug: String,
+    pub issuer: Option<String>,
+    pub login_url: Option<String>,
+    /// Custom sign-in domains are not part of this slice: always `null`.
+    pub custom_domain: Option<Value>,
+    pub signup: String,
+    pub methods: Methods,
+    pub google: GoogleView,
+    pub sender: SenderView,
+    pub users: UserCounts,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MethodsUpdate {
+    pub google: Option<bool>,
+    pub email_code: Option<bool>,
+    pub password: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GoogleUpdate {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SenderUpdate {
+    pub from: Option<String>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<i64>,
+    pub smtp_username: Option<String>,
+    pub smtp_password: Option<String>,
+}
+
+/// The whole document: a field left out returns to its default; only the
+/// write-only secrets are kept when left out.
+#[derive(Debug, Default, Deserialize)]
+pub struct WorkspaceAuthUpdate {
+    pub enabled: Option<bool>,
+    pub slug: Option<String>,
+    pub custom_domain: Option<String>,
+    pub signup: Option<String>,
+    pub methods: Option<MethodsUpdate>,
+    pub google: Option<GoogleUpdate>,
+    pub sender: Option<SenderUpdate>,
+}
+
+fn ensure_ready(state: &AppState) -> AppResult<()> {
+    if state.config.auth_enabled() { Ok(()) } else { Err(AppError::auth_not_ready()) }
+}
+
+fn workspace_view(state: &AppState, slug: &str, row: &WorkspaceAuthRow) -> WorkspaceAuth {
+    let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
+    let own_sender = row.smtp_host.is_some();
+    WorkspaceAuth {
+        workspace_id: row.workspace_id,
+        enabled: row.enabled,
+        slug: slug.to_owned(),
+        login_url: issuer.as_deref().map(enduser::workspace_login_url),
+        google: GoogleView {
+            client_id: row.google_client_id.clone(),
+            has_client_secret: row.google_secret_sealed.is_some(),
+            redirect_uri: issuer.as_deref().map(enduser::google_redirect_uri),
+        },
+        issuer,
+        custom_domain: None,
+        signup: row.signup.clone(),
+        methods: Methods::of(row),
+        sender: SenderView {
+            source: if own_sender { "workspace" } else { "instance" },
+            from: if own_sender { row.sender_from.clone() } else { state.config.auth.mail_from.clone() },
+            smtp_host: row.smtp_host.clone(),
+            smtp_port: row.smtp_port,
+            smtp_username: row.smtp_username.clone(),
+            has_smtp_password: row.smtp_password_sealed.is_some(),
+        },
+        users: UserCounts {
+            total: row.users_total,
+            new_7d: row.users_new_7d,
+            active_7d: row.users_active_7d,
+            banned: row.users_banned,
+        },
+    }
+}
+
+pub async fn get_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<WorkspaceAuth> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceAuthRead)?;
+    ensure_ready(state)?;
+    let workspace = repo::workspaces::get(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let row = repo::enduser::settings(&state.db, workspace_id)
+        .await?
+        .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
+    Ok(workspace_view(state, &workspace.slug, &row))
+}
+
+/// A DNS name (not an address literal: the last label has a letter).
+fn is_smtp_host(host: &str) -> bool {
+    host.len() <= 253
+        && is_domain_name(host)
+        && host.rsplit('.').next().is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+/// `#rrggbb` (either case; stored lowercase).
+fn is_accent(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn no_control(text: &str) -> bool {
+    !text.chars().any(char::is_control)
+}
+
+/// Applies the request to the stored row. Secrets come back separately:
+/// they are sealed by the caller.
+fn apply_update(
+    state: &AppState,
+    current: &WorkspaceAuthRow,
+    req: &WorkspaceAuthUpdate,
+) -> AppResult<(WorkspaceAuthRow, Option<String>, Option<String>)> {
+    let mut errors = Vec::new();
+    let mut err = |field: &str, code: &'static str| errors.push(FieldError::new(field, code));
+    let mut row = WorkspaceAuthRow::defaults(current.workspace_id);
+    // Counters and the write-only secrets are kept.
+    row.users_total = current.users_total;
+    row.users_new_7d = current.users_new_7d;
+    row.users_active_7d = current.users_active_7d;
+    row.users_banned = current.users_banned;
+    row.google_secret_key_id.clone_from(&current.google_secret_key_id);
+    row.google_secret_sealed.clone_from(&current.google_secret_sealed);
+
+    row.enabled = req.enabled.unwrap_or(false);
+    if req.custom_domain.is_some() {
+        // The domain flow of a sign-in host is not built yet.
+        err("custom_domain", "not_supported");
+    }
+    match req.signup.as_deref() {
+        None | Some("open") => {}
+        Some("invite_only") => row.signup = "invite_only".to_owned(),
+        Some(_) => err("signup", "invalid_value"),
+    }
+    if let Some(methods) = &req.methods {
+        row.method_google = methods.google.unwrap_or(false);
+        row.method_email_code = methods.email_code.unwrap_or(true);
+        row.method_password = methods.password.unwrap_or(false);
+    }
+    let mut google_secret = None;
+    if let Some(google) = &req.google {
+        match google.client_id.as_deref().map(str::trim) {
+            Some(id) if id.is_empty() || id.len() > 200 || !no_control(id) => err("google.client_id", "invalid_format"),
+            Some(id) => row.google_client_id = Some(id.to_owned()),
+            None => {}
+        }
+        match google.client_secret.as_deref() {
+            Some(secret) if secret.is_empty() || secret.len() > 200 || !no_control(secret) => {
+                err("google.client_secret", "invalid_format");
+            }
+            Some(secret) => google_secret = Some(secret.to_owned()),
+            None => {}
+        }
+    }
+    let mut smtp_password = None;
+    if let Some(sender) = &req.sender {
+        match sender.from.as_deref().map(str::trim) {
+            Some(from) if is_mail_from(from) => row.sender_from = Some(from.to_owned()),
+            Some(_) => err("sender.from", "invalid_format"),
+            None => err("sender.from", "required"),
+        }
+        match sender.smtp_host.as_deref().map(|h| h.trim().to_ascii_lowercase()) {
+            Some(host) if is_smtp_host(&host) => row.smtp_host = Some(host),
+            Some(_) => err("sender.smtp_host", "invalid_format"),
+            None => err("sender.smtp_host", "required"),
+        }
+        match sender.smtp_port {
+            Some(port @ (465 | 587 | 2525)) => row.smtp_port = i32::try_from(port).ok(),
+            Some(_) => err("sender.smtp_port", "invalid_value"),
+            None => err("sender.smtp_port", "required"),
+        }
+        match sender.smtp_username.as_deref() {
+            Some(user) if user.is_empty() || user.len() > 200 || !no_control(user) => {
+                err("sender.smtp_username", "invalid_format");
+            }
+            Some(user) => row.smtp_username = Some(user.to_owned()),
+            None => {}
+        }
+        // The stored password stays with the workspace's own sender.
+        row.smtp_password_key_id.clone_from(&current.smtp_password_key_id);
+        row.smtp_password_sealed.clone_from(&current.smtp_password_sealed);
+        match sender.smtp_password.as_deref() {
+            Some(pw) if pw.is_empty() || pw.len() > 500 || !no_control(pw) => {
+                err("sender.smtp_password", "invalid_format");
+            }
+            Some(pw) => smtp_password = Some(pw.to_owned()),
+            None => {}
+        }
+    }
+    if row.enabled {
+        let methods = Methods::of(&row);
+        if !methods.any() {
+            err("methods", "required");
+        }
+        if methods.google
+            && (row.google_client_id.is_none() || (row.google_secret_sealed.is_none() && google_secret.is_none()))
+        {
+            err("google", "required");
+        }
+        let can_send = row.smtp_host.is_some() || state.config.auth.mail.is_some();
+        if (methods.email_code || methods.password) && !can_send {
+            // Codes, sign-up with a password and recovery all need email.
+            err("sender", "required");
+        }
+    }
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+    Ok((row, google_secret, smtp_password))
+}
+
+/// Whether the workspace has users: its issuer may not change then.
+///
+/// Answered from the counter the control plane keeps (`users_total`). The
+/// Workspace DB is not asked: the control plane reaches it as `platform`
+/// only once the DB routers support `trusted` mode (see the README,
+/// "Unified Auth"); until then no end user can exist, so the counter is exact.
+fn has_users(row: &WorkspaceAuthRow) -> bool {
+    row.users_total > 0
+}
+
+async fn write_managed(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    key: &str,
+    value: &str,
+) -> AppResult<()> {
+    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
+    repo::variables::upsert_managed(conn, environment_id, key, &sealed).await?;
+    Ok(())
+}
+
+/// A new secret key for the environment: stored hashed, written to
+/// `OXARIUM_SECRET_KEY`. Returns the key (shown once by the rotate call).
+async fn issue_secret_key(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    environment_id: Uuid,
+) -> AppResult<String> {
+    let key = new_secret_key()?;
+    repo::enduser::insert_secret_key(&mut *conn, workspace_id, project_id, environment_id, &sha256(key.as_bytes()))
+        .await?;
+    write_managed(conn, state, environment_id, VAR_SECRET_KEY, &key).await?;
+    Ok(key)
+}
+
+/// The three managed variables of an environment (auth.md "Server API for
+/// project backends"); the secret key is created when there is none.
+async fn provision_environment(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    project_ref: &str,
+    environment_id: Uuid,
+    issuer: &str,
+) -> AppResult<()> {
+    write_managed(conn, state, environment_id, VAR_ISSUER, issuer).await?;
+    write_managed(conn, state, environment_id, VAR_CLIENT_ID, project_ref).await?;
+    if !repo::enduser::has_secret_key(&mut *conn, environment_id).await? {
+        issue_secret_key(conn, state, workspace_id, project_id, environment_id).await?;
+    }
+    Ok(())
+}
+
+pub async fn put_workspace(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    req: WorkspaceAuthUpdate,
+) -> AppResult<WorkspaceAuth> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceAuthWrite)?;
+    ensure_ready(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let slug_request = req.slug.as_deref().map(str::trim).map(str::to_owned);
+    if let Some(slug) = slug_request.as_deref()
+        && !enduser::is_sign_in_label(slug)
+    {
+        return Err(AppError::field("slug", "invalid_format"));
+    }
+    // Asked before the transaction: it may have to wake the Workspace DB.
+    let stored = repo::enduser::settings(&state.db, workspace_id).await?;
+    let workspace = repo::workspaces::get(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let slug_changes = slug_request.as_deref().is_some_and(|slug| slug != workspace.slug);
+    if slug_changes
+        && let Some(row) = stored.as_ref()
+        && has_users(row)
+    {
+        return Err(AppError::issuer_in_use());
+    }
+
+    let mut tx = state.db.begin().await?;
+    let workspace = repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let current = repo::enduser::settings(&mut *tx, workspace_id)
+        .await?
+        .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
+    let (mut row, google_secret, smtp_password) = apply_update(state, &current, &req)?;
+    if let Some(secret) = google_secret {
+        let sealed =
+            state.keyring.seal(secret.as_bytes(), Aad::AuthSecret { workspace_id, name: "google_client_secret" })?;
+        row.google_secret_key_id = Some(sealed.key_id);
+        row.google_secret_sealed = Some(sealed.blob);
+    }
+    if let Some(password) = smtp_password {
+        let sealed =
+            state.keyring.seal(password.as_bytes(), Aad::AuthSecret { workspace_id, name: "smtp_password" })?;
+        row.smtp_password_key_id = Some(sealed.key_id);
+        row.smtp_password_sealed = Some(sealed.blob);
+    }
+    let slug = match slug_request {
+        Some(slug) if slug != workspace.slug => {
+            match repo::enduser::set_slug(&mut *tx, workspace_id, &slug).await {
+                Ok(()) => {}
+                Err(err) if unique_violation(&err).is_some() => {
+                    return Err(AppError::conflict(ErrorCode::NameTaken, "Another workspace uses this slug."));
+                }
+                Err(err) => return Err(err.into()),
+            }
+            slug
+        }
+        _ => workspace.slug.clone(),
+    };
+    if row.enabled && !enduser::is_sign_in_label(&slug) {
+        // The workspace's own slug cannot be a sign-in host: send `slug`.
+        return Err(AppError::field("slug", "invalid_format"));
+    }
+    repo::enduser::put_settings(&mut *tx, &row).await?;
+
+    let mut effects = Effects::default();
+    if row.enabled {
+        let issuer = enduser::issuer(&state.config, &slug).ok_or_else(AppError::auth_not_ready)?;
+        enduser::keys::ensure(&mut tx, &state.keyring, workspace_id).await?;
+        let database_id = match repo::databases::lock_workspace_database(&mut tx, workspace_id).await? {
+            Some(id) => id,
+            None => {
+                effects.kick = true;
+                crate::service::databases::create_workspace_database_locked(&mut tx, state, &audit, workspace_id)
+                    .await?
+            }
+        };
+        if crate::service::databases::ensure_platform_credential(&mut tx, state, database_id).await? {
+            effects.routes_changed = true;
+        }
+        effects.routes_changed |= effects.kick;
+        for (environment_id, project_id, project_ref) in
+            repo::enduser::environments(&mut *tx, workspace_id, None).await?
+        {
+            provision_environment(&mut tx, state, workspace_id, project_id, &project_ref, environment_id, &issuer)
+                .await?;
+        }
+    }
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(workspace_id), "auth.settings_updated")
+            .resource(Resource::new("workspace", workspace_id, &workspace.name))
+            .meta(json!({
+                "enabled": { "from": current.enabled, "to": row.enabled },
+                "slug": slug,
+                "signup": row.signup,
+                "methods": Methods::of(&row),
+                "sender": if row.smtp_host.is_some() { "workspace" } else { "instance" },
+                "google_client": row.google_client_id.is_some(),
+            })),
+    )
+    .await?;
+    effects.commit(state, tx).await?;
+    state.enduser.forget_workspace(workspace_id);
+    state.enduser.forget_host(&workspace.slug);
+    state.enduser.forget_host(&slug);
+    Ok(workspace_view(state, &slug, &row))
+}
+
+/// Hook (inside the environment-create transaction, also for a new
+/// project's production environment): the managed variables.
+pub async fn on_environment_created(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    environment_id: Uuid,
+) -> AppResult<()> {
+    if !state.config.auth_enabled() || !repo::enduser::is_enabled(&mut *conn, workspace_id).await? {
+        return Ok(());
+    }
+    let Some(workspace) = repo::workspaces::get(&mut *conn, workspace_id).await? else { return Ok(()) };
+    let Some(issuer) = enduser::issuer(&state.config, &workspace.slug) else { return Ok(()) };
+    let Some(project) = repo::projects::get(&mut *conn, project_id).await? else { return Ok(()) };
+    provision_environment(conn, state, workspace_id, project_id, &project.project_ref, environment_id, &issuer).await
+}
+
+// ------------------------------------------------------------------ projects
+
+#[derive(Debug, Serialize)]
+pub struct Branding {
+    pub app_name: String,
+    pub accent: String,
+    pub logo_url: Option<String>,
+    pub terms_url: Option<String>,
+    pub privacy_url: Option<String>,
+}
+
+impl Branding {
+    pub fn of(row: &ProjectAuthRow) -> Self {
+        Self {
+            app_name: row.app_name.clone().unwrap_or_else(|| row.project_name.clone()),
+            accent: row.accent.clone().unwrap_or_else(|| DEFAULT_ACCENT.to_owned()),
+            logo_url: row.logo_url.clone(),
+            terms_url: row.terms_url.clone(),
+            privacy_url: row.privacy_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct OidcView {
+    pub issuer: Option<String>,
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub automatic_redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectAuth {
+    pub project_id: Uuid,
+    pub enabled: bool,
+    pub login_url: Option<String>,
+    pub methods: Methods,
+    pub disabled_methods: Vec<String>,
+    pub branding: Branding,
+    pub oidc: OidcView,
+    pub users: UserCounts,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BrandingUpdate {
+    pub app_name: Option<String>,
+    pub accent: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub logo_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub terms_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub privacy_url: Option<Option<String>>,
+}
+
+fn double_option<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(de).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ProjectAuthUpdate {
+    pub disabled_methods: Option<Vec<String>>,
+    pub branding: Option<BrandingUpdate>,
+    pub redirect_uris: Option<Vec<String>>,
+    pub post_logout_redirect_uris: Option<Vec<String>>,
+}
+
+async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<ProjectAuth> {
+    let settings = repo::enduser::settings(&state.db, row.workspace_id)
+        .await?
+        .unwrap_or_else(|| WorkspaceAuthRow::defaults(row.workspace_id));
+    let workspace = repo::workspaces::get(&state.db, row.workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let issuer = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
+    let automatic = enduser::clients::automatic_uris(state, row).await?;
+    Ok(ProjectAuth {
+        project_id: row.project_id,
+        enabled: settings.enabled,
+        login_url: issuer.as_deref().map(|issuer| enduser::project_login_url(issuer, &row.project_ref)),
+        methods: Methods::of(&settings).without(&row.disabled_methods),
+        disabled_methods: row.disabled_methods.clone(),
+        branding: Branding::of(row),
+        oidc: OidcView {
+            issuer,
+            client_id: row.project_ref.clone(),
+            redirect_uris: row.redirect_uris.clone(),
+            automatic_redirect_uris: automatic.redirect.into_iter().map(|u| u.uri).collect(),
+            post_logout_redirect_uris: row.post_logout_redirect_uris.clone(),
+        },
+        users: UserCounts {
+            total: row.users_total,
+            new_7d: row.users_new_7d,
+            active_7d: row.users_active_7d,
+            banned: row.users_banned,
+        },
+    })
+}
+
+pub async fn get_project(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<ProjectAuth> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::ProjectAuthRead, project.id)?;
+    ensure_ready(state)?;
+    let row = repo::enduser::project_settings(&state.db, project.id).await?.ok_or_else(AppError::not_found)?;
+    project_view(state, &row).await
+}
+
+/// An https URL shown on the sign-in pages (logo, terms, privacy).
+fn page_url(field: &str, value: &str, errors: &mut Vec<FieldError>) -> Option<String> {
+    let ok = value.len() <= URI_MAX
+        && url::Url::parse(value).is_ok_and(|u| {
+            u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none()
+        });
+    if !ok {
+        errors.push(FieldError::new(field, "invalid_format"));
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+fn uri_list(field: &str, values: &[String], errors: &mut Vec<FieldError>) -> Vec<String> {
+    if values.len() > URIS_MAX {
+        errors.push(FieldError::new(field, "too_many"));
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(values.len());
+    for (i, value) in values.iter().enumerate() {
+        if !enduser::clients::is_registrable_uri(value) {
+            errors.push(FieldError::new(format!("{field}[{i}]"), "invalid_format"));
+        } else if !out.contains(value) {
+            out.push(value.clone());
+        }
+    }
+    out
+}
+
+pub async fn patch_project(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    req: ProjectAuthUpdate,
+) -> AppResult<ProjectAuth> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    // Where production users are sent is a production setting (admin+).
+    let action = if req.redirect_uris.is_some() || req.post_logout_redirect_uris.is_some() {
+        Action::ProjectAuthWriteProduction
+    } else {
+        Action::ProjectAuthWrite
+    };
+    access.require_in_project(action, project.id)?;
+    ensure_ready(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    let mut row = repo::enduser::project_settings(&mut *tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    let mut errors = Vec::new();
+    let mut changed = Vec::new();
+    if let Some(disabled) = &req.disabled_methods {
+        let mut list: Vec<String> = Vec::new();
+        for (i, name) in disabled.iter().take(8).enumerate() {
+            match Method::parse(name) {
+                Some(method) if !list.iter().any(|m| m == method.as_str()) => list.push(method.as_str().to_owned()),
+                Some(_) => {}
+                None => errors.push(FieldError::new(format!("disabled_methods[{i}]"), "invalid_value")),
+            }
+        }
+        let settings = repo::enduser::settings(&mut *tx, project.workspace_id).await?;
+        if let Some(settings) = settings
+            && settings.enabled
+            && !Methods::of(&settings).without(&list).any()
+        {
+            // The project would have no way to sign in.
+            errors.push(FieldError::new("disabled_methods", "last_method"));
+        }
+        row.disabled_methods = list;
+        changed.push("disabled_methods");
+    }
+    if let Some(branding) = &req.branding {
+        if let Some(name) = branding.app_name.as_deref().map(str::trim) {
+            if name.is_empty() || name.chars().count() > 60 || !no_control(name) {
+                errors.push(FieldError::new("branding.app_name", "invalid_format"));
+            } else {
+                row.app_name = Some(name.to_owned());
+            }
+        }
+        if let Some(accent) = branding.accent.as_deref() {
+            if is_accent(accent) {
+                row.accent = Some(accent.to_ascii_lowercase());
+            } else {
+                errors.push(FieldError::new("branding.accent", "invalid_format"));
+            }
+        }
+        for (field, value, slot) in [
+            ("branding.logo_url", &branding.logo_url, &mut row.logo_url),
+            ("branding.terms_url", &branding.terms_url, &mut row.terms_url),
+            ("branding.privacy_url", &branding.privacy_url, &mut row.privacy_url),
+        ] {
+            match value {
+                Some(Some(url)) => *slot = page_url(field, url, &mut errors),
+                Some(None) => *slot = None,
+                None => {}
+            }
+        }
+        changed.push("branding");
+    }
+    if let Some(uris) = &req.redirect_uris {
+        row.redirect_uris = uri_list("redirect_uris", uris, &mut errors);
+        changed.push("redirect_uris");
+    }
+    if let Some(uris) = &req.post_logout_redirect_uris {
+        row.post_logout_redirect_uris = uri_list("post_logout_redirect_uris", uris, &mut errors);
+        changed.push("post_logout_redirect_uris");
+    }
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+    repo::enduser::put_project_settings(&mut *tx, &row).await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(project.workspace_id), "auth.settings_updated")
+            .resource(Resource::new("project", project.id, &project.name))
+            .project(project.id)
+            .meta(json!({
+                "changed": changed,
+                "redirect_uris": row.redirect_uris,
+                "post_logout_redirect_uris": row.post_logout_redirect_uris,
+                "disabled_methods": row.disabled_methods,
+            })),
+    )
+    .await?;
+    tx.commit().await?;
+    state.enduser.forget_workspace(project.workspace_id);
+    project_view(state, &row).await
+}
+
+// ------------------------------------------------------------------ secret keys
+
+#[derive(Debug, Serialize)]
+pub struct RotatedSecretKey {
+    pub secret_key: String,
+    #[serde(with = "crate::domain::rfc3339::option")]
+    pub previous_valid_until: Option<OffsetDateTime>,
+}
+
+pub async fn rotate_secret_key(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<RotatedSecretKey> {
+    let (env, access) = environment_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::AuthSecretKeyRotate, env.project_id)?;
+    ensure_ready(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    if !repo::enduser::is_enabled(&mut *tx, env.workspace_id).await? {
+        return Err(AppError::auth_disabled());
+    }
+    let until = OffsetDateTime::now_utc() + SECRET_KEY_OVERLAP;
+    let previous_valid_until = repo::enduser::expire_secret_key(&mut tx, env.id, until).await?;
+    let secret_key = issue_secret_key(&mut tx, state, env.workspace_id, env.project_id, env.id).await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(env.workspace_id), "auth.secret_key_rotated")
+            .resource(Resource::new("environment", env.id, &env.name))
+            .project(env.project_id)
+            .meta(json!({ "previous_valid_until": previous_valid_until.map(|t| t.unix_timestamp()) })),
+    )
+    .await?;
+    // The environment's services read the old key until they restart.
+    Effects { restart: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    Ok(RotatedSecretKey { secret_key, previous_valid_until })
+}
