@@ -1,0 +1,307 @@
+//! Request and response bodies of the compute API, field for field as in
+//! `contract/openapi.yaml` (iteration 4).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{Actor, DeploymentStatus, ServiceKind, ServiceTier};
+
+// ------------------------------------------------------------------ services
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Service {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub name: String,
+    pub kind: ServiceKind,
+    pub root: String,
+    /// `ServiceConfig` with defaults filled in.
+    pub config: Value,
+    pub config_keys_from_file: Vec<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateServiceRequest {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub root: Option<String>,
+    pub config: Option<Map<String, Value>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateServiceRequest {
+    pub root: Option<String>,
+    pub config: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct ServiceResources {
+    pub cpu_millis: i32,
+    pub memory_bytes: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct ResourcesInput {
+    pub cpu_millis: Option<i64>,
+    pub memory_bytes: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CronRun {
+    #[serde(with = "time::serde::rfc3339")]
+    pub scheduled_for: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub trigger: String,
+}
+
+/// Tenant view of an instance: no node, no address.
+#[derive(Clone, Debug, Serialize)]
+pub struct ServiceInstance {
+    pub id: Uuid,
+    pub deployment_id: Uuid,
+    pub state: String,
+    pub healthy: Option<bool>,
+    pub restarts: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    pub memory_bytes: Option<i64>,
+    pub cpu_millis: Option<i64>,
+    pub last_exit: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServiceRuntime {
+    pub service_id: Uuid,
+    pub service_name: String,
+    pub kind: ServiceKind,
+    pub environment_id: Uuid,
+    pub runtime: Option<String>,
+    pub tier: ServiceTier,
+    pub status: &'static str,
+    pub status_message: Option<String>,
+    pub deployment_id: Option<Uuid>,
+    pub image: Option<String>,
+    pub url: Option<String>,
+    pub internal_host: Option<String>,
+    pub replicas: i32,
+    pub resources: ServiceResources,
+    pub sleep_after_s: Option<i32>,
+    pub public: bool,
+    pub config_stale: bool,
+    pub instances: Vec<ServiceInstance>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_request_at: Option<OffsetDateTime>,
+    /// Cron only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<Option<CronRun>>,
+}
+
+/// `PATCH /v1/environments/{id}/services/{service_id}`. `sleep_after_s` is
+/// kept as JSON so an explicit `null` (never) differs from an absent key.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateRuntimeRequest {
+    pub replicas: Option<i64>,
+    pub resources: Option<ResourcesInput>,
+    #[serde(default, deserialize_with = "present")]
+    pub sleep_after_s: Option<Value>,
+    pub public: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminUpdateRuntimeRequest {
+    pub tier: Option<String>,
+    pub resources: Option<ResourcesInput>,
+    pub sandbox: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RestartRequest {
+    pub service_ids: Option<Vec<String>>,
+}
+
+/// Keeps `null` as `Some(Value::Null)`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+// ------------------------------------------------------------------ deployments
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DeploymentSource {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub deployment_id: Option<Uuid>,
+    #[serde(rename = "kind")]
+    pub source_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DeploymentBuild {
+    pub service_id: Uuid,
+    pub service_name: String,
+    pub state: String,
+    pub location: String,
+    pub builder: Option<String>,
+    pub runtime: Option<String>,
+    pub start: Option<String>,
+    pub image: Option<String>,
+    pub image_bytes: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub reused: bool,
+    pub strategy: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Deployment {
+    pub id: Uuid,
+    pub number: i32,
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+    pub status: DeploymentStatus,
+    pub status_message: Option<String>,
+    pub status_detail: Option<String>,
+    pub source: DeploymentSource,
+    pub trigger: String,
+    pub git: Option<Value>,
+    pub builds: Vec<DeploymentBuild>,
+    /// The migration plan; `null` = not planned (this slice never plans).
+    pub migrations: Option<Value>,
+    pub release_command: Option<Value>,
+    pub approval_id: Option<Uuid>,
+    pub schema_newer: bool,
+    pub created_by: Actor,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// `DeploymentCreated`: `upload` is only set for upload sources (a later slice).
+#[derive(Clone, Debug, Serialize)]
+pub struct DeploymentCreated {
+    #[serde(flatten)]
+    pub deployment: Deployment,
+    pub upload: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct MigrationFileInput {
+    pub name: Option<String>,
+    pub sql: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct SourceInput {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub images: Option<BTreeMap<String, String>>,
+    pub config: Option<String>,
+    pub migrations: Option<Vec<MigrationFileInput>>,
+    pub seed: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GitInput {
+    pub repository: Option<String>,
+    pub sha: Option<String>,
+    pub branch: Option<String>,
+    pub message: Option<String>,
+    pub author: Option<String>,
+    pub pull_request: Option<i64>,
+}
+
+/// Deliberately no `Debug`: migration SQL stays out of logs.
+#[derive(Default, Deserialize)]
+pub struct CreateDeploymentRequest {
+    pub source: Option<SourceInput>,
+    pub git: Option<GitInput>,
+    pub preview: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PromoteRequest {
+    pub environment_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RollbackRequest {
+    pub deployment_id: Option<String>,
+}
+
+// ------------------------------------------------------------------ project summary
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryDatabase {
+    pub id: Uuid,
+    pub status: String,
+    pub tier: String,
+    pub size_bytes: Option<i64>,
+    pub quota_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryDeployment {
+    pub id: Uuid,
+    pub number: i32,
+    pub status: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub git_sha: Option<String>,
+    pub git_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryCompute {
+    pub services: i64,
+    pub running: i64,
+    pub sleeping: i64,
+    pub failed: i64,
+    pub active_deployment: Option<SummaryDeployment>,
+    pub latest_deployment: Option<SummaryDeployment>,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryApprovals {
+    pub pending: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryActivity {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub action: String,
+    pub actor: Actor,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProjectSummary {
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+    pub database: Option<SummaryDatabase>,
+    pub compute: Option<SummaryCompute>,
+    pub auth: Option<()>,
+    pub billing: Option<()>,
+    pub analytics: Option<()>,
+    pub approvals: SummaryApprovals,
+    pub last_activity: Option<SummaryActivity>,
+}

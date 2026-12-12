@@ -35,6 +35,12 @@ impl IpNet {
     }
 }
 
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 /// IPv4-mapped IPv6 addresses are treated as IPv4.
 pub fn canonical(ip: IpAddr) -> IpAddr {
     match ip {

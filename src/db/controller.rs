@@ -52,7 +52,7 @@ impl RoutesDirty {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn take(&self) -> bool {
+    pub(crate) fn take(&self) -> bool {
         self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 }

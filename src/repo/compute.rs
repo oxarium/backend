@@ -1,0 +1,1529 @@
+//! Compute: services, service runtimes, deployments, app instances, cron
+//! runs, certificates and the HTTP routes generation. SQL only.
+
+use futures_util::stream::BoxStream;
+use serde_json::Value;
+use sqlx::{FromRow, PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::Sealed;
+use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind, ServiceTier};
+
+pub const HTTP_ROUTES_CHANNEL: &str = "oxarium_http_routes";
+pub const SERVICE_NAME_CONSTRAINT: &str = "services_project_name_key";
+pub const MAX_SERVICES: i64 = 10;
+pub const CRON_RUNS_KEPT: i64 = 100;
+
+// ------------------------------------------------------------------ environments
+
+/// An environment as the compute layer needs it.
+#[derive(Clone, Debug, FromRow)]
+pub struct EnvRow {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    #[sqlx(try_from = "String")]
+    pub kind: EnvironmentKind,
+    pub project_ref: String,
+    pub project_name: String,
+    pub variables_version: i64,
+    pub active_deployment_id: Option<Uuid>,
+}
+
+macro_rules! env_select {
+    () => {
+        "SELECT e.id, e.project_id, e.workspace_id, e.name, e.kind, p.ref AS project_ref, p.name AS project_name, \
+                e.variables_version, e.active_deployment_id \
+         FROM environments e JOIN projects p ON p.id = e.project_id "
+    };
+}
+
+pub async fn environment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1")).bind(id).fetch_optional(db).await
+}
+
+/// Locks the environment row: the first lock of every compute change.
+pub async fn lock_environment(conn: &mut PgConnection, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1 FOR NO KEY UPDATE OF e")).bind(id).fetch_optional(conn).await
+}
+
+pub async fn production_environment(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(env_select!(), "WHERE e.project_id = $1 AND e.kind = 'production' ORDER BY e.id LIMIT 1"))
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn set_active_deployment(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    deployment_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE environments SET active_deployment_id = $2 WHERE id = $1")
+        .bind(environment_id)
+        .bind(deployment_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+// ------------------------------------------------------------------ services
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ServiceRow {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    #[sqlx(try_from = "String")]
+    pub kind: ServiceKind,
+    pub root: String,
+    pub config: Value,
+    pub config_keys_from_file: Vec<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+macro_rules! service_columns {
+    () => {
+        "id, project_id, workspace_id, name, kind, root, config, config_keys_from_file, created_at, updated_at"
+    };
+}
+
+pub async fn services_of_project(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<ServiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", service_columns!(), " FROM services WHERE project_id = $1 ORDER BY name"))
+        .bind(project_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn service(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ServiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", service_columns!(), " FROM services WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn lock_service(conn: &mut PgConnection, id: Uuid) -> Result<Option<ServiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", service_columns!(), " FROM services WHERE id = $1 FOR NO KEY UPDATE"))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+pub async fn service_count(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM services WHERE project_id = $1").bind(project_id).fetch_one(db).await
+}
+
+pub struct NewService<'a> {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: &'a str,
+    pub kind: ServiceKind,
+    pub root: &'a str,
+    pub config: &'a Value,
+    pub keys_from_file: &'a [String],
+}
+
+pub async fn insert_service(db: impl PgExecutor<'_>, s: &NewService<'_>) -> Result<ServiceRow, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "INSERT INTO services (id, project_id, workspace_id, name, kind, root, config, config_keys_from_file) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
+        service_columns!()
+    ))
+    .bind(s.id)
+    .bind(s.project_id)
+    .bind(s.workspace_id)
+    .bind(s.name)
+    .bind(s.kind.as_str())
+    .bind(s.root)
+    .bind(s.config)
+    .bind(s.keys_from_file)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn update_service(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    root: &str,
+    config: &Value,
+    keys_from_file: &[String],
+) -> Result<Option<ServiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "UPDATE services SET root = $2, config = $3, config_keys_from_file = $4, updated_at = now() WHERE id = $1 \
+         RETURNING ",
+        service_columns!()
+    ))
+    .bind(id)
+    .bind(root)
+    .bind(config)
+    .bind(keys_from_file)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn delete_service(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM services WHERE id = $1").bind(id).execute(db).await.map(|_| ())
+}
+
+/// Environments in which the service still runs (a runtime exists).
+pub async fn service_runtime_count(db: impl PgExecutor<'_>, service_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM service_runtimes WHERE service_id = $1")
+        .bind(service_id)
+        .fetch_one(db)
+        .await
+}
+
+// ------------------------------------------------------------------ service runtimes
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RuntimeRow {
+    pub id: Uuid,
+    pub service_id: Uuid,
+    pub environment_id: Uuid,
+    pub project_id: Uuid,
+    pub service_name: String,
+    #[sqlx(try_from = "String")]
+    pub kind: ServiceKind,
+    #[sqlx(try_from = "String")]
+    pub tier: ServiceTier,
+    pub replicas: i32,
+    pub cpu_millis: i32,
+    pub memory_bytes: i64,
+    pub sleep_after_s: Option<i32>,
+    pub public: bool,
+    pub sandbox: Option<String>,
+    pub deployment_id: Option<Uuid>,
+    pub image: Option<String>,
+    pub runtime: Option<String>,
+    pub config: Value,
+    pub route_status: String,
+    pub status_message: Option<String>,
+    pub variables_version: i64,
+    pub last_request_at: Option<OffsetDateTime>,
+}
+
+macro_rules! runtime_select {
+    () => {
+        "SELECT r.id, r.service_id, r.environment_id, r.project_id, s.name AS service_name, s.kind, r.tier, \
+                r.replicas, r.cpu_millis, r.memory_bytes, r.sleep_after_s, r.public, r.sandbox, r.deployment_id, \
+                r.image, r.runtime, r.config, r.route_status, r.status_message, r.variables_version, \
+                st.last_request_at \
+         FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+         LEFT JOIN http_service_stats st ON st.runtime_id = r.id "
+    };
+}
+
+pub async fn runtimes_of_environment(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<RuntimeRow>, sqlx::Error> {
+    sqlx::query_as(concat!(runtime_select!(), "WHERE r.environment_id = $1 ORDER BY s.name"))
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn runtime(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    service_id: Uuid,
+) -> Result<Option<RuntimeRow>, sqlx::Error> {
+    sqlx::query_as(concat!(runtime_select!(), "WHERE r.environment_id = $1 AND r.service_id = $2"))
+        .bind(environment_id)
+        .bind(service_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub struct NewRuntime {
+    pub id: Uuid,
+    pub service_id: Uuid,
+    pub environment_id: Uuid,
+    pub project_id: Uuid,
+    pub tier: ServiceTier,
+    pub replicas: i32,
+    pub cpu_millis: i32,
+    pub memory_bytes: i64,
+    pub sleep_after_s: Option<i32>,
+    pub public: bool,
+}
+
+/// Creates the runtime unless it exists.
+pub async fn insert_runtime(db: impl PgExecutor<'_>, r: &NewRuntime) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, tier, replicas, cpu_millis, \
+                                       memory_bytes, sleep_after_s, public) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (environment_id, service_id) DO NOTHING",
+    )
+    .bind(r.id)
+    .bind(r.service_id)
+    .bind(r.environment_id)
+    .bind(r.project_id)
+    .bind(r.tier.as_str())
+    .bind(r.replicas)
+    .bind(r.cpu_millis)
+    .bind(r.memory_bytes)
+    .bind(r.sleep_after_s)
+    .bind(r.public)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub struct RuntimeSettings<'a> {
+    pub tier: ServiceTier,
+    pub replicas: i32,
+    pub cpu_millis: i32,
+    pub memory_bytes: i64,
+    pub sleep_after_s: Option<i32>,
+    pub public: bool,
+    pub sandbox: Option<&'a str>,
+}
+
+pub async fn set_runtime_settings(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    s: &RuntimeSettings<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_runtimes SET tier = $2, replicas = $3, cpu_millis = $4, memory_bytes = $5, \
+                sleep_after_s = $6, public = $7, sandbox = $8, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(s.tier.as_str())
+    .bind(s.replicas)
+    .bind(s.cpu_millis)
+    .bind(s.memory_bytes)
+    .bind(s.sleep_after_s)
+    .bind(s.public)
+    .bind(s.sandbox)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The release switched: what the runtime runs from now on.
+pub async fn set_runtime_release(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    deployment_id: Uuid,
+    image: &str,
+    runtime: &str,
+    config: &Value,
+    variables_version: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_runtimes SET deployment_id = $2, image = $3, runtime = $4, config = $5, \
+                variables_version = $6, route_status = 'active', status_message = NULL, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(deployment_id)
+    .bind(image)
+    .bind(runtime)
+    .bind(config)
+    .bind(variables_version)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn set_route_status(db: impl PgExecutor<'_>, id: Uuid, status: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_runtimes SET route_status = $2, updated_at = now() WHERE id = $1 AND route_status <> $2",
+    )
+    .bind(id)
+    .bind(status)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn set_runtime_message(db: impl PgExecutor<'_>, id: Uuid, message: Option<&str>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE service_runtimes SET status_message = $2, updated_at = now() \
+         WHERE id = $1 AND status_message IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(message)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn delete_runtime(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM service_runtimes WHERE id = $1").bind(id).execute(db).await.map(|_| ())
+}
+
+// ------------------------------------------------------------------ app instances
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AppInstanceRow {
+    pub id: Uuid,
+    pub node_id: Uuid,
+    pub service_id: Uuid,
+    pub deployment_id: Uuid,
+    pub generation: i64,
+    pub spec: Value,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub desired_state: String,
+    pub state: String,
+    pub state_generation: Option<i64>,
+    pub healthy: Option<bool>,
+    pub message: Option<String>,
+    pub restarts: i32,
+    pub started_at: Option<OffsetDateTime>,
+    pub address: Option<String>,
+    pub draining_since: Option<OffsetDateTime>,
+    pub app: Option<Value>,
+    pub created_at: OffsetDateTime,
+}
+
+impl AppInstanceRow {
+    /// The reported state is about the current generation.
+    pub fn current(&self) -> bool {
+        self.state_generation == Some(self.generation)
+    }
+}
+
+macro_rules! app_instance_columns {
+    () => {
+        "id, node_id, service_id, deployment_id, generation, spec, cpu_millis, memory_bytes, \
+     desired_state, state, state_generation, healthy, message, restarts, started_at, address, draining_since, app, \
+     created_at"
+    };
+}
+
+pub async fn instances_of_environment(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<AppInstanceRow>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", app_instance_columns!(), " FROM instances WHERE environment_id = $1 ORDER BY id"))
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+pub struct NewAppInstance<'a> {
+    pub id: Uuid,
+    pub node_id: Uuid,
+    pub service_id: Uuid,
+    pub environment_id: Uuid,
+    pub deployment_id: Uuid,
+    pub spec: &'a Value,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+}
+
+/// The caller holds the node's lock.
+pub async fn insert_instance(conn: &mut PgConnection, i: &NewAppInstance<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO instances (id, workload_id, node_id, kind, generation, spec, cpu_millis, memory_bytes, \
+                                service_id, environment_id, deployment_id) \
+         VALUES ($1, NULL, $2, 'container', 1, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(i.id)
+    .bind(i.node_id)
+    .bind(i.spec)
+    .bind(i.cpu_millis)
+    .bind(i.memory_bytes)
+    .bind(i.service_id)
+    .bind(i.environment_id)
+    .bind(i.deployment_id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Deletes app instances (their nodes locked by the caller); open
+/// operations on them fail.
+pub async fn delete_instances(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE operations SET state = 'failed', message = 'instance removed', updated_at = now(), \
+                completed_at = now() \
+         WHERE instance_id = ANY($1) AND state IN ('pending', 'running')",
+    )
+    .bind(ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM instances WHERE id = ANY($1) AND service_id IS NOT NULL")
+        .bind(ids)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+pub async fn set_draining(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE instances SET draining_since = now() WHERE id = ANY($1) AND draining_since IS NULL")
+        .bind(ids)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Asks the agent to stop an instance (a new generation).
+pub async fn stop_instance(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE instances SET desired_state = 'stopped', generation = generation + 1, generation_since = now() \
+         WHERE id = $1 AND desired_state <> 'stopped'",
+    )
+    .bind(id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Replaces an instance's spec in place (a new generation); `false` when
+/// the stored spec already equals it.
+pub async fn set_instance_spec(conn: &mut PgConnection, id: Uuid, spec: &Value) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE instances SET spec = $2, generation = generation + 1, generation_since = now() \
+         WHERE id = $1 AND spec IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(spec)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Nodes that hold app instances of the environment, project or service
+/// runtime (to lock before deleting them).
+pub async fn instance_nodes(
+    db: impl PgExecutor<'_>,
+    project_id: Option<Uuid>,
+    environment_id: Option<Uuid>,
+    service_id: Option<Uuid>,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT i.id, i.node_id FROM instances i JOIN environments e ON e.id = i.environment_id \
+         WHERE ($1::uuid IS NULL OR e.project_id = $1) AND ($2::uuid IS NULL OR i.environment_id = $2) \
+           AND ($3::uuid IS NULL OR i.service_id = $3) \
+         ORDER BY i.node_id, i.id",
+    )
+    .bind(project_id)
+    .bind(environment_id)
+    .bind(service_id)
+    .fetch_all(db)
+    .await
+}
+
+/// App instances of a workspace (to remove before the workspace goes).
+pub async fn workspace_instance_nodes(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT i.id, i.node_id FROM instances i JOIN environments e ON e.id = i.environment_id \
+         WHERE e.workspace_id = $1 ORDER BY i.node_id, i.id",
+    )
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Overlay addresses of the nodes with a placed instance of the system
+/// workload whose identity is `identity` (sorted, no prefix length).
+pub async fn router_overlays(db: impl PgExecutor<'_>, identity: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT n.overlay_address FROM instances i \
+         JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
+         WHERE w.spec->>'identity' = $1 AND n.status <> 'removed' ORDER BY 1",
+    )
+    .bind(identity)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn stored_routers(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT app_routers FROM fleet_state").fetch_one(db).await
+}
+
+pub async fn set_stored_routers(db: impl PgExecutor<'_>, routers: &[String]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE fleet_state SET app_routers = $1").bind(routers).execute(db).await.map(|_| ())
+}
+
+// ------------------------------------------------------------------ deployments
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DeploymentRow {
+    pub id: Uuid,
+    pub number: i32,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+    #[sqlx(try_from = "String")]
+    pub status: DeploymentStatus,
+    pub status_message: Option<String>,
+    pub status_detail: Option<String>,
+    pub source_type: String,
+    pub source_deployment_id: Option<Uuid>,
+    pub source_kind: Option<String>,
+    pub trigger: String,
+    pub git: Option<Value>,
+    pub migration_plan: Option<Value>,
+    pub release_command: Option<Value>,
+    pub needs_approval: bool,
+    pub approval_id: Option<Uuid>,
+    pub schema_newer: bool,
+    pub variables_version: Option<i64>,
+    pub created_by_type: String,
+    pub created_by_id: Option<Uuid>,
+    pub created_by_name: String,
+    pub created_at: OffsetDateTime,
+    pub started_at: Option<OffsetDateTime>,
+    pub switched_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+impl DeploymentRow {
+    pub fn created_by(&self) -> Actor {
+        Actor::from_columns(&self.created_by_type, self.created_by_id, self.created_by_name.clone())
+    }
+
+    pub fn git_sha(&self) -> Option<&str> {
+        self.git.as_ref().and_then(|g| g.get("sha")).and_then(Value::as_str)
+    }
+}
+
+macro_rules! deployment_columns {
+    () => {
+        "id, number, workspace_id, project_id, environment_id, status, status_message, \
+     status_detail, source_type, source_deployment_id, source_kind, trigger, git, migration_plan, release_command, \
+     needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
+     created_at, started_at, switched_at, finished_at"
+    };
+}
+
+pub async fn deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<DeploymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", deployment_columns!(), " FROM deployments WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Keyset page of an environment's deployments, newest first.
+pub async fn deployments_page(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    status: Option<DeploymentStatus>,
+    before: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<DeploymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deployment_columns!(),
+        " FROM deployments \
+         WHERE environment_id = $1 AND ($2::text IS NULL OR status = $2) AND ($3::uuid IS NULL OR id < $3) \
+         ORDER BY id DESC LIMIT $4"
+    ))
+    .bind(environment_id)
+    .bind(status.map(DeploymentStatus::as_str))
+    .bind(before)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Deployments of the environment that are not finished, oldest first.
+pub async fn open_deployments(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<DeploymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deployment_columns!(),
+        " FROM deployments \
+         WHERE environment_id = $1 AND status NOT IN ('ready', 'failed', 'canceled', 'superseded') ORDER BY number"
+    ))
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The newest `ready` deployment before `before_number` (or at all).
+pub async fn previous_ready(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    before_number: Option<i32>,
+) -> Result<Option<DeploymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deployment_columns!(),
+        " FROM deployments \
+         WHERE environment_id = $1 AND status = 'ready' AND ($2::int IS NULL OR number < $2) \
+         ORDER BY number DESC LIMIT 1"
+    ))
+    .bind(environment_id)
+    .bind(before_number)
+    .fetch_optional(db)
+    .await
+}
+
+pub struct NewDeployment<'a> {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+    pub status: DeploymentStatus,
+    pub status_message: Option<&'a str>,
+    pub status_detail: Option<&'a str>,
+    pub source_type: &'a str,
+    pub source_deployment_id: Option<Uuid>,
+    pub source_kind: Option<&'a str>,
+    pub git: Option<&'a Value>,
+    pub config_text: Option<&'a str>,
+    pub release_command: Option<&'a Value>,
+    pub needs_approval: bool,
+    pub schema_newer: bool,
+    pub created_by: &'a Actor,
+}
+
+/// Inserts the deployment with the environment's next number (the caller
+/// holds the environment's lock).
+pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -> Result<DeploymentRow, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "INSERT INTO deployments (id, number, workspace_id, project_id, environment_id, status, status_message, \
+                                  status_detail, source_type, source_deployment_id, source_kind, git, config_text, \
+                                  release_command, needs_approval, schema_newer, created_by_type, created_by_id, \
+                                  created_by_name, finished_at) \
+         VALUES ($1, (SELECT COALESCE(max(number), 0) + 1 FROM deployments WHERE environment_id = $4), $2, $3, $4, \
+                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+                 CASE WHEN $5 IN ('failed') THEN now() END) \
+         RETURNING ",
+        deployment_columns!()
+    ))
+    .bind(d.id)
+    .bind(d.workspace_id)
+    .bind(d.project_id)
+    .bind(d.environment_id)
+    .bind(d.status.as_str())
+    .bind(d.status_message)
+    .bind(d.status_detail)
+    .bind(d.source_type)
+    .bind(d.source_deployment_id)
+    .bind(d.source_kind)
+    .bind(d.git)
+    .bind(d.config_text)
+    .bind(d.release_command)
+    .bind(d.needs_approval)
+    .bind(d.schema_newer)
+    .bind(d.created_by.kind.as_str())
+    .bind(d.created_by.id)
+    .bind(&d.created_by.name)
+    .fetch_one(conn)
+    .await
+}
+
+/// Moves a deployment to `status` if it still is in one of `from`. Sets
+/// `started_at` once, `switched_at` on `ready`, `finished_at` on final states.
+pub async fn set_deployment_status(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    from: &[DeploymentStatus],
+    status: DeploymentStatus,
+    message: Option<&str>,
+    detail: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let from: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
+    let done = sqlx::query(
+        "UPDATE deployments SET status = $3, status_message = $4, status_detail = left($5, 2000), \
+                started_at = CASE WHEN $3 NOT IN ('queued', 'awaiting_upload', 'canceled', 'superseded') \
+                                  THEN COALESCE(started_at, now()) ELSE started_at END, \
+                switched_at = CASE WHEN $3 = 'ready' THEN now() ELSE switched_at END, \
+                finished_at = CASE WHEN $3 IN ('ready', 'failed', 'canceled', 'superseded') THEN now() END \
+         WHERE id = $1 AND status = ANY($2)",
+    )
+    .bind(id)
+    .bind(&from)
+    .bind(status.as_str())
+    .bind(message)
+    .bind(detail)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn set_deployment_approval(db: impl PgExecutor<'_>, id: Uuid, approval_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET approval_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(approval_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+pub async fn set_deployment_variables_version(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    version: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET variables_version = $2 WHERE id = $1")
+        .bind(id)
+        .bind(version)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Supersedes every deployment of the environment that has not reached
+/// `migrating` (latest wins); returns their ids and numbers.
+pub async fn supersede_open(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    except: Uuid,
+) -> Result<Vec<(Uuid, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE deployments SET status = 'superseded', finished_at = now() \
+         WHERE environment_id = $1 AND id <> $2 \
+           AND status IN ('awaiting_upload', 'queued', 'building', 'planned', 'awaiting_approval') \
+         RETURNING id, number",
+    )
+    .bind(environment_id)
+    .bind(except)
+    .fetch_all(db)
+    .await
+}
+
+/// The state of the approval a deployment waits for: status and whether it
+/// is past its expiry.
+pub async fn approval_state(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as("SELECT status, expires_at <= now() FROM approvals WHERE id = $1").bind(id).fetch_optional(db).await
+}
+
+/// Fails deployments whose approval expired; returns
+/// `(id, number, workspace, project, environment)` for the audit log.
+pub async fn fail_expired_approvals(
+    db: impl PgExecutor<'_>,
+) -> Result<Vec<(Uuid, i32, Uuid, Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE deployments d SET status = 'failed', status_message = 'approval_expired', finished_at = now() \
+         FROM approvals a \
+         WHERE a.id = d.approval_id AND d.status = 'awaiting_approval' \
+           AND (a.status = 'expired' OR (a.status = 'pending' AND a.expires_at <= now())) \
+         RETURNING d.id, d.number, d.workspace_id, d.project_id, d.environment_id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DeploymentServiceRow {
+    pub deployment_id: Uuid,
+    pub service_id: Uuid,
+    pub service_name: String,
+    #[sqlx(try_from = "String")]
+    pub kind: ServiceKind,
+    pub state: String,
+    pub location: String,
+    pub builder: Option<String>,
+    pub runtime: Option<String>,
+    pub start: Option<String>,
+    pub image: Option<String>,
+    pub image_bytes: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub reused: bool,
+    pub strategy: Option<String>,
+    pub config: Value,
+    pub phase: String,
+    pub phase_since: Option<OffsetDateTime>,
+}
+
+macro_rules! deployment_service_columns {
+    () => {
+        "deployment_id, service_id, service_name, kind, state, location, builder, \
+     runtime, start, image, image_bytes, duration_ms, reused, strategy, config, phase, phase_since"
+    };
+}
+
+/// The services of several deployments (one query for a page).
+pub async fn deployment_services(
+    db: impl PgExecutor<'_>,
+    deployment_ids: &[Uuid],
+) -> Result<Vec<DeploymentServiceRow>, sqlx::Error> {
+    if deployment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deployment_service_columns!(),
+        " FROM deployment_services WHERE deployment_id = ANY($1) \
+         ORDER BY deployment_id, service_name"
+    ))
+    .bind(deployment_ids)
+    .fetch_all(db)
+    .await
+}
+
+pub struct NewDeploymentService<'a> {
+    pub deployment_id: Uuid,
+    pub service_id: Uuid,
+    pub service_name: &'a str,
+    pub kind: ServiceKind,
+    pub location: &'a str,
+    pub builder: Option<&'a str>,
+    pub runtime: &'a str,
+    pub start: Option<&'a str>,
+    pub image: &'a str,
+    pub image_bytes: Option<i64>,
+    pub reused: bool,
+    pub config: &'a Value,
+}
+
+pub async fn insert_deployment_service(
+    db: impl PgExecutor<'_>,
+    s: &NewDeploymentService<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deployment_services (deployment_id, service_id, service_name, kind, state, location, builder, \
+                                          runtime, start, image, image_bytes, reused, config) \
+         VALUES ($1, $2, $3, $4, 'skipped', $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(s.deployment_id)
+    .bind(s.service_id)
+    .bind(s.service_name)
+    .bind(s.kind.as_str())
+    .bind(s.location)
+    .bind(s.builder)
+    .bind(s.runtime)
+    .bind(s.start)
+    .bind(s.image)
+    .bind(s.image_bytes)
+    .bind(s.reused)
+    .bind(s.config)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn set_service_phase(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    service_id: Uuid,
+    phase: &str,
+    strategy: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE deployment_services SET phase = $3, phase_since = now(), strategy = COALESCE($4, strategy) \
+         WHERE deployment_id = $1 AND service_id = $2",
+    )
+    .bind(deployment_id)
+    .bind(service_id)
+    .bind(phase)
+    .bind(strategy)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub struct NewFile<'a> {
+    pub kind: &'a str,
+    pub position: i32,
+    pub name: &'a str,
+    pub sha256: [u8; 32],
+    pub sql: &'a str,
+}
+
+pub async fn insert_deployment_file(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    f: &NewFile<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deployment_files (deployment_id, kind, position, name, sha256, sql) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(deployment_id)
+    .bind(f.kind)
+    .bind(f.position)
+    .bind(f.name)
+    .bind(f.sha256.as_slice())
+    .bind(f.sql)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn deployment_file_count(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM deployment_files WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_one(db)
+        .await
+}
+
+pub async fn put_deployment_env(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    sealed: &Sealed,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deployment_env (deployment_id, key_id, sealed) VALUES ($1, $2, $3) \
+         ON CONFLICT (deployment_id) DO UPDATE SET key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed",
+    )
+    .bind(deployment_id)
+    .bind(&sealed.key_id)
+    .bind(&sealed.blob)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The sealed variable snapshots of `deployment_ids`.
+pub async fn deployment_envs(
+    db: impl PgExecutor<'_>,
+    deployment_ids: &[Uuid],
+) -> Result<Vec<(Uuid, String, Vec<u8>)>, sqlx::Error> {
+    if deployment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT deployment_id, key_id, sealed FROM deployment_env WHERE deployment_id = ANY($1)")
+        .bind(deployment_ids)
+        .fetch_all(db)
+        .await
+}
+
+/// Every variable of an environment, sealed (managed ones included).
+pub async fn sealed_variables(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> {
+    sqlx::query_as("SELECT key, value_key_id, value_sealed FROM variables WHERE environment_id = $1 ORDER BY key")
+        .bind(environment_id)
+        .fetch_all(db)
+        .await
+}
+
+// ------------------------------------------------------------------ attention queue
+
+/// Asks the controller to look at an environment at `due_at` or earlier.
+/// Never call inside a transaction that holds other locks (0005, lock order).
+pub async fn enqueue(db: impl PgExecutor<'_>, environment_ids: &[Uuid], delay_s: f64) -> Result<(), sqlx::Error> {
+    if environment_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO compute_attention (environment_id, due_at) \
+         SELECT DISTINCT id, now() + make_interval(secs => $2) FROM UNNEST($1::uuid[]) AS t(id) \
+         ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)",
+    )
+    .bind(environment_ids)
+    .bind(delay_s)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Every environment with something deployed or in progress (startup, a
+/// router set change, the periodic resync).
+pub async fn enqueue_all(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO compute_attention (environment_id) \
+         SELECT environment_id FROM service_runtimes \
+         UNION SELECT environment_id FROM deployments WHERE status NOT IN ('ready', 'failed', 'canceled', 'superseded') \
+         ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)",
+    )
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Takes up to `limit` due environments off the queue.
+pub async fn take_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "DELETE FROM compute_attention WHERE environment_id IN \
+           (SELECT environment_id FROM compute_attention WHERE due_at <= now() ORDER BY due_at LIMIT $1) \
+         RETURNING environment_id",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Seconds until the next queued environment is due (`None`: queue empty).
+pub async fn next_due_in(db: impl PgExecutor<'_>) -> Result<Option<f64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM min(due_at) - now())::float8 FROM compute_attention")
+        .fetch_one(db)
+        .await
+}
+
+// ------------------------------------------------------------------ operations
+
+/// Queues `instance.run` for a cron instance (its node locked); `false`
+/// when one is already open.
+pub async fn insert_run_operation(
+    conn: &mut PgConnection,
+    node_id: Uuid,
+    instance_id: Uuid,
+    by: &Actor,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO operations (id, node_id, instance_id, kind, params, deadline, created_by_type, created_by_id, \
+                                 created_by_name) \
+         VALUES ($1, $2, $3, 'instance.run', jsonb_build_object('instance_id', $3::text), \
+                 now() + interval '10 minutes', $4, $5, $6) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(node_id)
+    .bind(instance_id)
+    .bind(by.kind.as_str())
+    .bind(by.id)
+    .bind(&by.name)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Nodes that hold app instances and have had no prune for `every_h` hours.
+pub async fn nodes_due_for_prune(db: impl PgExecutor<'_>, every_h: i32, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT n.id FROM nodes n \
+         WHERE n.status <> 'removed' AND n.health = 'healthy' \
+           AND EXISTS (SELECT 1 FROM instances i WHERE i.node_id = n.id AND i.service_id IS NOT NULL) \
+           AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.node_id = n.id AND o.kind = 'image.prune' \
+                           AND o.created_at > now() - make_interval(hours => $1)) \
+         ORDER BY n.id LIMIT $2",
+    )
+    .bind(every_h)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Queues `image.prune` on a node (locked by the caller) keeping the
+/// digests its app instances still use.
+pub async fn insert_prune_operation(conn: &mut PgConnection, node_id: Uuid) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO operations (id, node_id, kind, params, deadline, created_by_type, created_by_name) \
+         SELECT $1, $2, 'image.prune', \
+                jsonb_build_object('keep', COALESCE( \
+                    (SELECT jsonb_agg(DISTINCT substring(i.spec->>'image' from '@(sha256:[0-9a-f]{64})$')) \
+                     FROM instances i WHERE i.node_id = $2 AND i.spec->>'image' ~ '@sha256:[0-9a-f]{64}$'), \
+                    '[]'::jsonb)), \
+                now() + interval '1 hour', 'system', 'system' \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(node_id)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+// ------------------------------------------------------------------ cron runs
+
+pub struct ReportedRun<'a> {
+    pub instance_id: Uuid,
+    pub scheduled_for: OffsetDateTime,
+    pub started_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
+    pub state: &'a str,
+    pub exit_code: Option<i32>,
+}
+
+/// Stores the runs a node reported for its own cron instances, marks the
+/// run a pending "run now" started as `manual`, and keeps the last 100 per
+/// service runtime. Runs inside the report's transaction (node row locked).
+pub async fn record_cron_runs(
+    conn: &mut PgConnection,
+    node_id: Uuid,
+    runs: &[ReportedRun<'_>],
+) -> Result<(), sqlx::Error> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = runs.iter().map(|_| Uuid::now_v7()).collect();
+    let instances: Vec<Uuid> = runs.iter().map(|r| r.instance_id).collect();
+    let scheduled: Vec<OffsetDateTime> = runs.iter().map(|r| r.scheduled_for).collect();
+    let started: Vec<Option<OffsetDateTime>> = runs.iter().map(|r| r.started_at).collect();
+    let finished: Vec<Option<OffsetDateTime>> = runs.iter().map(|r| r.finished_at).collect();
+    let states: Vec<&str> = runs.iter().map(|r| r.state).collect();
+    let codes: Vec<Option<i32>> = runs.iter().map(|r| r.exit_code).collect();
+    let runtimes: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO cron_runs (id, runtime_id, scheduled_for, started_at, finished_at, state, exit_code) \
+         SELECT t.id, r.id, t.scheduled_for, t.started_at, t.finished_at, t.state, t.exit_code \
+         FROM UNNEST($2::uuid[], $3::uuid[], $4::timestamptz[], $5::timestamptz[], $6::timestamptz[], $7::text[], \
+                     $8::int[]) AS t(id, instance_id, scheduled_for, started_at, finished_at, state, exit_code) \
+         JOIN instances i ON i.id = t.instance_id AND i.node_id = $1 \
+         JOIN service_runtimes r ON r.service_id = i.service_id AND r.environment_id = i.environment_id \
+         ON CONFLICT (runtime_id, scheduled_for) DO UPDATE SET \
+           started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at, state = EXCLUDED.state, \
+           exit_code = EXCLUDED.exit_code \
+         RETURNING runtime_id",
+    )
+    .bind(node_id)
+    .bind(&ids)
+    .bind(&instances)
+    .bind(&scheduled)
+    .bind(&started)
+    .bind(&finished)
+    .bind(&states)
+    .bind(&codes)
+    .fetch_all(&mut *conn)
+    .await?;
+    if runtimes.is_empty() {
+        return Ok(());
+    }
+    // A "run now" (`instance.run`) shows up as the next run of its instance.
+    sqlx::query(
+        "WITH pick AS ( \
+           SELECT DISTINCT ON (o.id) o.id AS op_id, c.id AS run_id \
+           FROM operations o JOIN instances i ON i.id = o.instance_id \
+           JOIN service_runtimes r ON r.service_id = i.service_id AND r.environment_id = i.environment_id \
+           JOIN cron_runs c ON c.runtime_id = r.id AND c.trigger = 'schedule' AND c.state <> 'skipped_overlap' \
+                AND c.started_at >= o.created_at - interval '5 seconds' \
+                AND c.started_at <= o.created_at + interval '15 minutes' \
+           WHERE o.node_id = $1 AND o.kind = 'instance.run' AND o.handled_at IS NULL \
+             AND o.created_at > now() - interval '1 hour' \
+           ORDER BY o.id, c.started_at), \
+         done AS (UPDATE operations o SET handled_at = now() FROM pick WHERE o.id = pick.op_id) \
+         UPDATE cron_runs c SET trigger = 'manual' FROM pick WHERE c.id = pick.run_id",
+    )
+    .bind(node_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM cron_runs c USING ( \
+           SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY runtime_id ORDER BY scheduled_for DESC) AS n \
+                           FROM cron_runs WHERE runtime_id = ANY($1)) ranked WHERE n > $2) old \
+         WHERE c.id = old.id",
+    )
+    .bind(&runtimes)
+    .bind(CRON_RUNS_KEPT)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CronRunRow {
+    pub runtime_id: Uuid,
+    pub scheduled_for: OffsetDateTime,
+    pub started_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub trigger: String,
+}
+
+/// The newest runs of a runtime.
+pub async fn cron_runs(db: impl PgExecutor<'_>, runtime_id: Uuid, limit: i64) -> Result<Vec<CronRunRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT runtime_id, scheduled_for, started_at, finished_at, state, exit_code, trigger FROM cron_runs \
+         WHERE runtime_id = $1 ORDER BY scheduled_for DESC LIMIT $2",
+    )
+    .bind(runtime_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The newest run of each of `runtime_ids`.
+pub async fn last_cron_runs(db: impl PgExecutor<'_>, runtime_ids: &[Uuid]) -> Result<Vec<CronRunRow>, sqlx::Error> {
+    if runtime_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT ON (runtime_id) runtime_id, scheduled_for, started_at, finished_at, state, exit_code, trigger \
+         FROM cron_runs WHERE runtime_id = ANY($1) ORDER BY runtime_id, scheduled_for DESC",
+    )
+    .bind(runtime_ids)
+    .fetch_all(db)
+    .await
+}
+
+// ------------------------------------------------------------------ certificates
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CertificateRow {
+    pub id: Uuid,
+    pub origin: String,
+    pub names: Vec<String>,
+    pub chain_pem: String,
+    pub key_key_id: String,
+    pub key_sealed: Vec<u8>,
+    pub not_after: OffsetDateTime,
+}
+
+pub async fn certificates(db: impl PgExecutor<'_>) -> Result<Vec<CertificateRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, origin, names, chain_pem, key_key_id, key_sealed, not_after FROM certificates ORDER BY id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+pub async fn operator_certificate(db: impl PgExecutor<'_>) -> Result<Option<CertificateRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, origin, names, chain_pem, key_key_id, key_sealed, not_after FROM certificates \
+         WHERE origin = 'operator'",
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// Stores the operator's certificate under `id` (the id seals its key);
+/// `false` when another replica stored one first.
+pub async fn insert_operator_certificate(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    names: &[String],
+    chain_pem: &str,
+    key: &Sealed,
+    not_after: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO certificates (id, origin, names, chain_pem, key_key_id, key_sealed, not_after) \
+         VALUES ($1, 'operator', $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(names)
+    .bind(chain_pem)
+    .bind(&key.key_id)
+    .bind(&key.blob)
+    .bind(not_after)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn update_certificate(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    names: &[String],
+    chain_pem: &str,
+    key: &Sealed,
+    not_after: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE certificates SET names = $2, chain_pem = $3, key_key_id = $4, key_sealed = $5, not_after = $6, \
+                updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(names)
+    .bind(chain_pem)
+    .bind(&key.key_id)
+    .bind(&key.blob)
+    .bind(not_after)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn delete_operator_certificate(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM certificates WHERE origin = 'operator'").execute(db).await.map(|d| d.rows_affected())
+}
+
+// ------------------------------------------------------------------ HTTP routes
+
+/// Bumps the HTTP routes generation and queues the NOTIFY (a short
+/// transaction of its own, after the change committed).
+pub async fn bump_http_routes(conn: &mut PgConnection) -> Result<i64, sqlx::Error> {
+    let generation: i64 = sqlx::query_scalar(
+        "UPDATE fleet_state SET http_routes_generation = http_routes_generation + 1 RETURNING http_routes_generation",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(HTTP_ROUTES_CHANNEL)
+        .bind(generation.to_string())
+        .execute(conn)
+        .await?;
+    Ok(generation)
+}
+
+pub async fn http_routes_generation(db: impl PgExecutor<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT http_routes_generation FROM fleet_state").fetch_one(db).await
+}
+
+/// One routed service runtime with one of its instances (or none).
+#[derive(Debug, FromRow)]
+pub struct RouteRow {
+    pub runtime_id: Uuid,
+    pub environment_id: Uuid,
+    pub name: String,
+    pub tier: String,
+    pub public: bool,
+    pub route_status: String,
+    pub port: Option<i32>,
+    pub deployment_id: Option<Uuid>,
+    pub environment_name: String,
+    pub environment_kind: String,
+    pub project_ref: String,
+    pub instance_id: Option<Uuid>,
+    pub node_id: Option<Uuid>,
+    pub address: Option<String>,
+    pub state: Option<String>,
+    pub state_current: Option<bool>,
+    pub healthy: Option<bool>,
+    pub desired_state: Option<String>,
+    pub draining: Option<bool>,
+    pub instance_deployment_id: Option<Uuid>,
+    pub overlay_address: Option<String>,
+    pub node_health: Option<String>,
+}
+
+/// Routed runtimes (web and api) ordered by runtime, each with its
+/// addressable instances.
+pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
+    sqlx::query_as(
+        "SELECT r.id AS runtime_id, r.environment_id, s.name, r.tier, r.public, r.route_status, \
+                (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
+                e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
+                i.state_generation = i.generation AS state_current, i.healthy, i.desired_state, \
+                i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
+                n.overlay_address, n.health AS node_health \
+         FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+         JOIN environments e ON e.id = r.environment_id JOIN projects p ON p.id = r.project_id \
+         LEFT JOIN instances i ON i.environment_id = r.environment_id AND i.service_id = r.service_id \
+              AND i.address IS NOT NULL \
+         LEFT JOIN nodes n ON n.id = i.node_id \
+         WHERE s.kind IN ('web', 'api') \
+         ORDER BY r.id, i.id",
+    )
+    .fetch(conn)
+}
+
+/// Addresses of every environment's app instances, ordered by environment.
+pub fn source_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<(Uuid, String), sqlx::Error>> {
+    sqlx::query_as(
+        "SELECT environment_id, address FROM instances \
+         WHERE environment_id IS NOT NULL AND address IS NOT NULL ORDER BY environment_id, address",
+    )
+    .fetch(conn)
+}
+
+/// One service's counters of a router report.
+pub struct HttpStat {
+    pub runtime_id: Uuid,
+    pub requests: i64,
+    pub status: [i64; 4],
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub latency_p50_ms: Option<i32>,
+    pub latency_p95_ms: Option<i32>,
+    pub wakes: i64,
+    pub wake_p50_ms: Option<i32>,
+    pub wake_p95_ms: Option<i32>,
+    pub wake_max_ms: Option<i32>,
+    pub held: i64,
+    pub shed: i64,
+}
+
+/// Adds one router report's counters (unknown runtimes are ignored).
+pub async fn record_http_report(db: impl PgExecutor<'_>, stats: &[HttpStat]) -> Result<(), sqlx::Error> {
+    if stats.is_empty() {
+        return Ok(());
+    }
+    let col = |f: fn(&HttpStat) -> i64| stats.iter().map(f).collect::<Vec<i64>>();
+    let opt = |f: fn(&HttpStat) -> Option<i32>| stats.iter().map(f).collect::<Vec<Option<i32>>>();
+    sqlx::query(
+        "INSERT INTO http_service_stats AS st (runtime_id, requests, status_2xx, status_3xx, status_4xx, status_5xx, \
+                                               bytes_in, bytes_out, latency_p50_ms, latency_p95_ms, wakes, \
+                                               wake_p50_ms, wake_p95_ms, wake_max_ms, held, shed, last_request_at) \
+         SELECT t.id, t.requests, t.s2, t.s3, t.s4, t.s5, t.bytes_in, t.bytes_out, t.p50, t.p95, t.wakes, t.w50, \
+                t.w95, t.wmax, t.held, t.shed, CASE WHEN t.requests > 0 THEN now() END \
+         FROM UNNEST($1::uuid[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], \
+                     $8::bigint[], $9::int[], $10::int[], $11::bigint[], $12::int[], $13::int[], $14::int[], \
+                     $15::bigint[], $16::bigint[]) \
+              AS t(id, requests, s2, s3, s4, s5, bytes_in, bytes_out, p50, p95, wakes, w50, w95, wmax, held, shed) \
+         JOIN service_runtimes r ON r.id = t.id \
+         ON CONFLICT (runtime_id) DO UPDATE SET \
+           requests = st.requests + EXCLUDED.requests, status_2xx = st.status_2xx + EXCLUDED.status_2xx, \
+           status_3xx = st.status_3xx + EXCLUDED.status_3xx, status_4xx = st.status_4xx + EXCLUDED.status_4xx, \
+           status_5xx = st.status_5xx + EXCLUDED.status_5xx, bytes_in = st.bytes_in + EXCLUDED.bytes_in, \
+           bytes_out = st.bytes_out + EXCLUDED.bytes_out, \
+           latency_p50_ms = COALESCE(EXCLUDED.latency_p50_ms, st.latency_p50_ms), \
+           latency_p95_ms = COALESCE(EXCLUDED.latency_p95_ms, st.latency_p95_ms), \
+           wakes = st.wakes + EXCLUDED.wakes, wake_p50_ms = COALESCE(EXCLUDED.wake_p50_ms, st.wake_p50_ms), \
+           wake_p95_ms = COALESCE(EXCLUDED.wake_p95_ms, st.wake_p95_ms), \
+           wake_max_ms = COALESCE(EXCLUDED.wake_max_ms, st.wake_max_ms), held = st.held + EXCLUDED.held, \
+           shed = st.shed + EXCLUDED.shed, \
+           last_request_at = COALESCE(EXCLUDED.last_request_at, st.last_request_at), updated_at = now()",
+    )
+    .bind(stats.iter().map(|s| s.runtime_id).collect::<Vec<Uuid>>())
+    .bind(col(|s| s.requests))
+    .bind(col(|s| s.status[0]))
+    .bind(col(|s| s.status[1]))
+    .bind(col(|s| s.status[2]))
+    .bind(col(|s| s.status[3]))
+    .bind(col(|s| s.bytes_in))
+    .bind(col(|s| s.bytes_out))
+    .bind(opt(|s| s.latency_p50_ms))
+    .bind(opt(|s| s.latency_p95_ms))
+    .bind(col(|s| s.wakes))
+    .bind(opt(|s| s.wake_p50_ms))
+    .bind(opt(|s| s.wake_p95_ms))
+    .bind(opt(|s| s.wake_max_ms))
+    .bind(col(|s| s.held))
+    .bind(col(|s| s.shed))
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+// ------------------------------------------------------------------ project summary
+
+#[derive(Debug, FromRow)]
+pub struct SummaryDeploymentRow {
+    pub id: Uuid,
+    pub number: i32,
+    pub status: String,
+    pub created_at: OffsetDateTime,
+    pub git_sha: Option<String>,
+    pub git_message: Option<String>,
+}
+
+/// The active deployment (if any) and the newest one of the environment.
+pub async fn summary_deployments(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    active: Option<Uuid>,
+) -> Result<Vec<SummaryDeploymentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, number, status, created_at, git->>'sha' AS git_sha, git->>'message' AS git_message \
+         FROM deployments \
+         WHERE id = $2 OR id = (SELECT id FROM deployments WHERE environment_id = $1 ORDER BY number DESC LIMIT 1) \
+         ORDER BY number DESC",
+    )
+    .bind(environment_id)
+    .bind(active)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn pending_approvals(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM approvals WHERE project_id = $1 AND status = 'pending' AND expires_at > now()",
+    )
+    .bind(project_id)
+    .fetch_one(db)
+    .await
+}
+
+/// The newest audit event of a project.
+pub async fn last_activity(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<(OffsetDateTime, String, String, Option<Uuid>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT occurred_at, action, actor_type, actor_id, actor_name FROM audit_events \
+         WHERE workspace_id = $1 AND project_id = $2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .fetch_optional(db)
+    .await
+}

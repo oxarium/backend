@@ -47,6 +47,13 @@ pub enum ErrorCode {
     ExtensionInUse,
     RestoreTargetOutOfRange,
     ApprovalInvalid,
+    // Compute (compute.md).
+    ComputeNotReady,
+    BuildsUnavailable,
+    DeploymentInProgress,
+    DeploymentNotPromotable,
+    NoRollbackTarget,
+    TierLimitExceeded,
     // Agent listener (fleet-protocol.md).
     JoinTokenInvalid,
     ClientCertificateRequired,
@@ -93,6 +100,12 @@ impl ErrorCode {
             Self::ExtensionInUse => "extension_in_use",
             Self::RestoreTargetOutOfRange => "restore_target_out_of_range",
             Self::ApprovalInvalid => "approval_invalid",
+            Self::ComputeNotReady => "compute_not_ready",
+            Self::BuildsUnavailable => "builds_unavailable",
+            Self::DeploymentInProgress => "deployment_in_progress",
+            Self::DeploymentNotPromotable => "deployment_not_promotable",
+            Self::NoRollbackTarget => "no_rollback_target",
+            Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::JoinTokenInvalid => "join_token_invalid",
             Self::ClientCertificateRequired => "client_certificate_required",
             Self::CertificateExpired => "certificate_expired",
@@ -124,11 +137,19 @@ impl ErrorCode {
 pub struct FieldError {
     pub field: String,
     pub code: &'static str,
+    /// `tier_limit` only: the most the tier allows (`null`: no such value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Option<i64>>,
 }
 
 impl FieldError {
     pub fn new(field: impl Into<String>, code: &'static str) -> Self {
-        Self { field: field.into(), code }
+        Self { field: field.into(), code, limit: None }
+    }
+
+    /// A value beyond what the service's tier allows.
+    pub fn tier_limit(field: impl Into<String>, limit: Option<i64>) -> Self {
+        Self { field: field.into(), code: "tier_limit", limit: Some(limit) }
     }
 }
 
@@ -246,6 +267,17 @@ impl AppError {
     pub fn validation(errors: Vec<FieldError>) -> Self {
         let mut err =
             Self::new(StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::ValidationFailed, "One or more fields are invalid.");
+        err.problem.errors = errors;
+        err
+    }
+
+    /// `422 tier_limit_exceeded` naming each field beyond the tier.
+    pub fn tier_limit(errors: Vec<FieldError>) -> Self {
+        let mut err = Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::TierLimitExceeded,
+            "The service's tier does not allow these values.",
+        );
         err.problem.errors = errors;
         err
     }

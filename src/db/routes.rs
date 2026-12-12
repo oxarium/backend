@@ -68,7 +68,7 @@ pub struct RoutesHub {
     generation: watch::Sender<i64>,
     cache: Mutex<Option<Arc<Snapshot>>>,
     /// Serializes rebuilds so a generation is built once.
-    building: tokio::sync::Mutex<()>,
+    pub(crate) building: tokio::sync::Mutex<()>,
 }
 
 impl Default for RoutesHub {
@@ -99,7 +99,7 @@ impl RoutesHub {
         self.generation.receiver_count() > 0
     }
 
-    fn cached(&self, generation: i64) -> Option<Arc<Snapshot>> {
+    pub(crate) fn cached(&self, generation: i64) -> Option<Arc<Snapshot>> {
         let guard = match self.cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -108,7 +108,7 @@ impl RoutesHub {
     }
 
     /// Size of the cached snapshot (capacity hint for the next build).
-    fn cached_len(&self) -> usize {
+    pub(crate) fn cached_len(&self) -> usize {
         let guard = match self.cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -116,7 +116,7 @@ impl RoutesHub {
         guard.as_ref().map_or(0, |s| s.body.len())
     }
 
-    fn store(&self, snapshot: Arc<Snapshot>) {
+    pub(crate) fn store(&self, snapshot: Arc<Snapshot>) {
         let mut guard = match self.cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),

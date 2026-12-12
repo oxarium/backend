@@ -141,6 +141,9 @@ pub struct Project {
     pub workspace_id: Uuid,
     pub name: String,
     pub slug: String,
+    /// Immutable; part of default hostnames and image repositories.
+    #[serde(rename = "ref")]
+    pub project_ref: String,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -154,6 +157,11 @@ pub struct Environment {
     pub name: String,
     pub kind: EnvironmentKind,
     pub variables_count: i64,
+    /// The branch a preview environment follows (set by the GitHub slice).
+    pub git_branch: Option<String>,
+    pub auto_created: bool,
+    /// The newest `ready` deployment.
+    pub active_deployment_id: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -205,6 +213,10 @@ pub struct ApprovalResource {
     pub replaces_existing: bool,
     pub database_id: Option<Uuid>,
     pub database_ref: Option<String>,
+    /// `deployment.release` only.
+    pub deployment_id: Option<Uuid>,
+    /// `service.*` only.
+    pub service_id: Option<Uuid>,
     pub detail: Option<String>,
 }
 

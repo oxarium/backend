@@ -28,6 +28,8 @@ struct ApprovalRow {
     replaces_existing: bool,
     database_id: Option<Uuid>,
     database_ref: Option<String>,
+    deployment_id: Option<Uuid>,
+    service_id: Option<Uuid>,
     detail: Option<String>,
     #[sqlx(try_from = "String")]
     status: ApprovalStatus,
@@ -65,6 +67,8 @@ impl From<ApprovalRow> for Approval {
                 replaces_existing: r.replaces_existing,
                 database_id: r.database_id,
                 database_ref: r.database_ref,
+                deployment_id: r.deployment_id,
+                service_id: r.service_id,
                 detail: r.detail,
             },
             requested_by: Actor::from_columns(&r.requested_by_type, r.requested_by_id, r.requested_by_name),
@@ -93,6 +97,18 @@ pub struct NewApproval<'a> {
     pub reason: Option<&'a str>,
     /// `database.*` only.
     pub database: Option<DatabaseTarget<'a>>,
+    /// `deployment.*` and `service.*` only.
+    pub compute: Option<ComputeTarget>,
+}
+
+/// What a `deployment.release` or `service.*` approval is about.
+pub struct ComputeTarget {
+    pub deployment_id: Option<Uuid>,
+    pub service_id: Option<Uuid>,
+    /// Shown to approvers (≤ 300 characters).
+    pub detail: String,
+    /// What to apply on approval.
+    pub params: Value,
 }
 
 /// What a `database.*` approval is about.
@@ -111,9 +127,10 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
     sqlx::query(
         "INSERT INTO approvals (id, workspace_id, project_id, environment_id, action, key, replaces_existing, \
                                 value_key_id, value_sealed, requested_by_type, requested_by_id, requested_by_name, \
-                                expires_at, reason, database_id, database_ref, detail, params, fingerprint) \
+                                expires_at, reason, database_id, database_ref, detail, params, fingerprint, \
+                                deployment_id, service_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now() + make_interval(days => $13), $14, \
-                 $15, $16, $17, $18, $19)",
+                 $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(a.id)
     .bind(a.workspace_id)
@@ -131,9 +148,11 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
     .bind(a.reason)
     .bind(a.database.as_ref().map(|d| d.id))
     .bind(a.database.as_ref().map(|d| d.db_ref))
-    .bind(a.database.as_ref().map(|d| d.detail.as_str()))
-    .bind(a.database.as_ref().map(|d| &d.params))
+    .bind(a.database.as_ref().map(|d| d.detail.as_str()).or(a.compute.as_ref().map(|c| c.detail.as_str())))
+    .bind(a.database.as_ref().map(|d| &d.params).or(a.compute.as_ref().map(|c| &c.params)))
     .bind(a.database.as_ref().and_then(|d| d.fingerprint.map(|f| f.to_vec())))
+    .bind(a.compute.as_ref().and_then(|c| c.deployment_id))
+    .bind(a.compute.as_ref().and_then(|c| c.service_id))
     .execute(&mut *conn)
     .await?;
     get(&mut *conn, a.id).await?.ok_or(sqlx::Error::RowNotFound)
@@ -145,7 +164,7 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
     let row: Option<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a JOIN projects p ON p.id = a.project_id JOIN environments e ON e.id = a.environment_id \
@@ -168,7 +187,7 @@ pub async fn list(
     let rows: Vec<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
                 e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
-                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a JOIN projects p ON p.id = a.project_id JOIN environments e ON e.id = a.environment_id \
@@ -201,6 +220,8 @@ pub struct Locked {
     pub action: ApprovalAction,
     pub key: Option<String>,
     pub database_id: Option<Uuid>,
+    pub deployment_id: Option<Uuid>,
+    pub service_id: Option<Uuid>,
     pub params: Option<Value>,
     pub value_key_id: Option<String>,
     pub value_sealed: Option<Vec<u8>>,
@@ -222,7 +243,8 @@ impl Locked {
 
 pub async fn lock_for_decision(conn: &mut PgConnection, id: Uuid) -> Result<Option<Locked>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workspace_id, project_id, environment_id, action, key, database_id, params, value_key_id, \
+        "SELECT id, workspace_id, project_id, environment_id, action, key, database_id, deployment_id, \
+                service_id, params, value_key_id, \
                 value_sealed, status, expires_at <= now() AS is_expired, requested_by_type, requested_by_id, \
                 requested_by_name, reason \
          FROM approvals WHERE id = $1 FOR UPDATE",

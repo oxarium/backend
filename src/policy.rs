@@ -58,6 +58,23 @@ pub enum Action {
     WorkspaceDatabaseRead,
     /// Workspace DB create and access grants: humans only.
     WorkspaceDatabaseAdmin,
+    /// List/get services, service runtimes, deployments, cron runs
+    /// (compute.md "Permissions and approvals").
+    ComputeRead,
+    /// Create and update a service definition.
+    ServiceWrite,
+    /// Delete a service definition: humans only.
+    ServiceDelete,
+    /// Deploy, cancel, promote, roll back, restart. Tokens deploying or
+    /// promoting to production are held for approval after the plan.
+    DeploymentWrite,
+    /// Change replicas, resources, sleep, `public`; run a cron service now.
+    /// Tokens on production go through approval.
+    RuntimeWrite,
+    /// The same settings on production for humans (admin+).
+    RuntimeWriteProduction,
+    /// Stop running a service in an environment (admin+).
+    RuntimeRemove,
 }
 
 /// What API tokens may do for an action.
@@ -127,6 +144,13 @@ fn rule(action: Action) -> Rule {
         DatabaseAdmin => r(Admin, Denied, Project),
         WorkspaceDatabaseRead => r(Viewer, TokenRule::Scope(Scope::DatabasesRead), Workspace),
         WorkspaceDatabaseAdmin => r(Admin, Denied, Workspace),
+        ComputeRead => r(Viewer, TokenRule::Scope(Scope::DeploymentsRead), Project),
+        ServiceWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        ServiceDelete => r(Admin, Denied, Project),
+        DeploymentWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        RuntimeWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        RuntimeWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        RuntimeRemove => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
     }
 }
 

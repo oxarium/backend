@@ -53,7 +53,8 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     access.require(Action::ProjectCreate)?;
     let (name, slug) = name_and_slug(req.name.as_deref())?;
     let mut tx = state.db.begin().await?;
-    let project = match repo::projects::insert(&mut *tx, workspace_id, &name, &slug).await {
+    let project_ref = crate::crypto::new_project_ref()?;
+    let project = match repo::projects::insert(&mut *tx, workspace_id, &name, &slug, &project_ref).await {
         Ok(p) => p,
         Err(err) if unique_violation(&err) == Some(repo::projects::SLUG_CONSTRAINT) => return Err(name_taken()),
         Err(err) => return Err(err.into()),

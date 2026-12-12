@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod coalesce;
+pub mod compute;
 pub mod config;
 pub mod crypto;
 pub mod db;

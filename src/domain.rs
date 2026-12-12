@@ -67,6 +67,7 @@ impl Role {
                 Scope::VariablesRead,
                 Scope::MembersRead,
                 Scope::DatabasesRead,
+                Scope::DeploymentsRead,
             ]),
             Role::Developer => ScopeSet::from_iter([
                 Scope::ProjectsRead,
@@ -76,6 +77,9 @@ impl Role {
                 Scope::MembersRead,
                 Scope::DatabasesRead,
                 Scope::DatabasesWrite,
+                Scope::DeploymentsRead,
+                Scope::DeploymentsWrite,
+                Scope::LogsRead,
             ]),
             Role::Admin | Role::Owner => ScopeSet::all(),
         }
@@ -99,6 +103,7 @@ impl Pool {
     pub fn memory_overcommit(self) -> f64 {
         match self {
             Pool::DbFree => 4.0,
+            Pool::Compute => 2.0,
             _ => 1.0,
         }
     }
@@ -150,6 +155,9 @@ text_enum!(
         MembersRead => "members:read",
         DatabasesRead => "databases:read",
         DatabasesWrite => "databases:write",
+        DeploymentsRead => "deployments:read",
+        DeploymentsWrite => "deployments:write",
+        LogsRead => "logs:read",
     }
 );
 
@@ -165,6 +173,9 @@ impl Scope {
             Scope::MembersRead => 1 << 6,
             Scope::DatabasesRead => 1 << 7,
             Scope::DatabasesWrite => 1 << 8,
+            Scope::DeploymentsRead => 1 << 9,
+            Scope::DeploymentsWrite => 1 << 10,
+            Scope::LogsRead => 1 << 11,
         }
     }
 }
@@ -249,6 +260,10 @@ text_enum!(
         DatabaseExtensionRemove => "database.extension_remove",
         DatabaseSession => "database.session",
         DatabaseQuery => "database.query",
+        DeploymentRelease => "deployment.release",
+        ServiceUpdate => "service.update",
+        ServiceRemove => "service.remove",
+        ServiceRun => "service.run",
     }
 );
 
@@ -256,6 +271,79 @@ impl ApprovalAction {
     /// Approving these runs nothing: the requester retries with `X-Approval-Id`.
     pub fn is_retry_gated(self) -> bool {
         matches!(self, ApprovalAction::DatabaseSession | ApprovalAction::DatabaseQuery)
+    }
+}
+
+impl ApprovalAction {
+    /// `deployment.*` and `service.*`: applied by [`crate::service::compute`].
+    pub fn is_compute(self) -> bool {
+        matches!(
+            self,
+            ApprovalAction::DeploymentRelease
+                | ApprovalAction::ServiceUpdate
+                | ApprovalAction::ServiceRemove
+                | ApprovalAction::ServiceRun
+        )
+    }
+}
+
+text_enum!(ServiceKind { Web => "web", Api => "api", Worker => "worker", Cron => "cron" });
+
+impl ServiceKind {
+    /// Reachable over HTTP (public hostname and `<name>.internal`).
+    pub fn routed(self) -> bool {
+        matches!(self, ServiceKind::Web | ServiceKind::Api)
+    }
+
+    /// Release order (compute.md "Release"): workers and cron, then api, then web.
+    pub fn release_rank(self) -> u8 {
+        match self {
+            ServiceKind::Worker | ServiceKind::Cron => 0,
+            ServiceKind::Api => 1,
+            ServiceKind::Web => 2,
+        }
+    }
+}
+
+text_enum!(ServiceTier { Free => "free", Paid => "paid" });
+
+text_enum!(
+    DeploymentStatus {
+        AwaitingUpload => "awaiting_upload",
+        Queued => "queued",
+        Building => "building",
+        Planned => "planned",
+        AwaitingApproval => "awaiting_approval",
+        Migrating => "migrating",
+        Releasing => "releasing",
+        Ready => "ready",
+        Failed => "failed",
+        Canceled => "canceled",
+        Superseded => "superseded",
+    }
+);
+
+impl DeploymentStatus {
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            DeploymentStatus::Ready
+                | DeploymentStatus::Failed
+                | DeploymentStatus::Canceled
+                | DeploymentStatus::Superseded
+        )
+    }
+
+    /// Before `migrating`: may still be canceled or superseded.
+    pub fn is_cancelable(self) -> bool {
+        matches!(
+            self,
+            DeploymentStatus::AwaitingUpload
+                | DeploymentStatus::Queued
+                | DeploymentStatus::Building
+                | DeploymentStatus::Planned
+                | DeploymentStatus::AwaitingApproval
+        )
     }
 }
 
@@ -359,7 +447,10 @@ mod tests {
         assert_eq!(ScopeSet::from_iter([]).implied_role(), Role::Viewer);
         assert_eq!(ScopeSet::try_from(vec!["projects:read".to_owned()]).map(|s| s.implied_role()), Ok(Role::Viewer));
         assert!(ScopeSet::try_from(vec!["root".to_owned()]).is_err());
-        assert_eq!(ScopeSet::all().to_vec().len(), 9);
+        assert_eq!(ScopeSet::all().to_vec().len(), 12);
+        assert!(Role::Viewer.grantable_scopes().contains(Scope::DeploymentsRead));
+        assert!(!Role::Viewer.grantable_scopes().contains(Scope::LogsRead));
+        assert!(Role::Developer.grantable_scopes().contains(Scope::DeploymentsWrite));
         assert!(Role::Viewer.grantable_scopes().contains(Scope::DatabasesRead));
         assert!(!Role::Viewer.grantable_scopes().contains(Scope::DatabasesWrite));
         assert_eq!(ScopeSet::from_iter([Scope::DatabasesWrite]).implied_role(), Role::Developer);

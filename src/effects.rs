@@ -26,6 +26,11 @@ pub struct Effects {
     /// The peer set changed: a node joined or was removed
     /// ([`crate::fleet::peers_changed`]).
     pub peers_changed: bool,
+    /// HTTP routers must see a committed change ([`crate::compute::routes::changed`]).
+    pub http_routes_changed: bool,
+    /// Environments the deployment controller must look at
+    /// ([`crate::compute::attention`]: queued after the commit).
+    pub attention: Vec<Uuid>,
 }
 
 impl Effects {
@@ -44,6 +49,10 @@ impl Effects {
         if self.routes_changed {
             crate::db::routes::changed(state).await;
         }
+        if self.http_routes_changed {
+            crate::compute::routes::changed(state).await;
+        }
+        crate::compute::attention(state, &self.attention).await;
     }
 
     pub fn merge(&mut self, other: Effects) {
@@ -52,6 +61,8 @@ impl Effects {
         self.routes = self.routes.max(other.routes);
         self.routes_changed |= other.routes_changed;
         self.peers_changed |= other.peers_changed;
+        self.http_routes_changed |= other.http_routes_changed;
+        self.attention.extend(other.attention);
     }
 
     /// Commits `tx`, then applies the effects, in a detached task: dropping

@@ -1,0 +1,328 @@
+//! The desired-state spec of an app instance (fleet-protocol.md "App
+//! instances") and its secrets.
+//!
+//! The stored spec carries no secret: `secret_env` (the environment's
+//! variables as the deployment's release took them) and `image_pull` are
+//! added when a node's desired state is serialized ([`inject`]).
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::compute::config::ServiceConfig;
+use crate::crypto::Aad;
+use crate::domain::{EnvironmentKind, ServiceKind};
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+
+pub const DB_HOST: &str = crate::db::spec::HOST;
+/// The image of static services serves `/` on this port's `$PORT`.
+pub const STATIC_RUNTIME: &str = "static";
+pub const CONTAINER_RUNTIME: &str = "container";
+const HEALTH_FAILURE_THRESHOLD: u32 = 3;
+
+/// Overlay addresses of the routers app instances talk to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Routers {
+    pub http: Vec<String>,
+    pub db: Vec<String>,
+}
+
+impl Routers {
+    /// What `fleet_state.app_routers` stores.
+    pub fn stored(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.http.iter().map(|a| format!("http:{a}")).collect();
+        out.extend(self.db.iter().map(|a| format!("db:{a}")));
+        out
+    }
+
+    /// One router per instance, spread by the instance id.
+    fn pick(list: &[String], instance_id: Uuid) -> Option<&str> {
+        if list.is_empty() {
+            return None;
+        }
+        let index = (instance_id.as_u128() % list.len() as u128) as usize;
+        list.get(index).map(String::as_str)
+    }
+}
+
+pub struct SpecInput<'a> {
+    pub instance_id: Uuid,
+    pub image: &'a str,
+    /// `container` or `static`.
+    pub runtime: &'a str,
+    pub service_id: Uuid,
+    pub service_name: &'a str,
+    pub kind: ServiceKind,
+    pub environment_id: Uuid,
+    pub environment_name: &'a str,
+    pub environment_kind: EnvironmentKind,
+    pub project_id: Uuid,
+    pub deployment_id: Uuid,
+    pub git_sha: Option<&'a str>,
+    /// The service's public URL, when it has one.
+    pub url: Option<&'a str>,
+    pub config: &'a ServiceConfig,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub sleep_after_s: Option<i32>,
+    pub sandbox: &'a str,
+    /// Names of the environment's routed services (`<name>.internal`).
+    pub internal_services: &'a [String],
+    pub routers: &'a Routers,
+}
+
+/// The spec as stored in `instances.spec` (no secrets).
+pub fn build(i: &SpecInput<'_>) -> Value {
+    let port = i.config.port();
+    let is_static = i.runtime == STATIC_RUNTIME;
+    let mut env = BTreeMap::new();
+    env.insert("PORT", port.to_string());
+    env.insert("OXARIUM_ENVIRONMENT", i.environment_name.to_owned());
+    env.insert("OXARIUM_ENVIRONMENT_KIND", i.environment_kind.as_str().to_owned());
+    env.insert("OXARIUM_PROJECT_ID", i.project_id.to_string());
+    env.insert("OXARIUM_SERVICE", i.service_name.to_owned());
+    env.insert("OXARIUM_DEPLOYMENT_ID", i.deployment_id.to_string());
+    if let Some(sha) = i.git_sha {
+        env.insert("OXARIUM_GIT_SHA", sha.to_owned());
+    }
+    if let Some(url) = i.url {
+        env.insert("OXARIUM_URL", url.to_owned());
+    }
+
+    let routed = i.kind.routed();
+    let health = i.config.health.clone().unwrap_or_default();
+    let health = routed.then(|| {
+        json!({
+            // `null`: a TCP accept on the port. Static services answer `/`.
+            "http_path": if is_static { Some("/".to_owned()) } else { health.path.clone() },
+            "port": port,
+            "interval_s": health.interval_s.unwrap_or(10),
+            "timeout_s": health.timeout_s.unwrap_or(2),
+            "failure_threshold": HEALTH_FAILURE_THRESHOLD,
+            "start_timeout_s": health.start_timeout_s.unwrap_or(60),
+        })
+    });
+    let ports = if routed { json!([{ "name": "http", "container_port": port, "protocol": "tcp" }]) } else { json!([]) };
+
+    let mut hosts = Map::new();
+    if let Some(router) = Routers::pick(&i.routers.http, i.instance_id) {
+        for name in i.internal_services {
+            hosts.insert(format!("{name}.internal"), json!(router));
+        }
+    }
+    if let Some(router) = Routers::pick(&i.routers.db, i.instance_id) {
+        hosts.insert(DB_HOST.to_owned(), json!(router));
+    }
+    let mut egress: Vec<&String> = i.routers.http.iter().chain(i.routers.db.iter()).collect();
+    egress.sort();
+    egress.dedup();
+    let ingress: Vec<String> = i.routers.http.iter().map(|a| format!("{a}/32")).collect();
+
+    let schedule = match (i.kind, i.config.schedule.as_deref()) {
+        (ServiceKind::Cron, Some(cron)) => json!({ "cron": cron, "timeout_s": i.config.timeout_s.unwrap_or(900) }),
+        _ => Value::Null,
+    };
+    // Only web and api sleep; workers never do and cron has no running container.
+    let sleep_after_s = if routed { i.sleep_after_s } else { None };
+
+    let mut spec = json!({
+        "image": i.image,
+        "sandbox": if is_static { "runc" } else { i.sandbox },
+        "env": env,
+        "resources": { "cpu_millis": i.cpu_millis, "memory_bytes": i.memory_bytes },
+        "ports": ports,
+        "health": health,
+        "restart": if i.kind == ServiceKind::Cron { "never" } else { "always" },
+        "stop_grace_s": i.config.stop_grace_s(),
+        "sleep_after_s": sleep_after_s,
+        "service": {
+            "id": i.service_id,
+            "environment_id": i.environment_id,
+            "deployment_id": i.deployment_id,
+            "kind": i.kind,
+        },
+        "isolation": { "group": i.environment_id, "ingress_from": ingress, "egress_routers": egress },
+        "hosts": hosts,
+        "schedule": schedule,
+    });
+    if let Some(start) = i.config.start.as_deref() {
+        // The start command of the service definition replaces the image's own.
+        spec["command"] = json!(["/bin/sh", "-c", start]);
+    }
+    if is_static {
+        // No user code runs: no variables (compute.md "Resource model").
+        spec["secret_env"] = json!({});
+    }
+    spec
+}
+
+/// The deployment an app instance's spec belongs to (`None`: not an app
+/// instance, or a static one that gets no variables).
+pub fn env_source(spec: &Value) -> Option<Uuid> {
+    if spec.get("secret_env").is_some() {
+        return None;
+    }
+    spec.pointer("/service/deployment_id").and_then(Value::as_str).and_then(|id| Uuid::try_parse(id).ok())
+}
+
+/// A short-lived pull credential for `image`. Images are pulled anonymously
+/// in this slice; the registry slice mints a token scoped to the project's
+/// repositories here (`{ "registry": …, "token": … }`).
+pub fn registry_pull_token(_state: &AppState, _image: &str) -> AppResult<Option<Value>> {
+    Ok(None)
+}
+
+/// Seals the variables a release takes (a JSON object of key → value).
+pub fn seal_env(
+    state: &AppState,
+    deployment_id: Uuid,
+    env: &BTreeMap<String, String>,
+) -> AppResult<crate::crypto::Sealed> {
+    let mut plain = serde_json::to_vec(env).map_err(AppError::internal)?;
+    let sealed = state.keyring.seal(&plain, Aad::DeploymentEnv { deployment_id });
+    plain.fill(0);
+    sealed
+}
+
+/// Opens every variable of an environment (for a release's snapshot).
+pub fn open_variables(
+    state: &AppState,
+    environment_id: Uuid,
+    sealed: Vec<(String, String, Vec<u8>)>,
+) -> AppResult<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (key, key_id, blob) in sealed {
+        let value = state.keyring.open(&key_id, &blob, Aad::Variable { environment_id, key: &key })?;
+        // Variables are text; anything else cannot be a process environment value.
+        let value = String::from_utf8(value).map_err(|_| AppError::internal("variable value is not UTF-8"))?;
+        out.insert(key, value);
+    }
+    Ok(out)
+}
+
+/// Adds `secret_env` and `image_pull` to app instance specs. `envs`: the
+/// sealed snapshots of the deployments the instances belong to.
+pub fn inject(state: &AppState, specs: &mut [(&mut Value, Uuid)], envs: &[(Uuid, String, Vec<u8>)]) -> AppResult<()> {
+    let mut opened: HashMap<Uuid, Value> = HashMap::new();
+    for (spec, deployment_id) in specs.iter_mut() {
+        if !opened.contains_key(deployment_id) {
+            let value = match envs.iter().find(|(id, _, _)| id == deployment_id) {
+                Some((_, key_id, blob)) => {
+                    let plain =
+                        state.keyring.open(key_id, blob, Aad::DeploymentEnv { deployment_id: *deployment_id })?;
+                    serde_json::from_slice::<Value>(&plain).map_err(AppError::internal)?
+                }
+                None => json!({}),
+            };
+            opened.insert(*deployment_id, value);
+        }
+        if let Some(env) = opened.get(deployment_id) {
+            spec["secret_env"] = env.clone();
+        }
+        let image = spec.get("image").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if let Some(pull) = registry_pull_token(state, &image)? {
+            spec["image_pull"] = pull;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input<'a>(
+        config: &'a ServiceConfig,
+        routers: &'a Routers,
+        names: &'a [String],
+        kind: ServiceKind,
+    ) -> SpecInput<'a> {
+        SpecInput {
+            instance_id: Uuid::from_u128(1),
+            image: "registry.example.com/p4k9x2m7qa/api@sha256:aa",
+            runtime: CONTAINER_RUNTIME,
+            service_id: Uuid::from_u128(2),
+            service_name: "api",
+            kind,
+            environment_id: Uuid::from_u128(3),
+            environment_name: "production",
+            environment_kind: EnvironmentKind::Production,
+            project_id: Uuid::from_u128(4),
+            deployment_id: Uuid::from_u128(5),
+            git_sha: Some("0123456789abcdef0123456789abcdef01234567"),
+            url: Some("https://api-p4k9x2m7qa.apps.example.com"),
+            config,
+            cpu_millis: 250,
+            memory_bytes: 256 << 20,
+            sleep_after_s: Some(300),
+            sandbox: "gvisor",
+            internal_services: names,
+            routers,
+        }
+    }
+
+    #[test]
+    fn api_spec_has_every_contract_field() {
+        let config = ServiceConfig::default();
+        let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()] };
+        let names = vec!["api".to_owned(), "web".to_owned()];
+        let spec = build(&input(&config, &routers, &names, ServiceKind::Api));
+        assert_eq!(spec["sandbox"], "gvisor");
+        assert_eq!(spec["env"]["PORT"], "8080");
+        assert_eq!(spec["env"]["OXARIUM_SERVICE"], "api");
+        assert_eq!(spec["env"]["OXARIUM_ENVIRONMENT_KIND"], "production");
+        assert_eq!(spec["env"]["OXARIUM_URL"], "https://api-p4k9x2m7qa.apps.example.com");
+        assert_eq!(spec["resources"], json!({ "cpu_millis": 250, "memory_bytes": 268_435_456 }));
+        assert_eq!(spec["ports"], json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]));
+        assert_eq!(spec["health"]["http_path"], Value::Null);
+        assert_eq!(spec["health"]["start_timeout_s"], 60);
+        assert_eq!(spec["restart"], "always");
+        assert_eq!(spec["stop_grace_s"], 10);
+        assert_eq!(spec["sleep_after_s"], 300);
+        assert_eq!(spec["service"]["kind"], "api");
+        assert_eq!(spec["isolation"]["ingress_from"], json!(["10.90.0.3/32"]));
+        assert_eq!(spec["isolation"]["egress_routers"], json!(["10.90.0.3", "10.90.0.4"]));
+        assert_eq!(
+            spec["hosts"],
+            json!({ "api.internal": "10.90.0.3", "web.internal": "10.90.0.3", "db.oxarium.internal": "10.90.0.4" })
+        );
+        assert_eq!(spec["schedule"], Value::Null);
+        assert!(spec.get("secret_env").is_none());
+        assert!(spec.get("image_pull").is_none());
+        assert!(spec.get("command").is_none());
+        assert_eq!(env_source(&spec), Some(Uuid::from_u128(5)));
+    }
+
+    #[test]
+    fn cron_worker_and_static() {
+        let routers = Routers::default();
+        let config = ServiceConfig {
+            schedule: Some("0 18 * * *".into()),
+            start: Some("node nightly.js".into()),
+            ..ServiceConfig::default()
+        };
+        let cron = build(&input(&config, &routers, &[], ServiceKind::Cron));
+        assert_eq!(cron["schedule"], json!({ "cron": "0 18 * * *", "timeout_s": 900 }));
+        assert_eq!(cron["restart"], "never");
+        assert_eq!(cron["sleep_after_s"], Value::Null);
+        assert_eq!(cron["ports"], json!([]));
+        assert_eq!(cron["health"], Value::Null);
+        assert_eq!(cron["command"], json!(["/bin/sh", "-c", "node nightly.js"]));
+        assert_eq!(cron["hosts"], json!({}));
+
+        let worker = build(&input(&ServiceConfig::default(), &routers, &[], ServiceKind::Worker));
+        assert_eq!(worker["sleep_after_s"], Value::Null);
+        assert_eq!(worker["restart"], "always");
+
+        let config = ServiceConfig::default();
+        let mut i = input(&config, &routers, &[], ServiceKind::Web);
+        i.runtime = STATIC_RUNTIME;
+        let web = build(&i);
+        assert_eq!(web["sandbox"], "runc");
+        assert_eq!(web["health"]["http_path"], "/");
+        assert_eq!(web["secret_env"], json!({}));
+        assert_eq!(env_source(&web), None);
+    }
+}

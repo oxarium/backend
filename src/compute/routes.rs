@@ -1,0 +1,547 @@
+//! The routes snapshot for HTTP routers
+//! (`GET /agent/v1/http-router/routes`, fleet-protocol.md "HTTP router
+//! endpoints") and their reports.
+//!
+//! Every change routers must see (a release switched, an instance started,
+//! slept, moved or began draining, a service became public or private, a
+//! certificate changed) bumps `fleet_state.http_routes_generation` after it
+//! committed ([`changed`]). The snapshot is built once per generation and
+//! shared by every router's long-poll; rows are streamed and serialized as
+//! they arrive, so memory is about one copy of the body.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use sqlx::Connection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::compute::config::DEFAULT_PORT;
+use crate::compute::hostnames;
+use crate::crypto::Aad;
+use crate::db::routes::Snapshot;
+use crate::domain::{EnvironmentKind, ServiceTier};
+use crate::error::{AppError, AppResult};
+use crate::repo;
+use crate::repo::compute::{CertificateRow, RouteRow};
+use crate::state::AppState;
+
+/// Waiting long-polls per replica (routers are few; this bounds abuse).
+const MAX_WAITERS: usize = 256;
+/// compute.md "The HTTP router", limits.
+const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+const RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
+pub const FREE_MAX_REQUESTS: u32 = 200;
+/// The contract only limits free services; paid ones get ten times that.
+pub const PAID_MAX_REQUESTS: u32 = 2000;
+const WAKE_PORT: u16 = 8491;
+
+/// Call after a change HTTP routers must see has committed (see
+/// [`crate::db::routes::changed`]: same coalescing, same guarantees).
+pub async fn changed(state: &AppState) {
+    let bumped = state
+        .compute
+        .bumper
+        .bump(|| async {
+            let mut tx = state.db.begin().await?;
+            let generation = repo::compute::bump_http_routes(&mut tx).await?;
+            tx.commit().await?;
+            state.compute.routes.publish(generation);
+            Ok::<_, sqlx::Error>(())
+        })
+        .await;
+    if let Err(err) = bumped {
+        tracing::warn!(error = %err, "HTTP routes generation bump failed; the controller retries");
+        state.compute.routes_dirty.mark();
+    }
+}
+
+#[derive(Serialize)]
+struct Certificate<'a> {
+    id: Uuid,
+    names: &'a [String],
+    chain_pem: &'a str,
+    key_pem: String,
+    #[serde(with = "time::serde::rfc3339")]
+    not_after: OffsetDateTime,
+}
+
+#[derive(Serialize)]
+struct Host<'a> {
+    hostname: &'a str,
+    service_id: Uuid,
+    certificate_id: Option<Uuid>,
+    redirect_to: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Limits {
+    max_requests: u32,
+    max_body_bytes: u64,
+    response_head_timeout_s: u32,
+}
+
+#[derive(Serialize)]
+struct Upstream {
+    instance_id: Uuid,
+    node_id: Uuid,
+    address: String,
+    port: u16,
+    state: &'static str,
+    wake_url: String,
+}
+
+#[derive(Serialize)]
+struct Service {
+    /// The service runtime's id: unique per service and environment.
+    id: Uuid,
+    environment_id: Uuid,
+    name: String,
+    status: String,
+    internal_name: String,
+    port: u16,
+    limits: Limits,
+    upstreams: Vec<Upstream>,
+}
+
+/// How an instance appears among a service's upstreams (`None`: not at all).
+/// `active`: it belongs to the deployment the runtime serves.
+pub fn upstream_state(
+    active: bool,
+    draining: bool,
+    desired_state: &str,
+    state: &str,
+    current: bool,
+    healthy: Option<bool>,
+    node_down: bool,
+) -> Option<&'static str> {
+    if node_down || desired_state != "running" || !current {
+        return None;
+    }
+    match (state, active, draining) {
+        ("running", _, true) => Some("draining"),
+        ("running", true, false) if healthy != Some(false) => Some("running"),
+        ("sleeping", true, false) => Some("sleeping"),
+        _ => None,
+    }
+}
+
+fn upstream_of(row: &RouteRow, port: u16) -> Option<Upstream> {
+    let (instance_id, node_id) = (row.instance_id?, row.node_id?);
+    let (address, overlay) = (row.address.as_ref()?, row.overlay_address.as_ref()?);
+    let active = row.deployment_id.is_some() && row.instance_deployment_id == row.deployment_id;
+    let state = upstream_state(
+        active,
+        row.draining.unwrap_or(false),
+        row.desired_state.as_deref().unwrap_or_default(),
+        row.state.as_deref().unwrap_or_default(),
+        row.state_current.unwrap_or(false),
+        row.healthy,
+        row.node_health.as_deref() == Some("down"),
+    )?;
+    Some(Upstream {
+        instance_id,
+        node_id,
+        address: address.clone(),
+        port,
+        state,
+        wake_url: format!("https://{overlay}:{WAKE_PORT}/node/v1/instances/{instance_id}/wake"),
+    })
+}
+
+/// The response body, written one entry at a time.
+struct Writer {
+    body: Vec<u8>,
+    hosts: Vec<u8>,
+    services: usize,
+    apps_domain: String,
+    certificates: Vec<(Uuid, Vec<String>)>,
+}
+
+impl Writer {
+    fn section(&mut self, name: &str) {
+        self.body.extend_from_slice(b",\"");
+        self.body.extend_from_slice(name.as_bytes());
+        self.body.extend_from_slice(b"\":[");
+    }
+
+    fn push_service(
+        &mut self,
+        service: &Service,
+        row_public: bool,
+        env: (&str, &str),
+        project_ref: &str,
+    ) -> AppResult<()> {
+        if self.services > 0 {
+            self.body.push(b',');
+        }
+        serde_json::to_writer(&mut self.body, service).map_err(AppError::internal)?;
+        self.services += 1;
+        if row_public {
+            let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
+            let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
+            let certificate_id =
+                self.certificates.iter().find(|(_, names)| hostnames::covered_by(names, &hostname)).map(|(id, _)| *id);
+            if !self.hosts.is_empty() {
+                self.hosts.push(b',');
+            }
+            serde_json::to_writer(
+                &mut self.hosts,
+                &Host { hostname: &hostname, service_id: service.id, certificate_id, redirect_to: None },
+            )
+            .map_err(AppError::internal)?;
+        }
+        Ok(())
+    }
+}
+
+fn certificate_json(state: &AppState, row: &CertificateRow, out: &mut Vec<u8>) -> AppResult<()> {
+    let key = state.keyring.open(&row.key_key_id, &row.key_sealed, Aad::CertificateKey { certificate_id: row.id })?;
+    let key_pem = String::from_utf8(key).map_err(|_| AppError::internal("certificate key is not PEM text"))?;
+    serde_json::to_writer(
+        out,
+        &Certificate { id: row.id, names: &row.names, chain_pem: &row.chain_pem, key_pem, not_after: row.not_after },
+    )
+    .map_err(AppError::internal)
+}
+
+struct Current {
+    service: Service,
+    public: bool,
+    environment_name: String,
+    environment_kind: String,
+    project_ref: String,
+}
+
+fn start(row: &RouteRow) -> Current {
+    let tier = ServiceTier::parse(&row.tier).unwrap_or(ServiceTier::Free);
+    let port = row.port.and_then(|p| u16::try_from(p).ok()).unwrap_or(DEFAULT_PORT);
+    Current {
+        service: Service {
+            id: row.runtime_id,
+            environment_id: row.environment_id,
+            internal_name: format!("{}.internal", row.name),
+            name: row.name.clone(),
+            status: row.route_status.clone(),
+            port,
+            limits: Limits {
+                max_requests: if tier == ServiceTier::Free { FREE_MAX_REQUESTS } else { PAID_MAX_REQUESTS },
+                max_body_bytes: MAX_BODY_BYTES,
+                response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
+            },
+            upstreams: Vec::new(),
+        },
+        public: row.public,
+        environment_name: row.environment_name.clone(),
+        environment_kind: row.environment_kind.clone(),
+        project_ref: row.project_ref.clone(),
+    }
+}
+
+async fn build(state: &AppState) -> AppResult<Snapshot> {
+    let started = Instant::now();
+    let hint = state.compute.routes.cached_len() + 16 * 1024;
+    let apps_domain = state.config.compute.apps_domain.clone().unwrap_or_default();
+    let mut conn = state.db.acquire().await?;
+    let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+    let generation = repo::compute::http_routes_generation(&mut *tx).await?;
+    let certificates = repo::compute::certificates(&mut *tx).await?;
+
+    let mut body = Vec::with_capacity(hint);
+    write!(body, "{{\"generation\":{generation},\"apps_domain\":").map_err(AppError::internal)?;
+    serde_json::to_writer(&mut body, &apps_domain).map_err(AppError::internal)?;
+    body.extend_from_slice(b",\"trusted_proxies\":");
+    let proxies: Vec<String> = state.config.trusted_proxies.iter().map(ToString::to_string).collect();
+    serde_json::to_writer(&mut body, &proxies).map_err(AppError::internal)?;
+    body.extend_from_slice(b",\"certificates\":[");
+    for (i, row) in certificates.iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        certificate_json(state, row, &mut body)?;
+    }
+    // Challenges come with the ACME slice.
+    body.extend_from_slice(b"],\"acme_challenges\":[]");
+
+    let mut out = Writer {
+        body,
+        hosts: Vec::new(),
+        services: 0,
+        apps_domain,
+        certificates: certificates.into_iter().map(|c| (c.id, c.names)).collect(),
+    };
+    out.section("services");
+    {
+        let mut rows = repo::compute::route_rows(&mut tx);
+        let mut current: Option<Current> = None;
+        let flush = |out: &mut Writer, done: Current| {
+            out.push_service(
+                &done.service,
+                done.public,
+                (&done.environment_name, &done.environment_kind),
+                &done.project_ref,
+            )
+        };
+        while let Some(row) = rows.try_next().await? {
+            if current.as_ref().is_none_or(|c| c.service.id != row.runtime_id) {
+                if let Some(done) = current.take() {
+                    flush(&mut out, done)?;
+                }
+                current = Some(start(&row));
+            }
+            if let Some(c) = current.as_mut()
+                && let Some(upstream) = upstream_of(&row, c.service.port)
+            {
+                c.service.upstreams.push(upstream);
+            }
+        }
+        if let Some(done) = current.take() {
+            flush(&mut out, done)?;
+        }
+    }
+    out.body.extend_from_slice(b"]");
+    out.section("hosts");
+    let hosts = std::mem::take(&mut out.hosts);
+    out.body.extend_from_slice(&hosts);
+    drop(hosts);
+    out.body.extend_from_slice(b"]");
+
+    out.section("environments");
+    {
+        let mut rows = repo::compute::source_rows(&mut tx);
+        let mut current: Option<Uuid> = None;
+        let mut first = true;
+        while let Some((environment_id, address)) = rows.try_next().await? {
+            if current != Some(environment_id) {
+                if current.is_some() {
+                    out.body.extend_from_slice(b"]},");
+                }
+                write!(out.body, "{{\"id\":\"{environment_id}\",\"sources\":[").map_err(AppError::internal)?;
+                current = Some(environment_id);
+                first = true;
+            }
+            if !first {
+                out.body.push(b',');
+            }
+            first = false;
+            serde_json::to_writer(&mut out.body, &address).map_err(AppError::internal)?;
+        }
+        if current.is_some() {
+            out.body.extend_from_slice(b"]}");
+        }
+    }
+    out.body.extend_from_slice(b"]}");
+    tx.commit().await?;
+    drop(conn);
+    let mut body = out.body;
+    if body.capacity() - body.len() > body.len() / 8 {
+        body.shrink_to_fit();
+    }
+    Ok(Snapshot { generation, body: Arc::new(body), databases: out.services, build_time: started.elapsed() })
+}
+
+/// The snapshot for the current generation (built at most once per
+/// generation and replica).
+pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
+    let hub = &state.compute.routes;
+    let generation = repo::compute::http_routes_generation(&state.db).await?;
+    if let Some(cached) = hub.cached(generation) {
+        return Ok(cached);
+    }
+    let _guard = hub.building.lock().await;
+    if let Some(cached) = hub.cached(generation) {
+        return Ok(cached);
+    }
+    let built = Arc::new(build(state).await?);
+    tracing::debug!(
+        generation = built.generation,
+        services = built.databases,
+        bytes = built.body.len(),
+        build_ms = built.build_time.as_millis() as u64,
+        "HTTP routes snapshot built"
+    );
+    hub.store(built.clone());
+    hub.publish(built.generation);
+    Ok(built)
+}
+
+pub use crate::db::routes::Routes;
+
+/// Long-poll: answers at once when the generation is newer than `since`,
+/// otherwise waits for a bump (or `wait`).
+pub async fn routes(
+    state: &AppState,
+    since: i64,
+    wait: Duration,
+    slot: Option<&crate::http::inflight::Slot>,
+) -> AppResult<Routes> {
+    let hub = &state.compute.routes;
+    let (mut rx, waiting) = hub.subscribe();
+    if waiting >= MAX_WAITERS {
+        return Err(AppError::rate_limited(1));
+    }
+    let generation = repo::compute::http_routes_generation(&state.db).await?;
+    hub.publish(generation);
+    let current = generation.max(*rx.borrow_and_update());
+    if current <= since {
+        if let Some(slot) = slot {
+            slot.release();
+        }
+        let mut shutdown = state.fleet.shutdown.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(Routes::Unchanged);
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow_and_update() > since {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => return Ok(Routes::Unchanged),
+                _ = shutdown.changed() => return Ok(Routes::Unchanged),
+            }
+        }
+    }
+    drop(rx);
+    if let Some(slot) = slot {
+        slot.reacquire().await?;
+    }
+    Ok(Routes::State(snapshot(state).await?))
+}
+
+/// Re-reads the generation when routers wait (lost notifications).
+pub async fn resync(state: &AppState) {
+    if !state.compute.routes.has_waiters() {
+        return;
+    }
+    match repo::compute::http_routes_generation(&state.db).await {
+        Ok(generation) => state.compute.routes.publish(generation),
+        Err(err) => tracing::warn!(error = %err, "HTTP routes generation resync failed"),
+    }
+}
+
+// ------------------------------------------------------------------ reports
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WakeStats {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub p50_ms: u64,
+    #[serde(default)]
+    pub p95_ms: u64,
+    #[serde(default)]
+    pub max_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServiceStats {
+    pub id: Uuid,
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub status_2xx: u64,
+    #[serde(default)]
+    pub status_3xx: u64,
+    #[serde(default)]
+    pub status_4xx: u64,
+    #[serde(default)]
+    pub status_5xx: u64,
+    #[serde(default)]
+    pub bytes_in: u64,
+    #[serde(default)]
+    pub bytes_out: u64,
+    pub latency_p50_ms: Option<u64>,
+    pub latency_p95_ms: Option<u64>,
+    pub wakes: Option<WakeStats>,
+    #[serde(default)]
+    pub held: u64,
+    #[serde(default)]
+    pub shed: u64,
+}
+
+/// `POST /agent/v1/http-router/report`.
+#[derive(Debug, Deserialize)]
+pub struct HttpRouterReport {
+    #[serde(default)]
+    pub router_version: String,
+    #[serde(default)]
+    pub services: Vec<ServiceStats>,
+}
+
+/// Most services one router report may carry.
+const REPORT_MAX_SERVICES: usize = 20_000;
+
+fn big(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn small(n: u64) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+/// Adds a router's counters since its last report to the per-service totals.
+pub async fn record_report(state: &AppState, report: HttpRouterReport) -> AppResult<()> {
+    let mut v = crate::validation::Validator::new();
+    if report.router_version.is_empty() || report.router_version.len() > 64 {
+        v.error("router_version", "invalid_format");
+    }
+    if report.services.len() > REPORT_MAX_SERVICES {
+        v.error("services", "too_many");
+    }
+    v.finish()?;
+    let mut seen = std::collections::HashSet::with_capacity(report.services.len());
+    let stats: Vec<repo::compute::HttpStat> = report
+        .services
+        .iter()
+        .filter(|s| seen.insert(s.id))
+        .map(|s| {
+            let wakes = s.wakes.as_ref().filter(|w| w.count > 0);
+            repo::compute::HttpStat {
+                runtime_id: s.id,
+                requests: big(s.requests),
+                status: [big(s.status_2xx), big(s.status_3xx), big(s.status_4xx), big(s.status_5xx)],
+                bytes_in: big(s.bytes_in),
+                bytes_out: big(s.bytes_out),
+                latency_p50_ms: s.latency_p50_ms.filter(|_| s.requests > 0).map(small),
+                latency_p95_ms: s.latency_p95_ms.filter(|_| s.requests > 0).map(small),
+                wakes: wakes.map_or(0, |w| big(w.count)),
+                wake_p50_ms: wakes.map(|w| small(w.p50_ms)),
+                wake_p95_ms: wakes.map(|w| small(w.p95_ms)),
+                wake_max_ms: wakes.map(|w| small(w.max_ms)),
+                held: big(s.held),
+                shed: big(s.shed),
+            }
+        })
+        .collect();
+    repo::compute::record_http_report(&state.db, &stats).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_states() {
+        // (active, draining, desired, state, current, healthy, node_down)
+        assert_eq!(upstream_state(true, false, "running", "running", true, Some(true), false), Some("running"));
+        assert_eq!(upstream_state(true, false, "running", "running", true, None, false), Some("running"));
+        assert_eq!(upstream_state(true, false, "running", "running", true, Some(false), false), None);
+        assert_eq!(upstream_state(true, false, "running", "sleeping", true, None, false), Some("sleeping"));
+        // Old instances after the switch take no new requests.
+        assert_eq!(upstream_state(false, true, "running", "running", true, Some(true), false), Some("draining"));
+        // Asked to stop: gone from the routes.
+        assert_eq!(upstream_state(false, true, "stopped", "running", true, Some(true), false), None);
+        // New instances are not routed before the switch.
+        assert_eq!(upstream_state(false, false, "running", "running", true, Some(true), false), None);
+        assert_eq!(upstream_state(true, false, "running", "starting", true, None, false), None);
+        assert_eq!(upstream_state(true, false, "running", "running", false, Some(true), false), None);
+        assert_eq!(upstream_state(true, false, "running", "running", true, Some(true), true), None);
+    }
+}

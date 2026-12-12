@@ -91,6 +91,7 @@ pub async fn set(
                 requested_by: &audit.actor,
                 reason: audit.reason.as_deref(),
                 database: None,
+                compute: None,
             },
         )
         .await?;
@@ -144,6 +145,7 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
                 requested_by: &audit.actor,
                 reason: audit.reason.as_deref(),
                 database: None,
+                compute: None,
             },
         )
         .await?;

@@ -28,6 +28,9 @@ struct EnvironmentRow {
     #[sqlx(try_from = "String")]
     kind: EnvironmentKind,
     variables_count: i64,
+    git_branch: Option<String>,
+    auto_created: bool,
+    active_deployment_id: Option<Uuid>,
     created_at: OffsetDateTime,
 }
 
@@ -39,6 +42,9 @@ impl From<EnvironmentRow> for Environment {
             name: r.name,
             kind: r.kind,
             variables_count: r.variables_count,
+            git_branch: r.git_branch,
+            auto_created: r.auto_created,
+            active_deployment_id: r.active_deployment_id,
             created_at: r.created_at,
         }
     }
@@ -53,7 +59,8 @@ pub async fn insert(
 ) -> Result<Environment, sqlx::Error> {
     let row: EnvironmentRow = sqlx::query_as(
         "INSERT INTO environments (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, $4, $5) \
-         RETURNING id, project_id, name, kind, 0::bigint AS variables_count, created_at",
+         RETURNING id, project_id, name, kind, 0::bigint AS variables_count, git_branch, auto_created, \
+                   active_deployment_id, created_at",
     )
     .bind(Uuid::now_v7())
     .bind(project_id)
@@ -68,7 +75,8 @@ pub async fn insert(
 /// Production first, then previews by name; variable counts in the same query.
 pub async fn list(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Environment>, sqlx::Error> {
     let rows: Vec<EnvironmentRow> = sqlx::query_as(
-        "SELECT e.id, e.project_id, e.name, e.kind, e.created_at, \
+        "SELECT e.id, e.project_id, e.name, e.kind, e.created_at, e.git_branch, e.auto_created, \
+                e.active_deployment_id, \
                 (SELECT count(*) FROM variables v WHERE v.environment_id = e.id) AS variables_count \
          FROM environments e WHERE e.project_id = $1 \
          ORDER BY (e.kind = 'production') DESC, e.name",

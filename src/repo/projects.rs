@@ -10,6 +10,8 @@ pub struct ProjectRow {
     pub workspace_id: Uuid,
     pub name: String,
     pub slug: String,
+    #[sqlx(rename = "ref")]
+    pub project_ref: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -21,6 +23,7 @@ impl From<ProjectRow> for Project {
             workspace_id: r.workspace_id,
             name: r.name,
             slug: r.slug,
+            project_ref: r.project_ref,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -35,21 +38,23 @@ pub async fn insert(
     workspace_id: Uuid,
     name: &str,
     slug: &str,
+    project_ref: &str,
 ) -> Result<ProjectRow, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO projects (id, workspace_id, name, slug) VALUES ($1, $2, $3, $4) \
-         RETURNING id, workspace_id, name, slug, created_at, updated_at",
+        "INSERT INTO projects (id, workspace_id, name, slug, ref) VALUES ($1, $2, $3, $4, $5) \
+         RETURNING id, workspace_id, name, slug, ref, created_at, updated_at",
     )
     .bind(Uuid::now_v7())
     .bind(workspace_id)
     .bind(name)
     .bind(slug)
+    .bind(project_ref)
     .fetch_one(db)
     .await
 }
 
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ProjectRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workspace_id, name, slug, created_at, updated_at FROM projects WHERE id = $1")
+    sqlx::query_as("SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
@@ -64,7 +69,7 @@ pub async fn list(
     limit: i64,
 ) -> Result<Vec<ProjectRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workspace_id, name, slug, created_at, updated_at FROM projects \
+        "SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects \
          WHERE workspace_id = $1 AND ($2::uuid IS NULL OR id = $2) AND ($3::uuid IS NULL OR id < $3) \
          ORDER BY id DESC LIMIT $4",
     )
@@ -84,7 +89,7 @@ pub async fn rename(
 ) -> Result<Option<ProjectRow>, sqlx::Error> {
     sqlx::query_as(
         "UPDATE projects SET name = $2, slug = $3, updated_at = now() WHERE id = $1 \
-         RETURNING id, workspace_id, name, slug, created_at, updated_at",
+         RETURNING id, workspace_id, name, slug, ref, created_at, updated_at",
     )
     .bind(id)
     .bind(name)

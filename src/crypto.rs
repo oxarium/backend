@@ -66,6 +66,12 @@ pub fn new_db_ref() -> AppResult<String> {
     Ok(first + &random_string(13, b"abcdefghijklmnopqrstuvwxyz0123456789")?)
 }
 
+/// Project `ref`: 10 characters `[a-z0-9]`, starting with a letter.
+pub fn new_project_ref() -> AppResult<String> {
+    let first = random_string(1, b"abcdefghijklmnopqrstuvwxyz")?;
+    Ok(first + &random_string(9, b"abcdefghijklmnopqrstuvwxyz0123456789")?)
+}
+
 /// Temporary login name `s_<8 base32>` (Crockford alphabet, lower case).
 pub fn new_db_login() -> AppResult<String> {
     Ok(format!("s_{}", random_string(8, CROCKFORD)?))
@@ -202,6 +208,14 @@ pub enum Aad<'a> {
     },
     /// The routers' shared SCRAM mock secret (unknown users).
     ScramMock,
+    /// The variables a deployment's release took (JSON object).
+    DeploymentEnv {
+        deployment_id: Uuid,
+    },
+    /// The private key of a certificate the HTTP routers serve (PEM).
+    CertificateKey {
+        certificate_id: Uuid,
+    },
 }
 
 impl Aad<'_> {
@@ -243,6 +257,14 @@ impl Aad<'_> {
                 out.extend_from_slice(database_id.as_bytes());
             }
             Self::ScramMock => out.extend_from_slice(b"scram-mock/v1"),
+            Self::DeploymentEnv { deployment_id } => {
+                out.extend_from_slice(b"deployment-env/v1/");
+                out.extend_from_slice(deployment_id.as_bytes());
+            }
+            Self::CertificateKey { certificate_id } => {
+                out.extend_from_slice(b"certificate-key/v1/");
+                out.extend_from_slice(certificate_id.as_bytes());
+            }
         }
         out
     }

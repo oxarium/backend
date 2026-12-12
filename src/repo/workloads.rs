@@ -343,7 +343,7 @@ struct SchedInstanceRow {
 pub async fn load_database_usage(conn: &mut PgConnection) -> Result<Vec<(Uuid, i64, i64)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT node_id, sum(cpu_millis)::bigint, sum(memory_bytes)::bigint FROM instances \
-         WHERE kind = 'postgres' GROUP BY node_id",
+         WHERE workload_id IS NULL GROUP BY node_id",
     )
     .fetch_all(conn)
     .await
@@ -353,7 +353,7 @@ pub async fn load_sched_instances(conn: &mut PgConnection) -> Result<Vec<SchedIn
     let rows: Vec<SchedInstanceRow> = sqlx::query_as(
         "SELECT id, workload_id, node_id, generation, cpu_millis, memory_bytes, state, state_generation, \
                 replaced_by, retiring_since \
-         FROM instances WHERE kind = 'container' ORDER BY id",
+         FROM instances WHERE kind = 'container' AND workload_id IS NOT NULL ORDER BY id",
     )
     .fetch_all(conn)
     .await?;

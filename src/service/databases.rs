@@ -235,6 +235,7 @@ async fn hold(state: &AppState, audit: &AuditCtx, h: Hold<'_>) -> AppResult<Appr
                 params: h.params,
                 fingerprint: h.fingerprint,
             }),
+            compute: None,
         },
     )
     .await?;

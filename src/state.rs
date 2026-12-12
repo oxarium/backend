@@ -83,6 +83,7 @@ pub struct AppInner {
     pub setup: SetupGate,
     pub fleet: Fleet,
     pub databases: crate::db::Databases,
+    pub compute: crate::compute::Compute,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -128,6 +129,7 @@ impl AppState {
                 .with_retryable_writes(),
             fleet,
             databases,
+            compute: crate::compute::Compute::default(),
         })))
     }
 }

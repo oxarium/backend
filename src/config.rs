@@ -152,6 +152,68 @@ impl fmt::Display for AgentHost {
     }
 }
 
+/// How app instances are sandboxed by default (`COMPUTE_SANDBOX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sandbox {
+    Gvisor,
+    Runc,
+}
+
+impl Sandbox {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sandbox::Gvisor => "gvisor",
+            Sandbox::Runc => "runc",
+        }
+    }
+}
+
+/// Default and largest size of a service on one tier (compute.md "Tiers and sizing").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppTier {
+    pub cpu_millis: i32,
+    pub memory_bytes: i64,
+    pub max_cpu_millis: i32,
+    pub max_memory_bytes: i64,
+    /// `None` = never sleeps.
+    pub sleep_after_s: Option<i32>,
+    pub max_replicas: i32,
+}
+
+/// Compute (iteration 4). Enabled once `APPS_DOMAIN` and `HTTP_ROUTER_IMAGE`
+/// are set; otherwise its endpoints answer `409 compute_not_ready`.
+#[derive(Clone, Debug)]
+pub struct ComputeConfig {
+    /// Default hostnames are `<service>-<project ref>.<apps_domain>`.
+    pub apps_domain: Option<String>,
+    pub http_router_image: Option<String>,
+    pub http_router_replicas: u32,
+    /// Operator-supplied certificate for `*.<apps_domain>` (PEM files, read at start).
+    pub tls_cert_file: Option<String>,
+    pub tls_key_file: Option<String>,
+    pub sandbox: Sandbox,
+    pub free: AppTier,
+    pub paid: AppTier,
+    /// Size of a static service on any tier.
+    pub static_cpu_millis: i32,
+    pub static_memory_bytes: i64,
+    /// Builds may run on a `system` node (builds are a later slice).
+    pub build_on_system_node: bool,
+}
+
+impl ComputeConfig {
+    pub fn enabled(&self) -> bool {
+        self.apps_domain.is_some() && self.http_router_image.is_some()
+    }
+
+    pub fn tier(&self, tier: crate::domain::ServiceTier) -> &AppTier {
+        match tier {
+            crate::domain::ServiceTier::Free => &self.free,
+            crate::domain::ServiceTier::Paid => &self.paid,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// Runtime connection (DML only in production, see `MIGRATION_DATABASE_URL`).
@@ -182,6 +244,7 @@ pub struct Config {
     pub require_mfa: bool,
     pub fleet: FleetConfig,
     pub databases: DatabaseConfig,
+    pub compute: ComputeConfig,
 }
 
 impl fmt::Debug for Config {
@@ -209,6 +272,7 @@ impl fmt::Debug for Config {
             .field("require_mfa", &self.require_mfa)
             .field("fleet", &self.fleet)
             .field("databases", &self.databases)
+            .field("compute", &self.compute)
             .finish()
     }
 }
@@ -380,6 +444,7 @@ impl Config {
 
         let fleet = parse_fleet(&get, bind_addr, &mut errors);
         let databases = parse_databases(&get, &mut errors);
+        let compute = parse_compute(&get, &mut errors);
 
         if !errors.is_empty() {
             return Err(ConfigError(errors));
@@ -408,6 +473,7 @@ impl Config {
             require_mfa,
             fleet,
             databases,
+            compute,
         })
     }
 
@@ -638,6 +704,116 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
 }
 
 /// Host of `https://host[:port]` (no path, query, credentials).
+/// A DNS name of at least two labels (`apps.example.com`), lower case.
+fn is_domain_name(name: &str) -> bool {
+    name.len() <= 190
+        && name.split('.').count() >= 2
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> ComputeConfig {
+    let text = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let apps_domain = match text("APPS_DOMAIN").map(|d| d.to_ascii_lowercase()) {
+        Some(domain) if is_domain_name(&domain) => Some(domain),
+        Some(_) => {
+            errors.push("APPS_DOMAIN must be a DNS name such as apps.example.com".into());
+            None
+        }
+        None => None,
+    };
+    let http_router_image = match text("HTTP_ROUTER_IMAGE") {
+        Some(image) if is_image_ref(&image) => Some(image),
+        Some(_) => {
+            errors.push("HTTP_ROUTER_IMAGE must be an image reference (registry/name:tag[@sha256:...])".into());
+            None
+        }
+        None => None,
+    };
+    let http_router_replicas = parse_num(get("HTTP_ROUTER_REPLICAS"), 1, 0..=100, "HTTP_ROUTER_REPLICAS", errors);
+    let tls_cert_file = text("APPS_TLS_CERT_FILE");
+    let tls_key_file = text("APPS_TLS_KEY_FILE");
+    if tls_cert_file.is_some() != tls_key_file.is_some() {
+        errors.push("APPS_TLS_CERT_FILE and APPS_TLS_KEY_FILE must be set together".into());
+    }
+    if tls_cert_file.is_some() && apps_domain.is_none() {
+        errors.push("APPS_TLS_CERT_FILE needs APPS_DOMAIN".into());
+    }
+    let sandbox = match text("COMPUTE_SANDBOX").as_deref() {
+        None | Some("gvisor") => Sandbox::Gvisor,
+        Some("runc") => Sandbox::Runc,
+        Some(_) => {
+            errors.push("COMPUTE_SANDBOX must be gvisor or runc".into());
+            Sandbox::Gvisor
+        }
+    };
+
+    const MIB: i64 = 1024 * 1024;
+    let mut num = |name: &str, default: i64, range: std::ops::RangeInclusive<i64>| {
+        parse_num(get(name), default, range, name, errors)
+    };
+    let free_cpu = num("APP_FREE_CPU_MILLIS", 250, 50..=4000);
+    let free_memory = num("APP_FREE_MEMORY_MB", 256, 32..=8192);
+    let paid_cpu = num("APP_PAID_CPU_MILLIS", 500, 50..=4000);
+    let paid_memory = num("APP_PAID_MEMORY_MB", 512, 32..=8192);
+    let paid_max_cpu = num("APP_PAID_MAX_CPU_MILLIS", 4000, 50..=4000);
+    let paid_max_memory = num("APP_PAID_MAX_MEMORY_MB", 8192, 32..=8192);
+    let paid_max_replicas = num("APP_PAID_MAX_REPLICAS", 10, 1..=10);
+    let static_cpu = num("APP_STATIC_CPU_MILLIS", 50, 50..=4000);
+    let static_memory = num("APP_STATIC_MEMORY_MB", 32, 32..=8192);
+    let mut sleep = |name: &str, default: Option<i32>| match get(name).as_deref().map(str::trim) {
+        None => default,
+        Some("" | "never") => None,
+        Some(raw) => match raw.parse::<i32>() {
+            Ok(v) if (60..=86_400).contains(&v) => Some(v),
+            _ => {
+                errors.push(format!("{name} must be `never` or a number between 60 and 86400"));
+                default
+            }
+        },
+    };
+    let free_sleep = sleep("APP_FREE_SLEEP_AFTER_S", Some(300));
+    let paid_sleep = sleep("APP_PAID_SLEEP_AFTER_S", None);
+    if paid_max_cpu < paid_cpu || paid_max_memory < paid_memory {
+        errors.push("APP_PAID_MAX_CPU_MILLIS / APP_PAID_MAX_MEMORY_MB must not be below the paid defaults".into());
+    }
+    let build_on_system_node = parse_bool(get("BUILD_ON_SYSTEM_NODE"), false, "BUILD_ON_SYSTEM_NODE", errors);
+    let small = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
+
+    ComputeConfig {
+        apps_domain,
+        http_router_image,
+        http_router_replicas,
+        tls_cert_file,
+        tls_key_file,
+        sandbox,
+        free: AppTier {
+            cpu_millis: small(free_cpu),
+            memory_bytes: free_memory * MIB,
+            max_cpu_millis: small(free_cpu),
+            max_memory_bytes: free_memory * MIB,
+            sleep_after_s: free_sleep,
+            max_replicas: 1,
+        },
+        paid: AppTier {
+            cpu_millis: small(paid_cpu),
+            memory_bytes: paid_memory * MIB,
+            max_cpu_millis: small(paid_max_cpu),
+            max_memory_bytes: paid_max_memory * MIB,
+            sleep_after_s: paid_sleep,
+            max_replicas: small(paid_max_replicas),
+        },
+        static_cpu_millis: small(static_cpu),
+        static_memory_bytes: static_memory * MIB,
+        build_on_system_node,
+    }
+}
+
 fn agent_url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
