@@ -480,3 +480,119 @@ async fn project_settings_and_secret_keys() {
     let audit = app.get(&format!("/v1/workspaces/{ws}/audit"), &owner.auth).await;
     assert!(!audit.text.contains(&key), "the key is never in the audit log");
 }
+
+/// A request to the auth runtime (the second listener) for `host`.
+async fn runtime_get(app: &TestApp, host: &str, path: &str) -> (StatusCode, http::HeaderMap, Value) {
+    use tower::ServiceExt;
+    let router = oxarium_backend::enduser::runtime::router(app.state.clone());
+    let req =
+        http::Request::builder().uri(path).header(http::header::HOST, host).body(axum::body::Body::empty()).unwrap();
+    let res = router.oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+    (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn thumbprint_kid(jwk: &Value) -> String {
+    let canonical = format!(
+        r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+        jwk["x"].as_str().unwrap(),
+        jwk["y"].as_str().unwrap()
+    );
+    data_encoding::HEXLOWER.encode(&oxarium_backend::crypto::sha256(canonical.as_bytes()))[..16].to_owned()
+}
+
+#[tokio::test]
+async fn signing_keys_rotate_and_the_jwks_lists_them() {
+    let app = spawn(true).await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let host = format!("biome.{AUTH_DOMAIN}");
+
+    // No such host yet (and never another workspace's or a bare domain).
+    for h in [host.as_str(), AUTH_DOMAIN, "acme.apps.example.test", "x.biome.auth.example.test"] {
+        let (status, headers, body) = runtime_get(&app, h, "/.well-known/jwks.json").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{h}");
+        assert_eq!(body["code"], "not_found");
+        assert_eq!(headers[http::header::CONTENT_SECURITY_POLICY], oxarium_backend::enduser::runtime::CSP);
+    }
+    enable(&app, &owner).await;
+    let (status, headers, body) =
+        runtime_get(&app, &format!("Biome.{AUTH_DOMAIN}:8081"), "/.well-known/jwks.json").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=600");
+    assert!(headers[http::header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
+    assert_eq!(headers[http::header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let keys = body["keys"].as_array().unwrap().clone();
+    assert_eq!(keys.len(), 1);
+    let first = &keys[0];
+    assert_eq!(
+        (first["kty"].as_str(), first["crv"].as_str(), first["alg"].as_str()),
+        (Some("EC"), Some("P-256"), Some("ES256"))
+    );
+    assert_eq!(first["use"], "sig");
+    assert!(first.get("d").is_none(), "no private member: {first}");
+    assert_eq!(first["kid"].as_str().unwrap(), thumbprint_kid(first));
+    let (_, _, again) = runtime_get(&app, &host, "/.well-known/nothing").await;
+    assert_eq!(again["code"], "not_found");
+
+    // The private half is sealed, bound to the workspace and the kid.
+    let (key_id, sealed, kid): (String, Vec<u8>, String) =
+        sqlx::query_as("SELECT private_key_id, private_sealed, kid FROM auth_signing_keys WHERE workspace_id = $1")
+            .bind(ws)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    use oxarium_backend::crypto::Aad;
+    let keyring = &app.state.keyring;
+    assert!(keyring.open(&key_id, &sealed, Aad::AuthSigningKey { workspace_id: ws, kid: &kid }).is_ok());
+    assert!(keyring.open(&key_id, &sealed, Aad::AuthSigningKey { workspace_id: Uuid::now_v7(), kid: &kid }).is_err());
+
+    // Re-enabling keeps the key; it rotates after 90 days.
+    enable(&app, &owner).await;
+    assert_eq!(oxarium_backend::enduser::keys::rotate_due(&app.state).await.unwrap(), 0);
+    sqlx::query("UPDATE auth_signing_keys SET created_at = now() - interval '91 days' WHERE workspace_id = $1")
+        .bind(ws)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(oxarium_backend::enduser::keys::rotate_due(&app.state).await.unwrap(), 1);
+    assert_eq!(oxarium_backend::enduser::keys::rotate_due(&app.state).await.unwrap(), 0, "once");
+    let (_, _, body) = runtime_get(&app, &host, "/.well-known/jwks.json").await;
+    let kids: Vec<&str> = body["keys"].as_array().unwrap().iter().map(|k| k["kid"].as_str().unwrap()).collect();
+    assert_eq!(kids.len(), 2, "{body}");
+    assert_ne!(kids[0], kid, "the new key comes first");
+    assert_eq!(kids[1], kid, "the previous key stays listed");
+    let keys = oxarium_backend::enduser::key_set(&app.state, ws).await.unwrap();
+    assert_eq!(keys.signer.kid, kids[0], "the new key signs");
+    let actions = audit_actions(&app, &owner).await;
+    assert!(actions.iter().any(|a| a == "auth.signing_key_rotated"), "{actions:?}");
+
+    // 24 h after rotation the previous key leaves the JWKS, then the table.
+    sqlx::query("UPDATE auth_signing_keys SET rotated_at = now() - interval '24 hours 1 minute' WHERE kid = $1")
+        .bind(&kid)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    app.state.enduser.forget_workspace(ws);
+    let (_, _, body) = runtime_get(&app, &host, "/.well-known/jwks.json").await;
+    assert_eq!(body["keys"].as_array().unwrap().len(), 1, "{body}");
+    sqlx::query("UPDATE auth_signing_keys SET rotated_at = now() - interval '26 hours' WHERE kid = $1")
+        .bind(&kid)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::enduser::keys::rotate_due(&app.state).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_signing_keys WHERE workspace_id = $1")
+        .bind(ws)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+
+    // A disabled workspace has no sign-in host.
+    app.put(&auth_path(ws), &owner.auth, json!({ "enabled": false })).await.ok();
+    let (status, _, _) = runtime_get(&app, &host, "/.well-known/jwks.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
