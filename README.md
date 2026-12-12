@@ -632,7 +632,10 @@ the run it starts is reported like a scheduled one and recorded as `manual`) and
 ### What the HTTP router must match
 
 The `http-router` system workload: pool `edge`, host network, `runc`, identity `http-router`,
-no environment variables of its own (the agent supplies the identity ones), 500 m / 256 MiB,
+an empty `env` (the agent supplies the identity variables of fleet-protocol.md:
+`OXARIUM_INSTANCE_ID`, `OXARIUM_NODE_ID`, `OXARIUM_CONTROL_PLANE_URL`, `OXARIUM_OVERLAY_ADDRESS`,
+`OXARIUM_ADVERTISE_ADDRESS`, `OXARIUM_IDENTITY_DIR`; everything else comes from the routes
+snapshot), 500 m / 256 MiB,
 health `GET /healthz` on loopback port 9480, host ports 443 and 80 on the advertise address,
 80 on the overlay address (allowed from the fleet's instance and overlay ranges). Its service
 certificate (`POST /agent/v1/instances/{id}/certificate`) is accepted only on
@@ -803,14 +806,14 @@ upper bounds that only guard against hangs were widened (e.g. the first desired 
 and the test apps use a 120 s request timeout (an I/O stall on a busy host made the 30 s default
 answer `503` in `auth.rs`).
 
-Results on this machine (2026-12-12, `scripts/test.sh`, host load average ~20): **83 unit +
-61 integration tests, all passing** (12 databases, 17 fleet, 5 admin/close-out, 27 from
-iteration 1; the database tests take 30 s to 7 min on this host depending on its load). With
-the disk at 60–95 % I/O pressure, three harness setups timed out on the 5 s pool acquire, and
-those tests passed on re-run; `cargo fmt --check` and `cargo
-clippy --all-targets -- -D warnings` clean; `cargo audit`: 0 vulnerabilities (1641 advisories,
-279 crates); `cargo deny check`: advisories, bans, licenses, sources ok (duplicate-version
-warnings only). Scale and load test results below.
+Results on this machine (2026-12-12, `COMPOSE_PROJECT_NAME=oxarium-betest
+OXARIUM_POSTGRES_PORT=5582 scripts/test.sh`, host load average 10–12 on 4 CPUs): **106 unit +
+74 integration tests, all passing** (13 compute in 126 s, 12 databases in 86 s, 17 fleet,
+5 admin/close-out, 27 from iteration 1; a compute test takes 6–16 s alone, more under load).
+`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; `cargo audit`:
+0 vulnerabilities (1641 advisories, 285 crates); `cargo deny check`: advisories, bans,
+licenses, sources ok. Scale and load test results below are from iteration 3; compute has
+no scale test yet.
 
 ## Container
 
