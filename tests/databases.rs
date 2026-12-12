@@ -219,6 +219,46 @@ impl Cluster {
         r.body
     }
 
+    /// What the node agent does through `postgres.system_migration`: the
+    /// system migrations run as written (superuser, one transaction each),
+    /// with this cluster's role names standing in for the per-database ones.
+    async fn platform_schema(&self, db_ref: &str) {
+        let rename = |sql: &str| {
+            sql.replace("oxarium_admin", &format!("oxr_{db_ref}_admin"))
+                .replace("oxarium_system", &format!("oxr_{db_ref}_system"))
+                .replace(" TO migration", &format!(" TO {}", pg_role(db_ref, "migration")))
+                .replace("AUTHORIZATION migration", &format!("AUTHORIZATION {}", pg_role(db_ref, "migration")))
+        };
+        let mut admin = PgConnection::connect(&self.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
+        for migration in oxarium_backend::db::migrations::MIGRATIONS.iter().filter(|m| !m.workspace_only) {
+            let sql = format!("BEGIN;\n{}\nCOMMIT;", rename(migration.sql));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
+        }
+        admin.close().await.ok();
+    }
+
+    /// Drops the databases and the per-database admin roles of `platform_schema`.
+    async fn drop_platform(&self, db_refs: &[&str]) {
+        let mut conn = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();
+        for db_ref in db_refs {
+            let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pg_database(db_ref));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(drop)).execute(&mut conn).await.ok();
+            for name in ["admin", "system"] {
+                let drop = format!("DROP ROLE IF EXISTS oxr_{db_ref}_{name}");
+                sqlx::raw_sql(sqlx::AssertSqlSafe(drop)).execute(&mut conn).await.ok();
+            }
+        }
+        conn.close().await.ok();
+    }
+
+    /// A scalar from the database itself (as superuser).
+    async fn scalar(&self, db_ref: &str, sql: &'static str) -> i64 {
+        let mut conn = PgConnection::connect(&self.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
+        let value: i64 = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        conn.close().await.ok();
+        value
+    }
+
     async fn create_db(&self, auth: &Auth, environment_id: Uuid) -> Value {
         let r = self.app.post_empty(&format!("/v1/environments/{environment_id}/database"), auth).await;
         r.assert(StatusCode::CREATED, "");
@@ -1643,6 +1683,471 @@ async fn tunnel_relays_bytes_with_origin_and_limits() {
     let first = closed.iter().find(|e| e["metadata"]["bytes_in"].as_u64().unwrap_or(0) > (1 << 20)).unwrap();
     assert_eq!(first["metadata"]["close_code"], 1008);
     assert!(first["metadata"]["bytes_out"].as_u64().unwrap() >= (1 << 20) + 4);
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== platform migrations
+
+fn files(list: &[(&str, &str)]) -> Value {
+    json!({ "files": list.iter().map(|(name, sql)| json!({ "name": name, "sql": sql })).collect::<Vec<_>>() })
+}
+
+const TABLE_COUNT: &str =
+    "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('items', 'notes', 'half')";
+
+/// `/v1/databases/{id}/migrations`: plan, apply in name order, one
+/// transaction per file, changed files refused, approvals on production.
+#[tokio::test]
+async fn standalone_migrations_plan_apply_and_approvals() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let db = c.ready_db(owner, staging).await;
+    let (id, db_ref) = (uuid_at(&db, "/id"), db["ref"].as_str().unwrap().to_owned());
+    let path = format!("/v1/databases/{id}/migrations");
+    let plan_path = format!("{path}/plan");
+
+    // Before the system migrations ran there is no `_platform` schema.
+    app.get(&path, owner).await.assert(StatusCode::CONFLICT, "database_not_ready");
+    c.platform_schema(&db_ref).await;
+    let listed = app.get(&path, owner).await;
+    listed.assert(StatusCode::OK, "");
+    assert_eq!(listed.body["data"], json!([]));
+
+    let init =
+        ("0001_init.sql", "CREATE TABLE items (id int PRIMARY KEY, name text);\nINSERT INTO items VALUES (1, 'a;b');");
+    let drop = ("0002_cleanup.sql", "-- tidy up\nALTER TABLE items DROP COLUMN name;\nDELETE FROM items;");
+    // Sent out of order: planned and applied in name order.
+    let both = files(&[drop, init]);
+    let plan = app.post(&plan_path, owner, both.clone()).await;
+    plan.assert(StatusCode::OK, "");
+    assert_eq!(plan.body["database_id"], id.to_string());
+    assert_eq!(plan.body["applied_count"], 0);
+    assert_eq!(plan.body["destructive"], true);
+    let pending = plan.body["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["name"], "0001_init.sql");
+    assert_eq!(pending[0]["destructive"], false);
+    assert_eq!(pending[0]["transactional"], true);
+    assert_eq!(pending[0]["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        pending[1]["findings"],
+        json!([
+            { "line": 2, "kind": "drop", "statement": "ALTER TABLE items DROP COLUMN name" },
+            { "line": 3, "kind": "delete_without_where", "statement": "DELETE FROM items" },
+        ])
+    );
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 0, "a plan changes nothing");
+
+    // Not production: a destructive file needs no approval.
+    let applied = app.post(&path, owner, both.clone()).await;
+    applied.assert(StatusCode::OK, "");
+    assert_eq!(applied.body["applied"], json!(["0001_init.sql", "0002_cleanup.sql"]));
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 1);
+    assert_eq!(c.scalar(&db_ref, "SELECT count(*) FROM items").await, 0);
+    let listed = app.get(&path, owner).await;
+    let rows = listed.body["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", listed.text);
+    assert_eq!(rows[0]["name"], "0001_init.sql");
+    assert_eq!(rows[0]["sha256"], pending[0]["sha256"]);
+    assert_eq!(rows[0]["deployment_id"], Value::Null);
+    assert!(rows[0]["applied_at"].is_string());
+
+    // Applied files are skipped; a second apply does nothing.
+    let again = app.post(&path, owner, both.clone()).await;
+    again.assert(StatusCode::OK, "");
+    assert_eq!(again.body["applied"], json!([]));
+    let plan = app.post(&plan_path, owner, both).await;
+    assert_eq!(plan.body["pending"], json!([]));
+    assert_eq!(plan.body["applied_count"], 2);
+    assert_eq!(plan.body["destructive"], false);
+
+    // An applied file must be unchanged.
+    let changed = files(&[("0001_init.sql", "CREATE TABLE items (id bigint);")]);
+    app.post(&plan_path, owner, changed.clone()).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "migration_changed");
+    app.post(&path, owner, changed).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "migration_changed");
+
+    // A failing file rolls back as a whole, names file and line, and
+    // leaves the files before it applied.
+    let notes = ("0003_notes.sql", "CREATE TABLE notes (id int);");
+    let bad = ("0004_half.sql", "CREATE TABLE half (id int);\n\nINSERT INTO half\n  VALUES ('not a number');");
+    let failed = app.post(&path, owner, files(&[notes, bad])).await;
+    failed.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert!(failed.body["detail"].as_str().unwrap().contains("0004_half.sql:4"), "{}", failed.text);
+    assert!(failed.body["detail"].as_str().unwrap().contains("22P02"), "{}", failed.text);
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 2, "notes stays, half was rolled back");
+    let names: Vec<Value> =
+        app.get(&path, owner).await.body["data"].as_array().unwrap().iter().map(|m| m["name"].clone()).collect();
+    assert_eq!(names, ["0001_init.sql", "0002_cleanup.sql", "0003_notes.sql"]);
+
+    // A file can opt out of the transaction (CREATE INDEX CONCURRENTLY
+    // fails inside one).
+    let concurrently = "CREATE INDEX CONCURRENTLY notes_id ON notes (id);";
+    let inside = files(&[("0005_index.sql", concurrently)]);
+    app.post(&path, owner, inside).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    let outside = format!("-- oxarium: no-transaction\n{concurrently}");
+    let plan = app.post(&plan_path, owner, files(&[("0005_index.sql", &outside)])).await;
+    assert_eq!(plan.body["pending"][0]["transactional"], false);
+    let done = app.post(&path, owner, files(&[("0005_index.sql", &outside)])).await;
+    done.assert(StatusCode::OK, "");
+    assert_eq!(c.scalar(&db_ref, "SELECT count(*) FROM pg_indexes WHERE indexname = 'notes_id'").await, 1);
+
+    // Request limits.
+    for body in [
+        json!({}),
+        files(&[("../evil.sql", "SELECT 1")]),
+        files(&[("a.sql", "SELECT 1"), ("a.sql", "SELECT 2")]),
+        files(&[("no-suffix", "SELECT 1")]),
+    ] {
+        app.post(&plan_path, owner, body.clone()).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        app.post(&path, owner, body).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+
+    // Roles: viewers read the list; planning and applying need developer.
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await;
+    app.get(&path, &viewer.auth).await.assert(StatusCode::OK, "");
+    let one = files(&[("0006_more.sql", "CREATE TABLE more (id int);")]);
+    app.post(&plan_path, &viewer.auth, one.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&path, &viewer.auth, one.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&path, &developer.auth, one.clone()).await.assert(StatusCode::OK, "");
+    let (_, read_token) = app.create_token(owner, ws, &["databases:read"], None).await;
+    app.post(&plan_path, &read_token, one.clone()).await.assert(StatusCode::OK, "");
+    app.post(&path, &read_token, one.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let stranger = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await;
+        r.assert(StatusCode::CREATED, "");
+        app.add_member(owner, r.id_at("/id"), "stranger@example.com", "owner").await.auth
+    };
+    app.get(&path, &stranger).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.post(&path, &stranger, one.clone()).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Production: developers may not; a token is held; a destructive file
+    // is held even for the owner; the approved retry applies it once.
+    let prod_db = c.ready_db(owner, prod).await;
+    let (prod_id, prod_ref) = (uuid_at(&prod_db, "/id"), prod_db["ref"].as_str().unwrap().to_owned());
+    c.platform_schema(&prod_ref).await;
+    let prod_path = format!("/v1/databases/{prod_id}/migrations");
+    app.post(&prod_path, &developer.auth, one.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&prod_path, owner, files(&[init])).await.assert(StatusCode::OK, "");
+    let (_, token) = app.create_token(owner, ws, &["databases:read", "databases:write"], None).await;
+    let retry = |auth: Auth, body: Value, approval: Uuid| {
+        let mut req = common::build(http::Method::POST, &prod_path, &auth, Some(body));
+        req.headers_mut().insert("x-approval-id", approval.to_string().parse().unwrap());
+        app.send(req)
+    };
+    let held = app.post(&prod_path, &token, files(&[init, notes])).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "database.migration");
+    assert!(held.body["resource"]["detail"].as_str().unwrap().contains("0003_notes.sql"), "{}", held.text);
+    assert!(!held.text.contains("CREATE TABLE"), "the SQL is not part of the approval: {}", held.text);
+    let approval = uuid_at(&held.body, "/id");
+    retry(token.clone(), files(&[init, notes]), approval).await.assert(StatusCode::CONFLICT, "approval_invalid");
+    app.post_empty(&format!("/v1/approvals/{approval}/approve"), owner).await.assert(StatusCode::OK, "");
+    assert_eq!(c.scalar(&prod_ref, TABLE_COUNT).await, 1, "approving runs nothing");
+    // Other files than the approved ones: refused.
+    retry(token.clone(), files(&[init, notes, drop]), approval).await.assert(StatusCode::CONFLICT, "approval_invalid");
+    let done = retry(token.clone(), files(&[init, notes]), approval).await;
+    done.assert(StatusCode::OK, "");
+    assert_eq!(done.body["applied"], json!(["0003_notes.sql"]));
+    retry(token.clone(), files(&[init, notes]), approval).await.assert(StatusCode::CONFLICT, "approval_invalid");
+
+    let held = app.post(&prod_path, owner, files(&[drop])).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert!(held.body["resource"]["detail"].as_str().unwrap().contains("0002_cleanup.sql (destructive)"));
+    let approval = uuid_at(&held.body, "/id");
+    app.post_empty(&format!("/v1/approvals/{approval}/approve"), owner).await.assert(StatusCode::OK, "");
+    let done = retry(owner.clone(), files(&[drop]), approval).await;
+    done.assert(StatusCode::OK, "");
+    assert_eq!(done.body["applied"], json!(["0002_cleanup.sql"]));
+
+    let audited = c.audit_actions("database.migrations_applied").await;
+    assert!(audited.iter().any(|e| e["metadata"]["applied"] == json!(["0002_cleanup.sql"])), "{audited:?}");
+    assert!(audited.iter().any(|e| e["metadata"]["error"] == "0004_half.sql:4: SQLSTATE 22P02"), "{audited:?}");
+    let text = serde_json::to_string(&audited).unwrap();
+    assert!(!text.contains("not a number"), "statement text is not audited: {text}");
+    c.drop_platform(&[&db_ref, &prod_ref]).await;
+    c.drop_test_databases().await;
+}
+
+const APPS_DOMAIN: &str = "apps.example.test";
+
+fn image(name: &str, n: u8) -> String {
+    format!("registry.example/acme/{name}@sha256:{}", format!("{n:02x}").repeat(32))
+}
+
+/// A simulated compute node next to the database cluster.
+struct Apps<'a> {
+    c: &'a Cluster,
+    node: SimAgent,
+}
+
+impl Apps<'_> {
+    /// The node reports what it was asked to run. A release command (a
+    /// one-off instance) ends with `exit`, or keeps running when `None`.
+    async fn run(&self, exit: Option<i64>) -> Value {
+        let desired = self.node.desired(0, 0).await.body;
+        let reports: Vec<Value> = desired["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|inst| {
+                let mut report = json!({
+                    "id": inst["id"], "generation": inst["generation"], "state": "running", "restarts": 0,
+                    "healthy": true, "started_at": "2026-01-01T00:00:00Z", "address": "10.96.3.7",
+                    "app": { "connections": 0 },
+                });
+                if inst["spec"]["restart"] == "never" {
+                    report["healthy"] = Value::Null;
+                    if let Some(code) = exit {
+                        report["state"] = json!("stopped");
+                        report["app"] = json!({ "exit_code": code, "last_exit": if code == 0 { Value::Null } else { json!("error") } });
+                    }
+                } else if inst["desired_state"] == "stopped" {
+                    report["state"] = json!("stopped");
+                }
+                report
+            })
+            .collect();
+        self.node
+            .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
+            .await
+            .assert(200, "");
+        desired
+    }
+
+    fn one_offs(desired: &Value) -> Vec<Value> {
+        desired["instances"].as_array().unwrap().iter().filter(|i| i["spec"]["restart"] == "never").cloned().collect()
+    }
+
+    async fn deployment(&self, id: Uuid) -> Value {
+        let r = self.c.app.get(&format!("/v1/deployments/{id}"), &self.c.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    /// Controller passes (jobs run in the background) until `done` holds.
+    async fn until(&self, id: Uuid, exit: Option<i64>, done: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            oxarium_backend::compute::controller::run_pass(&self.c.app.state).await.unwrap();
+            let d = self.deployment(id).await;
+            if done(&d) {
+                return d;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "deployment stuck: {d}");
+            self.run(exit).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn finish(&self, id: Uuid, exit: Option<i64>) -> Value {
+        self.until(id, exit, |d| {
+            matches!(
+                d["status"].as_str().unwrap(),
+                "ready" | "failed" | "canceled" | "superseded" | "awaiting_approval"
+            )
+        })
+        .await
+    }
+
+    async fn deploy(&self, auth: &Auth, env: Uuid, n: u8, config: &str, migrations: &[(&str, &str)]) -> Uuid {
+        let source = json!({
+            "type": "images", "images": { "web": image("web", n) }, "config": config,
+            "migrations": files(migrations)["files"],
+        });
+        let r =
+            self.c.app.post(&format!("/v1/environments/{env}/deployments"), auth, json!({ "source": source })).await;
+        r.assert(StatusCode::CREATED, "");
+        assert_eq!(r.body["migrations"], Value::Null, "not planned yet");
+        uuid_at(&r.body, "/id")
+    }
+
+    async fn web_image(&self, env: Uuid) -> Value {
+        let r = self.c.app.get(&format!("/v1/environments/{env}/services"), &self.c.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"][0]["image"].clone()
+    }
+}
+
+/// Migrations and the release command run as part of a release: planned
+/// first, destructive ones held on production, applied before the switch;
+/// whatever fails leaves the previous deployment serving.
+#[tokio::test]
+async fn deployments_plan_and_run_migrations_and_the_release_command() {
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), APPS_DOMAIN.to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
+        env.insert("RELEASE_COMMAND_TIMEOUT_S".to_owned(), "4".to_owned());
+        env.insert("COMPUTE_DRAIN_S".to_owned(), "0".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    oxarium_backend::compute::startup(&app.state).await.unwrap();
+    let apps = Apps { c: &c, node: c.node("compute", "compute-1").await };
+    let (_, prod) = app.create_project(owner, ws, "shop").await;
+    let db = c.ready_db(owner, prod).await;
+    let (db_id, db_ref) = (uuid_at(&db, "/id"), db["ref"].as_str().unwrap().to_owned());
+    c.platform_schema(&db_ref).await;
+
+    const PLAIN: &str = "[services.web]\nkind = \"web\"\n\n[database]\nmigrations = \"db/migrations\"\n";
+    const WITH_RELEASE: &str = "[services.web]\nkind = \"web\"\n\n[release]\ncommand = \"node migrate.js\"\n";
+    let init = ("0001_init.sql", "CREATE TABLE items (id int PRIMARY KEY, name text);");
+    let notes = ("0002_notes.sql", "CREATE TABLE notes (id int);");
+
+    // 1. Planned, applied, then the release command, then the release.
+    let d1 = apps.deploy(owner, prod, 1, WITH_RELEASE, &[init]).await;
+    let running = apps.until(d1, None, |d| d["release_command"]["state"] == "running").await;
+    assert_eq!(running["status"], "migrating");
+    assert_eq!(running["migrations"]["database_id"], db_id.to_string());
+    assert_eq!(running["migrations"]["destructive"], false);
+    assert_eq!(running["migrations"]["pending"][0]["name"], "0001_init.sql");
+    assert_eq!(
+        running["release_command"],
+        json!({ "command": "node migrate.js", "service_name": "web", "state": "running" })
+    );
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 1, "migrations run before the release command");
+    let desired = apps.node.desired(0, 0).await.body;
+    let one_offs = Apps::one_offs(&desired);
+    assert_eq!(one_offs.len(), 1, "{desired}");
+    let spec = &one_offs[0]["spec"];
+    assert_eq!(spec["image"], image("web", 1));
+    assert_eq!(spec["command"], json!(["/bin/sh", "-c", "node migrate.js"]));
+    assert_eq!(spec["ports"], json!([]));
+    assert_eq!(spec["health"], Value::Null);
+    assert_eq!(spec["sleep_after_s"], Value::Null);
+    assert!(spec["secret_env"]["DATABASE_MIGRATION_URL"].is_string(), "the environment's variables: {spec}");
+    assert_eq!(desired["instances"].as_array().unwrap().len(), 1, "nothing of the release is placed yet");
+    let d = apps.finish(d1, Some(0)).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(d["release_command"]["state"], "succeeded");
+    assert_eq!(apps.web_image(prod).await, image("web", 1));
+    assert!(Apps::one_offs(&apps.run(None).await).is_empty(), "the one-off instance is removed");
+    let listed = app.get(&format!("/v1/databases/{db_id}/migrations"), owner).await;
+    assert_eq!(listed.body["data"][0]["name"], "0001_init.sql");
+    assert_eq!(listed.body["data"][0]["deployment_id"], d1.to_string());
+    let audited = c.audit_actions("deployment.migrations_applied").await;
+    assert_eq!(audited[0]["metadata"]["applied"], json!(["0001_init.sql"]));
+    assert_eq!(audited[0]["actor"]["type"], "system");
+
+    // 2. A destructive migration on production waits for an admin, also
+    // when a human deploys; nothing runs before the approval.
+    let drop = ("0003_drop.sql", "ALTER TABLE items DROP COLUMN name;");
+    let d2 = apps.deploy(owner, prod, 2, PLAIN, &[init, notes, drop]).await;
+    let held = apps.finish(d2, None).await;
+    assert_eq!(held["status"], "awaiting_approval", "{held}");
+    assert_eq!(held["migrations"]["applied_count"], 1);
+    assert_eq!(held["migrations"]["destructive"], true);
+    assert_eq!(held["migrations"]["pending"][1]["findings"][0]["kind"], "drop");
+    assert_eq!(held["release_command"], Value::Null);
+    let approval = app.get(&format!("/v1/approvals/{}", uuid_at(&held, "/approval_id")), owner).await;
+    approval.assert(StatusCode::OK, "");
+    let detail = approval.body["resource"]["detail"].as_str().unwrap();
+    assert!(detail.contains("0002_notes.sql, 0003_drop.sql (destructive)"), "{detail}");
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 1, "nothing ran");
+    assert_eq!(apps.web_image(prod).await, image("web", 1));
+    // An admin may approve their own.
+    app.post_empty(&format!("/v1/approvals/{}/approve", uuid_at(&held, "/approval_id")), owner)
+        .await
+        .assert(StatusCode::OK, "");
+    let d = apps.finish(d2, None).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 2);
+    assert_eq!(
+        c.scalar(&db_ref, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'items'").await,
+        1
+    );
+
+    // 3. A failing migration fails the deployment with file, line and
+    // SQLSTATE; earlier files stay applied; the old version keeps serving.
+    let more = ("0004_more.sql", "CREATE TABLE half (id int);");
+    let bad = ("0005_bad.sql", "CREATE TABLE never (id int);\nSELECT * FROM missing_table;");
+    let d3 = apps.deploy(owner, prod, 3, PLAIN, &[init, notes, drop, more, bad]).await;
+    let d = apps.finish(d3, None).await;
+    assert_eq!(d["status"], "failed", "{d}");
+    assert_eq!(d["status_message"], "migration_failed");
+    let detail = d["status_detail"].as_str().unwrap();
+    assert!(detail.contains("0005_bad.sql:2") && detail.contains("42P01"), "{detail}");
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 3, "0004 applied, 0005 rolled back");
+    assert_eq!(c.scalar(&db_ref, "SELECT count(*) FROM pg_tables WHERE tablename = 'never'").await, 0);
+    assert_eq!(apps.web_image(prod).await, image("web", 2));
+    let desired = apps.run(None).await;
+    assert!(desired["instances"].as_array().unwrap().iter().all(|i| i["spec"]["image"] == image("web", 2)));
+
+    // 4. A changed file is refused at the plan.
+    let changed = ("0001_init.sql", "CREATE TABLE items (id bigint);");
+    let d4 = apps.deploy(owner, prod, 4, PLAIN, &[changed]).await;
+    let d = apps.finish(d4, None).await;
+    assert_eq!(
+        (d["status"].as_str(), d["status_message"].as_str()),
+        (Some("failed"), Some("migration_changed")),
+        "{d}"
+    );
+    assert!(d["status_detail"].as_str().unwrap().contains("0001_init.sql"));
+
+    // 5. A release command that fails, and one that never ends.
+    let d5 = apps.deploy(owner, prod, 5, WITH_RELEASE, &[init, notes, drop, more]).await;
+    let d = apps.finish(d5, Some(3)).await;
+    assert_eq!(
+        (d["status"].as_str(), d["status_message"].as_str()),
+        (Some("failed"), Some("release_command_failed")),
+        "{d}"
+    );
+    assert_eq!(d["status_detail"], "the release command exited with code 3");
+    assert_eq!(d["release_command"]["state"], "failed");
+    assert_eq!(d["migrations"]["pending"], json!([]));
+    assert_eq!(apps.web_image(prod).await, image("web", 2));
+    assert!(Apps::one_offs(&apps.run(None).await).is_empty());
+    let d6 = apps.deploy(owner, prod, 6, WITH_RELEASE, &[]).await;
+    apps.until(d6, None, |d| d["release_command"]["state"] == "running").await;
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    let d = apps.finish(d6, None).await;
+    assert_eq!(d["status_message"], "release_command_failed", "{d}");
+    assert!(d["status_detail"].as_str().unwrap().contains("did not finish within 4 s"), "{d}");
+    assert_eq!(apps.web_image(prod).await, image("web", 2));
+
+    // 6. A rollback runs no migration and no release command, and says
+    // when the schema is newer than the code it brings back.
+    let rolled = app.post(&format!("/v1/environments/{prod}/rollback"), owner, json!({ "deployment_id": d1 })).await;
+    rolled.assert(StatusCode::CREATED, "");
+    assert_eq!(rolled.body["schema_newer"], true);
+    assert_eq!(rolled.body["release_command"], Value::Null);
+    let d = apps.finish(uuid_at(&rolled.body, "/id"), None).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(d["migrations"]["pending"], json!([]));
+    assert_eq!(apps.web_image(prod).await, image("web", 1));
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 3, "a rollback never undoes a migration");
+
+    // A token on production is held as before, now with the plan.
+    let (_, token) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let extra = ("0006_extra.sql", "CREATE TABLE extra (id int);");
+    let d7 = apps.deploy(&token, prod, 7, PLAIN, &[init, notes, drop, more, extra]).await;
+    let held = apps.finish(d7, None).await;
+    assert_eq!(held["status"], "awaiting_approval");
+    let approval = app.get(&format!("/v1/approvals/{}", uuid_at(&held, "/approval_id")), owner).await;
+    assert!(approval.body["resource"]["detail"].as_str().unwrap().contains("migrations: 0006_extra.sql"));
+    app.post(&format!("/v1/approvals/{}/reject", uuid_at(&held, "/approval_id")), owner, json!({}))
+        .await
+        .assert(StatusCode::OK, "");
+    let d = apps.finish(d7, None).await;
+    assert_eq!(d["status_message"], "approval_rejected");
+    assert_eq!(c.scalar(&db_ref, "SELECT count(*) FROM pg_tables WHERE tablename = 'extra'").await, 0);
+
+    // A release command must name a service the deployment releases.
+    let source = json!({
+        "type": "images", "images": { "web": image("web", 8) },
+        "config": "[services.web]\nkind = \"web\"\n[services.api]\nkind = \"api\"\n[release]\ncommand = \"x\"\nservice = \"api\"\n",
+    });
+    let r = app.post(&format!("/v1/environments/{prod}/deployments"), owner, json!({ "source": source })).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["status_message"], "config_invalid");
+    assert!(r.body["status_detail"].as_str().unwrap().contains("release.service"));
+    c.drop_platform(&[&db_ref]).await;
     c.drop_test_databases().await;
 }
 

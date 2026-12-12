@@ -6,6 +6,7 @@
 pub mod config;
 pub mod controller;
 pub mod hostnames;
+pub mod jobs;
 pub mod model;
 pub mod release;
 pub mod routes;
@@ -37,6 +38,8 @@ pub struct Compute {
     /// node that changed has its environments looked at.
     pub nodes:
         std::sync::Mutex<std::collections::HashMap<Uuid, (crate::domain::NodeStatus, crate::domain::NodeHealth)>>,
+    /// Deployments with a job ([`jobs`]) running in this process.
+    pub jobs: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 /// The built-in HTTP router workload's name and service identity.

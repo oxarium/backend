@@ -18,13 +18,14 @@ use crate::crypto::{Aad, new_db_login, new_db_ref, random_array, sha256};
 use crate::db::console::{self, QueryResult};
 use crate::db::controller::{self, Effects};
 use crate::db::model::{
-    AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, BackupList, CreateDbSessionRequest,
-    Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant, MoveDatabaseRequest, PutAccessRequest,
-    QueryRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, present,
-    present_admin, restore_window,
+    AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, AppliedMigration, BackupList,
+    CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
+    MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest, RestoreRequest,
+    RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, present, present_admin, restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
 use crate::db::spec;
+use crate::db::user_migrations::{self, MigrationPlan};
 use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
 use crate::error::{AppError, AppResult, ErrorCode, check_violation, unique_violation};
 use crate::models::Approval;
@@ -1005,6 +1006,119 @@ pub async fn query(
         audit_db(&mut conn, &audit, &row, "database.query", meta).await?;
     }
     Ok(Outcome::Applied(result?))
+}
+
+// ------------------------------------------------------------------ migrations
+
+/// `GET /v1/databases/{id}/migrations`: what `_platform.migrations` records,
+/// with the deployment that applied each file (when one did).
+pub async fn migrations_list(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Vec<AppliedMigration>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    ensure_serving(&row)?;
+    let applied = user_migrations::applied(state, &row.db_ref).await?;
+    let by: std::collections::HashMap<String, Option<Uuid>> =
+        repo::migrations::applied_by(&state.db, row.id).await?.into_iter().collect();
+    Ok(applied
+        .into_iter()
+        .map(|a| AppliedMigration {
+            deployment_id: by.get(&a.name).copied().flatten(),
+            name: a.name,
+            sha256: a.sha256,
+            applied_at: a.applied_at,
+        })
+        .collect())
+}
+
+fn migration_files(req: MigrationFilesRequest) -> AppResult<Vec<user_migrations::File>> {
+    let Some(files) = req.files else { return Err(AppError::field("files", "required")) };
+    let raw: Vec<(Option<String>, Option<String>)> = files.into_iter().map(|f| (f.name, f.sql)).collect();
+    let mut errors = Vec::new();
+    let files = user_migrations::validate(&raw, "files", &mut errors);
+    if errors.is_empty() { Ok(files) } else { Err(AppError::validation(errors)) }
+}
+
+/// `POST /v1/databases/{id}/migrations/plan`: changes nothing.
+pub async fn migrations_plan(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: MigrationFilesRequest,
+) -> AppResult<MigrationPlan> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Connect)?;
+    let files = migration_files(req)?;
+    ensure_serving(&row)?;
+    let applied = user_migrations::applied(state, &row.db_ref).await?;
+    user_migrations::plan(row.id, &files, &applied).map_err(user_migrations::Changed::into_error)
+}
+
+/// `POST /v1/databases/{id}/migrations`: applies the pending files. On
+/// production a token is always held for approval, and so is anyone whose
+/// files are destructive; the request is then repeated with `X-Approval-Id`.
+pub async fn migrations_apply(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    approval_id: Option<Uuid>,
+    req: MigrationFilesRequest,
+) -> AppResult<Outcome<MigrationResult>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    let files = migration_files(req)?;
+    ensure_serving(&row)?;
+    let audit = AuditCtx::from_caller(caller);
+    let applied = user_migrations::applied(state, &row.db_ref).await?;
+    let plan = user_migrations::plan(row.id, &files, &applied).map_err(user_migrations::Changed::into_error)?;
+    if gate == Gate::Approval || (plan.destructive && row.is_production()) {
+        let mut parts: Vec<Vec<u8>> = vec![b"database.migration".to_vec()];
+        for file in &files {
+            parts.push(file.name.as_bytes().to_vec());
+            parts.push(file.sha256().into_bytes());
+        }
+        let borrowed: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let print = fingerprint(&borrowed);
+        match approval_id {
+            Some(id) => consume(state, caller, id, ApprovalAction::DatabaseMigration, row.id, &print).await?,
+            None => {
+                let names: Vec<String> = plan
+                    .pending
+                    .iter()
+                    .map(|p| if p.destructive { format!("{} (destructive)", p.name) } else { p.name.clone() })
+                    .collect();
+                let detail = if names.is_empty() {
+                    "No pending migrations".to_owned()
+                } else {
+                    format!("Apply {} migration(s): {}", names.len(), names.join(", "))
+                };
+                let mut h = hold_for(&row, ApprovalAction::DatabaseMigration, detail, json!({}))?;
+                h.fingerprint = Some(print);
+                return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+            }
+        }
+    }
+    // Detached: a client that goes away does not leave a file half-decided
+    // (each file is one transaction either way).
+    let task = {
+        let (state, db_ref, id) = (state.clone(), row.db_ref.clone(), row.id);
+        tokio::spawn(async move { user_migrations::apply(&state, &db_ref, id, &files).await })
+    };
+    let outcome = task.await.map_err(AppError::internal)?;
+    repo::migrations::record_applied(&state.db, row.id, &outcome.applied, None).await?;
+    if !outcome.applied.is_empty() || outcome.failure.is_some() {
+        let meta = json!({
+            "applied": outcome.applied,
+            "succeeded": outcome.failure.is_none(),
+            "error": outcome.failure.as_ref().map(user_migrations::Failure::audit_detail),
+            "approval_id": approval_id,
+        });
+        let mut conn = state.db.acquire().await?;
+        audit_db(&mut conn, &audit, &row, "database.migrations_applied", meta).await?;
+    }
+    match outcome.failure {
+        Some(failure) => Err(failure.into_error()),
+        None => Ok(Outcome::Applied(MigrationResult { applied: outcome.applied })),
+    }
 }
 
 // ------------------------------------------------------------------ sessions

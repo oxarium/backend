@@ -260,6 +260,7 @@ text_enum!(
         DatabaseExtensionRemove => "database.extension_remove",
         DatabaseSession => "database.session",
         DatabaseQuery => "database.query",
+        DatabaseMigration => "database.migration",
         DeploymentRelease => "deployment.release",
         ServiceUpdate => "service.update",
         ServiceRemove => "service.remove",
@@ -270,7 +271,10 @@ text_enum!(
 impl ApprovalAction {
     /// Approving these runs nothing: the requester retries with `X-Approval-Id`.
     pub fn is_retry_gated(self) -> bool {
-        matches!(self, ApprovalAction::DatabaseSession | ApprovalAction::DatabaseQuery)
+        matches!(
+            self,
+            ApprovalAction::DatabaseSession | ApprovalAction::DatabaseQuery | ApprovalAction::DatabaseMigration
+        )
     }
 }
 

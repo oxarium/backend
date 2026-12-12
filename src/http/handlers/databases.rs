@@ -186,6 +186,36 @@ pub async fn query(
     Ok(held(service::query(&state, &caller, path_id(&database_id)?, approval, req).await?, StatusCode::OK))
 }
 
+pub async fn list_migrations(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: service::migrations_list(&state, &caller, path_id(&database_id)?).await? }))
+}
+
+pub async fn plan_migrations(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+    ApiJson(req): ApiJson<crate::db::model::MigrationFilesRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::migrations_plan(&state, &caller, path_id(&database_id)?, req).await?))
+}
+
+/// `200` with the applied names, `202` with an approval when held.
+pub async fn apply_migrations(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    approval: Option<ApprovalId>,
+    Path(database_id): Path<String>,
+    ApiJson(req): ApiJson<crate::db::model::MigrationFilesRequest>,
+) -> AppResult<Response> {
+    let approval = approval.map(|a| a.0);
+    let outcome = service::migrations_apply(&state, &caller, path_id(&database_id)?, approval, req).await?;
+    Ok(held(outcome, StatusCode::OK))
+}
+
 pub async fn list_sessions(
     State(state): State<AppState>,
     Auth(caller): Auth,

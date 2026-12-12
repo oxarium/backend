@@ -202,6 +202,9 @@ pub struct ComputeConfig {
     /// Old instances keep their in-flight requests this long after a route
     /// switch (`COMPUTE_DRAIN_S`; the contract's 30 s).
     pub drain: Duration,
+    /// Time limit of a release command (`RELEASE_COMMAND_TIMEOUT_S`; the
+    /// contract's 15 min).
+    pub release_command_timeout: Duration,
 }
 
 impl ComputeConfig {
@@ -788,6 +791,8 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     let build_on_system_node = parse_bool(get("BUILD_ON_SYSTEM_NODE"), false, "BUILD_ON_SYSTEM_NODE", errors);
     let small = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
     let drain_s: u64 = parse_num(get("COMPUTE_DRAIN_S"), 30, 0..=300, "COMPUTE_DRAIN_S", errors);
+    let release_timeout_s: u64 =
+        parse_num(get("RELEASE_COMMAND_TIMEOUT_S"), 900, 1..=3600, "RELEASE_COMMAND_TIMEOUT_S", errors);
 
     ComputeConfig {
         apps_domain,
@@ -816,6 +821,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         static_memory_bytes: static_memory * MIB,
         build_on_system_node,
         drain: Duration::from_secs(drain_s),
+        release_command_timeout: Duration::from_secs(release_timeout_s),
     }
 }
 

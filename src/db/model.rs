@@ -292,6 +292,26 @@ pub struct QueryRequest {
     pub timeout_ms: Option<i64>,
 }
 
+#[derive(Default, Deserialize)]
+pub struct MigrationFilesRequest {
+    pub files: Option<Vec<crate::compute::model::MigrationFileInput>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MigrationResult {
+    /// Names applied by this request, in order.
+    pub applied: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppliedMigration {
+    pub name: String,
+    pub sha256: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub applied_at: OffsetDateTime,
+    pub deployment_id: Option<Uuid>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateDbSessionRequest {
     pub role: Option<String>,

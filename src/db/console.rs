@@ -45,7 +45,7 @@ pub struct QueryRequest<'a> {
     pub timeout_ms: u32,
 }
 
-fn map_error(err: PgError) -> AppError {
+pub(crate) fn map_error(err: PgError) -> AppError {
     match err {
         PgError::Server(e) => {
             let mut message = e.message;
@@ -92,7 +92,7 @@ fn row_count(result: &StatementResult) -> i64 {
     result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-async fn open(
+pub(crate) async fn open(
     state: &AppState,
     db_ref: &str,
     role: &str,

@@ -15,6 +15,7 @@ pub mod fleet;
 pub mod invitations;
 pub mod members;
 pub mod mfa;
+pub mod migrations;
 pub mod operators;
 pub mod projects;
 pub mod sessions;

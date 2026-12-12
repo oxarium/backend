@@ -1,8 +1,10 @@
 //! Deployments (compute.md "Deployments", "Promote and rollback").
 //!
-//! This slice releases images that already exist: `source.type = images`,
-//! and the images of an earlier deployment (promote, rollback, restart).
-//! Sources that need a build answer `409 builds_unavailable`.
+//! Releases images that already exist: `source.type = images`, and the
+//! images of an earlier deployment (promote, rollback, restart). Sources
+//! that need a build answer `409 builds_unavailable`. Migration files and
+//! the seed are stored with the deployment; the controller plans and runs
+//! them (compute.md "Migrations (DB-04)").
 //!
 //! Creating a deployment only writes rows; the controller
 //! ([`crate::compute::controller`]) moves it on.
@@ -17,6 +19,7 @@ use crate::compute::model::{
     PromoteRequest, RollbackRequest,
 };
 use crate::compute::{ensure_enabled, spec};
+use crate::db::user_migrations;
 use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
@@ -32,7 +35,6 @@ use crate::validation::{Page, PageRequest, parse_uuid};
 
 const MAX_IMAGES: usize = 10;
 const IMAGE_MAX: usize = 512;
-const MAX_MIGRATIONS: usize = 200;
 const SQL_MAX: usize = 1024 * 1024;
 
 // ------------------------------------------------------------------ views
@@ -143,6 +145,8 @@ struct Plan<'a> {
     config_text: Option<&'a str>,
     release_command: Option<Value>,
     needs_approval: bool,
+    /// Rollback: a later deployment applied migrations that stay applied.
+    schema_newer: bool,
     /// `config_invalid` and its detail: the deployment is recorded as failed.
     failure: Option<(&'static str, String)>,
     services: Vec<Planned>,
@@ -175,7 +179,7 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
             config_text: plan.config_text,
             release_command: plan.release_command.as_ref(),
             needs_approval: plan.needs_approval,
-            schema_newer: false,
+            schema_newer: plan.schema_newer,
             created_by: plan.by,
         },
     )
@@ -256,14 +260,6 @@ fn is_image(image: &str) -> bool {
         // option-like or separator character.
         && repository.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && repository.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
-}
-
-fn is_migration_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".sql") else { return false };
-    let bytes = stem.as_bytes();
-    (1..=128).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
 }
 
 fn git_value(git: Option<&GitInput>, errors: &mut Vec<FieldError>) -> Option<Value> {
@@ -406,32 +402,13 @@ pub async fn create(
     if source.config.as_ref().is_some_and(|c| c.len() > config::FILE_MAX_BYTES) {
         errors.push(FieldError::new("source.config", "too_long"));
     }
-    let migrations = source.migrations.unwrap_or_default();
-    if migrations.len() > MAX_MIGRATIONS {
-        errors.push(FieldError::new("source.migrations", "too_many"));
-    }
-    let mut seen = std::collections::HashSet::new();
-    for (i, file) in migrations.iter().enumerate() {
-        match file.name.as_deref() {
-            None => errors.push(FieldError::new(format!("source.migrations[{i}].name"), "required")),
-            Some(name) if !is_migration_name(name) => {
-                errors.push(FieldError::new(format!("source.migrations[{i}].name"), "invalid_format"));
-            }
-            Some(name) if !seen.insert(name) => {
-                errors.push(FieldError::new(format!("source.migrations[{i}].name"), "duplicate"));
-            }
-            Some(_) => {}
-        }
-        match file.sql.as_deref() {
-            None => errors.push(FieldError::new(format!("source.migrations[{i}].sql"), "required")),
-            Some(sql) if sql.len() > SQL_MAX => {
-                errors.push(FieldError::new(format!("source.migrations[{i}].sql"), "too_long"));
-            }
-            Some(_) => {}
-        }
-    }
-    if source.seed.as_ref().is_some_and(|s| s.len() > SQL_MAX) {
-        errors.push(FieldError::new("source.seed", "too_long"));
+    let raw: Vec<(Option<String>, Option<String>)> =
+        source.migrations.unwrap_or_default().into_iter().map(|f| (f.name, f.sql)).collect();
+    let migrations = user_migrations::validate(&raw, "source.migrations", &mut errors);
+    match source.seed.as_deref() {
+        Some(seed) if seed.len() > SQL_MAX => errors.push(FieldError::new("source.seed", "too_long")),
+        Some(seed) if seed.contains('\0') => errors.push(FieldError::new("source.seed", "invalid_format")),
+        _ => {}
     }
     let git = git_value(req.git.as_ref(), &mut errors);
     if !errors.is_empty() {
@@ -453,8 +430,12 @@ pub async fn create(
     let resolved = parsed.and_then(|file| {
         if let Some(release) = file.as_ref().and_then(|f| f.release.as_ref()) {
             let service = release.service.clone().or_else(|| images.keys().next().cloned()).unwrap_or_default();
-            // Recorded; running it belongs to the migrations slice.
-            release_command = Some(json!({ "command": release.command, "service_name": service, "state": "skipped" }));
+            if !images.contains_key(&service) {
+                return Err(format!(
+                    "oxarium.toml: `release.service` names `{service}`, which this deployment does not release"
+                ));
+            }
+            release_command = Some(json!({ "command": release.command, "service_name": service, "state": "pending" }));
         }
         resolve(file, &existing)
     });
@@ -544,24 +525,24 @@ pub async fn create(
             config_text: source.config.as_deref(),
             release_command,
             needs_approval: caller.principal.is_token() && env.kind == EnvironmentKind::Production,
+            schema_newer: false,
             failure,
             services,
             by: &audit.actor,
         },
     )
     .await?;
-    // Stored for the migrations slice; nothing is planned or run yet.
+    // In name order: the order they are applied in.
     for (i, file) in migrations.iter().enumerate() {
-        let (Some(name), Some(sql)) = (file.name.as_deref(), file.sql.as_deref()) else { continue };
         repo::compute::insert_deployment_file(
             &mut *tx,
             row.id,
             &repo::compute::NewFile {
                 kind: "migration",
                 position: i32::try_from(i).unwrap_or(i32::MAX),
-                name,
-                sha256: crate::crypto::sha256(sql.as_bytes()),
-                sql,
+                name: &file.name,
+                sha256: crate::crypto::sha256(file.sql.as_bytes()),
+                sql: &file.sql,
             },
         )
         .await?;
@@ -660,14 +641,20 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
             source_kind: Some("promote"),
             git: source.git.clone(),
             config_text: None,
-            release_command: None,
+            // Planned and run again against the target's database.
+            release_command: source.release_command.clone().map(|mut command| {
+                command["state"] = json!("pending");
+                command
+            }),
             needs_approval: caller.principal.is_token() && env.kind == EnvironmentKind::Production,
+            schema_newer: false,
             failure: None,
             services,
             by: &audit.actor,
         },
     )
     .await?;
+    repo::migrations::copy_deployment_files(&mut *tx, source.id, row.id).await?;
     audit_created(
         &mut tx,
         &audit,
@@ -728,6 +715,7 @@ pub async fn rollback(
     if services.is_empty() {
         return Err(no_rollback_target());
     }
+    let schema_newer = repo::migrations::schema_newer_than(&mut *tx, env.id, target.number).await?;
     let row = insert_plan(
         &mut tx,
         state,
@@ -738,8 +726,11 @@ pub async fn rollback(
             source_kind: Some("rollback"),
             git: target.git.clone(),
             config_text: None,
+            // No migrations and no release command: a rollback never
+            // undoes or repeats either.
             release_command: None,
             needs_approval: false,
+            schema_newer,
             failure: None,
             services,
             by: &audit.actor,
@@ -819,6 +810,7 @@ pub async fn restart_locked(
             config_text: None,
             release_command: None,
             needs_approval: false,
+            schema_newer: false,
             failure: None,
             services,
             by,
@@ -933,7 +925,7 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
 
 #[cfg(test)]
 mod tests {
-    use super::{is_image, is_migration_name};
+    use super::is_image;
 
     #[test]
     fn images_are_digest_pinned_references() {
@@ -952,14 +944,6 @@ mod tests {
             format!("{}@sha256:{digest}", "a".repeat(600)),
         ] {
             assert!(!is_image(&bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn migration_names_are_plain_sql_file_names() {
-        assert!(is_migration_name("0001_init.sql") && is_migration_name("a.b-c.sql"));
-        for bad in ["init", ".sql", "../x.sql", "a/b.sql", "-x.sql", "a b.sql"] {
-            assert!(!is_migration_name(bad), "{bad}");
         }
     }
 }

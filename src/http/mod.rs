@@ -201,6 +201,16 @@ fn long_routes() -> Router<AppState> {
             post(databases::query).layer(DefaultBodyLimit::max(QUERY_BODY_LIMIT)),
         )
         .route("/v1/databases/{database_id}/tunnel", get(databases::tunnel))
+        // Migrations talk to the database (which may have to wake first).
+        .route("/v1/databases/{database_id}/migrations", get(databases::list_migrations))
+        .route(
+            "/v1/databases/{database_id}/migrations",
+            post(databases::apply_migrations).layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/databases/{database_id}/migrations/plan",
+            post(databases::plan_migrations).layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
+        )
 }
 
 /// Builds the application with its full middleware stack.

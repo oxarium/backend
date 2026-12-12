@@ -106,6 +106,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `APP_PAID_MAX_CPU_MILLIS` / `_MAX_MEMORY_MB` / `_MAX_REPLICAS` | `4000` / `8192` / `10` | what a paid service may ask for |
 | `APP_STATIC_CPU_MILLIS` / `_MEMORY_MB` | `50` / `32` | size of a service with the `static` runtime |
 | `COMPUTE_DRAIN_S` | `30` | seconds an old instance keeps in-flight requests after a release switched (0–300) |
+| `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
 | `BUILD_ON_SYSTEM_NODE` | `false` | parsed only (builds are a later slice) |
 
 `.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
@@ -695,6 +696,35 @@ counters since the previous report; unknown ids are ignored.
 - `COMPUTE_DRAIN_S` (default 30, the contract's value) exists for tests and small installations.
 - `services[].status: suspended` follows `projects.suspended_at` / `environments.suspended_at`
   (`compute::suspend`). The contract defines no endpoint that suspends, so none exists yet.
+
+### Migrations and the release command
+
+A deployment's `source.migrations` (and `source.seed`) are stored with it. `queued → planned`
+compares them with `_platform.migrations` of the environment's database (plan in
+`Deployment.migrations`; a recorded file whose content changed fails the deployment with
+`migration_changed`). A plan with a destructive statement (`DROP`, `TRUNCATE`,
+`ALTER … TYPE`, `RENAME`, `DELETE`/`UPDATE` without `WHERE`; a textual check that does not
+look into dollar-quoted bodies) waits for an admin on production whoever deploys. In
+`migrating`: the variables are snapshotted, pending files run in name order as the database's
+`migration` role (one transaction per file unless its first line is
+`-- oxarium: no-transaction`, statement timeout 15 min, one advisory lock per database), then
+the seed once on a preview database, then `[release] command` as a one-off instance of the
+new image (`restart: never`, the deployment's variables; exit 0 within
+`RELEASE_COMMAND_TIMEOUT_S`). Any failure fails the deployment (`migration_failed` with
+`file:line` and SQLSTATE, `release_command_failed`); nothing of the release was placed, so the
+previous deployment keeps serving. Files applied before a failure stay applied. Rollback and
+restart run neither and set `schema_newer`. Promote plans and runs the source deployment's
+files and release command against the target environment.
+
+Database I/O runs in background jobs with a heartbeat (`deployments.job*`), never inside the
+controller's transaction; a job whose process died is started again after 45 s.
+`/v1/databases/{id}/migrations` (list, `/plan`, apply) use the same engine; apply on
+production is held (`database.migration`) for tokens and for destructive plans, and the
+approved request is repeated with `X-Approval-Id` (bound to the file names and checksums).
+
+Deviations: which deployment applied a file is kept in the control plane
+(`database_migrations`), not in `_platform.migrations`; audit events keep file, line and
+SQLSTATE of a failure but not Postgres' message (it can quote row values).
 
 ## Tests
 

@@ -431,10 +431,29 @@ pub async fn instances_of_environment(
     db: impl PgExecutor<'_>,
     environment_id: Uuid,
 ) -> Result<Vec<AppInstanceRow>, sqlx::Error> {
-    sqlx::query_as(concat!("SELECT ", app_instance_columns!(), " FROM instances WHERE environment_id = $1 ORDER BY id"))
-        .bind(environment_id)
-        .fetch_all(db)
-        .await
+    sqlx::query_as(concat!(
+        "SELECT ",
+        app_instance_columns!(),
+        " FROM instances WHERE environment_id = $1 AND NOT one_off ORDER BY id"
+    ))
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// One-off instances of the environment (release commands).
+pub async fn one_offs_of_environment(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<AppInstanceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        app_instance_columns!(),
+        " FROM instances WHERE environment_id = $1 AND one_off ORDER BY id"
+    ))
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
 }
 
 pub struct NewAppInstance<'a> {
@@ -614,6 +633,7 @@ pub struct DeploymentRow {
     pub started_at: Option<OffsetDateTime>,
     pub switched_at: Option<OffsetDateTime>,
     pub finished_at: Option<OffsetDateTime>,
+    pub migrated_at: Option<OffsetDateTime>,
 }
 
 impl DeploymentRow {
@@ -631,7 +651,7 @@ macro_rules! deployment_columns {
         "id, number, workspace_id, project_id, environment_id, status, status_message, \
      status_detail, source_type, source_deployment_id, source_kind, trigger, git, migration_plan, release_command, \
      needs_approval, approval_id, schema_newer, variables_version, created_by_type, created_by_id, created_by_name, \
-     created_at, started_at, switched_at, finished_at"
+     created_at, started_at, switched_at, finished_at, migrated_at"
     };
 }
 
@@ -1453,7 +1473,7 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          JOIN environments e ON e.id = r.environment_id JOIN projects p ON p.id = r.project_id \
          LEFT JOIN instances i ON i.environment_id = r.environment_id AND i.service_id = r.service_id \
-              AND i.address IS NOT NULL \
+              AND i.address IS NOT NULL AND NOT i.one_off \
          LEFT JOIN nodes n ON n.id = i.node_id \
          WHERE s.kind IN ('web', 'api') \
          ORDER BY r.id, i.id",

@@ -13,7 +13,9 @@ pub mod routes;
 pub mod s3;
 pub mod scram;
 pub mod spec;
+pub mod sqlscan;
 pub mod tunnel;
+pub mod user_migrations;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

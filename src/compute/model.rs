@@ -181,7 +181,7 @@ pub struct Deployment {
     pub trigger: String,
     pub git: Option<Value>,
     pub builds: Vec<DeploymentBuild>,
-    /// The migration plan; `null` = not planned (this slice never plans).
+    /// The migration plan; `null` until the deployment is planned.
     pub migrations: Option<Value>,
     pub release_command: Option<Value>,
     pub approval_id: Option<Uuid>,

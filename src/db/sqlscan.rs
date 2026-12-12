@@ -1,0 +1,404 @@
+//! A small SQL scanner for platform migrations (compute.md "Migrations
+//! (DB-04)"): splits a file into statements and finds the destructive ones.
+//!
+//! It tokenises only as far as needed: comments, string literals (plain,
+//! `E''`, dollar-quoted) and quoted identifiers are skipped, so a keyword
+//! inside any of them is never mistaken for a statement. Code inside a
+//! dollar-quoted body (`DO $$ … $$`, functions) is therefore not inspected.
+
+use serde::{Deserialize, Serialize};
+
+/// First line of a file that must not run inside a transaction.
+pub const NO_TRANSACTION: &str = "-- oxarium: no-transaction";
+/// Characters of a statement kept in a finding.
+const STATEMENT_CHARS: usize = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// 1-based line of the statement's first token.
+    pub line: u32,
+    /// The statement without its terminating `;`.
+    pub text: String,
+    /// Unquoted words in upper case, with their parenthesis depth; a quoted
+    /// identifier is `"`, a literal `'`, a comma at any depth `,`.
+    words: Vec<(String, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    Drop,
+    AlterColumnType,
+    Rename,
+    Truncate,
+    DeleteWithoutWhere,
+    UpdateWithoutWhere,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub line: u32,
+    pub kind: FindingKind,
+    /// Start of the statement.
+    pub statement: String,
+}
+
+/// `true` unless the file opts out with [`NO_TRANSACTION`] on its first line.
+pub fn transactional(sql: &str) -> bool {
+    sql.lines().next().map(str::trim) != Some(NO_TRANSACTION)
+}
+
+fn is_word_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Splits `sql` into its statements (empty ones are dropped).
+pub fn statements(sql: &str) -> Vec<Statement> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut line = 1u32;
+    let mut i = 0usize;
+    // The statement being read.
+    let mut start: Option<(usize, u32)> = None;
+    let mut words: Vec<(String, u32)> = Vec::new();
+    let mut depth = 0u32;
+
+    let finish = |start: &mut Option<(usize, u32)>, words: &mut Vec<(String, u32)>, end: usize, out: &mut Vec<_>| {
+        if let Some((from, line)) = start.take() {
+            let text: String = chars[from..end].iter().collect();
+            out.push(Statement { line, text: text.trim_end().to_owned(), words: std::mem::take(words) });
+        }
+        words.clear();
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match c {
+            '\n' => {
+                line += 1;
+                i += 1;
+            }
+            c if c.is_whitespace() => i += 1,
+            '-' if next == Some('-') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if next == Some('*') => {
+                // Block comments nest.
+                let mut level = 1;
+                i += 2;
+                while i < chars.len() && level > 0 {
+                    match (chars[i], chars.get(i + 1)) {
+                        ('/', Some('*')) => {
+                            level += 1;
+                            i += 2;
+                        }
+                        ('*', Some('/')) => {
+                            level -= 1;
+                            i += 2;
+                        }
+                        ('\n', _) => {
+                            line += 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            ';' => {
+                finish(&mut start, &mut words, i, &mut out);
+                depth = 0;
+                i += 1;
+            }
+            _ => {
+                start.get_or_insert((i, line));
+                match c {
+                    '\'' => {
+                        // `E'…'` takes backslash escapes; a plain literal does not.
+                        let escapes = matches!(words.last(), Some((w, _)) if w == "E")
+                            && i > 0
+                            && matches!(chars[i - 1], 'e' | 'E');
+                        if escapes {
+                            words.pop();
+                        }
+                        i += 1;
+                        while i < chars.len() {
+                            match chars[i] {
+                                '\\' if escapes => i += 2,
+                                '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
+                                '\'' => break,
+                                '\n' => {
+                                    line += 1;
+                                    i += 1;
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                        i += 1;
+                        words.push(("'".to_owned(), depth));
+                    }
+                    '"' => {
+                        i += 1;
+                        while i < chars.len() {
+                            match chars[i] {
+                                '"' if chars.get(i + 1) == Some(&'"') => i += 2,
+                                '"' => break,
+                                '\n' => {
+                                    line += 1;
+                                    i += 1;
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                        i += 1;
+                        words.push(("\"".to_owned(), depth));
+                    }
+                    '$' => {
+                        // `$tag$ … $tag$`; `$1` is a parameter, not a quote.
+                        let mut j = i + 1;
+                        while j < chars.len() && is_word(chars[j]) && chars[j] != '$' {
+                            j += 1;
+                        }
+                        let tag_ok = chars.get(j) == Some(&'$')
+                            && chars.get(i + 1).is_some_and(|c| *c == '$' || is_word_start(*c));
+                        if tag_ok {
+                            let tag: Vec<char> = chars[i..=j].to_vec();
+                            let mut k = j + 1;
+                            let mut closed = false;
+                            while k < chars.len() {
+                                if chars[k] == '$' && chars[k..].starts_with(&tag) {
+                                    k += tag.len();
+                                    closed = true;
+                                    break;
+                                }
+                                if chars[k] == '\n' {
+                                    line += 1;
+                                }
+                                k += 1;
+                            }
+                            i = if closed { k } else { chars.len() };
+                            words.push(("'".to_owned(), depth));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    '(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    ',' => {
+                        words.push((",".to_owned(), depth));
+                        i += 1;
+                    }
+                    c if is_word_start(c) => {
+                        let from = i;
+                        while i < chars.len() && is_word(chars[i]) {
+                            i += 1;
+                        }
+                        let word: String = chars[from..i].iter().collect();
+                        words.push((word.to_uppercase(), depth));
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+    finish(&mut start, &mut words, chars.len(), &mut out);
+    out.retain(|s: &Statement| !s.text.is_empty());
+    out
+}
+
+impl Statement {
+    fn top(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().filter(|(_, depth)| *depth == 0).map(|(w, _)| w.as_str())
+    }
+
+    fn excerpt(&self) -> String {
+        let mut out = String::new();
+        let mut space = false;
+        for c in self.text.chars() {
+            if c.is_whitespace() {
+                space = !out.is_empty();
+                continue;
+            }
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+            if out.chars().count() >= STATEMENT_CHARS {
+                break;
+            }
+        }
+        out
+    }
+
+    /// What makes the statement destructive, if anything.
+    pub fn destructive(&self) -> Option<FindingKind> {
+        let top: Vec<&str> = self.top().collect();
+        let has_where = top.contains(&"WHERE");
+        match top.as_slice() {
+            ["TRUNCATE", ..] => Some(FindingKind::Truncate),
+            ["DELETE", ..] if !has_where => Some(FindingKind::DeleteWithoutWhere),
+            ["UPDATE", ..] if !has_where => Some(FindingKind::UpdateWithoutWhere),
+            ["DROP", what, ..] => drops(what, top.get(2).copied()).then_some(FindingKind::Drop),
+            ["ALTER", "TABLE", rest @ ..] | ["ALTER", "FOREIGN", "TABLE", rest @ ..] => alter_table(rest),
+            ["ALTER", "TYPE", rest @ ..] if rest.contains(&"DROP") => Some(FindingKind::Drop),
+            ["ALTER", "TYPE" | "INDEX" | "SCHEMA" | "SEQUENCE" | "VIEW", rest @ ..] if rest.contains(&"RENAME") => {
+                Some(FindingKind::Rename)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `DROP <what>` of a table, schema, type, index (or what holds data like
+/// them).
+fn drops(what: &str, next: Option<&str>) -> bool {
+    matches!(what, "TABLE" | "SCHEMA" | "TYPE" | "INDEX" | "DOMAIN" | "SEQUENCE" | "OWNED")
+        || (matches!(what, "MATERIALIZED" | "FOREIGN") && matches!(next, Some("VIEW" | "TABLE")))
+}
+
+/// The actions of an `ALTER TABLE` (separated by top-level commas).
+fn alter_table(rest: &[&str]) -> Option<FindingKind> {
+    let mut found = None;
+    for action in rest.split(|w| *w == ",") {
+        // The first action follows the table name.
+        let at = action.iter().position(|w| matches!(*w, "DROP" | "ALTER" | "RENAME" | "ADD" | "SET"));
+        let Some(at) = at else { continue };
+        let action = &action[at..];
+        let kind = match action {
+            ["RENAME", ..] => Some(FindingKind::Rename),
+            // `ALTER COLUMN x DROP DEFAULT` and friends keep the data.
+            ["DROP", ..] => Some(FindingKind::Drop),
+            ["ALTER", tail @ ..] if tail.contains(&"TYPE") => Some(FindingKind::AlterColumnType),
+            _ => None,
+        };
+        // A drop outranks the others when one statement does several things.
+        if kind == Some(FindingKind::Drop) || found.is_none() {
+            found = kind.or(found);
+        }
+    }
+    found
+}
+
+/// The destructive statements of a file, in order.
+pub fn findings(sql: &str) -> Vec<Finding> {
+    statements(sql)
+        .iter()
+        .filter_map(|s| s.destructive().map(|kind| Finding { line: s.line, kind, statement: s.excerpt() }))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(sql: &str) -> Vec<(u32, FindingKind)> {
+        findings(sql).into_iter().map(|f| (f.line, f.kind)).collect()
+    }
+
+    #[test]
+    fn statements_are_split_outside_literals_and_comments() {
+        let sql = "-- first; not a statement\nCREATE TABLE a (id int); /* ; \n /* nested ; */ */\n\
+                   INSERT INTO a VALUES (1), (2);\nSELECT ';' AS x, \"semi;colon\", $$ a; b $$, $fn$ c; $$ d $fn$;\n\n\
+                   SELECT E'it\\'s; fine', 'it''s; fine'\n";
+        let all = statements(sql);
+        let texts: Vec<&str> = all.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "CREATE TABLE a (id int)",
+                "INSERT INTO a VALUES (1), (2)",
+                "SELECT ';' AS x, \"semi;colon\", $$ a; b $$, $fn$ c; $$ d $fn$",
+                "SELECT E'it\\'s; fine', 'it''s; fine'",
+            ]
+        );
+        assert_eq!(all.iter().map(|s| s.line).collect::<Vec<_>>(), [2, 4, 5, 7]);
+        assert!(statements(" ;; -- nothing\n/* at all */").is_empty());
+        // A parameter is not a dollar quote; an unterminated literal ends the file.
+        assert_eq!(statements("SELECT $1; SELECT 2").len(), 2);
+        assert_eq!(statements("SELECT 'open; SELECT 2").len(), 1);
+    }
+
+    #[test]
+    fn destructive_statements_are_found_with_their_line() {
+        let sql = "CREATE TABLE t (id int);\n\
+                   DROP TABLE old;\n\
+                   drop index concurrently if exists t_idx;\n\
+                   ALTER TABLE t DROP COLUMN a;\n\
+                   ALTER TABLE t DROP CONSTRAINT t_check, ADD COLUMN b int;\n\
+                   ALTER TABLE t\n  ALTER COLUMN b TYPE bigint USING b::bigint;\n\
+                   ALTER TABLE t ALTER b SET DATA TYPE text;\n\
+                   ALTER TABLE t RENAME COLUMN b TO c;\n\
+                   ALTER TABLE t RENAME TO u;\n\
+                   TRUNCATE u;\n\
+                   DELETE FROM u;\n\
+                   UPDATE u SET c = (SELECT max(x) FROM v WHERE v.y = 1);\n\
+                   DROP SCHEMA s CASCADE;\n\
+                   DROP TYPE mood;\n";
+        use FindingKind::*;
+        assert_eq!(
+            kinds(sql),
+            [
+                (2, Drop),
+                (3, Drop),
+                (4, Drop),
+                (5, Drop),
+                (6, AlterColumnType),
+                (8, AlterColumnType),
+                (9, Rename),
+                (10, Rename),
+                (11, Truncate),
+                (12, DeleteWithoutWhere),
+                (13, UpdateWithoutWhere),
+                (14, Drop),
+                (15, Drop),
+            ]
+        );
+    }
+
+    #[test]
+    fn harmless_statements_are_not_flagged() {
+        let sql = "CREATE TABLE t (id int, note text DEFAULT 'DROP TABLE x');\n\
+                   -- DROP TABLE t;\n\
+                   /* TRUNCATE t */\n\
+                   ALTER TABLE t ADD COLUMN \"drop\" int;\n\
+                   ALTER TABLE t ALTER COLUMN id SET NOT NULL, ALTER COLUMN note SET DEFAULT 'x';\n\
+                   DELETE FROM t WHERE id = 1;\n\
+                   UPDATE t SET note = 'a' WHERE id IN (SELECT id FROM t);\n\
+                   INSERT INTO t SELECT 1, 'DELETE FROM t';\n\
+                   DROP FUNCTION f();\n\
+                   DROP VIEW v;\n\
+                   DO $$ BEGIN DELETE FROM t; END $$;\n\
+                   CREATE INDEX CONCURRENTLY t_idx ON t (id);\n\
+                   COMMENT ON TABLE t IS 'truncate';\n";
+        assert_eq!(kinds(sql), []);
+        // Dropping a default or a not-null constraint is flagged as a drop on
+        // purpose only when it drops a column or constraint.
+        assert_eq!(kinds("ALTER TABLE t ALTER COLUMN a DROP DEFAULT"), []);
+        assert_eq!(kinds("ALTER TABLE t ALTER COLUMN a DROP NOT NULL"), []);
+        assert_eq!(kinds("ALTER TABLE t DROP a"), [(1, FindingKind::Drop)]);
+    }
+
+    #[test]
+    fn excerpt_and_transaction_marker() {
+        let long = format!("DROP TABLE {}", "x".repeat(1000));
+        let found = findings(&long);
+        assert_eq!(found[0].statement.chars().count(), 300);
+        assert_eq!(findings("DROP\n\n   TABLE\ta")[0].statement, "DROP TABLE a");
+        assert!(transactional("CREATE TABLE a ();"));
+        assert!(!transactional("-- oxarium: no-transaction\nCREATE INDEX CONCURRENTLY i ON a (b);"));
+        assert!(transactional("\n-- oxarium: no-transaction\n"), "only the first line counts");
+    }
+}

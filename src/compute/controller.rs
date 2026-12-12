@@ -24,8 +24,9 @@ use uuid::Uuid;
 use crate::compute::config::ServiceConfig;
 use crate::compute::release::{self, Drain, Observed, Phase, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
-use crate::compute::{ROUTER_WORKLOAD, hostnames};
-use crate::domain::{ApprovalAction, DeploymentStatus, NodeHealth, NodeStatus, Pool, ServiceKind};
+use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs};
+use crate::db::user_migrations::MigrationPlan;
+use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
 use crate::error::AppResult;
 use crate::fleet::scheduler::{SchedNode, place_database};
@@ -43,6 +44,9 @@ const CAPACITY_RETRY_S: f64 = 15.0;
 /// A cron instance with a run in progress is looked at again this often.
 const CRON_RECHECK_S: f64 = 10.0;
 const FAILED_RETRY_S: f64 = 5.0;
+/// A deployment whose job runs is looked at again this often (the job also
+/// queues the environment when it ends).
+const JOB_RECHECK_S: f64 = 5.0;
 
 /// What one pass left behind.
 #[derive(Debug, Default)]
@@ -178,6 +182,10 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
                     effects.bumped.extend(repo::fleet::bump_generations(&mut tx, &nodes, false).await?);
                     tx.commit().await?;
                     effects.http_routes_changed |= cx.routes;
+                    // Jobs read their row: they start after the commit.
+                    for (deployment_id, kind) in std::mem::take(&mut cx.jobs) {
+                        jobs::spawn(state, deployment_id, kind);
+                    }
                     if let Some(delay) = cx.requeue {
                         repo::compute::enqueue(&mut *conn, &[*id], delay).await?;
                     }
@@ -231,11 +239,21 @@ struct Cx<'a> {
     routes: bool,
     /// Look again after this many seconds.
     requeue: Option<f64>,
+    /// Deployment jobs to start once this reconcile committed.
+    jobs: Vec<(Uuid, &'static str)>,
 }
 
 impl<'a> Cx<'a> {
     fn new(state: &'a AppState, routers: &'a Routers) -> Self {
-        Self { state, routers, now: OffsetDateTime::now_utc(), nodes: BTreeSet::new(), routes: false, requeue: None }
+        Self {
+            state,
+            routers,
+            now: OffsetDateTime::now_utc(),
+            nodes: BTreeSet::new(),
+            routes: false,
+            requeue: None,
+            jobs: Vec::new(),
+        }
     }
 
     fn again(&mut self, delay_s: f64) {
@@ -254,6 +272,8 @@ struct World {
     env: EnvRow,
     runtimes: Vec<RuntimeRow>,
     instances: Vec<AppInstanceRow>,
+    /// One-off instances (release commands).
+    one_offs: Vec<AppInstanceRow>,
     /// Names of the routed services (`<name>.internal`).
     internal: Vec<String>,
 }
@@ -292,8 +312,9 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
     let Some(env) = repo::compute::lock_environment(conn, id).await? else { return Ok(()) };
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, id).await?;
     let instances = repo::compute::instances_of_environment(&mut *conn, id).await?;
+    let one_offs = repo::compute::one_offs_of_environment(&mut *conn, id).await?;
     let internal = runtimes.iter().filter(|r| r.kind.routed()).map(|r| r.service_name.clone()).collect();
-    let world = World { env, runtimes, instances, internal };
+    let world = World { env, runtimes, instances, one_offs, internal };
 
     let open = repo::compute::open_deployments(&mut *conn, id).await?;
     let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));
@@ -335,6 +356,10 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
         return Ok(());
     }
     let releasing = active.filter(|d| d.status == DeploymentStatus::Releasing).map(|d| d.id);
+    // A release command belongs to the deployment that is migrating.
+    let migrating = active.filter(|d| d.status == DeploymentStatus::Migrating).map(|d| d.id);
+    let orphans: Vec<&AppInstanceRow> = world.one_offs.iter().filter(|i| Some(i.deployment_id) != migrating).collect();
+    remove_instances(conn, cx, cap, &orphans).await?;
     steady(conn, cx, cap, &world, releasing).await
 }
 
@@ -352,14 +377,45 @@ async fn advance(
 ) -> AppResult<bool> {
     use DeploymentStatus as S;
     match d.status {
-        // No build in this slice: the images exist. The migration plan is
-        // left unevaluated (`migrations: null`) for the migrations slice.
-        S::Queued => transition(conn, d, S::Planned).await,
-        S::Planned if d.needs_approval && d.approval_id.is_none() => {
-            request_approval(conn, world, d).await?;
-            transition(conn, d, S::AwaitingApproval).await
+        // The images exist (builds come before this); the migration plan
+        // is computed against the environment's database.
+        S::Queued => {
+            if d.migration_plan.is_none() {
+                if repo::compute::deployment_file_count(&mut *conn, d.id).await? == 0 {
+                    // No files: nothing to compare with the database.
+                    let database =
+                        repo::migrations::environment_database(&mut *conn, world.env.id).await?.map(|(id, ..)| id);
+                    let plan = serde_json::to_value(MigrationPlan::empty(database))
+                        .map_err(crate::error::AppError::internal)?;
+                    repo::migrations::set_plan(&mut *conn, d.id, &plan).await?;
+                } else {
+                    match job(conn, cx, d, jobs::PLAN).await? {
+                        JobStatus::Running => return Ok(false),
+                        JobStatus::Failed(message, detail) => {
+                            return fail(conn, cx, cap, world, d, message, &detail).await;
+                        }
+                        JobStatus::Done => repo::migrations::clear_job(&mut *conn, d.id).await?,
+                    }
+                }
+            }
+            transition(conn, d, S::Planned).await
         }
-        S::Planned => transition(conn, d, S::Migrating).await,
+        S::Planned => {
+            // Destructive migrations on production wait for an admin,
+            // whoever deploys (compute.md "Permissions and approvals").
+            let destructive =
+                d.migration_plan.as_ref().and_then(|p| p.get("destructive")).and_then(Value::as_bool).unwrap_or(false);
+            let held = d.needs_approval || (destructive && world.env.kind == EnvironmentKind::Production);
+            if held && d.approval_id.is_none() {
+                if !d.needs_approval {
+                    repo::migrations::set_needs_approval(&mut *conn, d.id).await?;
+                }
+                request_approval(conn, world, d).await?;
+                transition(conn, d, S::AwaitingApproval).await
+            } else {
+                transition(conn, d, S::Migrating).await
+            }
+        }
         S::AwaitingApproval => {
             let Some(approval_id) = d.approval_id else {
                 return fail(conn, cx, cap, world, d, "internal", "the approval of this deployment is missing").await;
@@ -376,16 +432,41 @@ async fn advance(
                 None => fail(conn, cx, cap, world, d, "approval_rejected", "the approval was removed").await,
             }
         }
-        // Migrations and the release command belong to a later slice: the
-        // files are stored with the deployment and nothing is executed.
+        // Schema migrations, then the release command, then the release.
+        // Whatever fails here leaves the previous deployment serving.
         S::Migrating => {
-            // The release takes the environment's variables as they are now.
-            let sealed = repo::compute::sealed_variables(&mut *conn, world.env.id).await?;
-            let variables = spec::open_variables(cx.state, world.env.id, sealed)?;
-            let snapshot = spec::seal_env(cx.state, d.id, &variables)?;
-            drop(variables);
-            repo::compute::put_deployment_env(&mut *conn, d.id, &snapshot).await?;
-            repo::compute::set_deployment_variables_version(&mut *conn, d.id, world.env.variables_version).await?;
+            if d.variables_version.is_none() {
+                // The release (and the release command) take the
+                // environment's variables as they are now.
+                let sealed = repo::compute::sealed_variables(&mut *conn, world.env.id).await?;
+                let variables = spec::open_variables(cx.state, world.env.id, sealed)?;
+                let snapshot = spec::seal_env(cx.state, d.id, &variables)?;
+                drop(variables);
+                repo::compute::put_deployment_env(&mut *conn, d.id, &snapshot).await?;
+                repo::compute::set_deployment_variables_version(&mut *conn, d.id, world.env.variables_version).await?;
+                return Ok(true);
+            }
+            let has_database =
+                d.migration_plan.as_ref().and_then(|p| p.get("database_id")).is_some_and(|id| !id.is_null());
+            if has_database
+                && d.migrated_at.is_none()
+                && repo::compute::deployment_file_count(&mut *conn, d.id).await? > 0
+            {
+                return match job(conn, cx, d, jobs::MIGRATE).await? {
+                    JobStatus::Running => Ok(false),
+                    JobStatus::Failed(message, detail) => fail(conn, cx, cap, world, d, message, &detail).await,
+                    JobStatus::Done => {
+                        repo::migrations::clear_job(&mut *conn, d.id).await?;
+                        repo::migrations::set_migrated(&mut *conn, d.id).await?;
+                        Ok(true)
+                    }
+                };
+            }
+            if let Some(command) = d.release_command.as_ref()
+                && let Some(acted) = release_command(conn, cx, cap, world, d, command).await?
+            {
+                return Ok(acted);
+            }
             transition(conn, d, S::Releasing).await
         }
         S::Releasing => release_step(conn, cx, cap, world, d).await,
@@ -393,6 +474,153 @@ async fn advance(
     }
 }
 
+enum JobStatus {
+    Running,
+    Done,
+    /// `status_message` and `status_detail` of the failed deployment.
+    Failed(&'static str, String),
+}
+
+/// The state of the deployment's job `kind`; starts it when it does not run
+/// (never started, or its process is gone).
+async fn job(conn: &mut PgConnection, cx: &mut Cx<'_>, d: &DeploymentRow, kind: &'static str) -> AppResult<JobStatus> {
+    if let Some(row) = repo::migrations::job(&mut *conn, d.id).await?
+        && row.job.as_deref() == Some(kind)
+    {
+        match row.job_state.as_deref() {
+            Some("done") => return Ok(JobStatus::Done),
+            Some("failed") => {
+                let text = |key: &str| row.job_error.as_ref().and_then(|e| e.get(key)).and_then(Value::as_str);
+                let message = match text("message") {
+                    Some("migration_changed") => "migration_changed",
+                    Some("migration_failed") => "migration_failed",
+                    _ => "internal",
+                };
+                return Ok(JobStatus::Failed(message, text("detail").unwrap_or_default().to_owned()));
+            }
+            Some("running") if row.beat_age_s.is_some_and(|age| age < jobs::STALE_AFTER_S) => {
+                cx.again(JOB_RECHECK_S);
+                return Ok(JobStatus::Running);
+            }
+            _ => {}
+        }
+    }
+    repo::migrations::start_job(&mut *conn, d.id, kind).await?;
+    cx.jobs.push((d.id, kind));
+    cx.again(JOB_RECHECK_S);
+    Ok(JobStatus::Running)
+}
+
+/// One step of the release command (`[release] command`): a one-off
+/// instance of the named service's new image with the deployment's
+/// variables. `None`: nothing (more) to do.
+async fn release_command(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+    command: &Value,
+) -> AppResult<Option<bool>> {
+    let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default();
+    let with_state = |state: &str| {
+        let mut next = command.clone();
+        next["state"] = json!(state);
+        next
+    };
+    match text("state") {
+        "pending" => {
+            let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+            let target = services
+                .iter()
+                .find(|s| s.service_name == text("service_name"))
+                .and_then(|s| world.runtime(s.service_id).map(|rt| (s, rt)));
+            let Some((s, rt)) = target else {
+                repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
+                let detail = format!("service `{}` is not part of this deployment", text("service_name"));
+                return fail(conn, cx, cap, world, d, "release_command_failed", &detail).await.map(Some);
+            };
+            let config = ServiceConfig::from_stored(&s.config);
+            let image = s.image.as_deref().unwrap_or_default();
+            let runtime = s.runtime.as_deref().unwrap_or(spec::CONTAINER_RUNTIME);
+            let id = Uuid::now_v7();
+            let (mut value, cpu, memory) = build_spec(cx, world, rt, id, d.id, image, runtime, &config, d.git_sha());
+            // Runs to completion once: no port, no health check, no sleep.
+            value["restart"] = json!("never");
+            value["command"] = json!(["/bin/sh", "-c", text("command")]);
+            value["ports"] = json!([]);
+            value["health"] = Value::Null;
+            value["sleep_after_s"] = Value::Null;
+            value["schedule"] = Value::Null;
+            let Some(placed) = cap.place(1, cpu, memory) else {
+                repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
+                let detail = "no node has room for the release command";
+                return fail(conn, cx, cap, world, d, "insufficient_capacity", detail).await.map(Some);
+            };
+            repo::fleet::lock_nodes(conn, &placed).await?;
+            for node_id in placed {
+                repo::migrations::insert_one_off(
+                    conn,
+                    &repo::migrations::NewOneOff {
+                        id,
+                        node_id,
+                        service_id: rt.service_id,
+                        environment_id: world.env.id,
+                        deployment_id: d.id,
+                        spec: &value,
+                        cpu_millis: cpu,
+                        memory_bytes: memory,
+                    },
+                )
+                .await?;
+                cx.nodes.insert(node_id);
+            }
+            repo::migrations::set_release_command(&mut *conn, d.id, &with_state("running"), true).await?;
+            Ok(Some(true))
+        }
+        "running" => {
+            let limit = time::Duration::try_from(cx.state.config.compute.release_command_timeout)
+                .unwrap_or(time::Duration::minutes(15));
+            let deadline = repo::migrations::release_started_at(&mut *conn, d.id).await?.unwrap_or(cx.now) + limit;
+            let inst = world.one_offs.iter().find(|i| i.deployment_id == d.id);
+            let verdict: Result<(), String> = match inst {
+                None => Err("the release command's instance is gone".to_owned()),
+                Some(i) if cap.is_down(i.node_id) => Err("the node running the release command went down".to_owned()),
+                Some(i) if i.current() && matches!(i.state.as_str(), "stopped" | "failed") => {
+                    let code = i.app.as_ref().and_then(|a| a.get("exit_code")).and_then(Value::as_i64);
+                    match (i.state.as_str(), code) {
+                        ("stopped", Some(0)) => Ok(()),
+                        (_, Some(code)) => Err(format!("the release command exited with code {code}")),
+                        (_, None) => Err(match i.message.as_deref() {
+                            Some(message) => format!("the release command failed: {message}"),
+                            None => "the release command ended without an exit code".to_owned(),
+                        }),
+                    }
+                }
+                Some(_) if cx.now >= deadline => {
+                    Err(format!("the release command did not finish within {} s", limit.whole_seconds()))
+                }
+                Some(_) => {
+                    cx.at(deadline);
+                    return Ok(Some(false));
+                }
+            };
+            match verdict {
+                Ok(()) => {
+                    let done: Vec<&AppInstanceRow> = inst.into_iter().collect();
+                    remove_instances(conn, cx, cap, &done).await?;
+                    repo::migrations::set_release_command(&mut *conn, d.id, &with_state("succeeded"), false).await?;
+                    Ok(Some(true))
+                }
+                Err(detail) => {
+                    repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
+                    fail(conn, cx, cap, world, d, "release_command_failed", &detail).await.map(Some)
+                }
+            }
+        }
+        _ => Ok(None),
+    }
+}
 async fn request_approval(conn: &mut PgConnection, world: &World, d: &DeploymentRow) -> AppResult<()> {
     let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
     let files = repo::compute::deployment_file_count(&mut *conn, d.id).await?;
@@ -407,8 +635,29 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
     if let Some(sha) = d.git_sha() {
         detail.push_str(&format!("; commit {}", sha.chars().take(12).collect::<String>()));
     }
-    if files > 0 {
-        detail.push_str(&format!("; {files} migration file(s), not evaluated"));
+    let pending: Vec<String> = d
+        .migration_plan
+        .as_ref()
+        .and_then(|p| p.get("pending"))
+        .and_then(Value::as_array)
+        .map(|pending| {
+            pending
+                .iter()
+                .map(|m| {
+                    let name = m.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if m.get("destructive").and_then(Value::as_bool).unwrap_or(false) {
+                        format!("{name} (destructive)")
+                    } else {
+                        name.to_owned()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !pending.is_empty() {
+        detail.push_str(&format!("; migrations: {}", pending.join(", ")));
+    } else if files > 0 {
+        detail.push_str("; no pending migrations");
     }
     let requested_by = d.created_by();
     let approval = repo::approvals::insert(
@@ -760,7 +1009,8 @@ async fn fail(
     message: &'static str,
     detail: &str,
 ) -> AppResult<bool> {
-    let new: Vec<&AppInstanceRow> = world.instances.iter().filter(|i| i.deployment_id == d.id).collect();
+    let new: Vec<&AppInstanceRow> =
+        world.instances.iter().chain(world.one_offs.iter()).filter(|i| i.deployment_id == d.id).collect();
     remove_instances(conn, cx, cap, &new).await?;
     for rt in world.runtimes.iter().filter(|r| r.route_status == "releasing") {
         repo::compute::set_route_status(&mut *conn, rt.id, "active").await?;
