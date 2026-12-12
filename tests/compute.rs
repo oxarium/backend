@@ -873,6 +873,19 @@ async fn tokens_on_production_wait_for_approval() {
     oxarium_backend::compute::maintenance(&app.state).await;
     let d = c.deployment(d6).await;
     assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("approval_expired")), "{d}");
+    // The same maintenance asks nodes with app instances to prune images,
+    // keeping the digests they still run; once per node and week.
+    oxarium_backend::compute::maintenance(&app.state).await;
+    let desired = c.desired(&c.node).await;
+    let prunes: Vec<&Value> =
+        desired["operations"].as_array().unwrap().iter().filter(|o| o["kind"] == "image.prune").collect();
+    assert_eq!(prunes.len(), 1, "{desired}");
+    let keep = prunes[0]["params"]["keep"].as_array().unwrap();
+    assert!(keep.contains(&json!(format!("sha256:{}", "05".repeat(32)))), "{keep:?}");
+    assert!(keep.iter().all(|d| d.as_str().unwrap().starts_with("sha256:")), "{keep:?}");
+    let done = json!([{ "id": prunes[0]["id"], "state": "succeeded", "result": { "bytes_freed": 1024 } }]);
+    c.node.report(desired["generation"].as_i64().unwrap(), json!([]), done).await.assert(200, "");
+    assert!(c.desired(&c.node).await["operations"].as_array().unwrap().is_empty());
     c.settle().await;
     assert_eq!(c.runtime(prod, "web").await["image"], image("web", 5));
 
