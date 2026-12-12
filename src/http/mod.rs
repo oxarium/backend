@@ -185,6 +185,12 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/deployments/{deployment_id}", get(compute::get_deployment))
         .route("/v1/deployments/{deployment_id}/start", post(compute::start_deployment))
+        .route("/v1/projects/{project_id}/registry-credentials", get(compute::list_registry_credentials))
+        .route(
+            "/v1/projects/{project_id}/registry-credentials/{registry_host}",
+            put(compute::set_registry_credential).delete(compute::delete_registry_credential),
+        )
+        .route("/v1/registry/token", get(compute::registry_token))
         .route("/v1/deployments/{deployment_id}/cancel", post(compute::cancel_deployment))
         .route("/v1/deployments/{deployment_id}/promote", post(compute::promote_deployment))
         .route("/v1/environments/{environment_id}/rollback", post(compute::rollback))

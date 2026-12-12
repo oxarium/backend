@@ -216,6 +216,15 @@ pub enum Aad<'a> {
     CertificateKey {
         certificate_id: Uuid,
     },
+    /// A secret of the instance itself (`instance_secrets.name`).
+    InstanceSecret {
+        name: &'a str,
+    },
+    /// A project's password for an external registry.
+    RegistryCredential {
+        project_id: Uuid,
+        host: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -264,6 +273,16 @@ impl Aad<'_> {
             Self::CertificateKey { certificate_id } => {
                 out.extend_from_slice(b"certificate-key/v1/");
                 out.extend_from_slice(certificate_id.as_bytes());
+            }
+            Self::InstanceSecret { name } => {
+                out.extend_from_slice(b"instance-secret/v1/");
+                out.extend_from_slice(name.as_bytes());
+            }
+            Self::RegistryCredential { project_id, host } => {
+                out.extend_from_slice(b"registry-credential/v1/");
+                out.extend_from_slice(project_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(host.as_bytes());
             }
         }
         out

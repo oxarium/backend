@@ -20,7 +20,7 @@ use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
-use crate::service::{compute, deployments};
+use crate::service::{compute, deployments, registry};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -268,4 +268,76 @@ pub async fn project_summary(
     };
     let summary = compute::project_summary(&state, &caller, path_id(&project_id)?, environment_id).await?;
     Ok(([(CACHE_CONTROL, "private, max-age=5")], Json(summary)))
+}
+
+// ------------------------------------------------------------------ registry
+
+pub async fn list_registry_credentials(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: registry::list(&state, &caller, path_id(&project_id)?).await? }))
+}
+
+pub async fn set_registry_credential(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, host)): Path<(String, String)>,
+    ApiJson(req): ApiJson<registry::SetRegistryCredentialRequest>,
+) -> AppResult<impl IntoResponse> {
+    registry::set(&state, &caller, path_id(&project_id)?, &host, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_registry_credential(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, host)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    registry::delete(&state, &caller, path_id(&project_id)?, &host).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/registry/token`: Docker token authentication (HTTP Basic, no
+/// cookie). `scope` may repeat. Never cached.
+pub async fn registry_token(
+    State(state): State<AppState>,
+    crate::http::extract::Client(client): crate::http::extract::Client,
+    headers: http::HeaderMap,
+    uri: http::Uri,
+) -> Response {
+    let mut service = None;
+    let mut scopes = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).take(32) {
+        match &*key {
+            "service" => service = Some(value.into_owned()),
+            "scope" => scopes.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    let authorization = headers.get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let answer =
+        crate::compute::registry::token_service(&state, authorization, client.ip, service.as_deref(), &scopes).await;
+    match answer {
+        Ok(answer) => {
+            let issued = answer.issued_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+            let body = serde_json::json!({
+                "token": answer.token, "access_token": answer.token,
+                "expires_in": answer.expires_in, "issued_at": issued,
+            });
+            ([(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        }
+        Err(err) => {
+            let unauthenticated = err.code() == crate::error::ErrorCode::Unauthenticated;
+            let mut response = err.into_response();
+            if unauthenticated {
+                response.headers_mut().insert(
+                    http::header::WWW_AUTHENTICATE,
+                    http::HeaderValue::from_static("Basic realm=\"oxarium registry\""),
+                );
+            }
+            response
+        }
+    }
 }

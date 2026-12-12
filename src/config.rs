@@ -186,6 +186,9 @@ pub struct AppTier {
 pub struct ComputeConfig {
     /// Default hostnames are `<service>-<project ref>.<apps_domain>`.
     pub apps_domain: Option<String>,
+    /// The instance's registry (`host[:port]`); repositories are
+    /// `<REGISTRY_HOST>/<project ref>/<service>`.
+    pub registry_host: Option<String>,
     pub http_router_image: Option<String>,
     pub http_router_replicas: u32,
     /// Operator-supplied certificate for `*.<apps_domain>` (PEM files, read at start).
@@ -240,6 +243,9 @@ pub struct Config {
     pub access_log: bool,
     pub dashboard_dir: Option<PathBuf>,
     pub trusted_proxies: Vec<IpNet>,
+    /// `host[:port]` entries exempt from the outbound address check
+    /// (`OUTBOUND_ALLOW_HOSTS`; see [`crate::outbound`]).
+    pub outbound_allow: Vec<String>,
     pub request_timeout: Duration,
     /// API requests in flight (`API_MAX_IN_FLIGHT`); more are answered
     /// `503 overloaded`.
@@ -442,6 +448,17 @@ impl Config {
             }
         }
 
+        let outbound_allow: Vec<String> = get("OUTBOUND_ALLOW_HOSTS")
+            .map(|raw| raw.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect())
+            .unwrap_or_default();
+        for entry in &outbound_allow {
+            let ok = entry.len() <= 260
+                && entry.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+            if !ok {
+                errors.push(format!("OUTBOUND_ALLOW_HOSTS entry `{entry}` must be host or host:port"));
+            }
+        }
+
         let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "Oxarium".into());
         if totp_issuer.len() > 64 || totp_issuer.contains(':') {
             errors.push("TOTP_ISSUER must be at most 64 characters and must not contain ':'".into());
@@ -472,6 +489,7 @@ impl Config {
             access_log,
             dashboard_dir,
             trusted_proxies,
+            outbound_allow,
             request_timeout: Duration::from_secs(request_timeout_secs),
             max_in_flight,
             password_hash_concurrency,
@@ -733,6 +751,14 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         }
         None => None,
     };
+    let registry_host = match text("REGISTRY_HOST").map(|h| h.to_ascii_lowercase()) {
+        Some(host) if crate::compute::registry::is_registry_host(&host) => Some(host),
+        Some(_) => {
+            errors.push("REGISTRY_HOST must be host or host:port, such as registry.example.com".into());
+            None
+        }
+        None => None,
+    };
     let http_router_image = match text("HTTP_ROUTER_IMAGE") {
         Some(image) if is_image_ref(&image) => Some(image),
         Some(_) => {
@@ -796,6 +822,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
 
     ComputeConfig {
         apps_domain,
+        registry_host,
         http_router_image,
         http_router_replicas,
         tls_cert_file,

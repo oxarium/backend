@@ -508,6 +508,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         deployments.sort_unstable();
         deployments.dedup();
         let envs = repo::compute::deployment_envs(&mut *tx, &deployments).await?;
+        let pull_credentials = repo::registry::credentials_of_deployments(&mut *tx, &deployments).await?;
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
         inject_backup_secrets(state, &mut instances, &keys)?;
@@ -516,7 +517,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
             .filter(|i| i.kind == "container")
             .filter_map(|i| crate::compute::spec::env_source(&i.spec).map(|d| (&mut i.spec, d)))
             .collect();
-        crate::compute::spec::inject(state, &mut apps, &envs)?;
+        crate::compute::spec::inject(state, &mut apps, &envs, &pull_credentials).await?;
         drop(apps);
 
         let ipam = state.fleet.ipam;

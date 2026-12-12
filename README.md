@@ -106,6 +106,8 @@ All variables are read once and validated at startup; every problem is reported 
 | `APP_PAID_MAX_CPU_MILLIS` / `_MAX_MEMORY_MB` / `_MAX_REPLICAS` | `4000` / `8192` / `10` | what a paid service may ask for |
 | `APP_STATIC_CPU_MILLIS` / `_MEMORY_MB` | `50` / `32` | size of a service with the `static` runtime |
 | `COMPUTE_DRAIN_S` | `30` | seconds an old instance keeps in-flight requests after a release switched (0–300) |
+| `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token` and pull tokens in instance specs |
+| `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
 | `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
 | `BUILD_ON_SYSTEM_NODE` | `false` | parsed only (builds are a later slice) |
 
@@ -725,6 +727,31 @@ approved request is repeated with `X-Approval-Id` (bound to the file names and c
 Deviations: which deployment applied a file is kept in the control plane
 (`database_migrations`), not in `_platform.migrations`; audit events keep file, line and
 SQLSTATE of a failure but not Postgres' message (it can quote row values).
+
+### Registry tokens and pull credentials
+
+`GET /v1/registry/token` is Docker token authentication (HTTP Basic): user `oxa` with an API
+token (`deployments:write`: pull and push in the repositories `<project ref>/<service>` the
+token reaches), or `oxa-build` with a one-hour password the control plane signs for one
+project's build (pull and push there, pull of `oxarium/*`). Valid credentials always get a
+token; what they may not do is left out of `access`. Tokens are ES256 JWS, 5 minutes, signed
+with a key kept sealed in `instance_secrets` (`compute::registry::signer(..).jwks()` is what
+the registry is configured with; the `kid` is the key's RFC 7638 thumbprint).
+
+Instance specs carry `image_pull { registry, token }`: for an image on `REGISTRY_HOST` a pull
+token for exactly that repository (valid 1 h, minted whenever the desired state is rendered);
+for an image on another registry with a credential on the project
+(`PUT /v1/projects/{id}/registry-credentials/{host}`, admins, humans only, password sealed and
+never returned) the control plane asks that registry's token endpoint itself and hands the
+node the bearer token (kept for 60 s). Requests to such hosts go through `outbound`: `https`
+only, every resolved address must be public, the connection goes to the checked address, no
+redirects. A registry that only does HTTP Basic cannot be used (the agent sends a bearer
+token).
+
+Deviations: the `registry` system workload is not placed by the control plane yet; a pull
+token from an external registry lives as long as that registry says (usually 5 minutes), so a
+node that pulls later than that reports `image_pull_failed` until its desired state is
+rendered again.
 
 ## Tests
 

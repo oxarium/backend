@@ -16,6 +16,7 @@ pub mod agent;
 pub mod http_router;
 pub mod router;
 pub mod s3;
+pub mod web;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

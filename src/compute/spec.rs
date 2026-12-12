@@ -167,13 +167,6 @@ pub fn env_source(spec: &Value) -> Option<Uuid> {
     spec.pointer("/service/deployment_id").and_then(Value::as_str).and_then(|id| Uuid::try_parse(id).ok())
 }
 
-/// A short-lived pull credential for `image`. Images are pulled anonymously
-/// in this slice; the registry slice mints a token scoped to the project's
-/// repositories here (`{ "registry": …, "token": … }`).
-pub fn registry_pull_token(_state: &AppState, _image: &str) -> AppResult<Option<Value>> {
-    Ok(None)
-}
-
 /// Seals the variables a release takes (a JSON object of key → value).
 pub fn seal_env(
     state: &AppState,
@@ -203,8 +196,16 @@ pub fn open_variables(
 }
 
 /// Adds `secret_env` and `image_pull` to app instance specs. `envs`: the
-/// sealed snapshots of the deployments the instances belong to.
-pub fn inject(state: &AppState, specs: &mut [(&mut Value, Uuid)], envs: &[(Uuid, String, Vec<u8>)]) -> AppResult<()> {
+/// sealed snapshots of the deployments the instances belong to;
+/// `credentials`: the registry credentials of their projects.
+pub async fn inject(
+    state: &AppState,
+    specs: &mut [(&mut Value, Uuid)],
+    envs: &[(Uuid, String, Vec<u8>)],
+    credentials: &[crate::repo::registry::SealedCredential],
+) -> AppResult<()> {
+    use crate::compute::registry::{self, Credential};
+    let mut pulls: HashMap<(Uuid, String), Option<Value>> = HashMap::new();
     let mut opened: HashMap<Uuid, Value> = HashMap::new();
     for (spec, deployment_id) in specs.iter_mut() {
         if !opened.contains_key(deployment_id) {
@@ -222,8 +223,26 @@ pub fn inject(state: &AppState, specs: &mut [(&mut Value, Uuid)], envs: &[(Uuid,
             spec["secret_env"] = env.clone();
         }
         let image = spec.get("image").and_then(Value::as_str).unwrap_or_default().to_owned();
-        if let Some(pull) = registry_pull_token(state, &image)? {
-            spec["image_pull"] = pull;
+        let key = (*deployment_id, image);
+        if !pulls.contains_key(&key) {
+            // Opened only for the registry the image is on.
+            let host = registry::split_image(&key.1).map(|(host, _)| host);
+            let mut own = Vec::new();
+            for c in credentials.iter().filter(|c| c.deployment_id == key.0 && Some(c.host.as_str()) == host) {
+                let aad = Aad::RegistryCredential { project_id: c.project_id, host: &c.host };
+                let password = state.keyring.open(&c.key_id, &c.password_sealed, aad)?;
+                own.push(Credential {
+                    project_id: c.project_id,
+                    host: c.host.clone(),
+                    username: c.username.clone(),
+                    password: String::from_utf8(password).map_err(AppError::internal)?,
+                });
+            }
+            let pull = registry::pull_secret(state, &key.1, &own).await?;
+            pulls.insert(key.clone(), pull);
+        }
+        if let Some(Some(pull)) = pulls.get(&key) {
+            spec["image_pull"] = pull.clone();
         }
     }
     Ok(())

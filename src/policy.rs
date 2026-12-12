@@ -65,6 +65,8 @@ pub enum Action {
     ServiceWrite,
     /// Delete a service definition: humans only.
     ServiceDelete,
+    /// Registry credentials, deploy settings, repository link: admins, humans only.
+    ProjectSettingsWrite,
     /// Deploy, cancel, promote, roll back, restart. Tokens deploying or
     /// promoting to production are held for approval after the plan.
     DeploymentWrite,
@@ -147,6 +149,7 @@ fn rule(action: Action) -> Rule {
         ComputeRead => r(Viewer, TokenRule::Scope(Scope::DeploymentsRead), Project),
         ServiceWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         ServiceDelete => r(Admin, Denied, Project),
+        ProjectSettingsWrite => r(Admin, Denied, Project),
         DeploymentWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),

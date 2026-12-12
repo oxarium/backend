@@ -18,6 +18,7 @@ pub mod http;
 pub mod jobs;
 pub mod models;
 pub mod netutil;
+pub mod outbound;
 pub mod password;
 pub mod policy;
 pub mod principal;

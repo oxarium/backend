@@ -2079,3 +2079,261 @@ async fn managed_variables_and_rotation_restart() {
     assert_eq!(c.finish(r.id_at("/id")).await["status"], "ready");
     assert_eq!(c.runtime(prod, "web").await["config_stale"], false, "the release took the rotated value");
 }
+
+// ---------------------------------------------------------------------------
+
+const REGISTRY_HOST: &str = "registry.example.test";
+
+fn basic_auth(user: &str, password: &str) -> String {
+    format!("Basic {}", data_encoding::BASE64.encode(format!("{user}:{password}").as_bytes()))
+}
+
+fn jwt_claims(token: &str) -> Value {
+    let part = token.split('.').nth(1).expect("a JWT");
+    serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(part.as_bytes()).unwrap()).unwrap()
+}
+
+async fn registry_token(app: &TestApp, authorization: Option<&str>, query: &str) -> Resp {
+    let mut req = common::build(http::Method::GET, &format!("/v1/registry/token?{query}"), &Auth::None, None);
+    if let Some(value) = authorization {
+        req.headers_mut().insert(http::header::AUTHORIZATION, value.parse().unwrap());
+    }
+    app.send(req).await
+}
+
+/// The registry token service, pull tokens in instance specs, and the
+/// project's credentials for external registries.
+#[tokio::test]
+async fn registry_tokens_and_pull_credentials() {
+    let _ = logs();
+    let external = common::web::FakeWeb::start().await;
+    let ext_host = external.host.clone();
+    let c = Cluster::start_with(|env| {
+        env.insert("REGISTRY_HOST".to_owned(), REGISTRY_HOST.to_owned());
+        env.insert("OUTBOUND_ALLOW_HOSTS".to_owned(), ext_host.clone());
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, _prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let (other_project, _) = app.create_project(owner, ws, "blog").await;
+    let project_ref = c.project_ref(project).await;
+    let other_ref = c.project_ref(other_project).await;
+    let elsewhere_ref = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await;
+        let (p, _) = app.create_project(owner, r.id_at("/id"), "theirs").await;
+        c.project_ref(p).await
+    };
+    let token_of = |auth: &Auth| match auth {
+        Auth::Bearer(t) => t.clone(),
+        _ => panic!("a bearer token"),
+    };
+    let (_, write) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let (_, read) = app.create_token(owner, ws, &["deployments:read", "variables:write"], None).await;
+    let (_, pinned) = app.create_token(owner, ws, &["deployments:write"], Some(other_project)).await;
+    let service = format!("service={REGISTRY_HOST}");
+    let scope = |repo: &str, actions: &str| format!("{service}&scope=repository:{repo}:{actions}");
+
+    // Nothing is public.
+    let anonymous = registry_token(app, None, &scope(&format!("{project_ref}/web"), "pull")).await;
+    anonymous.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    assert_eq!(anonymous.headers["www-authenticate"], "Basic realm=\"oxarium registry\"");
+    for bad in [
+        basic_auth("oxa", "oxt_not-a-token"),
+        basic_auth("someone", &token_of(&write)),
+        basic_auth("oxa-build", &token_of(&write)),
+        basic_auth("oxa-build", "oxb_AAAA.BBBB"),
+        format!("Bearer {}", token_of(&write)),
+        "Basic !!!".to_owned(),
+    ] {
+        registry_token(app, Some(&bad), &service).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+
+    // `deployments:write`: push and pull in the workspace's repositories.
+    let auth = basic_auth("oxa", &token_of(&write));
+    let query = format!(
+        "{}&scope=repository:{other_ref}/api:pull&scope=repository:{elsewhere_ref}/web:pull,push&scope=registry:catalog:*",
+        scope(&format!("{project_ref}/web"), "pull,push,delete")
+    );
+    let granted = registry_token(app, Some(&auth), &query).await;
+    granted.assert(StatusCode::OK, "");
+    assert_eq!(granted.headers["cache-control"], "no-store");
+    assert_eq!(granted.body["expires_in"], 300);
+    assert_eq!(granted.body["token"], granted.body["access_token"]);
+    assert!(granted.body["issued_at"].is_string());
+    let claims = jwt_claims(granted.body["token"].as_str().unwrap());
+    assert_eq!(claims["aud"], REGISTRY_HOST);
+    assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 300);
+    assert_eq!(
+        claims["access"],
+        json!([
+            { "type": "repository", "name": format!("{project_ref}/web"), "actions": ["pull", "push"] },
+            { "type": "repository", "name": format!("{other_ref}/api"), "actions": ["pull"] },
+        ]),
+        "another workspace's repository and the catalog are left out"
+    );
+    assert!(!claims.to_string().contains("oxt_"));
+    // Without the scope, and pinned to another project: a token for nothing.
+    for limited in [&read, &pinned] {
+        let auth = basic_auth("oxa", &token_of(limited));
+        let r = registry_token(app, Some(&auth), &scope(&format!("{project_ref}/web"), "pull,push")).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(jwt_claims(r.body["token"].as_str().unwrap())["access"], json!([]));
+    }
+    let auth_pinned = basic_auth("oxa", &token_of(&pinned));
+    let r = registry_token(app, Some(&auth_pinned), &scope(&format!("{other_ref}/api"), "push")).await;
+    assert_eq!(jwt_claims(r.body["token"].as_str().unwrap())["access"][0]["actions"], json!(["push"]));
+    // Another service, malformed scopes.
+    registry_token(app, Some(&auth), "service=elsewhere.example").await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    registry_token(app, Some(&auth), &format!("{service}&scope=repository"))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // A build's password: push and pull in its project only, pull of the shared base images.
+    let signer = oxarium_backend::compute::registry::signer(&app.state).await.unwrap();
+    let build = basic_auth("oxa-build", &signer.build_password(project).unwrap());
+    let query = format!(
+        "{}&scope=repository:{other_ref}/api:pull,push&scope=repository:oxarium/static:pull,push",
+        scope(&format!("{project_ref}/web"), "pull,push")
+    );
+    let r = registry_token(app, Some(&build), &query).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(
+        jwt_claims(r.body["token"].as_str().unwrap())["access"],
+        json!([
+            { "type": "repository", "name": format!("{project_ref}/web"), "actions": ["pull", "push"] },
+            { "type": "repository", "name": "oxarium/static", "actions": ["pull"] },
+        ])
+    );
+    assert_eq!(signer.jwks()["keys"][0]["kid"], signer.kid);
+    // The signing key is stored sealed.
+    let (sealed,): (Vec<u8>,) =
+        sqlx::query_as("SELECT sealed FROM instance_secrets WHERE name = 'registry-signing-key'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert!(sealed.len() > 100);
+
+    // Nodes get a pull token for exactly the image of the spec.
+    let digest = "ab".repeat(32);
+    let own = format!("{REGISTRY_HOST}/{project_ref}/web:d-1@sha256:{digest}");
+    c.released(staging, json!({ "web": own }), Some(WEB_ONLY)).await;
+    let desired = c.node.desired(0, 0).await.body;
+    let spec = of_service(&desired, "web")[0]["spec"].clone();
+    assert_eq!(spec["image_pull"]["registry"], REGISTRY_HOST);
+    let claims = jwt_claims(spec["image_pull"]["token"].as_str().unwrap());
+    assert_eq!(
+        claims["access"],
+        json!([{ "type": "repository", "name": format!("{project_ref}/web"), "actions": ["pull"] }])
+    );
+    assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 3600);
+
+    // Registry credentials: admins, humans only; the password never comes back.
+    let creds = format!("/v1/projects/{project}/registry-credentials");
+    let at = |host: &str| format!("{creds}/{host}");
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let admin = app.add_member(owner, ws, "admin@example.com", "admin").await.auth;
+    let body = json!({ "username": "robot", "password": "s3cret-pull-password" });
+    app.put(&at(&ext_host), &developer, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.put(&at(&ext_host), &write, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete(&at(&ext_host), &write).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.put(&at(&ext_host), &Auth::None, body.clone()).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    let stranger = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Third" })).await;
+        app.add_member(owner, r.id_at("/id"), "stranger@example.com", "owner").await.auth
+    };
+    app.put(&at(&ext_host), &stranger, body.clone()).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&creds, &stranger).await.assert(StatusCode::NOT_FOUND, "not_found");
+    for (host, payload) in [
+        ("Not_A_Host", body.clone()),
+        (REGISTRY_HOST, body.clone()),
+        ("ghcr.io", json!({ "username": "robot" })),
+        ("ghcr.io", json!({ "username": "a:b", "password": "x" })),
+        ("ghcr.io", json!({ "username": "robot", "password": "x".repeat(8193) })),
+        ("ghcr.io", json!({ "username": "robot", "password": "line\nbreak" })),
+    ] {
+        app.put(&at(host), &admin, payload).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    app.put(&at(&ext_host), &admin, body.clone()).await.assert(StatusCode::NO_CONTENT, "");
+    app.put(&at("10.0.0.1:5000"), &admin, body.clone()).await.assert(StatusCode::NO_CONTENT, "");
+    let listed = app.get(&creds, &viewer).await;
+    listed.assert(StatusCode::OK, "");
+    assert_eq!(listed.body["data"].as_array().unwrap().len(), 2);
+    assert_eq!(listed.body["data"][1]["host"], ext_host);
+    assert_eq!(listed.body["data"][1]["username"], "robot");
+    assert!(listed.body["data"][1]["updated_at"].is_string());
+    assert!(!listed.text.contains("password") && !listed.text.contains("s3cret"), "{}", listed.text);
+    let (sealed,): (Vec<u8>,) = sqlx::query_as("SELECT password_sealed FROM registry_credentials WHERE host = $1")
+        .bind(&ext_host)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("s3cret"));
+
+    // An image on that registry: the control plane does the token exchange
+    // with the stored credential and hands the node the bearer token.
+    let realm = external.url("/token");
+    external.on(move |seen| match seen.path.as_str() {
+        "/v2/" => common::web::Answer::empty(401)
+            .header("www-authenticate", format!("Bearer realm=\"{realm}\",service=\"ext-registry\"")),
+        "/token" if seen.header("authorization") == Some(&basic_auth("robot", "s3cret-pull-password")) => {
+            common::web::Answer::json(200, json!({ "token": "ext-pull-token-1", "expires_in": 300 }))
+        }
+        _ => common::web::Answer::empty(401),
+    });
+    let ext_image = format!("{ext_host}/acme/web@sha256:{digest}");
+    let blocked_image = format!("10.0.0.1:5000/acme/api@sha256:{digest}");
+    c.released(
+        staging,
+        json!({ "web": ext_image, "api": blocked_image, "jobs": image("jobs", 1) }),
+        Some(WEB_API_JOBS),
+    )
+    .await;
+    let desired = c.node.desired(0, 0).await.body;
+    let web = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == ext_image).expect("the new web");
+    assert_eq!(web["spec"]["image_pull"], json!({ "registry": ext_host, "token": "ext-pull-token-1" }));
+    let seen = external.requests();
+    let token_request = seen.iter().find(|s| s.path == "/token").expect("a token request");
+    assert_eq!(token_request.param("service").as_deref(), Some("ext-registry"));
+    assert_eq!(token_request.param("scope").as_deref(), Some("repository:acme/web:pull"));
+    assert!(seen.iter().all(|s| s.header("user-agent") == Some("oxarium-control-plane")));
+    // Handed out again within a minute without asking again.
+    let before = external.requests().len();
+    c.node.desired(0, 0).await;
+    assert_eq!(external.requests().len(), before);
+    // A private address that the operator did not list is never called; an
+    // image without a credential is pulled anonymously.
+    let api = of_service(&desired, "api");
+    assert_eq!(api[0]["spec"]["image_pull"], Value::Null, "{}", api[0]["spec"]);
+    assert_eq!(of_service(&desired, "jobs")[0]["spec"]["image_pull"], Value::Null);
+    // A registry that names a realm on a private address gets no credential.
+    app.put(&at(&ext_host), &admin, json!({ "username": "robot", "password": "s3cret-pull-password" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    external.clear();
+    external.on(|seen| match seen.path.as_str() {
+        "/v2/" => common::web::Answer::empty(401)
+            .header("www-authenticate", "Bearer realm=\"http://169.254.169.254/latest/meta-data\",service=\"x\""),
+        _ => common::web::Answer::empty(500),
+    });
+    let desired = c.node.desired(0, 0).await.body;
+    let web = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == ext_image).expect("web");
+    assert_eq!(web["spec"]["image_pull"], Value::Null);
+    assert_eq!(external.requests().len(), 1, "only the probe: {:?}", external.requests());
+
+    app.delete(&at(&ext_host), &admin).await.assert(StatusCode::NO_CONTENT, "");
+    app.delete(&at(&ext_host), &admin).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let audited = app.get(&format!("/v1/workspaces/{ws}/audit?action=registry_credential&limit=100"), owner).await;
+    audited.assert(StatusCode::OK, "");
+    let actions: Vec<&str> =
+        audited.body["data"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions.iter().filter(|a| **a == "registry_credential.set").count(), 3);
+    assert_eq!(actions.iter().filter(|a| **a == "registry_credential.deleted").count(), 1);
+    assert!(!audited.text.contains("s3cret"));
+    let logged = String::from_utf8_lossy(&logs().0.lock().unwrap()).into_owned();
+    assert!(!logged.contains("s3cret-pull-password") && !logged.contains("ext-pull-token-1"));
+    assert!(!logged.contains(&basic_auth("robot", "s3cret-pull-password")));
+}

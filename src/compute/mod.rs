@@ -8,6 +8,7 @@ pub mod controller;
 pub mod hostnames;
 pub mod jobs;
 pub mod model;
+pub mod registry;
 pub mod release;
 pub mod routes;
 pub mod spec;
@@ -40,6 +41,10 @@ pub struct Compute {
         std::sync::Mutex<std::collections::HashMap<Uuid, (crate::domain::NodeStatus, crate::domain::NodeHealth)>>,
     /// Deployments with a job ([`jobs`]) running in this process.
     pub jobs: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    /// The registry token signer (its key is loaded on first use).
+    pub signer: tokio::sync::OnceCell<registry::Signer>,
+    /// Pull tokens from external registries, kept for a minute.
+    pub pulls: registry::PullCache,
 }
 
 /// The built-in HTTP router workload's name and service identity.
