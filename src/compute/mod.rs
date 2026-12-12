@@ -294,6 +294,28 @@ pub async fn attention(state: &AppState, environment_ids: &[Uuid]) {
     state.fleet.kick_scheduler();
 }
 
+/// What [`suspend`] applies to.
+#[derive(Clone, Copy, Debug)]
+pub enum SuspendTarget {
+    Project(Uuid),
+    Environment(Uuid),
+}
+
+/// Suspends or resumes a project or one environment: its routed services
+/// answer `503` (`suspended`) at the HTTP routers until it is resumed
+/// (compute.md "The HTTP router", failure mapping). Instances are left as
+/// they are. No API calls this yet; billing and operators will.
+pub async fn suspend(state: &AppState, target: SuspendTarget, suspended: bool) -> AppResult<bool> {
+    let changed = match target {
+        SuspendTarget::Project(id) => repo::compute::set_project_suspended(&state.db, id, suspended).await?,
+        SuspendTarget::Environment(id) => repo::compute::set_environment_suspended(&state.db, id, suspended).await?,
+    };
+    if changed {
+        routes::changed(state).await;
+    }
+    Ok(changed)
+}
+
 /// Periodic compute maintenance (from [`crate::jobs`], every minute):
 /// deployments whose approval expired fail; lost notifications are made up
 /// for; nodes with app instances get a weekly `image.prune`.

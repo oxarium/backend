@@ -760,6 +760,32 @@ async fn promote_cancel_and_supersede() {
     assert_eq!((prod_sources.len(), staging_sources.len()), (1, 1));
     assert_ne!(prod_sources, staging_sources);
 
+    // `start` is only for a deployment that waits for its upload.
+    app.post_empty(&format!("/v1/deployments/{a_id}/start"), owner).await.assert(StatusCode::CONFLICT, "conflict");
+    app.post_empty(&format!("/v1/deployments/{}/start", Uuid::now_v7()), owner)
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+
+    // A suspended environment answers 503 at the routers; so does every
+    // environment of a suspended project. Resuming restores the status.
+    use oxarium_backend::compute::{SuspendTarget, suspend};
+    let before = c.router.snapshot().await.generation();
+    assert!(suspend(&app.state, SuspendTarget::Environment(staging), true).await.unwrap());
+    assert!(!suspend(&app.state, SuspendTarget::Environment(staging), true).await.unwrap(), "already suspended");
+    let routes = c.router.snapshot().await;
+    assert!(routes.generation() > before);
+    assert_eq!(routes.service_for(&staging_host).unwrap()["status"], "suspended");
+    assert_eq!(routes.service_for(&prod_host).unwrap()["status"], "active");
+    assert!(suspend(&app.state, SuspendTarget::Project(project), true).await.unwrap());
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.service_for(&prod_host).unwrap()["status"], "suspended");
+    assert!(suspend(&app.state, SuspendTarget::Environment(staging), false).await.unwrap());
+    assert_eq!(c.router.snapshot().await.service_for(&staging_host).unwrap()["status"], "suspended", "the project");
+    assert!(suspend(&app.state, SuspendTarget::Project(project), false).await.unwrap());
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.service_for(&staging_host).unwrap()["status"], "active");
+    assert_eq!(routes.service_for(&prod_host).unwrap()["status"], "active");
+
     // A newer deployment supersedes one that still waits.
     let first = c.deploy(owner, staging, json!({ "web": image("web", 3) }), None).await;
     let second = c.deploy(owner, staging, json!({ "web": image("web", 4) }), None).await;
@@ -1099,7 +1125,9 @@ async fn tier_limits_and_operator_changes() {
     // The paid limits of the routes follow the tier.
     let routes = c.router.snapshot().await;
     let service = routes.internal(prod, "web").unwrap();
-    assert_eq!(service["limits"]["max_requests"], 2000);
+    // Paid services have no request limit: the field is left out.
+    assert!(service["limits"].get("max_requests").is_none(), "{service}");
+    assert_eq!(service["limits"]["max_body_bytes"], 100 * 1024 * 1024);
 
     // Paid: several replicas, up to the paid maximum.
     let r = app.patch(&path, owner, json!({ "replicas": 3 })).await;

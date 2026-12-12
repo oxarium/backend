@@ -210,6 +210,14 @@ pub async fn get_deployment(
     Ok(Json(deployments::get(&state, &caller, path_id(&deployment_id)?).await?))
 }
 
+pub async fn start_deployment(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(deployment_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(deployments::start(&state, &caller, path_id(&deployment_id)?).await?))
+}
+
 pub async fn cancel_deployment(
     State(state): State<AppState>,
     Auth(caller): Auth,

@@ -1419,6 +1419,8 @@ pub struct RouteRow {
     pub tier: String,
     pub public: bool,
     pub route_status: String,
+    /// The environment or its project is suspended.
+    pub suspended: bool,
     pub port: Option<i32>,
     pub deployment_id: Option<Uuid>,
     pub environment_name: String,
@@ -1442,6 +1444,7 @@ pub struct RouteRow {
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
         "SELECT r.id AS runtime_id, r.environment_id, s.name, r.tier, r.public, r.route_status, \
+                (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL) AS suspended, \
                 (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
                 e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
@@ -1456,6 +1459,37 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
          ORDER BY r.id, i.id",
     )
     .fetch(conn)
+}
+
+/// Suspends or resumes an environment; `true` when that changed it.
+pub async fn set_environment_suspended(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    suspended: bool,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE environments SET suspended_at = CASE WHEN $2 THEN now() END \
+         WHERE id = $1 AND (suspended_at IS NOT NULL) <> $2",
+    )
+    .bind(id)
+    .bind(suspended)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() > 0)
+}
+
+/// Suspends or resumes a project (every environment of it); `true` when
+/// that changed it.
+pub async fn set_project_suspended(db: impl PgExecutor<'_>, id: Uuid, suspended: bool) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE projects SET suspended_at = CASE WHEN $2 THEN now() END \
+         WHERE id = $1 AND (suspended_at IS NOT NULL) <> $2",
+    )
+    .bind(id)
+    .bind(suspended)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() > 0)
 }
 
 /// Addresses of every environment's app instances, ordered by environment.

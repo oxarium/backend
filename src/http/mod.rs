@@ -184,6 +184,7 @@ fn api_routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
         )
         .route("/v1/deployments/{deployment_id}", get(compute::get_deployment))
+        .route("/v1/deployments/{deployment_id}/start", post(compute::start_deployment))
         .route("/v1/deployments/{deployment_id}/cancel", post(compute::cancel_deployment))
         .route("/v1/deployments/{deployment_id}/promote", post(compute::promote_deployment))
         .route("/v1/environments/{environment_id}/rollback", post(compute::rollback))

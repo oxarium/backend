@@ -34,9 +34,9 @@ const MAX_WAITERS: usize = 256;
 /// compute.md "The HTTP router", limits.
 const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 const RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
+/// Concurrent requests of a free service; paid services have no limit and
+/// the field is left out.
 pub const FREE_MAX_REQUESTS: u32 = 200;
-/// The contract only limits free services; paid ones get ten times that.
-pub const PAID_MAX_REQUESTS: u32 = 2000;
 const WAKE_PORT: u16 = 8491;
 
 /// Call after a change HTTP routers must see has committed (see
@@ -79,7 +79,8 @@ struct Host<'a> {
 
 #[derive(Serialize)]
 struct Limits {
-    max_requests: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_requests: Option<u32>,
     max_body_bytes: u64,
     response_head_timeout_s: u32,
 }
@@ -225,10 +226,12 @@ fn start(row: &RouteRow) -> Current {
             environment_id: row.environment_id,
             internal_name: format!("{}.internal", row.name),
             name: row.name.clone(),
-            status: row.route_status.clone(),
+            // A suspended project or environment answers `503` whatever a
+            // release is doing.
+            status: if row.suspended { "suspended".to_owned() } else { row.route_status.clone() },
             port,
             limits: Limits {
-                max_requests: if tier == ServiceTier::Free { FREE_MAX_REQUESTS } else { PAID_MAX_REQUESTS },
+                max_requests: (tier == ServiceTier::Free).then_some(FREE_MAX_REQUESTS),
                 max_body_bytes: MAX_BODY_BYTES,
                 response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
             },

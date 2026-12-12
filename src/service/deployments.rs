@@ -865,6 +865,21 @@ pub async fn restart_after_rotation(state: &AppState, environment_ids: &[Uuid]) 
     }
 }
 
+/// `POST /v1/deployments/{id}/start`: the source archive is uploaded; the
+/// deployment is queued. `409 conflict` when it does not wait for an upload
+/// (never did, or `start` was already called).
+pub async fn start(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deployment> {
+    let (row, access) = deployment_access(state, caller, id).await?;
+    access.require_in_project(Action::DeploymentWrite, row.project_id)?;
+    ensure_enabled(state)?;
+    if row.status != DeploymentStatus::AwaitingUpload {
+        return Err(AppError::conflict(ErrorCode::Conflict, "The deployment is not waiting for an upload."));
+    }
+    // Upload sources arrive with builds: until then no deployment is ever
+    // `awaiting_upload`.
+    Err(builds_unavailable())
+}
+
 /// `POST /v1/deployments/{id}/cancel`: until `migrating` starts.
 pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deployment> {
     let (row, access) = deployment_access(state, caller, id).await?;

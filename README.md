@@ -659,7 +659,7 @@ certificate (`POST /agent/v1/instances/{id}/certificate`) is accepted only on
 `services[].id` is the service **runtime** id (a service in one environment), so it is unique
 in the snapshot; `hosts[].service_id` refers to it. Internal names resolve per environment:
 a request arriving on the overlay listener belongs to the environment whose `sources` hold its
-peer address. Limits: `max_requests` 200 (free) / 2000 (paid), `max_body_bytes` 100 MiB,
+peer address. Limits: `max_requests` 200 (free; left out for paid services), `max_body_bytes` 100 MiB,
 `response_head_timeout_s` 60. Upstreams list only instances of the deployment being served that
 run and are not unhealthy (`running`), sleep (`sleeping`: call `wake_url`, then proxy), or
 drain after a switch (`draining`: no new requests). `status: releasing` with no upstream means
@@ -693,7 +693,8 @@ counters since the previous report; unknown ids are ignored.
 - A manual cron run is recognised as the first run its instance reports as started after the
   `instance.run` operation was created (reports carry no trigger).
 - `COMPUTE_DRAIN_S` (default 30, the contract's value) exists for tests and small installations.
-- Paid services get `max_requests: 2000` (the contract only gives the free value).
+- `services[].status: suspended` follows `projects.suspended_at` / `environments.suspended_at`
+  (`compute::suspend`). The contract defines no endpoint that suspends, so none exists yet.
 
 ## Tests
 
