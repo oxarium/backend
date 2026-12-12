@@ -1,0 +1,534 @@
+//! Control-plane tables of Unified Auth (auth.md "Where things are stored"):
+//! settings, OIDC client settings, signing keys, secret keys. Users live in
+//! the Workspace DB ([`crate::enduser::store`]).
+
+use sqlx::{FromRow, PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::Sealed;
+
+#[derive(Clone, Debug, FromRow)]
+pub struct WorkspaceAuthRow {
+    pub workspace_id: Uuid,
+    pub enabled: bool,
+    pub signup: String,
+    pub method_google: bool,
+    pub method_email_code: bool,
+    pub method_password: bool,
+    pub google_client_id: Option<String>,
+    pub google_secret_key_id: Option<String>,
+    pub google_secret_sealed: Option<Vec<u8>>,
+    pub sender_from: Option<String>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<i32>,
+    pub smtp_username: Option<String>,
+    pub smtp_password_key_id: Option<String>,
+    pub smtp_password_sealed: Option<Vec<u8>>,
+    pub users_total: i64,
+    pub users_new_7d: i64,
+    pub users_active_7d: i64,
+    pub users_banned: i64,
+}
+
+impl WorkspaceAuthRow {
+    /// What a workspace has before anyone saved settings.
+    pub fn defaults(workspace_id: Uuid) -> Self {
+        Self {
+            workspace_id,
+            enabled: false,
+            signup: "open".to_owned(),
+            method_google: false,
+            method_email_code: true,
+            method_password: false,
+            google_client_id: None,
+            google_secret_key_id: None,
+            google_secret_sealed: None,
+            sender_from: None,
+            smtp_host: None,
+            smtp_port: None,
+            smtp_username: None,
+            smtp_password_key_id: None,
+            smtp_password_sealed: None,
+            users_total: 0,
+            users_new_7d: 0,
+            users_active_7d: 0,
+            users_banned: 0,
+        }
+    }
+}
+
+const WORKSPACE_AUTH_COLUMNS: &str = "workspace_id, enabled, signup, method_google, method_email_code, \
+    method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, smtp_host, \
+    smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
+    users_active_7d, users_banned";
+
+pub async fn settings(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<WorkspaceAuthRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {WORKSPACE_AUTH_COLUMNS} FROM workspace_auth WHERE workspace_id = $1"
+    )))
+    .bind(workspace_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Writes the whole settings row (the counters are kept).
+pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO workspace_auth (workspace_id, enabled, signup, method_google, method_email_code, \
+                method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, \
+                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+         ON CONFLICT (workspace_id) DO UPDATE SET \
+           enabled = EXCLUDED.enabled, signup = EXCLUDED.signup, method_google = EXCLUDED.method_google, \
+           method_email_code = EXCLUDED.method_email_code, method_password = EXCLUDED.method_password, \
+           google_client_id = EXCLUDED.google_client_id, google_secret_key_id = EXCLUDED.google_secret_key_id, \
+           google_secret_sealed = EXCLUDED.google_secret_sealed, sender_from = EXCLUDED.sender_from, \
+           smtp_host = EXCLUDED.smtp_host, smtp_port = EXCLUDED.smtp_port, smtp_username = EXCLUDED.smtp_username, \
+           smtp_password_key_id = EXCLUDED.smtp_password_key_id, \
+           smtp_password_sealed = EXCLUDED.smtp_password_sealed, updated_at = now()",
+    )
+    .bind(row.workspace_id)
+    .bind(row.enabled)
+    .bind(&row.signup)
+    .bind(row.method_google)
+    .bind(row.method_email_code)
+    .bind(row.method_password)
+    .bind(&row.google_client_id)
+    .bind(&row.google_secret_key_id)
+    .bind(&row.google_secret_sealed)
+    .bind(&row.sender_from)
+    .bind(&row.smtp_host)
+    .bind(row.smtp_port)
+    .bind(&row.smtp_username)
+    .bind(&row.smtp_password_key_id)
+    .bind(&row.smtp_password_sealed)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Whether end-user sign-in is enabled for the workspace.
+pub async fn is_enabled(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workspace_auth WHERE workspace_id = $1 AND enabled)")
+        .bind(workspace_id)
+        .fetch_one(db)
+        .await
+}
+
+/// Changes a workspace's slug (unique on the instance).
+pub async fn set_slug(db: impl PgExecutor<'_>, workspace_id: Uuid, slug: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE workspaces SET slug = $2 WHERE id = $1")
+        .bind(workspace_id)
+        .bind(slug)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The workspace behind a sign-in host's first label, with sign-in enabled.
+#[derive(Clone, Debug, FromRow)]
+pub struct HostRow {
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub slug: String,
+}
+
+pub async fn host(db: impl PgExecutor<'_>, slug: &str) -> Result<Option<HostRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT w.id AS workspace_id, w.name AS workspace_name, w.slug \
+           FROM workspaces w JOIN workspace_auth a ON a.workspace_id = w.id \
+          WHERE w.slug = $1 AND a.enabled",
+    )
+    .bind(slug)
+    .fetch_optional(db)
+    .await
+}
+
+// ------------------------------------------------------------------ projects (OIDC clients)
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProjectAuthRow {
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_name: String,
+    pub project_ref: String,
+    pub disabled_methods: Vec<String>,
+    pub app_name: Option<String>,
+    pub accent: Option<String>,
+    pub logo_url: Option<String>,
+    pub terms_url: Option<String>,
+    pub privacy_url: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+    pub users_total: i64,
+    pub users_new_7d: i64,
+    pub users_active_7d: i64,
+    pub users_banned: i64,
+}
+
+const PROJECT_AUTH_SELECT: &str = "SELECT p.id AS project_id, p.workspace_id, p.name AS project_name, \
+    p.ref AS project_ref, COALESCE(a.disabled_methods, '{}') AS disabled_methods, a.app_name, a.accent, a.logo_url, \
+    a.terms_url, a.privacy_url, COALESCE(a.redirect_uris, '{}') AS redirect_uris, \
+    COALESCE(a.post_logout_redirect_uris, '{}') AS post_logout_redirect_uris, \
+    COALESCE(a.users_total, 0) AS users_total, COALESCE(a.users_new_7d, 0) AS users_new_7d, \
+    COALESCE(a.users_active_7d, 0) AS users_active_7d, COALESCE(a.users_banned, 0) AS users_banned \
+    FROM projects p LEFT JOIN project_auth a ON a.project_id = p.id";
+
+pub async fn project_settings(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+) -> Result<Option<ProjectAuthRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{PROJECT_AUTH_SELECT} WHERE p.id = $1")))
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// The OIDC client `client_id` (a project ref) of a workspace.
+pub async fn client(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    client_id: &str,
+) -> Result<Option<ProjectAuthRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{PROJECT_AUTH_SELECT} WHERE p.workspace_id = $1 AND p.ref = $2")))
+        .bind(workspace_id)
+        .bind(client_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn put_project_settings(db: impl PgExecutor<'_>, row: &ProjectAuthRow) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO project_auth (project_id, workspace_id, disabled_methods, app_name, accent, logo_url, \
+                terms_url, privacy_url, redirect_uris, post_logout_redirect_uris) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (project_id) DO UPDATE SET \
+           disabled_methods = EXCLUDED.disabled_methods, app_name = EXCLUDED.app_name, accent = EXCLUDED.accent, \
+           logo_url = EXCLUDED.logo_url, terms_url = EXCLUDED.terms_url, privacy_url = EXCLUDED.privacy_url, \
+           redirect_uris = EXCLUDED.redirect_uris, \
+           post_logout_redirect_uris = EXCLUDED.post_logout_redirect_uris, updated_at = now()",
+    )
+    .bind(row.project_id)
+    .bind(row.workspace_id)
+    .bind(&row.disabled_methods)
+    .bind(&row.app_name)
+    .bind(&row.accent)
+    .bind(&row.logo_url)
+    .bind(&row.terms_url)
+    .bind(&row.privacy_url)
+    .bind(&row.redirect_uris)
+    .bind(&row.post_logout_redirect_uris)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// A hostname the project's own services answer on.
+#[derive(Clone, Debug, FromRow)]
+pub struct ServiceHostRow {
+    pub environment_id: Uuid,
+    pub environment_name: String,
+    pub environment_kind: String,
+    pub service_name: String,
+}
+
+/// Public routed services of every environment of the project (their
+/// default hostnames are derived by the caller).
+pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<ServiceHostRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id AS environment_id, e.name AS environment_name, e.kind AS environment_kind, \
+                s.name AS service_name \
+           FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+           JOIN environments e ON e.id = r.environment_id \
+          WHERE e.project_id = $1 AND r.public AND s.kind IN ('web', 'api') \
+          ORDER BY e.kind DESC, e.name, s.name LIMIT 500",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Active custom domains of the project: (hostname, environment kind).
+pub async fn custom_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.hostname, e.kind FROM domains d JOIN environments e ON e.id = d.environment_id \
+          WHERE d.project_id = $1 AND d.status = 'active' AND d.redirect_to IS NULL ORDER BY d.hostname LIMIT 500",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
+// ------------------------------------------------------------------ signing keys
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SigningKeyRow {
+    pub id: Uuid,
+    pub kid: String,
+    pub public_key: Vec<u8>,
+    pub private_key_id: String,
+    pub private_sealed: Vec<u8>,
+    pub created_at: OffsetDateTime,
+    pub rotated_at: Option<OffsetDateTime>,
+}
+
+pub async fn current_signing_key(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM auth_signing_keys WHERE workspace_id = $1 AND rotated_at IS NULL")
+        .bind(workspace_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn insert_signing_key(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    workspace_id: Uuid,
+    kid: &str,
+    public_key: &[u8],
+    private: &Sealed,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auth_signing_keys (id, workspace_id, kid, public_key, private_key_id, private_sealed) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(workspace_id)
+    .bind(kid)
+    .bind(public_key)
+    .bind(&private.key_id)
+    .bind(&private.blob)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The current key and the keys rotated after `overlap_since`, newest first.
+pub async fn signing_keys(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    overlap_since: OffsetDateTime,
+) -> Result<Vec<SigningKeyRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, kid, public_key, private_key_id, private_sealed, created_at, rotated_at \
+           FROM auth_signing_keys \
+          WHERE workspace_id = $1 AND (rotated_at IS NULL OR rotated_at > $2) ORDER BY created_at DESC, id DESC",
+    )
+    .bind(workspace_id)
+    .bind(overlap_since)
+    .fetch_all(db)
+    .await
+}
+
+/// Current keys created before `before`: (workspace id, key id).
+pub async fn signing_keys_due(
+    db: impl PgExecutor<'_>,
+    before: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT workspace_id, id FROM auth_signing_keys WHERE rotated_at IS NULL AND created_at < $1 \
+          ORDER BY created_at LIMIT $2",
+    )
+    .bind(before)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Marks a current key rotated; `false` when another replica did it first.
+pub async fn retire_signing_key(conn: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query("UPDATE auth_signing_keys SET rotated_at = now() WHERE id = $1 AND rotated_at IS NULL")
+        .bind(id)
+        .execute(conn)
+        .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn delete_retired_signing_keys(db: impl PgExecutor<'_>, before: OffsetDateTime) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query("DELETE FROM auth_signing_keys WHERE rotated_at IS NOT NULL AND rotated_at < $1")
+        .bind(before)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+// ------------------------------------------------------------------ secret keys
+
+/// Environments of a workspace (or of one project): (environment id, project id, project ref).
+pub async fn environments(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<Vec<(Uuid, Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, p.id, p.ref FROM environments e JOIN projects p ON p.id = e.project_id \
+          WHERE p.workspace_id = $1 AND ($2::uuid IS NULL OR p.id = $2) ORDER BY e.id",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn has_secret_key(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth_secret_keys WHERE environment_id = $1 AND expires_at IS NULL)",
+    )
+    .bind(environment_id)
+    .fetch_one(db)
+    .await
+}
+
+/// Gives the environment's current key an end; returns when it ends.
+pub async fn expire_secret_key(
+    conn: &mut PgConnection,
+    environment_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE auth_secret_keys SET expires_at = $2 WHERE environment_id = $1 AND expires_at IS NULL \
+         RETURNING expires_at",
+    )
+    .bind(environment_id)
+    .bind(at)
+    .fetch_optional(conn)
+    .await
+}
+
+pub async fn insert_secret_key(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    environment_id: Uuid,
+    key_hash: &[u8; 32],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auth_secret_keys (id, workspace_id, project_id, environment_id, key_hash) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(environment_id)
+    .bind(&key_hash[..])
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Whose key this is, if it is valid now.
+#[derive(Clone, Debug, FromRow)]
+pub struct SecretKeyOwner {
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub project_ref: String,
+    pub environment_id: Uuid,
+    pub environment_kind: String,
+}
+
+pub async fn secret_key_owner(
+    db: impl PgExecutor<'_>,
+    key_hash: &[u8; 32],
+) -> Result<Option<SecretKeyOwner>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT k.workspace_id, k.project_id, p.ref AS project_ref, k.environment_id, e.kind AS environment_kind \
+           FROM auth_secret_keys k JOIN projects p ON p.id = k.project_id \
+           JOIN environments e ON e.id = k.environment_id \
+          WHERE k.key_hash = $1 AND (k.expires_at IS NULL OR k.expires_at > now())",
+    )
+    .bind(&key_hash[..])
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn delete_expired_secret_keys(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query("DELETE FROM auth_secret_keys WHERE expires_at IS NOT NULL AND expires_at < now()")
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+// ------------------------------------------------------------------ counters
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UserCounts {
+    pub total: i64,
+    pub new_7d: i64,
+    pub active_7d: i64,
+    pub banned: i64,
+}
+
+pub async fn set_workspace_counts(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    c: UserCounts,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE workspace_auth SET users_total = $2, users_new_7d = $3, users_active_7d = $4, users_banned = $5, \
+                users_counted_at = now() WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .bind(c.total)
+    .bind(c.new_7d)
+    .bind(c.active_7d)
+    .bind(c.banned)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn set_project_counts(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    c: UserCounts,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO project_auth (project_id, workspace_id, users_total, users_new_7d, users_active_7d, users_banned) \
+         SELECT p.id, p.workspace_id, $3, $4, $5, $6 FROM projects p WHERE p.id = $2 AND p.workspace_id = $1 \
+         ON CONFLICT (project_id) DO UPDATE SET users_total = EXCLUDED.users_total, \
+           users_new_7d = EXCLUDED.users_new_7d, users_active_7d = EXCLUDED.users_active_7d, \
+           users_banned = EXCLUDED.users_banned",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(c.total)
+    .bind(c.new_7d)
+    .bind(c.active_7d)
+    .bind(c.banned)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+// ------------------------------------------------------------------ the Workspace DB
+
+/// The workspace's Workspace DB: (ref, status, whether the system migration
+/// `migration` is recorded).
+pub async fn workspace_database(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    migration: &str,
+) -> Result<Option<(String, String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.ref, d.status, EXISTS (SELECT 1 FROM database_system_migrations m \
+                                          WHERE m.database_id = d.id AND m.name = $2) \
+           FROM databases d WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting'",
+    )
+    .bind(workspace_id)
+    .bind(migration)
+    .fetch_optional(db)
+    .await
+}
+
+/// Project roles of the workspace's Workspace DB: (role, project id).
+pub async fn project_roles(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.role, c.project_id FROM database_credentials c JOIN databases d ON d.id = c.database_id \
+          WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting' AND c.project_id IS NOT NULL",
+    )
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}

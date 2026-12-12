@@ -12,6 +12,7 @@ pub mod builds;
 pub mod compute;
 pub mod databases;
 pub mod domains;
+pub mod enduser;
 pub mod environments;
 pub mod fleet;
 pub mod github;
