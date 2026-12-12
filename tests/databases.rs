@@ -2393,7 +2393,7 @@ async fn system_migrations_are_queued_in_order_and_their_sql_runs() {
             .replace("AUTHORIZATION migration", &format!("AUTHORIZATION {}", pg_role(&db_ref, "migration")))
     };
     let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
-    for migration in oxarium_backend::db::migrations::MIGRATIONS {
+    for migration in oxarium_backend::db::migrations::MIGRATIONS.iter().filter(|m| !m.auth_only) {
         let sql = format!("BEGIN;\n{}\nCOMMIT;", rename(migration.sql));
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
             .execute(&mut admin)

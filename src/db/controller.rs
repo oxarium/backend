@@ -696,14 +696,27 @@ async fn collect_volumes(conn: &mut PgConnection, effects: &mut Effects) -> AppR
 
 /// Queues the next missing system migration of ready databases.
 async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> AppResult<bool> {
-    let project_total = migrations::count(crate::domain::DatabaseKind::Project) as i64;
-    let workspace_total = migrations::count(crate::domain::DatabaseKind::Workspace) as i64;
-    let candidates = repo::databases::migration_candidates(&mut *conn, project_total, workspace_total, BATCH).await?;
+    use crate::domain::DatabaseKind::{Project, Workspace};
+    let project_total = migrations::count(Project, false) as i64;
+    let workspace_total = migrations::count(Workspace, false) as i64;
+    let auth_total = migrations::count(Workspace, true) as i64;
+    let candidates =
+        repo::databases::migration_candidates(&mut *conn, project_total, workspace_total, auth_total, BATCH).await?;
     let system = Actor::system();
     for c in &candidates {
-        let Some(next) = migrations::for_kind(c.kind).find(|m| !c.applied.iter().any(|a| a == m.name)) else {
+        let Some(next) = migrations::for_kind(c.kind, c.auth).find(|m| !c.applied.iter().any(|a| a == m.name)) else {
             continue;
         };
+        let verifier = if next.auth_only {
+            repo::databases::credentials(&mut *conn, c.id)
+                .await?
+                .iter()
+                .find(|cred| cred.role == spec::PLATFORM_ROLE)
+                .map(repo::databases::CredentialRow::verifier)
+        } else {
+            None
+        };
+        let Some(sql) = migrations::render(next, verifier.as_deref()) else { continue };
         let mut tx = conn.begin().await?;
         repo::fleet::lock_nodes(&mut tx, &[c.node_id]).await?;
         let queued = repo::databases::insert_operation(
@@ -712,7 +725,7 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
             Some(c.id),
             None,
             "postgres.system_migration",
-            &json!({ "instance_id": c.instance_id, "name": next.name, "sql": next.sql }),
+            &json!({ "instance_id": c.instance_id, "name": next.name, "sql": sql }),
             &system,
             600,
         )

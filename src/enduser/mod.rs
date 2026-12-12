@@ -2,6 +2,7 @@
 //! of the apps a workspace hosts.
 //!
 //! - [`keys`]: per-workspace ES256 signing keys, JWKS, JWT.
+//! - [`schema`]: the `auth` / `auth_private` schemas of a Workspace DB.
 //! - [`clients`]: projects as OIDC clients (redirect and logout URIs).
 //! - [`runtime`]: the auth runtime, a second HTTP listener of this binary
 //!   (`[D 1]`); in this slice it serves the JWKS.
@@ -11,6 +12,7 @@
 pub mod clients;
 pub mod keys;
 pub mod runtime;
+pub mod schema;
 
 use std::sync::Arc;
 use std::time::Duration;

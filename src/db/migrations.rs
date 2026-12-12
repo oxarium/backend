@@ -9,6 +9,9 @@ use crate::domain::DatabaseKind;
 pub struct SystemMigration {
     pub name: &'static str,
     pub workspace_only: bool,
+    /// Only for Workspace DBs of workspaces with end-user sign-in enabled
+    /// (auth.md "Workspace DB changes").
+    pub auth_only: bool,
     pub sql: &'static str,
 }
 
@@ -16,6 +19,7 @@ pub const MIGRATIONS: &[SystemMigration] = &[
     SystemMigration {
         name: "0001_platform",
         workspace_only: false,
+        auth_only: false,
         sql: r#"
 DO $$
 BEGIN
@@ -42,6 +46,7 @@ GRANT SELECT, INSERT ON _platform.migrations TO migration;
     SystemMigration {
         name: "0002_workspace_schemas",
         workspace_only: true,
+        auth_only: false,
         sql: r#"
 DO $$
 BEGIN
@@ -65,19 +70,47 @@ REVOKE ALL ON auth.users_view FROM PUBLIC;
 CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
 "#,
     },
+    SystemMigration {
+        name: "auth_0001_platform_role",
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::PLATFORM_ROLE_SQL,
+    },
+    SystemMigration {
+        name: crate::enduser::schema::LATEST,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::SCHEMA_SQL,
+    },
 ];
 
-/// The migrations a database of `kind` needs, in order.
-pub fn for_kind(kind: DatabaseKind) -> impl Iterator<Item = &'static SystemMigration> {
-    MIGRATIONS.iter().filter(move |m| !m.workspace_only || kind == DatabaseKind::Workspace)
+/// The migrations a database of `kind` needs, in order (`auth`: the
+/// workspace has end-user sign-in enabled).
+pub fn for_kind(kind: DatabaseKind, auth: bool) -> impl Iterator<Item = &'static SystemMigration> {
+    MIGRATIONS.iter().filter(move |m| (!m.workspace_only || kind == DatabaseKind::Workspace) && (!m.auth_only || auth))
 }
 
-pub fn count(kind: DatabaseKind) -> usize {
-    for_kind(kind).count()
+pub fn count(kind: DatabaseKind, auth: bool) -> usize {
+    for_kind(kind, auth).count()
+}
+
+/// The SQL of a migration for one database: `auth_0001_platform_role`
+/// carries the role's SCRAM verifier (`None` without one: not ready yet).
+pub fn render(migration: &SystemMigration, platform_verifier: Option<&str>) -> Option<String> {
+    use crate::enduser::schema::VERIFIER_PLACEHOLDER;
+    if !migration.sql.contains(VERIFIER_PLACEHOLDER) {
+        return Some(migration.sql.to_owned());
+    }
+    let verifier = platform_verifier?;
+    // A verifier is `SCRAM-SHA-256$<n>:<base64>$<base64>:<base64>`.
+    let safe = verifier.starts_with("SCRAM-SHA-256$")
+        && verifier.len() <= 200
+        && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || b"$:+/=-".contains(&b));
+    safe.then(|| migration.sql.replace(VERIFIER_PLACEHOLDER, verifier))
 }
 
 /// Schemas the console and schema browser flag as platform-owned.
-pub const LOCKED_SCHEMAS: &[&str] = &["_platform", "auth", "billing", "ledger"];
+pub const LOCKED_SCHEMAS: &[&str] = &["_platform", "auth", "auth_private", "billing", "ledger"];
 
 #[cfg(test)]
 mod tests {
@@ -90,7 +123,22 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(names, sorted);
         assert!(names.iter().all(|n| n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')));
-        assert_eq!(count(DatabaseKind::Project), 1);
-        assert_eq!(count(DatabaseKind::Workspace), 2);
+        assert_eq!(count(DatabaseKind::Project, false), 1);
+        assert_eq!(count(DatabaseKind::Project, true), 1);
+        assert_eq!(count(DatabaseKind::Workspace, false), 2);
+        assert_eq!(count(DatabaseKind::Workspace, true), 4);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::enduser::schema::LATEST));
+    }
+
+    #[test]
+    fn the_platform_verifier_is_rendered_only_when_well_formed() {
+        let role = &MIGRATIONS[2];
+        assert_eq!(render(role, None), None);
+        assert_eq!(render(role, Some("x'; DROP ROLE app; --")), None);
+        let verifier = "SCRAM-SHA-256$4096:c2FsdHNhbHQ=$c3RvcmVk:c2VydmVy";
+        let Some(sql) = render(role, Some(verifier)) else { panic!("render") };
+        assert!(sql.contains(&format!("PASSWORD '{verifier}'")));
+        assert!(!sql.contains("{{"));
+        assert_eq!(render(&MIGRATIONS[0], None).as_deref(), Some(MIGRATIONS[0].sql));
     }
 }

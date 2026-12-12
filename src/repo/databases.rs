@@ -1325,6 +1325,8 @@ pub struct MigrationCandidate {
     pub kind: DatabaseKind,
     pub instance_id: Uuid,
     pub node_id: Uuid,
+    /// The workspace has end-user sign-in enabled (Workspace DBs only).
+    pub auth: bool,
     pub applied: Vec<String>,
 }
 
@@ -1332,25 +1334,28 @@ pub async fn migration_candidates(
     db: impl PgExecutor<'_>,
     project_total: i64,
     workspace_total: i64,
+    auth_total: i64,
     limit: i64,
 ) -> Result<Vec<MigrationCandidate>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.id, d.kind, i.id AS instance_id, i.node_id, \
+        "SELECT d.id, d.kind, i.id AS instance_id, i.node_id, a.workspace_id IS NOT NULL AS auth, \
                 COALESCE((SELECT array_agg(name ORDER BY name) FROM database_system_migrations m \
                           WHERE m.database_id = d.id), '{}') AS applied \
          FROM databases d JOIN instances i ON i.id = d.instance_id JOIN nodes n ON n.id = i.node_id \
+         LEFT JOIN workspace_auth a ON a.workspace_id = d.workspace_id AND a.enabled AND d.kind = 'workspace' \
          WHERE d.status = 'ready' AND d.op IS NULL AND i.state = 'running' AND i.state_generation = i.generation \
            AND n.health = 'healthy' \
            AND (SELECT count(*) FROM database_system_migrations m WHERE m.database_id = d.id) \
-               < CASE d.kind WHEN 'workspace' THEN $2 ELSE $1 END \
+               < CASE WHEN d.kind <> 'workspace' THEN $1 WHEN a.workspace_id IS NOT NULL THEN $3 ELSE $2 END \
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.database_id = d.id \
                              AND o.kind = 'postgres.system_migration' \
                              AND (o.state IN ('pending', 'running') \
                                   OR (o.state = 'failed' AND o.completed_at > now() - interval '5 minutes'))) \
-         ORDER BY d.id LIMIT $3",
+         ORDER BY d.id LIMIT $4",
     )
     .bind(project_total)
     .bind(workspace_total)
+    .bind(auth_total)
     .bind(limit)
     .fetch_all(db)
     .await
