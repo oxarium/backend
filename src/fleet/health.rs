@@ -27,9 +27,13 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
     for change in &changes {
         tracing::info!(node_id = %change.id, hostname = %change.hostname, from = %change.old, to = %change.new,
             "node health changed");
+        // A service whose only instances are on a `suspect` node is sent as
+        // `releasing`, so that transition changes the snapshot as well.
+        if [change.new, change.old].iter().any(|h| matches!(h, NodeHealth::Down | NodeHealth::Suspect)) {
+            routes = state.config.compute.enabled();
+        }
         if change.new == NodeHealth::Down || change.old == NodeHealth::Down {
             reschedule = true;
-            routes = state.config.compute.enabled();
             repo::audit::insert(
                 &mut *tx,
                 &audit

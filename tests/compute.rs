@@ -1989,6 +1989,21 @@ async fn nodes_come_and_go_and_environments_are_deleted() {
     assert_eq!(upstreams[0]["node_id"], second.node_id.unwrap().to_string());
     assert_eq!(c.runtime(prod, "web").await["status"], "running");
 
+    // The node of the only instance is suspect: the router is told to hold
+    // requests (`releasing`), and the upstream stays.
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(second.node_id.unwrap())
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let before = c.router.snapshot().await;
+    assert_eq!(before.service_for(&host).unwrap()["status"], "active");
+    oxarium_backend::fleet::health::run_once(&app.state).await.unwrap();
+    let held = c.router.snapshot().await;
+    assert!(held.0["generation"].as_i64() > before.0["generation"].as_i64());
+    assert_eq!(held.service_for(&host).unwrap()["status"], "releasing");
+    assert_eq!(Routes::upstreams(held.service_for(&host).unwrap()).len(), 1);
+
     // The node goes down: its instances are placed again elsewhere.
     let third = c.app.ready_node(&c.fleet, owner, "compute", "compute-3").await;
     sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
@@ -2010,6 +2025,7 @@ async fn nodes_come_and_go_and_environments_are_deleted() {
     assert_eq!(c.runtime(prod, "web").await["status"], "running");
     let routes = c.router.snapshot().await;
     assert_eq!(routes.service_for(&host).unwrap()["upstreams"][0]["node_id"], third.node_id.unwrap().to_string());
+    assert_eq!(routes.service_for(&host).unwrap()["status"], "active");
 
     // Deleting an environment removes what it runs, from the node and the routes.
     app.delete(&format!("/v1/environments/{staging}"), owner).await.assert(StatusCode::NO_CONTENT, "");

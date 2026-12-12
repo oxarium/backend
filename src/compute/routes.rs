@@ -214,6 +214,10 @@ fn certificate_json(state: &AppState, row: &CertificateRow, out: &mut Vec<u8>) -
 
 struct Current {
     service: Service,
+    /// Upstreams that take new requests (running or sleeping), and whether
+    /// one of them is on a node that is not `suspect`.
+    serving: usize,
+    on_healthy_node: bool,
     public: bool,
     environment_name: String,
     environment_kind: String,
@@ -240,6 +244,8 @@ fn start(row: &RouteRow) -> Current {
             },
             upstreams: Vec::new(),
         },
+        serving: 0,
+        on_healthy_node: false,
         public: row.public,
         environment_name: row.environment_name.clone(),
         environment_kind: row.environment_kind.clone(),
@@ -294,7 +300,13 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     {
         let mut rows = repo::compute::route_rows(&mut tx);
         let mut current: Option<Current> = None;
-        let flush = |out: &mut Writer, done: Current| {
+        let flush = |out: &mut Writer, mut done: Current| {
+            // The node of the only instances is `suspect`: the router holds
+            // requests for new routes instead of failing them (compute.md
+            // "The HTTP router"; it sees no node health itself).
+            if done.service.status == "active" && done.serving > 0 && !done.on_healthy_node {
+                done.service.status = "releasing".to_owned();
+            }
             out.push_service(
                 &done.service,
                 done.public,
@@ -312,6 +324,10 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             if let Some(c) = current.as_mut()
                 && let Some(upstream) = upstream_of(&row, c.service.port)
             {
+                if upstream.state != "draining" {
+                    c.serving += 1;
+                    c.on_healthy_node |= row.node_health.as_deref() != Some("suspect");
+                }
                 c.service.upstreams.push(upstream);
             }
         }
