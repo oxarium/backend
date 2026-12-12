@@ -1627,6 +1627,7 @@ async fn compute_not_ready_without_configuration() {
     let meta = app.get("/v1/meta", &Auth::None).await;
     let features: Vec<&str> = meta.body["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert!(!features.contains(&"compute"), "{features:?}");
+    assert!(meta.body["registry_host"].is_null(), "{}", meta.text);
     // The parts of Compute that need configuration are named only when usable,
     // and their endpoints say "not on this server", not "not found".
     for part in ["domains", "logs", "deploys", "registries", "builds", "github"] {
@@ -2160,6 +2161,8 @@ async fn registry_tokens_and_pull_credentials() {
     let app = &c.app;
     let owner = &c.owner.auth;
     let ws = c.owner.workspace_id;
+    // Clients learn where to push from the meta document.
+    assert_eq!(app.get("/v1/meta", &Auth::None).await.body["registry_host"], REGISTRY_HOST);
     let (project, _prod) = app.create_project(owner, ws, "shop").await;
     let staging = app.create_environment(owner, project, "staging").await;
     let (other_project, _) = app.create_project(owner, ws, "blog").await;

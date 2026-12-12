@@ -10,6 +10,8 @@ use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind, Role
 pub struct Meta {
     pub version: &'static str,
     pub setup_required: bool,
+    /// Host of the instance's image registry; `None` while there is none.
+    pub registry_host: Option<String>,
     pub features: Vec<&'static str>,
 }
 
