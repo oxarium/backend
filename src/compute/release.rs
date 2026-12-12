@@ -196,12 +196,13 @@ pub enum Drain {
 
 pub fn drain(
     draining_since: OffsetDateTime,
+    drain: Duration,
     stop_grace_s: u32,
     stop_asked: bool,
     reported_stopped: bool,
     now: OffsetDateTime,
 ) -> Drain {
-    let stop_at = draining_since + DRAIN;
+    let stop_at = draining_since + drain;
     let remove_at = stop_at + Duration::seconds(i64::from(stop_grace_s));
     if now >= remove_at || (stop_asked && reported_stopped) {
         Drain::Remove
@@ -354,15 +355,15 @@ mod tests {
     fn drain_timers() {
         let since = now();
         let at = |s: i64| since + Duration::seconds(s);
-        assert_eq!(drain(since, 10, false, false, at(0)), Drain::Keep(at(30)));
-        assert_eq!(drain(since, 10, false, false, at(29)), Drain::Keep(at(30)));
-        assert_eq!(drain(since, 10, false, false, at(30)), Drain::Stop(at(40)));
-        assert_eq!(drain(since, 10, true, false, at(31)), Drain::Keep(at(40)));
+        assert_eq!(drain(since, DRAIN, 10, false, false, at(0)), Drain::Keep(at(30)));
+        assert_eq!(drain(since, DRAIN, 10, false, false, at(29)), Drain::Keep(at(30)));
+        assert_eq!(drain(since, DRAIN, 10, false, false, at(30)), Drain::Stop(at(40)));
+        assert_eq!(drain(since, DRAIN, 10, true, false, at(31)), Drain::Keep(at(40)));
         // Reported stopped after the stop was asked: gone before the grace ends.
-        assert_eq!(drain(since, 10, true, true, at(31)), Drain::Remove);
+        assert_eq!(drain(since, DRAIN, 10, true, true, at(31)), Drain::Remove);
         // A sleeping (stopped) instance is not removed before it was asked to stop.
-        assert_eq!(drain(since, 10, false, true, at(5)), Drain::Keep(at(30)));
-        assert_eq!(drain(since, 10, true, false, at(40)), Drain::Remove);
-        assert_eq!(drain(since, 0, false, false, at(30)), Drain::Remove);
+        assert_eq!(drain(since, DRAIN, 10, false, true, at(5)), Drain::Keep(at(30)));
+        assert_eq!(drain(since, DRAIN, 10, true, false, at(40)), Drain::Remove);
+        assert_eq!(drain(since, DRAIN, 0, false, false, at(30)), Drain::Remove);
     }
 }

@@ -1038,6 +1038,19 @@ pub async fn enqueue_all(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
     Ok(done.rows_affected())
 }
 
+/// Environments with app instances on `node_ids`.
+pub async fn enqueue_for_nodes(db: impl PgExecutor<'_>, node_ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO compute_attention (environment_id) \
+         SELECT DISTINCT environment_id FROM instances WHERE node_id = ANY($1) AND environment_id IS NOT NULL \
+         ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)",
+    )
+    .bind(node_ids)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 /// Takes up to `limit` due environments off the queue.
 pub async fn take_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(

@@ -354,10 +354,16 @@ pub async fn instance_certificate(
     })
 }
 
-/// A `db-router` service certificate → its instance id: unexpired (`401`),
-/// the instance exists, belongs to a `db-router` system workload and its
-/// node is not removed (`403`). Node certificates get `403`.
-pub async fn authenticate_router(state: &AppState, conn: &AgentConn) -> AppResult<(Uuid, Uuid)> {
+/// A service certificate with `identity` (`db-router` or `http-router`) →
+/// its instance id: unexpired (`401`), the instance exists, belongs to a
+/// system workload with that identity and its node is not removed (`403`).
+/// Node certificates and other identities get `403`: each identity is
+/// accepted on its own endpoints only.
+pub async fn authenticate_router(
+    state: &AppState,
+    conn: &AgentConn,
+    expected: &'static str,
+) -> AppResult<(Uuid, Uuid)> {
     let service = match conn.identity {
         None => return Err(AppError::client_certificate_required()),
         Some(PeerIdentity::Node(_)) => return Err(AppError::forbidden()),
@@ -366,13 +372,11 @@ pub async fn authenticate_router(state: &AppState, conn: &AgentConn) -> AppResul
     if service.not_after < OffsetDateTime::now_utc() {
         return Err(AppError::certificate_expired());
     }
-    if service.identity != "db-router" {
+    if service.identity != expected {
         return Err(AppError::forbidden());
     }
     match repo::databases::instance_identity(&state.db, service.instance_id).await? {
-        Some((node_id, Some(identity), status))
-            if identity == "db-router" && status != NodeStatus::Removed.as_str() =>
-        {
+        Some((node_id, Some(identity), status)) if identity == expected && status != NodeStatus::Removed.as_str() => {
             Ok((service.instance_id, node_id))
         }
         _ => Err(AppError::forbidden()),
@@ -495,9 +499,25 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         let db_ids: Vec<Uuid> =
             instances.iter().filter(|i| i.kind == "postgres").filter_map(|i| spec::database_id(&i.spec)).collect();
         let keys = if db_ids.is_empty() { Vec::new() } else { repo::databases::backup_keys(&mut *tx, &db_ids).await? };
+        // App instances: the variables their deployment's release took.
+        let mut deployments: Vec<Uuid> = instances
+            .iter()
+            .filter(|i| i.kind == "container")
+            .filter_map(|i| crate::compute::spec::env_source(&i.spec))
+            .collect();
+        deployments.sort_unstable();
+        deployments.dedup();
+        let envs = repo::compute::deployment_envs(&mut *tx, &deployments).await?;
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
         inject_backup_secrets(state, &mut instances, &keys)?;
+        let mut apps: Vec<(&mut Value, Uuid)> = instances
+            .iter_mut()
+            .filter(|i| i.kind == "container")
+            .filter_map(|i| crate::compute::spec::env_source(&i.spec).map(|d| (&mut i.spec, d)))
+            .collect();
+        crate::compute::spec::inject(state, &mut apps, &envs)?;
+        drop(apps);
 
         let ipam = state.fleet.ipam;
         desired = DesiredState {
@@ -643,22 +663,44 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
             _ => v.error(&format!("instances[{i}].postgres"), "invalid_format"),
         }
     }
+    // App blocks: cron runs go to their own table.
+    let mut runs: Vec<repo::compute::ReportedRun<'_>> = Vec::new();
+    for (i, inst) in report.instances.iter().enumerate() {
+        let Some(app) = inst.app.as_ref() else { continue };
+        if !app.is_valid() {
+            v.error(&format!("instances[{i}].app"), "invalid_format");
+            continue;
+        }
+        for run in &app.runs {
+            // One row per instance and minute: the last entry wins.
+            runs.retain(|r| !(r.instance_id == inst.id && r.scheduled_for == run.scheduled_for));
+            runs.push(repo::compute::ReportedRun {
+                instance_id: inst.id,
+                scheduled_for: run.scheduled_for,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                state: &run.state,
+                exit_code: run.exit_code,
+            });
+        }
+    }
     v.finish()?;
 
     let usage = serde_json::to_value(&report.usage).map_err(AppError::internal)?;
     let wireguard = report.wireguard.as_ref().map(serde_json::to_value).transpose().map_err(AppError::internal)?;
     let instances: Vec<repo::fleet::InstanceReportRow> = report
         .instances
-        .into_iter()
+        .iter()
         .map(|i| repo::fleet::InstanceReportRow {
             id: i.id,
             generation: i64::try_from(i.generation).unwrap_or(i64::MAX),
             state: i.state.as_str(),
-            message: clip(i.message),
+            message: clip(i.message.clone()),
             restarts: i32::try_from(i.restarts).unwrap_or(i32::MAX),
             started_at: i.started_at,
             healthy: i.healthy,
-            address: i.address.filter(|a| a.parse::<IpAddr>().is_ok()),
+            address: i.address.clone().filter(|a| a.parse::<IpAddr>().is_ok()),
+            app: i.app.as_ref().map(crate::fleet::model::AppReport::stored),
         })
         .collect();
     let operations: Vec<(Uuid, &'static str, Option<String>, Option<Value>)> = report
@@ -692,10 +734,12 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let changed = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
     record_database_reports(&mut tx, node_id, &postgres, &report.volumes).await?;
+    repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
 
     let mut bump = finished > 0;
     // Database operations and postgres state changes are the controller's.
-    let mut schedule = changed.moved || changed.postgres_changed || (finished > 0 && !postgres.is_empty());
+    let mut schedule =
+        changed.moved || changed.postgres_changed || changed.apps_changed || (finished > 0 && !postgres.is_empty());
     let audit = AuditCtx::system();
     if outcome.old_status == NodeStatus::Joining {
         bump = true;
@@ -721,7 +765,13 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     if schedule {
         repo::fleet::notify_scheduler(&mut tx).await?;
     }
-    let effects = Effects { bumped, kick: schedule, routes_changed: changed.routes_changed, ..Effects::default() };
+    let effects = Effects {
+        bumped,
+        kick: schedule,
+        routes_changed: changed.routes_changed,
+        http_routes_changed: changed.apps_changed,
+        ..Effects::default()
+    };
     effects.commit(state, tx).await?;
     if outcome.old_status == NodeStatus::Joining {
         state.fleet.forget_node(node_id);

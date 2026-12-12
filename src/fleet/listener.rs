@@ -75,7 +75,24 @@ impl FromRequestParts<AppState> for RouterCaller {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let conn = agent_conn(parts)?;
-        agent::authenticate_router(state, &conn).await.map(|(instance, node)| RouterCaller(instance, node))
+        agent::authenticate_router(state, &conn, crate::db::ROUTER_WORKLOAD)
+            .await
+            .map(|(instance, node)| RouterCaller(instance, node))
+    }
+}
+
+/// An authenticated HTTP router (its `http-router` service certificate):
+/// `(instance_id, node_id)`.
+pub struct HttpRouterCaller(pub Uuid, pub Uuid);
+
+impl FromRequestParts<AppState> for HttpRouterCaller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let conn = agent_conn(parts)?;
+        agent::authenticate_router(state, &conn, crate::compute::ROUTER_WORKLOAD)
+            .await
+            .map(|(instance, node)| HttpRouterCaller(instance, node))
     }
 }
 
@@ -197,6 +214,35 @@ async fn router_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn http_router_routes(
+    State(state): State<AppState>,
+    slot: Option<Extension<inflight::Slot>>,
+    HttpRouterCaller(_, _): HttpRouterCaller,
+    Query(query): Query<DesiredQuery>,
+) -> AppResult<Response> {
+    let (since, wait) = query.parse()?;
+    crate::compute::ensure_enabled(&state)?;
+    let slot = slot.as_ref().map(|Extension(slot)| slot);
+    match crate::compute::routes::routes(&state, since, Duration::from_secs(wait), slot).await? {
+        crate::db::routes::Routes::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
+        crate::db::routes::Routes::State(snapshot) => {
+            let mut response =
+                Response::new(axum::body::Body::from(axum::body::Bytes::from_owner(SharedBody(snapshot))));
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok(response)
+        }
+    }
+}
+
+async fn http_router_report(
+    State(state): State<AppState>,
+    HttpRouterCaller(_, _): HttpRouterCaller,
+    ApiJson(report): ApiJson<crate::compute::routes::HttpRouterReport>,
+) -> AppResult<StatusCode> {
+    crate::compute::routes::record_report(&state, report).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn desired(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
@@ -229,6 +275,8 @@ pub fn router(state: AppState) -> Router {
         .route("/agent/v1/instances/{instance_id}/certificate", post(instance_certificate))
         .route("/agent/v1/router/routes", get(router_routes))
         .route("/agent/v1/router/report", post(router_report))
+        .route("/agent/v1/http-router/routes", get(http_router_routes))
+        .route("/agent/v1/http-router/report", post(http_router_report))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))

@@ -199,6 +199,9 @@ pub struct ComputeConfig {
     pub static_memory_bytes: i64,
     /// Builds may run on a `system` node (builds are a later slice).
     pub build_on_system_node: bool,
+    /// Old instances keep their in-flight requests this long after a route
+    /// switch (`COMPUTE_DRAIN_S`; the contract's 30 s).
+    pub drain: Duration,
 }
 
 impl ComputeConfig {
@@ -784,6 +787,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     }
     let build_on_system_node = parse_bool(get("BUILD_ON_SYSTEM_NODE"), false, "BUILD_ON_SYSTEM_NODE", errors);
     let small = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
+    let drain_s: u64 = parse_num(get("COMPUTE_DRAIN_S"), 30, 0..=300, "COMPUTE_DRAIN_S", errors);
 
     ComputeConfig {
         apps_domain,
@@ -811,6 +815,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         static_cpu_millis: small(static_cpu),
         static_memory_bytes: static_memory * MIB,
         build_on_system_node,
+        drain: Duration::from_secs(drain_s),
     }
 }
 

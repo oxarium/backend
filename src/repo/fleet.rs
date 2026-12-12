@@ -660,6 +660,8 @@ pub struct InstanceReportRow {
     pub started_at: Option<OffsetDateTime>,
     pub healthy: Option<bool>,
     pub address: Option<String>,
+    /// App instances: what `instances.app` keeps of the `app` block.
+    pub app: Option<Value>,
 }
 
 /// Stores reported states for the node's own instances (others are
@@ -674,6 +676,9 @@ pub struct InstanceReportOutcome {
     pub postgres_changed: bool,
     /// A serving postgres instance changed address (routes change).
     pub routes_changed: bool,
+    /// An app instance changed state, health or address: its environment
+    /// was queued for the deployment controller and HTTP routes may change.
+    pub apps_changed: bool,
 }
 
 pub async fn record_instance_reports(
@@ -692,23 +697,39 @@ pub async fn record_instance_reports(
     let started: Vec<Option<OffsetDateTime>> = reports.iter().map(|r| r.started_at).collect();
     let healthy: Vec<Option<bool>> = reports.iter().map(|r| r.healthy).collect();
     let addresses: Vec<Option<&str>> = reports.iter().map(|r| r.address.as_deref()).collect();
-    let (moved, postgres_changed, routes_changed): (bool, bool, bool) = sqlx::query_as(
+    let apps: Vec<Option<&Value>> = reports.iter().map(|r| r.app.as_ref()).collect();
+    // `q`: the one place a transaction writes the attention queue (0005):
+    // the report holds its node's lock only, and the queue row is the last
+    // thing it takes.
+    let (moved, postgres_changed, routes_changed, apps_changed): (bool, bool, bool, bool) = sqlx::query_as(
         "WITH r AS (SELECT * FROM UNNEST($2::uuid[], $3::bigint[], $4::text[], $5::text[], $6::int[], \
-                                         $7::timestamptz[], $8::bool[], $9::text[]) \
-                    AS t(id, generation, state, message, restarts, started_at, healthy, address)), \
+                                         $7::timestamptz[], $8::bool[], $9::text[], $10::jsonb[]) \
+                    AS t(id, generation, state, message, restarts, started_at, healthy, address, app)), \
               u AS (UPDATE instances i SET state = r.state, state_generation = r.generation, message = r.message, \
                            restarts = r.restarts, started_at = r.started_at, healthy = r.healthy, \
-                           address = r.address, reported_at = now() \
+                           address = r.address, reported_at = now(), \
+                           app = CASE WHEN i.service_id IS NULL OR r.app IS NULL THEN i.app \
+                                      WHEN i.app ? 'run_in_progress' AND NOT r.app ? 'run_in_progress' \
+                                      THEN r.app || jsonb_build_object('run_in_progress', i.app->'run_in_progress') \
+                                      ELSE r.app END \
                     FROM r WHERE i.id = r.id AND i.node_id = $1 \
                     RETURNING i.id, i.kind, new.state, new.state_generation, i.generation, \
                               old.state AS old_state, old.state_generation AS old_generation, \
-                              old.address AS old_address, new.address) \
+                              old.address AS old_address, new.address, i.environment_id, \
+                              old.healthy AS old_healthy, new.healthy), \
+              a AS (SELECT DISTINCT environment_id FROM u \
+                    WHERE environment_id IS NOT NULL \
+                      AND (state <> old_state OR state_generation IS DISTINCT FROM old_generation \
+                           OR healthy IS DISTINCT FROM old_healthy OR address IS DISTINCT FROM old_address)), \
+              q AS (INSERT INTO compute_attention (environment_id) SELECT environment_id FROM a \
+                    ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)) \
          SELECT EXISTS (SELECT 1 FROM u JOIN instances prev ON prev.replaced_by = u.id \
                         WHERE u.state = 'running' AND u.state_generation = u.generation), \
                 EXISTS (SELECT 1 FROM u WHERE u.kind = 'postgres' AND (u.state <> u.old_state \
                         OR u.state_generation IS DISTINCT FROM u.old_generation)), \
                 EXISTS (SELECT 1 FROM u JOIN databases d ON d.instance_id = u.id \
-                        WHERE u.address IS DISTINCT FROM u.old_address)",
+                        WHERE u.address IS DISTINCT FROM u.old_address), \
+                EXISTS (SELECT 1 FROM a)",
     )
     .bind(node_id)
     .bind(&ids)
@@ -719,9 +740,10 @@ pub async fn record_instance_reports(
     .bind(&started)
     .bind(&healthy)
     .bind(&addresses)
+    .bind(&apps)
     .fetch_one(conn)
     .await?;
-    Ok(InstanceReportOutcome { moved, postgres_changed, routes_changed })
+    Ok(InstanceReportOutcome { moved, postgres_changed, routes_changed, apps_changed })
 }
 
 /// Applies operation results for the node's own operations; final states
@@ -778,6 +800,8 @@ struct InstanceRow {
     restarts: i32,
     started_at: Option<OffsetDateTime>,
     message: Option<String>,
+    service_id: Option<Uuid>,
+    deployment_id: Option<Uuid>,
 }
 
 impl From<InstanceRow> for Instance {
@@ -802,17 +826,22 @@ impl From<InstanceRow> for Instance {
             restarts: r.restarts,
             started_at: r.started_at,
             message: r.message,
+            service_id: r.service_id,
+            deployment_id: r.deployment_id,
         }
     }
 }
 
 macro_rules! instance_select {
     () => {
-        "SELECT i.id, i.kind, i.workload_id, COALESCE(w.name, d.ref, '') AS workload_name, i.database_id, i.node_id, \
+        "SELECT i.id, i.kind, i.workload_id, COALESCE(w.name, d.ref, sp.ref || '/' || sv.name, '') AS workload_name, \
+                i.database_id, i.node_id, \
                 n.hostname AS node_hostname, i.generation, i.state, n.health AS node_health, i.healthy, i.address, \
-                i.restarts, i.started_at, i.message \
+                i.restarts, i.started_at, i.message, i.service_id, i.deployment_id \
          FROM instances i LEFT JOIN system_workloads w ON w.id = i.workload_id \
-         LEFT JOIN databases d ON d.id = i.database_id JOIN nodes n ON n.id = i.node_id "
+         LEFT JOIN databases d ON d.id = i.database_id \
+         LEFT JOIN services sv ON sv.id = i.service_id LEFT JOIN projects sp ON sp.id = sv.project_id \
+         JOIN nodes n ON n.id = i.node_id "
     };
 }
 

@@ -33,6 +33,10 @@ pub struct Compute {
     pub routes_dirty: RoutesDirty,
     /// Post-commit bumps of the HTTP routes generation, shared by concurrent changes.
     pub bumper: crate::coalesce::Coalescer,
+    /// Status and health of every node as the controller last saw them: a
+    /// node that changed has its environments looked at.
+    pub nodes:
+        std::sync::Mutex<std::collections::HashMap<Uuid, (crate::domain::NodeStatus, crate::domain::NodeHealth)>>,
 }
 
 /// The built-in HTTP router workload's name and service identity.

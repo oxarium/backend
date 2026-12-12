@@ -90,6 +90,12 @@ async fn run(config: Config) -> Result<(), String> {
     } else {
         tracing::info!("managed databases disabled (set POSTGRES_IMAGE, ROUTER_IMAGE and BACKUP_S3_*)");
     }
+    if state.config.compute.enabled() {
+        oxarium_backend::compute::startup(&state).await?;
+        tracing::info!("compute enabled");
+    } else {
+        tracing::info!("compute disabled (set APPS_DOMAIN and HTTP_ROUTER_IMAGE)");
+    }
     let maintenance = tokio::spawn(jobs::run(state.clone()));
     let mut background = fleet::spawn_background(&state);
     background.extend(oxarium_backend::db::spawn_background(&state));

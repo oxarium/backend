@@ -114,8 +114,12 @@ pub async fn run_listener(state: AppState) {
                 continue;
             }
         };
-        let channels =
-            [repo::fleet::GENERATION_CHANNEL, repo::fleet::SCHEDULER_CHANNEL, repo::databases::ROUTES_CHANNEL];
+        let channels = [
+            repo::fleet::GENERATION_CHANNEL,
+            repo::fleet::SCHEDULER_CHANNEL,
+            repo::databases::ROUTES_CHANNEL,
+            repo::compute::HTTP_ROUTES_CHANNEL,
+        ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -124,6 +128,7 @@ pub async fn run_listener(state: AppState) {
         // Anything published while we were not listening.
         resync(&state).await;
         crate::db::routes::resync(&state).await;
+        crate::compute::routes::resync(&state).await;
         state.fleet.kick_scheduler();
         loop {
             tokio::select! {
@@ -136,6 +141,11 @@ pub async fn run_listener(state: AppState) {
                                 Ok(generation) => state.databases.routes.publish(generation),
                                 Err(_) => crate::db::routes::resync(&state).await,
                             }
+                        } else if notification.channel() == repo::compute::HTTP_ROUTES_CHANNEL {
+                            match notification.payload().parse::<i64>() {
+                                Ok(generation) => state.compute.routes.publish(generation),
+                                Err(_) => crate::compute::routes::resync(&state).await,
+                            }
                         } else if notification.payload() == "*" {
                             resync(&state).await;
                         } else {
@@ -147,6 +157,7 @@ pub async fn run_listener(state: AppState) {
                         tracing::warn!("LISTEN connection lost; reconnecting");
                         resync(&state).await;
                         crate::db::routes::resync(&state).await;
+                        crate::compute::routes::resync(&state).await;
                         state.fleet.kick_scheduler();
                     }
                     Err(err) => {
@@ -157,6 +168,7 @@ pub async fn run_listener(state: AppState) {
                 _ = ticker.tick() => {
                     resync(&state).await;
                     crate::db::routes::resync(&state).await;
+                    crate::compute::routes::resync(&state).await;
                 }
             }
         }

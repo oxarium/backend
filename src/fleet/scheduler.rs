@@ -562,10 +562,12 @@ pub async fn run(state: AppState) {
     // A replica that crashed between a join's commit and its peer-set bump
     // owes that propagation: every replica propagates once at start.
     state.fleet.owe_peers();
+    // The deployment controller's next timer (a health deadline, a drain).
+    let mut compute_timer: Option<Duration> = None;
     loop {
         tokio::select! {
             () = state.fleet.scheduler_kick.notified() => {}
-            () = tokio::time::sleep(PERIOD) => {}
+            () = tokio::time::sleep(compute_timer.map_or(PERIOD, |t| t.min(PERIOD))) => {}
         }
         // Coalesce bursts of kicks.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -600,6 +602,21 @@ pub async fn run(state: AppState) {
             Err(err) => {
                 tracing::warn!(error = %err, "scheduler pass failed");
                 tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        // Deployments last: they see the routers the pass above just placed.
+        if state.config.compute.enabled() {
+            match crate::compute::controller::run_pass(&state).await {
+                Ok(pass) => {
+                    if pass.more {
+                        state.fleet.kick_scheduler();
+                    }
+                    compute_timer = pass.next;
+                }
+                Err(err) => {
+                    tracing::warn!(error = ?err, "deployment controller pass failed");
+                    compute_timer = None;
+                }
             }
         }
     }

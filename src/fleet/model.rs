@@ -59,7 +59,8 @@ pub struct Instance {
     pub kind: String,
     /// `null` for postgres instances.
     pub workload_id: Option<Uuid>,
-    /// The workload name, or the database ref of a postgres instance.
+    /// The workload name, the database ref of a postgres instance, or
+    /// `<project ref>/<service>` of an app instance.
     pub workload_name: String,
     /// `null` for containers.
     pub database_id: Option<Uuid>,
@@ -73,6 +74,10 @@ pub struct Instance {
     #[serde(with = "time::serde::rfc3339::option")]
     pub started_at: Option<OffsetDateTime>,
     pub message: Option<String>,
+    /// App instances only.
+    pub service_id: Option<Uuid>,
+    /// App instances only.
+    pub deployment_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -686,6 +691,74 @@ pub struct InstanceReport {
     /// [`PostgresReport`] for the fields the control plane reads).
     #[serde(default)]
     pub postgres: Option<Value>,
+    /// App instances: the `app` block (fleet-protocol.md "App instances").
+    #[serde(default)]
+    pub app: Option<AppReport>,
+}
+
+/// An app instance's report block.
+#[derive(Debug, Default, Deserialize)]
+pub struct AppReport {
+    #[serde(default)]
+    pub connections: Option<i64>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_active_at: Option<OffsetDateTime>,
+    /// `oom`, `error` or `signal`.
+    #[serde(default)]
+    pub last_exit: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub memory_bytes: Option<i64>,
+    #[serde(default)]
+    pub cpu_millis: Option<i64>,
+    /// Cron only: the runs since the last accepted report (at most 20).
+    #[serde(default)]
+    pub runs: Vec<AppRun>,
+}
+
+pub const APP_RUN_STATES: &[&str] = &["succeeded", "failed", "timeout", "skipped_overlap", "running"];
+pub const APP_MAX_RUNS: usize = 20;
+
+#[derive(Debug, Deserialize)]
+pub struct AppRun {
+    #[serde(with = "time::serde::rfc3339")]
+    pub scheduled_for: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    pub state: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+impl AppReport {
+    pub fn is_valid(&self) -> bool {
+        self.runs.len() <= APP_MAX_RUNS
+            && self.runs.iter().all(|r| APP_RUN_STATES.contains(&r.state.as_str()))
+            && self.last_exit.as_deref().is_none_or(|e| matches!(e, "oom" | "error" | "signal"))
+            && self.connections.is_none_or(|c| c >= 0)
+            && self.memory_bytes.is_none_or(|m| m >= 0)
+            && self.cpu_millis.is_none_or(|c| c >= 0)
+    }
+
+    /// What `instances.app` keeps: the block without its runs (they have
+    /// their own table) and whether the newest reported run still runs.
+    pub fn stored(&self) -> Value {
+        let mut out = serde_json::json!({
+            "connections": self.connections,
+            "last_active_at": self.last_active_at.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()),
+            "last_exit": self.last_exit,
+            "exit_code": self.exit_code,
+            "memory_bytes": self.memory_bytes,
+            "cpu_millis": self.cpu_millis,
+        });
+        if let Some(newest) = self.runs.iter().max_by_key(|r| r.scheduled_for) {
+            out["run_in_progress"] = Value::Bool(newest.state == "running");
+        }
+        out
+    }
 }
 
 /// Fields of an instance report's `postgres` block the control plane reads.

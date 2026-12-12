@@ -1289,7 +1289,8 @@ pub struct FinishedOperation {
 pub async fn unhandled_operations(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<FinishedOperation>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, kind, state, database_id, volume_id, params, message FROM operations \
-         WHERE handled_at IS NULL AND state IN ('succeeded', 'failed') AND kind <> 'instance.restart' \
+         WHERE handled_at IS NULL AND state IN ('succeeded', 'failed') \
+           AND kind NOT IN ('instance.restart', 'instance.run', 'image.prune') \
          ORDER BY id LIMIT $1",
     )
     .bind(limit)

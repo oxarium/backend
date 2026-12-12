@@ -23,6 +23,7 @@ pub async fn run_once(state: &AppState) {
         tracing::warn!(error = %err, "mfa ticket purge failed");
     }
     crate::db::maintenance(state).await;
+    crate::compute::maintenance(state).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();

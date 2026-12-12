@@ -1,8 +1,957 @@
-//! The deployment controller (placeholder while the foundations compile).
+//! The deployment controller: moves deployments through their statuses,
+//! releases them (compute.md "Release (DP-08)") and keeps every service
+//! runtime at its replica count.
+//!
+//! It runs inside the scheduler loop, under the scheduler's advisory lock,
+//! and only looks at environments in the attention queue
+//! (`compute_attention`): there is no task per service or deployment.
+//! Changes queue the environment after they commit; timers (health
+//! deadlines, drains) queue it again with a delay; a periodic resync queues
+//! everything in case a notification was lost.
+//!
+//! One environment is reconciled in one transaction, its row locked first.
+//! Each call takes one step and asks to be called again when more can be
+//! done at once, so the rows it reads are never stale.
 
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::compute::config::ServiceConfig;
+use crate::compute::release::{self, Drain, Observed, Phase, ServiceState, Step, Strategy};
+use crate::compute::spec::{self, Routers, SpecInput};
+use crate::compute::{ROUTER_WORKLOAD, hostnames};
+use crate::domain::{ApprovalAction, DeploymentStatus, NodeHealth, NodeStatus, Pool, ServiceKind};
+use crate::effects::Effects;
 use crate::error::AppResult;
+use crate::fleet::scheduler::{SchedNode, place_database};
+use crate::repo;
+use crate::repo::audit::Resource;
+use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
+use crate::service::AuditCtx;
 use crate::state::AppState;
 
-pub async fn fail_expired(_state: &AppState) -> AppResult<()> {
+/// Environments per round, rounds per pass.
+const BATCH: i64 = 50;
+const ROUNDS: usize = 8;
+/// A runtime that cannot be placed is looked at again this often.
+const CAPACITY_RETRY_S: f64 = 15.0;
+/// A cron instance with a run in progress is looked at again this often.
+const CRON_RECHECK_S: f64 = 10.0;
+const FAILED_RETRY_S: f64 = 5.0;
+
+/// What one pass left behind.
+#[derive(Debug, Default)]
+pub struct Pass {
+    /// Another pass should follow at once.
+    pub more: bool,
+    /// The next timer of the attention queue.
+    pub next: Option<Duration>,
+}
+
+/// Nodes and what is placed on them, kept current through one pass.
+struct Capacity {
+    nodes: Vec<SchedNode>,
+    used: HashMap<Uuid, (i64, i64)>,
+}
+
+impl Capacity {
+    async fn load(conn: &mut PgConnection) -> AppResult<Self> {
+        let nodes = repo::workloads::load_sched_nodes(conn).await?;
+        let used = repo::databases::node_usage(&mut *conn).await?.into_iter().map(|(n, c, m)| (n, (c, m))).collect();
+        Ok(Self { nodes, used })
+    }
+
+    fn node(&self, id: Uuid) -> Option<&SchedNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Down, removed (gone from the list) or unknown.
+    fn is_down(&self, id: Uuid) -> bool {
+        self.node(id).is_none_or(|n| n.health == NodeHealth::Down || n.status == NodeStatus::Removed)
+    }
+
+    /// The node is being emptied: its instances move once replacements run.
+    fn is_draining(&self, id: Uuid) -> bool {
+        self.node(id).is_some_and(|n| n.status == NodeStatus::Draining)
+    }
+
+    /// Places `count` instances or none.
+    fn place(&mut self, count: usize, cpu: i64, memory: i64) -> Option<Vec<Uuid>> {
+        let mut used = self.used.clone();
+        let mut placed = Vec::with_capacity(count);
+        for _ in 0..count {
+            let node = place_database(&self.nodes, &used, Pool::Compute, cpu, memory, &[]).ok()?;
+            let entry = used.entry(node).or_insert((0, 0));
+            entry.0 += cpu;
+            entry.1 += memory;
+            placed.push(node);
+        }
+        self.used = used;
+        Some(placed)
+    }
+
+    fn release(&mut self, node: Uuid, cpu: i64, memory: i64) {
+        if let Some(entry) = self.used.get_mut(&node) {
+            entry.0 = (entry.0 - cpu).max(0);
+            entry.1 = (entry.1 - memory).max(0);
+        }
+    }
+}
+
+/// The routers app instances talk to, as placed right now.
+pub async fn routers(conn: &mut PgConnection) -> AppResult<Routers> {
+    Ok(Routers {
+        http: repo::compute::router_overlays(&mut *conn, ROUTER_WORKLOAD).await?,
+        db: repo::compute::router_overlays(&mut *conn, crate::db::ROUTER_WORKLOAD).await?,
+    })
+}
+
+/// One controller pass (a few rounds over the due environments).
+pub async fn run_pass(state: &AppState) -> AppResult<Pass> {
+    let mut conn = state.db.acquire().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(repo::fleet::SCHEDULER_LOCK)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !locked {
+        return Ok(Pass { more: false, next: Some(Duration::from_millis(250)) });
+    }
+    let result = pass(&mut conn, state).await;
+    let unlocked =
+        sqlx::query("SELECT pg_advisory_unlock($1)").bind(repo::fleet::SCHEDULER_LOCK).execute(&mut *conn).await;
+    if unlocked.is_err() {
+        // Never hand a connection holding the lock back to the pool.
+        conn.close_on_drop();
+    }
+    result
+}
+
+async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
+    // Instances carry router addresses (hosts, isolation): when the router
+    // set changes, every environment converges.
+    let routers = routers(conn).await?;
+    let stored = routers.stored();
+    if repo::compute::stored_routers(&mut *conn).await? != stored {
+        repo::compute::set_stored_routers(&mut *conn, &stored).await?;
+        repo::compute::enqueue_all(&mut *conn).await?;
+    }
+
+    // Environments with instances on a node that went down, came back or
+    // is being drained.
+    let seen: HashMap<Uuid, (NodeStatus, NodeHealth)> =
+        repo::workloads::load_sched_nodes(conn).await?.into_iter().map(|n| (n.id, (n.status, n.health))).collect();
+    let changed: Vec<Uuid> = {
+        let mut known = match state.compute.nodes.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let changed = seen.iter().filter(|(id, now)| known.get(*id) != Some(*now)).map(|(id, _)| *id).collect();
+        *known = seen;
+        changed
+    };
+    if !changed.is_empty() {
+        repo::compute::enqueue_for_nodes(&mut *conn, &changed).await?;
+    }
+
+    let mut effects = Effects::default();
+    let mut more = false;
+    for round in 0..ROUNDS {
+        let ids = repo::compute::take_due(&mut *conn, BATCH).await?;
+        if ids.is_empty() {
+            break;
+        }
+        let mut capacity = Capacity::load(conn).await?;
+        for id in &ids {
+            let mut tx = conn.begin().await?;
+            let mut cx = Cx::new(state, &routers);
+            match reconcile(&mut tx, &mut cx, &mut capacity, *id).await {
+                Ok(()) => {
+                    let nodes: Vec<Uuid> = cx.nodes.iter().copied().collect();
+                    effects.bumped.extend(repo::fleet::bump_generations(&mut tx, &nodes, false).await?);
+                    tx.commit().await?;
+                    effects.http_routes_changed |= cx.routes;
+                    if let Some(delay) = cx.requeue {
+                        repo::compute::enqueue(&mut *conn, &[*id], delay).await?;
+                    }
+                }
+                Err(err) => {
+                    drop(tx);
+                    tracing::warn!(environment_id = %id, error = ?err, "environment reconcile failed");
+                    repo::compute::enqueue(&mut *conn, &[*id], FAILED_RETRY_S).await?;
+                    capacity = Capacity::load(conn).await?;
+                }
+            }
+        }
+        more = round + 1 == ROUNDS;
+    }
+    if state.compute.routes_dirty.take() {
+        effects.http_routes_changed = true;
+    }
+    effects.kick = false;
+    effects.apply(state).await;
+    let next = repo::compute::next_due_in(&mut *conn).await?.map(|s| Duration::from_secs_f64(s.clamp(0.0, 3600.0)));
+    Ok(Pass { more, next })
+}
+
+/// Deployments whose approval expired fail (from the maintenance job).
+pub async fn fail_expired(state: &AppState) -> AppResult<()> {
+    let failed = repo::compute::fail_expired_approvals(&state.db).await?;
+    let ctx = AuditCtx::system();
+    let mut environments = Vec::new();
+    for (id, number, workspace_id, project_id, environment_id) in failed {
+        let name = format!("#{number}");
+        let event = ctx
+            .event(Some(workspace_id), "deployment.failed")
+            .resource(Resource::new("deployment", id, &name))
+            .project(project_id)
+            .meta(json!({ "environment_id": environment_id, "status_message": "approval_expired" }));
+        repo::audit::insert(&state.db, &event).await?;
+        environments.push(environment_id);
+    }
+    crate::compute::attention(state, &environments).await;
     Ok(())
+}
+
+/// One environment's reconcile: what it read and what it leaves behind.
+struct Cx<'a> {
+    state: &'a AppState,
+    routers: &'a Routers,
+    now: OffsetDateTime,
+    /// Nodes whose desired state changed.
+    nodes: BTreeSet<Uuid>,
+    /// HTTP routers must see a change.
+    routes: bool,
+    /// Look again after this many seconds.
+    requeue: Option<f64>,
+}
+
+impl<'a> Cx<'a> {
+    fn new(state: &'a AppState, routers: &'a Routers) -> Self {
+        Self { state, routers, now: OffsetDateTime::now_utc(), nodes: BTreeSet::new(), routes: false, requeue: None }
+    }
+
+    fn again(&mut self, delay_s: f64) {
+        let delay = delay_s.max(0.0);
+        self.requeue = Some(self.requeue.map_or(delay, |d| d.min(delay)));
+    }
+
+    fn at(&mut self, when: OffsetDateTime) {
+        // A little late rather than a little early: the timer must have passed.
+        self.again((when - self.now).as_seconds_f64() + 0.05);
+    }
+}
+
+/// What the environment looks like under its lock.
+struct World {
+    env: EnvRow,
+    runtimes: Vec<RuntimeRow>,
+    instances: Vec<AppInstanceRow>,
+    /// Names of the routed services (`<name>.internal`).
+    internal: Vec<String>,
+}
+
+impl World {
+    fn runtime(&self, service_id: Uuid) -> Option<&RuntimeRow> {
+        self.runtimes.iter().find(|r| r.service_id == service_id)
+    }
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    d: &DeploymentRow,
+    env: &EnvRow,
+    action: &'static str,
+    meta: Value,
+) -> AppResult<()> {
+    let ctx = AuditCtx::system();
+    let name = format!("#{}", d.number);
+    let mut meta = meta;
+    if let Value::Object(map) = &mut meta {
+        map.insert("environment_id".into(), json!(env.id));
+        map.insert("environment_name".into(), json!(env.name));
+        map.insert("number".into(), json!(d.number));
+    }
+    let event = ctx
+        .event(Some(d.workspace_id), action)
+        .resource(Resource::new("deployment", d.id, &name))
+        .project(d.project_id)
+        .meta(meta);
+    repo::audit::insert(&mut *conn, &event).await?;
+    Ok(())
+}
+
+async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity, id: Uuid) -> AppResult<()> {
+    let Some(env) = repo::compute::lock_environment(conn, id).await? else { return Ok(()) };
+    let runtimes = repo::compute::runtimes_of_environment(&mut *conn, id).await?;
+    let instances = repo::compute::instances_of_environment(&mut *conn, id).await?;
+    let internal = runtimes.iter().filter(|r| r.kind.routed()).map(|r| r.service_name.clone()).collect();
+    let world = World { env, runtimes, instances, internal };
+
+    let open = repo::compute::open_deployments(&mut *conn, id).await?;
+    let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));
+    let acted = match active {
+        Some(d) => advance(conn, cx, cap, &world, d).await?,
+        None => {
+            // Latest wins: anything older that still waits is superseded.
+            let waiting: Vec<&DeploymentRow> = open
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        DeploymentStatus::Queued | DeploymentStatus::Planned | DeploymentStatus::AwaitingApproval
+                    )
+                })
+                .collect();
+            match waiting.split_last() {
+                Some((newest, older)) => {
+                    for d in older {
+                        repo::compute::set_deployment_status(
+                            &mut *conn,
+                            d.id,
+                            &[d.status],
+                            DeploymentStatus::Superseded,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    }
+                    advance(conn, cx, cap, &world, newest).await? || !older.is_empty()
+                }
+                None => false,
+            }
+        }
+    };
+    if acted {
+        // The rows read above are stale now: the next step reads them again.
+        cx.again(0.0);
+        return Ok(());
+    }
+    let releasing = active.filter(|d| d.status == DeploymentStatus::Releasing).map(|d| d.id);
+    steady(conn, cx, cap, &world, releasing).await
+}
+
+async fn transition(conn: &mut PgConnection, d: &DeploymentRow, status: DeploymentStatus) -> AppResult<bool> {
+    Ok(repo::compute::set_deployment_status(&mut *conn, d.id, &[d.status], status, None, None).await?)
+}
+
+/// One step of one deployment; `true` when something changed.
+async fn advance(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<bool> {
+    use DeploymentStatus as S;
+    match d.status {
+        // No build in this slice: the images exist. The migration plan is
+        // left unevaluated (`migrations: null`) for the migrations slice.
+        S::Queued => transition(conn, d, S::Planned).await,
+        S::Planned if d.needs_approval && d.approval_id.is_none() => {
+            request_approval(conn, world, d).await?;
+            transition(conn, d, S::AwaitingApproval).await
+        }
+        S::Planned => transition(conn, d, S::Migrating).await,
+        S::AwaitingApproval => {
+            let Some(approval_id) = d.approval_id else {
+                return fail(conn, cx, cap, world, d, "internal", "the approval of this deployment is missing").await;
+            };
+            match repo::compute::approval_state(&mut *conn, approval_id).await? {
+                Some((status, _)) if status == "approved" => transition(conn, d, S::Migrating).await,
+                Some((status, _)) if status == "rejected" => {
+                    fail(conn, cx, cap, world, d, "approval_rejected", "").await
+                }
+                Some((status, expired)) if status == "expired" || expired => {
+                    fail(conn, cx, cap, world, d, "approval_expired", "").await
+                }
+                Some(_) => Ok(false),
+                None => fail(conn, cx, cap, world, d, "approval_rejected", "the approval was removed").await,
+            }
+        }
+        // Migrations and the release command belong to a later slice: the
+        // files are stored with the deployment and nothing is executed.
+        S::Migrating => {
+            // The release takes the environment's variables as they are now.
+            let sealed = repo::compute::sealed_variables(&mut *conn, world.env.id).await?;
+            let variables = spec::open_variables(cx.state, world.env.id, sealed)?;
+            let snapshot = spec::seal_env(cx.state, d.id, &variables)?;
+            drop(variables);
+            repo::compute::put_deployment_env(&mut *conn, d.id, &snapshot).await?;
+            repo::compute::set_deployment_variables_version(&mut *conn, d.id, world.env.variables_version).await?;
+            transition(conn, d, S::Releasing).await
+        }
+        S::Releasing => release_step(conn, cx, cap, world, d).await,
+        _ => Ok(false),
+    }
+}
+
+async fn request_approval(conn: &mut PgConnection, world: &World, d: &DeploymentRow) -> AppResult<()> {
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    let files = repo::compute::deployment_file_count(&mut *conn, d.id).await?;
+    let images: Vec<String> = services
+        .iter()
+        .map(|s| {
+            let digest = s.image.as_deref().and_then(|i| i.rsplit_once("@sha256:")).map(|(_, d)| d).unwrap_or_default();
+            format!("{} sha256:{}", s.service_name, digest.chars().take(12).collect::<String>())
+        })
+        .collect();
+    let mut detail = format!("Deployment #{} to {}: {}", d.number, world.env.name, images.join(", "));
+    if let Some(sha) = d.git_sha() {
+        detail.push_str(&format!("; commit {}", sha.chars().take(12).collect::<String>()));
+    }
+    if files > 0 {
+        detail.push_str(&format!("; {files} migration file(s), not evaluated"));
+    }
+    let requested_by = d.created_by();
+    let approval = repo::approvals::insert(
+        conn,
+        &repo::approvals::NewApproval {
+            id: Uuid::now_v7(),
+            workspace_id: d.workspace_id,
+            project_id: d.project_id,
+            environment_id: d.environment_id,
+            action: ApprovalAction::DeploymentRelease,
+            key: None,
+            replaces_existing: false,
+            value: None,
+            requested_by: &requested_by,
+            reason: None,
+            database: None,
+            compute: Some(repo::approvals::ComputeTarget {
+                deployment_id: Some(d.id),
+                service_id: None,
+                detail: detail.chars().take(300).collect(),
+                params: json!({ "deployment_id": d.id }),
+            }),
+        },
+    )
+    .await?;
+    repo::compute::set_deployment_approval(&mut *conn, d.id, approval.id).await?;
+    let ctx = AuditCtx::new(requested_by, None);
+    let event = ctx
+        .event(Some(d.workspace_id), "approval.requested")
+        .resource(Resource::new("approval", approval.id, ApprovalAction::DeploymentRelease.as_str()))
+        .project(d.project_id)
+        .meta(json!({
+            "approval_action": ApprovalAction::DeploymentRelease,
+            "environment_id": world.env.id,
+            "environment_name": world.env.name,
+            "deployment_id": d.id,
+        }));
+    repo::audit::insert(&mut *conn, &event).await?;
+    Ok(())
+}
+
+/// The spec of an instance of `rt` as the deployment `deployment_id`
+/// defines it.
+#[allow(clippy::too_many_arguments)]
+fn build_spec(
+    cx: &Cx<'_>,
+    world: &World,
+    rt: &RuntimeRow,
+    instance_id: Uuid,
+    deployment_id: Uuid,
+    image: &str,
+    runtime: &str,
+    config: &ServiceConfig,
+    git_sha: Option<&str>,
+) -> (Value, i64, i64) {
+    let compute = &cx.state.config.compute;
+    let is_static = runtime == spec::STATIC_RUNTIME;
+    let (cpu, memory) = if is_static {
+        (i64::from(compute.static_cpu_millis), compute.static_memory_bytes)
+    } else {
+        (i64::from(rt.cpu_millis), rt.memory_bytes)
+    };
+    let url = (rt.kind.routed() && rt.public).then(|| {
+        let apps_domain = compute.apps_domain.as_deref().unwrap_or_default();
+        let host =
+            hostnames::hostname(&rt.service_name, &world.env.name, world.env.kind, &world.env.project_ref, apps_domain);
+        format!("https://{host}")
+    });
+    let value = spec::build(&SpecInput {
+        instance_id,
+        image,
+        runtime,
+        service_id: rt.service_id,
+        service_name: &rt.service_name,
+        kind: rt.kind,
+        environment_id: world.env.id,
+        environment_name: &world.env.name,
+        environment_kind: world.env.kind,
+        project_id: world.env.project_id,
+        deployment_id,
+        git_sha,
+        url: url.as_deref(),
+        config,
+        cpu_millis: cpu,
+        memory_bytes: memory,
+        sleep_after_s: rt.sleep_after_s,
+        sandbox: rt.sandbox.as_deref().unwrap_or(compute.sandbox.as_str()),
+        internal_services: &world.internal,
+        routers: cx.routers,
+    });
+    (value, cpu, memory)
+}
+
+/// Places `count` instances of `rt` for `deployment_id`; `false` when they
+/// do not all fit (nothing is placed then).
+#[allow(clippy::too_many_arguments)]
+async fn place_instances(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    rt: &RuntimeRow,
+    count: usize,
+    deployment_id: Uuid,
+    image: &str,
+    runtime: &str,
+    config: &ServiceConfig,
+    git_sha: Option<&str>,
+) -> AppResult<bool> {
+    if count == 0 {
+        return Ok(true);
+    }
+    let (_, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
+    let Some(placed) = cap.place(count, cpu, memory) else { return Ok(false) };
+    let mut sorted = placed.clone();
+    sorted.sort();
+    sorted.dedup();
+    repo::fleet::lock_nodes(conn, &sorted).await?;
+    for node_id in placed {
+        let id = Uuid::now_v7();
+        let (value, cpu, memory) = build_spec(cx, world, rt, id, deployment_id, image, runtime, config, git_sha);
+        repo::compute::insert_instance(
+            conn,
+            &repo::compute::NewAppInstance {
+                id,
+                node_id,
+                service_id: rt.service_id,
+                environment_id: world.env.id,
+                deployment_id,
+                spec: &value,
+                cpu_millis: cpu,
+                memory_bytes: memory,
+            },
+        )
+        .await?;
+        cx.nodes.insert(node_id);
+    }
+    Ok(true)
+}
+
+async fn remove_instances(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    instances: &[&AppInstanceRow],
+) -> AppResult<()> {
+    if instances.is_empty() {
+        return Ok(());
+    }
+    let nodes: BTreeSet<Uuid> = instances.iter().map(|i| i.node_id).collect();
+    let nodes: Vec<Uuid> = nodes.into_iter().collect();
+    repo::fleet::lock_nodes(conn, &nodes).await?;
+    let ids: Vec<Uuid> = instances.iter().map(|i| i.id).collect();
+    repo::compute::delete_instances(conn, &ids).await?;
+    for inst in instances {
+        cap.release(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+    }
+    cx.nodes.extend(nodes);
+    cx.routes = true;
+    Ok(())
+}
+
+fn wanted(rt: &RuntimeRow) -> usize {
+    match rt.kind {
+        // The agent starts one container per due minute from one instance.
+        ServiceKind::Cron => 1,
+        _ => usize::try_from(rt.replicas).unwrap_or(1),
+    }
+}
+
+async fn release_step(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+) -> AppResult<bool> {
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    let grace = release::PLACEMENT_GRACE;
+    let states: Vec<ServiceState> = services
+        .iter()
+        .map(|s| {
+            let config = ServiceConfig::from_stored(&s.config);
+            let rt = world.runtime(s.service_id);
+            let new = world
+                .instances
+                .iter()
+                .filter(|i| i.deployment_id == d.id && i.service_id == s.service_id)
+                .map(|i| {
+                    if cap.is_down(i.node_id) {
+                        Observed::Failed { message: Some("the node of the new instance went down".into()) }
+                    } else {
+                        release::observe(s.kind, i.current(), &i.state, i.healthy, i.message.as_deref())
+                    }
+                })
+                .collect();
+            let start_timeout_s = config.start_timeout_s();
+            ServiceState {
+                service_id: s.service_id,
+                name: s.service_name.clone(),
+                kind: s.kind,
+                // A runtime removed meanwhile has nothing to release.
+                phase: if rt.is_none() { Phase::Healthy } else { Phase::parse(&s.phase) },
+                wanted: rt.map_or(0, wanted),
+                new,
+                deadline: s.phase_since.map(|t| t + time::Duration::seconds(i64::from(start_timeout_s)) + grace),
+                start_timeout_s,
+            }
+        })
+        .collect();
+
+    match release::next(&states, cx.now) {
+        Step::Start(ids) => {
+            for service_id in ids {
+                let Some(s) = services.iter().find(|s| s.service_id == service_id) else { continue };
+                let Some(rt) = world.runtime(service_id) else { continue };
+                if !start_service(conn, cx, cap, world, d, s, rt).await? {
+                    let detail = format!("service `{}`: no node has room for its instances", s.service_name);
+                    return fail(conn, cx, cap, world, d, "insufficient_capacity", &detail).await;
+                }
+            }
+            Ok(true)
+        }
+        Step::Healthy(ids) => {
+            for service_id in ids {
+                repo::compute::set_service_phase(&mut *conn, d.id, service_id, Phase::Healthy.as_str(), None).await?;
+            }
+            Ok(true)
+        }
+        Step::Wait(deadline) => {
+            if let Some(deadline) = deadline {
+                cx.at(deadline);
+            }
+            Ok(false)
+        }
+        Step::Switch => {
+            switch(conn, cx, cap, world, d, &services).await?;
+            Ok(true)
+        }
+        Step::Fail { message, detail } => fail(conn, cx, cap, world, d, message, &detail).await,
+    }
+}
+
+/// Step 1 for one service; `false`: nothing fits and nothing can make room.
+async fn start_service(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+    s: &DeploymentServiceRow,
+    rt: &RuntimeRow,
+) -> AppResult<bool> {
+    let config = ServiceConfig::from_stored(&s.config);
+    let image = s.image.as_deref().unwrap_or_default();
+    let runtime = s.runtime.as_deref().unwrap_or(spec::CONTAINER_RUNTIME);
+    let old: Vec<&AppInstanceRow> = world
+        .instances
+        .iter()
+        .filter(|i| i.service_id == s.service_id && i.deployment_id != d.id && i.draining_since.is_none())
+        .collect();
+    let count = wanted(rt);
+    let asks_recreate = config.recreate() && !old.is_empty();
+    let mut strategy = Strategy::Rolling;
+    let mut placed = false;
+    if !asks_recreate {
+        placed = place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha()).await?;
+    }
+    if !placed {
+        let Some(chosen) = release::strategy(asks_recreate, !old.is_empty(), false) else { return Ok(false) };
+        strategy = chosen;
+        // Recreate: the router holds requests while the old set stops and
+        // the new one starts.
+        remove_instances(conn, cx, cap, &old).await?;
+        if rt.kind.routed() {
+            repo::compute::set_route_status(&mut *conn, rt.id, "releasing").await?;
+            cx.routes = true;
+        }
+        if !place_instances(conn, cx, cap, world, rt, count, d.id, image, runtime, &config, d.git_sha()).await? {
+            return Ok(false);
+        }
+    }
+    repo::compute::set_service_phase(&mut *conn, d.id, s.service_id, Phase::Starting.as_str(), Some(strategy.as_str()))
+        .await?;
+    Ok(true)
+}
+
+/// Steps 3 and 4: every runtime of the deployment serves the new set from
+/// one routes generation on; the old instances drain.
+async fn switch(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+    services: &[DeploymentServiceRow],
+) -> AppResult<()> {
+    let version = d.variables_version.unwrap_or(world.env.variables_version);
+    let mut draining = Vec::new();
+    let mut gone = Vec::new();
+    for s in services {
+        let Some(rt) = world.runtime(s.service_id) else { continue };
+        repo::compute::set_runtime_release(
+            &mut *conn,
+            rt.id,
+            d.id,
+            s.image.as_deref().unwrap_or_default(),
+            s.runtime.as_deref().unwrap_or(spec::CONTAINER_RUNTIME),
+            &s.config,
+            version,
+        )
+        .await?;
+        for inst in world.instances.iter().filter(|i| i.service_id == s.service_id && i.deployment_id != d.id) {
+            if inst.draining_since.is_some() {
+                continue;
+            }
+            // A cron instance without a run in progress has nothing to finish.
+            if rt.kind == ServiceKind::Cron && !run_in_progress(inst) {
+                gone.push(inst);
+            } else {
+                draining.push(inst.id);
+            }
+        }
+    }
+    repo::compute::set_draining(conn, &draining).await?;
+    remove_instances(conn, cx, cap, &gone).await?;
+    repo::compute::set_deployment_status(
+        &mut *conn,
+        d.id,
+        &[DeploymentStatus::Releasing],
+        DeploymentStatus::Ready,
+        None,
+        None,
+    )
+    .await?;
+    repo::compute::set_active_deployment(&mut *conn, world.env.id, d.id).await?;
+    audit(conn, d, &world.env, "deployment.ready", json!({ "source": d.source_type })).await?;
+    cx.routes = true;
+    Ok(())
+}
+
+/// The deployment fails: its instances go, what served before keeps serving.
+async fn fail(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+    message: &'static str,
+    detail: &str,
+) -> AppResult<bool> {
+    let new: Vec<&AppInstanceRow> = world.instances.iter().filter(|i| i.deployment_id == d.id).collect();
+    remove_instances(conn, cx, cap, &new).await?;
+    for rt in world.runtimes.iter().filter(|r| r.route_status == "releasing") {
+        repo::compute::set_route_status(&mut *conn, rt.id, "active").await?;
+        cx.routes = true;
+    }
+    let detail = (!detail.is_empty()).then_some(detail);
+    let changed = repo::compute::set_deployment_status(
+        &mut *conn,
+        d.id,
+        &[d.status],
+        DeploymentStatus::Failed,
+        Some(message),
+        detail,
+    )
+    .await?;
+    if changed {
+        audit(conn, d, &world.env, "deployment.failed", json!({ "status_message": message })).await?;
+    }
+    Ok(true)
+}
+
+/// The last report of a cron instance shows a run that has not finished.
+fn run_in_progress(inst: &AppInstanceRow) -> bool {
+    inst.app.as_ref().and_then(|a| a.get("run_in_progress")).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn ready(rt: &RuntimeRow, inst: &AppInstanceRow) -> bool {
+    release::observe(rt.kind, inst.current(), &inst.state, inst.healthy, None) == Observed::Ready
+}
+
+/// The fields the agent converges in place (fleet-protocol.md "App instances").
+const IN_PLACE: [&str; 5] = ["hosts", "isolation", "sleep_after_s", "health", "schedule"];
+
+/// Everything outside a release: drains, leftovers, replica counts, nodes
+/// that went away, specs that follow the routers and the runtime's settings.
+async fn steady(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    releasing: Option<Uuid>,
+) -> AppResult<()> {
+    let drain = time::Duration::try_from(cx.state.config.compute.drain).unwrap_or(release::DRAIN);
+    let mut remove: Vec<&AppInstanceRow> = Vec::new();
+
+    for inst in &world.instances {
+        let rt = world.runtime(inst.service_id);
+        let Some(since) = inst.draining_since else {
+            let current = rt.is_some_and(|r| r.deployment_id == Some(inst.deployment_id));
+            if !current && releasing != Some(inst.deployment_id) {
+                // Left by a deployment that failed or was replaced.
+                remove.push(inst);
+            }
+            continue;
+        };
+        let Some(rt) = rt else {
+            remove.push(inst);
+            continue;
+        };
+        if cap.is_down(inst.node_id) {
+            remove.push(inst);
+            continue;
+        }
+        let config = ServiceConfig::from_stored(&inst_config(inst, rt));
+        let stop_asked = inst.desired_state == "stopped";
+        let stopped = inst.current() && matches!(inst.state.as_str(), "stopped" | "failed");
+        let step = match rt.kind {
+            ServiceKind::Cron => {
+                let limit = since + time::Duration::seconds(i64::from(config.timeout_s.unwrap_or(900)));
+                if run_in_progress(inst) && cx.now < limit {
+                    Drain::Keep(cx.now + time::Duration::seconds_f64(CRON_RECHECK_S))
+                } else {
+                    Drain::Remove
+                }
+            }
+            // No route, nothing in flight: stop at once.
+            ServiceKind::Worker => {
+                release::drain(since, time::Duration::ZERO, config.stop_grace_s(), stop_asked, stopped, cx.now)
+            }
+            _ => release::drain(since, drain, config.stop_grace_s(), stop_asked, stopped, cx.now),
+        };
+        match step {
+            Drain::Keep(when) => cx.at(when),
+            Drain::Stop(when) => {
+                repo::fleet::lock_nodes(conn, &[inst.node_id]).await?;
+                repo::compute::stop_instance(conn, inst.id).await?;
+                cx.nodes.insert(inst.node_id);
+                cx.routes = true;
+                cx.at(when);
+            }
+            Drain::Remove => remove.push(inst),
+        }
+    }
+
+    for rt in &world.runtimes {
+        if rt.route_status == "releasing" {
+            if releasing.is_none() {
+                // The release that held the requests is gone.
+                repo::compute::set_route_status(&mut *conn, rt.id, "active").await?;
+                cx.routes = true;
+            } else {
+                continue;
+            }
+        }
+        let (Some(deployment_id), Some(image)) = (rt.deployment_id, rt.image.as_deref()) else { continue };
+        let runtime = rt.runtime.as_deref().unwrap_or(spec::CONTAINER_RUNTIME);
+        let config = ServiceConfig::from_stored(&rt.config);
+        let current: Vec<&AppInstanceRow> = world
+            .instances
+            .iter()
+            .filter(|i| i.service_id == rt.service_id && i.deployment_id == deployment_id && i.draining_since.is_none())
+            .collect();
+        let (lost, alive): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
+            current.into_iter().partition(|i| cap.is_down(i.node_id));
+        remove.extend(lost);
+        let (leaving, mut staying): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
+            alive.into_iter().partition(|i| cap.is_draining(i.node_id));
+        let want = wanted(rt);
+
+        if staying.len() < want {
+            let git_sha = staying.first().or(leaving.first()).and_then(|i| git_sha_of(&i.spec));
+            let missing = want - staying.len();
+            let placed = place_instances(
+                conn,
+                cx,
+                cap,
+                world,
+                rt,
+                missing,
+                deployment_id,
+                image,
+                runtime,
+                &config,
+                git_sha.as_deref(),
+            )
+            .await?;
+            let message = (!placed).then_some("insufficient_capacity");
+            repo::compute::set_runtime_message(&mut *conn, rt.id, message).await?;
+            if !placed {
+                cx.again(CAPACITY_RETRY_S);
+            }
+        } else {
+            if rt.status_message.is_some() {
+                repo::compute::set_runtime_message(&mut *conn, rt.id, None).await?;
+            }
+            if staying.len() > want {
+                // Scale down: instances that do not serve go first, then the newest.
+                staying.sort_by_key(|i| (ready(rt, i), std::cmp::Reverse(i.id)));
+                let extra: Vec<Uuid> = staying.drain(..staying.len() - want).map(|i| i.id).collect();
+                repo::compute::set_draining(conn, &extra).await?;
+                cx.routes = true;
+                cx.again(0.0);
+            }
+        }
+        // A draining node gives its instances up once the others serve.
+        if !leaving.is_empty() && staying.iter().filter(|i| ready(rt, i)).count() >= want {
+            let ids: Vec<Uuid> = leaving.iter().map(|i| i.id).collect();
+            repo::compute::set_draining(conn, &ids).await?;
+            cx.routes = true;
+            cx.again(0.0);
+        }
+
+        for inst in staying.iter().chain(leaving.iter()) {
+            let (fresh, _, _) = build_spec(cx, world, rt, inst.id, deployment_id, image, runtime, &config, None);
+            let mut next = inst.spec.clone();
+            for key in IN_PLACE {
+                if let (Some(slot), Some(value)) = (next.get_mut(key), fresh.get(key)) {
+                    *slot = value.clone();
+                }
+            }
+            if next != inst.spec {
+                repo::fleet::lock_nodes(conn, &[inst.node_id]).await?;
+                if repo::compute::set_instance_spec(conn, inst.id, &next).await? {
+                    cx.nodes.insert(inst.node_id);
+                }
+            }
+        }
+    }
+
+    remove.sort_by_key(|i| i.id);
+    remove.dedup_by_key(|i| i.id);
+    remove_instances(conn, cx, cap, &remove).await
+}
+
+/// The service configuration an instance was built from: only what a drain
+/// needs, read back from its spec.
+fn inst_config(inst: &AppInstanceRow, rt: &RuntimeRow) -> Value {
+    let mut config = rt.config.clone();
+    if let (Value::Object(map), Some(grace)) = (&mut config, inst.spec.get("stop_grace_s")) {
+        map.insert("stop_grace_s".into(), grace.clone());
+    }
+    config
+}
+
+fn git_sha_of(spec: &Value) -> Option<String> {
+    spec.pointer("/env/OXARIUM_GIT_SHA").and_then(Value::as_str).map(str::to_owned)
 }
