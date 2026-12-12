@@ -100,6 +100,19 @@ pub fn new_api_token() -> AppResult<String> {
     Ok(format!("{API_TOKEN_PREFIX}{}", random_string(API_TOKEN_RANDOM_LEN, BASE62)?))
 }
 
+/// A project environment's secret key for the auth runtime (auth.md
+/// "Server API for project backends"): `oxs_` + 43 base62 characters.
+pub const SECRET_KEY_PREFIX: &str = "oxs_";
+
+pub fn new_secret_key() -> AppResult<String> {
+    Ok(format!("{SECRET_KEY_PREFIX}{}", random_string(API_TOKEN_RANDOM_LEN, BASE62)?))
+}
+
+pub fn looks_like_secret_key(value: &str) -> bool {
+    value.len() == SECRET_KEY_PREFIX.len() + API_TOKEN_RANDOM_LEN
+        && value.strip_prefix(SECRET_KEY_PREFIX).is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 pub fn looks_like_api_token(value: &str) -> bool {
     value.len() == API_TOKEN_LEN
         && value.starts_with(API_TOKEN_PREFIX)
@@ -225,6 +238,17 @@ pub enum Aad<'a> {
         project_id: Uuid,
         host: &'a str,
     },
+    /// The private half of a workspace's token signing key (PKCS#8 DER).
+    AuthSigningKey {
+        workspace_id: Uuid,
+        kid: &'a str,
+    },
+    /// A write-only secret of a workspace's sign-in settings
+    /// (`google_client_secret`, `smtp_password`).
+    AuthSecret {
+        workspace_id: Uuid,
+        name: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -283,6 +307,18 @@ impl Aad<'_> {
                 out.extend_from_slice(project_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(host.as_bytes());
+            }
+            Self::AuthSigningKey { workspace_id, kid } => {
+                out.extend_from_slice(b"auth-signing-key/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(kid.as_bytes());
+            }
+            Self::AuthSecret { workspace_id, name } => {
+                out.extend_from_slice(b"auth-secret/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(name.as_bytes());
             }
         }
         out
