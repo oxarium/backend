@@ -85,6 +85,19 @@ pub enum Action {
     RuntimeWriteProduction,
     /// Stop running a service in an environment (admin+).
     RuntimeRemove,
+    /// Read the workspace's end-user sign-in settings (auth.md "Permissions").
+    WorkspaceAuthRead,
+    /// Enable sign-in, methods, Google client, sender, sign-in host: admins, humans only.
+    WorkspaceAuthWrite,
+    /// Read a project's sign-in settings.
+    ProjectAuthRead,
+    /// Branding and the methods a project turns off.
+    ProjectAuthWrite,
+    /// Redirect and logout URIs: they decide where production users are sent
+    /// ("prod settings: admin+").
+    ProjectAuthWriteProduction,
+    /// Rotate an environment's secret key: admins, humans only.
+    AuthSecretKeyRotate,
 }
 
 /// What API tokens may do for an action.
@@ -166,6 +179,12 @@ fn rule(action: Action) -> Rule {
         RuntimeWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeRemove => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        WorkspaceAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Workspace),
+        WorkspaceAuthWrite => r(Admin, Denied, Workspace),
+        ProjectAuthRead => r(Viewer, TokenRule::Scope(Scope::AuthRead), Project),
+        ProjectAuthWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
+        ProjectAuthWriteProduction => r(Admin, TokenRule::Scope(Scope::AuthWrite), Project),
+        AuthSecretKeyRotate => r(Admin, Denied, Project),
     }
 }
 
