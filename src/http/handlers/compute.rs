@@ -20,7 +20,7 @@ use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
-use crate::service::{compute, deployments, registry, settings};
+use crate::service::{compute, deployments, domains, registry, settings};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -359,4 +359,49 @@ pub async fn update_deploy_settings(
     ApiJson(req): ApiJson<settings::UpdateDeploySettingsRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(settings::update(&state, &caller, path_id(&project_id)?, req).await?))
+}
+
+// ------------------------------------------------------------------ domains
+
+pub async fn list_domains(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(environment_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: domains::list(&state, &caller, path_id(&environment_id)?).await? }))
+}
+
+pub async fn create_domain(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(environment_id): Path<String>,
+    ApiJson(req): ApiJson<domains::CreateDomainRequest>,
+) -> AppResult<impl IntoResponse> {
+    let domain = domains::create(&state, &caller, path_id(&environment_id)?, req).await?;
+    Ok((StatusCode::CREATED, Json(domain)))
+}
+
+pub async fn get_domain(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(domain_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(domains::get(&state, &caller, path_id(&domain_id)?).await?))
+}
+
+pub async fn verify_domain(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(domain_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(domains::verify(&state, &caller, path_id(&domain_id)?).await?))
+}
+
+pub async fn delete_domain(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(domain_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    domains::delete(&state, &caller, path_id(&domain_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

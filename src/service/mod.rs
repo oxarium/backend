@@ -9,6 +9,7 @@ pub mod auth;
 pub mod compute;
 pub mod databases;
 pub mod deployments;
+pub mod domains;
 pub mod environments;
 pub mod invitations;
 pub mod me;

@@ -2465,3 +2465,351 @@ async fn deploy_settings_and_image_retention() {
     assert_eq!(c.finish(uuid_at(&back.body, "/id")).await["status"], "ready");
     assert_eq!(c.runtime(staging, "web").await["image"], web(4));
 }
+
+// ---------------------------------------------------------------------------
+
+/// An ACME issuer double: the first call for a hostname hands out an
+/// HTTP-01 challenge, the next one a self-signed certificate. Hostnames
+/// starting with `caa.` are refused.
+#[derive(Default)]
+struct FakeIssuer {
+    asked: Mutex<HashMap<String, u32>>,
+    revoked: Mutex<Vec<String>>,
+}
+
+impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
+    fn issue<'a>(
+        &'a self,
+        _: &'a oxarium_backend::state::AppState,
+        hostname: &'a str,
+    ) -> oxarium_backend::compute::domains::BoxFut<'a, oxarium_backend::compute::domains::Issued> {
+        use oxarium_backend::compute::domains::{Challenge, Issued};
+        Box::pin(async move {
+            if hostname.starts_with("caa.") {
+                return Issued::Failed("caa_forbids", "CAA record forbids issuance".into());
+            }
+            let mut asked = self.asked.lock().unwrap();
+            let n = asked.entry(hostname.to_owned()).or_default();
+            *n += 1;
+            if *n % 2 == 1 {
+                return Issued::Pending(vec![Challenge {
+                    token: format!("tok-{hostname}-{n}"),
+                    key_authorization: format!("tok-{hostname}-{n}.thumbprint"),
+                }]);
+            }
+            let made = rcgen::generate_simple_self_signed(vec![hostname.to_owned()]).unwrap();
+            Issued::Ready {
+                chain_pem: made.cert.pem(),
+                key_pem: made.signing_key.serialize_pem(),
+                not_after: time::OffsetDateTime::now_utc() + time::Duration::days(90),
+            }
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        _: &'a oxarium_backend::state::AppState,
+        chain_pem: &'a str,
+    ) -> oxarium_backend::compute::domains::BoxFut<'a, ()> {
+        Box::pin(async move { self.revoked.lock().unwrap().push(chain_pem.to_owned()) })
+    }
+}
+
+/// (name, type) → record values.
+type DnsRecords = HashMap<(String, String), Vec<String>>;
+
+/// Custom domains: ownership (TXT), DNS, certificate, routes; who may add
+/// them; one environment per hostname on the instance.
+#[tokio::test]
+async fn custom_domains_verify_issue_and_route() {
+    let _ = logs();
+    // DNS over HTTPS, answered from this map: (name, type) → values.
+    let dns = common::web::FakeWeb::start().await;
+    let records: Arc<Mutex<DnsRecords>> = Arc::default();
+    {
+        let records = records.clone();
+        dns.on(move |seen| {
+            let key = (seen.param("name").unwrap_or_default(), seen.param("type").unwrap_or_default());
+            let number = match key.1.as_str() {
+                "A" => 1,
+                "CNAME" => 5,
+                "TXT" => 16,
+                _ => 28,
+            };
+            let answers: Vec<Value> = records
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|data| json!({ "name": key.0, "type": number, "TTL": 60, "data": data }))
+                .collect();
+            if seen.header("accept") != Some("application/dns-json") {
+                return common::web::Answer::empty(400);
+            }
+            common::web::Answer::json(200, json!({ "Status": 0, "Answer": answers }))
+        });
+    }
+    let set = |name: &str, kind: &str, values: &[&str]| {
+        records
+            .lock()
+            .unwrap()
+            .insert((name.to_owned(), kind.to_owned()), values.iter().map(|v| (*v).to_owned()).collect());
+    };
+    let dns_host = dns.host.clone();
+    let c = Cluster::start_with(|env| {
+        env.insert("DNS_RESOLVER_URL".to_owned(), format!("http://{dns_host}/dns-query"));
+        env.insert("OUTBOUND_ALLOW_HOSTS".to_owned(), dns_host.clone());
+    })
+    .await;
+    let app = &c.app;
+    let issuer = Arc::new(FakeIssuer::default());
+    app.state.compute.domains.set_issuer(issuer.clone());
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let project_ref = c.project_ref(project).await;
+    c.released(prod, json!({ "web": image("web", 1), "jobs": image("jobs", 1) }), Some(WEB_API_JOBS)).await;
+    c.released(staging, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let web = uuid_at(&c.runtime(prod, "web").await, "/service_id");
+    let jobs = uuid_at(&c.runtime(prod, "jobs").await, "/service_id");
+    let default_host = format!("web-{project_ref}.{APPS_DOMAIN}");
+    let admin = app.add_member(owner, ws, "admin@example.com", "admin").await.auth;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let (_, token) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let domains = format!("/v1/environments/{prod}/domains");
+    let advance = |id: Uuid| oxarium_backend::compute::domains::advance(&app.state, id);
+
+    // The default hostname is listed and cannot be removed.
+    let listed = app.get(&domains, &developer).await;
+    listed.assert(StatusCode::OK, "");
+    assert_eq!(listed.body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed.body["data"][0]["kind"], "default");
+    assert_eq!(listed.body["data"][0]["hostname"], default_host);
+    assert_eq!(listed.body["data"][0]["status"], "active");
+    app.delete(&format!("/v1/domains/{}", uuid_at(&listed.body, "/data/0/id")), &admin)
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Admins; on production humans only.
+    let body = json!({ "hostname": "www.example.org", "service_id": web });
+    app.post(&domains, &developer, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&domains, &token, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for bad in [
+        json!({ "service_id": web }),
+        json!({ "hostname": "www.example.org" }),
+        json!({ "hostname": "WWW.example.org", "service_id": web }),
+        json!({ "hostname": "*.example.org", "service_id": web }),
+        json!({ "hostname": "localhost", "service_id": web }),
+        json!({ "hostname": "203.0.113.7", "service_id": web }),
+        json!({ "hostname": format!("mine.{APPS_DOMAIN}"), "service_id": web }),
+        json!({ "hostname": APPS_DOMAIN, "service_id": web }),
+        json!({ "hostname": "www.example.org", "service_id": jobs }),
+        json!({ "hostname": "www.example.org", "service_id": Uuid::now_v7() }),
+        json!({ "hostname": "www.example.org", "service_id": web, "redirect_to": "elsewhere.example.org" }),
+    ] {
+        app.post(&domains, &admin, bad.clone()).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    let created = app.post(&domains, &admin, body.clone()).await;
+    created.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&created.body, "/id");
+    assert_eq!(created.body["status"], "pending_verification");
+    assert_eq!(created.body["kind"], "custom");
+    assert_eq!(created.body["certificate_expires_at"], Value::Null);
+    let records_of = created.body["dns_records"].as_array().unwrap().clone();
+    assert_eq!(records_of.len(), 2, "{}", created.text);
+    assert_eq!(records_of[0]["type"], "TXT");
+    assert_eq!(records_of[0]["name"], "_oxarium.www.example.org");
+    assert_eq!(records_of[0]["purpose"], "ownership");
+    let txt = records_of[0]["value"].as_str().unwrap().to_owned();
+    assert!(txt.starts_with("oxarium-verify=") && txt.len() > 40, "{txt}");
+    assert_eq!(
+        records_of[1],
+        json!({ "type": "CNAME", "name": "www.example.org", "value": default_host, "purpose": "routing", "found": false })
+    );
+
+    // One environment per hostname on the whole instance, whoever asks.
+    app.post(&domains, &admin, body.clone()).await.assert(StatusCode::CONFLICT, "domain_taken");
+    let elsewhere = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await;
+        let (_, their_prod) = app.create_project(owner, r.id_at("/id"), "theirs").await;
+        let stranger = app.add_member(owner, r.id_at("/id"), "stranger@example.com", "owner").await.auth;
+        c.released(their_prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+        let their_web = uuid_at(&c.runtime(their_prod, "web").await, "/service_id");
+        let taken = json!({ "hostname": "www.example.org", "service_id": their_web });
+        app.post(&format!("/v1/environments/{their_prod}/domains"), &stranger, taken)
+            .await
+            .assert(StatusCode::CONFLICT, "domain_taken");
+        // A service of another project is not found.
+        let foreign = json!({ "hostname": "other.example.org", "service_id": web });
+        app.post(&format!("/v1/environments/{their_prod}/domains"), &stranger, foreign)
+            .await
+            .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        stranger
+    };
+    app.get(&format!("/v1/domains/{id}"), &elsewhere).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.post_empty(&format!("/v1/domains/{id}/verify"), &elsewhere).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.delete(&format!("/v1/domains/{id}"), &elsewhere).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Ownership first: without the TXT record nothing moves, also when the
+    // name already points here.
+    set("www.example.org", "CNAME", &[&format!("{default_host}.")]);
+    app.post_empty(&format!("/v1/domains/{id}/verify"), &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let checked = app.post_empty(&format!("/v1/domains/{id}/verify"), &admin).await;
+    checked.assert(StatusCode::OK, "");
+    assert_eq!(checked.body["status"], "pending_verification");
+    assert!(checked.body["checked_at"].is_string());
+    let again = app.post_empty(&format!("/v1/domains/{id}/verify"), &admin).await;
+    again.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(again.headers.contains_key("retry-after"));
+    set("_oxarium.www.example.org", "TXT", &["\"oxarium-verify=someone-elses-token\""]);
+    assert_eq!(advance(id).await.unwrap().unwrap().status, "pending_verification");
+    // The right token, but the name points elsewhere.
+    set("_oxarium.www.example.org", "TXT", &["\"v=spf1 -all\"", &format!("\"{txt}\"")]);
+    set("www.example.org", "CNAME", &["somewhere-else.example.net."]);
+    let d = advance(id).await.unwrap().unwrap();
+    assert_eq!((d.status.as_str(), d.txt_found, d.routing_found), ("pending_dns", true, false));
+    assert!(
+        c.router.snapshot().await.0["hosts"].as_array().unwrap().iter().all(|h| h["hostname"] != "www.example.org")
+    );
+    // Now it points at the service: the certificate is asked for; the
+    // routers get the HTTP-01 challenge, then the certificate.
+    set("www.example.org", "CNAME", &[&format!("{default_host}.")]);
+    let d = advance(id).await.unwrap().unwrap();
+    assert_eq!(d.status, "issuing");
+    let snapshot = c.router.snapshot().await.0;
+    assert_eq!(
+        snapshot["acme_challenges"],
+        json!([{ "hostname": "www.example.org", "token": "tok-www.example.org-1",
+                 "key_authorization": "tok-www.example.org-1.thumbprint" }])
+    );
+    let runtime: Uuid =
+        sqlx::query_scalar("SELECT id FROM service_runtimes WHERE environment_id = $1 AND service_id = $2")
+            .bind(prod)
+            .bind(web)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    let host =
+        snapshot["hosts"].as_array().unwrap().iter().find(|h| h["hostname"] == "www.example.org").unwrap().clone();
+    assert_eq!(
+        host,
+        json!({ "hostname": "www.example.org", "service_id": runtime, "certificate_id": null, "redirect_to": null })
+    );
+    let d = advance(id).await.unwrap().unwrap();
+    assert_eq!(d.status, "active");
+    let snapshot = c.router.snapshot().await.0;
+    assert_eq!(snapshot["acme_challenges"], json!([]));
+    let host =
+        snapshot["hosts"].as_array().unwrap().iter().find(|h| h["hostname"] == "www.example.org").unwrap().clone();
+    let certificate = snapshot["certificates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cert| cert["id"] == host["certificate_id"])
+        .expect("the domain's certificate")
+        .clone();
+    assert_eq!(certificate["names"], json!(["www.example.org"]));
+    assert!(certificate["key_pem"].as_str().unwrap().contains("PRIVATE KEY"));
+    let (sealed,): (Vec<u8>,) = sqlx::query_as("SELECT key_sealed FROM certificates WHERE origin = 'acme'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("PRIVATE KEY"));
+    let shown = app.get(&format!("/v1/domains/{id}"), &developer).await;
+    shown.assert(StatusCode::OK, "");
+    assert_eq!(shown.body["status"], "active");
+    assert!(shown.body["certificate_expires_at"].is_string());
+    assert!(shown.body["dns_records"].as_array().unwrap().iter().all(|r| r["found"] == true));
+    assert!(!shown.text.contains("PRIVATE KEY"));
+
+    // An apex points at the edge addresses, and may redirect to another
+    // hostname of the same service.
+    let apex = app
+        .post(
+            &domains,
+            &admin,
+            json!({ "hostname": "example.org", "service_id": web, "redirect_to": "www.example.org" }),
+        )
+        .await;
+    apex.assert(StatusCode::CREATED, "");
+    let apex_id = uuid_at(&apex.body, "/id");
+    let routing: Vec<Value> =
+        apex.body["dns_records"].as_array().unwrap().iter().filter(|r| r["purpose"] == "routing").cloned().collect();
+    assert_eq!(
+        routing,
+        [json!({ "type": "A", "name": "example.org", "value": "192.0.2.10", "purpose": "routing", "found": false })]
+    );
+    set("_oxarium.example.org", "TXT", &[&format!("\"{}\"", apex.body["dns_records"][0]["value"].as_str().unwrap())]);
+    set("example.org", "A", &["192.0.2.10", "198.51.100.9"]);
+    assert_eq!(advance(apex_id).await.unwrap().unwrap().status, "pending_dns", "one address points elsewhere");
+    set("example.org", "A", &["192.0.2.10"]);
+    assert_eq!(advance(apex_id).await.unwrap().unwrap().status, "issuing");
+    assert_eq!(advance(apex_id).await.unwrap().unwrap().status, "active");
+    let snapshot = c.router.snapshot().await.0;
+    let host = snapshot["hosts"].as_array().unwrap().iter().find(|h| h["hostname"] == "example.org").unwrap().clone();
+    assert_eq!(host["redirect_to"], "www.example.org");
+    assert!(host["certificate_id"].is_string());
+
+    // What the CA refuses fails with its reason; 72 hours without the
+    // records fail too. A failed domain is checked again on request.
+    let refused = app.post(&domains, &admin, json!({ "hostname": "caa.example.org", "service_id": web })).await;
+    let refused_id = uuid_at(&refused.body, "/id");
+    set("_oxarium.caa.example.org", "TXT", &[refused.body["dns_records"][0]["value"].as_str().unwrap()]);
+    set("caa.example.org", "CNAME", &[&default_host]);
+    let d = advance(refused_id).await.unwrap().unwrap();
+    assert_eq!((d.status.as_str(), d.status_message.as_deref()), ("failed", Some("caa_forbids")));
+    let late = app.post(&domains, &admin, json!({ "hostname": "late.example.org", "service_id": web })).await;
+    let late_id = uuid_at(&late.body, "/id");
+    sqlx::query("UPDATE domains SET created_at = created_at - interval '73 hours' WHERE id = $1")
+        .bind(late_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let d = advance(late_id).await.unwrap().unwrap();
+    assert_eq!((d.status.as_str(), d.status_message.as_deref()), ("failed", Some("verification_timeout")));
+    let due: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM domains WHERE next_check_at IS NOT NULL")
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(!due.contains(&late_id) && !due.contains(&refused_id), "failed domains are not checked on their own");
+
+    // Previews: also tokens of admins with `deployments:write`.
+    let staging_web = uuid_at(&c.runtime(staging, "web").await, "/service_id");
+    let preview_domains = format!("/v1/environments/{staging}/domains");
+    let preview_body = json!({ "hostname": "staging.example.org", "service_id": staging_web });
+    app.post(&preview_domains, &developer, preview_body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let (_, read_token) = app.create_token(owner, ws, &["deployments:read"], None).await;
+    app.post(&preview_domains, &read_token, preview_body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let made = app.post(&preview_domains, &token, preview_body).await;
+    made.assert(StatusCode::CREATED, "");
+    app.delete(&format!("/v1/domains/{}", uuid_at(&made.body, "/id")), &token).await.assert(StatusCode::NO_CONTENT, "");
+
+    // Removing a domain deletes and revokes its certificate and frees the name.
+    app.delete(&format!("/v1/domains/{id}"), &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete(&format!("/v1/domains/{id}"), &token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete(&format!("/v1/domains/{id}"), &admin).await.assert(StatusCode::NO_CONTENT, "");
+    app.get(&format!("/v1/domains/{id}"), &admin).await.assert(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(issuer.revoked.lock().unwrap().len(), 1);
+    let snapshot = c.router.snapshot().await.0;
+    assert!(snapshot["hosts"].as_array().unwrap().iter().all(|h| h["hostname"] != "www.example.org"));
+    assert_eq!(
+        snapshot["certificates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|cert| cert["names"][0] == "www.example.org")
+            .count(),
+        0
+    );
+    app.post(&domains, &admin, body).await.assert(StatusCode::CREATED, "");
+    let audited = app.get(&format!("/v1/workspaces/{ws}/audit?action=domain&limit=100"), owner).await;
+    let actions: Vec<&str> =
+        audited.body["data"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for action in ["domain.added", "domain.removed", "domain.certificate_issued"] {
+        assert!(actions.contains(&action), "{action}: {actions:?}");
+    }
+    assert!(!audited.text.contains("oxarium-verify="), "the ownership token is not audited");
+}

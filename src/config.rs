@@ -189,6 +189,8 @@ pub struct ComputeConfig {
     /// The instance's registry (`host[:port]`); repositories are
     /// `<REGISTRY_HOST>/<project ref>/<service>`.
     pub registry_host: Option<String>,
+    /// DNS-over-HTTPS endpoint (JSON answers) that checks custom domains.
+    pub dns_resolver_url: String,
     /// Successful deployments per environment whose images are kept.
     pub image_retention: u32,
     /// Preview environments a project may have.
@@ -763,6 +765,11 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         }
         None => None,
     };
+    let dns_resolver_url =
+        text("DNS_RESOLVER_URL").unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".to_owned());
+    if !url::Url::parse(&dns_resolver_url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some()) {
+        errors.push("DNS_RESOLVER_URL must be an http(s) URL of a DNS-over-HTTPS JSON endpoint".into());
+    }
     let http_router_image = match text("HTTP_ROUTER_IMAGE") {
         Some(image) if is_image_ref(&image) => Some(image),
         Some(_) => {
@@ -827,6 +834,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     ComputeConfig {
         apps_domain,
         registry_host,
+        dns_resolver_url,
         image_retention: parse_num(get("IMAGE_RETENTION"), 10, 1..=100, "IMAGE_RETENTION", errors),
         preview_limit: parse_num(get("PREVIEW_LIMIT"), 10, 0..=100, "PREVIEW_LIMIT", errors),
         http_router_image,

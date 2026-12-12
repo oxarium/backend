@@ -67,6 +67,10 @@ pub enum Action {
     ServiceDelete,
     /// Registry credentials, deploy settings, repository link: admins, humans only.
     ProjectSettingsWrite,
+    /// Add, verify or remove a custom domain on a preview environment.
+    DomainWrite,
+    /// The same on production: humans only.
+    DomainWriteProduction,
     /// Deploy, cancel, promote, roll back, restart. Tokens deploying or
     /// promoting to production are held for approval after the plan.
     DeploymentWrite,
@@ -150,6 +154,8 @@ fn rule(action: Action) -> Rule {
         ServiceWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         ServiceDelete => r(Admin, Denied, Project),
         ProjectSettingsWrite => r(Admin, Denied, Project),
+        DomainWrite => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),
+        DomainWriteProduction => r(Admin, Denied, Project),
         DeploymentWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWrite => r(Developer, TokenRule::Scope(Scope::DeploymentsWrite), Project),
         RuntimeWriteProduction => r(Admin, TokenRule::Scope(Scope::DeploymentsWrite), Project),

@@ -160,6 +160,8 @@ struct Writer {
     services: usize,
     apps_domain: String,
     certificates: Vec<(Uuid, Vec<String>)>,
+    /// Runtime ids of the public services written so far.
+    public: std::collections::HashSet<Uuid>,
 }
 
 impl Writer {
@@ -182,6 +184,7 @@ impl Writer {
         serde_json::to_writer(&mut self.body, service).map_err(AppError::internal)?;
         self.services += 1;
         if row_public {
+            self.public.insert(service.id);
             let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
             let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
             let certificate_id =
@@ -266,8 +269,18 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
         certificate_json(state, row, &mut body)?;
     }
-    // Challenges come with the ACME slice.
-    body.extend_from_slice(b"],\"acme_challenges\":[]");
+    // HTTP-01 challenges of certificates that are being issued.
+    body.extend_from_slice(b"],\"acme_challenges\":[");
+    for (i, (hostname, token, key_authorization)) in repo::domains::challenges(&mut *tx).await?.iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        let challenge =
+            serde_json::json!({ "hostname": hostname, "token": token, "key_authorization": key_authorization });
+        serde_json::to_writer(&mut body, &challenge).map_err(AppError::internal)?;
+    }
+    body.push(b']');
+    let custom_hosts = repo::domains::route_hosts(&mut *tx).await?;
 
     let mut out = Writer {
         body,
@@ -275,6 +288,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         services: 0,
         apps_domain,
         certificates: certificates.into_iter().map(|c| (c.id, c.names)).collect(),
+        public: std::collections::HashSet::new(),
     };
     out.section("services");
     {
@@ -306,6 +320,22 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
     }
     out.body.extend_from_slice(b"]");
+    // Custom domains of services that are in the snapshot.
+    for (hostname, runtime_id, certificate_id, redirect_to) in &custom_hosts {
+        if !out.public.contains(runtime_id) {
+            continue;
+        }
+        if !out.hosts.is_empty() {
+            out.hosts.push(b',');
+        }
+        let host = Host {
+            hostname,
+            service_id: *runtime_id,
+            certificate_id: *certificate_id,
+            redirect_to: redirect_to.as_deref(),
+        };
+        serde_json::to_writer(&mut out.hosts, &host).map_err(AppError::internal)?;
+    }
     out.section("hosts");
     let hosts = std::mem::take(&mut out.hosts);
     out.body.extend_from_slice(&hosts);

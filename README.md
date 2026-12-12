@@ -109,6 +109,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token` and pull tokens in instance specs |
 | `IMAGE_RETENTION` | `10` | successful deployments per environment whose images are kept (1–100) |
 | `PREVIEW_LIMIT` | `10` | preview environments a project may have (0–100) |
+| `DNS_RESOLVER_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint with JSON answers; checks the records of custom domains |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
 | `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
 | `BUILD_ON_SYSTEM_NODE` | `false` | parsed only (builds are a later slice) |
@@ -651,7 +652,7 @@ certificate (`POST /agent/v1/instances/{id}/certificate`) is accepted only on
 ```
 { "generation": 12, "apps_domain": "apps.example.com", "trusted_proxies": ["203.0.113.0/24"],
   "certificates": [{ "id", "names", "chain_pem", "key_pem", "not_after" }],
-  "acme_challenges": [],
+  "acme_challenges": [{ "hostname", "token", "key_authorization" }],
   "services": [{ "id", "environment_id", "name", "status": "active|releasing",
                  "internal_name": "<name>.internal", "port",
                  "limits": { "max_requests", "max_body_bytes", "response_head_timeout_s" },
@@ -788,6 +789,37 @@ follow retention) and variables: by `DELETE /v1/environments/{id}`, when its bra
 (`service::previews::remove_for_branch`, called by the GitHub webhook), or by the minute job
 after `preview_ttl_days` without a deployment or a request. Environments created by hand are
 never removed automatically.
+
+### Custom domains
+
+`GET/POST /v1/environments/{id}/domains`, `GET/DELETE /v1/domains/{id}`,
+`POST /v1/domains/{id}/verify` (at most every 10 s per domain, else `429`). Adding, verifying
+and removing need admin; on production humans only, on previews also tokens of admins with
+`deployments:write`. A hostname (lower-case DNS name, no wildcard, not under `APPS_DOMAIN`)
+belongs to one environment on the instance (`409 domain_taken`); 20 per environment. The
+list starts with the default hostnames (`kind: default`, id = the service's id in that
+environment).
+
+State machine (`compute::domains::advance`, run by the minute job with a back-off of 30 s,
+2 min, 10 min, and by `/verify`):
+
+- `pending_verification`: TXT `_oxarium.<hostname>` must hold `oxarium-verify=<token>`, also
+  when the name already points here.
+- `pending_dns`: a CNAME to the service's default hostname, or A/AAAA records that are all
+  edge node addresses (`dns_records` lists a CNAME, or the edge addresses for a two-label
+  name).
+- `issuing`: the issuer is asked; its HTTP-01 challenges go to the routers as
+  `acme_challenges`, the hostname is in `hosts` without a certificate.
+- `active`: the certificate (key sealed) is in `certificates`, the host names it;
+  `redirect_to` is passed through. Renewal starts 30 days before expiry.
+- `failed`: `verification_timeout` / `dns_mismatch` after 72 h, or the issuer's
+  `acme_failed` / `caa_forbids`. A failed domain is only checked again by `/verify`.
+
+DNS is asked over DNS-over-HTTPS through the outbound client. Deviation: the issuer is a
+trait (`compute::domains::Issuer`) with no ACME client behind it yet, so without one a
+verified domain waits in `issuing`; tests use a double that hands out a challenge and then a
+self-signed certificate. Removing a domain deletes its certificate and calls the issuer's
+`revoke`.
 
 ## Tests
 

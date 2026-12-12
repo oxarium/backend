@@ -191,6 +191,9 @@ fn api_routes() -> Router<AppState> {
             put(compute::set_registry_credential).delete(compute::delete_registry_credential),
         )
         .route("/v1/registry/token", get(compute::registry_token))
+        .route("/v1/environments/{environment_id}/domains", get(compute::list_domains).post(compute::create_domain))
+        .route("/v1/domains/{domain_id}", get(compute::get_domain).delete(compute::delete_domain))
+        .route("/v1/domains/{domain_id}/verify", post(compute::verify_domain))
         .route(
             "/v1/projects/{project_id}/deploy-settings",
             get(compute::get_deploy_settings).patch(compute::update_deploy_settings),

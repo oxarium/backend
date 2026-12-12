@@ -10,6 +10,7 @@ pub mod approvals;
 pub mod audit;
 pub mod compute;
 pub mod databases;
+pub mod domains;
 pub mod environments;
 pub mod fleet;
 pub mod invitations;
