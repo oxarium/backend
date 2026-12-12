@@ -677,6 +677,8 @@ counters since the previous report; unknown ids are ignored.
   that would change an existing service's kind fails the deployment (`config_invalid`).
 - A `config_invalid` deployment is still created (`201`, `status: failed`,
   `status_detail` names the key); shape errors of the request itself are `422`.
+- Creating a deployment creates the service runtime rows it will need (`not_deployed` until
+  the first release), also when it then waits for approval or is canceled.
 - The service limit and "service still runs somewhere" are `409 conflict`.
 - `ServiceRuntime.instances` lists draining instances of the previous deployment too (each
   with its `deployment_id`) until they are asked to stop.
