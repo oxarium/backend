@@ -106,6 +106,17 @@ async fn run(config: Config) -> Result<(), String> {
         let _ = rx.wait_for(|stop| *stop).await;
     };
     let agents = tokio::spawn(fleet::listener::serve(agent_listener, state.clone(), stopped(stop_rx.clone())));
+    // The auth runtime (sign-in hosts), when end-user sign-in is usable.
+    let auth_runtime = if state.config.auth_enabled() {
+        let addr = state.config.auth.bind_addr;
+        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"))?;
+        tracing::info!(addr = %addr, domain = ?state.config.auth.domain, "auth runtime listening");
+        let app = oxarium_backend::enduser::runtime::router(state.clone());
+        Some(tokio::spawn(server::serve(listener, app, stopped(stop_rx.clone()))))
+    } else {
+        tracing::info!("end-user sign-in disabled (set AUTH_DOMAIN; needs databases and compute)");
+        None
+    };
     tokio::spawn(async move {
         server::shutdown_signal().await;
         stop_tx.send_replace(true);
@@ -113,6 +124,11 @@ async fn run(config: Config) -> Result<(), String> {
     server::serve(listener, http::router(state.clone()), stopped(stop_rx)).await;
     if let Err(err) = agents.await {
         tracing::warn!(error = %err, "agent listener task ended abnormally");
+    }
+    if let Some(task) = auth_runtime
+        && let Err(err) = task.await
+    {
+        tracing::warn!(error = %err, "auth runtime task ended abnormally");
     }
     for task in background {
         task.abort();

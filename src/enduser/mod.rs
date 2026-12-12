@@ -3,11 +3,14 @@
 //!
 //! - [`keys`]: per-workspace ES256 signing keys, JWKS, JWT.
 //! - [`clients`]: projects as OIDC clients (redirect and logout URIs).
+//! - [`runtime`]: the auth runtime, a second HTTP listener of this binary
+//!   (`[D 1]`); in this slice it serves the JWKS.
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is configuration only in this slice.
 
 pub mod clients;
 pub mod keys;
+pub mod runtime;
 
 use std::sync::Arc;
 use std::time::Duration;
