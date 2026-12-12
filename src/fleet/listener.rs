@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::fleet::agent::{self, AgentConn, Desired};
-use crate::fleet::model::{JoinRequest, RenewRequest, Report};
+use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
 use crate::http::extract::{ApiJson, PeerAddr};
 use crate::http::middleware;
@@ -66,6 +66,19 @@ impl FromRequestParts<AppState> for NodeCaller {
     }
 }
 
+/// An authenticated DB router (its `db-router` service certificate):
+/// `(instance_id, node_id)`.
+pub struct RouterCaller(pub Uuid, pub Uuid);
+
+impl FromRequestParts<AppState> for RouterCaller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let conn = agent_conn(parts)?;
+        agent::authenticate_router(state, &conn).await.map(|(instance, node)| RouterCaller(instance, node))
+    }
+}
+
 /// Like [`NodeCaller`], but an expired certificate within the renewal grace
 /// is accepted (only for `POST /agent/v1/certificate`).
 pub struct RenewingNode(pub Uuid);
@@ -96,10 +109,90 @@ async fn renew(
     Ok(Json(agent::renew(&state, node_id, req).await?).into_response())
 }
 
+async fn instance_certificate(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    Path(instance_id): Path<String>,
+    ApiJson(req): ApiJson<RenewRequest>,
+) -> AppResult<Response> {
+    let instance_id = Uuid::try_parse(&instance_id).map_err(|_| AppError::forbidden())?;
+    Ok(Json(agent::instance_certificate(&state, node_id, instance_id, req).await?).into_response())
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct DesiredQuery {
     since: Option<String>,
     wait: Option<String>,
+}
+
+impl DesiredQuery {
+    /// `since` (default 0) and `wait` (0–60, default 55).
+    fn parse(&self) -> AppResult<(i64, u64)> {
+        let mut v = crate::validation::Validator::new();
+        let since = match self.since.as_deref() {
+            None | Some("") => 0,
+            Some(raw) => raw.parse::<u64>().ok().and_then(|n| i64::try_from(n).ok()).unwrap_or_else(|| {
+                v.error("since", "invalid_format");
+                0
+            }),
+        };
+        let wait = match self.wait.as_deref() {
+            None | Some("") => agent::DEFAULT_WAIT,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(n) if n <= agent::MAX_WAIT => n,
+                _ => {
+                    v.error("wait", "invalid_value");
+                    0
+                }
+            },
+        };
+        v.finish()?;
+        Ok((since, wait))
+    }
+}
+
+fn json_body(body: Vec<u8>) -> Response {
+    let mut response = Response::new(axum::body::Body::from(body));
+    response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+async fn router_routes(
+    State(state): State<AppState>,
+    RouterCaller(_, _): RouterCaller,
+    Query(query): Query<DesiredQuery>,
+) -> AppResult<Response> {
+    let (since, wait) = query.parse()?;
+    if !state.config.databases.enabled() {
+        return Err(AppError::database_not_ready("Managed databases are not configured on this installation."));
+    }
+    match crate::db::routes::routes(&state, since, Duration::from_secs(wait)).await? {
+        crate::db::routes::Routes::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
+        crate::db::routes::Routes::State(snapshot) => {
+            let mut response =
+                Response::new(axum::body::Body::from(axum::body::Bytes::from_owner(SharedBody(snapshot))));
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok(response)
+        }
+    }
+}
+
+/// The cached snapshot body, shared by every router without a copy.
+struct SharedBody(Arc<crate::db::routes::Snapshot>);
+
+impl AsRef<[u8]> for SharedBody {
+    fn as_ref(&self) -> &[u8] {
+        self.0.body.as_slice()
+    }
+}
+
+async fn router_report(
+    State(state): State<AppState>,
+    RouterCaller(instance_id, node_id): RouterCaller,
+    ApiJson(report): ApiJson<RouterReport>,
+) -> AppResult<StatusCode> {
+    crate::db::routes::record_report(&state, instance_id, node_id, report).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn desired(
@@ -107,32 +200,10 @@ async fn desired(
     NodeCaller(node_id): NodeCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
-    let mut v = crate::validation::Validator::new();
-    let since = match query.since.as_deref() {
-        None | Some("") => 0,
-        Some(raw) => raw.parse::<u64>().ok().and_then(|n| i64::try_from(n).ok()).unwrap_or_else(|| {
-            v.error("since", "invalid_format");
-            0
-        }),
-    };
-    let wait = match query.wait.as_deref() {
-        None | Some("") => agent::DEFAULT_WAIT,
-        Some(raw) => match raw.parse::<u64>() {
-            Ok(n) if n <= agent::MAX_WAIT => n,
-            _ => {
-                v.error("wait", "invalid_value");
-                0
-            }
-        },
-    };
-    v.finish()?;
+    let (since, wait) = query.parse()?;
     match agent::desired(&state, node_id, since, Duration::from_secs(wait)).await? {
         Desired::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
-        Desired::State(body) => {
-            let mut response = Response::new(axum::body::Body::from(body));
-            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Ok(response)
-        }
+        Desired::State(body) => Ok(json_body(body)),
     }
 }
 
@@ -151,6 +222,9 @@ pub fn router(state: AppState) -> Router {
         .route("/agent/v1/certificate", post(renew))
         .route("/agent/v1/desired", get(desired))
         .route("/agent/v1/report", post(report))
+        .route("/agent/v1/instances/{instance_id}/certificate", post(instance_certificate))
+        .route("/agent/v1/router/routes", get(router_routes))
+        .route("/agent/v1/router/report", post(router_report))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))
@@ -233,7 +307,7 @@ pub async fn serve(listener: TcpListener, state: AppState, shutdown: impl std::f
                         .1
                         .peer_certificates()
                         .and_then(|chain| chain.first())
-                        .and_then(|cert| pki::node_identity(cert));
+                        .and_then(|cert| pki::peer_identity(cert));
                     let conn = AgentConn { peer, identity };
                     let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
                         req.extensions_mut().insert(conn);

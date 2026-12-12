@@ -57,7 +57,14 @@ pub struct Fleet {
     peers: Mutex<Option<Arc<PeerCache>>>,
     pub shutdown: watch::Sender<bool>,
     pub scheduler_kick: Notify,
+    /// Desired-state snapshots built at once (a node with hundreds of
+    /// database instances is ~0.5 MB of JSON; bursts of changes would
+    /// otherwise build one per node concurrently).
+    pub snapshots: tokio::sync::Semaphore,
 }
+
+/// See [`Fleet::snapshots`].
+const CONCURRENT_SNAPSHOTS: usize = 4;
 
 impl Fleet {
     /// Loads the fleet CA (creating it on first boot, race-safe across
@@ -85,6 +92,7 @@ impl Fleet {
             peers: Mutex::new(None),
             shutdown: watch::channel(false).0,
             scheduler_kick: Notify::new(),
+            snapshots: tokio::sync::Semaphore::new(CONCURRENT_SNAPSHOTS),
         })
     }
 

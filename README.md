@@ -1,16 +1,22 @@
-# Oxarium control plane API (iteration 2: fleet)
+# Oxarium control plane API (iteration 3: managed databases)
 
-Rust implementation of `../contract/openapi.yaml` and `../contract/fleet-protocol.md`:
+Rust implementation of `../contract/openapi.yaml`, `../contract/fleet-protocol.md` and
+`../contract/database.md`:
 accounts with TOTP MFA (required for owners, admins and operators), workspaces, roles and
 invitations, projects and environments, write-only encrypted environment variables, API tokens
 for agents, approvals for agent changes to production, an append-only audit log, and the
 **fleet**: instance operators, a mutual-TLS agent listener with its own CA, join tokens, node
 lifecycle (cordon, drain, remove), health, a desired-state long-poll fan-out and a scheduler
-for system workloads.
+for system workloads; and **managed Postgres**: one database per environment plus a Workspace
+DB, placed on `db-free` / `db-paid` nodes, managed `DATABASE_URL` variables, control-plane
+generated SCRAM credentials, DB routers fed by a routes long-poll, backups with point-in-time
+restore, make-before-break restore / move / tier change, temporary logins, an SQL console,
+schema browser and a WebSocket tunnel for the CLI.
 
 Stack: Rust 1.100 (edition 2024), axum 0.8 on hyper 1 (HTTP/1.1 only), tokio, sqlx 0.9 +
 Postgres 18, rustls 0.23 (TLS 1.3, ring), rcgen 0.14 + x509-parser 0.18 (fleet CA), Argon2id,
-XChaCha20-Poly1305, totp-rs, governor, tracing (JSON), mimalloc. Static musl binary on a
+XChaCha20-Poly1305, totp-rs, governor, tracing (JSON), mimalloc; iteration 3 adds axum `ws`
+(tungstenite), rusty-s3 (SigV4 signing only) and a ~500-line Postgres wire client of its own. Static musl binary on a
 `scratch` image.
 
 ## Run it
@@ -27,7 +33,7 @@ curl -s http://127.0.0.1:8480/v1/meta
   | 8480 | public API (HTTP; put TLS in front in production) |
   | 8490 | agent listener (TLS 1.3, mutual TLS; container port 8443) |
   | 5480 | Postgres (`oxarium` superuser for maintenance/tests; the API uses `oxarium_app`, migrations `oxarium_owner`) |
-  | 8481 / 8484 + 8494 | only while `scripts/loadtest.sh` / `scripts/fleet-scaletest.sh` run |
+  | 8481 / 8484 + 8494 / 8485 + 8495 | only while `scripts/loadtest.sh` / `scripts/fleet-scaletest.sh` / `scripts/db-scaletest.sh` run |
 - Compose project `oxarium`: `postgres`, the one-shot `db-roles` (creates/updates the two roles
   from `scripts/db-roles.sql`, idempotent) and `backend`. Older `.env` files get the two new
   role passwords appended by `scripts/dev-env.sh`.
@@ -76,6 +82,14 @@ All variables are read once and validated at startup; every problem is reported 
 | `AGENT_MAX_CONNECTIONS` | `10000` | concurrent agent connections; lowered at startup to the open-files limit minus 256 (kept for the API and database). The binary raises its open-files soft limit to the hard limit (Docker: 1024 → 524288) |
 | `FLEET_OVERLAY_CIDR` | `10.90.0.0/16` | one overlay `/32` per node, never reused |
 | `FLEET_INSTANCE_CIDR` | `10.96.0.0/12` | one instance `/24` per node, never reused; must not overlap |
+| `POSTGRES_IMAGE`, `ROUTER_IMAGE` | empty | images for database instances and the `db-router` system workload (`registry/name:tag[@sha256:…]`). Databases are offered (`databases` in `/v1/meta` `features`) only when both and `BACKUP_S3_*` are set; otherwise database endpoints answer `409 database_not_ready` |
+| `ROUTER_REPLICAS` | `1` | replicas of the `db-router` system workload (`edge` pool), 0–100 |
+| `ROUTER_CONTROL_PORT` | `7432` | port of the routers' `control` listener the API dials (console, schema, tunnel); routers listen on 7432, so change it only behind a port mapping |
+| `BACKUP_S3_ENDPOINT`, `BACKUP_S3_BUCKET`, `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` | empty | one S3 bucket for all backups (`databases/<id>/…`); all four or none |
+| `BACKUP_S3_REGION` | `us-east-1` | SigV4 region |
+| `BACKUP_S3_FORCE_PATH_STYLE` | `true` | `http://host/bucket/key` URLs; `false` for virtual-hosted style |
+| `DB_FREE_CPU_MILLIS` / `_MEMORY_MB` / `_QUOTA_MB` / `_SLEEP_AFTER_S` | `250` / `256` / `1024` / `600` | free tier (`db-free` pool); `SLEEP_AFTER_S` is 60–86400 or `never` |
+| `DB_PAID_CPU_MILLIS` / `_MEMORY_MB` / `_QUOTA_MB` / `_SLEEP_AFTER_S` | `1000` / `1024` / `10240` / `never` | paid tier (`db-paid` pool) |
 
 `.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
 `BIND_ADDR` (used by the image's `HEALTHCHECK`, since the image has no shell).
@@ -93,6 +107,13 @@ src/
                  long-poll, reports), pki.rs (CA, CSRs, certificates), tls.rs (rustls config,
                  client verifier, rotating server cert), hub.rs (generation fan-out, LISTEN),
                  scheduler.rs (pure placement + apply), health.rs, ipam.rs, model.rs
+  db/            managed databases: controller.rs (lifecycle state machines, runs in the
+                 scheduler pass), spec.rs (postgres instance specs, secret injection),
+                 routes.rs (routes snapshot + long-poll for DB routers), scram.rs (verifiers,
+                 ClientKeys), control.rs (mTLS client of the routers' control listener),
+                 pgwire.rs (protocol 3.0 client), console.rs (SQL console, schema browser),
+                 tunnel.rs (WebSocket relay), s3.rs (backup retention), migrations.rs (system
+                 migrations), model.rs (API types)
   policy.rs      the single authorization table (role, token rule, reach per action)
   error.rs       AppError -> RFC 9457 problem+json (stable `code`, `errors[]`, `request_id`)
   config.rs      env parsing/validation      crypto.rs   tokens, hashing, AEAD keyring
@@ -100,6 +121,7 @@ src/
   totp.rs, ratelimit.rs, cache.rs, state.rs, jobs.rs, telemetry.rs, models.rs, domain.rs
 migrations/0001_init.sql   schema, indexes, append-only audit triggers (embedded, run at startup)
 migrations/0002_*.sql      operators, approval reasons, oxarium_grant_runtime(); 0003_fleet.sql: fleet tables
+migrations/0004_*.sql      databases, roles, sessions, volumes, backups, router reports, approvals for databases
 ```
 
 **Request path.** Middleware, outermost first: `envelope` (request id, problem+json
@@ -211,8 +233,8 @@ SubjectPublicKeyInfo DER. Each replica issues its own server certificate (30 day
 `AGENT_PUBLIC_HOSTS`, chain = server + CA so agents can pin) at startup and re-issues it when a
 third of its lifetime is left (checked hourly, swapped without dropping connections).
 
-**Node identity.** Node certificates: 24 h, `CN=<node id>`, SAN URI `urn:oxarium:node:<id>`, EKU
-clientAuth, P-256 CSRs only (the agent keeps its key). The mTLS identity is the certificate, never
+**Node identity.** Node certificates: 24 h, `CN=<node id>`, SAN URI `urn:oxarium:node:<id>`, EKUs
+clientAuth and serverAuth (since iteration 3: the agent serves the wake API with it), P-256 CSRs only (the agent keeps its key). The mTLS identity is the certificate, never
 a request parameter: a node can only read its own desired state and report on its own instances
 and operations (reports naming others' ids are ignored). Every call checks the node record
 (cached ≤ 5 s per replica, dropped immediately on changes made by that replica): removed or
@@ -238,7 +260,8 @@ transaction; the peer list (every other non-removed node: endpoint `advertise_ad
 `allowed_ips` = overlay `/32` + instance `/24`) is serialized once per peer-set version and
 spliced into each node's response without that node's own entry (O(n) work per peer-set change,
 not O(n²)). Peer-set changes (join, removal) are propagated to all nodes at most once per
-second. JSON field order is not significant (`network` comes last).
+second. At most 4 snapshots are built at once per replica (a node with hundreds of database
+instances is ~0.5 MB of JSON), which also coalesces bursts of changes. JSON field order is not significant (`network` comes last).
 
 **Reports and health.** `POST /agent/v1/report` stores usage, WireGuard state, observed
 generation and instance/operation states; the first report moves `joining → ready` (audited
@@ -312,6 +335,113 @@ from them (TCP passthrough). Back up the database: it holds the sealed CA key, a
   revoking the last one is `409 last_operator`. Operator changes take effect immediately (the
   role is checked per request).
 
+## Managed databases (iteration 3)
+
+Implements `../contract/database.md` and the database parts of `openapi.yaml` v0.3.0 and
+`fleet-protocol.md`. Off unless `POSTGRES_IMAGE`, `ROUTER_IMAGE` and `BACKUP_S3_*` are set.
+
+**Model.** One database per environment (`POST /v1/environments/{id}/database`; tier `free` on
+the `db-free` pool, `paid` on `db-paid`) and one Workspace DB per workspace (a production
+database with the locked `auth`, `billing`, `ledger` schemas; projects get access through
+`/v1/workspaces/{id}/database/access`). Each database has a random 14-character `ref`, roles
+`app`, `migration`, `readonly` (plus `project_<random>` roles in the Workspace DB), and the
+managed variables `DATABASE_URL` / `DATABASE_MIGRATION_URL` (`409 variable_managed` for anyone
+else). Users connect to `db.oxarium.internal:5432` as `<role>.<ref>` through a DB router.
+
+**Credentials.** The control plane generates each role's password (32 random bytes, base62)
+and derives once the Postgres SCRAM verifier and the SCRAM ClientKey (`src/db/scram.rs`).
+Postgres gets only verifiers, routers get only ClientKeys (they log in upstream as the role
+without the password), managed variables get the password. All three are sealed at rest
+(XChaCha20-Poly1305, per-slot AAD). Rotation replaces all three and bumps the routes.
+
+**Controller** (`src/db/controller.rs`). Runs in the scheduler loop under the same advisory lock,
+up to 200 databases per pass, only those it can move forward now (operations in flight, nodes
+going away, instances whose reported state is current: a burst of creations does not make
+every pass revisit databases still waiting for their node), one transaction per database (lock order: database row → node rows in id order → instances,
+volumes, operations → `fleet_state`; the health sweep and the container scheduler lock node
+rows in id order too). It places instances (pool by tier, CPU not overcommitted, `db-free`
+memory overcommit 4.0, spread by free memory), turns reports into `ready` / `failed`
+(`provision_failed`, `image_pull_failed`, `node_down`; recovers by itself when the node or
+instance comes back), and drives:
+- **restore** (point in time for `pitr`, a backup name or `latest`): make-before-break, a new
+  instance restores from S3 next to the old one, routes switch when it runs, then the old one
+  is removed; on failure the old one keeps serving and the database shows
+  `failed / restore_failed`.
+- **move** (operator, drain, tier change; one database at a time per draining node): stop the
+  source cleanly (WAL switch + archive flush), restore `latest` on the target, switch, remove.
+  `force: true` skips the stop for a dead source. A target that fails or goes down brings the
+  source back.
+- **volumes**: a removed instance's volume is `released` and deleted 24 h later through a
+  `volume.delete` operation (retried hourly on failure).
+- **backups**: reports carry each instance's backup catalogue (stored per database, one
+  statement per report); restore targets outside it are `422 restore_target_out_of_range`
+  (daily-mode databases accept backup names or times that match a base backup).
+  Retention: 7 daily base backups; after a database is deleted its S3 prefix is pruned when
+  the retention has passed.
+- **system migrations** (`src/db/migrations.rs`): queued in order, one at a time per database.
+
+**Routers.** `db-router` is a system workload (`ROUTER_IMAGE`, `ROUTER_REPLICAS`, `edge` pool,
+host ports 5432 on the overlay for instances, 7432 `control` on the advertise address, 9432
+health on loopback). A router gets its service certificate through its node
+(`POST /agent/v1/instances/{id}/certificate`: only for `db-router` instances on that node,
+SAN URI `urn:oxarium:service:db-router:<instance_id>`, no DNS name, EKUs clientAuth + serverAuth,
+24 h) and then long-polls `GET /agent/v1/router/routes`
+(same `since` / `wait` semantics as desired state; `NOTIFY oxarium_routes` across replicas;
+the snapshot is serialized once per generation and shared by every router) and reports
+per-database statistics to `POST /agent/v1/router/report` (`204`). Every change routers must
+see bumps `fleet_state.routes_generation` (and NOTIFYs) in its own short transaction **after**
+the change committed: concurrent API changes on a replica share one bump (the request returns
+once a bump that started after its commit is published), and the controller bumps once per
+pass. Holding that single row across each caller's transaction serialized every database
+change behind the previous commit and exhausted the pool under bulk creation on a slow disk
+(found by the scale test). A failed bump, or a crash between a commit and its bump (the
+controller owes one bump at startup), is caught up by the controller's next pass. Postgres instance specs
+list the routers' overlay addresses in `ingress_from`.
+
+**Console, schema, tunnel.** The API dials a router's `control` listener (mutual TLS with its
+own `urn:oxarium:control-plane` certificate; the router's certificate is verified in the
+handshake by chain to the fleet CA plus the exact SAN URI of the dialled instance, no hostname
+verification, no SNI, no resumption) and sends a one-line JSON preamble. `POST /v1/databases/{id}/query` and
+`GET …/schema` use `trusted` mode: the router logs in as `readonly` (read-only queries, in
+`BEGIN READ ONLY … ROLLBACK`) or `migration` (writes) and the API speaks the wire protocol
+itself (`src/db/pgwire.rs`): one statement, text results converted to JSON per the contract,
+≤ 5000 rows / 4 MiB, `statement_timeout` 100 ms–60 s. `GET …/tunnel` is a WebSocket
+(subprotocol `oxarium-tunnel.v1`) relayed byte for byte in `relay` mode; the user logs in
+inside it with a temporary login (`POST …/sessions`, TTL 60 s–8 h).
+
+### Database decisions the contract leaves open
+
+- Databases not configured → every database endpoint is `409 database_not_ready`; the routes
+  endpoint answers `409` too. A database that is not `ready` answers `409 database_not_ready`
+  for console, schema, sessions and tunnel.
+- Workspace DB: reads like production data of the workspace (viewer+, tokens with
+  `databases:read`: metadata, read-only queries, `readonly` logins, tunnel); writes are human
+  admins only (tokens `403`, no approval, since approvals belong to an environment).
+- Token writes on production databases are approvals. Create, backup, restore, rotation and
+  extension changes are applied when approved; console writes and write logins are
+  retry-gated (`X-Approval-Id`, single use, same token and identical request, within 1 h,
+  otherwise `409 approval_invalid`).
+- Temporary logins: creators may always revoke their own; others need the right to create
+  that kind of login (a token that would need an approval gets `403`).
+- Routes `logins` include the roles' own logins (`app`, `migration`, `readonly`, project roles;
+  `expires_at: null`, mode `transaction`) besides temporary `s_…` logins (mode `session`).
+- Project roles in the Workspace DB are `project_<14 random>` (the variable
+  `WORKSPACE_DATABASE_URL` in the project's environments). Deleting an environment, project or
+  workspace that still has a live database is `409 conflict` ("delete the databases first"),
+  also when it races a create (a check constraint backs the service check).
+- Tunnels: ≤ 4 per actor per replica (in memory), 4 MiB frames, close `1000 idle` after
+  30 min, `1008` on text frames, `1011` on relay failure. Console and tunnel routes are exempt
+  from `REQUEST_TIMEOUT_SECS` (their own limits apply; the console gives up after its timeout
+  plus 5 s).
+- A failed restore leaves the database `failed / restore_failed` while the old instance keeps
+  serving; it does not recover by itself (someone should look).
+- Instance certificate errors are all `403` (wrong node, not a router, unknown instance, bad CSR
+  signature); malformed bodies `422`.
+- `extension.version` is `null` until reported; removal checks dependencies like
+  `DROP EXTENSION` without `CASCADE` (`409 extension_in_use`).
+- `GET /v1/admin/instances` lists postgres instances too (`kind: postgres`, `workload_id: null`,
+  `workload_name` = ref, `database_id` set); node detail lists them.
+
 ## Tests
 
 ```sh
@@ -358,11 +488,45 @@ delete, expiry by read, by decision and by the sweeper), secret values absent fr
 headers, every table, ciphertexts and TRACE-level logs, problem+json errors, limits,
 pagination, audit filters and append-only enforcement, SPA serving.
 
-Results on this machine (2026-12-11): **58 unit + 45 integration tests, all passing** (14 fleet,
-5 admin/close-out, 26 from iteration 1); `cargo fmt --check` and `cargo clippy --all-targets --
--D warnings` clean; `cargo audit`: 0 vulnerabilities (1641 advisories); `cargo deny check`:
-advisories, bans, licenses, sources ok (duplicate-version warnings only). Fleet scale and load
-test results below.
+Iteration 3 (`tests/databases.rs`, 12 tests) runs a cluster per test: the real agent listener,
+a simulated edge node running the `db-router` instance and a simulated `db-free` node, a **fake
+DB router** (`tests/common/router.rs`: a TLS 1.3 `control` listener with the router's real
+service certificate that requires the control plane's client certificate; in `trusted` mode it
+logs in to the test Postgres as `oxr_<ref>_<role>` with the **ClientKey from the routes
+snapshot**, in `relay` mode it echoes bytes) and a **fake S3** (`tests/common/s3.rs`: signed
+ListObjectsV2 / DeleteObjects). Each database the simulated node is asked to run becomes a real
+Postgres database whose roles get the control plane's SCRAM verifiers. Covered: create → ready
+with managed variables (values decrypted and checked), a **real PG 18 SCRAM password login with
+the generated password and a ClientKey login with the routed key**; secrets absent from stored
+specs but present in the node's desired state; console (read-only refusal, writes, SQL errors
+with SQLSTATE/position, one statement only, row and byte limits, timeouts `57014`, JSON
+conversion of int4/int8/float8/bool/NULL/numeric/date/bytea/jsonb), schema browser, extensions (allowlist, `extension_in_use`, failed drop
+restored); every permission row for viewer/developer/admin/owner and read/write tokens; Workspace
+DB (production, writes human-only, pinned tokens `404`); approvals (applied on decision,
+retry-gated with `X-Approval-Id`, mismatch, reuse, other token); restore (make-before-break,
+failure keeps the old instance, `restore_target_out_of_range`, daily window) and volume
+collection after 24 h (success and failed `volume.delete`); move to a named node, drain, node
+down (`node_down`, recovery), forced move, tier change to `db-paid`; delete with backup pruning
+after retention (fake S3); temporary logins in routes with expiry and revoke and **routes
+long-poll wake < 1 s measured from the commit**, credential rotation; service certificate
+rules (wrong node, non-router instance, bad CSR, deleted router fenced) and router reports;
+tunnel through the real listener (happy path, foreign `Origin` rejected, text frame `1008`,
+per-actor limit); system migrations queued in order with their SQL run on real Postgres; admin
+instance list and node detail with postgres instances.
+
+Timing-sensitive tests were made robust against a loaded host without loosening what they
+prove: wake-up latency is measured from the commit of the change (not from the request start),
+upper bounds that only guard against hangs were widened (e.g. the first desired state 10 s),
+and the test apps use a 120 s request timeout (an I/O stall on a busy host made the 30 s default
+answer `503` in `auth.rs`).
+
+Results on this machine (2026-12-12, `scripts/test.sh`, host load average ~20): **76 unit +
+58 integration tests, all passing** (12 databases, 15 fleet, 5 admin/close-out, 26 from
+iteration 1; the database tests take 30 s to 7 min on this host depending on its load; at a
+load average of ~70 one harness setup timed out connecting to Postgres and passed on re-run); `cargo fmt --check` and `cargo
+clippy --all-targets -- -D warnings` clean; `cargo audit`: 0 vulnerabilities (1641 advisories,
+279 crates); `cargo deny check`: advisories, bans, licenses, sources ok (duplicate-version
+warnings only). Scale and load test results below.
 
 ## Container
 
@@ -370,8 +534,10 @@ test results below.
 `--locked`, digest-pinned base images, release profile `lto = "fat"`, `codegen-units = 1`,
 `opt-level = 3`, `strip`, `panic = "unwind"` (so a handler panic is a `500`, not a crash).
 Final image: `scratch` + one static binary, UID 65532, `HEALTHCHECK` via the binary, exposes
-8080 (API) and 8443 (agent listener). Image size: 13.0 MB (iteration 1: 10.2 MB; rustls server
-side, rcgen and x509-parser add ~2.8 MB).
+8080 (API) and 8443 (agent listener). Image size: 16.8 MB (iteration 1: 10.2 MB; iteration 2:
+13.0 MB with the rustls server side, rcgen and x509-parser; iteration 3 adds ~3.8 MB: axum's
+WebSocket support (tungstenite), the hyper HTTP client and rusty-s3 (with its XML parser) for the backup bucket,
+webpki-roots, and the database controller, console and pgwire relay code).
 
 `compose.yaml` (project `oxarium`): `postgres:18-alpine` (named volume, `pg_isready` healthcheck),
 the one-shot `db-roles`, and the backend (`depends_on: service_healthy` +
@@ -391,6 +557,16 @@ every 2.5 s and the simulator times how long until each node's long-poll returns
 then five 100-replica `compute` workloads fan out one instance to every node. It fails on any
 error, missed wake-up, server `ERROR` log line, restart or OOM kill. RSS and CPU are sampled
 from `/proc` every second.
+
+Iteration 3 reruns (2026-12-12, image 16.8 MB) did not produce a valid result, because Postgres
+stalled. In the second rerun 500 nodes joined in 3.0 s (p50 111 ms, p99 495 ms, as in
+iteration 2). After that, COMMITs took 3.3 s at p50 and up to 39 s (the host's disk was at
+65–91 % I/O pressure). Reports and long-polls then waited for pool connections and failed after
+5 s (9 485 `500`s). With thousands of those requests queued, RSS rose to 60 MiB (median) and
+66 MiB (max). Iteration 3 does not change the fleet path when databases are off, except that at
+most 4 desired-state snapshots are built at once. The iteration 2 numbers below therefore remain
+the reference. Memory growth while Postgres stalls is listed as a known limitation (no global
+cap on in-flight agent requests).
 
 Results (2026-12-11, 500 nodes, image `oxarium-backend:dev` 13.0 MB, same shared laptop as the load
 test below; the simulator ran on the same 4 threads):
@@ -414,6 +590,37 @@ descriptors out of reach of agents. The idle keep-alive on the agent listener is
 10 s report interval), and the peer list is serialized once per peer-set version and spliced
 per node; together these took steady RSS from ~47 MiB (max 50.2) to ~43 MiB.
 
+## Database scale test
+
+`scripts/db-scaletest.sh` builds `examples/db_sim.rs` and starts a release container from the
+compose image with the same hardening and limits (2 CPUs, 256 MiB, read-only, access log on)
+on `127.0.0.1:8485` / `127.0.0.1:8495` against a throwaway database, with
+`ROUTER_REPLICAS=3`. The simulator joins `SIM_DB_NODES` (25) `db-free` nodes and 3 `edge`
+nodes (64 CPUs / 64 GiB each, real TLS client certificates), waits for the `db-router`
+instances, obtains each router's service certificate through its node and runs **3 simulated
+routers** that long-poll the routes and report statistics for every database every 10 s. It
+then creates `SIM_DATABASES` (5 000) databases through the public API (1 000 projects × 5
+environments, 16 concurrent clients); the nodes report every postgres instance running (with
+a backup catalogue) and the routers wait until every database is `ready` in their snapshot.
+After a steady phase it times full snapshot fetches and **fan-out**: a temporary login is
+created through the API and timed until all 3 routers' long-polls have it. Server RSS and CPU
+are sampled from `/proc` every second; any error fails the run.
+
+Status (2026-12-12): **no complete run yet**; the numbers below are from partial runs and are not a
+benchmark. The host was shared with several other build and test workloads; its disk sat at
+65–91 % I/O pressure (`/proc/pressure/io`) and a single-row Postgres commit took 0.1–3.6 s
+(1–5 ms is normal), so every run ended in pool timeouts. What the partial runs showed, and what
+changed because of them:
+
+| run | what happened | change |
+| --- | --- | --- |
+| 1 | 25 + 3 nodes and 3 routers joined; **5 000 databases created in 506 s** (16 clients). Only 13 were `ready` after 10 more minutes. Each controller pass rescanned every database still waiting for its node, 50 at a time, and bumped the routes generation inside each per-database transaction. RSS peaked at 66 MiB while 25 nodes with ~200 postgres specs each rebuilt their desired state at the same time. | The controller only visits databases it can move forward, takes 200 per pass and bumps the routes generation once per pass. At most 4 desired-state snapshots are built at once. |
+| 2 | Up to 1 500 databases: RSS max 37 MiB. Pool timeouts (`500`) appeared on unrelated agent endpoints. 1 051 slow `UPDATE fleet_state SET routes_generation …` statements were waiting on the single row while other API transactions committed. | Every routes bump now happens after the commit. Concurrent changes share one bump, so no caller holds the row across its own transaction. After this change the database integration tests took 30 s instead of 400 s, but host load also differed between those runs. |
+| 3 | Stopped by the setup timeout: on this host, startup (migrations and CA) took longer than 30 s. | The script now waits up to 2 min. |
+
+To rerun: `scripts/db-scaletest.sh` (`SIM_DATABASES`, `SIM_DB_NODES`, `SIM_ROUTERS`,
+`SCALE_KEEP_DIR`) on a host with a normal disk.
+
 ## Load test
 
 `scripts/loadtest.sh` (needs [oha](https://github.com/hatoo/oha)) starts a separate backend
@@ -424,25 +631,26 @@ dev instance is untouched. It performs first-run setup, seeds 20 projects, then 
 requests at concurrency 100 to each endpoint and fails on any non-2xx. Memory is sampled with
 `docker stats` every 0.5 s and read from `/proc/<pid>/status` (VmRSS / VmHWM).
 
-Results (2026-12-11, iteration 2 image `oxarium-backend:dev`, 13.0 MB; the API now runs as the
-DML-only `oxarium_app` role):
+Results (2026-12-12, iteration 3 image `oxarium-backend:dev`, 16.8 MB; API as the DML-only
+`oxarium_app` role):
 
 | endpoint | requests | concurrency | req/s | p50 | p95 | p99 | non-2xx |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `GET /healthz` | 100 000 | 100 | 11 901 | 7.7 ms | 15.5 ms | 21.4 ms | 0 |
-| `GET /v1/workspaces/{id}/projects` (session cookie, 20 projects) | 100 000 | 100 | 2 075 | 44.1 ms | 73.9 ms | 92.6 ms | 0 |
+| `GET /healthz` | 100 000 | 100 | 11 513 | 8.0 ms | 16.0 ms | 21.6 ms | 0 |
+| `GET /v1/workspaces/{id}/projects` (session cookie, 20 projects) | 100 000 | 100 | 1 920 | 47.2 ms | 82.4 ms | 111.4 ms | 0 |
 
-(Iteration 1, same host: 9 127 and 1 439 req/s; host load differs between runs.)
+(Iteration 2, same host: 11 901 and 2 075 req/s; iteration 1: 9 127 and 1 439 req/s; host load
+differs between runs.)
 
 Memory (limit 256 MiB):
 
 | state | docker stats | process RSS |
 | --- | --- | --- |
 | idle, steady (dev instance, fleet CA loaded, no nodes) | 11.3 MiB | — |
-| idle, fresh start (startup computes one dummy Argon2id hash) | 25.7 MiB | 32.0 MiB |
-| idle after setup + seeding (one more Argon2id hash) | 30.2 MiB | 36.5 MiB |
-| peak during both load runs (0.5 s samples) | 16.8 MiB | — |
-| high-water mark over the whole run incl. setup (VmHWM) | — | 36.3 MiB |
+| idle, fresh start (startup computes one dummy Argon2id hash) | 22.7 MiB | 31.2 MiB |
+| idle after setup + seeding (one more Argon2id hash) | 27.9 MiB | 36.3 MiB |
+| peak during both load runs (0.5 s samples) | 12.8 MiB | — |
+| high-water mark over the whole run incl. setup (VmHWM) | — | 36.0 MiB |
 
 Context for the numbers: the host is a 2015 laptop CPU (Intel i5-6200U, 2 cores / 4 threads)
 that was shared with other workloads (load average 8–13 during these runs); oha, Postgres

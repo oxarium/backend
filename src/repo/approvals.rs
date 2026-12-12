@@ -1,12 +1,13 @@
 //! Approvals. The sealed pending value is written once and only ever read by
 //! [`lock_for_decision`]; it is cleared whenever an approval leaves `pending`.
 
+use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::Sealed;
-use crate::domain::{Actor, ApprovalAction, ApprovalStatus};
+use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind};
 use crate::models::{Approval, ApprovalResource};
 
 pub const TTL_DAYS: i32 = 7;
@@ -20,9 +21,14 @@ struct ApprovalRow {
     environment_id: Uuid,
     environment_name: String,
     #[sqlx(try_from = "String")]
+    environment_kind: EnvironmentKind,
+    #[sqlx(try_from = "String")]
     action: ApprovalAction,
-    key: String,
+    key: Option<String>,
     replaces_existing: bool,
+    database_id: Option<Uuid>,
+    database_ref: Option<String>,
+    detail: Option<String>,
     #[sqlx(try_from = "String")]
     status: ApprovalStatus,
     requested_by_type: String,
@@ -54,8 +60,12 @@ impl From<ApprovalRow> for Approval {
                 project_name: r.project_name,
                 environment_id: r.environment_id,
                 environment_name: r.environment_name,
+                environment_kind: r.environment_kind,
                 key: r.key,
                 replaces_existing: r.replaces_existing,
+                database_id: r.database_id,
+                database_ref: r.database_ref,
+                detail: r.detail,
             },
             requested_by: Actor::from_columns(&r.requested_by_type, r.requested_by_id, r.requested_by_name),
             requested_at: r.requested_at,
@@ -74,20 +84,36 @@ pub struct NewApproval<'a> {
     pub project_id: Uuid,
     pub environment_id: Uuid,
     pub action: ApprovalAction,
-    pub key: &'a str,
+    /// `variable.*` only.
+    pub key: Option<&'a str>,
     pub replaces_existing: bool,
     pub value: Option<&'a Sealed>,
     pub requested_by: &'a Actor,
     /// `X-Change-Reason` of the requesting call.
     pub reason: Option<&'a str>,
+    /// `database.*` only.
+    pub database: Option<DatabaseTarget<'a>>,
+}
+
+/// What a `database.*` approval is about.
+pub struct DatabaseTarget<'a> {
+    pub id: Uuid,
+    pub db_ref: &'a str,
+    /// Shown to approvers (≤ 300 characters).
+    pub detail: String,
+    /// What to apply on approval (restore target, role, extension).
+    pub params: Value,
+    /// Retry-gated actions: SHA-256 of the normalized request.
+    pub fingerprint: Option<[u8; 32]>,
 }
 
 pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Approval, sqlx::Error> {
     sqlx::query(
         "INSERT INTO approvals (id, workspace_id, project_id, environment_id, action, key, replaces_existing, \
                                 value_key_id, value_sealed, requested_by_type, requested_by_id, requested_by_name, \
-                                expires_at, reason) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now() + make_interval(days => $13), $14)",
+                                expires_at, reason, database_id, database_ref, detail, params, fingerprint) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now() + make_interval(days => $13), $14, \
+                 $15, $16, $17, $18, $19)",
     )
     .bind(a.id)
     .bind(a.workspace_id)
@@ -103,6 +129,11 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
     .bind(&a.requested_by.name)
     .bind(TTL_DAYS)
     .bind(a.reason)
+    .bind(a.database.as_ref().map(|d| d.id))
+    .bind(a.database.as_ref().map(|d| d.db_ref))
+    .bind(a.database.as_ref().map(|d| d.detail.as_str()))
+    .bind(a.database.as_ref().map(|d| &d.params))
+    .bind(a.database.as_ref().and_then(|d| d.fingerprint.map(|f| f.to_vec())))
     .execute(&mut *conn)
     .await?;
     get(&mut *conn, a.id).await?.ok_or(sqlx::Error::RowNotFound)
@@ -113,8 +144,8 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, sqlx::Error> {
     let row: Option<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
-                e.name AS environment_name, a.action, a.key, a.replaces_existing, \
-                CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
+                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a JOIN projects p ON p.id = a.project_id JOIN environments e ON e.id = a.environment_id \
@@ -136,8 +167,8 @@ pub async fn list(
 ) -> Result<Vec<Approval>, sqlx::Error> {
     let rows: Vec<ApprovalRow> = sqlx::query_as(
         "SELECT a.id, a.workspace_id, a.project_id, p.name AS project_name, a.environment_id, \
-                e.name AS environment_name, a.action, a.key, a.replaces_existing, \
-                CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
+                e.name AS environment_name, e.kind AS environment_kind, a.action, a.key, a.replaces_existing, a.database_id, a.database_ref, \
+                a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
          FROM approvals a JOIN projects p ON p.id = a.project_id JOIN environments e ON e.id = a.environment_id \
@@ -168,7 +199,9 @@ pub struct Locked {
     pub environment_id: Uuid,
     #[sqlx(try_from = "String")]
     pub action: ApprovalAction,
-    pub key: String,
+    pub key: Option<String>,
+    pub database_id: Option<Uuid>,
+    pub params: Option<Value>,
     pub value_key_id: Option<String>,
     pub value_sealed: Option<Vec<u8>>,
     #[sqlx(try_from = "String")]
@@ -177,12 +210,21 @@ pub struct Locked {
     pub requested_by_type: String,
     pub requested_by_id: Option<Uuid>,
     pub requested_by_name: String,
+    pub reason: Option<String>,
+}
+
+impl Locked {
+    /// Name shown in audit events about the approval.
+    pub fn subject(&self) -> &str {
+        self.key.as_deref().unwrap_or(self.action.as_str())
+    }
 }
 
 pub async fn lock_for_decision(conn: &mut PgConnection, id: Uuid) -> Result<Option<Locked>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, workspace_id, project_id, environment_id, action, key, value_key_id, value_sealed, status, \
-                expires_at <= now() AS is_expired, requested_by_type, requested_by_id, requested_by_name \
+        "SELECT id, workspace_id, project_id, environment_id, action, key, database_id, params, value_key_id, \
+                value_sealed, status, expires_at <= now() AS is_expired, requested_by_type, requested_by_id, \
+                requested_by_name, reason \
          FROM approvals WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -220,15 +262,44 @@ pub async fn expire_due(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<u
         "WITH expired AS ( \
            UPDATE approvals SET status = 'expired', value_key_id = NULL, value_sealed = NULL, decided_at = expires_at \
            WHERE status = 'pending' AND expires_at <= now() AND ($1::uuid IS NULL OR id = $1) \
-           RETURNING id, workspace_id, project_id, environment_id, action, key) \
+           RETURNING id, workspace_id, project_id, environment_id, action, key, database_id) \
          INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, metadata) \
-         SELECT workspace_id, 'system', NULL, 'system', 'approval.expired', 'approval', id::text, key, project_id, \
-                jsonb_build_object('approval_action', action, 'environment_id', environment_id, 'key', key) \
+         SELECT workspace_id, 'system', NULL, 'system', 'approval.expired', 'approval', id::text, \
+                COALESCE(key, action), project_id, \
+                jsonb_strip_nulls(jsonb_build_object('approval_action', action, 'environment_id', environment_id, \
+                                                     'key', key, 'database_id', database_id)) \
          FROM expired",
     )
     .bind(only)
     .execute(db)
     .await?;
     Ok(done.rows_affected())
+}
+
+/// Consumes an approved retry-gated approval (`X-Approval-Id`): single use,
+/// within 1 h of approval, same action, database, request and requester.
+pub async fn consume_retry(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    action: ApprovalAction,
+    database_id: Uuid,
+    fingerprint: &[u8; 32],
+    requester: &Actor,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE approvals SET consumed_at = now() \
+         WHERE id = $1 AND status = 'approved' AND consumed_at IS NULL AND decided_at > now() - interval '1 hour' \
+           AND action = $2 AND database_id = $3 AND fingerprint = $4 \
+           AND requested_by_type = $5 AND requested_by_id IS NOT DISTINCT FROM $6",
+    )
+    .bind(id)
+    .bind(action.as_str())
+    .bind(database_id)
+    .bind(fingerprint.as_slice())
+    .bind(requester.kind.as_str())
+    .bind(requester.id)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }

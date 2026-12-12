@@ -50,6 +50,64 @@ pub struct FleetConfig {
     pub max_connections: usize,
 }
 
+/// S3-compatible backup storage (`BACKUP_S3_*`): one bucket per installation,
+/// one prefix per database (database.md "Backups and PITR").
+#[derive(Clone)]
+pub struct BackupStorage {
+    /// `http(s)://host[:port]`, also handed to agents (WAL-G).
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub force_path_style: bool,
+}
+
+impl fmt::Debug for BackupStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupStorage")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field("force_path_style", &self.force_path_style)
+            .finish()
+    }
+}
+
+/// Sizing of one tier (database.md "Tiers, placement and sizing").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierDefaults {
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub quota_bytes: i64,
+    /// `None`: never sleeps.
+    pub sleep_after_s: Option<i32>,
+}
+
+/// Managed databases (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`, `DB_*`).
+#[derive(Clone, Debug)]
+pub struct DatabaseConfig {
+    pub postgres_image: Option<String>,
+    /// Creates the built-in `db-router` system workload when set.
+    pub router_image: Option<String>,
+    /// Replicas of `db-router` when it is first created (operators may change it).
+    pub router_replicas: u32,
+    /// Port of the routers' `control` listener on their advertise address.
+    pub router_control_port: u16,
+    pub backup: Option<BackupStorage>,
+    pub free: TierDefaults,
+    pub paid: TierDefaults,
+}
+
+impl DatabaseConfig {
+    /// Databases need backup storage and both images (`Meta.features`).
+    pub fn enabled(&self) -> bool {
+        self.postgres_image.is_some() && self.router_image.is_some() && self.backup.is_some()
+    }
+}
+
 /// One `AGENT_PUBLIC_HOSTS` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentHost {
@@ -117,6 +175,7 @@ pub struct Config {
     /// WS-04: owners, admins and operators must turn on TOTP before changing anything.
     pub require_mfa: bool,
     pub fleet: FleetConfig,
+    pub databases: DatabaseConfig,
 }
 
 impl fmt::Debug for Config {
@@ -142,6 +201,7 @@ impl fmt::Debug for Config {
             .field("totp_issuer", &self.totp_issuer)
             .field("require_mfa", &self.require_mfa)
             .field("fleet", &self.fleet)
+            .field("databases", &self.databases)
             .finish()
     }
 }
@@ -311,6 +371,7 @@ impl Config {
         let require_mfa = parse_bool(get("REQUIRE_MFA"), true, "REQUIRE_MFA", &mut errors);
 
         let fleet = parse_fleet(&get, bind_addr, &mut errors);
+        let databases = parse_databases(&get, &mut errors);
 
         if !errors.is_empty() {
             return Err(ConfigError(errors));
@@ -337,6 +398,7 @@ impl Config {
             totp_issuer,
             require_mfa,
             fleet,
+            databases,
         })
     }
 
@@ -440,6 +502,128 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         join_rate_per_minute,
         max_connections,
     }
+}
+
+fn is_image_ref(image: &str) -> bool {
+    !image.is_empty() && image.len() <= 512 && !image.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_bucket_name(name: &str) -> bool {
+    (3..=63).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// `http(s)://host[:port]` without path, query or credentials.
+fn is_endpoint_url(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.contains(['/', '?', '#', '@', ' ']))
+}
+
+fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> DatabaseConfig {
+    let image = |name: &str, errors: &mut Vec<String>| match get(name).map(|v| v.trim().to_owned()) {
+        None => None,
+        Some(v) if v.is_empty() => None,
+        Some(v) if is_image_ref(&v) => Some(v),
+        Some(_) => {
+            errors.push(format!("{name} must be an image reference (registry/name:tag[@sha256:...])"));
+            None
+        }
+    };
+    let postgres_image = image("POSTGRES_IMAGE", errors);
+    let router_image = image("ROUTER_IMAGE", errors);
+    let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
+    let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
+
+    let s3 = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let endpoint = s3("BACKUP_S3_ENDPOINT");
+    let bucket = s3("BACKUP_S3_BUCKET");
+    let access_key_id = s3("BACKUP_S3_ACCESS_KEY_ID");
+    let secret_access_key = s3("BACKUP_S3_SECRET_ACCESS_KEY");
+    let any = endpoint.is_some() || bucket.is_some() || access_key_id.is_some() || secret_access_key.is_some();
+    let force_path_style = parse_bool(get("BACKUP_S3_FORCE_PATH_STYLE"), true, "BACKUP_S3_FORCE_PATH_STYLE", errors);
+    let region = s3("BACKUP_S3_REGION").unwrap_or_else(|| "us-east-1".to_owned());
+    let backup = if any {
+        let mut ok = true;
+        match endpoint.as_deref() {
+            Some(url) if is_endpoint_url(url) => {}
+            Some(_) => {
+                errors.push("BACKUP_S3_ENDPOINT must look like http(s)://host[:port] (no path)".into());
+                ok = false;
+            }
+            None => {
+                errors.push("BACKUP_S3_ENDPOINT is required when backup storage is configured".into());
+                ok = false;
+            }
+        }
+        match bucket.as_deref() {
+            Some(b) if is_bucket_name(b) => {}
+            _ => {
+                errors.push("BACKUP_S3_BUCKET must be a bucket name (3-63 characters of [a-z0-9.-])".into());
+                ok = false;
+            }
+        }
+        if access_key_id.is_none() || secret_access_key.is_none() {
+            errors.push("BACKUP_S3_ACCESS_KEY_ID and BACKUP_S3_SECRET_ACCESS_KEY are required with BACKUP_S3_*".into());
+            ok = false;
+        }
+        if region.len() > 64 || !region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            errors.push("BACKUP_S3_REGION must be a region name such as us-east-1".into());
+            ok = false;
+        }
+        ok.then(|| BackupStorage {
+            endpoint: endpoint.unwrap_or_default().trim_end_matches('/').to_owned(),
+            region,
+            bucket: bucket.unwrap_or_default(),
+            access_key_id: access_key_id.unwrap_or_default(),
+            secret_access_key: secret_access_key.unwrap_or_default(),
+            force_path_style,
+        })
+    } else {
+        None
+    };
+
+    const MIB: i64 = 1024 * 1024;
+    let tier = |prefix: &str,
+                cpu: i64,
+                memory_mib: i64,
+                quota_mib: i64,
+                sleep: Option<i32>,
+                errors: &mut Vec<String>| {
+        let cpu_millis =
+            parse_num(get(&format!("{prefix}_CPU_MILLIS")), cpu, 10..=64_000, &format!("{prefix}_CPU_MILLIS"), errors);
+        let memory = parse_num(
+            get(&format!("{prefix}_MEMORY_MB")),
+            memory_mib,
+            128..=32_768,
+            &format!("{prefix}_MEMORY_MB"),
+            errors,
+        );
+        let quota = parse_num(
+            get(&format!("{prefix}_QUOTA_MB")),
+            quota_mib,
+            64..=16_777_216,
+            &format!("{prefix}_QUOTA_MB"),
+            errors,
+        );
+        let sleep_after_s = match get(&format!("{prefix}_SLEEP_AFTER_S")).as_deref().map(str::trim) {
+            None => sleep,
+            Some("" | "never") => None,
+            Some(raw) => match raw.parse::<i32>() {
+                Ok(v) if (60..=86_400).contains(&v) => Some(v),
+                _ => {
+                    errors.push(format!("{prefix}_SLEEP_AFTER_S must be `never` or a number between 60 and 86400"));
+                    sleep
+                }
+            },
+        };
+        TierDefaults { cpu_millis, memory_bytes: memory * MIB, quota_bytes: quota * MIB, sleep_after_s }
+    };
+    let free = tier("DB_FREE", 250, 256, 1024, Some(600), errors);
+    let paid = tier("DB_PAID", 1000, 1024, 10 * 1024, None, errors);
+
+    DatabaseConfig { postgres_image, router_image, router_replicas, router_control_port, backup, free, paid }
 }
 
 /// Host of `https://host[:port]` (no path, query, credentials).
@@ -644,5 +828,48 @@ mod tests {
         assert_eq!(origin_of("https://Dash.Example.com/app/").as_deref(), Some("https://dash.example.com"));
         assert_eq!(normalize_origin("null"), None);
         assert_eq!(normalize_origin("ftp://x"), None);
+    }
+
+    #[test]
+    fn database_settings() {
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("COOKIE_SECURE", "false"),
+            ("PUBLIC_DASHBOARD_URL", "http://localhost:5180"),
+        ];
+        let cfg = config(&base).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!cfg.databases.enabled());
+        assert_eq!(cfg.databases.free.memory_bytes, 256 << 20);
+        assert_eq!(cfg.databases.free.sleep_after_s, Some(600));
+        assert_eq!(cfg.databases.paid.sleep_after_s, None);
+        assert_eq!(cfg.databases.router_control_port, 7432);
+
+        let mut full = base.to_vec();
+        full.extend([
+            ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.1-1"),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0"),
+            ("BACKUP_S3_ENDPOINT", "http://oxarium-s3:8333"),
+            ("BACKUP_S3_BUCKET", "oxarium-backups"),
+            ("BACKUP_S3_ACCESS_KEY_ID", "AKIA"),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "secret"),
+            ("DB_FREE_SLEEP_AFTER_S", "never"),
+        ]);
+        let cfg = config(&full).unwrap_or_else(|e| panic!("{e}"));
+        assert!(cfg.databases.enabled());
+        assert_eq!(cfg.databases.free.sleep_after_s, None);
+        assert!(!format!("{cfg:?}").contains("secret\""), "the S3 secret must not be printed");
+
+        let mut bad = base.to_vec();
+        bad.extend([
+            ("POSTGRES_IMAGE", "has space"),
+            ("BACKUP_S3_ENDPOINT", "ftp://x"),
+            ("BACKUP_S3_BUCKET", "Bad_Bucket"),
+            ("DB_PAID_MEMORY_MB", "1"),
+            ("ROUTER_CONTROL_PORT", "0"),
+        ]);
+        let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
+        // image, endpoint, bucket, keys missing, memory, port
+        assert_eq!(err.len(), 6, "{err:?}");
     }
 }

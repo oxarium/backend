@@ -71,6 +71,7 @@ pub async fn create(
             .meta(json!({ "kind": env.kind })),
     )
     .await?;
+    crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id).await?;
     tx.commit().await?;
     Ok(env)
 }
@@ -86,7 +87,12 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
         ));
     }
     let mut tx = state.db.begin().await?;
-    repo::environments::delete(&mut *tx, env.id).await?;
+    if repo::databases::live_count(&mut *tx, None, None, Some(env.id)).await? > 0 {
+        return Err(crate::service::databases::has_databases("environment"));
+    }
+    repo::environments::delete(&mut *tx, env.id)
+        .await
+        .map_err(|err| crate::service::databases::map_owner_delete(err, "environment"))?;
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,

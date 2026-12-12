@@ -37,6 +37,16 @@ pub enum ErrorCode {
     MfaSetupRequired,
     LastOperator,
     NodeNotDrained,
+    // Databases (database.md).
+    VariableManaged,
+    DatabaseExists,
+    DatabaseBusy,
+    DatabaseNotReady,
+    QueryFailed,
+    ExtensionNotAllowed,
+    ExtensionInUse,
+    RestoreTargetOutOfRange,
+    ApprovalInvalid,
     // Agent listener (fleet-protocol.md).
     JoinTokenInvalid,
     ClientCertificateRequired,
@@ -72,6 +82,15 @@ impl ErrorCode {
             Self::MfaSetupRequired => "mfa_setup_required",
             Self::LastOperator => "last_operator",
             Self::NodeNotDrained => "node_not_drained",
+            Self::VariableManaged => "variable_managed",
+            Self::DatabaseExists => "database_exists",
+            Self::DatabaseBusy => "database_busy",
+            Self::DatabaseNotReady => "database_not_ready",
+            Self::QueryFailed => "query_failed",
+            Self::ExtensionNotAllowed => "extension_not_allowed",
+            Self::ExtensionInUse => "extension_in_use",
+            Self::RestoreTargetOutOfRange => "restore_target_out_of_range",
+            Self::ApprovalInvalid => "approval_invalid",
             Self::JoinTokenInvalid => "join_token_invalid",
             Self::ClientCertificateRequired => "client_certificate_required",
             Self::CertificateExpired => "certificate_expired",
@@ -117,6 +136,9 @@ pub struct Problem {
     pub code: ErrorCode,
     pub detail: Option<String>,
     pub errors: Vec<FieldError>,
+    /// `query_failed` only: the Postgres SQLSTATE and 1-based error position.
+    pub sqlstate: Option<String>,
+    pub position: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -131,11 +153,22 @@ struct ProblemBody<'a> {
     #[serde(skip_serializing_if = "<[FieldError]>::is_empty")]
     errors: &'a [FieldError],
     request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sqlstate: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<u32>,
 }
 
 impl Problem {
     pub fn from_status(status: StatusCode) -> Self {
-        Self { status, code: ErrorCode::for_status(status), detail: None, errors: Vec::new() }
+        Self {
+            status,
+            code: ErrorCode::for_status(status),
+            detail: None,
+            errors: Vec::new(),
+            sqlstate: None,
+            position: None,
+        }
     }
 
     pub fn to_json(&self, request_id: &str) -> Vec<u8> {
@@ -147,6 +180,8 @@ impl Problem {
             code: self.code.as_str(),
             errors: &self.errors,
             request_id,
+            sqlstate: self.sqlstate.as_deref(),
+            position: self.position,
         };
         // Serialising plain strings and integers cannot fail; fall back to a
         // minimal body rather than panicking.
@@ -164,11 +199,30 @@ pub type AppResult<T> = Result<T, AppError>;
 
 impl AppError {
     pub fn new(status: StatusCode, code: ErrorCode, detail: impl Into<String>) -> Self {
-        Self { problem: Problem { status, code, detail: Some(detail.into()), errors: Vec::new() }, retry_after: None }
+        Self {
+            problem: Problem {
+                status,
+                code,
+                detail: Some(detail.into()),
+                errors: Vec::new(),
+                sqlstate: None,
+                position: None,
+            },
+            retry_after: None,
+        }
+    }
+
+    /// Replaces the human-readable detail.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.problem.detail = Some(detail.into());
+        self
     }
 
     fn bare(status: StatusCode, code: ErrorCode) -> Self {
-        Self { problem: Problem { status, code, detail: None, errors: Vec::new() }, retry_after: None }
+        Self {
+            problem: Problem { status, code, detail: None, errors: Vec::new(), sqlstate: None, position: None },
+            retry_after: None,
+        }
     }
 
     pub fn bad_request(detail: impl Into<String>) -> Self {
@@ -257,6 +311,30 @@ impl AppError {
         err
     }
 
+    /// `422 query_failed` with the Postgres error (message, SQLSTATE, position).
+    pub fn query_failed(message: impl Into<String>, sqlstate: impl Into<String>, position: Option<u32>) -> Self {
+        let mut err = Self::unprocessable(ErrorCode::QueryFailed, message);
+        err.problem.sqlstate = Some(sqlstate.into());
+        err.problem.position = position;
+        err
+    }
+
+    pub fn database_not_ready(detail: impl Into<String>) -> Self {
+        Self::conflict(ErrorCode::DatabaseNotReady, detail)
+    }
+
+    pub fn database_busy() -> Self {
+        Self::conflict(ErrorCode::DatabaseBusy, "Another restore or move of this database is in progress.")
+    }
+
+    pub fn approval_invalid() -> Self {
+        Self::conflict(
+            ErrorCode::ApprovalInvalid,
+            "The approval is not valid for this request (unknown, not approved, used, older than 1 h, or for another \
+             action, target or requester).",
+        )
+    }
+
     pub fn payload_too_large() -> Self {
         Self::bare(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge)
     }
@@ -306,6 +384,14 @@ impl IntoResponse for AppError {
         }
         response.extensions_mut().insert(self.problem);
         response
+    }
+}
+
+/// Check-violation helper: returns the violated constraint name.
+pub fn check_violation(err: &sqlx::Error) -> Option<&str> {
+    match err {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("23514") => db.constraint(),
+        _ => None,
     }
 }
 

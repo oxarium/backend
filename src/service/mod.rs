@@ -6,6 +6,7 @@ pub mod admin;
 pub mod approvals;
 pub mod audit;
 pub mod auth;
+pub mod databases;
 pub mod environments;
 pub mod invitations;
 pub mod me;

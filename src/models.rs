@@ -162,6 +162,7 @@ pub struct Environment {
 #[derive(Clone, Debug, Serialize)]
 pub struct Variable {
     pub key: String,
+    pub managed: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
     pub updated_by: Actor,
@@ -198,8 +199,13 @@ pub struct ApprovalResource {
     pub project_name: String,
     pub environment_id: Uuid,
     pub environment_name: String,
-    pub key: String,
+    pub environment_kind: EnvironmentKind,
+    /// `variable.*` only.
+    pub key: Option<String>,
     pub replaces_existing: bool,
+    pub database_id: Option<Uuid>,
+    pub database_ref: Option<String>,
+    pub detail: Option<String>,
 }
 
 /// Approvals never carry the pending value.

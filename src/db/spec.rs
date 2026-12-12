@@ -1,0 +1,176 @@
+//! The `postgres` instance spec (fleet-protocol.md "Postgres instances").
+//!
+//! Specs are stored on the instance row without the two storage secrets
+//! (`backup.storage.secret_access_key`, `backup.encryption_key`); they are
+//! added while a node's desired state is serialized ([`inject_secrets`]),
+//! so they never sit in plaintext in the database.
+
+use data_encoding::BASE64;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::config::BackupStorage;
+use crate::domain::{DatabaseKind, DatabaseTier};
+use crate::repo::databases::{CredentialRow, DatabaseRow};
+
+pub const DATABASE_NAME: &str = "main";
+pub const HOST: &str = "db.oxarium.internal";
+pub const PORT: u16 = 5432;
+/// Full backups kept (both tiers: daily keeps 7, pitr has a 7-day window).
+pub const RETAIN_FULL: u32 = 7;
+pub const RETENTION_DAYS: i32 = 7;
+pub const BASE_BACKUP_INTERVAL_H: u32 = 24;
+pub const MAX_CLIENTS: u32 = 200;
+
+/// `daily` (free) or `pitr` (paid).
+pub fn backup_mode(tier: DatabaseTier) -> &'static str {
+    match tier {
+        DatabaseTier::Free => "daily",
+        DatabaseTier::Paid => "pitr",
+    }
+}
+
+/// Router pool size per database.
+pub fn pool_size(tier: DatabaseTier) -> u32 {
+    match tier {
+        DatabaseTier::Free => 5,
+        DatabaseTier::Paid => 15,
+    }
+}
+
+/// Postgres settings of a tier (database.md "Tiers").
+pub fn settings(tier: DatabaseTier, memory_bytes: i64) -> Value {
+    match tier {
+        DatabaseTier::Free => json!({ "shared_buffers": "32MB", "max_connections": 20, "work_mem": "2MB" }),
+        DatabaseTier::Paid => {
+            let mb = (memory_bytes / 4 / (1024 * 1024)).max(32);
+            json!({ "shared_buffers": format!("{mb}MB"), "max_connections": 60, "work_mem": "4MB" })
+        }
+    }
+}
+
+pub fn backup_prefix(database_id: Uuid) -> String {
+    format!("databases/{database_id}/")
+}
+
+/// `init` of a fresh database.
+pub fn init_new() -> Value {
+    json!({ "mode": "new" })
+}
+
+/// `init` restoring this database's own backups (`target`: `"latest"`,
+/// `{"time"}` or `{"backup"}`).
+pub fn init_restore(database_id: Uuid, target: Value) -> Value {
+    json!({ "mode": "restore", "from_prefix": backup_prefix(database_id), "target": target })
+}
+
+pub struct SpecInput<'a> {
+    pub db: &'a DatabaseRow,
+    pub credentials: &'a [CredentialRow],
+    pub volume_id: Uuid,
+    pub ingress_from: &'a [String],
+    pub storage: Option<&'a BackupStorage>,
+    pub init: Value,
+}
+
+/// Builds a spec (without the storage secrets).
+pub fn build(input: &SpecInput<'_>) -> Value {
+    let db = input.db;
+    let mut roles = Vec::new();
+    let mut projects = Vec::new();
+    for cred in input.credentials {
+        if cred.role.starts_with("project_") {
+            projects.push(json!({ "role": cred.role, "verifier": cred.verifier(), "grants": cred.grants }));
+        } else {
+            roles.push(json!({ "name": cred.role, "verifier": cred.verifier() }));
+        }
+    }
+    let workspace = match db.kind {
+        DatabaseKind::Workspace => json!({ "projects": projects }),
+        DatabaseKind::Project => Value::Null,
+    };
+    let storage = input.storage.map(|s| {
+        json!({
+            "endpoint": s.endpoint,
+            "region": s.region,
+            "bucket": s.bucket,
+            "prefix": backup_prefix(db.id),
+            "access_key_id": s.access_key_id,
+            "force_path_style": s.force_path_style,
+        })
+    });
+    json!({
+        "database_id": db.id,
+        "ref": db.db_ref,
+        "kind": db.kind,
+        "image": db.image,
+        "resources": { "cpu_millis": db.cpu_millis, "memory_bytes": db.memory_bytes },
+        "volume": { "id": input.volume_id, "quota_bytes": db.quota_bytes },
+        "sleep_after_s": db.sleep_after_s,
+        "settings": settings(db.tier, db.memory_bytes),
+        "statement_timeout_ms": db.statement_timeout_ms,
+        "roles": roles,
+        "extensions": db.extensions,
+        "workspace": workspace,
+        "ingress_from": input.ingress_from,
+        "backup": {
+            "mode": backup_mode(db.tier),
+            "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,
+            "retain_full": RETAIN_FULL,
+            "storage": storage,
+        },
+        "init": input.init,
+    })
+}
+
+/// The same spec with a new `init` kept from the stored one (respecs keep
+/// how the instance was initialized).
+pub fn stored_init(spec: &Value) -> Value {
+    spec.get("init").cloned().unwrap_or_else(init_new)
+}
+
+/// Adds the storage secrets for the node's copy of the spec.
+pub fn inject_secrets(spec: &mut Value, secret_access_key: &str, encryption_key: &[u8]) {
+    let Some(backup) = spec.get_mut("backup").and_then(Value::as_object_mut) else { return };
+    backup.insert("encryption_key".to_owned(), Value::String(BASE64.encode(encryption_key)));
+    if let Some(storage) = backup.get_mut("storage").and_then(Value::as_object_mut) {
+        storage.insert("secret_access_key".to_owned(), Value::String(secret_access_key.to_owned()));
+    }
+}
+
+/// The database id a stored postgres spec belongs to.
+pub fn database_id(spec: &Value) -> Option<Uuid> {
+    spec.get("database_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
+}
+
+/// `postgres://<login>.<ref>:<password>@db.oxarium.internal:5432/main`.
+pub fn connection_url(login: &str, db_ref: &str, password: &str) -> String {
+    format!("postgres://{login}.{db_ref}:{password}@{HOST}:{PORT}/{DATABASE_NAME}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_added_in_place() {
+        let mut spec = json!({ "backup": { "mode": "daily", "storage": { "bucket": "b" } } });
+        inject_secrets(&mut spec, "s3cret", &[1u8; 32]);
+        assert_eq!(spec["backup"]["storage"]["secret_access_key"], "s3cret");
+        assert_eq!(spec["backup"]["encryption_key"].as_str().map(str::len), Some(44));
+        let mut no_storage = json!({ "backup": { "storage": null } });
+        inject_secrets(&mut no_storage, "x", &[0u8; 32]);
+        assert!(no_storage["backup"]["storage"].is_null());
+    }
+
+    #[test]
+    fn tier_settings() {
+        assert_eq!(settings(DatabaseTier::Free, 256 << 20)["max_connections"], 20);
+        assert_eq!(settings(DatabaseTier::Paid, 1 << 30)["shared_buffers"], "256MB");
+        assert_eq!(backup_mode(DatabaseTier::Paid), "pitr");
+        assert_eq!(
+            connection_url("app", "k3x9p2m7q4r8tz", "pw"),
+            "postgres://app.k3x9p2m7q4r8tz:pw@db.oxarium.internal:5432/main"
+        );
+    }
+}

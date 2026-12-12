@@ -55,6 +55,22 @@ fn random_string(len: usize, alphabet: &[u8]) -> AppResult<String> {
     Ok(out)
 }
 
+/// Database password: 32 random bytes' worth of base62 (43 characters).
+pub fn new_db_password() -> AppResult<String> {
+    random_string(43, BASE62)
+}
+
+/// Database `ref`: 14 characters `[a-z0-9]`, starting with a letter.
+pub fn new_db_ref() -> AppResult<String> {
+    let first = random_string(1, b"abcdefghijklmnopqrstuvwxyz")?;
+    Ok(first + &random_string(13, b"abcdefghijklmnopqrstuvwxyz0123456789")?)
+}
+
+/// Temporary login name `s_<8 base32>` (Crockford alphabet, lower case).
+pub fn new_db_login() -> AppResult<String> {
+    Ok(format!("s_{}", random_string(8, CROCKFORD)?))
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -170,6 +186,22 @@ pub enum Aad<'a> {
     FleetCaKey {
         ca_id: Uuid,
     },
+    /// A database role's password.
+    DbPassword {
+        database_id: Uuid,
+        role: &'a str,
+    },
+    /// A database role's SCRAM ClientKey (for routers).
+    DbClientKey {
+        database_id: Uuid,
+        role: &'a str,
+    },
+    /// A database's WAL-G encryption key.
+    DbBackupKey {
+        database_id: Uuid,
+    },
+    /// The routers' shared SCRAM mock secret (unknown users).
+    ScramMock,
 }
 
 impl Aad<'_> {
@@ -194,6 +226,23 @@ impl Aad<'_> {
                 out.extend_from_slice(b"fleet-ca-key/v1/");
                 out.extend_from_slice(ca_id.as_bytes());
             }
+            Self::DbPassword { database_id, role } => {
+                out.extend_from_slice(b"db-password/v1/");
+                out.extend_from_slice(database_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(role.as_bytes());
+            }
+            Self::DbClientKey { database_id, role } => {
+                out.extend_from_slice(b"db-client-key/v1/");
+                out.extend_from_slice(database_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(role.as_bytes());
+            }
+            Self::DbBackupKey { database_id } => {
+                out.extend_from_slice(b"db-backup-key/v1/");
+                out.extend_from_slice(database_id.as_bytes());
+            }
+            Self::ScramMock => out.extend_from_slice(b"scram-mock/v1"),
         }
         out
     }

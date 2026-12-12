@@ -1,0 +1,500 @@
+//! A minimal Postgres frontend (protocol 3.0) for the SQL console and the
+//! schema browser: startup, SCRAM-SHA-256, and the extended query protocol
+//! with text-format results.
+//!
+//! Why not a full client library: the console must return every value in
+//! its text form (JSON value rules in database.md), run exactly one statement
+//! (the extended protocol's Parse refuses several), and bound rows and bytes
+//! while reading. That is a few hundred lines on top of the wire format.
+
+use std::collections::HashMap;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::db::scram::{ClientSecret, ScramClient};
+
+/// Largest backend message accepted (a single row or value larger than this
+/// ends the session).
+pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum PgError {
+    Io(std::io::Error),
+    /// The server answered with an ErrorResponse.
+    Server(Box<ServerError>),
+    Protocol(String),
+}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "i/o: {e}"),
+            Self::Server(e) => write!(f, "{} ({})", e.message, e.code),
+            Self::Protocol(e) => write!(f, "protocol: {e}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for PgError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Fields of an ErrorResponse that clients may see.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerError {
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    /// 1-based character position in the statement.
+    pub position: Option<u32>,
+}
+
+fn parse_error(body: &[u8]) -> ServerError {
+    let mut err = ServerError::default();
+    for field in body.split(|b| *b == 0) {
+        let Some((&kind, value)) = field.split_first() else { continue };
+        let value = String::from_utf8_lossy(value).into_owned();
+        match kind {
+            b'V' => err.severity = value,
+            b'S' if err.severity.is_empty() => err.severity = value,
+            b'C' => err.code = value,
+            b'M' => err.message = value,
+            b'D' => err.detail = Some(value),
+            b'H' => err.hint = Some(value),
+            b'P' => err.position = value.parse().ok(),
+            _ => {}
+        }
+    }
+    err
+}
+
+/// One backend message.
+pub struct Message {
+    pub tag: u8,
+    pub body: Vec<u8>,
+}
+
+/// A column of a RowDescription.
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    pub type_oid: u32,
+}
+
+/// What one statement produced.
+#[derive(Debug, Default)]
+pub struct StatementResult {
+    pub columns: Vec<Column>,
+    /// Text values (`None` = SQL NULL).
+    pub rows: Vec<Vec<Option<String>>>,
+    pub command_tag: String,
+    /// More rows existed than `max_rows`, or the byte budget ran out.
+    pub truncated: bool,
+}
+
+pub struct PgConn<S> {
+    stream: S,
+    buf: Vec<u8>,
+    pub parameters: HashMap<String, String>,
+}
+
+fn put_cstr(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+}
+
+fn put_message(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    out.push(tag);
+    let len = u32::try_from(body.len() + 4).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+/// StartupMessage (protocol 3.0) with `params`.
+pub fn startup_message(params: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(64);
+    body.extend_from_slice(&196_608u32.to_be_bytes());
+    for (k, v) in params {
+        put_cstr(&mut body, k);
+        put_cstr(&mut body, v);
+    }
+    body.push(0);
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&u32::try_from(body.len() + 4).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn read_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn read_i32(b: &[u8], at: usize) -> Option<i32> {
+    Some(i32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn read_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn read_cstr(b: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let end = at + b.get(at..)?.iter().position(|c| *c == 0)?;
+    Some((&b[at..end], end + 1))
+}
+
+fn protocol(what: impl Into<String>) -> PgError {
+    PgError::Protocol(what.into())
+}
+
+fn parse_row_description(body: &[u8]) -> Result<Vec<Column>, PgError> {
+    let count = read_u16(body, 0).ok_or_else(|| protocol("short RowDescription"))?;
+    let mut at = 2;
+    let mut columns = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let (name, next) = read_cstr(body, at).ok_or_else(|| protocol("bad RowDescription"))?;
+        let type_oid = read_u32(body, next + 6).ok_or_else(|| protocol("bad RowDescription"))?;
+        columns.push(Column { name: String::from_utf8_lossy(name).into_owned(), type_oid });
+        at = next + 18;
+    }
+    Ok(columns)
+}
+
+/// DataRow → text values; also returns the payload size.
+fn parse_data_row(body: &[u8]) -> Result<(Vec<Option<String>>, usize), PgError> {
+    let count = read_u16(body, 0).ok_or_else(|| protocol("short DataRow"))?;
+    let mut at = 2;
+    let mut values = Vec::with_capacity(usize::from(count));
+    let mut size = 0;
+    for _ in 0..count {
+        let len = read_i32(body, at).ok_or_else(|| protocol("bad DataRow"))?;
+        at += 4;
+        if len < 0 {
+            values.push(None);
+            continue;
+        }
+        let len = usize::try_from(len).map_err(|_| protocol("bad DataRow"))?;
+        let raw = body.get(at..at + len).ok_or_else(|| protocol("bad DataRow"))?;
+        size += len;
+        values.push(Some(String::from_utf8_lossy(raw).into_owned()));
+        at += len;
+    }
+    Ok((values, size))
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
+    pub fn new(stream: S) -> Self {
+        Self { stream, buf: Vec::with_capacity(8192), parameters: HashMap::new() }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    pub async fn send(&mut self, bytes: &[u8]) -> Result<(), PgError> {
+        self.stream.write_all(bytes).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Reads one backend message (NoticeResponse and ParameterStatus are
+    /// consumed here).
+    pub async fn recv(&mut self) -> Result<Message, PgError> {
+        loop {
+            let mut header = [0u8; 5];
+            self.stream.read_exact(&mut header).await?;
+            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            if !(4..=MAX_MESSAGE).contains(&len) {
+                return Err(protocol(format!("message of {len} bytes")));
+            }
+            self.buf.clear();
+            self.buf.resize(len - 4, 0);
+            self.stream.read_exact(&mut self.buf).await?;
+            match header[0] {
+                b'N' => continue,
+                b'S' => {
+                    if let Some((k, next)) = read_cstr(&self.buf, 0)
+                        && let Some((v, _)) = read_cstr(&self.buf, next)
+                        && self.parameters.len() < 64
+                    {
+                        self.parameters
+                            .insert(String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned());
+                    }
+                    continue;
+                }
+                tag => return Ok(Message { tag, body: std::mem::take(&mut self.buf) }),
+            }
+        }
+    }
+
+    /// Sends the StartupMessage and authenticates (trust or SCRAM-SHA-256),
+    /// then waits for ReadyForQuery.
+    pub async fn startup(&mut self, params: &[(&str, &str)], secret: Option<ClientSecret<'_>>) -> Result<(), PgError> {
+        self.send(&startup_message(params)).await?;
+        let mut scram: Option<ScramClient> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'R' => {
+                    let code = read_u32(&msg.body, 0).ok_or_else(|| protocol("short Authentication"))?;
+                    match code {
+                        0 => {}
+                        10 => {
+                            let offers_scram = msg.body[4..].split(|b| *b == 0).any(|m| m == b"SCRAM-SHA-256");
+                            if !offers_scram || secret.is_none() {
+                                return Err(protocol("SCRAM-SHA-256 not offered or no credentials"));
+                            }
+                            let client = ScramClient::new().map_err(|e| protocol(e.to_string()))?;
+                            let first = client.client_first();
+                            let mut body = Vec::new();
+                            put_cstr(&mut body, "SCRAM-SHA-256");
+                            body.extend_from_slice(&i32::try_from(first.len()).unwrap_or(0).to_be_bytes());
+                            body.extend_from_slice(first.as_bytes());
+                            let mut out = Vec::new();
+                            put_message(&mut out, b'p', &body);
+                            self.send(&out).await?;
+                            scram = Some(client);
+                        }
+                        11 => {
+                            let (Some(client), Some(secret)) = (scram.as_mut(), secret.as_ref()) else {
+                                return Err(protocol("unexpected SASLContinue"));
+                            };
+                            let server_first = String::from_utf8_lossy(&msg.body[4..]).into_owned();
+                            let last = client.client_final(&server_first, secret).map_err(|e| protocol(e.0))?;
+                            let mut out = Vec::new();
+                            put_message(&mut out, b'p', last.as_bytes());
+                            self.send(&out).await?;
+                        }
+                        12 => {
+                            let Some(client) = scram.as_ref() else {
+                                return Err(protocol("unexpected SASLFinal"));
+                            };
+                            client
+                                .verify_server(&String::from_utf8_lossy(&msg.body[4..]))
+                                .map_err(|e| protocol(e.0))?;
+                        }
+                        other => return Err(protocol(format!("unsupported authentication method {other}"))),
+                    }
+                }
+                b'K' => {}
+                b'Z' => return Ok(()),
+                b'E' => return Err(PgError::Server(Box::new(parse_error(&msg.body)))),
+                other => return Err(protocol(format!("unexpected message {:?} during startup", char::from(other)))),
+            }
+        }
+    }
+
+    /// Queues Parse + Bind (text results) + Describe portal + Execute.
+    fn queue_statement(out: &mut Vec<u8>, sql: &str, max_rows: u32, describe: bool) {
+        let mut body = Vec::with_capacity(sql.len() + 8);
+        put_cstr(&mut body, "");
+        put_cstr(&mut body, sql);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        put_message(out, b'P', &body);
+        // Bind: unnamed portal and statement, no parameters, all results text.
+        let mut bind = Vec::with_capacity(12);
+        put_cstr(&mut bind, "");
+        put_cstr(&mut bind, "");
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&1u16.to_be_bytes());
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        put_message(out, b'B', &bind);
+        if describe {
+            put_message(out, b'D', b"P\0");
+        }
+        let mut exec = Vec::with_capacity(5);
+        put_cstr(&mut exec, "");
+        exec.extend_from_slice(&max_rows.to_be_bytes());
+        put_message(out, b'E', &exec);
+    }
+
+    /// Runs `statements` in one pipeline ending in Sync. Only the statement
+    /// at `capture` keeps its rows (at most `max_rows`, `max_bytes` of
+    /// values). The first error is returned after ReadyForQuery.
+    pub async fn run(
+        &mut self,
+        statements: &[&str],
+        capture: usize,
+        max_rows: u32,
+        max_bytes: usize,
+    ) -> Result<StatementResult, PgError> {
+        let mut out = Vec::new();
+        for (i, sql) in statements.iter().enumerate() {
+            // One extra row tells whether more existed.
+            let limit = if i == capture { max_rows.saturating_add(1) } else { 0 };
+            Self::queue_statement(&mut out, sql, limit, i == capture);
+        }
+        put_message(&mut out, b'S', &[]);
+        self.send(&out).await?;
+
+        let mut index = 0usize;
+        let mut result = StatementResult::default();
+        let mut bytes = 0usize;
+        let mut error: Option<ServerError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'1' | b'2' | b'n' => {}
+                b'T' => {
+                    if index == capture {
+                        result.columns = parse_row_description(&msg.body)?;
+                    }
+                }
+                b'D' => {
+                    if index != capture {
+                        continue;
+                    }
+                    if result.rows.len() >= max_rows as usize || bytes > max_bytes {
+                        result.truncated = true;
+                        continue;
+                    }
+                    let (values, size) = parse_data_row(&msg.body)?;
+                    bytes += size;
+                    if bytes > max_bytes {
+                        result.truncated = true;
+                        continue;
+                    }
+                    result.rows.push(values);
+                }
+                b'C' | b'I' | b's' => {
+                    if index == capture {
+                        if msg.tag == b'C' {
+                            let (tag, _) = read_cstr(&msg.body, 0).unwrap_or((b"", 0));
+                            result.command_tag = String::from_utf8_lossy(tag).into_owned();
+                        } else if msg.tag == b's' {
+                            // PortalSuspended: more rows than max_rows + 1.
+                            result.truncated = true;
+                            result.command_tag = format!("SELECT {}", result.rows.len());
+                        }
+                    }
+                    index += 1;
+                }
+                b'E' => {
+                    if error.is_none() {
+                        error = Some(parse_error(&msg.body));
+                    }
+                }
+                b'Z' => break,
+                other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
+            }
+        }
+        match error {
+            Some(err) => Err(PgError::Server(Box::new(err))),
+            None => Ok(result),
+        }
+    }
+
+    /// Terminate (best effort).
+    pub async fn close(mut self) {
+        let mut out = Vec::new();
+        put_message(&mut out, b'X', &[]);
+        let _ = self.stream.write_all(&out).await;
+        let _ = self.stream.shutdown().await;
+    }
+}
+
+/// Postgres type names (`pg_type.typname`) of common built-in OIDs.
+pub fn builtin_type_name(oid: u32) -> Option<&'static str> {
+    Some(match oid {
+        16 => "bool",
+        17 => "bytea",
+        18 => "char",
+        19 => "name",
+        20 => "int8",
+        21 => "int2",
+        23 => "int4",
+        24 => "regproc",
+        25 => "text",
+        26 => "oid",
+        114 => "json",
+        142 => "xml",
+        600 => "point",
+        650 => "cidr",
+        700 => "float4",
+        701 => "float8",
+        790 => "money",
+        829 => "macaddr",
+        869 => "inet",
+        1000 => "_bool",
+        1001 => "_bytea",
+        1005 => "_int2",
+        1007 => "_int4",
+        1009 => "_text",
+        1014 => "_bpchar",
+        1015 => "_varchar",
+        1016 => "_int8",
+        1021 => "_float4",
+        1022 => "_float8",
+        1042 => "bpchar",
+        1043 => "varchar",
+        1082 => "date",
+        1083 => "time",
+        1114 => "timestamp",
+        1115 => "_timestamp",
+        1182 => "_date",
+        1184 => "timestamptz",
+        1185 => "_timestamptz",
+        1186 => "interval",
+        1231 => "_numeric",
+        1266 => "timetz",
+        1560 => "bit",
+        1562 => "varbit",
+        1700 => "numeric",
+        2205 => "regclass",
+        2249 => "record",
+        2278 => "void",
+        2950 => "uuid",
+        2951 => "_uuid",
+        3614 => "tsvector",
+        3802 => "jsonb",
+        3807 => "_jsonb",
+        3904 => "int4range",
+        3926 => "int8range",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_fields() {
+        let body = b"SERROR\0VERROR\0C42601\0Msyntax error at or near \"SELEC\"\0P1\0\0";
+        let err = parse_error(body);
+        assert_eq!(err.code, "42601");
+        assert_eq!(err.position, Some(1));
+        assert_eq!(err.severity, "ERROR");
+        assert!(err.message.starts_with("syntax error"));
+    }
+
+    #[test]
+    fn rows_and_descriptions() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u16.to_be_bytes());
+        for (name, oid) in [("id", 23u32), ("note", 25)] {
+            put_cstr(&mut body, name);
+            body.extend_from_slice(&0u32.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&oid.to_be_bytes());
+            body.extend_from_slice(&[0u8; 8]);
+        }
+        let cols = parse_row_description(&body).unwrap_or_default();
+        assert_eq!(cols.len(), 2);
+        assert_eq!((cols[1].name.as_str(), cols[1].type_oid), ("note", 25));
+
+        let mut row = Vec::new();
+        row.extend_from_slice(&2u16.to_be_bytes());
+        row.extend_from_slice(&1i32.to_be_bytes());
+        row.push(b'7');
+        row.extend_from_slice(&(-1i32).to_be_bytes());
+        let (values, size) = parse_data_row(&row).unwrap_or_default();
+        assert_eq!(values, vec![Some("7".to_owned()), None]);
+        assert_eq!(size, 1);
+        assert!(parse_data_row(&row[..5]).is_err());
+    }
+}

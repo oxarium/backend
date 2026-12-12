@@ -1,0 +1,507 @@
+//! The routes snapshot for DB routers (`GET /agent/v1/router/routes`,
+//! database.md "Routes").
+//!
+//! Every change routers must see (database created, deleted, status or
+//! upstream changed, credentials rotated, session logins created, revoked
+//! or expired) bumps `fleet_state.routes_generation` and NOTIFYs
+//! `oxarium_routes` after it committed ([`changed`]: concurrent changes share
+//! one bump, so the single hot row is never held across a caller's own
+//! transaction). The snapshot is built once per generation and shared by
+//! every router's long-poll.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use data_encoding::BASE64;
+use futures_util::TryStreamExt;
+use serde::Serialize;
+use sqlx::Connection;
+use time::OffsetDateTime;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::crypto::Aad;
+use crate::db::spec;
+use crate::domain::DatabaseTier;
+use crate::error::{AppError, AppResult};
+use crate::repo;
+use crate::state::AppState;
+
+/// Waiting long-polls per replica (routers are few; this bounds abuse).
+const MAX_WAITERS: usize = 256;
+
+/// Coalesces post-commit routes-generation bumps on this replica.
+#[derive(Default)]
+pub struct RoutesBumper {
+    requested: std::sync::atomic::AtomicU64,
+    /// Highest request covered by a committed bump; held during a bump.
+    served: tokio::sync::Mutex<u64>,
+}
+
+/// Call after a change routers must see has committed: returns once a bump
+/// that started after this call has committed (and was published), so the
+/// next snapshot includes the change. Concurrent callers share that bump.
+/// Runs in its own task: a cancelled request still bumps. A failed bump is
+/// left to the controller's next pass.
+pub async fn changed(state: &AppState) {
+    let task_state = state.clone();
+    let task = tokio::spawn(async move { task_state.databases.bumper.bump(&task_state).await });
+    if let Err(err) = task.await {
+        tracing::warn!(error = %err, "routes bump task failed");
+        state.databases.routes_dirty.mark();
+    }
+}
+
+impl RoutesBumper {
+    async fn bump(&self, state: &AppState) {
+        use std::sync::atomic::Ordering;
+        let ticket = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut served = self.served.lock().await;
+        if *served >= ticket {
+            return;
+        }
+        // Every request up to here was made after its change committed.
+        let upto = self.requested.load(Ordering::SeqCst);
+        let bumped = async {
+            let mut tx = state.db.begin().await?;
+            let generation = repo::databases::bump_routes(&mut tx).await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(generation)
+        }
+        .await;
+        match bumped {
+            Ok(generation) => {
+                *served = upto;
+                state.databases.routes.publish(generation);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "routes generation bump failed; the controller retries");
+                state.databases.routes_dirty.mark();
+            }
+        }
+    }
+}
+
+/// One serialized snapshot.
+pub struct Snapshot {
+    pub generation: i64,
+    pub body: Arc<Vec<u8>>,
+    pub databases: usize,
+    pub build_time: Duration,
+}
+
+pub struct RoutesHub {
+    generation: watch::Sender<i64>,
+    cache: Mutex<Option<Arc<Snapshot>>>,
+    /// Serializes rebuilds so a generation is built once.
+    building: tokio::sync::Mutex<()>,
+}
+
+impl Default for RoutesHub {
+    fn default() -> Self {
+        Self { generation: watch::channel(0).0, cache: Mutex::new(None), building: tokio::sync::Mutex::new(()) }
+    }
+}
+
+impl RoutesHub {
+    /// Records a generation; wakes waiting routers if it is newer.
+    pub fn publish(&self, generation: i64) {
+        self.generation.send_if_modified(|current| {
+            if generation > *current {
+                *current = generation;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn subscribe(&self) -> (watch::Receiver<i64>, usize) {
+        let waiting = self.generation.receiver_count();
+        (self.generation.subscribe(), waiting)
+    }
+
+    pub fn has_waiters(&self) -> bool {
+        self.generation.receiver_count() > 0
+    }
+
+    fn cached(&self, generation: i64) -> Option<Arc<Snapshot>> {
+        let guard = match self.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.as_ref().filter(|s| s.generation == generation).cloned()
+    }
+
+    /// Size of the cached snapshot (capacity hint for the next build).
+    fn cached_len(&self) -> usize {
+        let guard = match self.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.as_ref().map_or(0, |s| s.body.len())
+    }
+
+    fn store(&self, snapshot: Arc<Snapshot>) {
+        let mut guard = match self.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.as_ref().is_none_or(|s| s.generation <= snapshot.generation) {
+            *guard = Some(snapshot);
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Upstream {
+    instance_id: Uuid,
+    node_id: Uuid,
+    address: String,
+    port: u16,
+    wake_url: String,
+}
+
+#[derive(Serialize)]
+struct Pool {
+    size: u32,
+    max_clients: u32,
+}
+
+#[derive(Serialize)]
+struct RoleKey {
+    client_key: String,
+    /// Lets routers verify the upstream's server signature (extension).
+    server_key: String,
+}
+
+#[derive(Serialize)]
+struct Scram {
+    iterations: i32,
+    salt: String,
+    stored_key: String,
+    server_key: String,
+}
+
+#[derive(Serialize)]
+struct Login {
+    user: String,
+    role: String,
+    mode: &'static str,
+    scram: Scram,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Serialize)]
+struct Route {
+    #[serde(rename = "ref")]
+    db_ref: String,
+    database_id: Uuid,
+    status: String,
+    upstream: Option<Upstream>,
+    pool: Pool,
+    roles: BTreeMap<String, RoleKey>,
+    logins: Vec<Login>,
+}
+
+/// The response body, written one database at a time.
+struct Writer {
+    body: Vec<u8>,
+    databases: usize,
+}
+
+impl Writer {
+    fn new(generation: i64, scram_mock_secret: &str, capacity: usize) -> AppResult<Self> {
+        let mut body = Vec::with_capacity(capacity);
+        // `scram_mock_secret`: shared fake-verifier secret for unknown users
+        // (extension; the router derives per-user mock salts from it).
+        write!(body, "{{\"generation\":{generation},\"scram_mock_secret\":").map_err(AppError::internal)?;
+        serde_json::to_writer(&mut body, scram_mock_secret).map_err(AppError::internal)?;
+        body.extend_from_slice(b",\"databases\":[");
+        Ok(Self { body, databases: 0 })
+    }
+
+    fn push(&mut self, route: &Route) -> AppResult<()> {
+        if self.databases > 0 {
+            self.body.push(b',');
+        }
+        serde_json::to_writer(&mut self.body, route).map_err(AppError::internal)?;
+        self.databases += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> (Vec<u8>, usize) {
+        self.body.extend_from_slice(b"]}");
+        if self.body.capacity() - self.body.len() > self.body.len() / 8 {
+            self.body.shrink_to_fit();
+        }
+        (self.body, self.databases)
+    }
+}
+
+fn mode_of(role: &str) -> &'static str {
+    if role == "app" || role.starts_with("project_") { "transaction" } else { "session" }
+}
+
+fn scram(iterations: i32, salt: &[u8], stored_key: &[u8], server_key: &[u8]) -> Scram {
+    Scram {
+        iterations,
+        salt: BASE64.encode(salt),
+        stored_key: BASE64.encode(stored_key),
+        server_key: BASE64.encode(server_key),
+    }
+}
+
+fn route_of(row: &repo::databases::RouteRow) -> Route {
+    let tier = DatabaseTier::parse(&row.tier).unwrap_or(DatabaseTier::Free);
+    let upstream = match (row.instance_id, row.node_id, &row.address, &row.overlay_address) {
+        (Some(instance_id), Some(node_id), Some(address), Some(overlay)) => Some(Upstream {
+            instance_id,
+            node_id,
+            address: address.clone(),
+            port: spec::PORT,
+            wake_url: format!("https://{overlay}:8491/node/v1/instances/{instance_id}/wake"),
+        }),
+        _ => None,
+    };
+    Route {
+        db_ref: row.db_ref.clone(),
+        database_id: row.id,
+        status: row.status.clone(),
+        upstream,
+        pool: Pool { size: spec::pool_size(tier), max_clients: spec::MAX_CLIENTS },
+        roles: BTreeMap::new(),
+        logins: Vec::with_capacity(4),
+    }
+}
+
+/// Adds a role's upstream key and its own login (nothing for a database
+/// without credentials: a LEFT JOIN row).
+fn add_credential(state: &AppState, route: &mut Route, row: repo::databases::RouteRow) -> AppResult<()> {
+    let (Some(role), Some(key_id), Some(sealed), Some(iterations), Some(salt), Some(stored_key), Some(server_key)) = (
+        row.role,
+        row.client_key_key_id,
+        row.client_key_sealed,
+        row.iterations,
+        row.salt,
+        row.stored_key,
+        row.server_key,
+    ) else {
+        return Ok(());
+    };
+    let client_key = state.keyring.open(&key_id, &sealed, Aad::DbClientKey { database_id: row.id, role: &role })?;
+    route.roles.insert(
+        role.clone(),
+        RoleKey { client_key: BASE64.encode(&client_key), server_key: BASE64.encode(&server_key) },
+    );
+    route.logins.push(Login {
+        user: role.clone(),
+        mode: mode_of(&role),
+        scram: scram(iterations, &salt, &stored_key, &server_key),
+        role,
+        expires_at: None,
+    });
+    Ok(())
+}
+
+/// Builds the snapshot of `generation` (or newer) from the database. Rows
+/// are streamed and each database is serialized as soon as it is complete,
+/// so memory is about one copy of the body (not rows + structs + body).
+async fn build(state: &AppState) -> AppResult<Snapshot> {
+    let started = Instant::now();
+    let hint = state.databases.routes.cached_len() + 64 * 1024;
+    let mut conn = state.db.acquire().await?;
+    let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+    let generation = repo::databases::routes_generation(&mut *tx).await?;
+    let mut sessions: HashMap<Uuid, Vec<repo::databases::RouteSessionRow>> = HashMap::new();
+    for session in repo::databases::route_sessions(&mut tx).await? {
+        sessions.entry(session.database_id).or_default().push(session);
+    }
+    let mock = BASE64.encode(&state.databases.scram_mock);
+    let mut out = Writer::new(generation, &mock, hint)?;
+    let mut flush = |out: &mut Writer, mut route: Route| -> AppResult<()> {
+        for session in sessions.remove(&route.database_id).unwrap_or_default() {
+            route.logins.push(Login {
+                user: session.login,
+                mode: "session",
+                scram: scram(session.iterations, &session.salt, &session.stored_key, &session.server_key),
+                role: session.role,
+                expires_at: Some(session.expires_at),
+            });
+        }
+        out.push(&route)
+    };
+    {
+        let mut rows = repo::databases::route_rows(&mut tx);
+        let mut current: Option<Route> = None;
+        while let Some(row) = rows.try_next().await? {
+            if current.as_ref().is_none_or(|r| r.database_id != row.id) {
+                if let Some(done) = current.take() {
+                    flush(&mut out, done)?;
+                }
+                current = Some(route_of(&row));
+            }
+            if let Some(route) = current.as_mut() {
+                add_credential(state, route, row)?;
+            }
+        }
+        if let Some(done) = current.take() {
+            flush(&mut out, done)?;
+        }
+    }
+    tx.commit().await?;
+    drop(conn);
+    let (body, databases) = out.finish();
+    Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed() })
+}
+
+/// The snapshot for the current generation (built at most once per
+/// generation and replica).
+pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
+    let hub = &state.databases.routes;
+    let generation = repo::databases::routes_generation(&state.db).await?;
+    if let Some(cached) = hub.cached(generation) {
+        return Ok(cached);
+    }
+    let _guard = hub.building.lock().await;
+    if let Some(cached) = hub.cached(generation) {
+        return Ok(cached);
+    }
+    let built = Arc::new(build(state).await?);
+    tracing::debug!(
+        generation = built.generation,
+        databases = built.databases,
+        bytes = built.body.len(),
+        build_ms = built.build_time.as_millis() as u64,
+        "routes snapshot built"
+    );
+    hub.store(built.clone());
+    hub.publish(built.generation);
+    Ok(built)
+}
+
+pub enum Routes {
+    State(Arc<Snapshot>),
+    Unchanged,
+}
+
+/// Long-poll: answers at once when the generation is newer than `since`,
+/// otherwise waits for a bump (or `wait`).
+pub async fn routes(state: &AppState, since: i64, wait: Duration) -> AppResult<Routes> {
+    let hub = &state.databases.routes;
+    let (mut rx, waiting) = hub.subscribe();
+    if waiting >= MAX_WAITERS {
+        return Err(AppError::rate_limited(1));
+    }
+    let generation = repo::databases::routes_generation(&state.db).await?;
+    hub.publish(generation);
+    let current = generation.max(*rx.borrow_and_update());
+    if current <= since {
+        let mut shutdown = state.fleet.shutdown.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(Routes::Unchanged);
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow_and_update() > since {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => return Ok(Routes::Unchanged),
+                _ = shutdown.changed() => return Ok(Routes::Unchanged),
+            }
+        }
+    }
+    drop(rx);
+    Ok(Routes::State(snapshot(state).await?))
+}
+
+/// Most databases one router report may carry.
+const REPORT_MAX_DATABASES: usize = 20_000;
+
+fn small(n: u64) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+/// `POST /agent/v1/router/report`: per-database router statistics.
+pub async fn record_report(
+    state: &AppState,
+    instance_id: uuid::Uuid,
+    node_id: uuid::Uuid,
+    report: crate::fleet::model::RouterReport,
+) -> AppResult<()> {
+    let mut v = crate::validation::Validator::new();
+    if report.router_version.is_empty() || report.router_version.len() > 64 {
+        v.error("router_version", "invalid_format");
+    }
+    if report.databases.len() > REPORT_MAX_DATABASES {
+        v.error("databases", "too_many");
+    }
+    v.finish()?;
+    let stats: Vec<repo::databases::RouterStat<'_>> = report
+        .databases
+        .iter()
+        .filter(|d| d.db_ref.len() == 14)
+        .map(|d| {
+            let wakes = d.wakes.as_ref();
+            let measured = wakes.is_some_and(|w| w.count > 0);
+            let pick = |f: fn(&crate::fleet::model::WakeReport) -> u64| wakes.filter(|_| measured).map(|w| small(f(w)));
+            repo::databases::RouterStat {
+                db_ref: &d.db_ref,
+                clients: small(d.clients),
+                server_connections: small(d.server_connections),
+                waiting: small(d.waiting),
+                wakes: wakes.map_or(0, |w| small(w.count)),
+                p50: pick(|w| w.p50_ms),
+                p95: pick(|w| w.p95_ms),
+                max: pick(|w| w.max_ms),
+                errors: small(d.errors),
+            }
+        })
+        .collect();
+    let mut tx = state.db.begin().await?;
+    repo::databases::record_router_report(&mut tx, instance_id, node_id, &report.router_version, &stats).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Re-reads the generation when routers wait (lost notifications).
+pub async fn resync(state: &AppState) {
+    if !state.databases.routes.has_waiters() {
+        return;
+    }
+    match repo::databases::routes_generation(&state.db).await {
+        Ok(generation) => state.databases.routes.publish(generation),
+        Err(err) => tracing::warn!(error = %err, "routes generation resync failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pooling_modes() {
+        assert_eq!(mode_of("app"), "transaction");
+        assert_eq!(mode_of("project_ab12cd34ef56gh"), "transaction");
+        assert_eq!(mode_of("migration"), "session");
+        assert_eq!(mode_of("readonly"), "session");
+    }
+
+    #[tokio::test]
+    async fn publish_wakes_only_newer() {
+        let hub = RoutesHub::default();
+        let (mut rx, waiting) = hub.subscribe();
+        assert_eq!(waiting, 0);
+        hub.publish(3);
+        assert!(rx.has_changed().unwrap_or(false));
+        assert_eq!(*rx.borrow_and_update(), 3);
+        hub.publish(2);
+        assert!(!rx.has_changed().unwrap_or(true));
+    }
+}

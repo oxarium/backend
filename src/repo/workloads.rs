@@ -96,6 +96,14 @@ pub async fn insert(
     .map(|_| ())
 }
 
+/// The id, replicas and spec of a workload by name (row locked).
+pub async fn lock_by_name(conn: &mut PgConnection, name: &str) -> Result<Option<(Uuid, i32, Value)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, replicas, spec FROM system_workloads WHERE name = $1 FOR NO KEY UPDATE")
+        .bind(name)
+        .fetch_optional(conn)
+        .await
+}
+
 #[derive(FromRow)]
 pub struct LockedWorkload {
     pub id: Uuid,
@@ -288,11 +296,13 @@ struct SchedWorkloadRow {
     cpu_millis: i64,
     memory_bytes: i64,
     unschedulable_reason: Option<String>,
+    host_network: bool,
 }
 
 pub async fn load_sched_workloads(conn: &mut PgConnection) -> Result<Vec<SchedWorkload>, sqlx::Error> {
     let rows: Vec<SchedWorkloadRow> = sqlx::query_as(
-        "SELECT id, name, pool, replicas, generation, cpu_millis, memory_bytes, unschedulable_reason \
+        "SELECT id, name, pool, replicas, generation, cpu_millis, memory_bytes, unschedulable_reason, \
+                COALESCE(spec->>'network' = 'host', false) AS host_network \
          FROM system_workloads ORDER BY id",
     )
     .fetch_all(conn)
@@ -309,6 +319,7 @@ pub async fn load_sched_workloads(conn: &mut PgConnection) -> Result<Vec<SchedWo
                 cpu_millis: r.cpu_millis,
                 memory_bytes: r.memory_bytes,
                 unschedulable_reason: r.unschedulable_reason,
+                host_network: r.host_network,
             })
         })
         .collect())
@@ -328,11 +339,21 @@ struct SchedInstanceRow {
     retiring_since: Option<OffsetDateTime>,
 }
 
+/// CPU and memory placed per node by database instances.
+pub async fn load_database_usage(conn: &mut PgConnection) -> Result<Vec<(Uuid, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT node_id, sum(cpu_millis)::bigint, sum(memory_bytes)::bigint FROM instances \
+         WHERE kind = 'postgres' GROUP BY node_id",
+    )
+    .fetch_all(conn)
+    .await
+}
+
 pub async fn load_sched_instances(conn: &mut PgConnection) -> Result<Vec<SchedInstance>, sqlx::Error> {
     let rows: Vec<SchedInstanceRow> = sqlx::query_as(
         "SELECT id, workload_id, node_id, generation, cpu_millis, memory_bytes, state, state_generation, \
                 replaced_by, retiring_since \
-         FROM instances ORDER BY id",
+         FROM instances WHERE kind = 'container' ORDER BY id",
     )
     .fetch_all(conn)
     .await?;

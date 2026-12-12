@@ -1,0 +1,357 @@
+//! SQL console and schema browser (database.md "SQL console and table
+//! viewer"), run through a router's `control` listener in trusted mode.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::db::control;
+use crate::db::migrations::LOCKED_SCHEMAS;
+use crate::db::pgwire::{PgConn, PgError, StatementResult, builtin_type_name};
+use crate::db::spec::DATABASE_NAME;
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+
+/// Result bytes kept per query (`truncated` beyond).
+pub const RESULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Extra time over the statement timeout before the console gives up on
+/// the router.
+const SLACK: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Serialize)]
+pub struct QueryColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QueryResult {
+    pub columns: Vec<QueryColumn>,
+    pub rows: Vec<Vec<Value>>,
+    pub row_count: i64,
+    pub truncated: bool,
+    pub command_tag: String,
+    pub duration_ms: i64,
+}
+
+pub struct QueryRequest<'a> {
+    pub db_ref: &'a str,
+    pub sql: &'a str,
+    pub read_only: bool,
+    pub max_rows: u32,
+    pub timeout_ms: u32,
+}
+
+fn map_error(err: PgError) -> AppError {
+    match err {
+        PgError::Server(e) => {
+            let mut message = e.message;
+            if let Some(detail) = e.detail {
+                message = format!("{message} ({detail})");
+            }
+            AppError::query_failed(message, e.code, e.position)
+        }
+        PgError::Io(e) => {
+            tracing::warn!(error = %e, "console connection failed");
+            AppError::database_not_ready("The database connection was interrupted.")
+        }
+        PgError::Protocol(e) => {
+            tracing::warn!(error = %e, "console protocol error");
+            AppError::database_not_ready("The database router answered unexpectedly.")
+        }
+    }
+}
+
+/// JSON value rules: booleans, null and numbers that fit an IEEE double
+/// (`int2`, `int4`, `float4`, `float8`, finite) are native; all else is a string.
+pub fn json_value(type_oid: u32, text: Option<String>) -> Value {
+    let Some(text) = text else { return Value::Null };
+    match type_oid {
+        16 => match text.as_str() {
+            "t" => Value::Bool(true),
+            "f" => Value::Bool(false),
+            _ => Value::String(text),
+        },
+        21 | 23 => text.parse::<i64>().map(Value::from).unwrap_or(Value::String(text)),
+        700 | 701 => match text.parse::<f64>() {
+            Ok(v) if v.is_finite() => serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::String(text)),
+            _ => Value::String(text),
+        },
+        _ => Value::String(text),
+    }
+}
+
+/// Rows returned, or the count at the end of the command tag (`INSERT 0 5`).
+fn row_count(result: &StatementResult) -> i64 {
+    if !result.columns.is_empty() {
+        return i64::try_from(result.rows.len()).unwrap_or(i64::MAX);
+    }
+    result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+async fn open(
+    state: &AppState,
+    db_ref: &str,
+    role: &str,
+) -> AppResult<PgConn<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
+    let stream = control::connect_any(state, &control::trusted_preamble(db_ref, role)).await?;
+    let mut conn = PgConn::new(stream);
+    let user = format!("{role}.{db_ref}");
+    conn.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-console")], None)
+        .await
+        .map_err(map_error)?;
+    Ok(conn)
+}
+
+/// Type names for OIDs not in the built-in table (one catalog query).
+async fn type_names<S>(conn: &mut PgConn<S>, oids: &[u32]) -> HashMap<u32, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let unknown: Vec<String> =
+        oids.iter().filter(|oid| builtin_type_name(**oid).is_none()).map(ToString::to_string).collect();
+    let mut names = HashMap::new();
+    if unknown.is_empty() {
+        return names;
+    }
+    // Only digits are interpolated.
+    let sql = format!("SELECT oid::int8, typname::text FROM pg_catalog.pg_type WHERE oid IN ({})", unknown.join(","));
+    if let Ok(result) = conn.run(&[&sql], 0, 10_000, 1 << 20).await {
+        for row in result.rows {
+            if let (Some(Some(oid)), Some(Some(name))) = (row.first(), row.get(1))
+                && let Ok(oid) = oid.parse::<u32>()
+            {
+                names.insert(oid, name.clone());
+            }
+        }
+    }
+    names
+}
+
+pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryResult> {
+    let role = if req.read_only { "readonly" } else { "migration" };
+    let budget = Duration::from_millis(u64::from(req.timeout_ms)) + SLACK;
+    let work = async {
+        let mut conn = open(state, req.db_ref, role).await?;
+        let started = Instant::now();
+        let timeout = format!("SET LOCAL statement_timeout = {}", req.timeout_ms);
+        let result = if req.read_only {
+            conn.run(&["BEGIN READ ONLY", &timeout, req.sql, "ROLLBACK"], 2, req.max_rows, RESULT_MAX_BYTES).await
+        } else {
+            // Alone after its own Sync: no implicit transaction block, so
+            // statements like VACUUM work as in psql.
+            let session_timeout = format!("SET statement_timeout = {}", req.timeout_ms);
+            match conn.run(&[&session_timeout], 0, 0, 0).await {
+                Ok(_) => conn.run(&[req.sql], 0, req.max_rows, RESULT_MAX_BYTES).await,
+                Err(err) => Err(err),
+            }
+        };
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let result = result.map_err(map_error)?;
+        let oids: Vec<u32> = result.columns.iter().map(|c| c.type_oid).collect();
+        let extra = type_names(&mut conn, &oids).await;
+        conn.close().await;
+        let columns = result
+            .columns
+            .iter()
+            .map(|c| QueryColumn {
+                name: c.name.clone(),
+                type_name: builtin_type_name(c.type_oid)
+                    .map(str::to_owned)
+                    .or_else(|| extra.get(&c.type_oid).cloned())
+                    .unwrap_or_else(|| c.type_oid.to_string()),
+            })
+            .collect();
+        let count = row_count(&result);
+        let rows = result
+            .rows
+            .into_iter()
+            .map(|row| row.into_iter().zip(&oids).map(|(v, oid)| json_value(*oid, v)).collect())
+            .collect();
+        Ok(QueryResult {
+            columns,
+            rows,
+            row_count: count,
+            truncated: result.truncated,
+            command_tag: result.command_tag,
+            duration_ms,
+        })
+    };
+    match tokio::time::timeout(budget, work).await {
+        Ok(result) => result,
+        Err(_) => Err(AppError::query_failed("canceling statement due to statement timeout", "57014", None)),
+    }
+}
+
+/// Whether `DROP EXTENSION` (without `CASCADE`) would fail: some object
+/// outside the extension has a normal dependency on the extension or one of
+/// its members. Sub-objects of members (operator class entries, array
+/// types: auto or internal dependencies on a member) go with the extension
+/// and do not count.
+pub async fn extension_in_use(state: &AppState, db_ref: &str, ext: crate::domain::Extension) -> AppResult<bool> {
+    // The name comes from the allowlist, so it is safe as a literal.
+    let sql = format!(
+        "SELECT EXISTS ( \
+           WITH ext AS (SELECT oid FROM pg_catalog.pg_extension WHERE extname = '{}'), \
+           members AS (SELECT m.classid, m.objid FROM pg_catalog.pg_depend m JOIN ext \
+                       ON m.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass \
+                      AND m.refobjid = ext.oid AND m.deptype = 'e') \
+           SELECT 1 FROM pg_catalog.pg_depend d \
+           WHERE d.deptype = 'n' \
+             AND ((d.refclassid, d.refobjid) IN (SELECT classid, objid FROM members) \
+                  OR (d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass \
+                      AND d.refobjid IN (SELECT oid FROM ext))) \
+             AND (d.classid, d.objid) NOT IN (SELECT classid, objid FROM members) \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend x \
+                             WHERE x.classid = d.classid AND x.objid = d.objid AND x.deptype IN ('a', 'i') \
+                               AND (x.refclassid, x.refobjid) IN (SELECT classid, objid FROM members)))::text",
+        ext.as_str()
+    );
+    let work = async {
+        let mut conn = open(state, db_ref, "readonly").await?;
+        let result = conn.run(&[&sql], 0, 1, 1024).await.map_err(map_error)?;
+        conn.close().await;
+        Ok(result.rows.first().and_then(|r| r.first().cloned().flatten()).as_deref() == Some("true"))
+    };
+    tokio::time::timeout(Duration::from_secs(15), work)
+        .await
+        .unwrap_or_else(|_| Err(AppError::database_not_ready("The database did not answer in time.")))
+}
+
+// ------------------------------------------------------------------ schema
+
+#[derive(Debug, Serialize)]
+pub struct SchemaColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SchemaTable {
+    pub name: String,
+    pub kind: &'static str,
+    pub rows_estimate: Option<i64>,
+    pub size_bytes: Option<i64>,
+    pub columns: Vec<SchemaColumn>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SchemaEntry {
+    pub name: String,
+    pub locked: bool,
+    pub tables: Vec<SchemaTable>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DatabaseSchema {
+    pub schemas: Vec<SchemaEntry>,
+}
+
+const SCHEMAS_SQL: &str = "SELECT n.nspname::text FROM pg_catalog.pg_namespace n \
+    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+      AND n.nspname NOT LIKE 'pg\\_temp\\_%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
+    ORDER BY 1";
+
+const COLUMNS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
+           CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::int8 END, \
+           CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_catalog.pg_total_relation_size(c.oid) END, \
+           a.attname::text, t.typname::text, NOT a.attnotnull, \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary \
+                   AND a.attnum = ANY (i.indkey)), \
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) \
+    FROM pg_catalog.pg_class c \
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+    LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+    LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
+    WHERE c.relkind IN ('r', 'v', 'm', 'p') \
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+      AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
+    ORDER BY n.nspname, c.relname, a.attnum";
+
+/// At most this many columns are listed.
+const SCHEMA_MAX_ROWS: u32 = 50_000;
+
+fn kind_name(relkind: &str) -> &'static str {
+    match relkind {
+        "v" => "view",
+        "m" => "materialized_view",
+        "p" => "partitioned_table",
+        _ => "table",
+    }
+}
+
+pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema> {
+    let work = async {
+        let mut conn = open(state, db_ref, "readonly").await?;
+        let names = conn.run(&[SCHEMAS_SQL], 0, 10_000, RESULT_MAX_BYTES).await.map_err(map_error)?;
+        let columns = conn.run(&[COLUMNS_SQL], 0, SCHEMA_MAX_ROWS, 16 * RESULT_MAX_BYTES).await.map_err(map_error)?;
+        conn.close().await;
+        let mut schemas: BTreeMap<String, Vec<SchemaTable>> = BTreeMap::new();
+        for row in names.rows {
+            if let Some(Some(name)) = row.into_iter().next() {
+                schemas.entry(name).or_default();
+            }
+        }
+        for row in columns.rows {
+            let mut it = row.into_iter();
+            let mut next = || it.next().flatten();
+            let (Some(schema), Some(table), Some(relkind)) = (next(), next(), next()) else { continue };
+            let rows_estimate = next().and_then(|v| v.parse().ok());
+            let size_bytes = next().and_then(|v| v.parse().ok());
+            let column = next();
+            let type_name = next().unwrap_or_default();
+            let nullable = next().as_deref() == Some("t");
+            let primary_key = next().as_deref() == Some("t");
+            let default = next();
+            let tables = schemas.entry(schema).or_default();
+            if tables.last().is_none_or(|t| t.name != table) {
+                tables.push(SchemaTable {
+                    name: table,
+                    kind: kind_name(&relkind),
+                    rows_estimate,
+                    size_bytes,
+                    columns: Vec::new(),
+                });
+            }
+            if let (Some(name), Some(last)) = (column, tables.last_mut()) {
+                last.columns.push(SchemaColumn { name, type_name, nullable, primary_key, default });
+            }
+        }
+        Ok(DatabaseSchema {
+            schemas: schemas
+                .into_iter()
+                .map(|(name, tables)| SchemaEntry { locked: LOCKED_SCHEMAS.contains(&name.as_str()), name, tables })
+                .collect(),
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .unwrap_or_else(|_| Err(AppError::database_not_ready("The schema query timed out.")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_rules() {
+        assert_eq!(json_value(16, Some("t".into())), Value::Bool(true));
+        assert_eq!(json_value(23, Some("42".into())), serde_json::json!(42));
+        assert_eq!(json_value(20, Some("9007199254740993".into())), serde_json::json!("9007199254740993"));
+        assert_eq!(json_value(701, Some("1.5".into())), serde_json::json!(1.5));
+        assert_eq!(json_value(701, Some("NaN".into())), serde_json::json!("NaN"));
+        assert_eq!(json_value(701, Some("Infinity".into())), serde_json::json!("Infinity"));
+        assert_eq!(json_value(1700, Some("1.10".into())), serde_json::json!("1.10"));
+        assert_eq!(json_value(25, None), Value::Null);
+        let tag = StatementResult { command_tag: "INSERT 0 5".into(), ..Default::default() };
+        assert_eq!(row_count(&tag), 5);
+    }
+}

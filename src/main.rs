@@ -84,8 +84,15 @@ async fn run(config: Config) -> Result<(), String> {
         "agent listener ready"
     );
 
+    if state.config.databases.enabled() {
+        oxarium_backend::db::ensure_router_workload(&state).await.map_err(|e| format!("db-router workload: {e}"))?;
+        tracing::info!("managed databases enabled");
+    } else {
+        tracing::info!("managed databases disabled (set POSTGRES_IMAGE, ROUTER_IMAGE and BACKUP_S3_*)");
+    }
     let maintenance = tokio::spawn(jobs::run(state.clone()));
-    let background = fleet::spawn_background(&state);
+    let mut background = fleet::spawn_background(&state);
+    background.extend(oxarium_backend::db::spawn_background(&state));
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);

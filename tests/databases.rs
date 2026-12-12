@@ -1,0 +1,1759 @@
+//! Managed databases (iteration 3): the API with its permissions and
+//! approvals, the controller's state machines (create, restore and move
+//! make-before-break, drain, node down, tier change, delete, volume GC,
+//! system migrations), the router endpoints (service certificates, routes
+//! long-poll, reports), the SQL console, temporary logins and the tunnel.
+//!
+//! Runs against a simulated node agent, a fake DB router (`common::router`:
+//! mTLS `control` listener that logs in to the test Postgres with the
+//! role's SCRAM ClientKey) and a fake S3 (`common::s3`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use common::agent::{AgentResp, Conn, SimAgent, connector, csr_pem, new_key};
+use common::router::{FakeRouter, pg_database, pg_role};
+use common::s3::{BUCKET, FakeS3};
+use common::{Auth, Fleet, Resp, TestApp, User};
+use http::StatusCode;
+use oxarium_backend::db::controller;
+use oxarium_backend::fleet::{health, scheduler};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use tokio_rustls::TlsConnector;
+use uuid::Uuid;
+
+const POSTGRES_IMAGE: &str = "registry.example/oxarium-postgres:18.1-1";
+
+/// A DB router as the control plane sees it: an instance of the `db-router`
+/// workload holding its service certificate.
+struct RouterSim {
+    addr: SocketAddr,
+    connector: TlsConnector,
+    instance_id: Uuid,
+}
+
+impl RouterSim {
+    async fn call(&self, method: &str, path: &str, body: Option<&Value>) -> AgentResp {
+        let mut conn = Conn::open(self.addr, &self.connector).await.unwrap();
+        conn.send(method, path, body).await.unwrap()
+    }
+
+    async fn routes(&self, since: i64, wait: u64) -> AgentResp {
+        self.call("GET", &format!("/agent/v1/router/routes?since={since}&wait={wait}"), None).await
+    }
+}
+
+struct Cluster {
+    app: TestApp,
+    fleet: Fleet,
+    owner: User,
+    router: FakeRouter,
+    s3: FakeS3,
+    edge: SimAgent,
+    db_node: SimAgent,
+    sim: RouterSim,
+    /// Refs already created in the test Postgres.
+    provisioned: Mutex<HashSet<String>>,
+    /// The `postgres` block reported for every postgres instance.
+    pg_block: Mutex<Value>,
+}
+
+async fn schedule(app: &TestApp) {
+    for _ in 0..100 {
+        if !scheduler::run_pass(&app.state, true).await.unwrap().skipped {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("scheduler lock never free");
+}
+
+fn uuid_at(value: &Value, pointer: &str) -> Uuid {
+    value.pointer(pointer).and_then(Value::as_str).unwrap_or_else(|| panic!("no {pointer} in {value}")).parse().unwrap()
+}
+
+impl Cluster {
+    async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(customize: impl FnOnce(&mut std::collections::HashMap<String, String>)) -> Self {
+        let router = FakeRouter::bind().await;
+        let s3 = FakeS3::start().await;
+        let (port, endpoint) = (router.port, s3.endpoint.clone());
+        let app = TestApp::spawn_with(|env| {
+            for (k, v) in [
+                ("POSTGRES_IMAGE", POSTGRES_IMAGE.to_owned()),
+                ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0".to_owned()),
+                ("ROUTER_CONTROL_PORT", port.to_string()),
+                ("BACKUP_S3_ENDPOINT", endpoint),
+                ("BACKUP_S3_BUCKET", BUCKET.to_owned()),
+                ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+                ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+            ] {
+                env.insert(k.to_owned(), v);
+            }
+            customize(env);
+        })
+        .await;
+        let owner = app.setup_owner().await;
+        let fleet = app.start_fleet().await;
+        oxarium_backend::db::ensure_router_workload(&app.state).await.unwrap();
+
+        // The edge node runs the router; its advertise address is where the
+        // fake router listens.
+        let token = app.join_token(&owner.auth, "edge").await.body["token"].as_str().unwrap().to_owned();
+        let mut edge = app.agent(&fleet);
+        let mut body = edge.join_body(&token, "edge-1");
+        body["advertise_address"] = json!("127.0.0.1");
+        edge.join_with(&body).await.assert(201, "");
+        edge.report(0, json!([]), json!([])).await.assert(200, "");
+        let db_node = app.ready_node(&fleet, &owner.auth, "db-free", "db-1").await;
+
+        schedule(&app).await;
+        let desired = edge.desired(0, 0).await.body;
+        let routers: Vec<&Value> =
+            desired["instances"].as_array().unwrap().iter().filter(|i| i["spec"]["identity"] == "db-router").collect();
+        assert_eq!(routers.len(), 1, "{desired}");
+        let instance_id = uuid_at(routers[0], "/id");
+        assert_eq!(routers[0]["spec"]["network"], "host");
+        edge.report_running(&desired).await.assert(200, "");
+
+        let key = new_key();
+        let r = edge
+            .call(
+                "POST",
+                &format!("/agent/v1/instances/{instance_id}/certificate"),
+                Some(&json!({ "csr_pem": csr_pem(&key) })),
+            )
+            .await;
+        r.assert(200, "");
+        let cert = r.body["certificate_pem"].as_str().unwrap().to_owned();
+        assert!(r.body["ca_pem"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
+        router.start(&cert, &key, &fleet.ca);
+        let sim = RouterSim { addr: fleet.addr, connector: connector(&fleet.ca, Some((&cert, &key))), instance_id };
+
+        let cluster = Self {
+            app,
+            fleet,
+            owner,
+            router,
+            s3,
+            edge,
+            db_node,
+            sim,
+            provisioned: Mutex::new(HashSet::new()),
+            pg_block: Mutex::new(json!({ "size_bytes": 8_000_000, "connections": 1 })),
+        };
+        cluster.pass().await;
+        cluster
+    }
+
+    /// One controller pass.
+    async fn pass(&self) {
+        controller::run_pass(&self.app.state).await.unwrap();
+    }
+
+    /// The node runs what it was asked to: postgres instances are created
+    /// in the test Postgres once per ref, every instance reports its desired
+    /// state at its generation.
+    async fn converge(&self, node: &SimAgent) -> Value {
+        let desired = node.desired(0, 0).await;
+        desired.assert(200, "");
+        let desired = desired.body;
+        let mut reports = Vec::new();
+        for inst in desired["instances"].as_array().unwrap() {
+            reports.push(self.instance_report(inst, None).await);
+        }
+        node.report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([])).await.assert(200, "");
+        desired
+    }
+
+    async fn instance_report(&self, inst: &Value, state: Option<&str>) -> Value {
+        let state = state.unwrap_or(match inst["desired_state"].as_str() {
+            Some("stopped") => "stopped",
+            _ => "running",
+        });
+        let mut report = json!({
+            "id": inst["id"], "generation": inst["generation"], "state": state, "restarts": 0,
+            "healthy": state == "running", "started_at": "2026-01-01T00:00:00Z", "address": "127.0.0.1",
+        });
+        if inst["kind"] == "postgres" {
+            let spec = &inst["spec"];
+            let db_ref = spec["ref"].as_str().unwrap().to_owned();
+            let fresh = self.provisioned.lock().unwrap().insert(db_ref.clone());
+            if fresh {
+                self.router.provision(spec).await;
+            }
+            report["postgres"] = self.pg_block.lock().unwrap().clone();
+        }
+        report
+    }
+
+    /// Reports one instance of `node` in `state`.
+    async fn report_one(&self, node: &SimAgent, instance_id: Uuid, state: &str) {
+        let desired = node.desired(0, 0).await.body;
+        let inst = desired["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == instance_id.to_string())
+            .unwrap_or_else(|| panic!("{instance_id} not in {desired}"))
+            .clone();
+        let report = self.instance_report(&inst, Some(state)).await;
+        node.report(desired["generation"].as_i64().unwrap(), json!([report]), json!([])).await.assert(200, "");
+    }
+
+    /// Fetches the routes snapshot as the router would and hands it to the fake router.
+    async fn sync_routes(&self) -> Value {
+        let r = self.sim.routes(0, 0).await;
+        r.assert(200, "");
+        self.router.set_routes(r.body.clone());
+        r.body
+    }
+
+    async fn create_db(&self, auth: &Auth, environment_id: Uuid) -> Value {
+        let r = self.app.post_empty(&format!("/v1/environments/{environment_id}/database"), auth).await;
+        r.assert(StatusCode::CREATED, "");
+        r.body
+    }
+
+    /// Creates a database and drives it to `ready`; returns its body.
+    async fn ready_db(&self, auth: &Auth, environment_id: Uuid) -> Value {
+        let created = self.create_db(auth, environment_id).await;
+        let id = uuid_at(&created, "/id");
+        self.pass().await;
+        self.converge(&self.db_node).await;
+        self.pass().await;
+        let db = self.get_db(id).await;
+        assert_eq!(db["status"], "ready", "{db}");
+        self.sync_routes().await;
+        db
+    }
+
+    async fn get_db(&self, id: Uuid) -> Value {
+        let r = self.app.get(&format!("/v1/databases/{id}"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    async fn query(&self, auth: &Auth, id: Uuid, body: Value) -> Resp {
+        self.app.post(&format!("/v1/databases/{id}/query"), auth, body).await
+    }
+
+    async fn admin_db(&self, id: Uuid) -> Value {
+        let r = self.app.get(&format!("/v1/admin/databases/{id}"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    /// A ready node of `pool` (reports once).
+    async fn node(&self, pool: &str, hostname: &str) -> SimAgent {
+        self.app.ready_node(&self.fleet, &self.owner.auth, pool, hostname).await
+    }
+
+    async fn audit_actions(&self, prefix: &str) -> Vec<Value> {
+        let r = self
+            .app
+            .get(
+                &format!("/v1/workspaces/{}/audit?action={prefix}&limit=100", self.owner.workspace_id),
+                &self.owner.auth,
+            )
+            .await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"].as_array().unwrap().clone()
+    }
+
+    async fn admin_audit(&self, prefix: &str) -> Vec<Value> {
+        let r = self.app.get(&format!("/v1/admin/audit?action={prefix}&limit=100"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"].as_array().unwrap().clone()
+    }
+
+    async fn drop_test_databases(&self) {
+        let refs: Vec<String> = self.provisioned.lock().unwrap().iter().cloned().collect();
+        for db_ref in refs {
+            self.router.drop_database(&db_ref).await;
+        }
+    }
+}
+
+fn postgres_instances(desired: &Value) -> Vec<Value> {
+    desired["instances"].as_array().unwrap().iter().filter(|i| i["kind"] == "postgres").cloned().collect()
+}
+
+/// Temporary logins (`s_…`) of a database in a routes snapshot.
+fn temporary(snapshot: &Value, db_ref: &str) -> Vec<Value> {
+    route(snapshot, db_ref)["logins"]
+        .as_array()
+        .map(|l| l.iter().filter(|l| l["user"].as_str().is_some_and(|u| u.starts_with("s_"))).cloned().collect())
+        .unwrap_or_default()
+}
+
+fn route<'a>(snapshot: &'a Value, db_ref: &str) -> &'a Value {
+    snapshot["databases"].as_array().unwrap().iter().find(|d| d["ref"] == db_ref).unwrap_or(&Value::Null)
+}
+
+async fn variable_value(app: &TestApp, environment_id: Uuid, key: &str) -> String {
+    let (key_id, blob): (String, Vec<u8>) =
+        sqlx::query_as("SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = $2")
+            .bind(environment_id)
+            .bind(key)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    let plain =
+        app.state.keyring.open(&key_id, &blob, oxarium_backend::crypto::Aad::Variable { environment_id, key }).unwrap();
+    String::from_utf8(plain).unwrap()
+}
+
+/// `postgres://user:password@host:port/db` → (user, password).
+fn url_credentials(url: &str) -> (String, String) {
+    let rest = url.strip_prefix("postgres://").unwrap();
+    let (userinfo, _) = rest.split_once('@').unwrap();
+    let (user, password) = userinfo.split_once(':').unwrap();
+    (user.to_owned(), password.to_owned())
+}
+
+// ====================================================================== lifecycle
+
+#[tokio::test]
+async fn create_to_ready_with_managed_variables_and_real_scram() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let (project_id, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "shop").await;
+    assert!(app.get(&format!("/v1/environments/{prod}/database"), &c.owner.auth).await.status == StatusCode::NOT_FOUND);
+
+    let created = c.create_db(&c.owner.auth, prod).await;
+    let id = uuid_at(&created, "/id");
+    let db_ref = created["ref"].as_str().unwrap().to_owned();
+    assert_eq!(db_ref.len(), 14);
+    assert!(db_ref.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+    assert_eq!(created["status"], "provisioning");
+    assert_eq!(created["tier"], "free");
+    assert_eq!(created["kind"], "project");
+    assert_eq!(created["backup"]["mode"], "daily");
+    assert_eq!(created["connection"]["host"], "db.oxarium.internal");
+    assert_eq!(created["connection"]["users"]["app"], format!("app.{db_ref}"));
+    assert_eq!(created["connection"]["variables"], json!(["DATABASE_URL", "DATABASE_MIGRATION_URL"]));
+    app.post_empty(&format!("/v1/environments/{prod}/database"), &c.owner.auth)
+        .await
+        .assert(StatusCode::CONFLICT, "database_exists");
+    let by_env = app.get(&format!("/v1/environments/{prod}/database"), &c.owner.auth).await;
+    by_env.assert(StatusCode::OK, "");
+    assert_eq!(by_env.body["id"], created["id"]);
+    let list = app.get(&format!("/v1/projects/{project_id}/databases"), &c.owner.auth).await;
+    assert_eq!(list.body["data"].as_array().unwrap().len(), 1, "{}", list.text);
+
+    // Managed variables exist at once and are read-only.
+    let vars = app.get(&format!("/v1/environments/{prod}/variables"), &c.owner.auth).await;
+    let managed: Vec<&str> = vars.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["managed"] == true)
+        .map(|v| v["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(managed, ["DATABASE_MIGRATION_URL", "DATABASE_URL"], "{}", vars.text);
+    app.put(&format!("/v1/environments/{prod}/variables/DATABASE_URL"), &c.owner.auth, json!({ "value": "x" }))
+        .await
+        .assert(StatusCode::CONFLICT, "variable_managed");
+    app.delete(&format!("/v1/environments/{prod}/variables/DATABASE_URL"), &c.owner.auth)
+        .await
+        .assert(StatusCode::CONFLICT, "variable_managed");
+
+    // Placement: one postgres instance on the db-free node, spec with secrets.
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let pg = postgres_instances(&desired);
+    assert_eq!(pg.len(), 1, "{desired}");
+    let spec = &pg[0]["spec"];
+    assert_eq!(pg[0]["workload_id"], Value::Null);
+    assert_eq!(spec["ref"], db_ref.as_str());
+    assert_eq!(spec["image"], POSTGRES_IMAGE);
+    assert_eq!(spec["init"]["mode"], "new");
+    assert_eq!(spec["settings"]["max_connections"], 20);
+    assert_eq!(spec["backup"]["storage"]["bucket"], BUCKET);
+    assert_eq!(spec["backup"]["storage"]["prefix"], format!("databases/{id}/"));
+    assert_eq!(spec["backup"]["storage"]["secret_access_key"], "test-secret-key-0123456789");
+    assert_eq!(spec["backup"]["encryption_key"].as_str().unwrap().len(), 44);
+    let edge_overlay = c.edge.join["overlay_address"].as_str().unwrap();
+    assert_eq!(spec["ingress_from"], json!([format!("{edge_overlay}/32")]));
+    let roles: Vec<&str> = spec["roles"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["app", "migration", "readonly"]);
+    // The stored spec has no secrets.
+    let stored: Value = sqlx::query_scalar("SELECT spec FROM instances WHERE kind = 'postgres'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(
+        stored["backup"].get("encryption_key").is_none()
+            && stored["backup"]["storage"].get("secret_access_key").is_none()
+    );
+
+    // Node detail lists the postgres instance.
+    let node_id = c.db_node.node_id.unwrap();
+    let detail = app.get(&format!("/v1/admin/nodes/{node_id}"), &c.owner.auth).await;
+    detail.assert(StatusCode::OK, "");
+    let listed: Vec<&Value> =
+        detail.body["instances"].as_array().unwrap().iter().filter(|i| i["kind"] == "postgres").collect();
+    assert_eq!(listed.len(), 1, "{}", detail.text);
+    assert_eq!(listed[0]["workload_id"], Value::Null);
+    assert_eq!(listed[0]["workload_name"], db_ref.as_str());
+    assert_eq!(listed[0]["database_id"], id.to_string());
+    let router_row = detail.body["instances"].as_array().unwrap().iter().all(|i| i["kind"] == "postgres");
+    assert!(router_row);
+    let edge_detail = app.get(&format!("/v1/admin/nodes/{}", c.edge.node_id.unwrap()), &c.owner.auth).await;
+    let container = &edge_detail.body["instances"][0];
+    assert_eq!(container["kind"], "container");
+    assert_eq!(container["database_id"], Value::Null);
+    assert_eq!(container["workload_name"], "db-router");
+
+    // Running → ready; the routes generation moves.
+    let before = c.sim.routes(0, 0).await.body["generation"].as_i64().unwrap();
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let db = c.get_db(id).await;
+    assert_eq!(db["status"], "ready", "{db}");
+    assert_eq!(db["size_bytes"], 8_000_000);
+    let snapshot = c.sync_routes().await;
+    assert!(snapshot["generation"].as_i64().unwrap() > before);
+    let r = route(&snapshot, &db_ref);
+    assert_eq!(r["status"], "ready");
+    assert_eq!(r["upstream"]["address"], "127.0.0.1");
+    assert_eq!(r["upstream"]["port"], 5432);
+    assert_eq!(r["pool"]["size"], 5);
+    assert_eq!(r["roles"]["app"]["client_key"].as_str().unwrap().len(), 44);
+    assert!(snapshot["scram_mock_secret"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(c.audit_actions("database.ready").await.len() == 1);
+
+    // The password in DATABASE_URL logs in to real Postgres 18 with SCRAM
+    // against the verifier the node received.
+    let url = variable_value(app, prod, "DATABASE_URL").await;
+    let (user, password) = url_credentials(&url);
+    assert_eq!(user, format!("app.{db_ref}"));
+    assert_eq!(password.len(), 43);
+    assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let target = &c.router.pg;
+    let (_, rest) = target.admin_url.split_once('@').unwrap();
+    let host = rest.split('/').next().unwrap();
+    let direct = format!("postgres://{}:{password}@{host}/{}", pg_role(&db_ref, "app"), pg_database(&db_ref));
+    let mut pgconn = PgConnection::connect(&direct).await.expect("SCRAM password login");
+    let version: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(&mut pgconn).await.unwrap();
+    assert!(version >= 180_000, "Postgres 18 required, got {version}");
+    pgconn.close().await.ok();
+    let wrong = format!("postgres://{}:{}x@{host}/{}", pg_role(&db_ref, "app"), &password[1..], pg_database(&db_ref));
+    assert!(PgConnection::connect(&wrong).await.is_err());
+
+    // The console goes through the router, which logs in with the ClientKey.
+    let r = c
+        .query(
+            &c.owner.auth,
+            id,
+            json!({ "sql": "SELECT 1 AS one, 2::int8 AS big, 1.5::float8 AS f, true AS b, NULL::text AS n, \
+                     'x'::text AS t, 12.50::numeric AS num, DATE '2026-01-02' AS d, '\\x0102'::bytea AS raw, \
+                     '{\"a\":1}'::jsonb AS doc, current_user AS who" }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    let row = &r.body["rows"][0];
+    assert_eq!(row[0], json!(1));
+    assert_eq!(row[1], json!("2"));
+    assert_eq!(row[2], json!(1.5));
+    assert_eq!(row[3], json!(true));
+    assert_eq!(row[4], Value::Null);
+    assert_eq!(row[5], json!("x"));
+    assert_eq!(row[6], json!("12.50"));
+    assert_eq!(row[7], json!("2026-01-02"));
+    assert_eq!(row[8], json!("\\x0102"));
+    assert_eq!(row[9], json!("{\"a\": 1}"));
+    assert_eq!(row[10], json!(pg_role(&db_ref, "readonly")));
+    let types: Vec<&str> = r.body["columns"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect();
+    assert_eq!(&types[..4], ["int4", "int8", "float8", "bool"]);
+    assert_eq!(r.body["command_tag"], "SELECT 1");
+    assert_eq!(r.body["truncated"], false);
+    let preamble = c.router.preambles().last().cloned().unwrap();
+    assert_eq!(preamble, json!({ "mode": "trusted", "ref": db_ref, "role": "readonly" }));
+    assert_eq!(c.router.startup_users().last().unwrap(), &format!("readonly.{db_ref}"));
+    // Production read-only queries are audited with the statement.
+    let audited = c.audit_actions("database.query").await;
+    assert!(audited[0]["metadata"]["statement"].as_str().unwrap().starts_with("SELECT 1 AS one"), "{:?}", audited[0]);
+
+    // The router report is accepted and the admin view shows placement.
+    let report = json!({
+        "router_version": "0.3.0",
+        "databases": [{ "ref": db_ref, "clients": 3, "server_connections": 1, "waiting": 0,
+                        "wakes": { "count": 1, "p50_ms": 300, "p95_ms": 400, "max_ms": 450 }, "errors": 0 }],
+    });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    let admin = c.admin_db(id).await;
+    assert_eq!(admin["node_id"], node_id.to_string());
+    assert_eq!(admin["project_name"], "shop");
+    let page = app.get(&format!("/v1/admin/databases?node_id={node_id}"), &c.owner.auth).await;
+    assert_eq!(page.body["data"].as_array().unwrap().len(), 1, "{}", page.text);
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== console
+
+#[tokio::test]
+async fn console_writes_errors_limits_schema_and_extensions() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let (_, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(&c.owner.auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let auth = &c.owner.auth;
+
+    let r = c
+        .query(auth, id, json!({ "sql": "CREATE TABLE items (id int PRIMARY KEY, name text)", "read_only": false }))
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["command_tag"], "CREATE TABLE");
+    assert_eq!(c.router.preambles().last().unwrap()["role"], "migration");
+    let r = c
+        .query(
+            auth,
+            id,
+            json!({ "sql": "INSERT INTO items SELECT g, 'n' || g FROM generate_series(1, 20) g", "read_only": false }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["row_count"], 20);
+    assert_eq!(r.body["command_tag"], "INSERT 0 20");
+    // VACUUM runs outside a transaction block, as in psql.
+    c.query(auth, id, json!({ "sql": "VACUUM items", "read_only": false })).await.assert(StatusCode::OK, "");
+
+    // Truncation at max_rows.
+    let r = c.query(auth, id, json!({ "sql": "SELECT * FROM items ORDER BY id", "max_rows": 5 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(r.body["truncated"], true);
+    // Read-only means read-only.
+    let r = c.query(auth, id, json!({ "sql": "DELETE FROM items" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert_eq!(r.body["sqlstate"], "25006", "{}", r.text);
+    // Syntax errors carry the position.
+    let r = c.query(auth, id, json!({ "sql": "SELEC 1" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert_eq!(r.body["sqlstate"], "42601");
+    assert_eq!(r.body["position"], 1);
+    // One statement only.
+    let r = c.query(auth, id, json!({ "sql": "SELECT 1; SELECT 2" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert_eq!(r.body["sqlstate"], "42601");
+    // Statement timeout.
+    let started = Instant::now();
+    let r = c.query(auth, id, json!({ "sql": "SELECT pg_sleep(5)", "timeout_ms": 300 })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "query_failed");
+    assert_eq!(r.body["sqlstate"], "57014");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    // Request limits.
+    for body in [
+        json!({ "sql": "" }),
+        json!({ "sql": "SELECT 1", "max_rows": 5001 }),
+        json!({ "sql": "SELECT 1", "max_rows": 0 }),
+        json!({ "sql": "SELECT 1", "timeout_ms": 60_001 }),
+        json!({ "sql": "SELECT 1", "timeout_ms": 99 }),
+        json!({ "sql": format!("SELECT '{}'", "x".repeat(102_400)) }),
+    ] {
+        c.query(auth, id, body).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    // The connection is not reused across requests: settings don't leak.
+    let r = c.query(auth, id, json!({ "sql": "SHOW statement_timeout" })).await;
+    assert_eq!(r.body["rows"][0][0], "10s", "{}", r.text);
+
+    // Schema browser.
+    let r = app.get(&format!("/v1/databases/{id}/schema"), auth).await;
+    r.assert(StatusCode::OK, "");
+    let schemas = r.body["schemas"].as_array().unwrap();
+    let public = schemas.iter().find(|s| s["name"] == "public").unwrap_or_else(|| panic!("{}", r.text));
+    assert_eq!(public["locked"], false);
+    let table = public["tables"].as_array().unwrap().iter().find(|t| t["name"] == "items").unwrap();
+    assert_eq!(table["kind"], "table");
+    let columns = table["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 2);
+    assert_eq!(columns[0]["name"], "id");
+    assert_eq!(columns[0]["primary_key"], true);
+    assert_eq!(columns[0]["nullable"], false);
+    assert_eq!(columns[1]["primary_key"], false);
+
+    // Extensions: allowlist, add (spec), in use → 409, remove (operation).
+    let r = app.put(&format!("/v1/databases/{id}/extensions/postgis"), auth, json!({})).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "extension_not_allowed");
+    let r = app.put(&format!("/v1/databases/{id}/extensions/citext"), auth, json!({})).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["installed"], true);
+    let desired = c.db_node.desired(0, 0).await.body;
+    assert_eq!(postgres_instances(&desired)[0]["spec"]["extensions"], json!(["citext"]));
+    let list = app.get(&format!("/v1/databases/{id}/extensions"), auth).await;
+    let citext = list.body["data"].as_array().unwrap().iter().find(|e| e["name"] == "citext").unwrap().clone();
+    assert_eq!(citext["installed"], true);
+    // The agent would create it; do it here, then make something depend on it.
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS citext").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+    c.query(auth, id, json!({ "sql": "CREATE TABLE people (email citext)", "read_only": false }))
+        .await
+        .assert(StatusCode::OK, "");
+    app.delete(&format!("/v1/databases/{id}/extensions/citext"), auth)
+        .await
+        .assert(StatusCode::CONFLICT, "extension_in_use");
+    c.query(auth, id, json!({ "sql": "DROP TABLE people", "read_only": false })).await.assert(StatusCode::OK, "");
+    app.delete(&format!("/v1/databases/{id}/extensions/citext"), auth).await.assert(StatusCode::NO_CONTENT, "");
+    let desired = c.db_node.desired(0, 0).await.body;
+    let ops: Vec<&Value> =
+        desired["operations"].as_array().unwrap().iter().filter(|o| o["kind"] == "postgres.extension_drop").collect();
+    assert_eq!(ops.len(), 1, "{desired}");
+    assert_eq!(ops[0]["params"]["name"], "citext");
+    assert_eq!(postgres_instances(&desired)[0]["spec"]["extensions"], json!([]));
+    // A failed drop puts it back.
+    let op_id = ops[0]["id"].clone();
+    c.db_node
+        .report(
+            desired["generation"].as_i64().unwrap(),
+            json!([]),
+            json!([{ "id": op_id, "state": "failed", "message": "cannot drop extension citext" }]),
+        )
+        .await
+        .assert(200, "");
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["extensions"], json!(["citext"]));
+
+    // PATCH settings: statement_timeout_ms is validated and respecs.
+    app.patch(&format!("/v1/databases/{id}"), auth, json!({ "statement_timeout_ms": 999 }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.patch(&format!("/v1/databases/{id}"), auth, json!({ "statement_timeout_ms": 5000 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["statement_timeout_ms"], 5000);
+    let desired = c.db_node.desired(0, 0).await.body;
+    assert_eq!(postgres_instances(&desired)[0]["spec"]["statement_timeout_ms"], 5000);
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== permissions
+
+#[tokio::test]
+async fn permission_rows_for_humans_and_tokens() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let ws = c.owner.workspace_id;
+    let (project_id, prod) = app.create_project(&c.owner.auth, ws, "shop").await;
+    let staging = app.create_environment(&c.owner.auth, project_id, "staging").await;
+    let viewer = app.add_member(&c.owner.auth, ws, "viewer@example.com", "viewer").await;
+    let dev = app.add_member(&c.owner.auth, ws, "dev@example.com", "developer").await;
+    let admin = app.add_member(&c.owner.auth, ws, "admin@example.com", "admin").await;
+    let (_, read_token) = app.create_token(&c.owner.auth, ws, &["databases:read"], None).await;
+    let (_, write_token) = app.create_token(&c.owner.auth, ws, &["databases:write"], None).await;
+
+    // Create: developer only outside production; admins in production;
+    // tokens with databases:write outside production, approval in production.
+    app.post_empty(&format!("/v1/environments/{prod}/database"), &dev.auth).await.assert(StatusCode::FORBIDDEN, "");
+    app.post_empty(&format!("/v1/environments/{prod}/database"), &viewer.auth).await.assert(StatusCode::FORBIDDEN, "");
+    app.post_empty(&format!("/v1/environments/{staging}/database"), &read_token)
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    let held = app.post_empty(&format!("/v1/environments/{prod}/database"), &write_token).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "database.create");
+    assert_eq!(held.body["resource"]["environment_kind"], "production");
+    let staging_db = c.create_db(&write_token, staging).await;
+    let staging_id = uuid_at(&staging_db, "/id");
+    let prod_db = c.ready_db(&admin.auth, prod).await;
+    let prod_id = uuid_at(&prod_db, "/id");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(staging_id).await["status"], "ready");
+    c.sync_routes().await;
+
+    // Reads: viewer+ and databases:read (not databases:write alone).
+    for auth in [&viewer.auth, &dev.auth, &read_token] {
+        app.get(&format!("/v1/databases/{prod_id}"), auth).await.assert(StatusCode::OK, "");
+        app.get(&format!("/v1/databases/{prod_id}/backups"), auth).await.assert(StatusCode::OK, "");
+        app.get(&format!("/v1/databases/{prod_id}/extensions"), auth).await.assert(StatusCode::OK, "");
+        app.get(&format!("/v1/environments/{prod}/database"), auth).await.assert(StatusCode::OK, "");
+    }
+    app.get(&format!("/v1/databases/{prod_id}"), &write_token).await.assert(StatusCode::FORBIDDEN, "");
+    app.get(&format!("/v1/databases/{prod_id}/schema"), &viewer.auth).await.assert(StatusCode::OK, "");
+
+    // Read-only query and readonly sessions: developer+ and databases:read.
+    let select = json!({ "sql": "SELECT 1" });
+    c.query(&viewer.auth, prod_id, select.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    c.query(&dev.auth, prod_id, select.clone()).await.assert(StatusCode::OK, "");
+    c.query(&read_token, prod_id, select.clone()).await.assert(StatusCode::OK, "");
+    let readonly = json!({ "role": "readonly", "ttl_s": 600 });
+    app.post(&format!("/v1/databases/{prod_id}/sessions"), &viewer.auth, readonly.clone())
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.post(&format!("/v1/databases/{prod_id}/sessions"), &dev.auth, readonly.clone())
+        .await
+        .assert(StatusCode::CREATED, "");
+    app.post(&format!("/v1/databases/{prod_id}/sessions"), &read_token, readonly.clone())
+        .await
+        .assert(StatusCode::CREATED, "");
+
+    // Write query and app/migration sessions: developer+ (prod: admin+);
+    // databases:write tokens outside production, approval in production.
+    let write = json!({ "sql": "CREATE TABLE IF NOT EXISTS t (id int)", "read_only": false });
+    c.query(&dev.auth, prod_id, write.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    c.query(&admin.auth, prod_id, write.clone()).await.assert(StatusCode::OK, "");
+    c.query(&dev.auth, staging_id, write.clone()).await.assert(StatusCode::OK, "");
+    c.query(&read_token, staging_id, write.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    c.query(&write_token, staging_id, write.clone()).await.assert(StatusCode::OK, "");
+    let held = c.query(&write_token, prod_id, write.clone()).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "database.query");
+    let app_login = json!({ "role": "app", "ttl_s": 600 });
+    app.post(&format!("/v1/databases/{prod_id}/sessions"), &dev.auth, app_login.clone())
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.post(&format!("/v1/databases/{staging_id}/sessions"), &dev.auth, app_login.clone())
+        .await
+        .assert(StatusCode::CREATED, "");
+    app.post(&format!("/v1/databases/{prod_id}/sessions"), &write_token, app_login.clone())
+        .await
+        .assert(StatusCode::ACCEPTED, "");
+
+    // Restore, rotate, extensions, backup now: developer+ (prod: admin+).
+    app.post(&format!("/v1/databases/{prod_id}/credentials/rotate"), &dev.auth, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.post(&format!("/v1/databases/{staging_id}/credentials/rotate"), &dev.auth, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    app.post(&format!("/v1/databases/{staging_id}/credentials/rotate"), &dev.auth, json!({ "role": "readonly" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.put(&format!("/v1/databases/{prod_id}/extensions/pg_trgm"), &dev.auth, json!({}))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.put(&format!("/v1/databases/{staging_id}/extensions/pg_trgm"), &dev.auth, json!({}))
+        .await
+        .assert(StatusCode::OK, "");
+    app.post_empty(&format!("/v1/databases/{prod_id}/backups"), &dev.auth).await.assert(StatusCode::FORBIDDEN, "");
+    app.post_empty(&format!("/v1/databases/{prod_id}/backups"), &admin.auth).await.assert(StatusCode::NO_CONTENT, "");
+    app.post_empty(&format!("/v1/databases/{prod_id}/backups"), &admin.auth)
+        .await
+        .assert(StatusCode::CONFLICT, "database_busy");
+    let held = app.post_empty(&format!("/v1/databases/{staging_id}/backups"), &write_token).await;
+    held.assert(StatusCode::NO_CONTENT, "");
+    let held = app.put(&format!("/v1/databases/{prod_id}/extensions/pg_trgm"), &write_token, json!({})).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "database.extension_add");
+
+    // PATCH settings: admin+, never tokens.
+    let patch = json!({ "statement_timeout_ms": 20_000 });
+    app.patch(&format!("/v1/databases/{staging_id}"), &dev.auth, patch.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    app.patch(&format!("/v1/databases/{staging_id}"), &write_token, patch.clone())
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.patch(&format!("/v1/databases/{staging_id}"), &admin.auth, patch.clone()).await.assert(StatusCode::OK, "");
+
+    // Delete: admin+ with confirm_name, never tokens.
+    let confirm = json!({ "confirm_name": staging_db["ref"] });
+    app.delete_json(&format!("/v1/databases/{staging_id}"), &write_token, confirm.clone())
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.delete_json(&format!("/v1/databases/{staging_id}"), &dev.auth, confirm.clone())
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.delete_json(&format!("/v1/databases/{staging_id}"), &admin.auth, json!({ "confirm_name": "nope" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    app.delete_json(&format!("/v1/databases/{staging_id}"), &admin.auth, confirm)
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    app.get(&format!("/v1/databases/{staging_id}"), &admin.auth).await.assert(StatusCode::NOT_FOUND, "");
+
+    // Operator endpoints: operators only.
+    app.get("/v1/admin/databases", &admin.auth).await.assert(StatusCode::NOT_FOUND, "");
+    app.get("/v1/admin/databases", &write_token).await.assert(StatusCode::NOT_FOUND, "");
+    app.get("/v1/admin/databases", &c.owner.auth).await.assert(StatusCode::OK, "");
+
+    // Tokens pinned to another project do not see the database.
+    let (other_project, _) = app.create_project(&c.owner.auth, ws, "other").await;
+    let (_, pinned) = app.create_token(&c.owner.auth, ws, &["databases:read"], Some(other_project)).await;
+    app.get(&format!("/v1/databases/{prod_id}"), &pinned).await.assert(StatusCode::NOT_FOUND, "");
+    app.get(&format!("/v1/environments/{prod}/database"), &pinned).await.assert(StatusCode::NOT_FOUND, "");
+    c.drop_test_databases().await;
+}
+
+#[tokio::test]
+async fn workspace_database_is_production_and_human_only() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let ws = c.owner.workspace_id;
+    let (project_id, prod) = app.create_project(&c.owner.auth, ws, "shop").await;
+    let staging = app.create_environment(&c.owner.auth, project_id, "staging").await;
+    let dev = app.add_member(&c.owner.auth, ws, "dev@example.com", "developer").await;
+    let (_, read_token) = app.create_token(&c.owner.auth, ws, &["databases:read"], None).await;
+    let (_, write_token) = app.create_token(&c.owner.auth, ws, &["databases:read", "databases:write"], None).await;
+
+    app.get(&format!("/v1/workspaces/{ws}/database"), &c.owner.auth).await.assert(StatusCode::NOT_FOUND, "");
+    app.post_empty(&format!("/v1/workspaces/{ws}/database"), &dev.auth).await.assert(StatusCode::FORBIDDEN, "");
+    app.post_empty(&format!("/v1/workspaces/{ws}/database"), &write_token).await.assert(StatusCode::FORBIDDEN, "");
+    let r = app.post_empty(&format!("/v1/workspaces/{ws}/database"), &c.owner.auth).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["kind"], "workspace");
+    assert_eq!(r.body["connection"]["variables"], json!(["WORKSPACE_DATABASE_URL"]));
+    let id = uuid_at(&r.body, "/id");
+    app.post_empty(&format!("/v1/workspaces/{ws}/database"), &c.owner.auth)
+        .await
+        .assert(StatusCode::CONFLICT, "database_exists");
+    // Every environment of every project gets WORKSPACE_DATABASE_URL (managed),
+    // including projects created later.
+    let (_, later_prod) = app.create_project(&c.owner.auth, ws, "later").await;
+    for env in [prod, staging, later_prod] {
+        let url = variable_value(app, env, "WORKSPACE_DATABASE_URL").await;
+        assert!(url.starts_with("postgres://project_"), "{url}");
+        app.put(
+            &format!("/v1/environments/{env}/variables/WORKSPACE_DATABASE_URL"),
+            &c.owner.auth,
+            json!({ "value": "x" }),
+        )
+        .await
+        .assert(StatusCode::CONFLICT, "variable_managed");
+    }
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let spec = &postgres_instances(&desired)[0]["spec"];
+    assert_eq!(spec["kind"], "workspace");
+    assert_eq!(spec["workspace"]["projects"].as_array().unwrap().len(), 2, "{spec}");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.sync_routes().await;
+    let db = app.get(&format!("/v1/workspaces/{ws}/database"), &read_token).await;
+    db.assert(StatusCode::OK, "");
+    assert_eq!(db.body["status"], "ready");
+    assert_eq!(db.body["connection"]["users"].as_object().unwrap().len(), 2);
+
+    // Tokens read (metadata, schema, read-only query, readonly logins) but never write.
+    c.query(&read_token, id, json!({ "sql": "SELECT 1" })).await.assert(StatusCode::OK, "");
+    app.get(&format!("/v1/databases/{id}/schema"), &read_token).await.assert(StatusCode::OK, "");
+    let session = app.post(&format!("/v1/databases/{id}/sessions"), &read_token, json!({ "role": "readonly" })).await;
+    session.assert(StatusCode::CREATED, "");
+    let write = json!({ "sql": "CREATE TABLE x (id int)", "read_only": false });
+    let r = c.query(&write_token, id, write.clone()).await;
+    r.assert(StatusCode::FORBIDDEN, "");
+    app.post(&format!("/v1/databases/{id}/sessions"), &write_token, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.post(&format!("/v1/databases/{id}/credentials/rotate"), &write_token, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM approvals").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(pending, 0, "no approvals for Workspace DB writes");
+    // A token revokes its own readonly login.
+    let session_id = uuid_at(&session.body, "/id");
+    app.delete(&format!("/v1/databases/{id}/sessions/{session_id}"), &read_token)
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    // Developers may read but not write; admins write.
+    c.query(&dev.auth, id, json!({ "sql": "SELECT 1" })).await.assert(StatusCode::OK, "");
+    c.query(&dev.auth, id, write.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    c.query(&c.owner.auth, id, json!({ "sql": "CREATE SCHEMA IF NOT EXISTS shared", "read_only": false }))
+        .await
+        .assert(StatusCode::OK, "");
+
+    // Access grants: admin+, validated, respec.
+    let path = format!("/v1/workspaces/{ws}/database/access/{project_id}");
+    let grants =
+        json!({ "grants": [{ "schema": "shared", "table": "customers", "privileges": ["select", "insert"] }] });
+    app.put(&path, &dev.auth, grants.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    app.put(&path, &write_token, grants.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    app.put(
+        &path,
+        &c.owner.auth,
+        json!({ "grants": [{ "schema": "auth", "table": "users", "privileges": ["select"] }] }),
+    )
+    .await
+    .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.put(&path, &c.owner.auth, json!({ "grants": [{ "table": "t", "privileges": ["truncate"] }] }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.put(&path, &c.owner.auth, grants).await.assert(StatusCode::OK, "");
+    let access = app.get(&format!("/v1/workspaces/{ws}/database/access"), &c.owner.auth).await;
+    let shop = access.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["project_id"] == project_id.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(shop["grants"][0]["table"], "customers");
+    let desired = c.db_node.desired(0, 0).await.body;
+    let projects = postgres_instances(&desired)[0]["spec"]["workspace"]["projects"].clone();
+    assert!(projects.as_array().unwrap().iter().any(|p| p["grants"][0]["privileges"] == json!(["insert", "select"])));
+    // Deleting the workspace needs the Workspace DB gone first.
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== approvals
+
+#[tokio::test]
+async fn approval_gated_retry_and_applied_approvals() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let ws = c.owner.workspace_id;
+    let (_, prod) = app.create_project(&c.owner.auth, ws, "shop").await;
+    let (_, token) = app.create_token(&c.owner.auth, ws, &["databases:read", "databases:write"], None).await;
+    let (_, other_token) = app.create_token(&c.owner.auth, ws, &["databases:read", "databases:write"], None).await;
+
+    // database.create through an approval: applied when approved.
+    let held = app.post_empty(&format!("/v1/environments/{prod}/database"), &token).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    let approval = uuid_at(&held.body, "/id");
+    let approved = app.post_empty(&format!("/v1/approvals/{approval}/approve"), &c.owner.auth).await;
+    approved.assert(StatusCode::OK, "");
+    let db = app.get(&format!("/v1/environments/{prod}/database"), &token).await;
+    db.assert(StatusCode::OK, "");
+    let id = uuid_at(&db.body, "/id");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.sync_routes().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+
+    // database.query: approval does not run anything; the retry does.
+    let write = json!({ "sql": "CREATE TABLE notes (id int)", "read_only": false });
+    let held = c.query(&token, id, write.clone()).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["resource"]["environment_kind"], "production");
+    assert_eq!(held.body["resource"]["database_id"], id.to_string());
+    let approval = uuid_at(&held.body, "/id");
+    let retry = |auth: Auth, body: Value, approval: String| {
+        let req = {
+            let mut req = common::build(http::Method::POST, &format!("/v1/databases/{id}/query"), &auth, Some(body));
+            req.headers_mut().insert("x-approval-id", approval.parse().unwrap());
+            req
+        };
+        app.send(req)
+    };
+    // Not approved yet.
+    retry(token.clone(), write.clone(), approval.to_string()).await.assert(StatusCode::CONFLICT, "approval_invalid");
+    app.post_empty(&format!("/v1/approvals/{approval}/approve"), &c.owner.auth).await.assert(StatusCode::OK, "");
+    let tables: Vec<Value> = c
+        .query(&c.owner.auth, id, json!({ "sql": "SELECT count(*)::int FROM pg_tables WHERE tablename = 'notes'" }))
+        .await
+        .body["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tables[0][0], 0, "approving runs nothing");
+    // Mismatch: other SQL, other requester, malformed id.
+    retry(token.clone(), json!({ "sql": "DROP TABLE x", "read_only": false }), approval.to_string())
+        .await
+        .assert(StatusCode::CONFLICT, "approval_invalid");
+    retry(other_token.clone(), write.clone(), approval.to_string())
+        .await
+        .assert(StatusCode::CONFLICT, "approval_invalid");
+    retry(token.clone(), write.clone(), "not-a-uuid".into()).await.assert(StatusCode::CONFLICT, "approval_invalid");
+    // The matching retry runs once.
+    let done = retry(token.clone(), write.clone(), approval.to_string()).await;
+    done.assert(StatusCode::OK, "");
+    assert_eq!(done.body["command_tag"], "CREATE TABLE");
+    retry(token.clone(), write.clone(), approval.to_string()).await.assert(StatusCode::CONFLICT, "approval_invalid");
+    let audited = c.audit_actions("database.query").await;
+    assert!(audited.iter().any(|e| e["metadata"]["approval_id"] == approval.to_string()));
+
+    // database.session: same; the approval also must match action and target.
+    let held =
+        app.post(&format!("/v1/databases/{id}/sessions"), &token, json!({ "role": "migration", "ttl_s": 600 })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    let session_approval = uuid_at(&held.body, "/id");
+    app.post_empty(&format!("/v1/approvals/{session_approval}/approve"), &c.owner.auth)
+        .await
+        .assert(StatusCode::OK, "");
+    // Used for a query: wrong action.
+    retry(token.clone(), write.clone(), session_approval.to_string())
+        .await
+        .assert(StatusCode::CONFLICT, "approval_invalid");
+    let mut req = common::build(
+        http::Method::POST,
+        &format!("/v1/databases/{id}/sessions"),
+        &token,
+        Some(json!({ "role": "migration", "ttl_s": 600 })),
+    );
+    req.headers_mut().insert("x-approval-id", session_approval.to_string().parse().unwrap());
+    let created = app.send(req).await;
+    created.assert(StatusCode::CREATED, "");
+    assert!(created.body["username"].as_str().unwrap().starts_with("s_"));
+    assert_eq!(created.body["password"].as_str().unwrap().len(), 43);
+
+    // Expired approvals (approved more than 1 h ago) are refused.
+    let held = c.query(&token, id, json!({ "sql": "SELECT 2", "read_only": false })).await;
+    let old = uuid_at(&held.body, "/id");
+    app.post_empty(&format!("/v1/approvals/{old}/approve"), &c.owner.auth).await.assert(StatusCode::OK, "");
+    sqlx::query("UPDATE approvals SET decided_at = now() - interval '61 minutes' WHERE id = $1")
+        .bind(old)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    retry(token.clone(), json!({ "sql": "SELECT 2", "read_only": false }), old.to_string())
+        .await
+        .assert(StatusCode::CONFLICT, "approval_invalid");
+
+    // Rotation through an approval is applied on approve (and audited with it).
+    let before = variable_value(app, prod, "DATABASE_URL").await;
+    let held = app.post(&format!("/v1/databases/{id}/credentials/rotate"), &token, json!({ "role": "app" })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "database.credentials_rotate");
+    let rotation = uuid_at(&held.body, "/id");
+    let mut approve =
+        common::build(http::Method::POST, &format!("/v1/approvals/{rotation}/approve"), &c.owner.auth, None);
+    approve.headers_mut().insert("x-change-reason", "rotate after leak".parse().unwrap());
+    app.send(approve).await.assert(StatusCode::OK, "");
+    let after = variable_value(app, prod, "DATABASE_URL").await;
+    assert_ne!(before, after);
+    let rotated = c.audit_actions("database.credentials_rotated").await;
+    assert_eq!(rotated[0]["metadata"]["approval_id"], rotation.to_string(), "{:?}", rotated[0]);
+    // The node gets the new verifier; the router the new key.
+    let desired = c.db_node.desired(0, 0).await.body;
+    c.router.update_verifiers(&postgres_instances(&desired)[0]["spec"]).await;
+    let (_, password) = url_credentials(&after);
+    let (_, rest) = c.router.pg.admin_url.split_once('@').unwrap();
+    let host = rest.split('/').next().unwrap();
+    let db_ref = db.body["ref"].as_str().unwrap();
+    let direct = format!("postgres://{}:{password}@{host}/{}", pg_role(db_ref, "app"), pg_database(db_ref));
+    PgConnection::connect(&direct).await.expect("rotated password logs in").close().await.ok();
+
+    // Restore through an approval is applied on approve.
+    c.pg_block.lock().unwrap()["backups"] = json!([
+        { "name": "base_000000010000000000000003", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }
+    ]);
+    c.converge(&c.db_node).await;
+    let held = app
+        .post(
+            &format!("/v1/databases/{id}/restore"),
+            &token,
+            json!({ "target": { "backup": "base_000000010000000000000003" }, "confirm_name": db_ref }),
+        )
+        .await;
+    held.assert(StatusCode::ACCEPTED, "");
+    let restore = uuid_at(&held.body, "/id");
+    app.post_empty(&format!("/v1/approvals/{restore}/approve"), &c.owner.auth).await.assert(StatusCode::OK, "");
+    assert_eq!(c.get_db(id).await["status"], "restoring");
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== restore and volumes
+
+#[tokio::test]
+async fn restore_is_make_before_break_and_volumes_are_collected() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let (_, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(&c.owner.auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let auth = &c.owner.auth;
+
+    // The catalogue comes from the agent's report.
+    c.pg_block.lock().unwrap()["backups"] = json!([
+        { "name": "base_A", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 },
+        { "name": "base_B", "started_at": "2026-12-02T00:00:00Z", "finished_at": "2026-12-02T00:04:00Z", "size_bytes": 2000 },
+    ]);
+    c.converge(&c.db_node).await;
+    let backups = app.get(&format!("/v1/databases/{id}/backups"), auth).await;
+    backups.assert(StatusCode::OK, "");
+    assert_eq!(backups.body["mode"], "daily");
+    assert_eq!(backups.body["data"].as_array().unwrap().len(), 2);
+    assert_eq!(backups.body["earliest_restore_at"], "2026-12-01T00:00:00Z");
+    assert_eq!(backups.body["latest_restore_at"], "2026-12-02T00:04:00Z");
+    assert_eq!(c.get_db(id).await["backup"]["last_backup_at"], "2026-12-02T00:04:00Z");
+
+    let restore_path = format!("/v1/databases/{id}/restore");
+    let restore = |body: Value| app.post(&restore_path, auth, body);
+    restore(json!({ "target": { "backup": "base_A" }, "confirm_name": "wrong" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    restore(json!({ "target": { "backup": "base_Z" }, "confirm_name": db_ref }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+    // Daily databases restore to a backup, not a time.
+    restore(json!({ "target": { "time": "2026-12-01T12:00:00Z" }, "confirm_name": db_ref }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+    restore(json!({ "target": { "time": "yesterday" }, "confirm_name": db_ref }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = restore(json!({ "target": { "backup": "base_A" }, "confirm_name": db_ref })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "restoring");
+    restore(json!({ "target": { "backup": "base_B" }, "confirm_name": db_ref }))
+        .await
+        .assert(StatusCode::CONFLICT, "database_busy");
+    app.post(&format!("/v1/admin/databases/{id}/move"), auth, json!({}))
+        .await
+        .assert(StatusCode::CONFLICT, "database_busy");
+
+    // A new instance restores next to the serving one; routes stay on the old one.
+    let old_instance = uuid_at(&c.admin_db(id).await, "/instance_id");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let pg = postgres_instances(&desired);
+    assert_eq!(pg.len(), 2, "{desired}");
+    let new = pg.iter().find(|i| i["id"] != old_instance.to_string()).unwrap().clone();
+    let new_id = uuid_at(&new, "/id");
+    assert_eq!(
+        new["spec"]["init"],
+        json!({ "mode": "restore", "from_prefix": format!("databases/{id}/"), "target": { "backup": "base_A" } })
+    );
+    assert_ne!(
+        new["spec"]["volume"]["id"],
+        pg.iter().find(|i| i["id"] == old_instance.to_string()).unwrap()["spec"]["volume"]["id"]
+    );
+    c.report_one(&c.db_node, new_id, "starting").await;
+    c.pass().await;
+    let snapshot = c.sync_routes().await;
+    assert_eq!(route(&snapshot, &db_ref)["upstream"]["instance_id"], old_instance.to_string());
+    assert_eq!(c.get_db(id).await["status"], "restoring");
+
+    // Running: switch, then the old instance goes; its volume is kept 24 h.
+    c.report_one(&c.db_node, new_id, "running").await;
+    c.pass().await;
+    let db_now = c.get_db(id).await;
+    assert_eq!(db_now["status"], "ready", "{db_now}");
+    let snapshot = c.sync_routes().await;
+    assert_eq!(route(&snapshot, &db_ref)["upstream"]["instance_id"], new_id.to_string());
+    let desired = c.db_node.desired(0, 0).await.body;
+    assert_eq!(postgres_instances(&desired).len(), 1);
+    assert!(c.audit_actions("database.restored").await.len() == 1);
+    // Same ref, roles and passwords: the console still works.
+    c.query(auth, id, json!({ "sql": "SELECT 1" })).await.assert(StatusCode::OK, "");
+
+    // A failed restore keeps the serving instance and reports restore_failed.
+    let r = restore(json!({ "target": { "backup": "base_B" }, "confirm_name": db_ref })).await;
+    r.assert(StatusCode::OK, "");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let failing = postgres_instances(&desired).into_iter().find(|i| i["id"] != new_id.to_string()).unwrap();
+    c.report_one(&c.db_node, uuid_at(&failing, "/id"), "failed").await;
+    c.pass().await;
+    let after = c.get_db(id).await;
+    assert_eq!(after["status"], "failed");
+    assert_eq!(after["status_message"], "restore_failed");
+    assert_eq!(uuid_at(&c.admin_db(id).await, "/instance_id"), new_id);
+    assert_eq!(postgres_instances(&c.db_node.desired(0, 0).await.body).len(), 1);
+
+    // Released volumes: deleted with volume.delete after 24 h.
+    let released: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM volumes WHERE status = 'released' AND delete_after > now() + interval '23 hours'",
+    )
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(released, 2);
+    c.pass().await;
+    assert!(
+        c.db_node.desired(0, 0).await.body["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["kind"] != "volume.delete")
+    );
+    sqlx::query("UPDATE volumes SET delete_after = now() - interval '1 minute' WHERE status = 'released'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let deletes: Vec<Value> =
+        desired["operations"].as_array().unwrap().iter().filter(|o| o["kind"] == "volume.delete").cloned().collect();
+    assert_eq!(deletes.len(), 2, "{desired}");
+    let results: Vec<Value> = deletes
+        .iter()
+        .enumerate()
+        .map(|(i, o)| json!({ "id": o["id"], "state": if i == 0 { "succeeded" } else { "failed" }, "message": "busy" }))
+        .collect();
+    c.db_node.report(desired["generation"].as_i64().unwrap(), json!([]), Value::Array(results)).await.assert(200, "");
+    c.pass().await;
+    // Deleted → gone; failed → released again, retried an hour later.
+    let states: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT status, delete_after > now() + interval '50 minutes' FROM volumes WHERE status <> 'attached'",
+    )
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(states, [("released".to_owned(), true)]);
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== move, drain, node down, tier
+
+#[tokio::test]
+async fn move_drain_node_down_force_and_tier_change() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (p1, prod1) = app.create_project(auth, ws, "one").await;
+    let staging1 = app.create_environment(auth, p1, "staging").await;
+    let db1 = c.ready_db(auth, prod1).await;
+    let db2 = c.ready_db(auth, staging1).await;
+    let (id1, id2) = (uuid_at(&db1, "/id"), uuid_at(&db2, "/id"));
+    let ref1 = db1["ref"].as_str().unwrap().to_owned();
+    let node1 = c.db_node.node_id.unwrap();
+
+    // Operator move to a named node: stop cleanly, restore latest there.
+    let second = c.node("db-free", "db-2").await;
+    let node2 = second.node_id.unwrap();
+    app.post(&format!("/v1/admin/databases/{id1}/move"), auth, json!({ "node_id": node1 }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.post(&format!("/v1/admin/databases/{id1}/move"), auth, json!({ "node_id": node2 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "moving");
+    assert_eq!(c.get_db(id1).await["status"], "moving");
+    let old = uuid_at(&c.admin_db(id1).await, "/instance_id");
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let stopping = postgres_instances(&desired).into_iter().find(|i| i["id"] == old.to_string()).unwrap();
+    assert_eq!(stopping["desired_state"], "stopped");
+    assert!(postgres_instances(&second.desired(0, 0).await.body).is_empty(), "nothing placed before the stop");
+    c.converge(&c.db_node).await; // reports stopped
+    c.pass().await;
+    let target = postgres_instances(&second.desired(0, 0).await.body);
+    assert_eq!(target.len(), 1);
+    assert_eq!(target[0]["spec"]["init"]["target"], "latest");
+    c.converge(&second).await;
+    c.pass().await;
+    let moved = c.admin_db(id1).await;
+    assert_eq!(moved["status"], "ready", "{moved}");
+    assert_eq!(moved["node_id"], node2.to_string());
+    assert!(postgres_instances(&c.db_node.desired(0, 0).await.body).iter().all(|i| i["spec"]["ref"] != ref1.as_str()));
+    let snapshot = c.sync_routes().await;
+    assert_eq!(route(&snapshot, &ref1)["upstream"]["node_id"], node2.to_string());
+
+    // Drain node 2 → db1 back to node 1 (one at a time; only one there).
+    // Draining node 1 later moves db2 → node 2.
+    app.post_empty(&format!("/v1/admin/nodes/{node1}/drain"), auth).await.ok();
+    c.pass().await; // starts the move and asks for a clean stop at once
+    let draining = c.admin_db(id2).await;
+    assert_eq!(draining["status"], "moving", "{draining}");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&second).await;
+    c.pass().await;
+    let after = c.admin_db(id2).await;
+    assert_eq!(after["status"], "ready", "{after}");
+    assert_eq!(after["node_id"], node2.to_string());
+    assert!(c.audit_actions("database.moved").await.iter().any(|e| e["metadata"]["reason"] == "drain"));
+
+    // Node down: databases on it fail with node_down (not moved automatically).
+    let r = sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(node2)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(r.rows_affected(), 1);
+    health::run_once(&app.state).await.unwrap();
+    c.pass().await;
+    for id in [id1, id2] {
+        let db = c.get_db(id).await;
+        assert_eq!(db["status"], "failed", "{db}");
+        assert_eq!(db["status_message"], "node_down");
+    }
+    let snapshot = c.sync_routes().await;
+    assert_eq!(route(&snapshot, &ref1)["status"], "failed");
+    // A non-forced move needs the source.
+    // Force move restores latest elsewhere (node 1 is draining → a new node).
+    let third = c.node("db-free", "db-3").await;
+    let r = app.post(&format!("/v1/admin/databases/{id1}/move"), auth, json!({ "force": true })).await;
+    r.assert(StatusCode::OK, "");
+    c.pass().await;
+    let placed = postgres_instances(&third.desired(0, 0).await.body);
+    assert_eq!(placed.len(), 1, "force move places at once");
+    c.converge(&third).await;
+    c.pass().await;
+    let forced = c.admin_db(id1).await;
+    assert_eq!(forced["status"], "ready", "{forced}");
+    assert_eq!(forced["node_id"], third.node_id.unwrap().to_string());
+
+    // Node 2 comes back: db2 recovers by itself.
+    c.converge(&second).await;
+    c.pass().await;
+    assert_eq!(c.get_db(id2).await["status"], "ready");
+
+    // Tier change → move to the db-paid pool, with paid settings.
+    let paid = c.node("db-paid", "paid-1").await;
+    let r = app.patch(&format!("/v1/admin/databases/{id2}"), auth, json!({ "tier": "paid" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["tier"], "paid");
+    assert_eq!(r.body["status"], "moving");
+    c.pass().await;
+    c.converge(&second).await;
+    c.pass().await;
+    let target = postgres_instances(&paid.desired(0, 0).await.body);
+    assert_eq!(target.len(), 1);
+    assert_eq!(target[0]["spec"]["backup"]["mode"], "pitr");
+    assert_eq!(target[0]["spec"]["settings"]["max_connections"], 60);
+    assert_eq!(target[0]["spec"]["sleep_after_s"], Value::Null);
+    c.converge(&paid).await;
+    c.pass().await;
+    let upgraded = c.admin_db(id2).await;
+    assert_eq!(upgraded["status"], "ready");
+    assert_eq!(upgraded["node_id"], paid.node_id.unwrap().to_string());
+    assert_eq!(upgraded["backup"]["mode"], "pitr");
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== delete
+
+#[tokio::test]
+async fn delete_releases_the_volume_and_prunes_backups_after_retention() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project_id, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    c.s3.put(&format!("databases/{id}/basebackups_005/base_A/part_001.tar.br"));
+    c.s3.put(&format!("databases/{id}/wal_005/000000010000000000000001.br"));
+    c.s3.put("databases/someone-else/keep.br");
+
+    // Live databases block deleting their owner.
+    app.delete_json(&format!("/v1/projects/{project_id}"), auth, json!({ "confirm_name": "shop" }))
+        .await
+        .assert(StatusCode::CONFLICT, "");
+
+    app.delete_json(&format!("/v1/databases/{id}"), auth, json!({ "confirm_name": db_ref }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    app.get(&format!("/v1/databases/{id}"), auth).await.assert(StatusCode::NOT_FOUND, "");
+    app.get(&format!("/v1/environments/{prod}/database"), auth).await.assert(StatusCode::NOT_FOUND, "");
+    let vars = app.get(&format!("/v1/environments/{prod}/variables"), auth).await;
+    assert!(vars.body["data"].as_array().unwrap().iter().all(|v| v["managed"] != true), "{}", vars.text);
+    assert!(postgres_instances(&c.db_node.desired(0, 0).await.body).is_empty());
+    let snapshot = c.sync_routes().await;
+    assert!(route(&snapshot, &db_ref).is_null());
+    // A new database may be created in the environment right away.
+    let again = c.create_db(auth, prod).await;
+    assert_ne!(again["ref"], db_ref.as_str());
+
+    // Backups are kept for the retention period, then pruned with the rows.
+    oxarium_backend::db::maintenance(&app.state).await;
+    assert_eq!(c.s3.keys().len(), 3);
+    sqlx::query("UPDATE databases SET purge_after = now() - interval '1 minute' WHERE id = $1")
+        .bind(id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::db::maintenance(&app.state).await;
+    assert_eq!(c.s3.keys(), ["databases/someone-else/keep.br"]);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM databases WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let purged = c.admin_audit("database.purged").await;
+    assert_eq!(purged[0]["metadata"]["objects_deleted"], 2, "{:?}", purged[0]);
+    assert!(c.s3.requests.lock().unwrap().iter().any(|r| r.starts_with("POST")));
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== sessions and routes
+
+#[tokio::test]
+async fn temporary_logins_follow_routes_and_long_poll_wakes_fast() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+
+    app.post(&format!("/v1/databases/{id}/sessions"), auth, json!({ "role": "readonly", "ttl_s": 59 }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.post(&format!("/v1/databases/{id}/sessions"), auth, json!({ "role": "owner" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // A long-poll at the current generation wakes when a login is created.
+    let current = c.sim.routes(0, 0).await.body["generation"].as_i64().unwrap();
+    let idle = c.sim.routes(current, 1).await;
+    assert_eq!(idle.status, 204, "{}", idle.text);
+    let ((polled, woke_at), (created, committed_at)) = tokio::join!(
+        async {
+            let r = c.sim.routes(current, 30).await;
+            (r, Instant::now())
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let r = app
+                .post(&format!("/v1/databases/{id}/sessions"), auth, json!({ "role": "readonly", "ttl_s": 600 }))
+                .await;
+            (r, Instant::now())
+        }
+    );
+    created.assert(StatusCode::CREATED, "");
+    polled.assert(200, "");
+    let latency = woke_at.saturating_duration_since(committed_at);
+    assert!(latency < Duration::from_secs(1), "woke {latency:?} after the commit");
+    assert!(polled.body["generation"].as_i64().unwrap() > current);
+    let login = created.body["username"].as_str().unwrap().split('.').next().unwrap().to_owned();
+    assert!(login.starts_with("s_") && login.len() == 10, "{login}");
+    let logins = route(&polled.body, &db_ref)["logins"].clone();
+    let entry = logins.as_array().unwrap().iter().find(|l| l["user"] == login.as_str()).unwrap().clone();
+    assert_eq!(entry["role"], "readonly");
+    assert_eq!(entry["mode"], "session");
+    assert_eq!(entry["scram"]["iterations"], 4096);
+    assert!(entry["expires_at"].is_string());
+    let sessions = app.get(&format!("/v1/databases/{id}/sessions"), auth).await;
+    assert_eq!(sessions.body["data"].as_array().unwrap().len(), 1);
+    assert!(sessions.body["data"][0].get("password").is_none());
+
+    // Revoke removes it from the routes.
+    let session_id = uuid_at(&created.body, "/id");
+    app.delete(&format!("/v1/databases/{id}/sessions/{session_id}"), auth).await.assert(StatusCode::NO_CONTENT, "");
+    app.delete(&format!("/v1/databases/{id}/sessions/{session_id}"), auth).await.assert(StatusCode::NOT_FOUND, "");
+    let snapshot = c.sync_routes().await;
+    assert_eq!(temporary(&snapshot, &db_ref).len(), 0);
+
+    // Expiry: the maintenance job drops it and bumps the generation.
+    let created = app.post(&format!("/v1/databases/{id}/sessions"), auth, json!({ "role": "app", "ttl_s": 60 })).await;
+    created.assert(StatusCode::CREATED, "");
+    let before = c.sync_routes().await;
+    let app_login = temporary(&before, &db_ref);
+    assert_eq!(app_login.len(), 1);
+    assert_eq!(app_login[0]["mode"], "session");
+    assert_eq!(app_login[0]["role"], "app");
+    sqlx::query("UPDATE database_sessions SET expires_at = now() - interval '1 second'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::db::maintenance(&app.state).await;
+    let after = c.sync_routes().await;
+    assert!(after["generation"].as_i64().unwrap() > before["generation"].as_i64().unwrap());
+    assert_eq!(temporary(&after, &db_ref).len(), 0);
+    // The roles' own logins stay (app in transaction mode).
+    let own = route(&after, &db_ref)["logins"].as_array().unwrap().clone();
+    assert_eq!(own.iter().find(|l| l["user"] == "app").unwrap()["mode"], "transaction");
+    assert!(app.get(&format!("/v1/databases/{id}/sessions"), auth).await.body["data"].as_array().unwrap().is_empty());
+
+    // Rotation reaches the routes as a new ClientKey.
+    let key_before = route(&after, &db_ref)["roles"]["migration"]["client_key"].clone();
+    app.post(&format!("/v1/databases/{id}/credentials/rotate"), auth, json!({ "role": "migration" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    let rotated = c.sync_routes().await;
+    assert_ne!(route(&rotated, &db_ref)["roles"]["migration"]["client_key"], key_before);
+    // The routes never carry passwords or verifiers' secrets beyond the keys.
+    assert!(!rotated.to_string().contains("password"));
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== service certificates
+
+#[tokio::test]
+async fn service_certificate_signing_and_endpoint_rules() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let router_instance = c.sim.instance_id;
+    let key = new_key();
+    let body = json!({ "csr_pem": csr_pem(&key) });
+    let path = format!("/agent/v1/instances/{router_instance}/certificate");
+
+    // Another node may not get a certificate for this instance.
+    c.db_node.call("POST", &path, Some(&body)).await.assert(403, "");
+    // An unknown instance.
+    c.edge
+        .call("POST", &format!("/agent/v1/instances/{}/certificate", Uuid::now_v7()), Some(&body))
+        .await
+        .assert(403, "");
+    // A workload without an identity.
+    let r = app
+        .post(
+            "/v1/admin/workloads",
+            &c.owner.auth,
+            json!({ "name": "plain", "pool": "edge", "replicas": 1,
+                    "spec": { "image": "registry.example/plain:1", "resources": { "cpu_millis": 10, "memory_bytes": 16 << 20 } } }),
+        )
+        .await;
+    r.assert(StatusCode::CREATED, "");
+    schedule(app).await;
+    let desired = c.edge.desired(0, 0).await.body;
+    let plain =
+        desired["instances"].as_array().unwrap().iter().find(|i| i["spec"]["identity"].is_null()).unwrap().clone();
+    c.edge
+        .call("POST", &format!("/agent/v1/instances/{}/certificate", plain["id"].as_str().unwrap()), Some(&body))
+        .await
+        .assert(403, "");
+    // No certificate at all.
+    let mut anonymous = app.agent(&c.fleet);
+    anonymous.drop_certificate();
+    let r = anonymous.try_call("POST", &path, Some(&body)).await;
+    assert!(r.is_err() || r.as_ref().unwrap().status == 401, "{r:?}");
+
+    // Node certificates do not reach router endpoints.
+    c.edge.call("GET", "/agent/v1/router/routes?since=0&wait=0", None).await.assert(403, "");
+    c.edge
+        .call("POST", "/agent/v1/router/report", Some(&json!({ "router_version": "x", "databases": [] })))
+        .await
+        .assert(403, "");
+    // Router certificates do not reach node endpoints.
+    c.sim.call("GET", "/agent/v1/desired?since=0&wait=0", None).await.assert(403, "");
+    c.sim.call("POST", "/agent/v1/report", Some(&SimAgent::report_body(0, json!([]), json!([])))).await.assert(403, "");
+    c.sim.call("POST", &path, Some(&body)).await.assert(403, "");
+    // A service certificate of an identity other than db-router: none exist
+    // in this cluster; once the router instance is gone, its certificate stops working.
+    c.sim.routes(0, 0).await.assert(200, "");
+    sqlx::query("DELETE FROM instances WHERE id = $1").bind(router_instance).execute(&app.owner_db).await.unwrap();
+    c.sim.routes(0, 0).await.assert(403, "");
+    // Malformed reports are rejected.
+    let r = c.sim.call("POST", "/agent/v1/router/report", Some(&json!({ "databases": "x" }))).await;
+    assert!(r.status == 403 || r.status == 422, "{}", r.text);
+}
+
+// ====================================================================== tunnel
+
+#[tokio::test]
+async fn tunnel_relays_bytes_with_origin_and_limits() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let (_, token) = app.create_token(auth, c.owner.workspace_id, &["databases:read"], None).await;
+    let Auth::Bearer(bearer) = token.clone() else { unreachable!() };
+    let Auth::Cookie(cookie) = auth.clone() else { unreachable!() };
+
+    // A real listener: WebSocket upgrades need a connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(oxarium_backend::server::serve(listener, app.router.clone(), std::future::pending()));
+    let url = format!("ws://{addr}/v1/databases/{id}/tunnel");
+    let request = |auth: Option<(&'static str, &str)>, protocol: Option<&str>| {
+        let mut req = url.as_str().into_client_request().unwrap();
+        if let Some((name, value)) = auth {
+            req.headers_mut().insert(name, value.parse().unwrap());
+        }
+        if let Some(p) = protocol {
+            req.headers_mut().insert("sec-websocket-protocol", p.parse().unwrap());
+        }
+        req
+    };
+    let bearer_header = format!("Bearer {bearer}");
+    let status_of = |err: tokio_tungstenite::tungstenite::Error| match err {
+        tokio_tungstenite::tungstenite::Error::Http(r) => r.status().as_u16(),
+        other => panic!("{other:?}"),
+    };
+
+    // Happy path: bytes go to the router in relay mode and come back.
+    let (mut ws, response) =
+        tokio_tungstenite::connect_async(request(Some(("authorization", &bearer_header)), Some("oxarium-tunnel.v1")))
+            .await
+            .unwrap();
+    assert_eq!(response.headers()["sec-websocket-protocol"], "oxarium-tunnel.v1");
+    ws.send(Message::Binary(vec![1u8, 2, 3, 4].into())).await.unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(echoed.into_data().to_vec(), vec![1u8, 2, 3, 4]);
+    let big = vec![7u8; 1 << 20];
+    ws.send(Message::Binary(big.clone().into())).await.unwrap();
+    let mut got = 0;
+    while got < big.len() {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        got += msg.into_data().len();
+    }
+    assert_eq!(c.router.preambles().last().unwrap(), &json!({ "mode": "relay", "ref": db_ref }));
+    // Text frames are refused with 1008.
+    ws.send(Message::Text("hello".into())).await.unwrap();
+    let mut close = None;
+    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+        if let Ok(Message::Close(frame)) = msg {
+            close = frame;
+            break;
+        }
+    }
+    assert_eq!(u16::from(close.expect("close frame").code), 1008);
+    drop(ws);
+
+    // Without the subprotocol.
+    let err =
+        tokio_tungstenite::connect_async(request(Some(("authorization", &bearer_header)), None)).await.unwrap_err();
+    assert_eq!(status_of(err), 422);
+    // Cookie sessions need an allowed Origin.
+    let cookie_header = format!("sid={cookie}");
+    let mut req = request(Some(("cookie", &cookie_header)), Some("oxarium-tunnel.v1"));
+    req.headers_mut().insert("origin", "https://evil.example".parse().unwrap());
+    assert_eq!(status_of(tokio_tungstenite::connect_async(req).await.unwrap_err()), 403);
+    let mut req = request(Some(("cookie", &cookie_header)), Some("oxarium-tunnel.v1"));
+    req.headers_mut().insert("origin", common::ORIGIN_OK.parse().unwrap());
+    let (cookie_ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    drop(cookie_ws);
+    // No credentials.
+    assert_eq!(
+        status_of(tokio_tungstenite::connect_async(request(None, Some("oxarium-tunnel.v1"))).await.unwrap_err()),
+        401
+    );
+
+    // At most 4 at once per actor.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let (ws, _) = tokio_tungstenite::connect_async(request(
+            Some(("authorization", &bearer_header)),
+            Some("oxarium-tunnel.v1"),
+        ))
+        .await
+        .unwrap();
+        open.push(ws);
+    }
+    let err =
+        tokio_tungstenite::connect_async(request(Some(("authorization", &bearer_header)), Some("oxarium-tunnel.v1")))
+            .await
+            .unwrap_err();
+    assert_eq!(status_of(err), 429);
+    for mut ws in open.drain(..) {
+        ws.close(None).await.ok();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (ws, _) =
+        tokio_tungstenite::connect_async(request(Some(("authorization", &bearer_header)), Some("oxarium-tunnel.v1")))
+            .await
+            .unwrap();
+    drop(ws);
+
+    // Audited on open and close, with byte counts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let opened = c.audit_actions("database.tunnel_opened").await;
+    assert!(opened.len() >= 6, "{}", opened.len());
+    let closed = c.audit_actions("database.tunnel_closed").await;
+    let first = closed.iter().find(|e| e["metadata"]["bytes_in"].as_u64().unwrap_or(0) > (1 << 20)).unwrap();
+    assert_eq!(first["metadata"]["close_code"], 1008);
+    assert!(first["metadata"]["bytes_out"].as_u64().unwrap() >= (1 << 20) + 4);
+    c.drop_test_databases().await;
+}
+
+// ====================================================================== system migrations
+
+#[tokio::test]
+async fn system_migrations_are_queued_in_order_and_their_sql_runs() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let ops: Vec<Value> = desired["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["kind"] == "postgres.system_migration")
+        .cloned()
+        .collect();
+    assert_eq!(ops.len(), 1, "{desired}");
+    assert_eq!(ops[0]["params"]["name"], "0001_platform");
+    // Not queued twice while pending.
+    c.pass().await;
+    assert_eq!(
+        c.db_node.desired(0, 0).await.body["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["kind"] == "postgres.system_migration")
+            .count(),
+        1
+    );
+
+    // The SQL runs as written (superuser, one transaction), with this
+    // cluster's role names standing in for the per-database ones.
+    let rename = |sql: &str| {
+        sql.replace("oxarium_admin", &format!("oxr_{db_ref}_admin"))
+            .replace("oxarium_system", &format!("oxr_{db_ref}_system"))
+            .replace(" TO migration", &format!(" TO {}", pg_role(&db_ref, "migration")))
+            .replace("AUTHORIZATION migration", &format!("AUTHORIZATION {}", pg_role(&db_ref, "migration")))
+    };
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    for migration in oxarium_backend::db::migrations::MIGRATIONS {
+        let sql = format!("BEGIN;\n{}\nCOMMIT;", rename(migration.sql));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+            .execute(&mut admin)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", migration.name));
+        // Idempotent.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await.unwrap();
+    }
+    let owner: String =
+        sqlx::query_scalar("SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = '_platform'")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(owner, format!("oxr_{db_ref}_admin"));
+    admin.close().await.ok();
+    // The migration role may record app migrations in _platform.migrations.
+    let r = c
+        .query(
+            auth,
+            id,
+            json!({ "sql": "INSERT INTO _platform.migrations (name) VALUES ('app_0001')", "read_only": false }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    // Locked schemas are flagged in the schema view.
+    let schema = app.get(&format!("/v1/databases/{id}/schema"), auth).await;
+    let platform =
+        schema.body["schemas"].as_array().unwrap().iter().find(|s| s["name"] == "_platform").unwrap().clone();
+    assert_eq!(platform["locked"], true);
+
+    // Success is recorded; the next pass queues nothing more for a project DB.
+    c.db_node
+        .report(
+            desired["generation"].as_i64().unwrap(),
+            json!([]),
+            json!([{ "id": ops[0]["id"], "state": "succeeded" }]),
+        )
+        .await
+        .assert(200, "");
+    c.pass().await;
+    let applied: Vec<String> = sqlx::query_scalar("SELECT name FROM database_system_migrations WHERE database_id = $1")
+        .bind(id)
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(applied, ["0001_platform"]);
+    c.pass().await;
+    let pending = c.db_node.desired(0, 0).await.body["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["kind"] == "postgres.system_migration")
+        .count();
+    assert_eq!(pending, 0);
+    for name in ["admin", "system"] {
+        let mut conn = PgConnection::connect(&c.router.pg.admin_url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pg_database(&db_ref))))
+            .execute(&mut conn)
+            .await
+            .ok();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS oxr_{db_ref}_{name}")))
+            .execute(&mut conn)
+            .await
+            .ok();
+    }
+    c.drop_test_databases().await;
+}

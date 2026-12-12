@@ -13,14 +13,16 @@ use sqlx::Connection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::crypto::{ct_eq_secret, parse_join_token, sha256};
+use crate::crypto::{Aad, ct_eq_secret, parse_join_token, sha256};
+use crate::db::spec;
 use crate::domain::{Actor, NodeHealth, NodeStatus};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::model::{
-    Capacity, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer, RenewRequest, RenewResponse, Report,
-    ReportResponse,
+    Capacity, DesiredInstance, DesiredNode, DesiredState, JoinRequest, JoinResponse, Network, Peer, PostgresReport,
+    RenewRequest, RenewResponse, Report, ReportResponse, ServiceCertResponse, VolumeReport,
 };
-use crate::fleet::pki::{NodeCsr, NodeIdentity};
+use crate::fleet::pki;
+use crate::fleet::pki::{NodeCsr, NodeIdentity, PeerIdentity};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::state::AppState;
@@ -40,6 +42,10 @@ const MAX_REPORTED_INSTANCES: usize = 1000;
 const MAX_REPORTED_OPERATIONS: usize = 1000;
 const MESSAGE_MAX: usize = 1024;
 const RESULT_MAX_BYTES: usize = 16 * 1024;
+const MAX_REPORTED_VOLUMES: usize = 1000;
+/// `retain_full` + 2 per the protocol; generous for older agents.
+const MAX_REPORTED_BACKUPS: usize = 64;
+const BACKUP_NAME_MAX: usize = 128;
 const LABELS_MAX: usize = 16;
 
 /// Per-connection facts from the TLS layer, attached to every request.
@@ -47,13 +53,18 @@ const LABELS_MAX: usize = 16;
 pub struct AgentConn {
     pub peer: SocketAddr,
     /// Present when the client sent a certificate that chains to the fleet CA.
-    pub identity: Option<NodeIdentity>,
+    pub identity: Option<PeerIdentity>,
 }
 
-/// mTLS → node id: certificate present and unexpired (`401`), node known
-/// and not removed (`403 node_revoked`, cached ≤ 5 s).
+/// mTLS → node id: a node certificate (service certificates: `403`),
+/// present and unexpired (`401`), node known and not removed (`403
+/// node_revoked`, cached ≤ 5 s).
 pub async fn authenticate(state: &AppState, conn: &AgentConn, grace: time::Duration) -> AppResult<Uuid> {
-    let identity = conn.identity.ok_or_else(AppError::client_certificate_required)?;
+    let identity: NodeIdentity = match conn.identity {
+        None => return Err(AppError::client_certificate_required()),
+        Some(PeerIdentity::Service(_)) => return Err(AppError::forbidden()),
+        Some(PeerIdentity::Node(node)) => node,
+    };
     let now = OffsetDateTime::now_utc();
     if identity.not_after < now && now - identity.not_after > grace {
         return Err(AppError::certificate_expired());
@@ -309,6 +320,64 @@ pub async fn renew(state: &AppState, node_id: Uuid, req: RenewRequest) -> AppRes
     Ok(RenewResponse { certificate_pem: issued.certificate_pem, renew_after: issued.renew_after })
 }
 
+/// `POST /agent/v1/instances/{id}/certificate`: a service certificate for
+/// an instance on the calling node whose spec has an identity (else `403`).
+pub async fn instance_certificate(
+    state: &AppState,
+    node_id: Uuid,
+    instance_id: Uuid,
+    req: RenewRequest,
+) -> AppResult<ServiceCertResponse> {
+    state.fleet.renew_limiter.check(&node_id)?;
+    let csr = match req.csr_pem.as_deref() {
+        None | Some("") => return Err(AppError::field("csr_pem", "required")),
+        Some(pem) => NodeCsr::parse(pem).map_err(|code| AppError::field("csr_pem", code))?,
+    };
+    let Some((owner, identity, _)) = repo::databases::instance_identity(&state.db, instance_id).await? else {
+        return Err(AppError::forbidden());
+    };
+    let identity = identity.as_deref().and_then(|i| pki::SERVICE_IDENTITIES.iter().copied().find(|k| *k == i));
+    let (true, Some(identity)) = (owner == node_id, identity) else {
+        return Err(AppError::forbidden());
+    };
+    let issued = state
+        .fleet
+        .ca
+        .issue_service_cert(&csr, identity, instance_id, OffsetDateTime::now_utc())
+        .map_err(|e| AppError::internal(format_args!("{e}")))?;
+    tracing::info!(node_id = %node_id, instance_id = %instance_id, identity, "service certificate issued");
+    Ok(ServiceCertResponse {
+        certificate_pem: issued.certificate_pem,
+        ca_pem: state.fleet.ca.cert_pem.clone(),
+        renew_after: issued.renew_after,
+    })
+}
+
+/// A `db-router` service certificate → its instance id: unexpired (`401`),
+/// the instance exists, belongs to a `db-router` system workload and its
+/// node is not removed (`403`). Node certificates get `403`.
+pub async fn authenticate_router(state: &AppState, conn: &AgentConn) -> AppResult<(Uuid, Uuid)> {
+    let service = match conn.identity {
+        None => return Err(AppError::client_certificate_required()),
+        Some(PeerIdentity::Node(_)) => return Err(AppError::forbidden()),
+        Some(PeerIdentity::Service(service)) => service,
+    };
+    if service.not_after < OffsetDateTime::now_utc() {
+        return Err(AppError::certificate_expired());
+    }
+    if service.identity != "db-router" {
+        return Err(AppError::forbidden());
+    }
+    match repo::databases::instance_identity(&state.db, service.instance_id).await? {
+        Some((node_id, Some(identity), status))
+            if identity == "db-router" && status != NodeStatus::Removed.as_str() =>
+        {
+            Ok((service.instance_id, node_id))
+        }
+        _ => Err(AppError::forbidden()),
+    }
+}
+
 // ------------------------------------------------------------------ desired state
 
 /// The WireGuard peer list for one version of the peer set, serialized once
@@ -420,10 +489,14 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         if node.status == NodeStatus::Removed {
             return Ok(None);
         }
-        let instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
+        let mut instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
         let operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
+        let db_ids: Vec<Uuid> =
+            instances.iter().filter(|i| i.kind == "postgres").filter_map(|i| spec::database_id(&i.spec)).collect();
+        let keys = if db_ids.is_empty() { Vec::new() } else { repo::databases::backup_keys(&mut *tx, &db_ids).await? };
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
+        inject_backup_secrets(state, &mut instances, &keys)?;
 
         let ipam = state.fleet.ipam;
         desired = DesiredState {
@@ -442,6 +515,24 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
     }
     // Serialized after the connection went back to the pool.
     serialize_desired(&desired, &peer_set, node_id).map(Some)
+}
+
+/// Postgres specs are stored without the backup secrets: the storage
+/// secret comes from the configuration, the encryption key from the
+/// database row (sealed).
+fn inject_backup_secrets(
+    state: &AppState,
+    instances: &mut [DesiredInstance],
+    keys: &[(Uuid, String, Vec<u8>)],
+) -> AppResult<()> {
+    let Some(storage) = state.config.databases.backup.as_ref() else { return Ok(()) };
+    for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
+        let Some(database_id) = spec::database_id(&inst.spec) else { continue };
+        let Some((_, key_id, blob)) = keys.iter().find(|(id, _, _)| *id == database_id) else { continue };
+        let key = state.keyring.open(key_id, blob, Aad::DbBackupKey { database_id })?;
+        spec::inject_secrets(&mut inst.spec, &storage.secret_access_key, &key);
+    }
+    Ok(())
 }
 
 pub enum Desired {
@@ -487,6 +578,8 @@ pub async fn desired(state: &AppState, node_id: Uuid, since: i64, wait: Duration
         }
     }
     drop(rx);
+    // Waiting here also coalesces bursts: the snapshot reads the latest state.
+    let _permit = state.fleet.snapshots.acquire().await.map_err(AppError::internal)?;
     match snapshot(state, node_id).await? {
         Some(bytes) => Ok(Desired::State(bytes)),
         None => {
@@ -502,7 +595,7 @@ fn clip(text: Option<String>) -> Option<String> {
     text.map(|t| if t.chars().count() > MESSAGE_MAX { t.chars().take(MESSAGE_MAX).collect() } else { t })
 }
 
-pub async fn report(state: &AppState, node_id: Uuid, report: Report) -> AppResult<ReportResponse> {
+pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppResult<ReportResponse> {
     state.fleet.report_limiter.check(&node_id)?;
     let mut v = Validator::new();
     if report.instances.len() > MAX_REPORTED_INSTANCES {
@@ -516,6 +609,25 @@ pub async fn report(state: &AppState, node_id: Uuid, report: Report) -> AppResul
     }
     if !report.usage.load1.is_finite() {
         v.error("usage.load1", "invalid_format");
+    }
+    if report.volumes.len() > MAX_REPORTED_VOLUMES {
+        v.error("volumes", "too_many");
+    }
+    // Postgres blocks: parsed for what the control plane reads, kept as JSON.
+    let mut postgres: Vec<(Uuid, Value, PostgresReport)> = Vec::new();
+    for (i, inst) in report.instances.iter_mut().enumerate() {
+        let Some(block) = inst.postgres.take() else { continue };
+        match serde_json::from_value::<PostgresReport>(block.clone()) {
+            Ok(parsed)
+                if parsed.backups.len() <= MAX_REPORTED_BACKUPS
+                    && parsed.backups.iter().all(|b| !b.name.is_empty() && b.name.len() <= BACKUP_NAME_MAX)
+                    && unique_names(&parsed.backups)
+                    && serde_json::to_vec(&block).map(|b| b.len()).unwrap_or(usize::MAX) <= RESULT_MAX_BYTES =>
+            {
+                postgres.push((inst.id, block, parsed));
+            }
+            _ => v.error(&format!("instances[{i}].postgres"), "invalid_format"),
+        }
     }
     v.finish()?;
 
@@ -563,11 +675,13 @@ pub async fn report(state: &AppState, node_id: Uuid, report: Report) -> AppResul
     )
     .await?
     .ok_or_else(AppError::node_revoked)?;
-    let moved = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
+    let changed = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
+    record_database_reports(&mut tx, node_id, &postgres, &report.volumes).await?;
 
     let mut bump = finished > 0;
-    let mut schedule = moved;
+    // Database operations and postgres state changes are the controller's.
+    let mut schedule = changed.moved || changed.postgres_changed || (finished > 0 && !postgres.is_empty());
     let audit = AuditCtx::system();
     if outcome.old_status == NodeStatus::Joining {
         bump = true;
@@ -595,6 +709,9 @@ pub async fn report(state: &AppState, node_id: Uuid, report: Report) -> AppResul
     }
     tx.commit().await?;
     state.fleet.hub.publish_all(&bumped);
+    if changed.routes_changed {
+        crate::db::routes::changed(state).await;
+    }
     if outcome.old_status == NodeStatus::Joining {
         state.fleet.forget_node(node_id);
     }
@@ -602,6 +719,51 @@ pub async fn report(state: &AppState, node_id: Uuid, report: Report) -> AppResul
         state.fleet.kick_scheduler();
     }
     Ok(ReportResponse { server_time: OffsetDateTime::now_utc(), report_interval_seconds: REPORT_INTERVAL_SECONDS })
+}
+
+fn unique_names(backups: &[crate::fleet::model::BackupReport]) -> bool {
+    let mut names: Vec<&str> = backups.iter().map(|b| b.name.as_str()).collect();
+    names.sort_unstable();
+    names.windows(2).all(|w| w[0] != w[1])
+}
+
+/// Postgres report blocks, the serving instances' backup catalogues, and
+/// volume usage.
+async fn record_database_reports(
+    conn: &mut sqlx::PgConnection,
+    node_id: Uuid,
+    postgres: &[(Uuid, Value, PostgresReport)],
+    volumes: &[VolumeReport],
+) -> AppResult<()> {
+    let blocks: Vec<repo::databases::PostgresReport<'_>> = postgres
+        .iter()
+        .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
+        .collect();
+    repo::databases::record_postgres_reports(conn, node_id, &blocks).await?;
+    let ids: Vec<Uuid> = postgres.iter().map(|(id, _, _)| *id).collect();
+    let entries: Vec<repo::databases::BackupEntry<'_>> = postgres
+        .iter()
+        .flat_map(|(id, _, parsed)| {
+            parsed.backups.iter().map(|b| repo::databases::BackupEntry {
+                instance_id: *id,
+                name: &b.name,
+                started_at: b.started_at,
+                finished_at: b.finished_at,
+                size_bytes: b.size_bytes.max(0),
+            })
+        })
+        .collect();
+    repo::databases::replace_backups(conn, node_id, &ids, &entries).await?;
+    let volumes: Vec<repo::databases::VolumeReport<'_>> = volumes
+        .iter()
+        .map(|v| repo::databases::VolumeReport {
+            id: v.id,
+            driver: v.driver.as_deref().filter(|d| matches!(*d, "zfs" | "dir")).unwrap_or("dir"),
+            bytes_used: v.bytes_used.max(0),
+        })
+        .collect();
+    repo::databases::record_volume_reports(conn, node_id, &volumes).await?;
+    Ok(())
 }
 
 #[cfg(test)]

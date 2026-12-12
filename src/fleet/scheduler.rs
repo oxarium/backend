@@ -76,6 +76,8 @@ pub struct SchedWorkload {
     pub cpu_millis: i64,
     pub memory_bytes: i64,
     pub unschedulable_reason: Option<String>,
+    /// `network: host`: at most one replica per node (host ports).
+    pub host_network: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +193,9 @@ impl Fleet<'_> {
             if !node.accepts(w.pool) || Some(node.id) == exclude {
                 continue;
             }
+            if w.host_network && self.count(w.id, node.id) > 0 {
+                continue;
+            }
             eligible = true;
             let (cpu, memory) = self.used.get(&node.id).copied().unwrap_or((0, 0));
             let cpu_fits = cpu + w.cpu_millis <= node.cpu_millis;
@@ -217,10 +222,43 @@ impl Fleet<'_> {
 }
 
 /// Computes what to change. Deterministic for a given input and id source.
+/// Placement of one database instance (database.md "Tiers, placement"):
+/// ready and healthy nodes serving `pool` (a `system` node serves every
+/// pool), memory and CPU fit against `used`, then the node with the most
+/// free memory (spread). `Err` carries the reason code.
+pub fn place_database(
+    nodes: &[SchedNode],
+    used: &HashMap<Uuid, (i64, i64)>,
+    pool: Pool,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    exclude: &[Uuid],
+) -> Result<Uuid, &'static str> {
+    let fleet =
+        Fleet { nodes: nodes.iter().map(|n| (n.id, n)).collect(), used: used.clone(), replicas: HashMap::new() };
+    let probe = SchedWorkload {
+        id: Uuid::nil(),
+        name: String::new(),
+        pool,
+        replicas: 1,
+        generation: 1,
+        cpu_millis,
+        memory_bytes,
+        unschedulable_reason: None,
+        host_network: false,
+    };
+    let mut excluded = fleet;
+    for id in exclude {
+        excluded.nodes.remove(id);
+    }
+    excluded.place(&probe, None).map_err(NoPlacement::code)
+}
+
 pub fn plan(
     nodes: &[SchedNode],
     workloads: &[SchedWorkload],
     instances: &[SchedInstance],
+    reserved: &[(Uuid, i64, i64)],
     now: OffsetDateTime,
     new_id: &mut dyn FnMut() -> Uuid,
 ) -> Plan {
@@ -243,6 +281,10 @@ pub fn plan(
     }
     for inst in &live {
         fleet.add(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+    }
+    // Capacity held by database instances (placed by `db::controller`).
+    for &(node, cpu, memory) in reserved {
+        fleet.add(node, cpu, memory);
     }
     let live_ids: HashSet<Uuid> = live.iter().map(|i| i.id).collect();
 
@@ -407,7 +449,8 @@ pub async fn run_pass(state: &AppState, propagate_peers: bool) -> AppResult<Pass
     let nodes = repo::workloads::load_sched_nodes(&mut tx).await?;
     let workloads = repo::workloads::load_sched_workloads(&mut tx).await?;
     let instances = repo::workloads::load_sched_instances(&mut tx).await?;
-    let plan = plan(&nodes, &workloads, &instances, OffsetDateTime::now_utc(), &mut Uuid::now_v7);
+    let reserved = repo::workloads::load_database_usage(&mut tx).await?;
+    let plan = plan(&nodes, &workloads, &instances, &reserved, OffsetDateTime::now_utc(), &mut Uuid::now_v7);
     let pending: bool =
         sqlx::query_scalar("SELECT peers_version <> peers_applied FROM fleet_state").fetch_one(&mut *tx).await?;
     lock_rows(&mut tx, &plan, &instances, pending && propagate_peers).await?;
@@ -495,6 +538,14 @@ pub async fn run(state: AppState) {
         // Coalesce bursts of kicks.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let propagate = last_peers.elapsed() >= PEERS_DEBOUNCE;
+        // Databases first: their placements count in the container pass.
+        if state.config.databases.enabled() {
+            match crate::db::controller::run_pass(&state).await {
+                Ok(true) => state.fleet.kick_scheduler(),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(error = ?err, "database controller pass failed"),
+            }
+        }
         match run_pass(&state, propagate).await {
             Ok(outcome) if outcome.skipped => {
                 // Another replica is mid-pass; look again shortly.
@@ -557,6 +608,7 @@ mod tests {
             cpu_millis: 100,
             memory_bytes: memory,
             unschedulable_reason: None,
+            host_network: false,
         }
     }
 
@@ -613,8 +665,8 @@ mod tests {
     fn spreads_and_is_deterministic() {
         let nodes = vec![node(1, Pool::Compute, 4000, 8 * GIB), node(2, Pool::Compute, 4000, 8 * GIB)];
         let w = vec![workload(1, Pool::Compute, 3, GIB)];
-        let a = plan(&nodes, &w, &[], now(), &mut ids());
-        let b = plan(&nodes, &w, &[], now(), &mut ids());
+        let a = plan(&nodes, &w, &[], &[], now(), &mut ids());
+        let b = plan(&nodes, &w, &[], &[], now(), &mut ids());
         assert_eq!(a, b);
         assert_eq!(a.creates.len(), 3);
         let on = |n: u128| a.creates.iter().filter(|c| c.node_id == Uuid::from_u128(n)).count();
@@ -622,7 +674,7 @@ mod tests {
         assert_eq!(a.touched_nodes, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
         // Stable afterwards.
         let next = apply(&[], &w, &a);
-        assert!(plan(&nodes, &w, &next, now(), &mut ids()).is_empty());
+        assert!(plan(&nodes, &w, &next, &[], now(), &mut ids()).is_empty());
     }
 
     #[test]
@@ -634,14 +686,14 @@ mod tests {
         ];
         nodes[0].status = NodeStatus::Cordoned;
         let w = vec![workload(1, Pool::Compute, 1, GIB)];
-        let p = plan(&nodes, &w, &[], now(), &mut ids());
+        let p = plan(&nodes, &w, &[], &[], now(), &mut ids());
         // Cordoned compute node is skipped; the system node accepts any pool.
         assert_eq!(p.creates.iter().map(|c| c.node_id).collect::<Vec<_>>(), vec![Uuid::from_u128(3)]);
         nodes[2].health = NodeHealth::Suspect;
-        let p = plan(&nodes, &w, &[], now(), &mut ids());
+        let p = plan(&nodes, &w, &[], &[], now(), &mut ids());
         assert!(p.creates.is_empty());
         assert_eq!(p.reasons, vec![(w[0].id, Some("no_ready_nodes".into()))]);
-        let p = plan(&nodes[..2], &[workload(2, Pool::DbPaid, 1, GIB)], &[], now(), &mut ids());
+        let p = plan(&nodes[..2], &[workload(2, Pool::DbPaid, 1, GIB)], &[], &[], now(), &mut ids());
         assert_eq!(p.reasons[0].1.as_deref(), Some("no_nodes_in_pool"));
     }
 
@@ -649,22 +701,22 @@ mod tests {
     fn memory_fit_and_overcommit() {
         let nodes = vec![node(1, Pool::Compute, 64_000, 4 * GIB)];
         let w = vec![workload(1, Pool::Compute, 5, GIB)];
-        let p = plan(&nodes, &w, &[], now(), &mut ids());
+        let p = plan(&nodes, &w, &[], &[], now(), &mut ids());
         assert_eq!(p.creates.len(), 4);
         assert_eq!(p.reasons[0].1.as_deref(), Some("insufficient_memory"));
         let mut cpu_bound = workload(2, Pool::Compute, 2, GIB);
         cpu_bound.cpu_millis = 40_000;
-        let p = plan(&nodes, &[cpu_bound], &[], now(), &mut ids());
+        let p = plan(&nodes, &[cpu_bound], &[], &[], now(), &mut ids());
         assert_eq!((p.creates.len(), p.reasons[0].1.as_deref()), (1, Some("insufficient_cpu")));
 
         let db = vec![node(1, Pool::DbFree, 64_000, 4 * GIB)];
         let w = vec![workload(1, Pool::DbFree, 20, GIB)];
-        let p = plan(&db, &w, &[], now(), &mut ids());
+        let p = plan(&db, &w, &[], &[], now(), &mut ids());
         assert_eq!(p.creates.len(), 16, "db-free overcommits memory 4x");
 
         let cpu = vec![node(1, Pool::Compute, 250, 64 * GIB)];
         let w = vec![workload(1, Pool::Compute, 3, GIB)];
-        assert_eq!(plan(&cpu, &w, &[], now(), &mut ids()).creates.len(), 2, "CPU is never overcommitted");
+        assert_eq!(plan(&cpu, &w, &[], &[], now(), &mut ids()).creates.len(), 2, "CPU is never overcommitted");
     }
 
     #[test]
@@ -676,7 +728,7 @@ mod tests {
             instance(Uuid::from_u128(0xa2), &w[0], &nodes[1], true),
         ];
         nodes[0].health = NodeHealth::Down;
-        let p = plan(&nodes, &w, &current, now(), &mut ids());
+        let p = plan(&nodes, &w, &current, &[], now(), &mut ids());
         assert_eq!(p.deletes, vec![Uuid::from_u128(0xa1)]);
         assert_eq!(p.creates.len(), 1);
         assert_eq!(p.creates[0].node_id, Uuid::from_u128(2));
@@ -689,27 +741,27 @@ mod tests {
         let w = vec![workload(1, Pool::Compute, 1, GIB)];
         let old = instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true);
         nodes[0].status = NodeStatus::Draining;
-        let p = plan(&nodes, &w, std::slice::from_ref(&old), now(), &mut ids());
+        let p = plan(&nodes, &w, std::slice::from_ref(&old), &[], now(), &mut ids());
         assert!(p.deletes.is_empty());
         assert_eq!(p.creates.len(), 1);
         assert_eq!(p.retire, vec![(old.id, p.creates[0].id)]);
         // Replacement not running yet: nothing changes.
         let mut next = apply(std::slice::from_ref(&old), &w, &p);
-        assert!(plan(&nodes, &w, &next, now(), &mut ids()).is_empty());
+        assert!(plan(&nodes, &w, &next, &[], now(), &mut ids()).is_empty());
         // Replacement runs: the old one goes.
         for i in &mut next {
             if i.id != old.id {
                 i.running = true;
             }
         }
-        let p2 = plan(&nodes, &w, &next, now(), &mut ids());
+        let p2 = plan(&nodes, &w, &next, &[], now(), &mut ids());
         assert_eq!(p2.deletes, vec![old.id]);
         // Or after 60 s even if it never runs.
         for i in &mut next {
             i.running = false;
         }
         let later = now() + MOVE_TIMEOUT;
-        assert_eq!(plan(&nodes, &w, &next, later, &mut ids()).deletes, vec![old.id]);
+        assert_eq!(plan(&nodes, &w, &next, &[], later, &mut ids()).deletes, vec![old.id]);
     }
 
     #[test]
@@ -718,7 +770,7 @@ mod tests {
         let w = vec![workload(1, Pool::Compute, 1, GIB)];
         let old = instance(Uuid::from_u128(0xa1), &w[0], &nodes[0], true);
         nodes[0].status = NodeStatus::Draining;
-        let p = plan(&nodes, &w, &[old], now(), &mut ids());
+        let p = plan(&nodes, &w, &[old], &[], now(), &mut ids());
         assert!(p.deletes.is_empty() && p.creates.is_empty());
         assert_eq!(p.reasons[0].1.as_deref(), Some("no_ready_nodes"));
     }
@@ -732,12 +784,12 @@ mod tests {
             instance(Uuid::from_u128(0xa2), &w[0], &nodes[1], true),
         ];
         w[0].generation = 2;
-        let p = plan(&nodes, &w, &current, now(), &mut ids());
+        let p = plan(&nodes, &w, &current, &[], now(), &mut ids());
         assert_eq!(p.creates.len(), 1);
         assert_eq!(p.retire.len(), 1);
         let next = apply(&current, &w, &p);
         // In flight: the second instance waits.
-        assert!(plan(&nodes, &w, &next, now(), &mut ids()).creates.is_empty());
+        assert!(plan(&nodes, &w, &next, &[], now(), &mut ids()).creates.is_empty());
     }
 
     #[test]
@@ -749,8 +801,8 @@ mod tests {
             instance(Uuid::from_u128(0xa2), &w[0], &nodes[1], false),
         ];
         w[0].replicas = 1;
-        assert_eq!(plan(&nodes, &w, &current, now(), &mut ids()).deletes, vec![Uuid::from_u128(0xa2)]);
+        assert_eq!(plan(&nodes, &w, &current, &[], now(), &mut ids()).deletes, vec![Uuid::from_u128(0xa2)]);
         w[0].replicas = 0;
-        assert_eq!(plan(&nodes, &w, &current, now(), &mut ids()).deletes.len(), 2);
+        assert_eq!(plan(&nodes, &w, &current, &[], now(), &mut ids()).deletes.len(), 2);
     }
 }

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::crypto::Aad;
 use crate::domain::{ApprovalAction, EnvironmentKind};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::models::{Approval, Variable};
 use crate::policy::Action;
 use crate::principal::Caller;
@@ -34,6 +34,10 @@ pub enum Outcome<T> {
 
 fn validate_key(key: &str) -> AppResult<()> {
     if is_variable_key(key) { Ok(()) } else { Err(AppError::field("key", "invalid_format")) }
+}
+
+pub fn variable_managed() -> AppError {
+    AppError::conflict(ErrorCode::VariableManaged, "This variable is managed by the platform and cannot be changed.")
 }
 
 /// API tokens cannot change production directly.
@@ -62,6 +66,9 @@ pub async fn set(
         return Err(AppError::field("value", "too_long"));
     }
     let audit = AuditCtx::from_caller(caller);
+    if repo::variables::is_managed(&state.db, env.id, key).await? {
+        return Err(variable_managed());
+    }
 
     if needs_approval(caller, &env) {
         let replaces_existing = repo::variables::exists(&state.db, env.id, key).await?;
@@ -78,11 +85,12 @@ pub async fn set(
                 project_id: env.project_id,
                 environment_id: env.id,
                 action: ApprovalAction::VariableSet,
-                key,
+                key: Some(key),
                 replaces_existing,
                 value: Some(&sealed),
                 requested_by: &audit.actor,
                 reason: audit.reason.as_deref(),
+                database: None,
             },
         )
         .await?;
@@ -92,7 +100,8 @@ pub async fn set(
     let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id: env.id, key })?;
     drop(value);
     let mut tx = state.db.begin().await?;
-    let (variable, created) = repo::variables::upsert(&mut *tx, env.id, key, &sealed, &audit.actor).await?;
+    let (variable, created) =
+        repo::variables::upsert(&mut *tx, env.id, key, &sealed, &audit.actor).await?.ok_or_else(variable_managed)?;
     repo::audit::insert(
         &mut *tx,
         &audit
@@ -111,6 +120,9 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
     access.require_in_project(Action::VariableWrite, env.project_id)?;
     validate_key(key)?;
     let audit = AuditCtx::from_caller(caller);
+    if repo::variables::is_managed(&state.db, env.id, key).await? {
+        return Err(variable_managed());
+    }
 
     if needs_approval(caller, &env) {
         if !repo::variables::exists(&state.db, env.id, key).await? {
@@ -126,11 +138,12 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
                 project_id: env.project_id,
                 environment_id: env.id,
                 action: ApprovalAction::VariableDelete,
-                key,
+                key: Some(key),
                 replaces_existing: true,
                 value: None,
                 requested_by: &audit.actor,
                 reason: audit.reason.as_deref(),
+                database: None,
             },
         )
         .await?;
@@ -139,7 +152,11 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
 
     let mut tx = state.db.begin().await?;
     if !repo::variables::delete(&mut *tx, env.id, key).await? {
-        return Err(AppError::not_found());
+        return Err(if repo::variables::is_managed(&mut *tx, env.id, key).await? {
+            variable_managed()
+        } else {
+            AppError::not_found()
+        });
     }
     repo::audit::insert(
         &mut *tx,
@@ -166,7 +183,7 @@ async fn request_approval(
         &mut *tx,
         &audit
             .event(Some(env.workspace_id), "approval.requested")
-            .resource(Resource::new("approval", approval.id, new.key))
+            .resource(Resource::new("approval", approval.id, new.key.unwrap_or(new.action.as_str())))
             .project(env.project_id)
             .meta(json!({
                 "approval_action": new.action,

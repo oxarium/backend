@@ -242,6 +242,13 @@ pub async fn remove_node(state: &AppState, caller: &Caller, node_id: Uuid, req: 
             "Drain the node until it is empty (or wait until it is down) before removing it.",
         ));
     }
+    if repo::databases::instances_on_node(&mut *tx, node_id).await? > 0 {
+        return Err(AppError::conflict(
+            ErrorCode::NodeNotDrained,
+            "Databases still run on this node: move them first (POST /v1/admin/databases/{id}/move, with force if \
+             the node is down).",
+        ));
+    }
     repo::fleet::set_status(&mut tx, node_id, NodeStatus::Removed).await?;
     repo::fleet::evict_node(&mut tx, node_id).await?;
     let bumped = repo::fleet::bump_generations(&mut tx, &[node_id], true).await?;

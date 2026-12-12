@@ -1,0 +1,110 @@
+//! A fake S3 endpoint for backup pruning: path-style `ListObjectsV2` and
+//! `DeleteObjects` over plain HTTP on 127.0.0.1, objects kept in memory.
+//! Requests must carry a SigV4 query signature (not verified).
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+pub const BUCKET: &str = "oxarium-backups";
+const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+#[derive(Clone, Default)]
+pub struct FakeS3 {
+    pub objects: Arc<Mutex<BTreeSet<String>>>,
+    pub requests: Arc<Mutex<Vec<String>>>,
+    pub endpoint: String,
+}
+
+impl FakeS3 {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let s3 = Self { endpoint, ..Self::default() };
+        let shared = s3.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { continue };
+                let s3 = shared.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |req| {
+                        let s3 = s3.clone();
+                        async move { Ok::<_, Infallible>(s3.handle(req).await) }
+                    });
+                    let _ =
+                        hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tcp), service).await;
+                });
+            }
+        });
+        s3
+    }
+
+    pub fn put(&self, key: &str) {
+        self.objects.lock().unwrap().insert(key.to_owned());
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().iter().cloned().collect()
+    }
+
+    async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        let method = req.method().clone();
+        let uri = req.uri().clone();
+        self.requests.lock().unwrap().push(format!("{method} {uri}"));
+        let query = uri.query().unwrap_or_default().to_owned();
+        let signed = query.contains("X-Amz-Signature=");
+        let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+        if !signed || !uri.path().starts_with(&format!("/{BUCKET}")) {
+            return respond(403, "<Error><Code>AccessDenied</Code></Error>".into());
+        }
+        let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        if method == hyper::Method::GET && param("list-type").as_deref() == Some("2") {
+            let prefix = param("prefix").unwrap_or_default();
+            let max: usize = param("max-keys").and_then(|v| v.parse().ok()).unwrap_or(1000);
+            let keys: Vec<String> =
+                self.objects.lock().unwrap().iter().filter(|k| k.starts_with(&prefix)).take(max).cloned().collect();
+            let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"{NS}\">");
+            xml.push_str(&format!("<Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount>", keys.len()));
+            xml.push_str(&format!("<MaxKeys>{max}</MaxKeys><IsTruncated>false</IsTruncated>"));
+            for key in keys {
+                xml.push_str(&format!(
+                    "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                     <ETag>&quot;x&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            return respond(200, xml);
+        }
+        if method == hyper::Method::POST && params.iter().any(|(k, _)| k == "delete") {
+            let text = String::from_utf8_lossy(&body);
+            let mut objects = self.objects.lock().unwrap();
+            for part in text.split("<Key>").skip(1) {
+                if let Some((key, _)) = part.split_once("</Key>") {
+                    objects.remove(key);
+                }
+            }
+            return respond(
+                200,
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"{NS}\"></DeleteResult>"),
+            );
+        }
+        respond(400, "<Error><Code>InvalidRequest</Code></Error>".into())
+    }
+}
+
+fn respond(status: u16, body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/xml")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}

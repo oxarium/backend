@@ -13,6 +13,8 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 pub mod agent;
+pub mod router;
+pub mod s3;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -85,6 +87,9 @@ pub fn base_env(database_url: &str) -> HashMap<String, String> {
         ("ALLOWED_ORIGINS".to_owned(), ORIGIN_OK.to_owned()),
         ("PUBLIC_DASHBOARD_URL".to_owned(), ORIGIN_OK.to_owned()),
         ("DB_MAX_CONNECTIONS".to_owned(), "5".to_owned()),
+        // A loaded CI host can stall Postgres I/O for seconds; the 30 s
+        // default would turn that into 503s that no test is about.
+        ("REQUEST_TIMEOUT_SECS".to_owned(), "120".to_owned()),
         ("LOG_FORMAT".to_owned(), "json".to_owned()),
         // WS-04 has its own tests (`REQUIRE_MFA=true`); elsewhere fixtures
         // would need TOTP for every owner.
@@ -119,7 +124,8 @@ impl TestApp {
         env.insert("MIGRATION_DATABASE_URL".to_owned(), database_url(&admin, &name));
         customize(&mut env);
         let config = Config::from_lookup(|k| env.get(k).cloned()).expect("test config");
-        let wait = std::time::Duration::from_secs(5);
+        // Generous: a busy shared host can stall new connections for seconds.
+        let wait = std::time::Duration::from_secs(30);
         let db = oxarium_backend::connect(&config, wait).await.expect("connect test db");
         oxarium_backend::prepare_database(&config, &db, wait).await.expect("migrate and grant");
         let owner_db = PgPool::connect(&database_url(&admin, &name)).await.expect("owner pool");

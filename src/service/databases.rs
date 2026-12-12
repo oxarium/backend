@@ -1,0 +1,1625 @@
+//! Managed databases: the public API (database.md "Permissions and
+//! approvals"), Workspace DB hooks and the operator API.
+//!
+//! Every change locks the database row first (lock order of migration
+//! 0004), applies itself in one transaction with its audit event, and bumps
+//! the routes generation last when routers must see it. Placement, restore,
+//! move and cleanup run in [`crate::db::controller`].
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::crypto::{Aad, new_db_login, new_db_ref, random_array, sha256};
+use crate::db::console::{self, QueryResult};
+use crate::db::controller::{self, Effects};
+use crate::db::model::{
+    AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, BackupList, CreateDbSessionRequest,
+    Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant, MoveDatabaseRequest, PutAccessRequest,
+    QueryRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, present,
+    present_admin, restore_window,
+};
+use crate::db::scram::{self, ScramKeys};
+use crate::db::spec;
+use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
+use crate::error::{AppError, AppResult, ErrorCode, check_violation, unique_violation};
+use crate::models::Approval;
+use crate::policy::{Access, Action, workspace_access};
+use crate::principal::Caller;
+use crate::repo::approvals::{DatabaseTarget, Locked, NewApproval};
+use crate::repo::databases::{DatabaseRow, NewCredential, NewDatabase};
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::service::environments::environment_access;
+use crate::service::projects::project_access;
+pub use crate::service::variables::Outcome;
+use crate::state::AppState;
+use crate::validation::{Page, PageRequest, Validator};
+
+pub const SESSION_TTL_DEFAULT: i64 = 3600;
+const SQL_MAX_BYTES: usize = 100 * 1024;
+/// Production statements are audited up to this many characters.
+const AUDIT_SQL_CHARS: usize = 1000;
+const DETAIL_MAX: usize = 300;
+
+fn not_configured() -> AppError {
+    AppError::conflict(ErrorCode::DatabaseNotReady, "Managed databases are not configured on this installation.")
+}
+
+fn ensure_enabled(state: &AppState) -> AppResult<()> {
+    if state.config.databases.enabled() { Ok(()) } else { Err(not_configured()) }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max { text.to_owned() } else { text.chars().take(max).collect() }
+}
+
+// ------------------------------------------------------------------ authorization
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// Metadata: get, backups, schema, extensions, sessions list.
+    Read,
+    /// Read-only query, `readonly` session, tunnel.
+    Connect,
+    /// Writes (tokens on production: approval).
+    Write,
+    /// Settings and delete: humans, admin+.
+    Admin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Allowed,
+    /// A token on production: held for approval (or an approved retry).
+    Approval,
+}
+
+fn authorize(access: &Access, caller: &Caller, row: &DatabaseRow, need: Need) -> AppResult<Gate> {
+    match (row.kind, row.project_id) {
+        (DatabaseKind::Project, Some(project_id)) => {
+            let action = match need {
+                Need::Read => Action::DatabaseRead,
+                Need::Connect => Action::DatabaseConnect,
+                Need::Write => Action::DatabaseWrite,
+                Need::Admin => Action::DatabaseAdmin,
+            };
+            access.require_in_project(action, project_id)?;
+            if need == Need::Write && row.is_production() {
+                if caller.principal.is_token() {
+                    return Ok(Gate::Approval);
+                }
+                access.require(Action::DatabaseWriteProduction)?;
+            }
+            Ok(Gate::Allowed)
+        }
+        _ => {
+            // The Workspace DB: reads like production data of the whole
+            // workspace; writes are for admins (no approvals: approvals
+            // belong to an environment).
+            access.require(Action::WorkspaceDatabaseRead)?;
+            match need {
+                Need::Read => {}
+                Need::Connect if caller.principal.is_token() => {}
+                Need::Connect => access.require(Action::DatabaseConnect)?,
+                Need::Write | Need::Admin => access.require(Action::WorkspaceDatabaseAdmin)?,
+            }
+            Ok(Gate::Allowed)
+        }
+    }
+}
+
+/// A live database and the caller's access to its workspace (`404` if the
+/// caller cannot see it).
+async fn database_access(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<(DatabaseRow, Access)> {
+    let row = repo::databases::get(&state.db, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    let workspace_id = row.workspace_id.ok_or_else(AppError::not_found)?;
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    if let Some(project_id) = row.project_id {
+        access.ensure_project_visible(project_id)?;
+    }
+    Ok((row, access))
+}
+
+async fn reload(state: &AppState, id: Uuid) -> AppResult<Database> {
+    let row = repo::databases::get(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    Ok(present(&row))
+}
+
+// ------------------------------------------------------------------ credentials and managed variables
+
+/// A freshly generated credential, sealed for storage.
+pub struct Minted {
+    pub password: String,
+    pub keys: ScramKeys,
+    password_sealed: crate::crypto::Sealed,
+    client_key_sealed: crate::crypto::Sealed,
+}
+
+pub fn mint(state: &AppState, database_id: Uuid, role: &str) -> AppResult<Minted> {
+    let cred = scram::new_credential()?;
+    let password_sealed = state.keyring.seal(cred.password.as_bytes(), Aad::DbPassword { database_id, role })?;
+    let client_key_sealed = state.keyring.seal(&cred.keys.client_key, Aad::DbClientKey { database_id, role })?;
+    Ok(Minted { password: cred.password, keys: cred.keys, password_sealed, client_key_sealed })
+}
+
+async fn store_credential(
+    conn: &mut PgConnection,
+    database_id: Uuid,
+    role: &str,
+    project_id: Option<Uuid>,
+    minted: &Minted,
+) -> AppResult<()> {
+    repo::databases::upsert_credential(
+        conn,
+        &NewCredential {
+            database_id,
+            role,
+            project_id,
+            password: &minted.password_sealed,
+            client_key: &minted.client_key_sealed,
+            keys: &minted.keys,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn write_managed(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    key: &str,
+    value: &str,
+) -> AppResult<()> {
+    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
+    repo::variables::upsert_managed(conn, environment_id, key, &sealed).await?;
+    Ok(())
+}
+
+/// The stored password of a role (to rewrite managed variables).
+async fn role_password(conn: &mut PgConnection, state: &AppState, database_id: Uuid, role: &str) -> AppResult<String> {
+    let (key_id, blob) = repo::databases::credential_password(&mut *conn, database_id, role)
+        .await?
+        .ok_or_else(|| AppError::internal(format_args!("credential {role} of {database_id} missing")))?;
+    let bytes = state.keyring.open(&key_id, &blob, Aad::DbPassword { database_id, role })?;
+    String::from_utf8(bytes).map_err(AppError::internal)
+}
+
+/// `project_<14 characters>`: projects have no ref of their own.
+fn new_project_role() -> AppResult<String> {
+    Ok(format!("project_{}", new_db_ref()?))
+}
+
+// ------------------------------------------------------------------ approvals
+
+struct Hold<'a> {
+    workspace_id: Uuid,
+    project_id: Uuid,
+    environment_id: Uuid,
+    environment_name: &'a str,
+    action: ApprovalAction,
+    database_id: Uuid,
+    db_ref: &'a str,
+    detail: String,
+    params: Value,
+    fingerprint: Option<[u8; 32]>,
+}
+
+async fn hold(state: &AppState, audit: &AuditCtx, h: Hold<'_>) -> AppResult<Approval> {
+    let mut tx = state.db.begin().await?;
+    let approval = repo::approvals::insert(
+        &mut tx,
+        &NewApproval {
+            id: Uuid::now_v7(),
+            workspace_id: h.workspace_id,
+            project_id: h.project_id,
+            environment_id: h.environment_id,
+            action: h.action,
+            key: None,
+            replaces_existing: false,
+            value: None,
+            requested_by: &audit.actor,
+            reason: audit.reason.as_deref(),
+            database: Some(DatabaseTarget {
+                id: h.database_id,
+                db_ref: h.db_ref,
+                detail: clip(&h.detail, DETAIL_MAX),
+                params: h.params,
+                fingerprint: h.fingerprint,
+            }),
+        },
+    )
+    .await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(h.workspace_id), "approval.requested")
+            .resource(Resource::new("approval", approval.id, h.action.as_str()))
+            .project(h.project_id)
+            .meta(json!({
+                "approval_action": h.action,
+                "environment_id": h.environment_id,
+                "environment_name": h.environment_name,
+                "database_id": h.database_id,
+                "database_ref": h.db_ref,
+            })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(approval)
+}
+
+fn hold_for(row: &DatabaseRow, action: ApprovalAction, detail: String, params: Value) -> AppResult<Hold<'_>> {
+    let (Some(workspace_id), Some(project_id), Some(environment_id)) =
+        (row.workspace_id, row.project_id, row.environment_id)
+    else {
+        return Err(AppError::forbidden());
+    };
+    Ok(Hold {
+        workspace_id,
+        project_id,
+        environment_id,
+        environment_name: row.environment_name.as_deref().unwrap_or_default(),
+        action,
+        database_id: row.id,
+        db_ref: &row.db_ref,
+        detail,
+        params,
+        fingerprint: None,
+    })
+}
+
+/// `X-Approval-Id` on a retry: consumes the approval or answers
+/// `409 approval_invalid`.
+async fn consume(
+    state: &AppState,
+    caller: &Caller,
+    approval_id: Uuid,
+    action: ApprovalAction,
+    database_id: Uuid,
+    fingerprint: &[u8; 32],
+) -> AppResult<()> {
+    let ok = repo::approvals::consume_retry(&state.db, approval_id, action, database_id, fingerprint, &caller.actor())
+        .await?;
+    if ok { Ok(()) } else { Err(AppError::approval_invalid()) }
+}
+
+fn fingerprint(parts: &[&[u8]]) -> [u8; 32] {
+    let mut buf = Vec::new();
+    for part in parts {
+        buf.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        buf.extend_from_slice(part);
+    }
+    sha256(&buf)
+}
+
+// ------------------------------------------------------------------ reads
+
+pub async fn list_for_project(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<Vec<Database>> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::DatabaseRead, project.id)?;
+    let rows = repo::databases::list_for_project(&state.db, project.id).await?;
+    Ok(rows.iter().map(present).collect())
+}
+
+/// `GET /v1/environments/{id}/database` (`404` if none).
+pub async fn for_environment(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<Database> {
+    let (env, access) = environment_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DatabaseRead, env.project_id)?;
+    let row = repo::databases::for_environment(&state.db, env.id).await?.ok_or_else(AppError::not_found)?;
+    Ok(present(&row))
+}
+
+pub async fn get(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Database> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    Ok(present(&row))
+}
+
+pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<BackupList> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    let items = repo::databases::backups(&state.db, row.id).await?;
+    let (earliest, latest) = restore_window(&row);
+    Ok(BackupList {
+        data: items.into_iter().map(Into::into).collect(),
+        mode: spec::backup_mode(row.tier),
+        earliest_restore_at: earliest,
+        latest_restore_at: latest,
+    })
+}
+
+pub async fn extensions(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Vec<ExtensionView>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    Ok(Extension::ALL
+        .iter()
+        .map(|e| ExtensionView {
+            name: e.as_str(),
+            installed: row.extensions.iter().any(|x| x == e.as_str()),
+            version: None,
+        })
+        .collect())
+}
+
+/// Ready (or sleeping: routers wake it) with a serving instance.
+fn ensure_serving(row: &DatabaseRow) -> AppResult<()> {
+    if row.status == "ready" && row.instance_id.is_some() {
+        Ok(())
+    } else {
+        Err(AppError::database_not_ready(format!("The database is {}.", row.status)))
+    }
+}
+
+pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<console::DatabaseSchema> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    ensure_serving(&row)?;
+    console::schema(state, &row.db_ref).await
+}
+
+// ------------------------------------------------------------------ create
+
+/// `POST /v1/environments/{id}/database`.
+pub async fn create(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<Outcome<Database>> {
+    let (env, access) = environment_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DatabaseWrite, env.project_id)?;
+    let production = env.kind == EnvironmentKind::Production;
+    if production && !caller.principal.is_token() {
+        access.require(Action::DatabaseWriteProduction)?;
+    }
+    ensure_enabled(state)?;
+    if repo::databases::live_count(&state.db, None, None, Some(env.id)).await? > 0 {
+        return Err(database_exists());
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let id = Uuid::now_v7();
+    let db_ref = new_db_ref()?;
+    if production && caller.principal.is_token() {
+        let approval = hold(
+            state,
+            &audit,
+            Hold {
+                workspace_id: env.workspace_id,
+                project_id: env.project_id,
+                environment_id: env.id,
+                environment_name: &env.name,
+                action: ApprovalAction::DatabaseCreate,
+                database_id: id,
+                db_ref: &db_ref,
+                detail: format!("create database {db_ref} in {}", env.name),
+                params: json!({ "id": id, "ref": db_ref }),
+                fingerprint: None,
+            },
+        )
+        .await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = create_project_database(&mut tx, state, &audit, &env, id, &db_ref, &audit.actor, None).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(Outcome::Applied(reload(state, id).await?))
+}
+
+fn database_exists() -> AppError {
+    AppError::conflict(ErrorCode::DatabaseExists, "This environment already has a database.")
+}
+
+fn map_insert_error(err: sqlx::Error) -> AppError {
+    if unique_violation(&err).is_some() { database_exists() } else { err.into() }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_project_database(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &repo::environments::EnvironmentRef,
+    id: Uuid,
+    db_ref: &str,
+    created_by: &Actor,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let tiers = &state.config.databases;
+    let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
+    let backup_key = state.keyring.seal(&random_array::<32>()?, Aad::DbBackupKey { database_id: id })?;
+    let free = tiers.free;
+    repo::databases::insert(
+        &mut *conn,
+        &NewDatabase {
+            id,
+            db_ref,
+            kind: DatabaseKind::Project,
+            workspace_id: env.workspace_id,
+            project_id: Some(env.project_id),
+            environment_id: Some(env.id),
+            tier: DatabaseTier::Free,
+            image: &image,
+            cpu_millis: free.cpu_millis,
+            memory_bytes: free.memory_bytes,
+            quota_bytes: free.quota_bytes,
+            sleep_after_s: free.sleep_after_s,
+            backup_key: &backup_key,
+            created_by,
+        },
+    )
+    .await
+    .map_err(map_insert_error)?;
+    let mut urls = Vec::new();
+    for role in DbRole::ALL {
+        let minted = mint(state, id, role.as_str())?;
+        store_credential(conn, id, role.as_str(), None, &minted).await?;
+        urls.push((role, spec::connection_url(role.as_str(), db_ref, &minted.password)));
+    }
+    for (role, url) in &urls {
+        let key = match role {
+            DbRole::App => "DATABASE_URL",
+            DbRole::Migration => "DATABASE_MIGRATION_URL",
+            DbRole::Readonly => continue,
+        };
+        write_managed(conn, state, env.id, key, url).await?;
+    }
+    repo::audit::insert(
+        &mut *conn,
+        &audit
+            .event(Some(env.workspace_id), "database.created")
+            .resource(Resource::new("database", id, db_ref))
+            .project(env.project_id)
+            .meta(json!({
+                "environment_id": env.id,
+                "environment_name": env.name,
+                "tier": DatabaseTier::Free,
+                "approval_id": approval_id,
+                "requested_by": approval_id.map(|_| created_by),
+            })),
+    )
+    .await?;
+    repo::fleet::notify_scheduler(conn).await?;
+    Ok(Effects { kick: true, routes_changed: true, ..Effects::default() })
+}
+
+// ------------------------------------------------------------------ settings and delete
+
+pub async fn update(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: UpdateDatabaseRequest,
+) -> AppResult<Database> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Admin)?;
+    let Some(ms) = req.statement_timeout_ms else { return Ok(present(&row)) };
+    if !(1000..=600_000).contains(&ms) {
+        return Err(AppError::field("statement_timeout_ms", "out_of_range"));
+    }
+    let ms = i32::try_from(ms).unwrap_or(30_000);
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    repo::databases::set_statement_timeout(&mut *tx, row.id, ms).await?;
+    let bumped = controller::respec(&mut tx, state, row.id).await?;
+    audit_db(
+        &mut tx,
+        &audit,
+        &row,
+        "database.updated",
+        json!({ "statement_timeout_ms": { "from": row.statement_timeout_ms, "to": ms } }),
+    )
+    .await?;
+    tx.commit().await?;
+    Effects { bumped, ..Effects::default() }.apply(state).await;
+    reload(state, row.id).await
+}
+
+async fn audit_db(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    row: &DatabaseRow,
+    action: &'static str,
+    mut meta: Value,
+) -> AppResult<()> {
+    if let Some(map) = meta.as_object_mut() {
+        if let Some(env) = row.environment_id {
+            map.insert("environment_id".into(), json!(env));
+            map.insert("environment_name".into(), json!(row.environment_name));
+        }
+        map.insert("kind".into(), json!(row.kind));
+    }
+    let mut event = audit.event(row.workspace_id, action).resource(Resource::new("database", row.id, &row.db_ref));
+    if let Some(project) = row.project_id {
+        event = event.project(project);
+    }
+    repo::audit::insert(&mut *conn, &event.meta(meta)).await?;
+    Ok(())
+}
+
+/// `DELETE /v1/databases/{id}` (humans, admin+, `confirm_name` = ref).
+pub async fn delete(state: &AppState, caller: &Caller, database_id: Uuid, confirm_name: Option<&str>) -> AppResult<()> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Admin)?;
+    if confirm_name != Some(row.db_ref.as_str()) {
+        return Err(AppError::unprocessable(
+            ErrorCode::ConfirmationMismatch,
+            "Type the database ref exactly to confirm deletion.",
+        ));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    let effects = delete_locked(&mut tx, state, &row).await?;
+    audit_db(&mut tx, &audit, &row, "database.deleted", json!({ "retention_days": spec::RETENTION_DAYS })).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(())
+}
+
+/// Removes instances (volumes released for 24 h), managed variables,
+/// credentials and sessions; backups stay for the retention period.
+async fn delete_locked(conn: &mut PgConnection, state: &AppState, row: &DatabaseRow) -> AppResult<Effects> {
+    let instances = repo::databases::instances_of(conn, row.id).await?;
+    let nodes: BTreeSet<Uuid> = instances.iter().map(|i| i.node_id).collect();
+    let nodes: Vec<Uuid> = nodes.into_iter().collect();
+    repo::fleet::lock_nodes(conn, &nodes).await?;
+    for inst in &instances {
+        repo::databases::remove_instance(conn, inst.id, controller::KEEP_VOLUME_H).await?;
+    }
+    let environments = match (row.kind, row.environment_id, row.workspace_id) {
+        (DatabaseKind::Project, Some(env), _) => vec![env],
+        (DatabaseKind::Workspace, _, Some(ws)) => {
+            repo::databases::workspace_environments(&mut *conn, ws).await?.into_iter().map(|(_, e)| e).collect()
+        }
+        _ => Vec::new(),
+    };
+    let keys = crate::db::model::managed_variables(row.kind);
+    repo::variables::delete_managed(&mut *conn, &environments, &keys).await?;
+    repo::databases::delete_sessions_of(&mut *conn, row.id).await?;
+    repo::databases::delete_credentials(&mut *conn, row.id).await?;
+    repo::databases::mark_deleting(&mut *conn, row.id, spec::RETENTION_DAYS).await?;
+    let bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
+    let _ = state;
+    Ok(Effects { bumped, routes_changed: true, kick: true, ..Effects::default() })
+}
+
+// ------------------------------------------------------------------ backup, restore, rotate, extensions
+
+pub async fn backup_now(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Outcome<()>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    ensure_serving(&row)?;
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let h = hold_for(&row, ApprovalAction::DatabaseBackup, "take a full backup now".into(), json!({}))?;
+        return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = backup_locked(&mut tx, &audit, row.id, None).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(Outcome::Applied(()))
+}
+
+async fn backup_locked(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    database_id: Uuid,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    ensure_serving(&row)?;
+    let (Some(instance_id), Some(node_id)) = (row.instance_id, row.inst_node_id) else {
+        return Err(AppError::database_not_ready("The database has no running instance."));
+    };
+    repo::fleet::lock_nodes(conn, &[node_id]).await?;
+    let queued = repo::databases::insert_operation(
+        conn,
+        node_id,
+        Some(row.id),
+        None,
+        "postgres.backup",
+        &json!({ "instance_id": instance_id }),
+        &audit.actor,
+        3600,
+    )
+    .await?;
+    if !queued {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "A backup of this database is already running."));
+    }
+    audit_db(conn, audit, &row, "database.backup_requested", json!({ "approval_id": approval_id })).await?;
+    let bumped = repo::fleet::bump_generations(conn, &[node_id], false).await?;
+    Ok(Effects { bumped, ..Effects::default() })
+}
+
+/// Validates a restore target against the backup catalogue.
+fn restore_target(
+    row: &DatabaseRow,
+    backups: &[repo::databases::BackupRow],
+    target: Option<&Value>,
+) -> AppResult<Value> {
+    let out_of_range = |detail: &str| AppError::unprocessable(ErrorCode::RestoreTargetOutOfRange, detail);
+    let target = target.and_then(Value::as_object).ok_or_else(|| AppError::field("target", "required"))?;
+    if target.len() != 1 {
+        return Err(AppError::field("target", "invalid_format"));
+    }
+    if let Some(name) = target.get("backup") {
+        let name = name.as_str().filter(|n| !n.is_empty() && n.len() <= 128);
+        let name = name.ok_or_else(|| AppError::field("target.backup", "invalid_format"))?;
+        if !backups.iter().any(|b| b.name == name) {
+            return Err(out_of_range("No retained backup has this name."));
+        }
+        return Ok(json!({ "backup": name }));
+    }
+    if let Some(time) = target.get("time") {
+        let at = time
+            .as_str()
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+            .ok_or_else(|| AppError::field("target.time", "invalid_format"))?;
+        if row.tier == DatabaseTier::Free {
+            return Err(out_of_range("Daily backups restore to a backup, not to a point in time."));
+        }
+        let (earliest, latest) = restore_window(row);
+        match (earliest, latest) {
+            (Some(earliest), Some(latest)) if at >= earliest && at <= latest => {
+                let text = at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).map_err(AppError::internal)?;
+                Ok(json!({ "time": text }))
+            }
+            _ => Err(out_of_range("The target time is outside the restore window.")),
+        }
+    } else {
+        Err(AppError::field("target", "invalid_format"))
+    }
+}
+
+fn ensure_idle(row: &DatabaseRow) -> AppResult<()> {
+    if row.op.is_some() || matches!(row.status.as_str(), "restoring" | "moving") {
+        return Err(AppError::database_busy());
+    }
+    if !matches!(row.status.as_str(), "ready" | "failed") {
+        return Err(AppError::database_not_ready(format!("The database is {}.", row.status)));
+    }
+    Ok(())
+}
+
+pub async fn restore(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: RestoreRequest,
+) -> AppResult<Outcome<Database>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    if req.confirm_name.as_deref() != Some(row.db_ref.as_str()) {
+        return Err(AppError::unprocessable(ErrorCode::ConfirmationMismatch, "Type the database ref to confirm."));
+    }
+    ensure_idle(&row)?;
+    let backups = repo::databases::backups(&state.db, row.id).await?;
+    let target = restore_target(&row, &backups, req.target.as_ref())?;
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let detail = match (target.get("time"), target.get("backup")) {
+            (Some(t), _) => format!("restore to {}", t.as_str().unwrap_or_default()),
+            (_, Some(b)) => format!("restore backup {}", b.as_str().unwrap_or_default()),
+            _ => "restore".to_owned(),
+        };
+        let h = hold_for(&row, ApprovalAction::DatabaseRestore, detail, json!({ "target": target }))?;
+        return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = restore_locked(&mut tx, &audit, row.id, &target, None).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(Outcome::Applied(reload(state, row.id).await?))
+}
+
+async fn restore_locked(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    database_id: Uuid,
+    target: &Value,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    ensure_idle(&row)?;
+    repo::databases::set_op(&mut *conn, row.id, "restoring", Some("restore"), Some(&json!({ "target": target })))
+        .await?;
+    audit_db(conn, audit, &row, "database.restore_started", json!({ "target": target, "approval_id": approval_id }))
+        .await?;
+    repo::fleet::notify_scheduler(conn).await?;
+    Ok(Effects { kick: true, routes_changed: true, ..Effects::default() })
+}
+
+fn parse_rotate_role(role: Option<&str>) -> AppResult<DbRole> {
+    match role.map(DbRole::parse) {
+        None => Err(AppError::field("role", "required")),
+        Some(Some(role @ (DbRole::App | DbRole::Migration))) => Ok(role),
+        Some(_) => Err(AppError::field("role", "invalid_value")),
+    }
+}
+
+pub async fn rotate(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: RotateCredentialsRequest,
+) -> AppResult<Outcome<()>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    let role = parse_rotate_role(req.role.as_deref())?;
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let detail = format!("rotate the {role} password");
+        let h = hold_for(&row, ApprovalAction::DatabaseCredentialsRotate, detail, json!({ "role": role }))?;
+        return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = rotate_locked(&mut tx, state, &audit, row.id, role, None).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(Outcome::Applied(()))
+}
+
+async fn rotate_locked(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    database_id: Uuid,
+    role: DbRole,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    let minted = mint(state, row.id, role.as_str())?;
+    store_credential(conn, row.id, role.as_str(), None, &minted).await?;
+    if let (DatabaseKind::Project, Some(env)) = (row.kind, row.environment_id) {
+        let key = if role == DbRole::App { "DATABASE_URL" } else { "DATABASE_MIGRATION_URL" };
+        let url = spec::connection_url(role.as_str(), &row.db_ref, &minted.password);
+        write_managed(conn, state, env, key, &url).await?;
+    }
+    let bumped = controller::respec(conn, state, row.id).await?;
+    audit_db(conn, audit, &row, "database.credentials_rotated", json!({ "role": role, "approval_id": approval_id }))
+        .await?;
+    Ok(Effects { bumped, routes_changed: true, ..Effects::default() })
+}
+
+fn parse_extension(name: &str) -> AppResult<Extension> {
+    Extension::parse(name).ok_or_else(|| {
+        AppError::unprocessable(
+            ErrorCode::ExtensionNotAllowed,
+            "Allowed extensions: vector, pg_stat_statements, pgcrypto, citext, pg_trgm.",
+        )
+    })
+}
+
+pub async fn add_extension(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    name: &str,
+) -> AppResult<Outcome<ExtensionView>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    let ext = parse_extension(name)?;
+    let installed = ExtensionView { name: ext.as_str(), installed: true, version: None };
+    if row.extensions.iter().any(|e| e == ext.as_str()) {
+        return Ok(Outcome::Applied(installed));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let h = hold_for(&row, ApprovalAction::DatabaseExtensionAdd, format!("install {ext}"), json!({ "name": ext }))?;
+        return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = extension_add_locked(&mut tx, state, &audit, row.id, ext, None).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(Outcome::Applied(installed))
+}
+
+async fn extension_add_locked(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    database_id: Uuid,
+    ext: Extension,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    if row.extensions.iter().any(|e| e == ext.as_str()) {
+        return Ok(Effects::default());
+    }
+    if repo::databases::open_operation(&mut *conn, row.id, "postgres.extension_drop").await? {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "An extension is being dropped; try again shortly."));
+    }
+    let mut list = row.extensions.clone();
+    list.push(ext.as_str().to_owned());
+    repo::databases::set_extensions(&mut *conn, row.id, &list).await?;
+    let bumped = controller::respec(conn, state, row.id).await?;
+    audit_db(conn, audit, &row, "database.extension_added", json!({ "extension": ext, "approval_id": approval_id }))
+        .await?;
+    Ok(Effects { bumped, ..Effects::default() })
+}
+
+pub async fn remove_extension(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    name: &str,
+) -> AppResult<Outcome<()>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    let ext = parse_extension(name)?;
+    if !row.extensions.iter().any(|e| e == ext.as_str()) {
+        return Err(AppError::conflict(ErrorCode::Conflict, "This extension is not installed."));
+    }
+    ensure_serving(&row)?;
+    if console::extension_in_use(state, &row.db_ref, ext).await? {
+        return Err(AppError::conflict(
+            ErrorCode::ExtensionInUse,
+            "Objects in the database depend on this extension; drop them first.",
+        ));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let h = hold_for(&row, ApprovalAction::DatabaseExtensionRemove, format!("drop {ext}"), json!({ "name": ext }))?;
+        return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = extension_remove_locked(&mut tx, state, &audit, row.id, ext, None).await?;
+    tx.commit().await?;
+    effects.apply(state).await;
+    Ok(Outcome::Applied(()))
+}
+
+/// Takes the extension out of the spec (so it is not reinstalled) and asks
+/// the agent to drop it; if the drop fails the controller puts it back.
+async fn extension_remove_locked(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    database_id: Uuid,
+    ext: Extension,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    if !row.extensions.iter().any(|e| e == ext.as_str()) {
+        return Ok(Effects::default());
+    }
+    ensure_serving(&row)?;
+    let (Some(instance_id), Some(node_id)) = (row.instance_id, row.inst_node_id) else {
+        return Err(AppError::database_not_ready("The database has no running instance."));
+    };
+    let list: Vec<String> = row.extensions.iter().filter(|e| *e != ext.as_str()).cloned().collect();
+    repo::databases::set_extensions(&mut *conn, row.id, &list).await?;
+    let mut bumped = controller::respec(conn, state, row.id).await?;
+    repo::fleet::lock_nodes(conn, &[node_id]).await?;
+    let queued = repo::databases::insert_operation(
+        conn,
+        node_id,
+        Some(row.id),
+        None,
+        "postgres.extension_drop",
+        &json!({ "instance_id": instance_id, "name": ext }),
+        &audit.actor,
+        600,
+    )
+    .await?;
+    if !queued {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "An extension is already being dropped."));
+    }
+    bumped.extend(repo::fleet::bump_generations(conn, &[node_id], false).await?);
+    audit_db(conn, audit, &row, "database.extension_removed", json!({ "extension": ext, "approval_id": approval_id }))
+        .await?;
+    Ok(Effects { bumped, ..Effects::default() })
+}
+
+// ------------------------------------------------------------------ console
+
+fn query_params(req: &QueryRequest) -> AppResult<(String, bool, u32, u32)> {
+    let mut v = Validator::new();
+    let sql = req.sql.clone().unwrap_or_default();
+    if sql.trim().is_empty() {
+        v.error("sql", "required");
+    } else if sql.len() > SQL_MAX_BYTES {
+        v.error("sql", "too_long");
+    } else if sql.contains('\0') {
+        v.error("sql", "invalid_format");
+    }
+    let max_rows = req.max_rows.unwrap_or(500);
+    if !(1..=5000).contains(&max_rows) {
+        v.error("max_rows", "out_of_range");
+    }
+    let timeout_ms = req.timeout_ms.unwrap_or(10_000);
+    if !(100..=60_000).contains(&timeout_ms) {
+        v.error("timeout_ms", "out_of_range");
+    }
+    v.finish()?;
+    Ok((
+        sql,
+        req.read_only.unwrap_or(true),
+        u32::try_from(max_rows).unwrap_or(500),
+        u32::try_from(timeout_ms).unwrap_or(10_000),
+    ))
+}
+
+pub async fn query(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    approval_id: Option<Uuid>,
+    req: QueryRequest,
+) -> AppResult<Outcome<QueryResult>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let (sql, read_only, max_rows, timeout_ms) = query_params(&req)?;
+    let gate = authorize(&access, caller, &row, if read_only { Need::Connect } else { Need::Write })?;
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let print = fingerprint(&[
+            b"database.query",
+            sql.as_bytes(),
+            &[u8::from(read_only)],
+            &max_rows.to_be_bytes(),
+            &timeout_ms.to_be_bytes(),
+        ]);
+        match approval_id {
+            Some(id) => consume(state, caller, id, ApprovalAction::DatabaseQuery, row.id, &print).await?,
+            None => {
+                let mut h = hold_for(&row, ApprovalAction::DatabaseQuery, clip(&sql, DETAIL_MAX), json!({}))?;
+                h.fingerprint = Some(print);
+                return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+            }
+        }
+    }
+    ensure_serving(&row)?;
+    let production = row.is_production() || row.kind == DatabaseKind::Workspace;
+    let result = console::query(
+        state,
+        &console::QueryRequest { db_ref: &row.db_ref, sql: &sql, read_only, max_rows, timeout_ms },
+    )
+    .await;
+    if production || !read_only {
+        let (ok, sqlstate) = match &result {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err.code().as_str())),
+        };
+        let mut meta =
+            json!({ "read_only": read_only, "succeeded": ok, "error": sqlstate, "approval_id": approval_id });
+        if production {
+            meta["statement"] = json!(clip(&sql, AUDIT_SQL_CHARS));
+        }
+        let mut conn = state.db.acquire().await?;
+        audit_db(&mut conn, &audit, &row, "database.query", meta).await?;
+    }
+    Ok(Outcome::Applied(result?))
+}
+
+// ------------------------------------------------------------------ sessions
+
+pub async fn list_sessions(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Vec<DbSession>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    let rows = repo::databases::list_sessions(&state.db, row.id).await?;
+    Ok(rows.into_iter().map(|s| DbSession::from_row(s, &row.db_ref)).collect())
+}
+
+pub async fn create_session(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    approval_id: Option<Uuid>,
+    req: CreateDbSessionRequest,
+) -> AppResult<Outcome<DbSessionCreated>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let mut v = Validator::new();
+    let role = match req.role.as_deref().map(DbRole::parse) {
+        None => {
+            v.error("role", "required");
+            DbRole::Readonly
+        }
+        Some(None) => {
+            v.error("role", "invalid_value");
+            DbRole::Readonly
+        }
+        Some(Some(role)) => role,
+    };
+    let ttl = req.ttl_s.unwrap_or(SESSION_TTL_DEFAULT);
+    if !(60..=28_800).contains(&ttl) {
+        v.error("ttl_s", "out_of_range");
+    }
+    v.finish()?;
+    let ttl = i32::try_from(ttl).unwrap_or(3600);
+    let need = if role == DbRole::Readonly { Need::Connect } else { Need::Write };
+    let gate = authorize(&access, caller, &row, need)?;
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let print = fingerprint(&[b"database.session", role.as_str().as_bytes(), &ttl.to_be_bytes()]);
+        match approval_id {
+            Some(id) => consume(state, caller, id, ApprovalAction::DatabaseSession, row.id, &print).await?,
+            None => {
+                let minutes = ttl / 60;
+                let detail = format!("{role} login for {minutes} min");
+                let mut h =
+                    hold_for(&row, ApprovalAction::DatabaseSession, detail, json!({ "role": role, "ttl_s": ttl }))?;
+                h.fingerprint = Some(print);
+                return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+            }
+        }
+    }
+    let cred = scram::new_credential()?;
+    let login = new_db_login()?;
+    let mut tx = state.db.begin().await?;
+    let locked = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    if locked.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    let session = repo::databases::insert_session(
+        &mut *tx,
+        &repo::databases::NewSession {
+            id: Uuid::now_v7(),
+            database_id: row.id,
+            login: &login,
+            role: role.as_str(),
+            keys: &cred.keys,
+            created_by: &audit.actor,
+            ttl_s: ttl,
+        },
+    )
+    .await?;
+    audit_db(
+        &mut tx,
+        &audit,
+        &row,
+        "database.session_created",
+        json!({ "session_id": session.id, "login": login, "role": role, "ttl_s": ttl, "approval_id": approval_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    crate::db::routes::changed(state).await;
+    Ok(Outcome::Applied(DbSessionCreated {
+        session: DbSession::from_row(session, &row.db_ref),
+        password: cred.password,
+    }))
+}
+
+/// Creators may always revoke their own logins; others need the rights
+/// to create that kind of login (no approval: tokens get `403`).
+pub async fn revoke_session(state: &AppState, caller: &Caller, database_id: Uuid, session_id: Uuid) -> AppResult<()> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let session = repo::databases::get_session(&state.db, row.id, session_id).await?.ok_or_else(AppError::not_found)?;
+    let actor = caller.actor();
+    let own = actor.kind.as_str() == session.created_by_type && actor.id.is_some() && actor.id == session.created_by_id;
+    if !own {
+        let need = if session.role == "readonly" { Need::Connect } else { Need::Write };
+        if authorize(&access, caller, &row, need)? == Gate::Approval {
+            return Err(AppError::forbidden());
+        }
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    let session =
+        repo::databases::delete_session(&mut *tx, row.id, session_id).await?.ok_or_else(AppError::not_found)?;
+    audit_db(
+        &mut tx,
+        &audit,
+        &row,
+        "database.session_revoked",
+        json!({ "session_id": session.id, "login": session.login, "role": session.role }),
+    )
+    .await?;
+    tx.commit().await?;
+    crate::db::routes::changed(state).await;
+    Ok(())
+}
+
+/// Tunnel admission: the caller may connect and the database is serving.
+pub async fn tunnel_target(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<DatabaseRow> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Connect)?;
+    ensure_serving(&row)?;
+    Ok(row)
+}
+
+// ------------------------------------------------------------------ approvals
+
+/// Applies an approved database action inside the approve transaction.
+/// Retry-gated actions (`database.session`, `database.query`) run nothing.
+pub async fn apply_approved(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    locked: &Locked,
+    requester: &Actor,
+) -> AppResult<(Value, Effects)> {
+    if locked.action.is_retry_gated() {
+        return Ok((json!({ "retry_with": "X-Approval-Id" }), Effects::default()));
+    }
+    let params = locked.params.clone().unwrap_or(Value::Null);
+    let approval = Some(locked.id);
+    let database_id = locked.database_id.ok_or_else(|| AppError::internal("database approval without database"))?;
+    let effects = match locked.action {
+        ApprovalAction::DatabaseCreate => {
+            ensure_enabled(state)?;
+            let env = repo::environments::get_ref(&mut *conn, locked.environment_id)
+                .await?
+                .ok_or_else(AppError::not_found)?;
+            if repo::databases::live_count(&mut *conn, None, None, Some(env.id)).await? > 0 {
+                return Err(database_exists());
+            }
+            let db_ref = params.get("ref").and_then(Value::as_str).map(str::to_owned).unwrap_or(new_db_ref()?);
+            create_project_database(conn, state, audit, &env, database_id, &db_ref, requester, approval).await?
+        }
+        ApprovalAction::DatabaseBackup => backup_locked(conn, audit, database_id, approval).await?,
+        ApprovalAction::DatabaseRestore => {
+            let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
+            let backups = repo::databases::backups(&mut *conn, database_id).await?;
+            let target = restore_target(&row, &backups, params.get("target"))?;
+            restore_locked(conn, audit, database_id, &target, approval).await?
+        }
+        ApprovalAction::DatabaseCredentialsRotate => {
+            let role = parse_rotate_role(params.get("role").and_then(Value::as_str))?;
+            rotate_locked(conn, state, audit, database_id, role, approval).await?
+        }
+        ApprovalAction::DatabaseExtensionAdd => {
+            let ext = parse_extension(params.get("name").and_then(Value::as_str).unwrap_or_default())?;
+            extension_add_locked(conn, state, audit, database_id, ext, approval).await?
+        }
+        ApprovalAction::DatabaseExtensionRemove => {
+            let ext = parse_extension(params.get("name").and_then(Value::as_str).unwrap_or_default())?;
+            extension_remove_locked(conn, state, audit, database_id, ext, approval).await?
+        }
+        _ => return Err(AppError::internal("not a database approval")),
+    };
+    Ok((json!({ "applied": true }), effects))
+}
+
+// ------------------------------------------------------------------ Workspace DB
+
+pub async fn workspace_database(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Database> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceDatabaseRead)?;
+    let row = repo::databases::workspace_database(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    Ok(present(&row))
+}
+
+pub async fn create_workspace_database(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Database> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceDatabaseAdmin)?;
+    ensure_enabled(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let tiers = &state.config.databases;
+    let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
+    let id = Uuid::now_v7();
+    let db_ref = new_db_ref()?;
+    let backup_key = state.keyring.seal(&random_array::<32>()?, Aad::DbBackupKey { database_id: id })?;
+    let mut tx = state.db.begin().await?;
+    repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    if repo::databases::lock_workspace_database(&mut tx, workspace_id).await?.is_some() {
+        return Err(AppError::conflict(ErrorCode::DatabaseExists, "This workspace already has a Workspace DB."));
+    }
+    repo::databases::insert(
+        &mut *tx,
+        &NewDatabase {
+            id,
+            db_ref: &db_ref,
+            kind: DatabaseKind::Workspace,
+            workspace_id,
+            project_id: None,
+            environment_id: None,
+            tier: DatabaseTier::Free,
+            image: &image,
+            cpu_millis: tiers.free.cpu_millis,
+            memory_bytes: tiers.free.memory_bytes,
+            quota_bytes: tiers.free.quota_bytes,
+            sleep_after_s: tiers.free.sleep_after_s,
+            backup_key: &backup_key,
+            created_by: &audit.actor,
+        },
+    )
+    .await
+    .map_err(|err| {
+        if unique_violation(&err).is_some() {
+            AppError::conflict(ErrorCode::DatabaseExists, "This workspace already has a Workspace DB.")
+        } else {
+            err.into()
+        }
+    })?;
+    for role in DbRole::ALL {
+        store_credential(&mut tx, id, role.as_str(), None, &mint(state, id, role.as_str())?).await?;
+    }
+    let projects = repo::databases::workspace_projects(&mut *tx, workspace_id).await?;
+    for project_id in projects {
+        add_project_role(&mut tx, state, id, &db_ref, project_id).await?;
+    }
+    let row = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
+    audit_db(&mut tx, &audit, &row, "database.created", json!({ "tier": DatabaseTier::Free })).await?;
+    repo::fleet::notify_scheduler(&mut tx).await?;
+    tx.commit().await?;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.apply(state).await;
+    reload(state, id).await
+}
+
+/// Creates a project's role in the Workspace DB and writes
+/// `WORKSPACE_DATABASE_URL` into each of its environments.
+async fn add_project_role(
+    conn: &mut PgConnection,
+    state: &AppState,
+    database_id: Uuid,
+    db_ref: &str,
+    project_id: Uuid,
+) -> AppResult<()> {
+    let role = new_project_role()?;
+    let minted = mint(state, database_id, &role)?;
+    store_credential(conn, database_id, &role, Some(project_id), &minted).await?;
+    let url = spec::connection_url(&role, db_ref, &minted.password);
+    for env in repo::databases::project_environments(&mut *conn, project_id).await? {
+        write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
+    }
+    Ok(())
+}
+
+/// Hook (inside the project-create transaction): a role in the Workspace DB.
+pub async fn on_project_created(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> AppResult<Effects> {
+    let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await? else {
+        return Ok(Effects::default());
+    };
+    let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    add_project_role(conn, state, database_id, &row.db_ref, project_id).await?;
+    let bumped = controller::respec(conn, state, database_id).await?;
+    Ok(Effects { bumped, routes_changed: true, ..Effects::default() })
+}
+
+/// Hook (inside the environment-create transaction): the project's
+/// `WORKSPACE_DATABASE_URL`.
+pub async fn on_environment_created(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    environment_id: Uuid,
+) -> AppResult<()> {
+    let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await? else {
+        return Ok(());
+    };
+    let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    let Some(role) = repo::databases::project_role(&mut *conn, database_id, project_id).await? else {
+        return Ok(());
+    };
+    let password = role_password(conn, state, database_id, &role).await?;
+    let url = spec::connection_url(&role, &row.db_ref, &password);
+    write_managed(conn, state, environment_id, "WORKSPACE_DATABASE_URL", &url).await
+}
+
+/// Hook (before a project is deleted): refuses while it has databases;
+/// drops its Workspace DB role.
+pub async fn on_project_deleting(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> AppResult<Effects> {
+    if repo::databases::live_count(&mut *conn, None, Some(project_id), None).await? > 0 {
+        return Err(has_databases("project"));
+    }
+    let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await? else {
+        return Ok(Effects::default());
+    };
+    if repo::databases::delete_project_credential(&mut *conn, database_id, project_id).await?.is_none() {
+        return Ok(Effects::default());
+    }
+    let bumped = controller::respec(conn, state, database_id).await?;
+    Ok(Effects { bumped, routes_changed: true, ..Effects::default() })
+}
+
+pub fn has_databases(what: &str) -> AppError {
+    AppError::conflict(ErrorCode::Conflict, format!("Delete the databases of this {what} first."))
+}
+
+/// Maps the `databases_attached` check (an owner deleted under a live
+/// database) to `409`.
+pub fn map_owner_delete(err: sqlx::Error, what: &str) -> AppError {
+    if check_violation(&err) == Some("databases_attached") { has_databases(what) } else { err.into() }
+}
+
+pub async fn list_access(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+) -> AppResult<Vec<WorkspaceDatabaseAccess>> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceDatabaseRead)?;
+    let row = repo::databases::workspace_database(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let creds = repo::databases::credentials(&state.db, row.id).await?;
+    Ok(creds
+        .into_iter()
+        .filter_map(|c| {
+            Some(WorkspaceDatabaseAccess {
+                project_id: c.project_id?,
+                project_name: c.project_name.unwrap_or_default(),
+                role: c.role,
+                grants: c.grants,
+            })
+        })
+        .collect())
+}
+
+fn is_table_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+fn validate_grants(req: PutAccessRequest) -> AppResult<Vec<Grant>> {
+    let mut v = Validator::new();
+    let raw = req.grants.unwrap_or_default();
+    if raw.len() > 200 {
+        v.error("grants", "too_many");
+    }
+    let mut out: Vec<Grant> = Vec::new();
+    for (i, g) in raw.into_iter().enumerate() {
+        let schema = g.schema.unwrap_or_else(|| "shared".into());
+        if schema != "shared" {
+            v.error(&format!("grants[{i}].schema"), "invalid_value");
+        }
+        let table = g.table.unwrap_or_default();
+        if !is_table_name(&table) {
+            v.error(&format!("grants[{i}].table"), "invalid_format");
+        }
+        let mut privileges = g.privileges.unwrap_or_default();
+        if privileges.is_empty() {
+            v.error(&format!("grants[{i}].privileges"), "required");
+        }
+        if privileges.iter().any(|p| !matches!(p.as_str(), "select" | "insert" | "update" | "delete")) {
+            v.error(&format!("grants[{i}].privileges"), "invalid_value");
+        }
+        let count = privileges.len();
+        privileges.sort();
+        privileges.dedup();
+        if privileges.len() != count {
+            v.error(&format!("grants[{i}].privileges"), "duplicate");
+        }
+        if out.iter().any(|o| o.schema == schema && o.table == table) {
+            v.error(&format!("grants[{i}].table"), "duplicate");
+        }
+        out.push(Grant { schema, table, privileges });
+    }
+    v.finish()?;
+    Ok(out)
+}
+
+pub async fn put_access(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    req: PutAccessRequest,
+) -> AppResult<WorkspaceDatabaseAccess> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceDatabaseAdmin)?;
+    let row = repo::databases::workspace_database(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    let project = repo::projects::get(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
+    if project.workspace_id != workspace_id {
+        return Err(AppError::not_found());
+    }
+    let grants = validate_grants(req)?;
+    let grants_json = serde_json::to_value(&grants).map_err(AppError::internal)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let locked = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    if !repo::databases::set_grants(&mut *tx, row.id, project_id, &grants_json).await? {
+        return Err(AppError::not_found());
+    }
+    let bumped = controller::respec(&mut tx, state, row.id).await?;
+    audit_db(
+        &mut tx,
+        &audit,
+        &locked,
+        "database.access_updated",
+        json!({ "project_id": project_id, "project_name": project.name, "grants": grants_json }),
+    )
+    .await?;
+    tx.commit().await?;
+    Effects { bumped, ..Effects::default() }.apply(state).await;
+    let role = repo::databases::project_role(&state.db, row.id, project_id).await?.unwrap_or_default();
+    Ok(WorkspaceDatabaseAccess { project_id, project_name: project.name, role, grants: grants_json })
+}
+
+// ------------------------------------------------------------------ operators
+
+pub async fn admin_list(state: &AppState, query: AdminListQuery) -> AppResult<AdminDatabasePage> {
+    let mut v = Validator::new();
+    let page = PageRequest::parse(&mut v, query.limit.as_deref(), query.cursor.as_deref());
+    let node_id = match query.node_id.as_deref() {
+        None => None,
+        Some(raw) => {
+            let id = Uuid::try_parse(raw).ok();
+            if id.is_none() {
+                v.error("node_id", "invalid_format");
+            }
+            id
+        }
+    };
+    let tier = match query.tier.as_deref() {
+        None => None,
+        Some(t) => {
+            let tier = DatabaseTier::parse(t);
+            if tier.is_none() {
+                v.error("tier", "invalid_value");
+            }
+            tier
+        }
+    };
+    let (status, sleeping) = match query.status.as_deref() {
+        None => (None, false),
+        Some("sleeping") => (None, true),
+        Some(s @ ("provisioning" | "ready" | "restoring" | "moving" | "failed")) => (Some(s.to_owned()), false),
+        Some(_) => {
+            v.error("status", "invalid_value");
+            (None, false)
+        }
+    };
+    v.finish()?;
+    let rows = repo::databases::list_admin(
+        &state.db,
+        &repo::databases::AdminFilter {
+            node_id,
+            tier,
+            status,
+            sleeping,
+            before: page.before,
+            limit: page.fetch_limit(),
+        },
+    )
+    .await?;
+    let page = Page::from_rows(rows, page, |r| r.id);
+    Ok(AdminDatabasePage { data: page.data.iter().map(present_admin).collect(), next_cursor: page.next_cursor })
+}
+
+pub async fn admin_get(state: &AppState, database_id: Uuid) -> AppResult<AdminDatabase> {
+    let row = repo::databases::get(&state.db, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    Ok(present_admin(&row))
+}
+
+pub async fn admin_update(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: AdminUpdateDatabaseRequest,
+) -> AppResult<AdminDatabase> {
+    let mut v = Validator::new();
+    let tier = match req.tier.as_deref() {
+        None => None,
+        Some(t) => {
+            let tier = DatabaseTier::parse(t);
+            if tier.is_none() {
+                v.error("tier", "invalid_value");
+            }
+            tier
+        }
+    };
+    if req.memory_bytes.is_some_and(|m| !(134_217_728..=34_359_738_368).contains(&m)) {
+        v.error("memory_bytes", "out_of_range");
+    }
+    if let Some(Some(s)) = req.sleep_after_s
+        && !(60..=86_400).contains(&s)
+    {
+        v.error("sleep_after_s", "out_of_range");
+    }
+    v.finish()?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    let new_tier = tier.unwrap_or(row.tier);
+    let tier_changed = new_tier != row.tier;
+    if tier_changed {
+        ensure_idle(&row)?;
+    }
+    let defaults = match new_tier {
+        DatabaseTier::Free => state.config.databases.free,
+        DatabaseTier::Paid => state.config.databases.paid,
+    };
+    let sizing = repo::databases::Sizing {
+        tier: new_tier,
+        cpu_millis: if tier_changed { defaults.cpu_millis } else { row.cpu_millis },
+        memory_bytes: req.memory_bytes.unwrap_or(if tier_changed { defaults.memory_bytes } else { row.memory_bytes }),
+        quota_bytes: if tier_changed { defaults.quota_bytes.max(row.quota_bytes) } else { row.quota_bytes },
+        sleep_after_s: match req.sleep_after_s {
+            Some(value) => value.and_then(|s| i32::try_from(s).ok()),
+            None if tier_changed => defaults.sleep_after_s,
+            None => row.sleep_after_s,
+        },
+    };
+    repo::databases::set_sizing(&mut *tx, row.id, &sizing).await?;
+    let mut effects = Effects::default();
+    if tier_changed {
+        // A tier lives in its pool: move (stop, archive, restore elsewhere).
+        let params = json!({ "reason": "tier", "node_id": null, "force": false, "phase": "stopping" });
+        repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
+        repo::fleet::notify_scheduler(&mut tx).await?;
+        effects.kick = true;
+    } else {
+        effects.bumped = controller::respec(&mut tx, state, row.id).await?;
+    }
+    audit_db(
+        &mut tx,
+        &audit,
+        &row,
+        "database.admin_updated",
+        json!({
+            "tier": { "from": row.tier, "to": sizing.tier },
+            "memory_bytes": { "from": row.memory_bytes, "to": sizing.memory_bytes },
+            "sleep_after_s": { "from": row.sleep_after_s, "to": sizing.sleep_after_s },
+        }),
+    )
+    .await?;
+    if tier_changed {
+        effects.routes_changed = true;
+    }
+    tx.commit().await?;
+    effects.apply(state).await;
+    admin_get(state, row.id).await
+}
+
+pub async fn admin_move(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: MoveDatabaseRequest,
+) -> AppResult<AdminDatabase> {
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    ensure_idle(&row)?;
+    if let Some(node_id) = req.node_id {
+        let node =
+            repo::fleet::get_node(&mut *tx, node_id).await?.ok_or_else(|| AppError::field("node_id", "not_found"))?;
+        if Some(node_id) == row.inst_node_id {
+            return Err(AppError::field("node_id", "same_node"));
+        }
+        if !controller::serves(node.pool, row.tier) {
+            return Err(AppError::field("node_id", "wrong_pool"));
+        }
+    }
+    let params = json!({ "reason": "operator", "node_id": req.node_id, "force": req.force, "phase": "stopping" });
+    repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
+    audit_db(&mut tx, &audit, &row, "database.move_started", json!({ "node_id": req.node_id, "force": req.force }))
+        .await?;
+    repo::fleet::notify_scheduler(&mut tx).await?;
+    tx.commit().await?;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.apply(state).await;
+    admin_get(state, row.id).await
+}

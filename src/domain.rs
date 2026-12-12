@@ -62,13 +62,20 @@ impl Role {
     /// Token scopes a member with this role may delegate (and keep using).
     pub fn grantable_scopes(self) -> ScopeSet {
         match self {
-            Role::Viewer => ScopeSet::from_iter([Scope::ProjectsRead, Scope::VariablesRead, Scope::MembersRead]),
+            Role::Viewer => ScopeSet::from_iter([
+                Scope::ProjectsRead,
+                Scope::VariablesRead,
+                Scope::MembersRead,
+                Scope::DatabasesRead,
+            ]),
             Role::Developer => ScopeSet::from_iter([
                 Scope::ProjectsRead,
                 Scope::ProjectsWrite,
                 Scope::VariablesRead,
                 Scope::VariablesWrite,
                 Scope::MembersRead,
+                Scope::DatabasesRead,
+                Scope::DatabasesWrite,
             ]),
             Role::Admin | Role::Owner => ScopeSet::all(),
         }
@@ -118,6 +125,7 @@ text_enum!(
         Stopped => "stopped",
         Failed => "failed",
         Lost => "lost",
+        Sleeping => "sleeping",
     }
 );
 
@@ -140,11 +148,13 @@ text_enum!(
         ApprovalsRead => "approvals:read",
         AuditRead => "audit:read",
         MembersRead => "members:read",
+        DatabasesRead => "databases:read",
+        DatabasesWrite => "databases:write",
     }
 );
 
 impl Scope {
-    fn bit(self) -> u8 {
+    fn bit(self) -> u16 {
         match self {
             Scope::ProjectsRead => 1,
             Scope::ProjectsWrite => 1 << 1,
@@ -153,13 +163,15 @@ impl Scope {
             Scope::ApprovalsRead => 1 << 4,
             Scope::AuditRead => 1 << 5,
             Scope::MembersRead => 1 << 6,
+            Scope::DatabasesRead => 1 << 7,
+            Scope::DatabasesWrite => 1 << 8,
         }
     }
 }
 
 /// Small bitset of scopes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ScopeSet(u8);
+pub struct ScopeSet(u16);
 
 impl ScopeSet {
     pub fn all() -> Self {
@@ -225,7 +237,69 @@ text_enum!(EnvironmentKind { Production => "production", Preview => "preview" })
 
 text_enum!(ApprovalStatus { Pending => "pending", Approved => "approved", Rejected => "rejected", Expired => "expired" });
 
-text_enum!(ApprovalAction { VariableSet => "variable.set", VariableDelete => "variable.delete" });
+text_enum!(
+    ApprovalAction {
+        VariableSet => "variable.set",
+        VariableDelete => "variable.delete",
+        DatabaseCreate => "database.create",
+        DatabaseBackup => "database.backup",
+        DatabaseRestore => "database.restore",
+        DatabaseCredentialsRotate => "database.credentials_rotate",
+        DatabaseExtensionAdd => "database.extension_add",
+        DatabaseExtensionRemove => "database.extension_remove",
+        DatabaseSession => "database.session",
+        DatabaseQuery => "database.query",
+    }
+);
+
+impl ApprovalAction {
+    /// Approving these runs nothing: the requester retries with `X-Approval-Id`.
+    pub fn is_retry_gated(self) -> bool {
+        matches!(self, ApprovalAction::DatabaseSession | ApprovalAction::DatabaseQuery)
+    }
+}
+
+text_enum!(DatabaseKind { Project => "project", Workspace => "workspace" });
+
+text_enum!(DatabaseTier { Free => "free", Paid => "paid" });
+
+impl DatabaseTier {
+    pub fn pool(self) -> Pool {
+        match self {
+            DatabaseTier::Free => Pool::DbFree,
+            DatabaseTier::Paid => Pool::DbPaid,
+        }
+    }
+}
+
+text_enum!(
+    /// `sleeping` is derived from the serving instance; the rest is stored.
+    DatabaseStatus {
+        Provisioning => "provisioning",
+        Ready => "ready",
+        Sleeping => "sleeping",
+        Restoring => "restoring",
+        Moving => "moving",
+        Failed => "failed",
+        Deleting => "deleting",
+    }
+);
+
+text_enum!(
+    /// Tenant roles inside a database (`project_<ref>` roles are Workspace DB only).
+    DbRole { App => "app", Migration => "migration", Readonly => "readonly" }
+);
+
+text_enum!(
+    /// Extensions tenants may install (DB-11).
+    Extension {
+        Vector => "vector",
+        PgStatStatements => "pg_stat_statements",
+        Pgcrypto => "pgcrypto",
+        Citext => "citext",
+        PgTrgm => "pg_trgm",
+    }
+);
 
 /// Who did something. Stored denormalised so names survive deletions.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -285,6 +359,9 @@ mod tests {
         assert_eq!(ScopeSet::from_iter([]).implied_role(), Role::Viewer);
         assert_eq!(ScopeSet::try_from(vec!["projects:read".to_owned()]).map(|s| s.implied_role()), Ok(Role::Viewer));
         assert!(ScopeSet::try_from(vec!["root".to_owned()]).is_err());
-        assert_eq!(ScopeSet::all().to_vec().len(), 7);
+        assert_eq!(ScopeSet::all().to_vec().len(), 9);
+        assert!(Role::Viewer.grantable_scopes().contains(Scope::DatabasesRead));
+        assert!(!Role::Viewer.grantable_scopes().contains(Scope::DatabasesWrite));
+        assert_eq!(ScopeSet::from_iter([Scope::DatabasesWrite]).implied_role(), Role::Developer);
     }
 }

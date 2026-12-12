@@ -43,6 +43,21 @@ pub enum Action {
     ApprovalsRead,
     ApprovalDecide,
     AuditRead,
+    /// List/get databases, backups, schema, extensions (database.md "Permissions").
+    DatabaseRead,
+    /// Read-only console queries, `readonly` sessions, tunnels.
+    DatabaseConnect,
+    /// Create, write queries, `app`/`migration` sessions, restore, rotate,
+    /// extensions, backup now. Tokens on production go through approval.
+    DatabaseWrite,
+    /// The same on production for humans (admin+).
+    DatabaseWriteProduction,
+    /// `PATCH` settings and delete: humans only.
+    DatabaseAdmin,
+    /// The Workspace DB and its access listing.
+    WorkspaceDatabaseRead,
+    /// Workspace DB create and access grants: humans only.
+    WorkspaceDatabaseAdmin,
 }
 
 /// What API tokens may do for an action.
@@ -105,6 +120,13 @@ fn rule(action: Action) -> Rule {
         ApprovalsRead => r(Admin, TokenRule::Scope(Scope::ApprovalsRead), Listing),
         ApprovalDecide => r(Admin, Denied, Project),
         AuditRead => r(Admin, TokenRule::Scope(Scope::AuditRead), Listing),
+        DatabaseRead => r(Viewer, TokenRule::Scope(Scope::DatabasesRead), Project),
+        DatabaseConnect => r(Developer, TokenRule::Scope(Scope::DatabasesRead), Project),
+        DatabaseWrite => r(Developer, TokenRule::Scope(Scope::DatabasesWrite), Project),
+        DatabaseWriteProduction => r(Admin, TokenRule::Scope(Scope::DatabasesWrite), Project),
+        DatabaseAdmin => r(Admin, Denied, Project),
+        WorkspaceDatabaseRead => r(Viewer, TokenRule::Scope(Scope::DatabasesRead), Workspace),
+        WorkspaceDatabaseAdmin => r(Admin, Denied, Workspace),
     }
 }
 
@@ -300,5 +322,40 @@ mod tests {
         assert_eq!(token.project_filter(), Some(pinned));
         let human = Access::for_account(ws, Uuid::now_v7(), Role::Viewer);
         assert!(human.require_in_project(ProjectRead, Uuid::now_v7()).is_ok());
+    }
+
+    /// database.md "Permissions and approvals", row by row.
+    #[test]
+    fn database_matrix() {
+        let ws = Uuid::now_v7();
+        let viewer = Access::for_account(ws, Uuid::now_v7(), Role::Viewer);
+        let dev = Access::for_account(ws, Uuid::now_v7(), Role::Developer);
+        let admin = Access::for_account(ws, Uuid::now_v7(), Role::Admin);
+        let owner = Access::for_account(ws, Uuid::now_v7(), Role::Owner);
+        let humans = |a: Action| [ok(&viewer, a), ok(&dev, a), ok(&admin, a), ok(&owner, a)];
+        assert_eq!(humans(DatabaseRead), [true, true, true, true]);
+        assert_eq!(humans(WorkspaceDatabaseRead), [true, true, true, true]);
+        assert_eq!(humans(DatabaseConnect), [false, true, true, true]);
+        assert_eq!(humans(DatabaseWrite), [false, true, true, true]);
+        assert_eq!(humans(DatabaseWriteProduction), [false, false, true, true]);
+        assert_eq!(humans(DatabaseAdmin), [false, false, true, true]);
+        assert_eq!(humans(WorkspaceDatabaseAdmin), [false, false, true, true]);
+
+        let read = Access::for_token(ws, [Scope::DatabasesRead].into_iter().collect(), Role::Developer, None);
+        let write = Access::for_token(ws, [Scope::DatabasesWrite].into_iter().collect(), Role::Developer, None);
+        let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
+        assert!(ok(&read, DatabaseRead) && ok(&read, DatabaseConnect) && !ok(&read, DatabaseWrite));
+        assert!(ok(&write, DatabaseWrite) && !ok(&write, DatabaseRead));
+        // Tokens on production are held for approval, not refused: the
+        // service checks `DatabaseWrite` for them.
+        for a in [DatabaseAdmin, WorkspaceDatabaseAdmin] {
+            assert_eq!(all.require(a).err().map(|e| e.code()), Some(ErrorCode::Forbidden), "{a:?}");
+        }
+        // A viewer's token may read but not connect (creator role check).
+        let viewer_token = Access::for_token(ws, [Scope::DatabasesRead].into_iter().collect(), Role::Viewer, None);
+        assert!(ok(&viewer_token, DatabaseRead) && !ok(&viewer_token, DatabaseConnect));
+        // Project-pinned tokens do not reach the Workspace DB.
+        let pinned = Access::for_token(ws, ScopeSet::all(), Role::Owner, Some(Uuid::now_v7()));
+        assert!(!ok(&pinned, WorkspaceDatabaseRead));
     }
 }

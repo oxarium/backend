@@ -88,6 +88,18 @@ services:
       AGENT_BIND_ADDR: 0.0.0.0:8443
       AGENT_PUBLIC_HOSTS: ${AGENT_PUBLIC_HOSTS:-oxarium-backend-1,backend,localhost,127.0.0.1}
       AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL:-https://localhost:8490}
+      # Managed databases (iteration 3): on when both images and backup storage
+      # are set (see .env.example; the dev registry and S3 are in
+      # ../node/dev/compose.dataplane.yaml on the same network).
+      POSTGRES_IMAGE: ${POSTGRES_IMAGE:-}
+      ROUTER_IMAGE: ${ROUTER_IMAGE:-}
+      ROUTER_REPLICAS: ${ROUTER_REPLICAS:-1}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-us-east-1}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+      BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+      BACKUP_S3_FORCE_PATH_STYLE: ${BACKUP_S3_FORCE_PATH_STYLE:-true}
     ports:
       - "127.0.0.1:8480:8080"
       - "127.0.0.1:8490:8443"

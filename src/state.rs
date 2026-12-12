@@ -82,6 +82,7 @@ pub struct AppInner {
     pub tokens: TtlCache<[u8; 32], TokenPrincipal>,
     pub setup: SetupGate,
     pub fleet: Fleet,
+    pub databases: crate::db::Databases,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ impl AppState {
         let setup = SetupGate::initialize(&db, config.setup_token.as_deref()).await?;
         let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
         let fleet = Fleet::init(&config, &db, &keyring).await?;
+        let databases = crate::db::Databases::init(&db, &keyring, &fleet.ca, fleet.provider.clone()).await?;
         Ok(Self(Arc::new(AppInner {
             db,
             csrf_origins: config.csrf_origins(),
@@ -118,6 +120,7 @@ impl AppState {
             tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             setup,
             fleet,
+            databases,
         })))
     }
 }

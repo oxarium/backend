@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 publish = false
-description = "Control plane API and fleet control plane (iteration 2)"
+description = "Control plane API, fleet and managed databases (iteration 3)"
 
 [lib]
 path = "src/lib.rs"
@@ -15,13 +15,14 @@ path = "src/main.rs"
 
 [dependencies]
 # HTTP stack: HTTP/1.1 only (no h2 compiled in).
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "matched-path"] }
-hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "matched-path", "ws"] }
+hyper = { version = "1.13.1", default-features = false, features = ["server", "client", "http1"] }
+http-body-util = { version = "0.1.5", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server", "http1", "service", "server-graceful"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["cors", "catch-panic", "timeout", "fs"] }
 http = "1.6.0"
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util"] }
 
 # Database
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "derive", "macros", "migrate", "uuid", "time", "json"] }
@@ -37,6 +38,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11.3", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 totp-rs = { version = "6.0.0", default-features = false }
@@ -48,6 +50,16 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
 x509-parser = { version = "0.18.1", default-features = false, features = ["verify"] }
+# Router `control` listener: chain check against the fleet CA without a DNS
+# name (the router's service certificate carries only a SAN URI).
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+# Backup storage: S3 request signing (SigV4, sans-IO) over our own HTTP/1.1
+# client; webpki-roots for https endpoints (the image has no CA bundle).
+rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto", "full"] }
+webpki-roots = { version = "1.0.12", default-features = false }
+url = { version = "2.5.9", default-features = false, features = ["std"] }
+# Row streams from sqlx (the routes snapshot is written while rows arrive).
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 # Safe getrlimit/setrlimit (raise the open-files soft limit at startup).
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 
@@ -58,9 +70,9 @@ governor = { version = "0.10.4", default-features = false, features = ["std"] }
 mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
-# Simulated node agent in the integration tests and the fleet scale test.
-hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
-http-body-util = { version = "0.1.5", default-features = false }
+# WebSocket client for the tunnel tests (the version axum's `ws` uses).
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 
 [profile.release]
 opt-level = 3

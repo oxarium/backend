@@ -55,8 +55,14 @@ pub struct NodeDetail {
 #[derive(Clone, Debug, Serialize)]
 pub struct Instance {
     pub id: Uuid,
-    pub workload_id: Uuid,
+    /// `container` or `postgres`.
+    pub kind: String,
+    /// `null` for postgres instances.
+    pub workload_id: Option<Uuid>,
+    /// The workload name, or the database ref of a postgres instance.
     pub workload_name: String,
+    /// `null` for containers.
+    pub database_id: Option<Uuid>,
     pub node_id: Uuid,
     pub node_hostname: String,
     pub generation: i64,
@@ -196,8 +202,26 @@ pub struct HealthSpec {
     pub failure_threshold: u32,
 }
 
+/// A port a host-network instance listens on (fleet-protocol.md, iteration 3).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostPort {
+    pub port: u16,
+    pub interface: String,
+    #[serde(default)]
+    pub allow_from: Vec<String>,
+}
+
+fn is_bridge(network: &str) -> bool {
+    network == "bridge"
+}
+
+fn bridge() -> String {
+    "bridge".to_owned()
+}
+
 /// Normalized container spec (defaults filled in); stored as JSON and sent
-/// to agents as is.
+/// to agents as is. The iteration-3 fields are left out while at their
+/// defaults, so iteration-2 specs and agents see the same documents.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContainerSpec {
     pub image: String,
@@ -208,6 +232,12 @@ pub struct ContainerSpec {
     pub ports: Vec<PortSpec>,
     pub sandbox: String,
     pub health: Option<HealthSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default = "bridge", skip_serializing_if = "is_bridge")]
+    pub network: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_ports: Vec<HostPort>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -233,6 +263,13 @@ pub struct HealthInput {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct HostPortInput {
+    pub port: Option<i64>,
+    pub interface: Option<String>,
+    pub allow_from: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct ContainerSpecInput {
     pub image: Option<String>,
     pub command: Option<Vec<String>>,
@@ -242,6 +279,16 @@ pub struct ContainerSpecInput {
     pub ports: Option<Vec<PortInput>>,
     pub sandbox: Option<String>,
     pub health: Option<HealthInput>,
+    pub identity: Option<String>,
+    pub network: Option<String>,
+    pub host_ports: Option<Vec<HostPortInput>>,
+}
+
+const HOST_PORTS_MAX: usize = 8;
+const ALLOW_FROM_MAX: usize = 16;
+
+fn is_ipv4_cidr(text: &str) -> bool {
+    crate::fleet::ipam::Ipv4Cidr::parse(text).is_some()
 }
 
 fn is_env_name(key: &str) -> bool {
@@ -393,7 +440,51 @@ impl ContainerSpecInput {
             }
         });
 
-        ContainerSpec { image, command, args, env, resources, ports, sandbox, health }
+        let identity = match self.identity.as_deref() {
+            None => None,
+            Some(id) if crate::fleet::pki::SERVICE_IDENTITIES.contains(&id) => Some(id.to_owned()),
+            Some(_) => {
+                v.error(&f("identity"), "invalid_value");
+                None
+            }
+        };
+        let network = self.network.unwrap_or_else(bridge);
+        if network != "bridge" && network != "host" {
+            v.error(&f("network"), "invalid_value");
+        }
+        let raw_host_ports = self.host_ports.unwrap_or_default();
+        if !raw_host_ports.is_empty() && network != "host" {
+            v.error(&f("host_ports"), "requires_host_network");
+        }
+        if raw_host_ports.len() > HOST_PORTS_MAX {
+            v.error(&f("host_ports"), "too_many");
+        }
+        let mut host_ports: Vec<HostPort> = Vec::new();
+        for (i, hp) in raw_host_ports.into_iter().enumerate() {
+            let pf = |name: &str| format!("{prefix}.host_ports[{i}].{name}");
+            let port = u16::try_from(int_in(v, &pf("port"), hp.port, None, 1, 65535)).unwrap_or(1);
+            let interface = hp.interface.unwrap_or_default();
+            if interface.is_empty() {
+                v.error(&pf("interface"), "required");
+            } else if !matches!(interface.as_str(), "overlay" | "advertise" | "loopback") {
+                v.error(&pf("interface"), "invalid_value");
+            }
+            if host_ports.iter().any(|p| p.port == port && p.interface == interface) {
+                v.error(&pf("port"), "duplicate");
+            }
+            let allow_from = hp.allow_from.unwrap_or_default();
+            if allow_from.len() > ALLOW_FROM_MAX {
+                v.error(&pf("allow_from"), "too_many");
+            }
+            for (j, cidr) in allow_from.iter().enumerate() {
+                if !is_ipv4_cidr(cidr) {
+                    v.error(&format!("{prefix}.host_ports[{i}].allow_from[{j}]"), "invalid_format");
+                }
+            }
+            host_ports.push(HostPort { port, interface, allow_from });
+        }
+
+        ContainerSpec { image, command, args, env, resources, ports, sandbox, health, identity, network, host_ports }
     }
 }
 
@@ -468,7 +559,8 @@ pub struct DesiredNode {
 #[derive(Debug, Serialize)]
 pub struct DesiredInstance {
     pub id: Uuid,
-    pub workload_id: Uuid,
+    /// `null` for postgres instances (they belong to a database).
+    pub workload_id: Option<Uuid>,
     pub generation: i64,
     pub kind: String,
     pub desired_state: String,
@@ -525,6 +617,8 @@ pub enum ReportedState {
     Stopping,
     Stopped,
     Failed,
+    /// Postgres instances only: stopped by the agent after `sleep_after_s`.
+    Sleeping,
 }
 
 impl ReportedState {
@@ -537,6 +631,7 @@ impl ReportedState {
             Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
+            Self::Sleeping => "sleeping",
         }
     }
 }
@@ -587,6 +682,96 @@ pub struct InstanceReport {
     pub healthy: Option<bool>,
     #[serde(default)]
     pub address: Option<String>,
+    /// Postgres instances: the `postgres` block (kept as JSON; see
+    /// [`PostgresReport`] for the fields the control plane reads).
+    #[serde(default)]
+    pub postgres: Option<Value>,
+}
+
+/// Fields of an instance report's `postgres` block the control plane reads.
+#[derive(Debug, Default, Deserialize)]
+pub struct PostgresReport {
+    #[serde(default)]
+    pub size_bytes: Option<i64>,
+    #[serde(default)]
+    pub connections: Option<i64>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_active_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub last_archived_wal: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_archived_wal_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub archive_failing: bool,
+    #[serde(default)]
+    pub over_quota: bool,
+    #[serde(default)]
+    pub backups: Vec<BackupReport>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackupReport {
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+    #[serde(default)]
+    pub size_bytes: i64,
+}
+
+/// `POST /agent/v1/instances/{id}/certificate`.
+#[derive(Debug, Serialize)]
+pub struct ServiceCertResponse {
+    pub certificate_pem: String,
+    pub ca_pem: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub renew_after: OffsetDateTime,
+}
+
+/// `POST /agent/v1/router/report`.
+#[derive(Debug, Deserialize)]
+pub struct RouterReport {
+    pub router_version: String,
+    #[serde(default)]
+    pub databases: Vec<RouterDatabaseReport>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RouterDatabaseReport {
+    #[serde(rename = "ref")]
+    pub db_ref: String,
+    #[serde(default)]
+    pub clients: u64,
+    #[serde(default)]
+    pub server_connections: u64,
+    #[serde(default)]
+    pub waiting: u64,
+    #[serde(default)]
+    pub wakes: Option<WakeReport>,
+    #[serde(default)]
+    pub errors: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WakeReport {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub p50_ms: u64,
+    #[serde(default)]
+    pub p95_ms: u64,
+    #[serde(default)]
+    pub max_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeReport {
+    pub id: Uuid,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub bytes_used: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -615,6 +800,8 @@ pub struct Report {
     #[serde(default)]
     pub operations: Vec<OperationReport>,
     pub wireguard: Option<WireguardReport>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeReport>,
 }
 
 #[derive(Debug, Serialize)]

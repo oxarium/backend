@@ -21,7 +21,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use handlers::{admin, approvals, auth, me, projects, system, workspaces};
+use handlers::{admin, approvals, auth, databases, me, projects, system, workspaces};
 
 /// Default request body limit.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -29,6 +29,14 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 /// JSON-escaped, so this one route accepts more (the value itself is still
 /// capped at 32768 bytes).
 pub const VARIABLE_BODY_LIMIT: usize = 256 * 1024;
+/// `POST .../query`: SQL up to 100 KiB, JSON-escaped.
+pub const QUERY_BODY_LIMIT: usize = 640 * 1024;
+/// Console queries run up to 60 s; the router connection and the result
+/// transfer get the rest.
+const LONG_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Retry of an approved database request.
+pub const APPROVAL_ID: http::HeaderName = http::HeaderName::from_static("x-approval-id");
 
 fn cors(state: &AppState) -> CorsLayer {
     let origins: Vec<HeaderValue> =
@@ -37,7 +45,7 @@ fn cors(state: &AppState) -> CorsLayer {
         .allow_origin(AllowOrigin::list(origins))
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
-        .allow_headers([CONTENT_TYPE, AUTHORIZATION, middleware::REQUEST_ID, middleware::CHANGE_REASON])
+        .allow_headers([CONTENT_TYPE, AUTHORIZATION, middleware::REQUEST_ID, middleware::CHANGE_REASON, APPROVAL_ID])
         .expose_headers([middleware::REQUEST_ID, RETRY_AFTER])
         .max_age(Duration::from_secs(600))
 }
@@ -121,11 +129,52 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
         .route("/v1/admin/audit", get(admin::audit))
+        // databases
+        .route("/v1/projects/{project_id}/databases", get(databases::list_for_project))
+        .route(
+            "/v1/environments/{environment_id}/database",
+            get(databases::get_for_environment).post(databases::create),
+        )
+        .route("/v1/databases/{database_id}", get(databases::get).patch(databases::update).delete(databases::delete))
+        .route("/v1/databases/{database_id}/backups", get(databases::backups).post(databases::backup_now))
+        .route("/v1/databases/{database_id}/restore", post(databases::restore))
+        .route("/v1/databases/{database_id}/credentials/rotate", post(databases::rotate))
+        .route("/v1/databases/{database_id}/extensions", get(databases::extensions))
+        .route(
+            "/v1/databases/{database_id}/extensions/{extension}",
+            put(databases::add_extension).delete(databases::remove_extension),
+        )
+        .route("/v1/databases/{database_id}/schema", get(databases::schema))
+        .route("/v1/databases/{database_id}/sessions", get(databases::list_sessions).post(databases::create_session))
+        .route("/v1/databases/{database_id}/sessions/{db_session_id}", delete(databases::revoke_session))
+        .route(
+            "/v1/workspaces/{workspace_id}/database",
+            get(databases::workspace_database).post(databases::create_workspace_database),
+        )
+        .route("/v1/workspaces/{workspace_id}/database/access", get(databases::list_access))
+        .route("/v1/workspaces/{workspace_id}/database/access/{project_id}", put(databases::put_access))
+        .route("/v1/admin/databases", get(databases::admin_list))
+        .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
+        .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
+}
+
+/// Routes that run longer than the request timeout: console queries (up to
+/// 60 s plus connection setup) and the tunnel upgrade (which itself
+/// answers at once; the relay runs on the upgraded connection).
+fn long_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/databases/{database_id}/query",
+            post(databases::query).layer(DefaultBodyLimit::max(QUERY_BODY_LIMIT)),
+        )
+        .route("/v1/databases/{database_id}/tunnel", get(databases::tunnel))
 }
 
 /// Builds the application with its full middleware stack.
 pub fn router(state: AppState) -> Router {
-    let routes = api_routes();
+    let routes = api_routes()
+        .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, state.config.request_timeout))
+        .merge(long_routes().layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, LONG_TIMEOUT)));
     let routes = match state.config.dashboard_dir.as_deref() {
         Some(dir) => {
             let spa = spa::Spa::new(dir);
@@ -138,7 +187,6 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(axum::middleware::from_fn(middleware::change_reason))
         .layer(from_fn_with_state(state.clone(), middleware::csrf))
-        .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, state.config.request_timeout))
         .layer(cors(&state))
         .layer(CatchPanicLayer::new())
         .layer(from_fn_with_state(state.clone(), middleware::envelope))

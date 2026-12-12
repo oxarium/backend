@@ -451,6 +451,8 @@ pub async fn set_status(conn: &mut PgConnection, id: Uuid, status: NodeStatus) -
 /// Instances on a node are deleted when it is removed; pending operations fail.
 pub async fn evict_node(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM instances WHERE node_id = $1").bind(id).execute(&mut *conn).await?;
+    // Volumes left on the node go with it.
+    sqlx::query("DELETE FROM volumes WHERE node_id = $1").bind(id).execute(&mut *conn).await?;
     sqlx::query(
         "UPDATE operations SET state = 'failed', message = 'node removed', updated_at = now(), completed_at = now() \
          WHERE node_id = $1 AND state IN ('pending', 'running')",
@@ -516,7 +518,9 @@ pub struct HealthChange {
 /// Re-derives every node's health from its last report (healthy < 30 s,
 /// suspect < 2 min, down after; unknown if it never reported). Rows are
 /// only touched when the value changes, so concurrent runs on several
-/// replicas each see a transition once.
+/// replicas each see a transition once. The rows to change are locked in id
+/// order first (the fleet lock order), so the sweep cannot deadlock with a
+/// scheduler pass or another replica's sweep.
 pub async fn refresh_health(db: impl PgExecutor<'_>) -> Result<Vec<HealthChange>, sqlx::Error> {
     let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "WITH derived AS ( \
@@ -524,9 +528,20 @@ pub async fn refresh_health(db: impl PgExecutor<'_>) -> Result<Vec<HealthChange>
                              WHEN last_report_at > now() - interval '30 seconds' THEN 'healthy' \
                              WHEN last_report_at > now() - interval '2 minutes' THEN 'suspect' \
                              ELSE 'down' END AS health \
-             FROM nodes WHERE status <> 'removed') \
-         UPDATE nodes n SET health = d.health, updated_at = now() FROM derived d \
-         WHERE n.id = d.id AND n.health <> d.health \
+             FROM nodes WHERE status <> 'removed'), \
+         locked AS ( \
+             SELECT n.id FROM nodes n JOIN derived d ON d.id = n.id WHERE n.health <> d.health \
+             ORDER BY n.id FOR NO KEY UPDATE OF n) \
+         UPDATE nodes n SET health = CASE WHEN n.last_report_at IS NULL THEN 'unknown' \
+                                          WHEN n.last_report_at > now() - interval '30 seconds' THEN 'healthy' \
+                                          WHEN n.last_report_at > now() - interval '2 minutes' THEN 'suspect' \
+                                          ELSE 'down' END, \
+                            updated_at = now() \
+         FROM locked l WHERE n.id = l.id \
+           AND n.health <> CASE WHEN n.last_report_at IS NULL THEN 'unknown' \
+                                WHEN n.last_report_at > now() - interval '30 seconds' THEN 'healthy' \
+                                WHEN n.last_report_at > now() - interval '2 minutes' THEN 'suspect' \
+                                ELSE 'down' END \
          RETURNING n.id, n.hostname, old.health, new.health",
     )
     .fetch_all(db)
@@ -569,13 +584,15 @@ pub async fn snapshot_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<S
 #[derive(FromRow)]
 struct DesiredInstanceRow {
     id: Uuid,
-    workload_id: Uuid,
+    workload_id: Option<Uuid>,
     generation: i64,
     kind: String,
     desired_state: String,
     spec: Value,
 }
 
+/// The node's instances as stored (postgres specs still lack their secrets,
+/// see `fleet::agent::snapshot`).
 pub async fn snapshot_instances(conn: &mut PgConnection, node_id: Uuid) -> Result<Vec<DesiredInstance>, sqlx::Error> {
     let rows: Vec<DesiredInstanceRow> = sqlx::query_as(
         "SELECT id, workload_id, generation, kind, desired_state, spec FROM instances WHERE node_id = $1 ORDER BY id",
@@ -646,13 +663,24 @@ pub struct InstanceReportRow {
 /// Stores reported states for the node's own instances (others are
 /// ignored). Returns whether any reported-running instance is the
 /// replacement of a retiring one (the scheduler can finish that move).
+/// What a batch of instance reports changed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InstanceReportOutcome {
+    /// A replacement instance became ready (the old one can go).
+    pub moved: bool,
+    /// A postgres instance changed state (the database controller acts).
+    pub postgres_changed: bool,
+    /// A serving postgres instance changed address (routes change).
+    pub routes_changed: bool,
+}
+
 pub async fn record_instance_reports(
     conn: &mut PgConnection,
     node_id: Uuid,
     reports: &[InstanceReportRow],
-) -> Result<bool, sqlx::Error> {
+) -> Result<InstanceReportOutcome, sqlx::Error> {
     if reports.is_empty() {
-        return Ok(false);
+        return Ok(InstanceReportOutcome::default());
     }
     let ids: Vec<Uuid> = reports.iter().map(|r| r.id).collect();
     let generations: Vec<i64> = reports.iter().map(|r| r.generation).collect();
@@ -662,7 +690,7 @@ pub async fn record_instance_reports(
     let started: Vec<Option<OffsetDateTime>> = reports.iter().map(|r| r.started_at).collect();
     let healthy: Vec<Option<bool>> = reports.iter().map(|r| r.healthy).collect();
     let addresses: Vec<Option<&str>> = reports.iter().map(|r| r.address.as_deref()).collect();
-    let moved: bool = sqlx::query_scalar(
+    let (moved, postgres_changed, routes_changed): (bool, bool, bool) = sqlx::query_as(
         "WITH r AS (SELECT * FROM UNNEST($2::uuid[], $3::bigint[], $4::text[], $5::text[], $6::int[], \
                                          $7::timestamptz[], $8::bool[], $9::text[]) \
                     AS t(id, generation, state, message, restarts, started_at, healthy, address)), \
@@ -670,9 +698,15 @@ pub async fn record_instance_reports(
                            restarts = r.restarts, started_at = r.started_at, healthy = r.healthy, \
                            address = r.address, reported_at = now() \
                     FROM r WHERE i.id = r.id AND i.node_id = $1 \
-                    RETURNING i.id, i.state, i.state_generation, i.generation) \
-         SELECT EXISTS (SELECT 1 FROM u JOIN instances old ON old.replaced_by = u.id \
-                        WHERE u.state = 'running' AND u.state_generation = u.generation)",
+                    RETURNING i.id, i.kind, new.state, new.state_generation, i.generation, \
+                              old.state AS old_state, old.state_generation AS old_generation, \
+                              old.address AS old_address, new.address) \
+         SELECT EXISTS (SELECT 1 FROM u JOIN instances prev ON prev.replaced_by = u.id \
+                        WHERE u.state = 'running' AND u.state_generation = u.generation), \
+                EXISTS (SELECT 1 FROM u WHERE u.kind = 'postgres' AND (u.state <> u.old_state \
+                        OR u.state_generation IS DISTINCT FROM u.old_generation)), \
+                EXISTS (SELECT 1 FROM u JOIN databases d ON d.instance_id = u.id \
+                        WHERE u.address IS DISTINCT FROM u.old_address)",
     )
     .bind(node_id)
     .bind(&ids)
@@ -685,7 +719,7 @@ pub async fn record_instance_reports(
     .bind(&addresses)
     .fetch_one(conn)
     .await?;
-    Ok(moved)
+    Ok(InstanceReportOutcome { moved, postgres_changed, routes_changed })
 }
 
 /// Applies operation results for the node's own operations; final states
@@ -728,8 +762,10 @@ pub async fn record_operation_reports(
 #[derive(FromRow)]
 struct InstanceRow {
     id: Uuid,
-    workload_id: Uuid,
+    kind: String,
+    workload_id: Option<Uuid>,
     workload_name: String,
+    database_id: Option<Uuid>,
     node_id: Uuid,
     node_hostname: String,
     generation: i64,
@@ -751,7 +787,9 @@ impl From<InstanceRow> for Instance {
         };
         Instance {
             id: r.id,
+            kind: r.kind,
             workload_id: r.workload_id,
+            database_id: r.database_id,
             workload_name: r.workload_name,
             node_id: r.node_id,
             node_hostname: r.node_hostname,
@@ -768,15 +806,17 @@ impl From<InstanceRow> for Instance {
 
 macro_rules! instance_select {
     () => {
-        "SELECT i.id, i.workload_id, w.name AS workload_name, i.node_id, n.hostname AS node_hostname, i.generation, \
-                i.state, n.health AS node_health, i.healthy, i.address, i.restarts, i.started_at, i.message \
-         FROM instances i JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id "
+        "SELECT i.id, i.kind, i.workload_id, COALESCE(w.name, d.ref, '') AS workload_name, i.database_id, i.node_id, \
+                n.hostname AS node_hostname, i.generation, i.state, n.health AS node_health, i.healthy, i.address, \
+                i.restarts, i.started_at, i.message \
+         FROM instances i LEFT JOIN system_workloads w ON w.id = i.workload_id \
+         LEFT JOIN databases d ON d.id = i.database_id JOIN nodes n ON n.id = i.node_id "
     };
 }
 
 pub async fn instances_of_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Instance>, sqlx::Error> {
     let rows: Vec<InstanceRow> =
-        sqlx::query_as(concat!(instance_select!(), "WHERE i.node_id = $1 ORDER BY w.name, i.id"))
+        sqlx::query_as(concat!(instance_select!(), "WHERE i.node_id = $1 ORDER BY i.kind, workload_name, i.id"))
             .bind(node_id)
             .fetch_all(db)
             .await?;

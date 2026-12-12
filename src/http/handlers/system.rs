@@ -10,6 +10,10 @@ use crate::state::AppState;
 
 pub const FEATURES: &[&str] =
     &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet"];
+/// With managed databases configured (`POSTGRES_IMAGE`, `ROUTER_IMAGE`,
+/// `BACKUP_S3_*`).
+pub const FEATURES_WITH_DATABASES: &[&str] =
+    &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet", "databases"];
 
 pub async fn healthz() -> &'static str {
     "ok"
@@ -25,5 +29,6 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 }
 
 pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
-    Json(Meta { version: env!("CARGO_PKG_VERSION"), setup_required: !state.setup.is_done(), features: FEATURES })
+    let features = if state.config.databases.enabled() { FEATURES_WITH_DATABASES } else { FEATURES };
+    Json(Meta { version: env!("CARGO_PKG_VERSION"), setup_required: !state.setup.is_done(), features })
 }

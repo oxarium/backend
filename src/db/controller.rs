@@ -1,0 +1,777 @@
+//! The database controller (database.md "Lifecycle"): places instances,
+//! drives provisioning, restore and move (make-before-break), reacts to
+//! node failure and drains, acts on operation results, keeps `ingress_from`
+//! in step with the routers, deletes released volumes after 24 h and queues
+//! system migrations.
+//!
+//! It runs inside the scheduler loop under the scheduler's advisory lock
+//! (one controller in the cluster at a time, and placements never race the
+//! container scheduler). Each database is handled in its own transaction:
+//! database row first, then node rows, then instances, volumes and
+//! operations, then `fleet_state` (routes generation).
+
+use std::collections::{BTreeSet, HashMap};
+
+use serde_json::{Value, json};
+use sqlx::{Acquire, PgConnection};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::db::{migrations, spec};
+use crate::domain::{Actor, DatabaseTier, NodeHealth, NodeStatus, Pool};
+use crate::error::{AppError, AppResult};
+use crate::fleet::scheduler::{SchedNode, place_database};
+use crate::repo::databases::{DatabaseRow, DbInstanceRow};
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::state::AppState;
+
+/// Released volumes are deleted after this many hours.
+pub const KEEP_VOLUME_H: i32 = 24;
+/// A restore or move that has not finished by then fails.
+const OP_TIMEOUT: time::Duration = time::Duration::minutes(30);
+const BATCH: i64 = 200;
+
+/// What to do after a transaction committed.
+#[derive(Debug, Default)]
+pub struct Effects {
+    pub bumped: Vec<(Uuid, i64)>,
+    pub kick: bool,
+    /// A routes generation already bumped (the controller's own bump).
+    pub routes: Option<i64>,
+    /// Routers must see a committed change: bump after the commit
+    /// ([`crate::db::routes::changed`]).
+    pub routes_changed: bool,
+}
+
+/// Per-database steps that changed what routers see do not bump the routes
+/// generation in their own transactions (one hot row, held until each
+/// commit): the pass bumps it once after they committed. Set until that bump
+/// succeeds, and at startup (a crash between a commit and the bump).
+#[derive(Debug)]
+pub struct RoutesDirty(std::sync::atomic::AtomicBool);
+
+impl Default for RoutesDirty {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(true))
+    }
+}
+
+impl RoutesDirty {
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take(&self) -> bool {
+        self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Effects {
+    /// Call after the commit.
+    pub async fn apply(self, state: &AppState) {
+        state.fleet.hub.publish_all(&self.bumped);
+        if let Some(generation) = self.routes {
+            state.databases.routes.publish(generation);
+        }
+        if self.kick {
+            state.fleet.kick_scheduler();
+        }
+        if self.routes_changed {
+            crate::db::routes::changed(state).await;
+        }
+    }
+
+    pub fn merge(&mut self, other: Effects) {
+        self.bumped.extend(other.bumped);
+        self.kick |= other.kick;
+        self.routes = self.routes.max(other.routes);
+        self.routes_changed |= other.routes_changed;
+    }
+}
+
+/// CPU and memory a database instance reserves on its node: its limits.
+/// The `db-free` memory overcommit (4.0) applies to node capacity in the
+/// scheduler's fit, as for containers (fleet-protocol.md "Fit").
+pub fn accounted(_tier: DatabaseTier, cpu_millis: i64, memory_bytes: i64) -> (i64, i64) {
+    (cpu_millis, memory_bytes)
+}
+
+/// Rebuilds the specs of a database's instances (its row locked by the
+/// caller); returns the bumped node generations.
+pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid) -> AppResult<Vec<(Uuid, i64)>> {
+    let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    let instances = repo::databases::instances_of(conn, database_id).await?;
+    if instances.is_empty() {
+        return Ok(Vec::new());
+    }
+    let credentials = repo::databases::credentials(&mut *conn, database_id).await?;
+    let nodes: BTreeSet<Uuid> = instances.iter().map(|i| i.node_id).collect();
+    repo::fleet::lock_nodes(conn, &nodes.into_iter().collect::<Vec<_>>()).await?;
+    // Read after the node locks: an ingress refresh holds them until it commits.
+    let ingress = repo::databases::stored_ingress(&mut *conn).await?;
+    let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+    let mut changed = BTreeSet::new();
+    for inst in &instances {
+        let spec = spec::build(&spec::SpecInput {
+            db: &row,
+            credentials: &credentials,
+            volume_id: inst.volume_id,
+            ingress_from: &ingress,
+            storage: state.config.databases.backup.as_ref(),
+            init: spec::stored_init(&inst.spec),
+        });
+        if repo::databases::set_instance_spec(conn, inst.id, &spec, cpu, memory).await? {
+            changed.insert(inst.node_id);
+        }
+    }
+    Ok(repo::fleet::bump_generations(conn, &changed.into_iter().collect::<Vec<_>>(), false).await?)
+}
+
+/// Creates an instance (and its volume) on `node_id`, whose row the caller
+/// has locked.
+async fn create_instance(
+    conn: &mut PgConnection,
+    state: &AppState,
+    row: &DatabaseRow,
+    node_id: Uuid,
+    init: Value,
+) -> AppResult<Uuid> {
+    let credentials = repo::databases::credentials(&mut *conn, row.id).await?;
+    let ingress = repo::databases::stored_ingress(&mut *conn).await?;
+    let id = Uuid::now_v7();
+    let volume_id = Uuid::now_v7();
+    let spec = spec::build(&spec::SpecInput {
+        db: row,
+        credentials: &credentials,
+        volume_id,
+        ingress_from: &ingress,
+        storage: state.config.databases.backup.as_ref(),
+        init,
+    });
+    let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+    repo::databases::insert_instance(
+        conn,
+        &repo::databases::NewDbInstance {
+            id,
+            database_id: row.id,
+            node_id,
+            volume_id,
+            spec: &spec,
+            cpu_millis: cpu,
+            memory_bytes: memory,
+            quota_bytes: row.quota_bytes,
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Nodes and what is placed on them, kept current through one pass.
+struct Capacity {
+    nodes: Vec<SchedNode>,
+    used: HashMap<Uuid, (i64, i64)>,
+}
+
+impl Capacity {
+    async fn load(conn: &mut PgConnection) -> AppResult<Self> {
+        let nodes = repo::workloads::load_sched_nodes(conn).await?;
+        let used = repo::databases::node_usage(&mut *conn).await?.into_iter().map(|(n, c, m)| (n, (c, m))).collect();
+        Ok(Self { nodes, used })
+    }
+
+    fn node(&self, id: Uuid) -> Option<&SchedNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Down, removed (gone from the list) or unknown.
+    fn is_down(&self, id: Uuid) -> bool {
+        self.node(id).is_none_or(|n| n.health == NodeHealth::Down || n.status == NodeStatus::Removed)
+    }
+
+    fn place(&mut self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> Result<Uuid, &'static str> {
+        let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+        let pool = row.tier.pool();
+        let node = match preferred {
+            Some(id) => {
+                let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == id).cloned().collect();
+                place_database(&only, &self.used, pool, cpu, memory, exclude)?
+            }
+            None => place_database(&self.nodes, &self.used, pool, cpu, memory, exclude)?,
+        };
+        let entry = self.used.entry(node).or_insert((0, 0));
+        entry.0 += cpu;
+        entry.1 += memory;
+        Ok(node)
+    }
+}
+
+fn current(inst: &DbInstanceRow) -> bool {
+    inst.state_generation == Some(inst.generation)
+}
+
+fn running(inst: &DbInstanceRow) -> bool {
+    current(inst) && matches!(inst.state.as_str(), "running" | "sleeping")
+}
+
+fn failed(inst: &DbInstanceRow) -> bool {
+    current(inst) && inst.state == "failed"
+}
+
+fn stopped(inst: &DbInstanceRow) -> bool {
+    current(inst) && matches!(inst.state.as_str(), "stopped" | "sleeping")
+}
+
+fn failure_message(inst: &DbInstanceRow) -> &'static str {
+    let pulled = inst.message.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("pull"));
+    if pulled { "image_pull_failed" } else { "provision_failed" }
+}
+
+/// One controller pass. Returns whether work is left (the caller runs
+/// another pass soon).
+pub async fn run_pass(state: &AppState) -> AppResult<bool> {
+    let mut conn = state.db.acquire().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(repo::fleet::SCHEDULER_LOCK)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !locked {
+        return Ok(false);
+    }
+    let result = pass(&mut conn, state).await;
+    let unlocked =
+        sqlx::query("SELECT pg_advisory_unlock($1)").bind(repo::fleet::SCHEDULER_LOCK).execute(&mut *conn).await;
+    if unlocked.is_err() {
+        // Never hand a connection holding the lock back to the pool.
+        conn.close_on_drop();
+    }
+    result
+}
+
+async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
+    let mut effects = Effects::default();
+    let mut more = handle_operations(conn, state, &mut effects).await?;
+
+    let mut capacity = Capacity::load(conn).await?;
+    let after = *lock_cursor(state);
+    let ids = repo::databases::attention(&mut *conn, after, BATCH).await?;
+    for id in &ids {
+        let mut tx = conn.begin().await?;
+        match reconcile(&mut tx, state, &mut capacity, *id).await {
+            Ok((done, routes)) => {
+                if routes {
+                    state.databases.routes_dirty.mark();
+                }
+                tx.commit().await?;
+                effects.merge(done);
+            }
+            Err(err) => {
+                drop(tx);
+                tracing::warn!(database_id = %id, error = ?err, "database reconcile failed");
+            }
+        }
+    }
+    *lock_cursor(state) = if ids.len() as i64 == BATCH { ids.last().copied() } else { None };
+    more |= ids.len() as i64 == BATCH;
+
+    if state.databases.routes_dirty.take() {
+        match repo::databases::bump_routes(conn).await {
+            Ok(generation) => effects.routes = effects.routes.max(Some(generation)),
+            Err(err) => {
+                state.databases.routes_dirty.mark();
+                return Err(err.into());
+            }
+        }
+    }
+
+    effects.merge(sync_ingress(conn).await?);
+    more |= collect_volumes(conn, &mut effects).await?;
+    more |= queue_migrations(conn, &mut effects).await?;
+    effects.apply(state).await;
+    Ok(more)
+}
+
+fn lock_cursor(state: &AppState) -> std::sync::MutexGuard<'_, Option<Uuid>> {
+    match state.databases.cursor.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+async fn audit(conn: &mut PgConnection, row: &DatabaseRow, action: &'static str, meta: Value) -> AppResult<()> {
+    let ctx = AuditCtx::system();
+    let mut event = ctx.event(row.workspace_id, action).resource(Resource::new("database", row.id, &row.db_ref));
+    if let Some(project) = row.project_id {
+        event = event.project(project);
+    }
+    repo::audit::insert(&mut *conn, &event.meta(meta)).await?;
+    Ok(())
+}
+
+/// One database: its row is locked first.
+/// One database's step; `.1`: what routers see changed (see [`RoutesDirty`]).
+async fn reconcile(
+    conn: &mut PgConnection,
+    state: &AppState,
+    cap: &mut Capacity,
+    id: Uuid,
+) -> AppResult<(Effects, bool)> {
+    let Some(row) = repo::databases::lock_one(conn, id).await? else { return Ok((Effects::default(), false)) };
+    if row.status == "deleting" {
+        return Ok((Effects::default(), false));
+    }
+    let instances = repo::databases::instances_of(conn, id).await?;
+    let find = |iid: Option<Uuid>| iid.and_then(|iid| instances.iter().find(|i| i.id == iid));
+    let serving = find(row.instance_id);
+    let target = find(row.target_instance_id);
+    let mut fx = Effects::default();
+    let mut nodes: BTreeSet<Uuid> = BTreeSet::new();
+    let mut routes = false;
+    match row.op.as_deref() {
+        Some("restore") => {
+            restore_step(conn, state, cap, &row, serving, target, &mut nodes, &mut routes).await?;
+        }
+        Some("move") => {
+            move_step(conn, state, cap, &row, serving, target, &mut nodes, &mut routes).await?;
+        }
+        _ => {
+            if plain_step(conn, state, cap, &row, serving, &mut nodes, &mut routes).await? {
+                // A drain started a move: take its first step now.
+                if let Some(row) = repo::databases::lock_one(conn, id).await? {
+                    move_step(conn, state, cap, &row, serving, None, &mut nodes, &mut routes).await?;
+                }
+            }
+        }
+    }
+    let nodes: Vec<Uuid> = nodes.into_iter().collect();
+    fx.bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
+    Ok((fx, routes))
+}
+
+/// Places a new instance; `Ok(None)` while nothing fits.
+#[allow(clippy::too_many_arguments)]
+async fn place_new(
+    conn: &mut PgConnection,
+    state: &AppState,
+    cap: &mut Capacity,
+    row: &DatabaseRow,
+    preferred: Option<Uuid>,
+    exclude: &[Uuid],
+    init: Value,
+    nodes: &mut BTreeSet<Uuid>,
+) -> AppResult<Option<Uuid>> {
+    let node = match cap.place(row, preferred, exclude) {
+        Ok(node) => node,
+        Err(reason) => {
+            tracing::debug!(database_id = %row.id, reason, "database instance does not fit");
+            return Ok(None);
+        }
+    };
+    repo::fleet::lock_nodes(conn, &[node]).await?;
+    let id = create_instance(conn, state, row, node, init).await?;
+    nodes.insert(node);
+    Ok(Some(id))
+}
+
+async fn remove(conn: &mut PgConnection, inst: &DbInstanceRow, nodes: &mut BTreeSet<Uuid>) -> AppResult<()> {
+    repo::fleet::lock_nodes(conn, &[inst.node_id]).await?;
+    repo::databases::remove_instance(conn, inst.id, KEEP_VOLUME_H).await?;
+    nodes.insert(inst.node_id);
+    Ok(())
+}
+
+/// Clears the op and sets the status (and message).
+async fn finish_op(conn: &mut PgConnection, id: Uuid, status: &str, message: Option<&str>) -> AppResult<()> {
+    repo::databases::set_op(&mut *conn, id, status, None, None).await?;
+    if message.is_some() {
+        repo::databases::set_message(&mut *conn, id, message).await?;
+    }
+    Ok(())
+}
+
+/// Returns whether it started a move (a drain).
+#[allow(clippy::too_many_arguments)]
+async fn plain_step(
+    conn: &mut PgConnection,
+    state: &AppState,
+    cap: &mut Capacity,
+    row: &DatabaseRow,
+    serving: Option<&DbInstanceRow>,
+    nodes: &mut BTreeSet<Uuid>,
+    routes: &mut bool,
+) -> AppResult<bool> {
+    match (row.status.as_str(), serving) {
+        ("provisioning", None) => match place_new(conn, state, cap, row, None, &[], spec::init_new(), nodes).await? {
+            Some(id) => {
+                repo::databases::set_instances(&mut *conn, row.id, Some(id), None).await?;
+                repo::databases::set_message(&mut *conn, row.id, None).await?;
+            }
+            None if row.status_message.as_deref() != Some("unschedulable") => {
+                repo::databases::set_message(&mut *conn, row.id, Some("unschedulable")).await?;
+            }
+            None => {}
+        },
+        ("provisioning", Some(inst)) => {
+            if cap.is_down(inst.node_id) {
+                repo::databases::set_status(&mut *conn, row.id, "failed", Some("node_down")).await?;
+                audit(conn, row, "database.failed", json!({ "status_message": "node_down" })).await?;
+                *routes = true;
+            } else if running(inst) {
+                repo::databases::set_status(&mut *conn, row.id, "ready", None).await?;
+                audit(conn, row, "database.ready", json!({ "node_id": inst.node_id })).await?;
+                *routes = true;
+            } else if failed(inst) {
+                let message = failure_message(inst);
+                repo::databases::set_status(&mut *conn, row.id, "failed", Some(message)).await?;
+                audit(conn, row, "database.failed", json!({ "status_message": message, "detail": inst.message }))
+                    .await?;
+                *routes = true;
+            }
+        }
+        ("ready", None) => {
+            repo::databases::set_status(&mut *conn, row.id, "failed", Some("node_down")).await?;
+            audit(conn, row, "database.failed", json!({ "status_message": "node_down" })).await?;
+            *routes = true;
+        }
+        ("ready", Some(inst)) => {
+            if cap.is_down(inst.node_id) {
+                repo::databases::set_status(&mut *conn, row.id, "failed", Some("node_down")).await?;
+                audit(conn, row, "database.failed", json!({ "status_message": "node_down", "node_id": inst.node_id }))
+                    .await?;
+                *routes = true;
+            } else if failed(inst) {
+                repo::databases::set_status(&mut *conn, row.id, "failed", None).await?;
+                audit(conn, row, "database.failed", json!({ "detail": inst.message })).await?;
+                *routes = true;
+            } else if cap.node(inst.node_id).is_some_and(|n| n.status == NodeStatus::Draining)
+                && repo::databases::moving_from(&mut *conn, inst.node_id).await? == 0
+            {
+                // Drains move one database at a time per node.
+                let params = json!({ "reason": "drain", "node_id": null, "force": false, "phase": "stopping" });
+                repo::databases::set_op(&mut *conn, row.id, "moving", Some("move"), Some(&params)).await?;
+                audit(conn, row, "database.move_started", json!({ "reason": "drain", "from": inst.node_id })).await?;
+                *routes = true;
+                return Ok(true);
+            }
+        }
+        ("failed", Some(inst)) => {
+            // Recovers by itself from a node outage or an instance failure,
+            // not from a failed restore (someone has to look).
+            let recoverable = matches!(row.status_message.as_deref(), None | Some("node_down"));
+            if recoverable && !cap.is_down(inst.node_id) && running(inst) {
+                repo::databases::set_status(&mut *conn, row.id, "ready", None).await?;
+                audit(conn, row, "database.ready", json!({ "recovered": true })).await?;
+                *routes = true;
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+fn timed_out(row: &DatabaseRow) -> bool {
+    row.op_started_at.is_some_and(|t| t + OP_TIMEOUT < OffsetDateTime::now_utc())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_step(
+    conn: &mut PgConnection,
+    state: &AppState,
+    cap: &mut Capacity,
+    row: &DatabaseRow,
+    serving: Option<&DbInstanceRow>,
+    target: Option<&DbInstanceRow>,
+    nodes: &mut BTreeSet<Uuid>,
+    routes: &mut bool,
+) -> AppResult<()> {
+    let params = row.op_params.clone().unwrap_or(Value::Null);
+    let restore_target = params.get("target").cloned().unwrap_or(Value::String("latest".into()));
+    let failed_now = timed_out(row) || target.is_some_and(|t| failed(t) || cap.is_down(t.node_id));
+    if failed_now {
+        if let Some(t) = target {
+            remove(conn, t, nodes).await?;
+        }
+        repo::databases::set_instances(&mut *conn, row.id, row.instance_id, None).await?;
+        finish_op(conn, row.id, "failed", Some("restore_failed")).await?;
+        audit(
+            conn,
+            row,
+            "database.restore_failed",
+            json!({ "target": restore_target, "detail": target.and_then(|t| t.message.clone()) }),
+        )
+        .await?;
+        *routes = true;
+        return Ok(());
+    }
+    match target {
+        None => {
+            let init = spec::init_restore(row.id, restore_target);
+            if let Some(id) = place_new(conn, state, cap, row, None, &[], init, nodes).await? {
+                repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
+            }
+        }
+        Some(t) if running(t) => {
+            // Switch routes to the restored instance, then drop the old one.
+            repo::databases::set_instances(&mut *conn, row.id, Some(t.id), None).await?;
+            if let Some(old) = serving {
+                remove(conn, old, nodes).await?;
+            }
+            finish_op(conn, row.id, "ready", None).await?;
+            audit(
+                conn,
+                row,
+                "database.restored",
+                json!({ "target": restore_target, "instance_id": t.id, "node_id": t.node_id }),
+            )
+            .await?;
+            *routes = true;
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_step(
+    conn: &mut PgConnection,
+    state: &AppState,
+    cap: &mut Capacity,
+    row: &DatabaseRow,
+    serving: Option<&DbInstanceRow>,
+    target: Option<&DbInstanceRow>,
+    nodes: &mut BTreeSet<Uuid>,
+    routes: &mut bool,
+) -> AppResult<()> {
+    let mut params = row.op_params.clone().unwrap_or_else(|| json!({}));
+    let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let reason = params.get("reason").and_then(Value::as_str).unwrap_or("operator").to_owned();
+    let preferred = params.get("node_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+    let phase = params.get("phase").and_then(Value::as_str).unwrap_or("stopping").to_owned();
+    let source_down = serving.is_none_or(|s| cap.is_down(s.node_id));
+
+    let fail = timed_out(row)
+        || target.is_some_and(|t| failed(t) || cap.is_down(t.node_id))
+        || (phase == "stopping" && source_down && !force);
+    if fail {
+        if let Some(t) = target {
+            remove(conn, t, nodes).await?;
+        }
+        repo::databases::set_instances(&mut *conn, row.id, row.instance_id, None).await?;
+        match serving {
+            Some(s) if !cap.is_down(s.node_id) => {
+                // Bring the old instance back.
+                repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+                if repo::databases::set_desired_state(conn, s.id, "running").await? {
+                    nodes.insert(s.node_id);
+                }
+                finish_op(conn, row.id, "ready", None).await?;
+            }
+            _ => finish_op(conn, row.id, "failed", Some(if force { "restore_failed" } else { "node_down" })).await?,
+        }
+        audit(
+            conn,
+            row,
+            "database.move_failed",
+            json!({ "reason": reason, "detail": target.and_then(|t| t.message.clone()) }),
+        )
+        .await?;
+        *routes = true;
+        return Ok(());
+    }
+
+    if phase == "stopping" {
+        let ready = match serving {
+            _ if force || source_down => true,
+            Some(s) if stopped(s) && s.desired_state == "stopped" => true,
+            Some(s) => {
+                // A clean stop: WAL switch and archive flush first.
+                repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+                if repo::databases::set_desired_state(conn, s.id, "stopped").await? {
+                    nodes.insert(s.node_id);
+                }
+                false
+            }
+            None => true,
+        };
+        if !ready {
+            return Ok(());
+        }
+        params["phase"] = json!("restoring");
+        repo::databases::set_op_params(&mut *conn, row.id, &params).await?;
+    }
+
+    match target {
+        None => {
+            let exclude: Vec<Uuid> = serving.map(|s| s.node_id).into_iter().collect();
+            let init = spec::init_restore(row.id, json!("latest"));
+            if let Some(id) = place_new(conn, state, cap, row, preferred, &exclude, init, nodes).await? {
+                repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
+            }
+        }
+        Some(t) if running(t) => {
+            repo::databases::set_instances(&mut *conn, row.id, Some(t.id), None).await?;
+            if let Some(old) = serving {
+                remove(conn, old, nodes).await?;
+            }
+            finish_op(conn, row.id, "ready", None).await?;
+            audit(
+                conn,
+                row,
+                "database.moved",
+                json!({ "reason": reason, "from": serving.map(|s| s.node_id), "to": t.node_id, "force": force }),
+            )
+            .await?;
+            *routes = true;
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Acts on final operation results.
+async fn handle_operations(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) -> AppResult<bool> {
+    let ops = repo::databases::unhandled_operations(&mut *conn, BATCH).await?;
+    for op in &ops {
+        let mut tx = conn.begin().await?;
+        let succeeded = op.state == "succeeded";
+        match op.kind.as_str() {
+            "postgres.system_migration" if succeeded => {
+                if let (Some(db), Some(name)) = (op.database_id, op.params.get("name").and_then(Value::as_str)) {
+                    repo::databases::record_system_migration(&mut *tx, db, name).await?;
+                }
+            }
+            "postgres.system_migration" => {
+                tracing::warn!(database_id = ?op.database_id, message = ?op.message, "system migration failed");
+            }
+            "postgres.extension_drop" if !succeeded => {
+                // The extension stays: put it back into the spec.
+                let name = op.params.get("name").and_then(Value::as_str).unwrap_or_default();
+                if let Some(db) = op.database_id
+                    && let Some(row) = repo::databases::lock_one(&mut tx, db).await?
+                    && row.status != "deleting"
+                    && !row.extensions.iter().any(|e| e == name)
+                    && crate::domain::Extension::parse(name).is_some()
+                {
+                    let mut list = row.extensions.clone();
+                    list.push(name.to_owned());
+                    repo::databases::set_extensions(&mut *tx, db, &list).await?;
+                    effects.bumped.extend(respec(&mut tx, state, db).await?);
+                    audit(
+                        &mut tx,
+                        &row,
+                        "database.extension_drop_failed",
+                        json!({ "extension": name, "detail": op.message }),
+                    )
+                    .await?;
+                }
+            }
+            "volume.delete" => {
+                if let Some(volume) = op.volume_id {
+                    if succeeded {
+                        repo::databases::volume_deleted(&mut *tx, volume).await?;
+                    } else {
+                        repo::databases::volume_delete_failed(&mut *tx, volume).await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        repo::databases::mark_handled(&mut *tx, &[op.id]).await?;
+        tx.commit().await?;
+    }
+    Ok(ops.len() as i64 == BATCH)
+}
+
+/// Keeps every spec's `ingress_from` equal to the overlay addresses of the
+/// nodes that run a DB router.
+async fn sync_ingress(conn: &mut PgConnection) -> AppResult<Effects> {
+    let desired = repo::databases::router_overlay_addresses(&mut *conn).await?;
+    if desired == repo::databases::stored_ingress(&mut *conn).await? {
+        return Ok(Effects::default());
+    }
+    let mut tx = conn.begin().await?;
+    let nodes = repo::databases::postgres_nodes(&mut *tx).await?;
+    repo::fleet::lock_nodes(&mut tx, &nodes).await?;
+    let changed = repo::databases::set_all_ingress(&mut tx, &desired).await?;
+    let bumped = repo::fleet::bump_generations(&mut tx, &changed, false).await?;
+    repo::databases::set_stored_ingress(&mut *tx, &desired).await?;
+    tx.commit().await?;
+    tracing::info!(ingress = ?desired, instances_nodes = changed.len(), "database ingress updated");
+    Ok(Effects { bumped, ..Effects::default() })
+}
+
+/// Queues `volume.delete` for volumes released more than 24 h ago.
+async fn collect_volumes(conn: &mut PgConnection, effects: &mut Effects) -> AppResult<bool> {
+    let due = repo::databases::volumes_due(&mut *conn, BATCH).await?;
+    let system = Actor::system();
+    for (volume, node) in &due {
+        let mut tx = conn.begin().await?;
+        repo::fleet::lock_nodes(&mut tx, &[*node]).await?;
+        let queued = repo::databases::insert_operation(
+            &mut tx,
+            *node,
+            None,
+            Some(*volume),
+            "volume.delete",
+            &json!({ "volume_id": volume }),
+            &system,
+            3600,
+        )
+        .await?;
+        if queued {
+            repo::databases::set_volume_deleting(&mut *tx, *volume).await?;
+            effects.bumped.extend(repo::fleet::bump_generations(&mut tx, &[*node], false).await?);
+        }
+        tx.commit().await?;
+    }
+    Ok(due.len() as i64 == BATCH)
+}
+
+/// Queues the next missing system migration of ready databases.
+async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> AppResult<bool> {
+    let project_total = migrations::count(crate::domain::DatabaseKind::Project) as i64;
+    let workspace_total = migrations::count(crate::domain::DatabaseKind::Workspace) as i64;
+    let candidates = repo::databases::migration_candidates(&mut *conn, project_total, workspace_total, BATCH).await?;
+    let system = Actor::system();
+    for c in &candidates {
+        let Some(next) = migrations::for_kind(c.kind).find(|m| !c.applied.iter().any(|a| a == m.name)) else {
+            continue;
+        };
+        let mut tx = conn.begin().await?;
+        repo::fleet::lock_nodes(&mut tx, &[c.node_id]).await?;
+        let queued = repo::databases::insert_operation(
+            &mut tx,
+            c.node_id,
+            Some(c.id),
+            None,
+            "postgres.system_migration",
+            &json!({ "instance_id": c.instance_id, "name": next.name, "sql": next.sql }),
+            &system,
+            600,
+        )
+        .await?;
+        if queued {
+            effects.bumped.extend(repo::fleet::bump_generations(&mut tx, &[c.node_id], false).await?);
+        }
+        tx.commit().await?;
+    }
+    Ok(candidates.len() as i64 == BATCH)
+}
+
+/// Pools whose nodes may run a database of `tier`.
+pub fn serves(pool: Pool, tier: DatabaseTier) -> bool {
+    pool == tier.pool() || pool == Pool::System
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pools_and_accounting() {
+        assert_eq!(accounted(DatabaseTier::Free, 250, 256 << 20), (250, 256 << 20));
+        assert!(serves(Pool::System, DatabaseTier::Paid));
+        assert!(serves(Pool::DbFree, DatabaseTier::Free));
+        assert!(!serves(Pool::Edge, DatabaseTier::Free));
+    }
+}

@@ -1,5 +1,7 @@
 //! Periodic maintenance: expires approvals (with audit events), deletes dead
-//! sessions and MFA tickets, and trims in-memory caches and rate limiters.
+//! sessions and MFA tickets, expires temporary database logins, purges
+//! deleted databases past retention, and trims in-memory caches and rate
+//! limiters.
 
 use std::time::Duration;
 
@@ -20,6 +22,7 @@ pub async fn run_once(state: &AppState) {
     if let Err(err) = repo::mfa::purge_expired_tickets(&state.db).await {
         tracing::warn!(error = %err, "mfa ticket purge failed");
     }
+    crate::db::maintenance(state).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();

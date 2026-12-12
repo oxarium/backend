@@ -115,7 +115,12 @@ pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
             .meta(json!({ "slug": row.slug })),
     )
     .await?;
-    repo::workspaces::delete(&mut *tx, workspace_id).await?;
+    if repo::databases::live_count(&mut *tx, Some(workspace_id), None, None).await? > 0 {
+        return Err(crate::service::databases::has_databases("workspace"));
+    }
+    repo::workspaces::delete(&mut *tx, workspace_id)
+        .await
+        .map_err(|err| crate::service::databases::map_owner_delete(err, "workspace"))?;
     tx.commit().await?;
     state.tokens.remove_where(|t| t.workspace_id == workspace_id);
     Ok(())

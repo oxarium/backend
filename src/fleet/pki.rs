@@ -31,6 +31,13 @@ pub const CSR_PEM_MAX: usize = 8 * 1024;
 
 const CA_COMMON_NAME: &str = "Oxarium fleet CA";
 const NODE_URI_PREFIX: &str = "urn:oxarium:node:";
+const SERVICE_URI_PREFIX: &str = "urn:oxarium:service:";
+/// SAN URI of the control plane's client certificate (router `control` listeners).
+pub const CONTROL_PLANE_URI: &str = "urn:oxarium:control-plane";
+/// Service identities the fleet CA signs for (`ContainerSpec.identity`).
+pub const SERVICE_IDENTITIES: &[&str] = &["db-router"];
+pub const SERVICE_CERT_LIFETIME: Duration = Duration::hours(24);
+pub const SERVICE_CERT_RENEW_AFTER: Duration = Duration::hours(16);
 
 #[derive(Debug)]
 pub struct PkiError(pub String);
@@ -155,13 +162,64 @@ impl FleetCa {
         params.subject_alt_names = vec![SanType::URI(uri)];
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        // Client auth to the agent listener; server auth for the agent's
+        // wake API (routers verify it by SAN URI).
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth, ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         params.not_before = now - BACKDATE;
         params.not_after = now + NODE_CERT_LIFETIME;
         params.serial_number = Some(serial()?);
         let cert = params.signed_by(&csr.spki, &self.issuer)?;
         Ok(IssuedCert { certificate_pem: cert.pem(), renew_after: now + NODE_CERT_RENEW_AFTER })
+    }
+
+    /// Service certificate for an instance with an identity (fleet-protocol
+    /// "Service identity"): `CN=<instance_id>`, SAN URI
+    /// `urn:oxarium:service:<identity>:<instance_id>`, 24 h. Client auth
+    /// (agent listener) and server auth (e.g. the router `control` listener).
+    pub fn issue_service_cert(
+        &self,
+        csr: &NodeCsr,
+        identity: &str,
+        instance_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<IssuedCert, PkiError> {
+        let mut params = CertificateParams::default();
+        params.distinguished_name = common_name(&instance_id.to_string());
+        let uri = Ia5String::try_from(format!("{SERVICE_URI_PREFIX}{identity}:{instance_id}"))?;
+        params.subject_alt_names = vec![SanType::URI(uri)];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = now - BACKDATE;
+        params.not_after = now + SERVICE_CERT_LIFETIME;
+        params.serial_number = Some(serial()?);
+        let cert = params.signed_by(&csr.spki, &self.issuer)?;
+        Ok(IssuedCert { certificate_pem: cert.pem(), renew_after: now + SERVICE_CERT_RENEW_AFTER })
+    }
+
+    /// The control plane's own client certificate for router `control`
+    /// listeners (SAN URI `urn:oxarium:control-plane`, 24 h). The key is
+    /// generated here and never leaves process memory.
+    pub fn issue_control_plane_cert(&self, now: OffsetDateTime) -> Result<ServerCert, PkiError> {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name = common_name("oxarium-control-plane");
+        params.subject_alt_names = vec![SanType::URI(Ia5String::try_from(CONTROL_PLANE_URI)?)];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = now - BACKDATE;
+        params.not_after = now + SERVICE_CERT_LIFETIME;
+        params.serial_number = Some(serial()?);
+        let cert = params.signed_by(&key, &self.issuer)?;
+        Ok(ServerCert {
+            chain: vec![cert.der().clone(), self.cert_der.clone()],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            not_after: params.not_after,
+        })
     }
 
     /// A server certificate for the agent listener (new key each time) plus
@@ -265,6 +323,70 @@ pub fn node_identity(cert_der: &[u8]) -> Option<NodeIdentity> {
     Some(NodeIdentity { node_id, not_after: cert.validity().not_after.to_datetime() })
 }
 
+/// A service instance's identity from its certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceIdentity {
+    pub instance_id: Uuid,
+    /// One of [`SERVICE_IDENTITIES`].
+    pub identity: &'static str,
+    pub not_after: OffsetDateTime,
+}
+
+/// Who presented a fleet certificate on the agent listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerIdentity {
+    Node(NodeIdentity),
+    Service(ServiceIdentity),
+}
+
+/// The single SAN URI of a certificate and its subject CN.
+fn cn_and_uri(cert: &X509Certificate<'_>) -> Option<(String, String)> {
+    let mut cns = cert.subject().iter_common_name();
+    let cn = cns.next()?.as_str().ok()?.to_owned();
+    if cns.next().is_some() {
+        return None;
+    }
+    let san = cert.subject_alternative_name().ok()??;
+    let mut uris = san.value.general_names.iter().filter_map(|name| match name {
+        GeneralName::URI(uri) => Some(*uri),
+        _ => None,
+    });
+    let uri = uris.next()?.to_owned();
+    if uris.next().is_some() {
+        return None;
+    }
+    Some((cn, uri))
+}
+
+/// Node (`urn:oxarium:node:<id>`) or service
+/// (`urn:oxarium:service:<identity>:<instance_id>`) identity; `None` for
+/// anything else (the CN must repeat the id).
+pub fn peer_identity(cert_der: &[u8]) -> Option<PeerIdentity> {
+    if let Some(node) = node_identity(cert_der) {
+        return Some(PeerIdentity::Node(node));
+    }
+    let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
+    let (cn, uri) = cn_and_uri(&cert)?;
+    let rest = uri.strip_prefix(SERVICE_URI_PREFIX)?;
+    let (identity, id) = rest.split_once(':')?;
+    let identity = SERVICE_IDENTITIES.iter().copied().find(|known| *known == identity)?;
+    let instance_id = Uuid::parse_str(id).ok()?;
+    if cn != instance_id.to_string() || id != cn {
+        return None;
+    }
+    Some(PeerIdentity::Service(ServiceIdentity {
+        instance_id,
+        identity,
+        not_after: cert.validity().not_after.to_datetime(),
+    }))
+}
+
+/// Whether a (chain-verified) certificate is the service certificate of
+/// `identity` for `instance_id`.
+pub fn is_service_cert(cert_der: &[u8], identity: &str, instance_id: Uuid) -> bool {
+    matches!(peer_identity(cert_der), Some(PeerIdentity::Service(s)) if s.identity == identity && s.instance_id == instance_id)
+}
+
 /// `not_after` of any certificate (for the verifier's expiry handling).
 pub fn not_after(cert_der: &[u8]) -> Option<OffsetDateTime> {
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
@@ -303,6 +425,86 @@ mod tests {
         // The certificate carries the CSR's key.
         let Ok((_, parsed)) = X509Certificate::from_der(&der) else { panic!("parse") };
         assert_eq!(parsed.public_key().raw, node_key.subject_public_key_info().as_slice());
+    }
+
+    /// (client_auth, server_auth, SAN URIs, SAN DNS names) of a certificate.
+    fn usages_and_names(der: &[u8]) -> (bool, bool, Vec<String>, Vec<String>) {
+        let Ok((_, cert)) = X509Certificate::from_der(der) else { panic!("parse") };
+        let Ok(Some(eku)) = cert.extended_key_usage() else { panic!("no EKU") };
+        let Ok(Some(san)) = cert.subject_alternative_name() else { panic!("no SAN") };
+        let (mut uris, mut dns) = (Vec::new(), Vec::new());
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::URI(u) => uris.push((*u).to_owned()),
+                GeneralName::DNSName(d) => dns.push((*d).to_owned()),
+                _ => {}
+            }
+        }
+        (eku.value.client_auth, eku.value.server_auth, uris, dns)
+    }
+
+    /// Chain check with webpki for one key usage (what peers do).
+    fn chains_for(ca: &FleetCa, der: &[u8], usage: webpki::KeyUsage) -> bool {
+        let provider = crate::fleet::tls::provider();
+        let Ok(anchor) = webpki::anchor_from_trusted_cert(&ca.cert_der) else { panic!("anchor") };
+        let end = CertificateDer::from(der.to_vec());
+        let Ok(cert) = webpki::EndEntityCert::try_from(&end) else { panic!("end entity") };
+        cert.verify_for_usage(
+            provider.signature_verification_algorithms.all,
+            &[anchor],
+            &[],
+            rustls::pki_types::UnixTime::now(),
+            usage,
+            None,
+            None,
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn node_service_and_control_plane_certificates_carry_the_contract_usages() {
+        let Ok(NewCa { ca, .. }) = FleetCa::generate() else { panic!("generate") };
+        let Ok(key) = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256) else { panic!("key") };
+        let Ok(csr) = NodeCsr::parse(&csr_for(&key)) else { panic!("csr") };
+        let now = OffsetDateTime::now_utc();
+
+        // Node: clientAuth (agent listener) and serverAuth (wake API).
+        let node_id = Uuid::now_v7();
+        let Ok(node) = ca.issue_node_cert(&csr, node_id, now) else { panic!("node") };
+        let Some(der) = pem_decode(&node.certificate_pem, "CERTIFICATE") else { panic!("pem") };
+        let (client, server, uris, dns) = usages_and_names(&der);
+        assert!(client && server);
+        assert_eq!(uris, [format!("urn:oxarium:node:{node_id}")]);
+        assert!(dns.is_empty());
+        assert!(chains_for(&ca, &der, webpki::KeyUsage::client_auth()));
+        assert!(chains_for(&ca, &der, webpki::KeyUsage::server_auth()));
+
+        // Service: exact SAN URI, no DNS name (the CSR asked for one), both
+        // usages, CN = instance id, 24 h.
+        let instance_id = Uuid::now_v7();
+        let Ok(service) = ca.issue_service_cert(&csr, "db-router", instance_id, now) else { panic!("service") };
+        let Some(der) = pem_decode(&service.certificate_pem, "CERTIFICATE") else { panic!("pem") };
+        let (client, server, uris, dns) = usages_and_names(&der);
+        assert!(client && server);
+        assert_eq!(uris, [format!("urn:oxarium:service:db-router:{instance_id}")]);
+        assert!(dns.is_empty(), "{dns:?}");
+        assert!(chains_for(&ca, &der, webpki::KeyUsage::client_auth()));
+        assert!(chains_for(&ca, &der, webpki::KeyUsage::server_auth()));
+        let Ok((_, parsed)) = X509Certificate::from_der(&der) else { panic!("parse") };
+        let Some(cn) = parsed.subject().iter_common_name().next().and_then(|cn| cn.as_str().ok()) else { panic!("cn") };
+        assert_eq!(cn, instance_id.to_string());
+        let lifetime = parsed.validity().not_after.to_datetime() - now;
+        assert!((lifetime - SERVICE_CERT_LIFETIME).abs() < Duration::seconds(2));
+        assert!(is_service_cert(&der, "db-router", instance_id));
+        assert!(!is_service_cert(&der, "db-router", Uuid::now_v7()));
+        assert!(node_identity(&der).is_none());
+
+        // The control plane's own certificate: clientAuth only.
+        let Ok(own) = ca.issue_control_plane_cert(now) else { panic!("control plane") };
+        let (client, server, uris, _) = usages_and_names(&own.chain[0]);
+        assert!(client && !server);
+        assert_eq!(uris, [CONTROL_PLANE_URI]);
+        assert!(peer_identity(&own.chain[0]).is_none());
     }
 
     #[test]

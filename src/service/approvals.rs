@@ -88,25 +88,29 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
     let env = repo::environments::get_ref(&mut *tx, locked.environment_id).await?.ok_or_else(AppError::not_found)?;
     let requester =
         Actor::from_columns(&locked.requested_by_type, locked.requested_by_id, locked.requested_by_name.clone());
+    let mut effects = crate::db::controller::Effects::default();
     let applied = match locked.action {
         ApprovalAction::VariableSet => {
+            let key = locked.key.as_deref().ok_or_else(|| AppError::internal("variable approval without key"))?;
             let (Some(key_id), Some(blob)) = (locked.value_key_id.as_deref(), locked.value_sealed.as_deref()) else {
                 return Err(AppError::internal("pending approval has no sealed value"));
             };
             let value = state.keyring.open(key_id, blob, Aad::ApprovalValue { approval_id })?;
-            let sealed = state.keyring.seal(&value, Aad::Variable { environment_id: env.id, key: &locked.key })?;
+            let sealed = state.keyring.seal(&value, Aad::Variable { environment_id: env.id, key })?;
             drop(value);
-            let (_, created) = repo::variables::upsert(&mut *tx, env.id, &locked.key, &sealed, &requester).await?;
+            let (_, created) = repo::variables::upsert(&mut *tx, env.id, key, &sealed, &requester)
+                .await?
+                .ok_or_else(crate::service::variables::variable_managed)?;
             repo::audit::insert(
                 &mut *tx,
                 &audit
                     .event(Some(env.workspace_id), "variable.set")
-                    .resource(Resource { kind: "variable", id: None, name: &locked.key })
+                    .resource(Resource { kind: "variable", id: None, name: key })
                     .project(env.project_id)
                     .meta(json!({
                         "environment_id": env.id,
                         "environment_name": env.name,
-                        "key": locked.key,
+                        "key": key,
                         "created": created,
                         "approval_id": approval_id,
                         "requested_by": requester,
@@ -116,17 +120,18 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             json!({ "created": created })
         }
         ApprovalAction::VariableDelete => {
-            let existed = repo::variables::delete(&mut *tx, env.id, &locked.key).await?;
+            let key = locked.key.as_deref().ok_or_else(|| AppError::internal("variable approval without key"))?;
+            let existed = repo::variables::delete(&mut *tx, env.id, key).await?;
             repo::audit::insert(
                 &mut *tx,
                 &audit
                     .event(Some(env.workspace_id), "variable.deleted")
-                    .resource(Resource { kind: "variable", id: None, name: &locked.key })
+                    .resource(Resource { kind: "variable", id: None, name: key })
                     .project(env.project_id)
                     .meta(json!({
                         "environment_id": env.id,
                         "environment_name": env.name,
-                        "key": locked.key,
+                        "key": key,
                         "existed": existed,
                         "approval_id": approval_id,
                         "requested_by": requester,
@@ -135,23 +140,31 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             .await?;
             json!({ "existed": existed })
         }
+        _ => {
+            let (result, done) =
+                crate::service::databases::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
+            effects = done;
+            result
+        }
     };
     repo::approvals::decide(&mut *tx, approval_id, ApprovalStatus::Approved, &audit.actor, None).await?;
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(locked.workspace_id), "approval.approved")
-            .resource(Resource::new("approval", approval_id, &locked.key))
+            .resource(Resource::new("approval", approval_id, locked.subject()))
             .project(locked.project_id)
             .meta(json!({
                 "approval_action": locked.action,
                 "environment_id": locked.environment_id,
                 "key": locked.key,
+                "database_id": locked.database_id,
                 "result": applied,
             })),
     )
     .await?;
     tx.commit().await?;
+    effects.apply(state).await;
     repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
 }
 
@@ -169,12 +182,13 @@ pub async fn reject(state: &AppState, caller: &Caller, approval_id: Uuid, req: R
         &mut *tx,
         &audit
             .event(Some(locked.workspace_id), "approval.rejected")
-            .resource(Resource::new("approval", approval_id, &locked.key))
+            .resource(Resource::new("approval", approval_id, locked.subject()))
             .project(locked.project_id)
             .meta(json!({
                 "approval_action": locked.action,
                 "environment_id": locked.environment_id,
                 "key": locked.key,
+                "database_id": locked.database_id,
                 "has_note": note.is_some(),
             })),
     )

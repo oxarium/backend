@@ -1,0 +1,347 @@
+//! Database resources of the public and admin API (openapi.yaml v0.3.0).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::db::spec;
+use crate::domain::{Actor, DatabaseKind, DatabaseTier};
+use crate::repo::databases::{BackupRow, DatabaseRow, SessionRow};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Connection {
+    pub host: &'static str,
+    pub port: u16,
+    pub database: &'static str,
+    pub users: BTreeMap<String, String>,
+    pub variables: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BackupInfo {
+    pub mode: &'static str,
+    pub retention_days: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub earliest_restore_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub latest_restore_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_backup_at: Option<OffsetDateTime>,
+    pub healthy: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Database {
+    pub id: Uuid,
+    #[serde(rename = "ref")]
+    pub db_ref: String,
+    pub kind: DatabaseKind,
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub environment_id: Option<Uuid>,
+    pub tier: DatabaseTier,
+    pub status: String,
+    pub status_message: Option<String>,
+    pub postgres_version: String,
+    pub size_bytes: Option<i64>,
+    pub quota_bytes: i64,
+    pub connections: Option<i64>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_active_at: Option<OffsetDateTime>,
+    pub sleep_after_s: Option<i32>,
+    pub statement_timeout_ms: i32,
+    pub extensions: Vec<String>,
+    pub connection: Connection,
+    pub backup: BackupInfo,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AdminDatabase {
+    #[serde(flatten)]
+    pub database: Database,
+    pub workspace_name: Option<String>,
+    pub project_name: Option<String>,
+    pub environment_name: Option<String>,
+    pub node_id: Option<Uuid>,
+    pub node_hostname: Option<String>,
+    pub instance_id: Option<Uuid>,
+    pub memory_bytes: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReportedPostgres {
+    size_bytes: Option<i64>,
+    connections: Option<i64>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_active_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_archived_wal_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    archive_failing: bool,
+    #[serde(default)]
+    over_quota: bool,
+}
+
+fn reported(row: &DatabaseRow) -> ReportedPostgres {
+    row.inst_postgres.as_ref().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+/// `earliest_restore_at` / `latest_restore_at` of a database.
+pub fn restore_window(row: &DatabaseRow) -> (Option<OffsetDateTime>, Option<OffsetDateTime>) {
+    let latest = match row.tier {
+        DatabaseTier::Paid => reported(row).last_archived_wal_at.or(row.last_backup_at),
+        DatabaseTier::Free => row.last_backup_at,
+    };
+    (row.earliest_backup_at, latest)
+}
+
+/// Login names (`<login>.<ref>`) per role; Workspace DBs list their project roles.
+pub fn users(row: &DatabaseRow, roles: &[String]) -> BTreeMap<String, String> {
+    roles
+        .iter()
+        .filter(|role| match row.kind {
+            DatabaseKind::Project => !role.starts_with("project_"),
+            DatabaseKind::Workspace => role.starts_with("project_"),
+        })
+        .map(|role| (role.clone(), format!("{role}.{}", row.db_ref)))
+        .collect()
+}
+
+pub fn managed_variables(kind: DatabaseKind) -> Vec<&'static str> {
+    match kind {
+        DatabaseKind::Project => vec!["DATABASE_URL", "DATABASE_MIGRATION_URL"],
+        DatabaseKind::Workspace => vec!["WORKSPACE_DATABASE_URL"],
+    }
+}
+
+/// Status as clients see it: `sleeping` comes from the serving instance;
+/// `over_quota` / `archive_failing` from its report.
+pub fn present(row: &DatabaseRow) -> Database {
+    let pg = reported(row);
+    let mut status = row.status.clone();
+    if status == "ready" && row.inst_state.as_deref() == Some("sleeping") {
+        status = "sleeping".to_owned();
+    }
+    let status_message = row.status_message.clone().or_else(|| match status.as_str() {
+        "ready" | "sleeping" if pg.over_quota => Some("over_quota".to_owned()),
+        "ready" | "sleeping" if pg.archive_failing => Some("archive_failing".to_owned()),
+        _ => None,
+    });
+    let (earliest, latest) = restore_window(row);
+    let now = OffsetDateTime::now_utc();
+    let recent = |t: Option<OffsetDateTime>| t.is_some_and(|t| t > now - time::Duration::hours(36));
+    let healthy = !pg.archive_failing && (recent(row.last_backup_at) || recent(Some(row.created_at)));
+    Database {
+        id: row.id,
+        db_ref: row.db_ref.clone(),
+        kind: row.kind,
+        workspace_id: row.workspace_id,
+        project_id: row.project_id,
+        environment_id: row.environment_id,
+        tier: row.tier,
+        status,
+        status_message,
+        postgres_version: row.postgres_version.clone(),
+        size_bytes: pg.size_bytes,
+        quota_bytes: row.quota_bytes,
+        connections: pg.connections,
+        last_active_at: pg.last_active_at,
+        sleep_after_s: row.sleep_after_s,
+        statement_timeout_ms: row.statement_timeout_ms,
+        extensions: row.extensions.clone(),
+        connection: Connection {
+            host: spec::HOST,
+            port: spec::PORT,
+            database: spec::DATABASE_NAME,
+            users: users(row, &row.roles),
+            variables: managed_variables(row.kind),
+        },
+        backup: BackupInfo {
+            mode: spec::backup_mode(row.tier),
+            retention_days: spec::RETENTION_DAYS,
+            earliest_restore_at: earliest,
+            latest_restore_at: latest,
+            last_backup_at: row.last_backup_at,
+            healthy,
+        },
+        created_at: row.created_at,
+    }
+}
+
+pub fn present_admin(row: &DatabaseRow) -> AdminDatabase {
+    AdminDatabase {
+        database: present(row),
+        workspace_name: row.workspace_name.clone(),
+        project_name: row.project_name.clone(),
+        environment_name: row.environment_name.clone(),
+        node_id: row.inst_node_id,
+        node_hostname: row.node_hostname.clone(),
+        instance_id: row.instance_id,
+        memory_bytes: row.memory_bytes,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Backup {
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+    pub size_bytes: i64,
+}
+
+impl From<BackupRow> for Backup {
+    fn from(b: BackupRow) -> Self {
+        Self { name: b.name, started_at: b.started_at, finished_at: b.finished_at, size_bytes: b.size_bytes }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BackupList {
+    pub data: Vec<Backup>,
+    pub mode: &'static str,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub earliest_restore_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub latest_restore_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Extension {
+    pub name: &'static str,
+    pub installed: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DbSession {
+    pub id: Uuid,
+    pub username: String,
+    pub role: String,
+    pub created_by: Actor,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+impl DbSession {
+    pub fn from_row(row: SessionRow, db_ref: &str) -> Self {
+        Self {
+            id: row.id,
+            username: format!("{}.{db_ref}", row.login),
+            role: row.role,
+            created_by: Actor::from_columns(&row.created_by_type, row.created_by_id, row.created_by_name),
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DbSessionCreated {
+    #[serde(flatten)]
+    pub session: DbSession,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Grant {
+    pub schema: String,
+    pub table: String,
+    pub privileges: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceDatabaseAccess {
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub role: String,
+    pub grants: Value,
+}
+
+// ------------------------------------------------------------------ requests
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateDatabaseRequest {
+    pub statement_timeout_ms: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RestoreRequest {
+    pub target: Option<Value>,
+    pub confirm_name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RotateCredentialsRequest {
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct QueryRequest {
+    pub sql: Option<String>,
+    pub read_only: Option<bool>,
+    pub max_rows: Option<i64>,
+    pub timeout_ms: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateDbSessionRequest {
+    pub role: Option<String>,
+    pub ttl_s: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GrantInput {
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub privileges: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PutAccessRequest {
+    pub grants: Option<Vec<GrantInput>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminUpdateDatabaseRequest {
+    pub tier: Option<String>,
+    pub memory_bytes: Option<i64>,
+    /// `Some(None)` = explicit null (never sleep).
+    #[serde(default, deserialize_with = "double_option")]
+    pub sleep_after_s: Option<Option<i64>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MoveDatabaseRequest {
+    #[serde(default)]
+    pub node_id: Option<Uuid>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn double_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminListQuery {
+    pub limit: Option<String>,
+    pub cursor: Option<String>,
+    pub node_id: Option<String>,
+    pub tier: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminDatabasePage {
+    pub data: Vec<AdminDatabase>,
+    pub next_cursor: Option<String>,
+}
