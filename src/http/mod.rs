@@ -214,6 +214,10 @@ fn long_routes() -> Router<AppState> {
             post(databases::query).layer(DefaultBodyLimit::max(QUERY_BODY_LIMIT)),
         )
         .route("/v1/databases/{database_id}/tunnel", get(databases::tunnel))
+        // Log search reads object storage within its own 5 s budget.
+        .route("/v1/environments/{environment_id}/logs", get(compute::environment_logs))
+        .route("/v1/environments/{environment_id}/logs/stream", get(compute::stream_logs))
+        .route("/v1/deployments/{deployment_id}/logs", get(compute::deployment_logs))
         // Migrations talk to the database (which may have to wake first).
         .route("/v1/databases/{database_id}/migrations", get(databases::list_migrations))
         .route(

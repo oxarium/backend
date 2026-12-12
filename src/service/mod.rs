@@ -12,6 +12,7 @@ pub mod deployments;
 pub mod domains;
 pub mod environments;
 pub mod invitations;
+pub mod logs;
 pub mod me;
 pub mod members;
 pub mod previews;

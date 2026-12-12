@@ -20,7 +20,7 @@ use crate::http::handlers::{PageQuery, path_id};
 use crate::models::DataList;
 use crate::service::variables::Outcome;
 use crate::service::workspaces::ConfirmNameRequest;
-use crate::service::{compute, deployments, domains, registry, settings};
+use crate::service::{compute, deployments, domains, logs, registry, settings};
 use crate::state::AppState;
 use crate::validation::Validator;
 
@@ -404,4 +404,33 @@ pub async fn delete_domain(
 ) -> AppResult<impl IntoResponse> {
     domains::delete(&state, &caller, path_id(&domain_id)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// --------------------------------------------------------------------- logs
+
+pub async fn environment_logs(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(environment_id): Path<String>,
+    Query(query): Query<logs::LogsQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(logs::search(&state, &caller, path_id(&environment_id)?, query).await?))
+}
+
+pub async fn deployment_logs(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(deployment_id): Path<String>,
+    Query(query): Query<logs::LogsQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(logs::of_deployment(&state, &caller, path_id(&deployment_id)?, query).await?))
+}
+
+pub async fn stream_logs(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(environment_id): Path<String>,
+    Query(query): Query<logs::StreamQuery>,
+) -> AppResult<axum::response::Response> {
+    logs::stream(&state, &caller, path_id(&environment_id)?, query).await
 }

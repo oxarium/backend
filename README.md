@@ -109,6 +109,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token` and pull tokens in instance specs |
 | `IMAGE_RETENTION` | `10` | successful deployments per environment whose images are kept (1–100) |
 | `PREVIEW_LIMIT` | `10` | preview environments a project may have (0–100) |
+| `LOG_RETENTION_DAYS` | `7` | Days runtime logs are kept in object storage |
 | `DNS_RESOLVER_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint with JSON answers; checks the records of custom domains |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
 | `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
@@ -820,6 +821,34 @@ trait (`compute::domains::Issuer`) with no ACME client behind it yet, so without
 verified domain waits in `issuing`; tests use a double that hands out a challenge and then a
 self-signed certificate. Removing a domain deletes its certificate and calls the issuer's
 `revoke`.
+
+### Logs
+
+Logs live in the instance's bucket (`BACKUP_S3_*`, prefix `logs/<environment>/<service>/`);
+the control plane keeps one index row per chunk (`log_chunks`).
+
+- **Agents:** `POST /agent/v1/logs/chunks` answers a presigned `PUT` URL for one chunk of an
+  instance the node runs (or ran until a day ago; the signed `content-length` fixes its
+  size, at most 8 MiB, 500 unconfirmed uploads per node and hour). `log_chunks` in the report
+  confirms uploads; only confirmed chunks are read. `POST /agent/v1/logs/tail` takes NDJSON
+  lines for live subscribers; the desired state lists `log_tails` while somebody follows an
+  environment.
+- **Search:** `GET /v1/environments/{id}/logs` (`service_id`, `deployment_id`, `instance_id`,
+  `stream`, `since` default 1 h ago, `until`, `q`, `direction`, `limit` ≤ 1000, `cursor`).
+  Chunks of the range are read in order, decompressed and filtered; a request stops after
+  64 MiB of log or 5 s (checked between chunks) and answers `complete: false` with a
+  `next_cursor`. Lines of a page are sorted by time; overlapping chunks of different
+  instances are read one after the other.
+- **Deployment output:** `GET /v1/deployments/{id}/logs`, oldest first: release-command and
+  build instances' chunks, and what the control plane wrote about migrations (file names and
+  SQLSTATE, never SQL).
+- **Live tail:** `GET /v1/environments/{id}/logs/stream` (SSE: `line`, `ping` every 15 s;
+  4 streams per account or token, else `429`; ends after 15 min without a line; audited as
+  `log.tail_opened`).
+- **Who:** developers and tokens with `logs:read`. Lines never reach audit events.
+- **Retention:** the minute job deletes runtime chunks after `LOG_RETENTION_DAYS`, output of
+  deployments that no longer exist, and uploads never confirmed within a day (objects
+  first, then rows).
 
 ## Tests
 

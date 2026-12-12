@@ -2813,3 +2813,321 @@ async fn custom_domains_verify_issue_and_route() {
     }
     assert!(!audited.text.contains("oxarium-verify="), "the ownership token is not audited");
 }
+
+// ---------------------------------------------------------------------------
+
+fn log_chunk(lines: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut text = Vec::new();
+    for (ts, stream, line) in lines {
+        serde_json::to_writer(&mut text, &json!({ "ts": ts, "stream": stream, "line": line })).unwrap();
+        text.push(b'\n');
+    }
+    ruzstd::encoding::compress_to_vec(text.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+fn stamp(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// Logs: a node uploads chunks through presigned URLs, confirmed chunks are
+/// searched within the caller's rights, live lines reach subscribers, and
+/// retention deletes objects and index rows.
+#[tokio::test]
+async fn logs_are_stored_searched_tailed_and_pruned() {
+    let _ = logs();
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let deployment = uuid_at(&c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await, "/id");
+    let runtime = c.runtime(prod, "web").await;
+    let (web, instance) = (uuid_at(&runtime, "/service_id"), uuid_at(&runtime, "/instances/0/id"));
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let (_, logs_token) = app.create_token(owner, ws, &["logs:read"], None).await;
+    let (_, deploy_token) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let search = format!("/v1/environments/{prod}/logs");
+    let now = time::OffsetDateTime::now_utc();
+    let at = |seconds_ago: i64| stamp(now - time::Duration::seconds(seconds_ago));
+
+    // A node gets an upload URL only for instances it runs.
+    let upload = |instance_id: Uuid, lines: Vec<(String, &'static str, &'static str)>| {
+        let (node, s3) = (&c.node, &s3);
+        async move {
+            let refs: Vec<(&str, &str, &str)> = lines.iter().map(|(ts, s, l)| (ts.as_str(), *s, *l)).collect();
+            let packed = log_chunk(&refs);
+            let asked = node
+                .call(
+                    "POST",
+                    "/agent/v1/logs/chunks",
+                    Some(&json!({
+                        "instance_id": instance_id, "first_ts": lines[0].0, "last_ts": lines[lines.len() - 1].0,
+                        "lines": lines.len(), "bytes": packed.len(), "dropped_lines": 0
+                    })),
+                )
+                .await;
+            asked.assert(200, "");
+            let url: url::Url = asked.body["upload_url"].as_str().unwrap().parse().unwrap();
+            assert!(url.query().unwrap().contains("X-Amz-Signature="), "{url}");
+            assert!(url.query().unwrap().contains("content-length"), "the length is signed: {url}");
+            // The agent's PUT, straight into the store.
+            let key = url.path().trim_start_matches(&format!("/{}/", common::s3::BUCKET)).to_owned();
+            s3.bodies.lock().unwrap().insert(key.clone(), packed);
+            s3.put(&key);
+            (asked.body["chunk_id"].as_str().unwrap().to_owned(), key)
+        }
+    };
+    c.node
+        .call(
+            "POST",
+            "/agent/v1/logs/chunks",
+            Some(
+                &json!({ "instance_id": Uuid::now_v7(), "first_ts": at(5), "last_ts": at(4), "lines": 1, "bytes": 10 }),
+            ),
+        )
+        .await
+        .assert(404, "not_found");
+    for bad in [
+        json!({ "instance_id": "x", "first_ts": at(5), "last_ts": at(4), "lines": 1, "bytes": 10 }),
+        json!({ "instance_id": instance, "first_ts": at(4), "last_ts": at(5), "lines": 1, "bytes": 10 }),
+        json!({ "instance_id": instance, "first_ts": at(5), "last_ts": at(-3600), "lines": 1, "bytes": 10 }),
+        json!({ "instance_id": instance, "first_ts": at(5), "last_ts": at(4), "lines": 1, "bytes": 0 }),
+    ] {
+        c.node.call("POST", "/agent/v1/logs/chunks", Some(&bad)).await.assert(422, "validation_failed");
+    }
+    c.node
+        .call(
+            "POST",
+            "/agent/v1/logs/chunks",
+            Some(
+                &json!({ "instance_id": instance, "first_ts": at(5), "last_ts": at(4), "lines": 1, "bytes": 64 << 20 }),
+            ),
+        )
+        .await
+        .assert(413, "payload_too_large");
+
+    let (first, first_key) = upload(
+        instance,
+        vec![
+            (at(300), "stdout", "listening on :3000"),
+            (at(240), "stdout", "GET / 200"),
+            (at(180), "stderr", "Error: upstream timed out"),
+        ],
+    )
+    .await;
+    let (second, _) = upload(
+        instance,
+        vec![
+            (at(120), "stdout", "GET /cart 200"),
+            (at(60), "stderr", "ERROR payment declined"),
+            (at(30), "system", "slept"),
+        ],
+    )
+    .await;
+    assert!(first_key.starts_with(&format!("logs/{prod}/{web}/")), "{first_key}");
+
+    // Unconfirmed chunks are not read; the report confirms them. Another
+    // node cannot confirm them.
+    let empty = app.get(&search, &developer).await;
+    empty.assert(StatusCode::OK, "");
+    assert_eq!(empty.body, json!({ "data": [], "next_cursor": null, "complete": true }));
+    let desired = c.node.desired(0, 0).await.body;
+    let running: Vec<Value> = instances(&desired)
+        .iter()
+        .map(|i| json!({ "id": i["id"], "generation": i["generation"], "state": "running", "restarts": 0, "healthy": true, "started_at": "2026-01-01T00:00:00Z" }))
+        .collect();
+    let mut report =
+        common::agent::SimAgent::report_body(desired["generation"].as_i64().unwrap(), json!(running), json!([]));
+    report["log_chunks"] = json!([first, second, "not-a-chunk"]);
+    c.node.call("POST", "/agent/v1/report", Some(&report)).await.assert(200, "");
+
+    // Who may read: developers and `logs:read` tokens.
+    app.get(&search, &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.get(&search, &deploy_token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let outsider = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await;
+        app.add_member(owner, r.id_at("/id"), "stranger@example.com", "owner").await.auth
+    };
+    app.get(&search, &outsider).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&format!("/v1/deployments/{deployment}/logs"), &outsider).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&format!("{search}/stream"), &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+
+    // Newest first by default, with what each line belongs to.
+    let all = app.get(&search, &logs_token).await;
+    all.assert(StatusCode::OK, "");
+    let texts = |r: &common::Resp| -> Vec<String> {
+        r.body["data"].as_array().unwrap().iter().map(|l| l["line"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(
+        texts(&all),
+        [
+            "slept",
+            "ERROR payment declined",
+            "GET /cart 200",
+            "Error: upstream timed out",
+            "GET / 200",
+            "listening on :3000"
+        ]
+    );
+    assert_eq!((all.body["complete"].clone(), all.body["next_cursor"].clone()), (json!(true), Value::Null));
+    let line = &all.body["data"][1];
+    assert_eq!(line["stream"], "stderr");
+    assert_eq!(line["service_id"], json!(web));
+    assert_eq!(line["service_name"], "web");
+    assert_eq!(line["instance_id"], json!(instance));
+    assert_eq!(line["deployment_id"], json!(deployment));
+    assert_eq!(line["ts"], at(60));
+
+    // Paging in both directions across chunks.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let path = match &cursor {
+            Some(c) => format!("{search}?limit=2&cursor={c}"),
+            None => format!("{search}?limit=2"),
+        };
+        let page = app.get(&path, &developer).await;
+        page.assert(StatusCode::OK, "");
+        assert!(page.body["data"].as_array().unwrap().len() <= 2);
+        seen.extend(texts(&page));
+        cursor = page.body["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, texts(&all));
+    let forward = app.get(&format!("{search}?direction=forward&limit=4"), &developer).await;
+    assert_eq!(texts(&forward), ["listening on :3000", "GET / 200", "Error: upstream timed out", "GET /cart 200"]);
+    let rest = app
+        .get(
+            &format!("{search}?direction=forward&limit=4&cursor={}", forward.body["next_cursor"].as_str().unwrap()),
+            &developer,
+        )
+        .await;
+    assert_eq!(texts(&rest), ["ERROR payment declined", "slept"]);
+
+    // Filters.
+    let errors = app.get(&format!("{search}?q=error"), &developer).await;
+    assert_eq!(texts(&errors), ["ERROR payment declined", "Error: upstream timed out"]);
+    assert_eq!(texts(&app.get(&format!("{search}?stream=system"), &developer).await), ["slept"]);
+    let window = format!("{search}?since={}&until={}", at(250).replace('+', "%2B"), at(100).replace('+', "%2B"));
+    assert_eq!(texts(&app.get(&window, &developer).await), ["GET /cart 200", "Error: upstream timed out", "GET / 200"]);
+    assert_eq!(
+        texts(
+            &app.get(
+                &format!("{search}?service_id={web}&instance_id={instance}&deployment_id={deployment}&limit=1"),
+                &developer
+            )
+            .await
+        ),
+        ["slept"]
+    );
+    assert!(texts(&app.get(&format!("{search}?service_id={}", Uuid::now_v7()), &developer).await).is_empty());
+    for bad in [
+        "limit=0",
+        "limit=1001",
+        "stream=nope",
+        "direction=up",
+        "cursor=zzz",
+        "since=yesterday",
+        "service_id=x",
+        &format!("q={}", "x".repeat(201)),
+        &format!("since={}&until={}", at(10).replace('+', "%2B"), at(20).replace('+', "%2B")),
+    ] {
+        app.get(&format!("{search}?{bad}"), &developer)
+            .await
+            .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+
+    // Live tail: a subscriber puts the instance into its node's desired
+    // state; the lines the agent posts reach it. Four streams per account.
+    assert!(c.node.desired(0, 0).await.body.get("log_tails").is_none());
+    let account = Uuid::now_v7();
+    let mut subscription = oxarium_backend::compute::logs::subscribe(&app.state, prod, account).unwrap();
+    let tails = c.node.desired(0, 0).await.body["log_tails"].clone();
+    assert_eq!(tails.as_array().unwrap().len(), 1, "{tails}");
+    assert_eq!(tails[0]["instance_id"], json!(instance));
+    assert!(tails[0]["until"].as_str().unwrap() > stamp(now).as_str());
+    c.node
+        .call(
+            "POST",
+            "/agent/v1/logs/tail",
+            Some(&json!({ "instance_id": instance, "ts": at(0), "stream": "stdout", "line": "live!" })),
+        )
+        .await
+        .assert(204, "");
+    c.node
+        .call(
+            "POST",
+            "/agent/v1/logs/tail",
+            Some(&json!({ "instance_id": Uuid::now_v7(), "ts": at(0), "stream": "stdout", "line": "not mine" })),
+        )
+        .await
+        .assert(204, "");
+    let live = subscription.rx.try_recv().unwrap();
+    assert_eq!((live.line.as_str(), live.instance_id, live.service_id), ("live!", instance, Some(web)));
+    assert!(subscription.rx.try_recv().is_err(), "lines of unknown instances are dropped");
+    let more: Vec<_> =
+        (0..3).map(|_| oxarium_backend::compute::logs::subscribe(&app.state, prod, account).unwrap()).collect();
+    assert!(oxarium_backend::compute::logs::subscribe(&app.state, prod, account).is_err());
+    drop((subscription, more));
+    assert!(c.node.desired(0, 0).await.body.get("log_tails").is_none(), "no subscriber, no tail");
+    // Through the API the limit answers 429.
+    let me: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE email = 'dev@example.com'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let held: Vec<_> =
+        (0..4).map(|_| oxarium_backend::compute::logs::subscribe(&app.state, prod, me).unwrap()).collect();
+    app.get(&format!("{search}/stream"), &developer).await.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    drop(held);
+
+    // A deployment's own output is read through the deployment; runtime
+    // lines are not part of it.
+    oxarium_backend::compute::logs::write(
+        &app.state,
+        prod,
+        deployment,
+        "migration",
+        &["applied 0001_init.sql".to_owned()],
+    )
+    .await
+    .unwrap();
+    let own = app.get(&format!("/v1/deployments/{deployment}/logs"), &logs_token).await;
+    own.assert(StatusCode::OK, "");
+    assert_eq!(texts(&own), ["applied 0001_init.sql"]);
+    assert_eq!(own.body["data"][0]["stream"], "system");
+    app.get(&format!("/v1/deployments/{deployment}/logs"), &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(texts(&app.get(&search, &developer).await).len(), 6);
+
+    // Retention: runtime chunks past it lose their object and their row;
+    // the deployment's output stays while the deployment exists.
+    assert_eq!(oxarium_backend::compute::logs::prune(&app.state).await.unwrap(), 0);
+    sqlx::query("UPDATE log_chunks SET first_ts = first_ts - interval '8 days', last_ts = last_ts - interval '8 days' WHERE id = $1")
+        .bind(first.parse::<Uuid>().unwrap())
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(oxarium_backend::compute::logs::prune(&app.state).await.unwrap(), 1);
+    assert!(!s3.keys().contains(&first_key));
+    assert_eq!(s3.keys().len(), 2);
+    assert_eq!(texts(&app.get(&search, &developer).await), ["slept", "ERROR payment declined", "GET /cart 200"]);
+
+    // Nothing of the lines is audited; opening a tail would be.
+    let audited = app.get(&format!("/v1/workspaces/{ws}/audit?limit=100"), owner).await;
+    assert!(!audited.text.contains("payment declined") && !audited.text.contains("live!"));
+    let _ = project;
+}

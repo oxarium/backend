@@ -608,6 +608,10 @@ pub struct DesiredState {
     pub node: DesiredNode,
     pub instances: Vec<DesiredInstance>,
     pub operations: Vec<DesiredOperation>,
+    /// Instances whose new lines a subscriber is following.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log_tails: Vec<crate::compute::logs::LogTail>,
+    /// Last: the peer set is appended to it when serializing.
     pub network: Network,
 }
 
@@ -875,6 +879,9 @@ pub struct Report {
     pub wireguard: Option<WireguardReport>,
     #[serde(default)]
     pub volumes: Vec<VolumeReport>,
+    /// Chunks whose upload is complete.
+    #[serde(default)]
+    pub log_chunks: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

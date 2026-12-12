@@ -1,6 +1,7 @@
-//! A small S3 client for backup retention: lists and deletes the objects
-//! under a deleted database's prefix (`databases/<id>/`) once its retention
-//! has passed. Requests are signed with SigV4 query signatures (rusty-s3)
+//! A small S3 client: lists and deletes the objects under a deleted
+//! database's prefix (`databases/<id>/`) once its retention has passed,
+//! presigns uploads (log chunks, source archives) and reads and writes
+//! single objects (logs). Requests are signed with SigV4 query signatures (rusty-s3)
 //! and sent over our own HTTP/1.1 client (hyper; rustls with the Mozilla
 //! roots for `https` endpoints, since the image has no CA bundle).
 
@@ -64,6 +65,71 @@ impl S3Client {
         })
     }
 
+    /// A URL that accepts one `PUT` of exactly `length` bytes to `key`
+    /// (the signed `content-length` caps the upload).
+    pub fn presign_put(&self, key: &str, length: Option<u64>, valid: Duration) -> url::Url {
+        let mut action = self.bucket.put_object(Some(&self.credentials), key);
+        if let Some(length) = length {
+            action.headers_mut().insert("content-length", length.to_string());
+        }
+        action.sign(valid)
+    }
+
+    /// The object's bytes (`None`: no such object).
+    pub async fn get(&self, key: &str) -> Result<Option<Bytes>, S3Error> {
+        let url = self.bucket.get_object(Some(&self.credentials), key).sign(SIGN_FOR);
+        let (status, _, body) = self.send_raw(hyper::Method::GET, &url, Payload::None).await?;
+        match status {
+            hyper::StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(body)),
+            s => Err(err(format_args!("get {key}: HTTP {s}"))),
+        }
+    }
+
+    /// The object's size (`None`: no such object).
+    pub async fn size(&self, key: &str) -> Result<Option<u64>, S3Error> {
+        let url = self.bucket.head_object(Some(&self.credentials), key).sign(SIGN_FOR);
+        let (status, headers, _) = self.send_raw(hyper::Method::HEAD, &url, Payload::None).await?;
+        match status {
+            hyper::StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(
+                headers
+                    .get(hyper::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            )),
+            s => Err(err(format_args!("head {key}: HTTP {s}"))),
+        }
+    }
+
+    pub async fn put(&self, key: &str, bytes: Bytes) -> Result<(), S3Error> {
+        let url = self.bucket.put_object(Some(&self.credentials), key).sign(SIGN_FOR);
+        let (status, _, _) = self.send_raw(hyper::Method::PUT, &url, Payload::Raw(bytes)).await?;
+        if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
+    }
+
+    /// Deletes the given objects (missing ones count as deleted).
+    pub async fn delete_keys(&self, keys: &[String]) -> Result<(), S3Error> {
+        for batch in keys.chunks(DELETE_BATCH) {
+            let ids: Vec<ObjectIdentifier> = batch.iter().map(|k| ObjectIdentifier::new(k.clone())).collect();
+            let mut action = self.bucket.delete_objects(Some(&self.credentials), ids.iter());
+            action.set_quiet(true);
+            let url = action.sign(SIGN_FOR);
+            let (body, md5) = action.body_with_md5();
+            let (status, response) = self.send(hyper::Method::POST, &url, Some((body, md5))).await?;
+            if !status.is_success() {
+                return Err(err(format_args!("delete objects: HTTP {status}")));
+            }
+            let text = std::str::from_utf8(&response).map_err(err)?;
+            let result = rusty_s3::actions::DeleteObjectsResponse::parse(text).map_err(err)?;
+            if let Some(first) = result.errors.first() {
+                return Err(err(format_args!("delete {}: {}", first.key, first.code)));
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes every object under `prefix`; returns how many were deleted.
     pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, S3Error> {
         let mut deleted = 0;
@@ -115,17 +181,21 @@ impl S3Client {
         url: &url::Url,
         body: Option<(String, String)>,
     ) -> Result<(hyper::StatusCode, Bytes), S3Error> {
+        let payload = match body {
+            Some((text, md5)) => Payload::Xml(text, md5),
+            None => Payload::None,
+        };
+        let (status, _, bytes) = self.send_raw(method, url, payload).await?;
+        Ok((status, bytes))
+    }
+
+    async fn send_raw(&self, method: hyper::Method, url: &url::Url, body: Payload) -> Result<Answer, S3Error> {
         tokio::time::timeout(TIMEOUT, self.send_inner(method, url, body))
             .await
             .map_err(|_| err("S3 request timed out"))?
     }
 
-    async fn send_inner(
-        &self,
-        method: hyper::Method,
-        url: &url::Url,
-        body: Option<(String, String)>,
-    ) -> Result<(hyper::StatusCode, Bytes), S3Error> {
+    async fn send_inner(&self, method: hyper::Method, url: &url::Url, body: Payload) -> Result<Answer, S3Error> {
         let host = url.host_str().ok_or_else(|| err("endpoint without host"))?.to_owned();
         let port = url.port_or_known_default().ok_or_else(|| err("endpoint without port"))?;
         let authority = match url.port() {
@@ -135,11 +205,12 @@ impl S3Client {
         let path = &url[url::Position::BeforePath..];
         let mut request = hyper::Request::builder().method(method).uri(path).header(hyper::header::HOST, authority);
         let payload = match body {
-            Some((text, md5)) => {
+            Payload::Xml(text, md5) => {
                 request = request.header("content-md5", md5).header(hyper::header::CONTENT_TYPE, "application/xml");
                 Bytes::from(text)
             }
-            None => Bytes::new(),
+            Payload::Raw(bytes) => bytes,
+            Payload::None => Bytes::new(),
         };
         let request = request.body(Full::new(payload)).map_err(err)?;
         let tcp = TcpStream::connect((host.trim_start_matches('[').trim_end_matches(']'), port)).await.map_err(err)?;
@@ -156,7 +227,16 @@ impl S3Client {
     }
 }
 
-async fn exchange<S>(io: S, request: hyper::Request<Full<Bytes>>) -> Result<(hyper::StatusCode, Bytes), S3Error>
+enum Payload {
+    None,
+    /// An XML body with its MD5.
+    Xml(String, String),
+    Raw(Bytes),
+}
+
+type Answer = (hyper::StatusCode, hyper::HeaderMap, Bytes);
+
+async fn exchange<S>(io: S, request: hyper::Request<Full<Bytes>>) -> Result<Answer, S3Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -168,8 +248,9 @@ where
     let result = async {
         let response = sender.send_request(request).await.map_err(err)?;
         let status = response.status();
+        let headers = response.headers().clone();
         let body = Limited::new(response.into_body(), BODY_MAX).collect().await.map_err(err)?.to_bytes();
-        Ok((status, body))
+        Ok((status, headers, body))
     }
     .await;
     driver.abort();

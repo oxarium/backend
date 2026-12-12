@@ -139,6 +139,16 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
                 json!({ "message": message, "detail": f.detail() })
             });
             let count = i32::try_from(applied.len()).unwrap_or(i32::MAX);
+            // The deployment's log shows what ran (never the SQL itself).
+            let mut lines: Vec<String> = applied.iter().map(|name| format!("applied {name}")).collect();
+            if let Some(f) = &failure {
+                lines.push(format!("failed: {}", f.audit_detail()));
+            }
+            if let Err(err) =
+                crate::compute::logs::write(state, job.environment_id, deployment_id, "migration", &lines).await
+            {
+                tracing::warn!(deployment_id = %deployment_id, error = ?err, "storing the migration log failed");
+            }
             let finished =
                 repo::migrations::finish_job(&state.db, deployment_id, kind, None, count, error.as_ref()).await?;
             if finished && !applied.is_empty() {

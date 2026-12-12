@@ -55,6 +55,8 @@ x509-parser = { version = "0.18.1", default-features = false, features = ["verif
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
 # Backup storage: S3 request signing (SigV4, sans-IO) over our own HTTP/1.1
 # client; webpki-roots for https endpoints (the image has no CA bundle).
+# Log chunks are zstd frames (pure Rust, no C toolchain).
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto", "full"] }
 webpki-roots = { version = "1.0.12", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }

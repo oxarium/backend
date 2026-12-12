@@ -265,6 +265,23 @@ async fn report(
     Ok(Json(agent::report(&state, node_id, report).await?).into_response())
 }
 
+async fn log_chunk(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    ApiJson(req): ApiJson<crate::compute::logs::ChunkRequest>,
+) -> AppResult<Response> {
+    Ok(Json(crate::compute::logs::grant(&state, node_id, req).await?).into_response())
+}
+
+async fn log_tail(
+    State(state): State<AppState>,
+    NodeCaller(node_id): NodeCaller,
+    body: axum::body::Body,
+) -> AppResult<StatusCode> {
+    crate::compute::logs::tail(&state, node_id, body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The `/agent/v1` router with its middleware stack.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -277,6 +294,8 @@ pub fn router(state: AppState) -> Router {
         .route("/agent/v1/router/report", post(router_report))
         .route("/agent/v1/http-router/routes", get(http_router_routes))
         .route("/agent/v1/http-router/report", post(http_router_report))
+        .route("/agent/v1/logs/chunks", post(log_chunk))
+        .route("/agent/v1/logs/tail", post(log_tail))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))

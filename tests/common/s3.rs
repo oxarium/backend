@@ -4,7 +4,7 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +20,8 @@ const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 #[derive(Clone, Default)]
 pub struct FakeS3 {
     pub objects: Arc<Mutex<BTreeSet<String>>>,
+    /// Bodies of the objects that were uploaded.
+    pub bodies: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub requests: Arc<Mutex<Vec<String>>>,
     pub endpoint: String,
 }
@@ -83,6 +85,26 @@ impl FakeS3 {
             }
             xml.push_str("</ListBucketResult>");
             return respond(200, xml);
+        }
+        let key = uri.path().trim_start_matches(&format!("/{BUCKET}")).trim_start_matches('/').to_owned();
+        if !key.is_empty() && method == hyper::Method::PUT {
+            self.objects.lock().unwrap().insert(key.clone());
+            self.bodies.lock().unwrap().insert(key, body.to_vec());
+            return respond(200, String::new());
+        }
+        if !key.is_empty() && (method == hyper::Method::GET || method == hyper::Method::HEAD) {
+            return match self.bodies.lock().unwrap().get(&key) {
+                Some(bytes) if self.objects.lock().unwrap().contains(&key) => Response::builder()
+                    .status(200)
+                    .header("content-length", bytes.len())
+                    .body(Full::new(if method == hyper::Method::HEAD {
+                        Bytes::new()
+                    } else {
+                        Bytes::from(bytes.clone())
+                    }))
+                    .unwrap(),
+                _ => respond(404, "<Error><Code>NoSuchKey</Code></Error>".into()),
+            };
         }
         if method == hyper::Method::POST && params.iter().any(|(k, _)| k == "delete") {
             let text = String::from_utf8_lossy(&body);

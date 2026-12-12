@@ -193,6 +193,8 @@ pub struct ComputeConfig {
     pub dns_resolver_url: String,
     /// Successful deployments per environment whose images are kept.
     pub image_retention: u32,
+    /// Days runtime logs are kept (`LOG_RETENTION_DAYS`).
+    pub log_retention_days: u32,
     /// Preview environments a project may have.
     pub preview_limit: u32,
     pub http_router_image: Option<String>,
@@ -835,6 +837,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         apps_domain,
         registry_host,
         dns_resolver_url,
+        log_retention_days: parse_num(get("LOG_RETENTION_DAYS"), 7, 1..=365, "LOG_RETENTION_DAYS", errors),
         image_retention: parse_num(get("IMAGE_RETENTION"), 10, 1..=100, "IMAGE_RETENTION", errors),
         preview_limit: parse_num(get("PREVIEW_LIMIT"), 10, 0..=100, "PREVIEW_LIMIT", errors),
         http_router_image,

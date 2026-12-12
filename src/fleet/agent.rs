@@ -520,12 +520,14 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         crate::compute::spec::inject(state, &mut apps, &envs, &pull_credentials).await?;
         drop(apps);
 
+        let log_tails = crate::compute::logs::desired_tails(state, node_id).await?;
         let ipam = state.fleet.ipam;
         desired = DesiredState {
             generation: node.generation,
             node: DesiredNode { id: node_id, pool: node.pool, status: node.status, labels: node.labels },
             instances,
             operations,
+            log_tails,
             network: Network {
                 overlay_cidr: ipam.overlay.to_string(),
                 overlay_address: node.overlay_address,
@@ -736,6 +738,10 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
     record_database_reports(&mut tx, node_id, &postgres, &report.volumes).await?;
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
+    if !report.log_chunks.is_empty() {
+        let ids: Vec<Uuid> = report.log_chunks.iter().take(1000).filter_map(|id| Uuid::try_parse(id).ok()).collect();
+        repo::logs::confirm(&mut *tx, node_id, &ids).await?;
+    }
 
     let mut bump = finished > 0;
     // Database operations and postgres state changes are the controller's.
@@ -872,6 +878,7 @@ mod tests {
             node: DesiredNode { id: me, pool: Pool::Compute, status: NodeStatus::Ready, labels: json!({"a": "b"}) },
             instances: Vec::new(),
             operations: Vec::new(),
+            log_tails: Vec::new(),
             network: Network {
                 overlay_cidr: "10.90.0.0/16".into(),
                 overlay_address: "10.90.0.2".into(),

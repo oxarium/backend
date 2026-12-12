@@ -8,6 +8,7 @@ pub mod controller;
 pub mod domains;
 pub mod hostnames;
 pub mod jobs;
+pub mod logs;
 pub mod model;
 pub mod registry;
 pub mod release;
@@ -51,6 +52,8 @@ pub struct Compute {
     pub retention_ran: std::sync::Mutex<Option<std::time::Instant>>,
     /// The DNS resolver and certificate issuer of custom domains.
     pub domains: domains::Hooks,
+    /// Log storage and live-tail subscribers.
+    pub logs: logs::Logs,
 }
 
 /// The built-in HTTP router workload's name and service identity.
@@ -346,6 +349,7 @@ pub async fn maintenance(state: &AppState) {
     }
     retention::maintenance(state).await;
     domains::maintenance(state).await;
+    logs::maintenance(state).await;
     if let Err(err) = crate::service::previews::expire(state).await {
         tracing::warn!(error = ?err, "removing idle previews failed");
     }
