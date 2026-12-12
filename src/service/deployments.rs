@@ -252,7 +252,9 @@ fn is_image(image: &str) -> bool {
     image.len() <= IMAGE_MAX
         && digest.len() == 64
         && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && !repository.is_empty()
+        // A reference starts with a host or path component, never with an
+        // option-like or separator character.
+        && repository.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && repository.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
 
@@ -912,4 +914,37 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
     .await?;
     let effects = Effects { attention: vec![locked.environment_id], ..Effects::default() };
     Ok((json!({ "applied": applied, "deployment_id": deployment_id }), effects))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_image, is_migration_name};
+
+    #[test]
+    fn images_are_digest_pinned_references() {
+        let digest = "a".repeat(64);
+        assert!(is_image(&format!("registry.example/acme/web@sha256:{digest}")));
+        assert!(is_image(&format!("localhost:5000/web:d-1@sha256:{digest}")));
+        for bad in [
+            "registry.example/acme/web:latest".to_owned(),
+            format!("registry.example/acme/web@sha256:{}", "a".repeat(63)),
+            format!("registry.example/acme/web@sha256:{}", "A".repeat(64)),
+            format!("@sha256:{digest}"),
+            format!("-registry.example/web@sha256:{digest}"),
+            format!("/web@sha256:{digest}"),
+            format!("registry.example/we b@sha256:{digest}"),
+            format!("registry.example/web?x=1@sha256:{digest}"),
+            format!("{}@sha256:{digest}", "a".repeat(600)),
+        ] {
+            assert!(!is_image(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn migration_names_are_plain_sql_file_names() {
+        assert!(is_migration_name("0001_init.sql") && is_migration_name("a.b-c.sql"));
+        for bad in ["init", ".sql", "../x.sql", "a/b.sql", "-x.sql", "a b.sql"] {
+            assert!(!is_migration_name(bad), "{bad}");
+        }
+    }
 }
