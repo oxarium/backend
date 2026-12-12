@@ -10,7 +10,7 @@ use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind, Role
 pub struct Meta {
     pub version: &'static str,
     pub setup_required: bool,
-    pub features: &'static [&'static str],
+    pub features: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]

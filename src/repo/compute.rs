@@ -35,8 +35,9 @@ pub struct EnvRow {
 macro_rules! env_select {
     () => {
         "SELECT e.id, e.project_id, e.workspace_id, e.name, e.kind, p.ref AS project_ref, p.name AS project_name, \
-                e.variables_version, e.active_deployment_id \
-         FROM environments e JOIN projects p ON p.id = e.project_id "
+                v.variables AS variables_version, e.active_deployment_id \
+         FROM environments e JOIN projects p ON p.id = e.project_id \
+         JOIN environment_versions v ON v.environment_id = e.id "
     };
 }
 
@@ -47,6 +48,28 @@ pub async fn environment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Env
 /// Locks the environment row: the first lock of every compute change.
 pub async fn lock_environment(conn: &mut PgConnection, id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
     sqlx::query_as(concat!(env_select!(), "WHERE e.id = $1 FOR NO KEY UPDATE OF e")).bind(id).fetch_optional(conn).await
+}
+
+/// Locks the environments of an owner that is about to be deleted, in id
+/// order (the first locks of that transaction).
+pub async fn lock_environments(
+    conn: &mut PgConnection,
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    environment_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM environments \
+         WHERE ($1::uuid IS NOT NULL OR $2::uuid IS NOT NULL OR $3::uuid IS NOT NULL) \
+           AND ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR project_id = $2) \
+           AND ($3::uuid IS NULL OR id = $3) \
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(environment_id)
+    .fetch_all(conn)
+    .await
 }
 
 pub async fn production_environment(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<EnvRow>, sqlx::Error> {
@@ -776,6 +799,28 @@ pub async fn set_deployment_variables_version(
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// Closes the pending approvals of the deployments [`supersede_open`] is
+/// about to supersede (approval rows are locked before deployment rows,
+/// as when an approval is decided).
+pub async fn close_superseded_approvals(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    except: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE approvals a SET status = 'rejected', decided_by_type = 'system', decided_by_name = 'system', \
+                decided_at = now(), note = 'The deployment was superseded by a newer one.' \
+         FROM deployments d \
+         WHERE d.approval_id = a.id AND a.status = 'pending' AND d.environment_id = $1 AND d.id <> $2 \
+           AND d.status IN ('awaiting_upload', 'queued', 'building', 'planned', 'awaiting_approval')",
+    )
+    .bind(environment_id)
+    .bind(except)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Supersedes every deployment of the environment that has not reached

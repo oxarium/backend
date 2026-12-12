@@ -119,6 +119,80 @@ pub fn is_cron_expression(expr: &str) -> bool {
         })
 }
 
+/// The values one cron field allows, as a bit set.
+fn cron_field(field: &str, min: u32, max: u32) -> Option<u64> {
+    let mut bits = 0u64;
+    for part in field.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => (range, step.parse::<u32>().ok().filter(|s| *s >= 1)?),
+            None => (part, 1),
+        };
+        let (from, to) = match range.split_once('-') {
+            _ if range == "*" => (min, max),
+            Some((a, b)) => (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?),
+            // `5/15` means "from 5 on, every 15".
+            None if part.contains('/') => (range.parse::<u32>().ok()?, max),
+            None => {
+                let v = range.parse::<u32>().ok()?;
+                (v, v)
+            }
+        };
+        if from < min || to > max || from > to {
+            return None;
+        }
+        let mut v = from;
+        while v <= to {
+            bits |= 1 << v;
+            v += step;
+        }
+    }
+    Some(bits)
+}
+
+/// The first minute after `after` a five-field cron expression (UTC)
+/// matches, within the next four years. Day of month and day of week
+/// combine as in cron: when both are restricted, either may match.
+pub fn next_run(expr: &str, after: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
+    use time::{Duration, Time};
+    let fields: Vec<&str> = expr.split_ascii_whitespace().collect();
+    let [minute, hour, dom, month, dow] = fields.as_slice() else { return None };
+    let minutes = cron_field(minute, 0, 59)?;
+    let hours = cron_field(hour, 0, 23)?;
+    let days = cron_field(dom, 1, 31)?;
+    let months = cron_field(month, 1, 12)?;
+    // 7 is Sunday too.
+    let weekdays = cron_field(dow, 0, 7).map(|b| (b | (b >> 7)) & 0x7f)?;
+    let (dom_any, dow_any) = (*dom == "*", *dow == "*");
+    let has = |bits: u64, v: u8| bits & (1 << v) != 0;
+
+    let after = after.to_offset(time::UtcOffset::UTC);
+    let mut date = after.date();
+    let mut first = true;
+    for _ in 0..(366 * 4 + 1) {
+        let month_ok = has(months, u8::from(date.month()));
+        let dom_ok = has(days, date.day());
+        let dow_ok = has(weekdays, date.weekday().number_days_from_sunday());
+        let day_ok = match (dom_any, dow_any) {
+            (true, true) => true,
+            (true, false) => dow_ok,
+            (false, true) => dom_ok,
+            (false, false) => dom_ok || dow_ok,
+        };
+        if month_ok && day_ok {
+            let from = if first { u32::from(after.hour()) * 60 + u32::from(after.minute()) + 1 } else { 0 };
+            for m in from..(24 * 60) {
+                let (h, min) = ((m / 60) as u8, (m % 60) as u8);
+                if has(hours, h) && has(minutes, min) {
+                    return Time::from_hms(h, min, 0).ok().map(|t| date.with_time(t).assume_utc());
+                }
+            }
+        }
+        first = false;
+        date = date.checked_add(Duration::days(1))?;
+    }
+    None
+}
+
 fn health_from(value: &Value, prefix: &str, errors: &mut Vec<KeyError>) -> Option<Health> {
     let Some(map) = value.as_object() else {
         errors.push(KeyError::new(prefix, "invalid_type"));
@@ -695,6 +769,28 @@ service = "api"
         assert!(service.resolve("nightly", ServiceKind::Web).is_err());
         assert!(service.resolve("nightly", ServiceKind::Cron).is_ok());
         assert_eq!(service.config.schedule.as_deref(), Some("5 4 * * *"));
+    }
+
+    #[test]
+    fn next_cron_runs() {
+        fn dt(y: i32, m: u8, d: u8, h: u8, min: u8, s: u8) -> time::OffsetDateTime {
+            let month = time::Month::try_from(m).unwrap_or(time::Month::January);
+            let date = time::Date::from_calendar_date(y, month, d).unwrap_or(time::Date::MIN);
+            date.with_time(time::Time::from_hms(h, min, s).unwrap_or(time::Time::MIDNIGHT)).assume_utc()
+        }
+        let at = dt(2026, 12, 12, 17, 59, 30);
+        assert_eq!(next_run("0 18 * * *", at), Some(dt(2026, 12, 12, 18, 0, 0)));
+        assert_eq!(next_run("0 18 * * *", dt(2026, 12, 12, 18, 0, 0)), Some(dt(2026, 12, 13, 18, 0, 0)));
+        assert_eq!(next_run("*/15 * * * *", at), Some(dt(2026, 12, 12, 18, 0, 0)));
+        assert_eq!(next_run("5/20 9-10 * * *", at), Some(dt(2026, 12, 13, 9, 5, 0)));
+        // 2026-12-12 is a Saturday; 1 = Monday, 7 = Sunday.
+        assert_eq!(next_run("30 6 * * 1", at), Some(dt(2026, 12, 14, 6, 30, 0)));
+        assert_eq!(next_run("30 6 * * 7", at), Some(dt(2026, 12, 13, 6, 30, 0)));
+        // Day of month or day of week when both are set.
+        assert_eq!(next_run("0 0 15 * 1", at), Some(dt(2026, 12, 14, 0, 0, 0)));
+        assert_eq!(next_run("0 0 29 2 *", at), Some(dt(2028, 2, 29, 0, 0, 0)));
+        assert_eq!(next_run("0 0 31 2 *", at), None);
+        assert_eq!(next_run("nonsense", at), None);
     }
 
     #[test]

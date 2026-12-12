@@ -27,19 +27,18 @@ pub async fn list(
     caller: &Caller,
     workspace_id: Uuid,
     status: Option<ApprovalStatus>,
+    project_id: Option<Uuid>,
     page: PageRequest,
 ) -> AppResult<Page<Approval>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::ApprovalsRead)?;
-    let rows = repo::approvals::list(
-        &state.db,
-        workspace_id,
-        access.project_filter(),
-        status,
-        page.before,
-        page.fetch_limit(),
-    )
-    .await?;
+    // `?project_id=` filters on the server; a token pinned to one project
+    // sees nothing of another.
+    let project = match (access.project_filter(), project_id) {
+        (Some(pinned), Some(asked)) if pinned != asked => return Ok(Page { data: Vec::new(), next_cursor: None }),
+        (pinned, asked) => pinned.or(asked),
+    };
+    let rows = repo::approvals::list(&state.db, workspace_id, project, status, page.before, page.fetch_limit()).await?;
     Ok(Page::from_rows(rows, page, |a| a.id))
 }
 
@@ -140,6 +139,17 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             .await?;
             json!({ "existed": existed })
         }
+        ApprovalAction::DeploymentRelease => {
+            let (result, done) = crate::service::deployments::apply_approved(&mut tx, &locked).await?;
+            effects = done;
+            result
+        }
+        action if action.is_compute() => {
+            let (result, done) =
+                crate::service::compute::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
+            effects = done;
+            result
+        }
         _ => {
             let (result, done) =
                 crate::service::databases::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
@@ -159,6 +169,8 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
                 "environment_id": locked.environment_id,
                 "key": locked.key,
                 "database_id": locked.database_id,
+                "deployment_id": locked.deployment_id,
+                "service_id": locked.service_id,
                 "result": applied,
             })),
     )
@@ -188,10 +200,16 @@ pub async fn reject(state: &AppState, caller: &Caller, approval_id: Uuid, req: R
                 "environment_id": locked.environment_id,
                 "key": locked.key,
                 "database_id": locked.database_id,
+                "deployment_id": locked.deployment_id,
+                "service_id": locked.service_id,
                 "has_note": note.is_some(),
             })),
     )
     .await?;
     tx.commit().await?;
+    if locked.action == ApprovalAction::DeploymentRelease {
+        // The controller fails the deployment (`approval_rejected`).
+        crate::compute::attention(state, &[locked.environment_id]).await;
+    }
     repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
 }

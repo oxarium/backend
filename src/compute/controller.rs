@@ -873,8 +873,15 @@ async fn steady(
         let (lost, alive): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
             current.into_iter().partition(|i| cap.is_down(i.node_id));
         remove.extend(lost);
+        // Instances on a draining node, and instances built with resources
+        // or a sandbox the runtime no longer has, are replaced
+        // make-before-break: they leave once their replacements serve.
+        let (fresh, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, &config, None);
+        let stale = |i: &AppInstanceRow| {
+            i.cpu_millis != cpu || i.memory_bytes != memory || i.spec.get("sandbox") != fresh.get("sandbox")
+        };
         let (leaving, mut staying): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
-            alive.into_iter().partition(|i| cap.is_draining(i.node_id));
+            alive.into_iter().partition(|i| cap.is_draining(i.node_id) || stale(i));
         let want = wanted(rt);
 
         if staying.len() < want {
@@ -894,7 +901,7 @@ async fn steady(
                 git_sha.as_deref(),
             )
             .await?;
-            let message = (!placed).then_some("insufficient_capacity");
+            let message = (!placed).then_some("unschedulable");
             repo::compute::set_runtime_message(&mut *conn, rt.id, message).await?;
             if !placed {
                 cx.again(CAPACITY_RETRY_S);

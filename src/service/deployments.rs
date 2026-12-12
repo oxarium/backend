@@ -1,0 +1,915 @@
+//! Deployments (compute.md "Deployments", "Promote and rollback").
+//!
+//! This slice releases images that already exist: `source.type = images`,
+//! and the images of an earlier deployment (promote, rollback, restart).
+//! Sources that need a build answer `409 builds_unavailable`.
+//!
+//! Creating a deployment only writes rows; the controller
+//! ([`crate::compute::controller`]) moves it on.
+
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::compute::config::{self, File, ServiceConfig};
+use crate::compute::model::{
+    CreateDeploymentRequest, Deployment, DeploymentBuild, DeploymentCreated, DeploymentSource, GitInput,
+    PromoteRequest, RollbackRequest,
+};
+use crate::compute::{ensure_enabled, spec};
+use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind};
+use crate::effects::Effects;
+use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::policy::{Access, Action, workspace_access};
+use crate::principal::Caller;
+use crate::repo::audit::Resource;
+use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, ServiceRow};
+use crate::repo::{self};
+use crate::service::AuditCtx;
+use crate::service::environments::environment_access;
+use crate::state::AppState;
+use crate::validation::{Page, PageRequest, parse_uuid};
+
+const MAX_IMAGES: usize = 10;
+const IMAGE_MAX: usize = 512;
+const MAX_MIGRATIONS: usize = 200;
+const SQL_MAX: usize = 1024 * 1024;
+
+// ------------------------------------------------------------------ views
+
+fn build_view(row: &DeploymentServiceRow) -> DeploymentBuild {
+    DeploymentBuild {
+        service_id: row.service_id,
+        service_name: row.service_name.clone(),
+        state: row.state.clone(),
+        location: row.location.clone(),
+        builder: row.builder.clone(),
+        runtime: row.runtime.clone(),
+        start: row.start.clone(),
+        image: row.image.clone(),
+        image_bytes: row.image_bytes,
+        duration_ms: row.duration_ms,
+        reused: row.reused,
+        strategy: row.strategy.clone(),
+    }
+}
+
+fn view(row: DeploymentRow, services: &[DeploymentServiceRow]) -> Deployment {
+    let created_by = row.created_by();
+    Deployment {
+        builds: services.iter().filter(|s| s.deployment_id == row.id).map(build_view).collect(),
+        id: row.id,
+        number: row.number,
+        project_id: row.project_id,
+        environment_id: row.environment_id,
+        status: row.status,
+        status_message: row.status_message,
+        status_detail: row.status_detail,
+        source: DeploymentSource {
+            kind: row.source_type,
+            deployment_id: row.source_deployment_id,
+            source_kind: row.source_kind,
+        },
+        trigger: row.trigger,
+        git: row.git,
+        migrations: row.migration_plan,
+        release_command: row.release_command,
+        approval_id: row.approval_id,
+        schema_newer: row.schema_newer,
+        created_by,
+        created_at: row.created_at,
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+    }
+}
+
+async fn load_view(state: &AppState, id: Uuid) -> AppResult<Deployment> {
+    let row = repo::compute::deployment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    let services = repo::compute::deployment_services(&state.db, &[id]).await?;
+    Ok(view(row, &services))
+}
+
+async fn deployment_access(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(DeploymentRow, Access)> {
+    let row = repo::compute::deployment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    let access = workspace_access(&state.db, &caller.principal, row.workspace_id).await?;
+    access.ensure_project_visible(row.project_id)?;
+    Ok((row, access))
+}
+
+pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deployment> {
+    let (row, access) = deployment_access(state, caller, id).await?;
+    access.require_in_project(Action::ComputeRead, row.project_id)?;
+    ensure_enabled(state)?;
+    let services = repo::compute::deployment_services(&state.db, &[id]).await?;
+    Ok(view(row, &services))
+}
+
+pub async fn list(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+    status: Option<DeploymentStatus>,
+    page: PageRequest,
+) -> AppResult<Page<Deployment>> {
+    let (env, access) = environment_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::ComputeRead, env.project_id)?;
+    ensure_enabled(state)?;
+    let rows = repo::compute::deployments_page(&state.db, env.id, status, page.before, page.fetch_limit()).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let services = repo::compute::deployment_services(&state.db, &ids).await?;
+    let page = Page::from_rows(rows, page, |r| r.id);
+    Ok(Page { data: page.data.into_iter().map(|row| view(row, &services)).collect(), next_cursor: page.next_cursor })
+}
+
+// ------------------------------------------------------------------ creating
+
+/// One service a deployment releases.
+struct Planned {
+    service_id: Uuid,
+    name: String,
+    kind: ServiceKind,
+    image: String,
+    runtime: String,
+    config: Value,
+    reused: bool,
+}
+
+struct Plan<'a> {
+    env: &'a EnvRow,
+    source_type: &'a str,
+    source_deployment_id: Option<Uuid>,
+    source_kind: Option<&'a str>,
+    git: Option<Value>,
+    config_text: Option<&'a str>,
+    release_command: Option<Value>,
+    needs_approval: bool,
+    /// `config_invalid` and its detail: the deployment is recorded as failed.
+    failure: Option<(&'static str, String)>,
+    services: Vec<Planned>,
+    by: &'a Actor,
+}
+
+/// Inserts the deployment, its services and the runtimes it needs; older
+/// deployments that still wait are superseded (latest wins). The caller
+/// holds the environment's lock.
+async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>) -> AppResult<DeploymentRow> {
+    let env = plan.env;
+    let (status, message, detail) = match &plan.failure {
+        Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
+        None => (DeploymentStatus::Queued, None, None),
+    };
+    let row = repo::compute::insert_deployment(
+        conn,
+        &repo::compute::NewDeployment {
+            id: Uuid::now_v7(),
+            workspace_id: env.workspace_id,
+            project_id: env.project_id,
+            environment_id: env.id,
+            status,
+            status_message: message,
+            status_detail: detail,
+            source_type: plan.source_type,
+            source_deployment_id: plan.source_deployment_id,
+            source_kind: plan.source_kind,
+            git: plan.git.as_ref(),
+            config_text: plan.config_text,
+            release_command: plan.release_command.as_ref(),
+            needs_approval: plan.needs_approval,
+            schema_newer: false,
+            created_by: plan.by,
+        },
+    )
+    .await?;
+    if plan.failure.is_some() {
+        return Ok(row);
+    }
+    for s in &plan.services {
+        let cfg = ServiceConfig::from_stored(&s.config);
+        repo::compute::insert_runtime(
+            &mut *conn,
+            &crate::service::compute::new_runtime(&state.config.compute, env, s.service_id, s.kind, &cfg),
+        )
+        .await?;
+        repo::compute::insert_deployment_service(
+            &mut *conn,
+            &repo::compute::NewDeploymentService {
+                deployment_id: row.id,
+                service_id: s.service_id,
+                service_name: &s.name,
+                kind: s.kind,
+                // Built outside the platform, or by an earlier deployment.
+                location: "external",
+                builder: None,
+                runtime: &s.runtime,
+                start: cfg.start.as_deref(),
+                image: &s.image,
+                image_bytes: None,
+                reused: s.reused,
+                config: &s.config,
+            },
+        )
+        .await?;
+    }
+    repo::compute::close_superseded_approvals(&mut *conn, env.id, row.id).await?;
+    repo::compute::supersede_open(&mut *conn, env.id, row.id).await?;
+    Ok(row)
+}
+
+async fn audit_created(
+    conn: &mut PgConnection,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    row: &DeploymentRow,
+    action: &'static str,
+    extra: Value,
+) -> AppResult<()> {
+    let name = format!("#{}", row.number);
+    let mut meta = json!({
+        "environment_id": env.id,
+        "environment_name": env.name,
+        "number": row.number,
+        "source": row.source_type,
+        "source_kind": row.source_kind,
+        "status": row.status,
+    });
+    if let (Value::Object(meta), Value::Object(extra)) = (&mut meta, extra) {
+        meta.extend(extra);
+    }
+    repo::audit::insert(
+        &mut *conn,
+        &audit
+            .event(Some(env.workspace_id), action)
+            .resource(Resource::new("deployment", row.id, &name))
+            .project(env.project_id)
+            .meta(meta),
+    )
+    .await?;
+    Ok(())
+}
+
+fn is_image(image: &str) -> bool {
+    let Some((repository, digest)) = image.rsplit_once("@sha256:") else { return false };
+    image.len() <= IMAGE_MAX
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && !repository.is_empty()
+        && repository.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+}
+
+fn is_migration_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".sql") else { return false };
+    let bytes = stem.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+}
+
+fn git_value(git: Option<&GitInput>, errors: &mut Vec<FieldError>) -> Option<Value> {
+    let git = git?;
+    let mut text = |field: &str, value: &Option<String>, max: usize| -> Option<String> {
+        let value = value.as_deref()?;
+        if value.chars().count() > max || value.chars().any(|c| c.is_control() && c != '\n') {
+            errors.push(FieldError::new(format!("git.{field}"), "invalid_format"));
+            return None;
+        }
+        Some(value.to_owned())
+    };
+    let repository = text("repository", &git.repository, 200);
+    let branch = text("branch", &git.branch, 255);
+    let message = text("message", &git.message, 500);
+    let author = text("author", &git.author, 100);
+    let sha = match git.sha.as_deref() {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+            Some(sha.to_owned())
+        }
+        Some(_) => {
+            errors.push(FieldError::new("git.sha", "invalid_format"));
+            None
+        }
+        None => None,
+    };
+    Some(json!({
+        "repository": repository,
+        "sha": sha,
+        "branch": branch,
+        "message": message,
+        "author": author,
+        "pull_request": git.pull_request,
+    }))
+}
+
+fn builds_unavailable() -> AppError {
+    AppError::conflict(
+        ErrorCode::BuildsUnavailable,
+        "This installation cannot build from source yet: push the images and deploy with source.type = images.",
+    )
+}
+
+/// The service definitions after `file`, and what the deployment releases.
+/// `Err(detail)`: the file does not fit the project (`config_invalid`).
+struct Resolved {
+    /// New definitions to insert.
+    create: Vec<(String, ServiceKind, String, ServiceConfig, Vec<String>)>,
+    /// Existing definitions whose file keys changed: id, root, config, keys.
+    update: Vec<(Uuid, String, ServiceConfig, Vec<String>)>,
+}
+
+fn merge(base: &ServiceConfig, old_file_keys: &[String], file: &ServiceConfig) -> ServiceConfig {
+    let mut merged = base.clone();
+    merged.clear(old_file_keys);
+    let mut map = match merged.to_stored() {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    if let Value::Object(file) = file.to_stored() {
+        map.extend(file);
+    }
+    ServiceConfig::from_stored(&Value::Object(map))
+}
+
+fn resolve(file: Option<File>, existing: &[ServiceRow]) -> Result<Resolved, String> {
+    let mut out = Resolved { create: Vec::new(), update: Vec::new() };
+    let Some(mut file) = file else { return Ok(out) };
+    for (name, service) in file.services.iter_mut() {
+        match existing.iter().find(|s| s.name == *name) {
+            Some(row) => {
+                if service.kind.is_some_and(|kind| kind != row.kind) {
+                    return Err(format!(
+                        "oxarium.toml: `services.{name}.kind` cannot change (the service is `{}`)",
+                        row.kind.as_str()
+                    ));
+                }
+                service.resolve(name, row.kind).map_err(|e| e.detail)?;
+                let merged =
+                    merge(&ServiceConfig::from_stored(&row.config), &row.config_keys_from_file, &service.config);
+                let root = service.root.clone().unwrap_or_else(|| row.root.clone());
+                out.update.push((row.id, root, merged, service.keys.clone()));
+            }
+            None => {
+                let Some(kind) = service.kind else {
+                    return Err(format!("oxarium.toml: missing key `services.{name}.kind`"));
+                };
+                service.resolve(name, kind).map_err(|e| e.detail)?;
+                let root = service.root.clone().unwrap_or_else(|| ".".to_owned());
+                out.create.push((name.clone(), kind, root, service.config.clone(), service.keys.clone()));
+            }
+        }
+    }
+    // A service the file no longer lists keeps its definition, without the
+    // keys the file had set.
+    for row in existing.iter().filter(|r| !r.config_keys_from_file.is_empty()) {
+        if !file.services.contains_key(&row.name) {
+            let merged =
+                merge(&ServiceConfig::from_stored(&row.config), &row.config_keys_from_file, &ServiceConfig::default());
+            out.update.push((row.id, row.root.clone(), merged, Vec::new()));
+        }
+    }
+    Ok(out)
+}
+
+/// `POST /v1/environments/{id}/deployments`.
+pub async fn create(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+    req: CreateDeploymentRequest,
+) -> AppResult<DeploymentCreated> {
+    let (env_ref, access) = environment_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DeploymentWrite, env_ref.project_id)?;
+    ensure_enabled(state)?;
+
+    let Some(source) = req.source else { return Err(AppError::field("source", "required")) };
+    match source.kind.as_deref() {
+        None => return Err(AppError::field("source.type", "required")),
+        Some("images") => {}
+        Some("git" | "upload") => return Err(builds_unavailable()),
+        Some(_) => return Err(AppError::field("source.type", "invalid_format")),
+    }
+    let mut errors = Vec::new();
+    if req.preview.is_some() {
+        // Preview environments per branch come with the GitHub slice.
+        errors.push(FieldError::new("preview", "not_supported"));
+    }
+    let images = source.images.unwrap_or_default();
+    if images.is_empty() {
+        errors.push(FieldError::new("source.images", "required"));
+    } else if images.len() > MAX_IMAGES {
+        errors.push(FieldError::new("source.images", "too_many"));
+    }
+    for (name, image) in &images {
+        if !config::is_service_name(name) || !is_image(image) {
+            errors.push(FieldError::new(format!("source.images.{name}"), "invalid_format"));
+        }
+    }
+    if source.config.as_ref().is_some_and(|c| c.len() > config::FILE_MAX_BYTES) {
+        errors.push(FieldError::new("source.config", "too_long"));
+    }
+    let migrations = source.migrations.unwrap_or_default();
+    if migrations.len() > MAX_MIGRATIONS {
+        errors.push(FieldError::new("source.migrations", "too_many"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, file) in migrations.iter().enumerate() {
+        match file.name.as_deref() {
+            None => errors.push(FieldError::new(format!("source.migrations[{i}].name"), "required")),
+            Some(name) if !is_migration_name(name) => {
+                errors.push(FieldError::new(format!("source.migrations[{i}].name"), "invalid_format"));
+            }
+            Some(name) if !seen.insert(name) => {
+                errors.push(FieldError::new(format!("source.migrations[{i}].name"), "duplicate"));
+            }
+            Some(_) => {}
+        }
+        match file.sql.as_deref() {
+            None => errors.push(FieldError::new(format!("source.migrations[{i}].sql"), "required")),
+            Some(sql) if sql.len() > SQL_MAX => {
+                errors.push(FieldError::new(format!("source.migrations[{i}].sql"), "too_long"));
+            }
+            Some(_) => {}
+        }
+    }
+    if source.seed.as_ref().is_some_and(|s| s.len() > SQL_MAX) {
+        errors.push(FieldError::new("source.seed", "too_long"));
+    }
+    let git = git_value(req.git.as_ref(), &mut errors);
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
+    repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    let mut existing = repo::compute::services_of_project(&mut *tx, env.project_id).await?;
+
+    // The file is strict: an unknown key fails the deployment and names it.
+    let mut release_command = None;
+    let parsed = match source.config.as_deref() {
+        None => Ok(None),
+        Some(text) => config::parse_file(text).map(Some).map_err(|e| e.detail),
+    };
+    let resolved = parsed.and_then(|file| {
+        if let Some(release) = file.as_ref().and_then(|f| f.release.as_ref()) {
+            let service = release.service.clone().or_else(|| images.keys().next().cloned()).unwrap_or_default();
+            // Recorded; running it belongs to the migrations slice.
+            release_command = Some(json!({ "command": release.command, "service_name": service, "state": "skipped" }));
+        }
+        resolve(file, &existing)
+    });
+
+    let mut failure = None;
+    match resolved {
+        Err(detail) => failure = Some(("config_invalid", detail)),
+        Ok(resolved) => {
+            let known =
+                |name: &str| existing.iter().any(|s| s.name == name) || resolved.create.iter().any(|(n, ..)| n == name);
+            let unknown: Vec<FieldError> = images
+                .keys()
+                .filter(|name| !known(name))
+                .map(|name| FieldError::new(format!("source.images.{name}"), "unknown_service"))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(AppError::validation(unknown));
+            }
+            if existing.len() + resolved.create.len() > usize::try_from(repo::compute::MAX_SERVICES).unwrap_or(10) {
+                return Err(crate::service::compute::too_many_services());
+            }
+            for (id, root, cfg, keys) in &resolved.update {
+                if let Some(updated) =
+                    repo::compute::update_service(&mut *tx, *id, root, &cfg.to_stored(), keys).await?
+                    && let Some(slot) = existing.iter_mut().find(|s| s.id == *id)
+                {
+                    *slot = updated;
+                }
+            }
+            for (name, kind, root, cfg, keys) in &resolved.create {
+                let row = repo::compute::insert_service(
+                    &mut *tx,
+                    &repo::compute::NewService {
+                        id: Uuid::now_v7(),
+                        project_id: env.project_id,
+                        workspace_id: env.workspace_id,
+                        name,
+                        kind: *kind,
+                        root,
+                        config: &cfg.to_stored(),
+                        keys_from_file: keys,
+                    },
+                )
+                .await?;
+                repo::audit::insert(
+                    &mut *tx,
+                    &audit
+                        .event(Some(env.workspace_id), "service.created")
+                        .resource(Resource::new("service", row.id, &row.name))
+                        .project(env.project_id)
+                        .meta(json!({ "kind": kind, "from": "oxarium.toml" })),
+                )
+                .await?;
+                existing.push(row);
+            }
+        }
+    }
+
+    let services: Vec<Planned> = if failure.is_some() {
+        Vec::new()
+    } else {
+        images
+            .iter()
+            .filter_map(|(name, image)| {
+                let row = existing.iter().find(|s| s.name == *name)?;
+                Some(Planned {
+                    service_id: row.id,
+                    name: row.name.clone(),
+                    kind: row.kind,
+                    image: image.clone(),
+                    runtime: spec::CONTAINER_RUNTIME.to_owned(),
+                    config: row.config.clone(),
+                    reused: false,
+                })
+            })
+            .collect()
+    };
+    let row = insert_plan(
+        &mut tx,
+        state,
+        &Plan {
+            env: &env,
+            source_type: "images",
+            source_deployment_id: None,
+            source_kind: None,
+            git,
+            config_text: source.config.as_deref(),
+            release_command,
+            needs_approval: caller.principal.is_token() && env.kind == EnvironmentKind::Production,
+            failure,
+            services,
+            by: &audit.actor,
+        },
+    )
+    .await?;
+    // Stored for the migrations slice; nothing is planned or run yet.
+    for (i, file) in migrations.iter().enumerate() {
+        let (Some(name), Some(sql)) = (file.name.as_deref(), file.sql.as_deref()) else { continue };
+        repo::compute::insert_deployment_file(
+            &mut *tx,
+            row.id,
+            &repo::compute::NewFile {
+                kind: "migration",
+                position: i32::try_from(i).unwrap_or(i32::MAX),
+                name,
+                sha256: crate::crypto::sha256(sql.as_bytes()),
+                sql,
+            },
+        )
+        .await?;
+    }
+    if let Some(seed) = source.seed.as_deref() {
+        repo::compute::insert_deployment_file(
+            &mut *tx,
+            row.id,
+            &repo::compute::NewFile {
+                kind: "seed",
+                position: 0,
+                name: "seed.sql",
+                sha256: crate::crypto::sha256(seed.as_bytes()),
+                sql: seed,
+            },
+        )
+        .await?;
+    }
+    audit_created(
+        &mut tx,
+        &audit,
+        &env,
+        &row,
+        "deployment.created",
+        json!({ "services": images.keys().collect::<Vec<_>>(), "migration_files": migrations.len() }),
+    )
+    .await?;
+    if row.status == DeploymentStatus::Failed {
+        audit_created(
+            &mut tx,
+            &audit,
+            &env,
+            &row,
+            "deployment.failed",
+            json!({ "status_message": row.status_message }),
+        )
+        .await?;
+    }
+    let id = row.id;
+    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    Ok(DeploymentCreated { deployment: load_view(state, id).await?, upload: None })
+}
+
+fn reuse(services: &[DeploymentServiceRow]) -> Vec<Planned> {
+    services
+        .iter()
+        .filter_map(|s| {
+            Some(Planned {
+                service_id: s.service_id,
+                name: s.service_name.clone(),
+                kind: s.kind,
+                image: s.image.clone()?,
+                runtime: s.runtime.clone().unwrap_or_else(|| spec::CONTAINER_RUNTIME.to_owned()),
+                config: s.config.clone(),
+                reused: true,
+            })
+        })
+        .collect()
+}
+
+/// `POST /v1/deployments/{id}/promote`.
+pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRequest) -> AppResult<Deployment> {
+    let (source, access) = deployment_access(state, caller, id).await?;
+    access.require_in_project(Action::DeploymentWrite, source.project_id)?;
+    ensure_enabled(state)?;
+    let target = match req.environment_id.as_deref() {
+        None => repo::compute::production_environment(&state.db, source.project_id).await?,
+        Some(raw) => {
+            let id = parse_uuid(raw).ok_or_else(|| AppError::field("environment_id", "invalid_format"))?;
+            repo::compute::environment(&state.db, id).await?.filter(|e| e.project_id == source.project_id)
+        }
+    }
+    .ok_or_else(|| AppError::field("environment_id", "not_found"))?;
+    let not_promotable = |detail: &str| AppError::conflict(ErrorCode::DeploymentNotPromotable, detail);
+    if source.status != DeploymentStatus::Ready {
+        return Err(not_promotable("Only a ready deployment can be promoted."));
+    }
+    if target.id == source.environment_id {
+        return Err(not_promotable("A deployment cannot be promoted into its own environment."));
+    }
+
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, target.id).await?.ok_or_else(AppError::not_found)?;
+    let services = reuse(&repo::compute::deployment_services(&mut *tx, &[source.id]).await?);
+    if services.is_empty() {
+        return Err(not_promotable("The deployment has no images to promote."));
+    }
+    let row = insert_plan(
+        &mut tx,
+        state,
+        &Plan {
+            env: &env,
+            source_type: "deployment",
+            source_deployment_id: Some(source.id),
+            source_kind: Some("promote"),
+            git: source.git.clone(),
+            config_text: None,
+            release_command: None,
+            needs_approval: caller.principal.is_token() && env.kind == EnvironmentKind::Production,
+            failure: None,
+            services,
+            by: &audit.actor,
+        },
+    )
+    .await?;
+    audit_created(
+        &mut tx,
+        &audit,
+        &env,
+        &row,
+        "deployment.promoted",
+        json!({ "from_deployment_id": source.id, "from_environment_id": source.environment_id }),
+    )
+    .await?;
+    let id = row.id;
+    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    load_view(state, id).await
+}
+
+fn no_rollback_target() -> AppError {
+    AppError::conflict(ErrorCode::NoRollbackTarget, "There is no earlier ready deployment to roll back to.")
+}
+
+/// `POST /v1/environments/{id}/rollback`: a new deployment with the images
+/// of an earlier ready one. Never needs approval; never undoes a migration.
+pub async fn rollback(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+    req: RollbackRequest,
+) -> AppResult<Deployment> {
+    let (env_ref, access) = environment_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DeploymentWrite, env_ref.project_id)?;
+    ensure_enabled(state)?;
+    let wanted = match req.deployment_id.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_uuid(raw).ok_or_else(|| AppError::field("deployment_id", "invalid_format"))?),
+    };
+
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
+    let active = match env.active_deployment_id {
+        Some(id) => repo::compute::deployment(&mut *tx, id).await?,
+        None => None,
+    };
+    let target = match wanted {
+        Some(id) => repo::compute::deployment(&mut *tx, id)
+            .await?
+            .filter(|d| d.environment_id == env.id)
+            .ok_or_else(|| AppError::field("deployment_id", "not_found"))?,
+        None => {
+            let Some(active) = active.as_ref() else { return Err(no_rollback_target()) };
+            repo::compute::previous_ready(&mut *tx, env.id, Some(active.number))
+                .await?
+                .ok_or_else(no_rollback_target)?
+        }
+    };
+    if target.status != DeploymentStatus::Ready || Some(target.id) == env.active_deployment_id {
+        return Err(no_rollback_target());
+    }
+    let services = reuse(&repo::compute::deployment_services(&mut *tx, &[target.id]).await?);
+    if services.is_empty() {
+        return Err(no_rollback_target());
+    }
+    let row = insert_plan(
+        &mut tx,
+        state,
+        &Plan {
+            env: &env,
+            source_type: "deployment",
+            source_deployment_id: Some(target.id),
+            source_kind: Some("rollback"),
+            git: target.git.clone(),
+            config_text: None,
+            release_command: None,
+            needs_approval: false,
+            failure: None,
+            services,
+            by: &audit.actor,
+        },
+    )
+    .await?;
+    audit_created(
+        &mut tx,
+        &audit,
+        &env,
+        &row,
+        "deployment.rolled_back",
+        json!({ "to_deployment_id": target.id, "to_number": target.number }),
+    )
+    .await?;
+    let id = row.id;
+    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    load_view(state, id).await
+}
+
+/// A `restart` deployment: the images each runtime runs now, released again
+/// with the variables as they are then. `only`: these services. `Ok(None)`:
+/// nothing to restart, or (`explicit == false`) another deployment is in
+/// progress. The caller holds the environment's lock and audits.
+pub async fn restart_locked(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &EnvRow,
+    only: Option<&[Uuid]>,
+    by: &Actor,
+    explicit: bool,
+) -> AppResult<Option<Uuid>> {
+    let runtimes = repo::compute::runtimes_of_environment(&mut *conn, env.id).await?;
+    if let Some(only) = only
+        && explicit
+        && only.iter().any(|id| !runtimes.iter().any(|r| r.service_id == *id))
+    {
+        return Err(AppError::field("service_ids", "not_found"));
+    }
+    let services: Vec<Planned> = runtimes
+        .iter()
+        .filter(|r| only.is_none_or(|ids| ids.contains(&r.service_id)))
+        .filter_map(|r| {
+            Some(Planned {
+                service_id: r.service_id,
+                name: r.service_name.clone(),
+                kind: r.kind,
+                image: r.image.clone()?,
+                runtime: r.runtime.clone().unwrap_or_else(|| spec::CONTAINER_RUNTIME.to_owned()),
+                config: r.config.clone(),
+                reused: true,
+            })
+        })
+        .collect();
+    if services.is_empty() {
+        return Ok(None);
+    }
+    if !repo::compute::open_deployments(&mut *conn, env.id).await?.is_empty() {
+        if explicit {
+            return Err(AppError::conflict(
+                ErrorCode::DeploymentInProgress,
+                "A deployment of this environment is in progress.",
+            ));
+        }
+        return Ok(None);
+    }
+    let source = runtimes.iter().find_map(|r| r.deployment_id).or(env.active_deployment_id);
+    let row = insert_plan(
+        conn,
+        state,
+        &Plan {
+            env,
+            source_type: "deployment",
+            source_deployment_id: source,
+            source_kind: Some("restart"),
+            git: None,
+            config_text: None,
+            release_command: None,
+            needs_approval: false,
+            failure: None,
+            services,
+            by,
+        },
+    )
+    .await?;
+    Ok(Some(row.id))
+}
+
+/// After a managed variable was rotated: the services of these
+/// environments restart (rolling) so that they connect with the new value.
+/// Skipped while a deployment is in progress there (`config_stale` stays
+/// true until the next deployment or restart).
+pub async fn restart_after_rotation(state: &AppState, environment_ids: &[Uuid]) {
+    if !state.config.compute.enabled() {
+        return;
+    }
+    let by = Actor::system();
+    for id in environment_ids {
+        let done: AppResult<()> = async {
+            let mut tx = state.db.begin().await?;
+            let Some(env) = repo::compute::lock_environment(&mut tx, *id).await? else { return Ok(()) };
+            let Some(deployment) = restart_locked(&mut tx, state, &env, None, &by, false).await? else {
+                return Ok(());
+            };
+            let audit = AuditCtx::system();
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(Some(env.workspace_id), "service.restarted")
+                    .resource(Resource::new("environment", env.id, &env.name))
+                    .project(env.project_id)
+                    .meta(json!({ "deployment_id": deployment, "cause": "managed_variable_rotated" })),
+            )
+            .await?;
+            tx.commit().await?;
+            crate::compute::attention(state, &[*id]).await;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = done {
+            tracing::warn!(environment_id = %id, error = ?err, "restart after a variable rotation failed");
+        }
+    }
+}
+
+/// `POST /v1/deployments/{id}/cancel`: until `migrating` starts.
+pub async fn cancel(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Deployment> {
+    let (row, access) = deployment_access(state, caller, id).await?;
+    access.require_in_project(Action::DeploymentWrite, row.project_id)?;
+    ensure_enabled(state)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, row.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let row = repo::compute::deployment(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
+    if !row.status.is_cancelable() {
+        return Err(if row.status.is_final() {
+            AppError::conflict(ErrorCode::Conflict, "The deployment is already finished.")
+        } else {
+            AppError::conflict(
+                ErrorCode::DeploymentInProgress,
+                "The deployment is past the point where it can be canceled (migrations or the release started).",
+            )
+        });
+    }
+    if let Some(approval_id) = row.approval_id {
+        // Nothing is left to approve (approval rows are locked before deployment rows).
+        let note = Some("The deployment was canceled.");
+        repo::approvals::decide(&mut *tx, approval_id, crate::domain::ApprovalStatus::Rejected, &audit.actor, note)
+            .await?;
+    }
+    repo::compute::set_deployment_status(&mut *tx, id, &[row.status], DeploymentStatus::Canceled, None, None).await?;
+    audit_created(&mut tx, &audit, &env, &row, "deployment.canceled", json!({ "from_status": row.status })).await?;
+    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    load_view(state, id).await
+}
+
+/// Applies an approved `deployment.release`: the deployment continues with
+/// `migrating`. A deployment that was canceled or superseded meanwhile
+/// stays as it is (`applied: false`).
+pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::Locked) -> AppResult<(Value, Effects)> {
+    let Some(deployment_id) = locked.deployment_id else {
+        return Err(AppError::internal("deployment approval without a deployment"));
+    };
+    let applied = repo::compute::set_deployment_status(
+        &mut *conn,
+        deployment_id,
+        &[DeploymentStatus::AwaitingApproval],
+        DeploymentStatus::Migrating,
+        None,
+        None,
+    )
+    .await?;
+    let effects = Effects { attention: vec![locked.environment_id], ..Effects::default() };
+    Ok((json!({ "applied": applied, "deployment_id": deployment_id }), effects))
+}

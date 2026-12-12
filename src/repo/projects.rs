@@ -53,6 +53,11 @@ pub async fn insert(
     .await
 }
 
+/// Locks the project row (serializes changes of its set of services).
+pub async fn lock(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE").bind(id).fetch_optional(conn).await
+}
+
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ProjectRow>, sqlx::Error> {
     sqlx::query_as("SELECT id, workspace_id, name, slug, ref, created_at, updated_at FROM projects WHERE id = $1")
         .bind(id)

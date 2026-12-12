@@ -781,15 +781,18 @@ async fn rotate_locked(
     }
     let minted = mint(state, row.id, role.as_str())?;
     store_credential(conn, row.id, role.as_str(), None, &minted).await?;
+    let mut restart = Vec::new();
     if let (DatabaseKind::Project, Some(env)) = (row.kind, row.environment_id) {
         let key = if role == DbRole::App { "DATABASE_URL" } else { "DATABASE_MIGRATION_URL" };
         let url = spec::connection_url(role.as_str(), &row.db_ref, &minted.password);
         write_managed(conn, state, env, key, &url).await?;
+        // The environment's services connect with the old value until they restart.
+        restart.push(env);
     }
     let bumped = controller::respec(conn, state, row.id).await?;
     audit_db(conn, audit, &row, "database.credentials_rotated", json!({ "role": role, "approval_id": approval_id }))
         .await?;
-    Ok(Effects { bumped, routes_changed: true, ..Effects::default() })
+    Ok(Effects { bumped, routes_changed: true, restart, ..Effects::default() })
 }
 
 fn parse_extension(name: &str) -> AppResult<Extension> {

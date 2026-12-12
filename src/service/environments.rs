@@ -87,6 +87,8 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
         ));
     }
     let mut tx = state.db.begin().await?;
+    // Its app instances leave their nodes with it.
+    let effects = crate::service::compute::on_owner_deleting(&mut tx, None, None, Some(env.id)).await?;
     if repo::databases::live_count(&mut *tx, None, None, Some(env.id)).await? > 0 {
         return Err(crate::service::databases::has_databases("environment"));
     }
@@ -103,6 +105,6 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
             .meta(json!({ "kind": env.kind })),
     )
     .await?;
-    tx.commit().await?;
+    effects.commit(state, tx).await?;
     Ok(())
 }

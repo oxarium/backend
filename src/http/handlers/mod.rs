@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod approvals;
 pub mod auth;
+pub mod compute;
 pub mod databases;
 pub mod me;
 pub mod projects;

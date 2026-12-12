@@ -124,8 +124,9 @@ pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: Co
         ));
     }
     let mut tx = state.db.begin().await?;
-    let effects =
-        crate::service::databases::on_project_deleting(&mut tx, state, project.workspace_id, project.id).await?;
+    let mut effects = crate::service::compute::on_owner_deleting(&mut tx, None, Some(project.id), None).await?;
+    effects
+        .merge(crate::service::databases::on_project_deleting(&mut tx, state, project.workspace_id, project.id).await?);
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,

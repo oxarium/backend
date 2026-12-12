@@ -14,6 +14,8 @@ use crate::validation::Validator;
 #[derive(Debug, Default, Deserialize)]
 pub struct ApprovalsQuery {
     status: Option<String>,
+    /// Only approvals whose resource belongs to this project.
+    project_id: Option<String>,
     limit: Option<String>,
     cursor: Option<String>,
 }
@@ -34,8 +36,15 @@ pub async fn list(
         }
         parsed
     });
+    let project_id = query.project_id.as_deref().filter(|s| !s.is_empty()).and_then(|raw| {
+        let parsed = crate::validation::parse_uuid(raw);
+        if parsed.is_none() {
+            v.error("project_id", "invalid_format");
+        }
+        parsed
+    });
     v.finish()?;
-    Ok(Json(approvals::list(&state, &caller, workspace_id, status, page).await?))
+    Ok(Json(approvals::list(&state, &caller, workspace_id, status, project_id, page).await?))
 }
 
 pub async fn get(

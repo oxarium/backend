@@ -31,6 +31,9 @@ pub struct Effects {
     /// Environments the deployment controller must look at
     /// ([`crate::compute::attention`]: queued after the commit).
     pub attention: Vec<Uuid>,
+    /// Environments whose managed variables were rotated: their services
+    /// restart ([`crate::service::deployments::restart_after_rotation`]).
+    pub restart: Vec<Uuid>,
 }
 
 impl Effects {
@@ -53,6 +56,9 @@ impl Effects {
             crate::compute::routes::changed(state).await;
         }
         crate::compute::attention(state, &self.attention).await;
+        if !self.restart.is_empty() {
+            crate::service::deployments::restart_after_rotation(state, &self.restart).await;
+        }
     }
 
     pub fn merge(&mut self, other: Effects) {
@@ -63,6 +69,7 @@ impl Effects {
         self.peers_changed |= other.peers_changed;
         self.http_routes_changed |= other.http_routes_changed;
         self.attention.extend(other.attention);
+        self.restart.extend(other.restart);
     }
 
     /// Commits `tx`, then applies the effects, in a detached task: dropping

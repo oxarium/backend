@@ -13,7 +13,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::from_fn_with_state;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, StatusCode};
 use tower_http::catch_panic::CatchPanicLayer;
@@ -22,7 +22,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use handlers::{admin, approvals, auth, databases, me, projects, system, workspaces};
+use handlers::{admin, approvals, auth, compute, databases, me, projects, system, workspaces};
 
 /// Default request body limit.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -32,6 +32,9 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 pub const VARIABLE_BODY_LIMIT: usize = 256 * 1024;
 /// `POST .../query`: SQL up to 100 KiB, JSON-escaped.
 pub const QUERY_BODY_LIMIT: usize = 640 * 1024;
+/// `POST .../deployments`: `oxarium.toml`, the migration files and the seed
+/// travel in the request (compute.md "Sources").
+pub const DEPLOYMENT_BODY_LIMIT: usize = 6 * 1024 * 1024;
 /// Console queries run up to 60 s; the router connection and the result
 /// transfer get the rest.
 const LONG_TIMEOUT: Duration = Duration::from_secs(75);
@@ -157,6 +160,34 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
+        // compute and deploy (iteration 4, slice 1)
+        .route("/v1/projects/{project_id}/summary", get(compute::project_summary))
+        .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))
+        .route(
+            "/v1/services/{service_id}",
+            get(compute::get_service).patch(compute::update_service).delete(compute::delete_service),
+        )
+        .route("/v1/environments/{environment_id}/services", get(compute::list_runtimes))
+        .route(
+            "/v1/environments/{environment_id}/services/{service_id}",
+            get(compute::get_runtime).patch(compute::update_runtime).delete(compute::remove_runtime),
+        )
+        .route(
+            "/v1/environments/{environment_id}/services/{service_id}/runs",
+            get(compute::list_runs).post(compute::run_now),
+        )
+        .route("/v1/environments/{environment_id}/restart", post(compute::restart))
+        .route(
+            "/v1/environments/{environment_id}/deployments",
+            get(compute::list_deployments)
+                .post(compute::create_deployment)
+                .layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
+        )
+        .route("/v1/deployments/{deployment_id}", get(compute::get_deployment))
+        .route("/v1/deployments/{deployment_id}/cancel", post(compute::cancel_deployment))
+        .route("/v1/deployments/{deployment_id}/promote", post(compute::promote_deployment))
+        .route("/v1/environments/{environment_id}/rollback", post(compute::rollback))
+        .route("/v1/admin/environments/{environment_id}/services/{service_id}", patch(compute::admin_update_runtime))
 }
 
 /// Routes that run longer than the request timeout: console queries (up to

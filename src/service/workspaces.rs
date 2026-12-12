@@ -105,6 +105,8 @@ pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
             "Type the workspace name exactly to confirm deletion.",
         ));
     }
+    // Its app instances leave their nodes with it.
+    let effects = crate::service::compute::on_owner_deleting(&mut tx, Some(workspace_id), None, None).await?;
     let audit = AuditCtx::from_caller(caller);
     // The audit log has no foreign keys: this event outlives the workspace.
     repo::audit::insert(
@@ -121,7 +123,7 @@ pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     repo::workspaces::delete(&mut *tx, workspace_id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "workspace"))?;
-    tx.commit().await?;
+    effects.commit(state, tx).await?;
     state.tokens.remove_where(|t| t.workspace_id == workspace_id);
     Ok(())
 }

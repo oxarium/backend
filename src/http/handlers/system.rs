@@ -10,10 +10,20 @@ use crate::state::AppState;
 
 pub const FEATURES: &[&str] =
     &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet"];
-/// With managed databases configured (`POSTGRES_IMAGE`, `ROUTER_IMAGE`,
-/// `BACKUP_S3_*`).
-pub const FEATURES_WITH_DATABASES: &[&str] =
-    &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet", "databases"];
+
+/// `FEATURES`, plus `databases` with managed databases configured
+/// (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`) and `compute` with
+/// compute configured (`APPS_DOMAIN`, `HTTP_ROUTER_IMAGE`).
+pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
+    let mut features = FEATURES.to_vec();
+    if config.databases.enabled() {
+        features.push("databases");
+    }
+    if config.compute.enabled() {
+        features.push("compute");
+    }
+    features
+}
 
 pub async fn healthz() -> &'static str {
     "ok"
@@ -29,6 +39,6 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 }
 
 pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
-    let features = if state.config.databases.enabled() { FEATURES_WITH_DATABASES } else { FEATURES };
+    let features = features(&state.config);
     Json(Meta { version: env!("CARGO_PKG_VERSION"), setup_required: !state.setup.is_done(), features })
 }

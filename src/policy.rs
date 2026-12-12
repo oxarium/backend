@@ -220,6 +220,15 @@ impl Access {
         }
     }
 
+    /// [`Self::require`] as a question (what a summary may include).
+    pub fn allows(&self, action: Action) -> bool {
+        self.require(action).is_ok()
+    }
+
+    pub fn allows_in_project(&self, action: Action, project_id: Uuid) -> bool {
+        self.require_in_project(action, project_id).is_ok()
+    }
+
     /// Checks an action on a resource of `project_id`: `404` if a restricted
     /// token cannot see that project, then the same checks as [`Self::require`].
     pub fn require_in_project(&self, action: Action, project_id: Uuid) -> AppResult<()> {

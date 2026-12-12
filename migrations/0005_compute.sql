@@ -50,16 +50,34 @@ ALTER TABLE environments
     ADD COLUMN git_branch text CHECK (git_branch IS NULL OR char_length(git_branch) <= 255),
     ADD COLUMN auto_created boolean NOT NULL DEFAULT false,
     -- The newest `ready` deployment (FK added below).
-    ADD COLUMN active_deployment_id uuid,
-    -- Counts every change of the environment's variables; a service runtime
-    -- remembers the value its instances were started with (`config_stale`).
-    ADD COLUMN variables_version bigint NOT NULL DEFAULT 0;
+    ADD COLUMN active_deployment_id uuid;
+
+-- Counts every change of an environment's variables; a service runtime
+-- remembers the value its instances were started with (`config_stale`).
+-- A table of its own, so that writing a variable never takes the
+-- environment's row lock (the first lock of every compute change; managed
+-- variables are written while a database row is locked).
+CREATE TABLE environment_versions (
+    environment_id uuid PRIMARY KEY REFERENCES environments (id) ON DELETE CASCADE,
+    variables      bigint NOT NULL DEFAULT 0
+);
+INSERT INTO environment_versions (environment_id) SELECT id FROM environments;
+
+CREATE FUNCTION environments_add_version() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO environment_versions (environment_id) VALUES (NEW.id);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER environments_add_version
+    AFTER INSERT ON environments
+    FOR EACH ROW EXECUTE FUNCTION environments_add_version();
 
 CREATE FUNCTION variables_bump_environment() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE environments SET variables_version = variables_version + 1
-    WHERE id = COALESCE(NEW.environment_id, OLD.environment_id);
+    UPDATE environment_versions SET variables = variables + 1
+    WHERE environment_id = COALESCE(NEW.environment_id, OLD.environment_id);
     RETURN NULL;
 END $$;
 CREATE TRIGGER variables_bump_environment
