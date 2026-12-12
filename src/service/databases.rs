@@ -1411,6 +1411,22 @@ pub(crate) async fn create_workspace_database_locked(
     Ok(id)
 }
 
+/// Mints the `platform` role's credentials of a Workspace DB when it has
+/// none (auth.md "Workspace DB changes"). The role itself is created in the
+/// database by the system migration `auth_0001_platform_role`.
+pub async fn ensure_platform_credential(
+    conn: &mut PgConnection,
+    state: &AppState,
+    database_id: Uuid,
+) -> AppResult<bool> {
+    let role = spec::PLATFORM_ROLE;
+    if repo::databases::credential_password(&mut *conn, database_id, role).await?.is_some() {
+        return Ok(false);
+    }
+    store_credential(conn, database_id, role, None, &mint(state, database_id, role)?).await?;
+    Ok(true)
+}
+
 /// Creates a project's role in the Workspace DB and writes
 /// `WORKSPACE_DATABASE_URL` into each of its environments.
 async fn add_project_role(

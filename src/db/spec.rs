@@ -14,6 +14,10 @@ use crate::domain::{DatabaseKind, DatabaseTier};
 use crate::repo::databases::{CredentialRow, DatabaseRow};
 
 pub const DATABASE_NAME: &str = "main";
+/// Login role of the control plane and the auth runtime in a Workspace DB
+/// (auth.md "Workspace DB changes"): member of `oxarium_system`, reachable
+/// only through a router's `control` listener in trusted mode.
+pub const PLATFORM_ROLE: &str = "platform";
 pub const HOST: &str = "db.oxarium.internal";
 pub const PORT: u16 = 5432;
 /// Full backups kept (both tiers: daily keeps 7, pitr has a 7-day window).
@@ -79,6 +83,11 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     let mut roles = Vec::new();
     let mut projects = Vec::new();
     for cred in input.credentials {
+        // The auth runtime's role is created by a system migration
+        // (`auth_0001_platform_role`), not by the node's role convergence.
+        if cred.role == PLATFORM_ROLE {
+            continue;
+        }
         if cred.role.starts_with("project_") {
             projects.push(json!({ "role": cred.role, "verifier": cred.verifier(), "grants": cred.grants }));
         } else {

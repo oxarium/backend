@@ -269,6 +269,11 @@ fn add_credential(state: &AppState, route: &mut Route, row: repo::databases::Rou
         role.clone(),
         RoleKey { client_key: BASE64.encode(&client_key), server_key: BASE64.encode(&server_key) },
     );
+    // `platform` has an upstream key (trusted mode on the `control`
+    // listener) and no login: nothing on the `pg` listener may use it.
+    if role == spec::PLATFORM_ROLE {
+        return Ok(());
+    }
     route.logins.push(Login {
         user: role.clone(),
         mode: mode_of(&role),

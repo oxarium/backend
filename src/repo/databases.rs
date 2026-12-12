@@ -87,7 +87,8 @@ macro_rules! database_select {
                 b.earliest AS earliest_backup_at, b.latest AS last_backup_at, \
                 w.name AS workspace_name, p.name AS project_name, e.name AS environment_name, \
                 e.kind AS environment_kind, \
-                ARRAY(SELECT c.role FROM database_credentials c WHERE c.database_id = d.id ORDER BY c.role) AS roles \
+                ARRAY(SELECT c.role FROM database_credentials c WHERE c.database_id = d.id AND c.role <> 'platform' \
+                      ORDER BY c.role) AS roles \
          FROM databases d \
          LEFT JOIN instances i ON i.id = d.instance_id \
          LEFT JOIN nodes n ON n.id = i.node_id \
