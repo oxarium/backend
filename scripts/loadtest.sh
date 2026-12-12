@@ -50,7 +50,7 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 psql_admin -c "DROP DATABASE IF EXISTS $DB WITH (FORCE)" >/dev/null
 psql_admin -c "CREATE DATABASE $DB OWNER oxarium_owner" >/dev/null
 
-docker run -d --name "$NAME" --network oxarium_default \
+docker run -d --name "$NAME" --network "${COMPOSE_PROJECT_NAME:-oxarium}_default" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --cpus 2 --memory 256m --pids-limit 256 \
   -p "127.0.0.1:${PORT}:8080" \

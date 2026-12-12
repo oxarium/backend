@@ -3,6 +3,11 @@
 # Host ports: API 127.0.0.1:8480, agent listener (TLS) 127.0.0.1:8490,
 # Postgres 127.0.0.1:5480.
 #
+# A second, independent stack (tests that must not touch the development one):
+# COMPOSE_PROJECT_NAME=<other> with OXARIUM_API_PORT / OXARIUM_AGENT_PORT /
+# OXARIUM_POSTGRES_PORT set to free ports. The scale and load test scripts
+# follow COMPOSE_PROJECT_NAME.
+#
 # Database roles: `oxarium` is the bootstrap superuser (tests, maintenance only);
 # `db-roles` (re)creates `oxarium_owner` (owns the schema, runs migrations) and
 # `oxarium_app` (the API's DML-only runtime role) before the API starts.
@@ -19,7 +24,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql
     ports:
-      - "127.0.0.1:5480:5432"
+      - "127.0.0.1:${OXARIUM_POSTGRES_PORT:-5480}:5432"
     healthcheck:
       # Over TCP: during first-run init the image's temporary server listens on the socket only.
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U oxarium -d oxarium"]
@@ -102,8 +107,8 @@ services:
       BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
       BACKUP_S3_FORCE_PATH_STYLE: ${BACKUP_S3_FORCE_PATH_STYLE:-true}
     ports:
-      - "127.0.0.1:8480:8080"
-      - "127.0.0.1:8490:8443"
+      - "127.0.0.1:${OXARIUM_API_PORT:-8480}:8080"
+      - "127.0.0.1:${OXARIUM_AGENT_PORT:-8490}:8443"
     read_only: true
     cap_drop:
       - ALL

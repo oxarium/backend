@@ -71,7 +71,7 @@ psql_admin -c "DROP DATABASE IF EXISTS $DB WITH (FORCE)" >/dev/null
 psql_admin -c "CREATE DATABASE $DB OWNER oxarium_owner" >/dev/null
 psql_admin -d "$DB" -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC" >/dev/null
 
-docker run -d --name "$NAME" --network oxarium_default \
+docker run -d --name "$NAME" --network "${COMPOSE_PROJECT_NAME:-oxarium}_default" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --cpus 2 --memory 256m --pids-limit 256 \
   -p "127.0.0.1:${API_PORT}:8080" -p "127.0.0.1:${AGENT_PORT}:8443" \

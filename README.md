@@ -462,8 +462,9 @@ inside it with a temporary login (`POST …/sessions`, TTL 60 s–8 h).
   signature); malformed bodies `422`.
 - `extension.version` is `null` until reported; removal checks dependencies like
   `DROP EXTENSION` without `CASCADE` (`409 extension_in_use`).
-- `GET /v1/admin/instances` lists postgres instances too (`kind: postgres`, `workload_id: null`,
-  `workload_name` = ref, `database_id` set); node detail lists them.
+- Node detail (`GET /v1/admin/nodes/{id}`, `instances[]`) lists postgres instances too
+  (`kind: postgres`, `workload_id: null`, `workload_name` = ref, `database_id` set). There is
+  no `GET /v1/admin/instances` list (the contract has none).
 
 ## Tests
 
