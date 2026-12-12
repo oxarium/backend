@@ -1006,7 +1006,12 @@ router endpoints and the reverse), the operator certificate in the snapshot with
 sealed at rest, long-poll wake, router reports, sleeping and unhealthy upstreams; node drain
 and node down (instances placed elsewhere, routes follow), environment and project deletion;
 managed variables in `secret_env` and the restart after a credential rotation; no secret in
-any API answer, audit row, stored spec or TRACE-level log. Unit tests cover hostnames,
+any API answer, audit row, stored spec or TRACE-level log. Later additions: the registry's
+`POST /v1/registry/token` (`404` with and without credentials, `Origin` and a form body) and
+`GET /v1/registry/jwks` (public members only, cache header, `501` without a registry), and
+`build_output_is_stored_with_the_deployment` (a build instance's chunks are taken from its
+node only, read through the deployment's logs, and still taken and read after the instance
+row is gone; a router instance's chunk stays `404`). Unit tests cover hostnames,
 `oxarium.toml` parsing, cron expressions, the release state machine, drains, upstream states,
 the spec builder, compute configuration and the compute permission matrix.
 
@@ -1020,6 +1025,9 @@ Results on this machine (2026-12-12, `COMPOSE_PROJECT_NAME=oxarium-betest
 OXARIUM_POSTGRES_PORT=5582 scripts/test.sh`, host load average 10–12 on 4 CPUs): **106 unit +
 74 integration tests, all passing** (13 compute in 126 s, 12 databases in 86 s, 17 fleet,
 5 admin/close-out, 27 from iteration 1; a compute test takes 6–16 s alone, more under load).
+After the fixes of the iteration-4 integration run (same command with `-j2 --all-targets
+--no-fail-fast`): **134 unit + 84 integration tests, all passing** (20 compute in 112 s,
+15 databases in 84 s, 17 fleet, 5 admin, 10 auth, 6 authz, 6 http, 5 variables).
 `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; `cargo audit`:
 0 vulnerabilities (1641 advisories, 285 crates); `cargo deny check`: advisories, bans,
 licenses, sources ok. Scale and load test results below are from iteration 3; compute has
