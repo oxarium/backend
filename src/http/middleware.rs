@@ -132,6 +132,10 @@ pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Re
     let allowed = match req.uri().path() {
         // GitHub's deliveries carry no cookie and are verified by their signature.
         "/webhooks/github" => true,
+        // Registry clients (docker, BuildKit) are no browsers: the token
+        // service reads HTTP Basic credentials and never the session cookie,
+        // and its POST only answers 404.
+        "/v1/registry/token" => true,
         // A same-origin HTML form post (the hand-off page to GitHub): the
         // origin is checked, the content type is a form's.
         "/v1/admin/github/app/manifest" => origin_allowed(req.headers(), &state.csrf_origins),

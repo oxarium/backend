@@ -750,6 +750,11 @@ token; what they may not do is left out of `access`. Tokens are ES256 JWS, 5 min
 with a key kept sealed in `instance_secrets` (`compute::registry::signer(..).jwks()` is what
 the registry is configured with; the `kid` is the key's RFC 7638 thumbprint).
 
+`POST /v1/registry/token` (the OAuth2 form current Docker and BuildKit try first) answers
+`404 not_found` whatever is sent, so those clients go on with the `GET`. The path is outside
+the CSRF check for that reason: the `POST` reads nothing, and the `GET` takes HTTP Basic
+credentials only, never the session cookie.
+
 Instance specs carry `image_pull { registry, token }`: for an image on `REGISTRY_HOST` a pull
 token for exactly that repository (valid 1 h, minted whenever the desired state is rendered);
 for an image on another registry with a credential on the project

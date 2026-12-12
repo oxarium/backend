@@ -2198,6 +2198,31 @@ async fn registry_tokens_and_pull_credentials() {
         registry_token(app, Some(&bad), &service).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
     }
 
+    // The OAuth2 form docker and BuildKit try first: `404` whoever asks and
+    // wherever from (never a CSRF refusal), so that they use the GET.
+    let form = "grant_type=password&service=registry.example&scope=repository%3Ashop%2Fweb%3Apull&client_id=docker";
+    for authorization in [None, Some(basic_auth("oxa", &token_of(&write))), Some(basic_auth("oxa", "oxt_not-a-token"))]
+    {
+        for origin in [None, Some(common::ORIGIN_OK), Some("https://evil.example")] {
+            for body in [Some(form), None] {
+                let mut req = http::Request::builder().method(http::Method::POST).uri("/v1/registry/token");
+                if let Some(value) = &authorization {
+                    req = req.header(http::header::AUTHORIZATION, value);
+                }
+                if let Some(origin) = origin {
+                    req = req.header(http::header::ORIGIN, origin);
+                }
+                if body.is_some() {
+                    req = req.header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+                }
+                let req = req.body(axum::body::Body::from(body.unwrap_or_default())).unwrap();
+                let answer = app.send(req).await;
+                answer.assert(StatusCode::NOT_FOUND, "not_found");
+                assert_eq!(answer.headers["content-type"], "application/problem+json");
+            }
+        }
+    }
+
     // `deployments:write`: push and pull in the workspace's repositories.
     let auth = basic_auth("oxa", &token_of(&write));
     let query = format!(

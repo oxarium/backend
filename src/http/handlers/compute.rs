@@ -302,6 +302,13 @@ pub async fn delete_registry_credential(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /v1/registry/token`: the OAuth2 form of the token service is not
+/// offered. `404` makes docker and BuildKit use the `GET`; the request's
+/// body, credentials and cookies are not read.
+pub async fn registry_token_oauth() -> AppError {
+    AppError::not_found()
+}
+
 /// `GET /v1/registry/token`: Docker token authentication (HTTP Basic, no
 /// cookie). `scope` may repeat. Never cached.
 pub async fn registry_token(
