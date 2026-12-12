@@ -2224,6 +2224,17 @@ async fn previews_per_branch_with_variables_database_and_removal() {
     assert_eq!(db.body["status"], "provisioning");
     assert_eq!(db.body["tier"], "free");
     let preview_ref = db.body["ref"].as_str().unwrap().to_owned();
+    // The project summary names every environment's database, with why it waits.
+    let summary = app.get(&format!("/v1/projects/{project}/summary"), owner).await;
+    summary.assert(StatusCode::OK, "");
+    let listed = summary.body["databases"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{}", summary.text);
+    let of = |env: Uuid| listed.iter().find(|d| d["environment_id"] == env.to_string()).unwrap();
+    assert_eq!(of(prod)["status"], "ready");
+    assert_eq!(of(preview)["status"], "provisioning");
+    assert!(of(preview).get("status_message").is_some() && of(prod)["status_message"].is_null(), "{}", summary.text);
+    assert_eq!(summary.body["database"]["id"], of(prod)["id"], "the selected environment's database");
+    assert_eq!(summary.body["database"]["environment_id"], prod.to_string());
     oxarium_backend::compute::controller::run_pass(&app.state).await.unwrap();
     assert_eq!(apps.deployment(d1).await["status"], "queued");
     c.pass().await;

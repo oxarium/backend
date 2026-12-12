@@ -1627,6 +1627,22 @@ async fn compute_not_ready_without_configuration() {
     let meta = app.get("/v1/meta", &Auth::None).await;
     let features: Vec<&str> = meta.body["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert!(!features.contains(&"compute"), "{features:?}");
+    // The parts of Compute that need configuration are named only when usable,
+    // and their endpoints say "not on this server", not "not found".
+    for part in ["domains", "logs", "deploys", "registries", "builds", "github"] {
+        assert!(!features.contains(&part), "{features:?}");
+    }
+    for path in [
+        format!("/v1/projects/{project}/deploy-settings"),
+        format!("/v1/projects/{project}/registry-credentials"),
+        format!("/v1/environments/{prod}/domains"),
+        format!("/v1/environments/{prod}/logs"),
+    ] {
+        let r = app.get(&path, &owner.auth).await;
+        r.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
+        assert_eq!(r.body["status"], 501, "{}", r.text);
+        app.get(&path, &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "");
+    }
     let any = Uuid::now_v7();
     for path in [
         format!("/v1/projects/{project}/services"),
@@ -1668,6 +1684,15 @@ async fn compute_not_ready_without_configuration() {
     let c = Cluster::start().await;
     let meta = c.app.get("/v1/meta", &Auth::None).await;
     assert!(meta.body["features"].as_array().unwrap().contains(&json!("compute")), "{}", meta.text);
+    let features: Vec<&str> = meta.body["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(features.contains(&"deploys") && features.contains(&"registries"), "{features:?}");
+    // No object storage and no certificate issuer on this instance.
+    assert!(!features.contains(&"logs") && !features.contains(&"domains"), "{features:?}");
+    let (project, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "Shop").await;
+    c.app.get(&format!("/v1/projects/{project}/deploy-settings"), &c.owner.auth).await.assert(StatusCode::OK, "");
+    for path in [format!("/v1/environments/{prod}/logs"), format!("/v1/environments/{prod}/domains")] {
+        c.app.get(&path, &c.owner.auth).await.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
+    }
 }
 
 /// The project Overview in one request, and approvals filtered by project.
@@ -1689,6 +1714,7 @@ async fn project_summary_and_approvals_filter() {
     assert_eq!(empty.body["project_id"], project.to_string());
     assert_eq!(empty.body["environment_id"], prod.to_string(), "production by default");
     assert_eq!(empty.body["database"], Value::Null);
+    assert_eq!(empty.body["databases"], json!([]));
     assert_eq!(
         empty.body["compute"],
         json!({ "services": 0, "running": 0, "sleeping": 0, "failed": 0, "active_deployment": null,
@@ -1750,6 +1776,8 @@ async fn project_summary_and_approvals_filter() {
     assert_eq!(compute["active_deployment"]["git_message"], "first release\n\nbody");
     assert_eq!(compute["latest_deployment"]["id"], d2.to_string());
     assert_eq!(compute["latest_deployment"]["status"], "failed");
+    assert!(compute["latest_deployment"]["status_message"].is_string(), "{compute}");
+    assert_eq!(compute["active_deployment"]["status_message"], Value::Null);
     assert_eq!(summary.body["approvals"], json!({ "pending": 2 }));
     assert_eq!(summary.body["last_activity"]["action"], "approval.requested");
     assert_eq!(summary.body["last_activity"]["actor"]["type"], "token");
@@ -3396,4 +3424,408 @@ async fn uploads_are_built_and_released() {
     app.post(&preview, &developer, upload(10)).await.assert(StatusCode::CREATED, "");
     // Images built elsewhere are not builds.
     c.deploy(&token, staging, json!({ "web": image("web", 2) }), None).await.assert(StatusCode::CREATED, "");
+}
+
+// ------------------------------------------------------------------ GitHub
+
+const GITHUB_TEST_KEY: &str = include_str!("fixtures/github_app_test_key.pem");
+
+fn github_signature(secret: &str, body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    format!("sha256={}", data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
+}
+
+async fn github_delivery(app: &TestApp, event: &str, delivery: &str, signature: Option<&str>, body: &[u8]) -> Resp {
+    let mut req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/webhooks/github")
+        .header("content-type", "application/json")
+        .header("x-github-event", event)
+        .header("x-github-delivery", delivery);
+    if let Some(signature) = signature {
+        req = req.header("x-hub-signature-256", signature);
+    }
+    app.send(req.body(axum::body::Body::from(body.to_vec())).unwrap()).await
+}
+
+/// The value of `state=` in a URL or page.
+fn state_in(text: &str) -> String {
+    let rest = text.split("state=").nth(1).expect("a state");
+    rest.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect()
+}
+
+#[tokio::test]
+async fn github_app_installations_links_and_webhooks() {
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let github = common::web::FakeWeb::start().await;
+    let (github_url, github_host) = (github.url(""), github.host.clone());
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+            ("REGISTRY_HOST", REGISTRY_HOST.to_owned()),
+            ("BUILDER_IMAGE", "registry.example/oxarium-builder:1".to_owned()),
+            ("GITHUB_URL", github_url.clone()),
+            ("GITHUB_API_URL", github_url.clone()),
+            ("OUTBOUND_ALLOW_HOSTS", github_host),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let admin = app.add_member(owner, ws, "admin@example.com", "admin").await.auth;
+    let builder = app.ready_node(&c.fleet, owner, "builder", "builder-1").await;
+    let head = "ab".repeat(20);
+    let head_for_github = head.clone();
+    github.on(move |seen| {
+        let bearer = seen.header("authorization").unwrap_or_default().to_owned();
+        let as_app = bearer.starts_with("Bearer ey");
+        let as_installation = bearer == "Bearer ghs_installation_token";
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("POST", "/app-manifests/code123/conversions") => common::web::Answer::json(
+                201,
+                json!({ "id": 4242, "slug": "oxarium-test", "html_url": "https://github.com/apps/oxarium-test",
+                        "pem": GITHUB_TEST_KEY, "webhook_secret": "whsec-test-secret",
+                        "client_id": "Iv1.abc", "client_secret": "client-secret-value" }),
+            ),
+            ("GET", "/app/installations/77") if as_app => common::web::Answer::json(
+                200,
+                json!({ "id": 77, "app_id": 4242, "account": { "login": "acme", "type": "Organization" },
+                        "repository_selection": "selected", "suspended_at": null }),
+            ),
+            ("POST", "/app/installations/77/access_tokens") if as_app => {
+                common::web::Answer::json(201, json!({ "token": "ghs_installation_token" }))
+            }
+            ("GET", "/installation/repositories") if as_installation => common::web::Answer::json(
+                200,
+                json!({ "repositories": [
+                    { "full_name": "acme/shop", "private": true, "default_branch": "main" },
+                    { "full_name": "acme/docs", "private": false, "default_branch": "trunk" },
+                ]}),
+            ),
+            ("GET", "/repos/acme/shop") if as_installation => {
+                common::web::Answer::json(200, json!({ "full_name": "acme/shop", "default_branch": "main" }))
+            }
+            ("GET", "/repos/acme/shop/commits/main") if as_installation => {
+                common::web::Answer::json(200, json!({ "sha": head_for_github }))
+            }
+            _ => common::web::Answer::json(404, json!({ "message": "Not Found" })),
+        }
+    });
+    let app_path = "/v1/admin/github/app";
+    let installations = format!("/v1/workspaces/{ws}/github/installations");
+    let repository = format!("/v1/projects/{project}/repository");
+
+    // Nothing is registered yet.
+    assert!(!app.get("/v1/meta", &Auth::None).await.text.contains("\"github\""));
+    app.get(app_path, owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&installations, owner).await.assert(StatusCode::CONFLICT, "github_not_configured");
+    github_delivery(app, "push", "d-0", Some("sha256=00"), b"{}")
+        .await
+        .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+
+    // The hand-off page: operators only, a form post from the dashboard.
+    let form = |auth: &Auth, origin: Option<&str>| {
+        let mut req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/v1/admin/github/app/manifest")
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Auth::Cookie(value) = auth {
+            req = req.header("cookie", format!("sid={value}"));
+        }
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        app.send(req.body(axum::body::Body::empty()).unwrap())
+    };
+    form(owner, None).await.assert(StatusCode::FORBIDDEN, "csrf_rejected");
+    form(owner, Some("https://evil.example")).await.assert(StatusCode::FORBIDDEN, "csrf_rejected");
+    form(&admin, Some(common::ORIGIN_OK)).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let page = form(owner, Some(common::ORIGIN_OK)).await;
+    page.assert(StatusCode::OK, "");
+    let policy = page.headers["content-security-policy"].to_str().unwrap().to_owned();
+    let nonce = policy.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap().to_owned();
+    assert!(policy.starts_with("default-src 'none'; script-src 'nonce-"), "{policy}");
+    assert!(policy.contains(&format!("form-action {}", github_url.trim_end_matches('/'))), "{policy}");
+    assert!(policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe"), "{policy}");
+    assert_eq!(page.headers["cache-control"], "no-store");
+    assert!(page.headers["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert!(page.text.contains(&format!("<script nonce=\"{nonce}\">")), "{}", page.text);
+    assert!(page.text.contains(&format!("action=\"{github_url}/settings/apps/new?state=")), "{}", page.text);
+    assert!(page.text.contains("name=\"manifest\"") && page.text.contains("/webhooks/github"), "{}", page.text);
+    assert_eq!(page.text.matches("<script").count(), 1);
+    let app_state = state_in(&page.text);
+
+    // The exchange: the state is the operator's, good once.
+    let register = |state: &str| {
+        let body = json!({ "code": "code123", "state": state });
+        async move { app.post(app_path, owner, body).await }
+    };
+    app.post(app_path, &admin, json!({ "code": "code123", "state": app_state }))
+        .await
+        .assert(StatusCode::NOT_FOUND, "");
+    register("abc.def").await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+    let mut forged = app_state.clone();
+    forged.pop();
+    register(&forged).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+    app.post(app_path, owner, json!({ "code": "../x", "state": app_state }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let registered = register(&app_state).await;
+    registered.assert(StatusCode::OK, "");
+    assert_eq!(registered.body["app_id"], 4242);
+    assert_eq!(registered.body["slug"], "oxarium-test");
+    register(&app_state).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+    let shown = app.get(app_path, owner).await;
+    for text in [&registered.text, &shown.text] {
+        assert!(!text.contains("PRIVATE KEY") && !text.contains("whsec") && !text.contains("client-secret"), "{text}");
+    }
+    let (sealed,): (Vec<u8>,) = sqlx::query_as("SELECT sealed FROM instance_secrets WHERE name = 'github-app'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let sealed = String::from_utf8_lossy(&sealed).into_owned();
+    assert!(!sealed.contains("whsec-test-secret") && !sealed.contains("PRIVATE KEY"), "sealed at rest");
+    assert!(app.get("/v1/meta", &Auth::None).await.text.contains("\"github\""));
+    form(owner, Some(common::ORIGIN_OK)).await.assert(StatusCode::CONFLICT, "conflict");
+
+    // Installations: admins, humans only; the state binds account and workspace.
+    app.get(&installations, &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let (_, token) = app.create_token(owner, ws, &["deployments:write", "projects:read"], None).await;
+    app.get(&installations, &token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let listed = app.get(&installations, &admin).await;
+    listed.assert(StatusCode::OK, "");
+    assert_eq!(listed.body["data"], json!([]));
+    let install_url = listed.body["install_url"].as_str().unwrap().to_owned();
+    assert!(
+        install_url.starts_with(&format!("{github_url}/apps/oxarium-test/installations/new?state=")),
+        "{install_url}"
+    );
+    let install_state = state_in(&install_url);
+    let link = |auth: &Auth, id: i64, state: &str| {
+        let (auth, body) = (auth.clone(), json!({ "installation_id": id, "state": state }));
+        async move { app.post("/v1/github/installations", &auth, body).await }
+    };
+    link(&token, 77, &install_state).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    // Another account cannot use it, and that does not spend it.
+    link(owner, 77, &install_state).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+    link(&admin, 77, &app_state).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+    let linked = link(&admin, 77, &install_state).await;
+    linked.assert(StatusCode::CREATED, "");
+    assert_eq!(linked.body["installation_id"], 77);
+    assert_eq!(linked.body["workspace_id"], json!(ws));
+    assert_eq!(linked.body["account_login"], "acme");
+    assert_eq!(linked.body["account_type"], "Organization");
+    assert_eq!(linked.body["repository_selection"], "selected");
+    link(&admin, 77, &install_state).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+    // An installation GitHub does not know is not linked.
+    let fresh = state_in(app.get(&installations, &admin).await.body["install_url"].as_str().unwrap());
+    link(&admin, 78, &fresh).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(app.get(&installations, &admin).await.body["data"].as_array().unwrap().len(), 1);
+    // An admin who lost the role cannot finish the flow.
+    let outsider = app.add_member(owner, ws, "gone@example.com", "admin").await;
+    let stale = state_in(app.get(&installations, &outsider.auth).await.body["install_url"].as_str().unwrap());
+    sqlx::query("UPDATE memberships SET role = 'developer' WHERE account_id = $1")
+        .bind(outsider.account_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    link(&outsider.auth, 77, &stale).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
+
+    let repositories = app.get(&format!("{installations}/77/repositories?q=SHOP"), &admin).await;
+    repositories.assert(StatusCode::OK, "");
+    assert_eq!(
+        repositories.body["data"],
+        json!([{ "full_name": "acme/shop", "private": true, "default_branch": "main" }])
+    );
+    app.get(&format!("{installations}/77/repositories"), &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.get(&format!("{installations}/78/repositories"), &admin).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // The repository link of a project.
+    let deployments = format!("/v1/environments/{prod}/deployments");
+    let git = json!({ "source": { "type": "git", "branch": "main" } });
+    app.get(&repository, owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.post(&deployments, &developer, git.clone()).await.assert(StatusCode::CONFLICT, "repository_not_linked");
+    let wanted = json!({ "installation_id": 77, "repository": "acme/shop" });
+    app.put(&repository, &developer, wanted.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.put(&repository, &token, wanted.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for bad in [
+        json!({ "repository": "acme/shop" }),
+        json!({ "installation_id": 77, "repository": "acme/shop/../x" }),
+        json!({ "installation_id": 77, "repository": "acme/shop", "previews": "sometimes" }),
+        json!({ "installation_id": 77, "repository": "acme/shop", "production_branch": "bad branch" }),
+        json!({ "installation_id": 78, "repository": "acme/shop" }),
+        json!({ "installation_id": 77, "repository": "acme/hidden" }),
+    ] {
+        app.put(&repository, &admin, bad).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    let put = app.put(&repository, &admin, wanted).await;
+    put.assert(StatusCode::OK, "");
+    assert_eq!(put.body["provider"], "github");
+    assert_eq!(put.body["repository"], "acme/shop");
+    assert_eq!(put.body["production_branch"], "main");
+    assert_eq!(put.body["previews"], "pull_requests");
+    assert_eq!(put.body["linked_by"]["type"], "account");
+    assert_eq!(app.get(&repository, &developer).await.body["installation_id"], 77);
+
+    // A git deployment asked for through the API resolves the branch.
+    let by_api = app.post(&deployments, &developer, git).await;
+    by_api.assert(StatusCode::CREATED, "");
+    assert_eq!(by_api.body["source"]["type"], "git");
+    assert_eq!(by_api.body["trigger"], "api");
+    let by_api_id = uuid_at(&by_api.body, "/id");
+    oxarium_backend::compute::builds::run(&app.state).await;
+    let desired = builder.desired(0, 0).await.body;
+    let build = instances(&desired).into_iter().find(|i| i["kind"] == "build").expect("a build instance");
+    assert_eq!(build["spec"]["source"]["type"], "git");
+    assert_eq!(build["spec"]["source"]["clone_url"], format!("{github_url}/acme/shop.git"));
+    assert_eq!(build["spec"]["source"]["sha"], head);
+    assert_eq!(build["spec"]["source"]["token"], "ghs_installation_token");
+    let scoped = github
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/app/installations/77/access_tokens")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .any(|body| body.contains("\"repositories\":[\"shop\"]") && body.contains("\"contents\":\"read\""));
+    assert!(scoped, "the clone token is for one repository, read only");
+    let (stored,): (String,) =
+        sqlx::query_as("SELECT spec::text FROM instances WHERE kind = 'build'").fetch_one(&app.owner_db).await.unwrap();
+    assert!(!stored.contains("ghs_installation_token"), "{stored}");
+    assert_eq!(c.deployment(by_api_id).await["status"], "building");
+
+    // Webhooks: the signature is the authentication.
+    let count = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM deployments").fetch_one(&app.owner_db).await.unwrap();
+        n
+    };
+    let push = json!({
+        "ref": "refs/heads/main", "after": "cd".repeat(20), "deleted": false,
+        "repository": { "full_name": "acme/shop" }, "installation": { "id": 77 },
+        "pusher": { "name": "alice" }, "head_commit": { "message": "Fix the cart" },
+    })
+    .to_string();
+    let good = github_signature("whsec-test-secret", push.as_bytes());
+    let before = count().await;
+    github_delivery(app, "push", "d-1", None, push.as_bytes())
+        .await
+        .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
+    let wrong = github_signature("another-secret", push.as_bytes());
+    github_delivery(app, "push", "d-1", Some(&wrong), push.as_bytes()).await.assert(StatusCode::UNAUTHORIZED, "");
+    let tampered = push.replace("main", "evil");
+    github_delivery(app, "push", "d-1", Some(&good), tampered.as_bytes()).await.assert(StatusCode::UNAUTHORIZED, "");
+    assert_eq!(count().await, before, "an unverified delivery does nothing");
+    github_delivery(app, "push", "d-1", Some(&good), push.as_bytes()).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(count().await, before + 1);
+    // A replay is answered and not handled again.
+    github_delivery(app, "push", "d-1", Some(&good), push.as_bytes()).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(count().await, before + 1);
+    let list = app.get(&deployments, owner).await;
+    let pushed = list.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["trigger"] == "github_push")
+        .expect("a push deployment");
+    assert_eq!(pushed["source"]["type"], "git");
+    assert_eq!(pushed["git"]["sha"], "cd".repeat(20));
+    assert_eq!(pushed["git"]["branch"], "main");
+    assert_eq!(pushed["git"]["author"], "alice");
+    assert_eq!(pushed["created_by"]["type"], "system");
+    // A push to another branch makes no preview while previews follow pull requests.
+    let side = push.replace("refs/heads/main", "refs/heads/feature-x");
+    let signed = github_signature("whsec-test-secret", side.as_bytes());
+    github_delivery(app, "push", "d-2", Some(&signed), side.as_bytes()).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(count().await, before + 1);
+    // An installation this instance does not know deploys nothing.
+    let foreign = push.replace("\"id\":77", "\"id\":99");
+    let signed = github_signature("whsec-test-secret", foreign.as_bytes());
+    github_delivery(app, "push", "d-3", Some(&signed), foreign.as_bytes()).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(count().await, before + 1);
+
+    // A pull request gets a preview; closing it removes the preview.
+    let pull = |action: &str, from: &str| {
+        json!({
+            "action": action, "number": 12,
+            "pull_request": { "number": 12, "title": "Add a wishlist",
+                "head": { "ref": "feature-x", "sha": "ef".repeat(20), "repo": { "full_name": from } } },
+            "repository": { "full_name": "acme/shop" }, "installation": { "id": 77 }, "sender": { "login": "bob" },
+        })
+        .to_string()
+    };
+    let previews = || async {
+        let envs = app.get(&format!("/v1/projects/{project}/environments"), owner).await;
+        envs.body["data"].as_array().unwrap().iter().filter(|e| e["kind"] == "preview").cloned().collect::<Vec<_>>()
+    };
+    let fork = pull("opened", "mallory/shop");
+    let signed = github_signature("whsec-test-secret", fork.as_bytes());
+    github_delivery(app, "pull_request", "d-4", Some(&signed), fork.as_bytes())
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert!(previews().await.is_empty(), "a fork's code is not built");
+    let opened = pull("opened", "acme/shop");
+    let signed = github_signature("whsec-test-secret", opened.as_bytes());
+    github_delivery(app, "pull_request", "d-5", Some(&signed), opened.as_bytes())
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    let made = previews().await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    let preview = uuid_at(&made[0], "/id");
+    let of_preview = app.get(&format!("/v1/environments/{preview}/deployments"), owner).await;
+    let d = &of_preview.body["data"][0];
+    assert_eq!(d["trigger"], "github_pull_request");
+    assert_eq!(d["git"]["pull_request"], 12);
+    assert_eq!(d["git"]["sha"], "ef".repeat(20));
+    let closed = pull("closed", "acme/shop");
+    let signed = github_signature("whsec-test-secret", closed.as_bytes());
+    github_delivery(app, "pull_request", "d-6", Some(&signed), closed.as_bytes())
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert!(previews().await.is_empty(), "the preview goes with its pull request");
+
+    // A suspended installation deploys nothing.
+    let suspend = json!({ "action": "suspend", "installation": { "id": 77 } }).to_string();
+    let signed = github_signature("whsec-test-secret", suspend.as_bytes());
+    github_delivery(app, "installation", "d-7", Some(&signed), suspend.as_bytes())
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(app.get(&installations, &admin).await.body["data"][0]["suspended"], true);
+    let at = count().await;
+    github_delivery(app, "push", "d-8", Some(&good), push.as_bytes()).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(count().await, at);
+
+    // Too large a body is refused before anything is read into a signature check.
+    let huge = vec![b' '; (1 << 20) + 1];
+    assert_eq!(github_delivery(app, "push", "d-9", Some(&good), &huge).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Audit, unlink, removal.
+    let audit = app.get(&format!("/v1/workspaces/{ws}/audit"), owner).await.text;
+    for action in ["github.installation_linked", "repository.linked"] {
+        assert!(audit.contains(action), "{action} in {audit}");
+    }
+    assert!(!audit.contains("whsec") && !audit.contains("ghs_"), "{audit}");
+    app.delete(&repository, &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete(&repository, &admin).await.assert(StatusCode::NO_CONTENT, "");
+    app.get(&repository, owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.delete(&format!("{installations}/77"), &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete(&format!("{installations}/77"), &admin).await.assert(StatusCode::NO_CONTENT, "");
+    app.delete(&format!("{installations}/77"), &admin).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.delete_json(app_path, owner, json!({ "confirm_name": "wrong" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.delete_json(app_path, owner, json!({ "confirm_name": "oxarium-test" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    app.get(app_path, owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    assert!(!app.get("/v1/meta", &Auth::None).await.text.contains("\"github\""));
+    let _ = (s3, builder);
 }
