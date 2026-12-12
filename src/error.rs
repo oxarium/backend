@@ -62,6 +62,10 @@ pub enum ErrorCode {
     NotSupported,
     TierLimitExceeded,
     MigrationChanged,
+    // Unified Auth (auth.md "Failure mapping").
+    AuthNotReady,
+    AuthDisabled,
+    IssuerInUse,
     // Agent listener (fleet-protocol.md).
     JoinTokenInvalid,
     ClientCertificateRequired,
@@ -122,6 +126,9 @@ impl ErrorCode {
             Self::NotSupported => "not_supported",
             Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::MigrationChanged => "migration_changed",
+            Self::AuthNotReady => "auth_not_ready",
+            Self::AuthDisabled => "auth_disabled",
+            Self::IssuerInUse => "issuer_in_use",
             Self::JoinTokenInvalid => "join_token_invalid",
             Self::ClientCertificateRequired => "client_certificate_required",
             Self::CertificateExpired => "certificate_expired",
@@ -406,6 +413,23 @@ impl AppError {
 
     pub fn database_not_ready(detail: impl Into<String>) -> Self {
         Self::conflict(ErrorCode::DatabaseNotReady, detail)
+    }
+
+    /// End-user sign-in is not configured on this instance (`AUTH_DOMAIN`,
+    /// databases and compute).
+    pub fn auth_not_ready() -> Self {
+        Self::conflict(ErrorCode::AuthNotReady, "End-user sign-in is not set up on this server.")
+    }
+
+    pub fn auth_disabled() -> Self {
+        Self::conflict(ErrorCode::AuthDisabled, "End-user sign-in is not enabled for this workspace.")
+    }
+
+    pub fn issuer_in_use() -> Self {
+        Self::conflict(
+            ErrorCode::IssuerInUse,
+            "The sign-in host cannot change while the workspace has users: their sessions and tokens name it.",
+        )
     }
 
     pub fn database_busy() -> Self {
