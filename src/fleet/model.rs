@@ -698,6 +698,9 @@ pub struct InstanceReport {
     /// App instances: the `app` block (fleet-protocol.md "App instances").
     #[serde(default)]
     pub app: Option<AppReport>,
+    /// A `build` instance's progress and result (fleet-protocol.md "Build instances").
+    #[serde(default)]
+    pub build: Option<Value>,
 }
 
 /// An app instance's report block.

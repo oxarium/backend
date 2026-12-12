@@ -3131,3 +3131,269 @@ async fn logs_are_stored_searched_tailed_and_pruned() {
     assert!(!audited.text.contains("payment declined") && !audited.text.contains("live!"));
     let _ = project;
 }
+
+// ---------------------------------------------------------------------------
+
+/// A `tar.zst` of regular files, like the builder's artifacts archive.
+fn tar_zst(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in files {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        header[156] = b'0';
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    ruzstd::encoding::compress_to_vec(out.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+/// The object key of a presigned URL of the fake store.
+fn s3_key(url: &str) -> String {
+    let url: url::Url = url.parse().unwrap();
+    assert!(url.query().unwrap().contains("X-Amz-Signature="), "{url}");
+    url.path().trim_start_matches(&format!("/{}/", common::s3::BUCKET)).to_owned()
+}
+
+/// Builds: an uploaded source is built by a simulated builder on a
+/// `builder` node, its images are released; failures, the token rate limit
+/// and cancellation; no secret is stored with the build instance.
+#[tokio::test]
+async fn uploads_are_built_and_released() {
+    let _ = logs();
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+            ("REGISTRY_HOST", REGISTRY_HOST.to_owned()),
+            ("BUILDER_IMAGE", "registry.example/oxarium-builder:1".to_owned()),
+            ("BUILD_RATE_PER_HOUR", "2".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let project_ref = c.project_ref(project).await;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let deployments = format!("/v1/environments/{prod}/deployments");
+    let sha = "c0".repeat(32);
+    let upload = |size: u64| json!({ "source": { "type": "upload", "sha256": sha, "size_bytes": size } });
+    let builds = || oxarium_backend::compute::builds::run(&app.state);
+
+    // Without a builder a source that needs a build is refused.
+    assert!(!app.get("/v1/meta", &Auth::None).await.text.contains("\"builds\""));
+    app.post(&deployments, &developer, upload(1000)).await.assert(StatusCode::CONFLICT, "builds_unavailable");
+    let builder = app.ready_node(&c.fleet, owner, "builder", "builder-1").await;
+    assert!(app.get("/v1/meta", &Auth::None).await.text.contains("\"builds\""));
+
+    app.post(&deployments, &viewer, upload(1000)).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    for bad in [
+        json!({ "source": { "type": "upload", "size_bytes": 1000 } }),
+        json!({ "source": { "type": "upload", "sha256": "xyz", "size_bytes": 1000 } }),
+        json!({ "source": { "type": "upload", "sha256": sha } }),
+        json!({ "source": { "type": "upload", "sha256": sha, "size_bytes": 0 } }),
+        json!({ "source": { "type": "upload", "sha256": sha, "size_bytes": 10, "images": { "web": image("web", 1) } } }),
+    ] {
+        app.post(&deployments, &developer, bad).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    app.post(&deployments, &developer, upload((100 << 20) + 1))
+        .await
+        .assert(StatusCode::PAYLOAD_TOO_LARGE, "source_too_large");
+    // No repository is linked: a git source has nothing to clone.
+    app.post(&deployments, &developer, json!({ "source": { "type": "git", "branch": "main" } }))
+        .await
+        .assert(StatusCode::CONFLICT, "repository_not_linked");
+
+    // The upload flow: presigned URL, then `start`.
+    let archive = vec![7u8; 1000];
+    let created = app.post(&deployments, &developer, upload(1000)).await;
+    created.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&created.body, "/id");
+    assert_eq!(created.body["status"], "awaiting_upload");
+    assert_eq!(created.body["source"]["type"], "upload");
+    assert!(created.body["upload"]["expires_at"].is_string());
+    let source_url = created.body["upload"]["url"].as_str().unwrap().to_owned();
+    assert!(source_url.contains("content-length"), "the size is signed: {source_url}");
+    let source_key = s3_key(&source_url);
+    assert_eq!(source_key, format!("sources/{id}.tar.zst"));
+    let start = format!("/v1/deployments/{id}/start");
+    app.post_empty(&start, &developer).await.assert(StatusCode::CONFLICT, "conflict");
+    s3.bodies.lock().unwrap().insert(source_key.clone(), archive);
+    s3.put(&source_key);
+    app.post_empty(&start, &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let started = app.post_empty(&start, &developer).await;
+    started.assert(StatusCode::OK, "");
+    app.post_empty(&start, &developer).await.assert(StatusCode::CONFLICT, "conflict");
+
+    // The build instance: on the builder node, with URLs and tokens made
+    // for the node and nothing secret in the stored spec.
+    builds().await;
+    c.settle().await;
+    assert_eq!(c.deployment(id).await["status"], "building");
+    let desired = builder.desired(0, 0).await.body;
+    let build = instances(&desired).into_iter().find(|i| i["kind"] == "build").expect("a build instance");
+    let spec = &build["spec"];
+    assert_eq!(spec["image"], "registry.example/oxarium-builder:1");
+    assert_eq!(spec["deployment_id"], json!(id));
+    assert_eq!(spec["source"]["type"], "archive");
+    assert_eq!(spec["source"]["sha256"], sha);
+    assert_eq!(s3_key(spec["source"]["url"].as_str().unwrap()), source_key);
+    assert_eq!(spec["push"]["registry"], REGISTRY_HOST);
+    assert_eq!(spec["push"]["repository_prefix"], format!("{REGISTRY_HOST}/{project_ref}"));
+    assert_eq!(spec["push"]["username"], "oxa-build");
+    assert_eq!(spec["resources"]["memory_bytes"], 4096_i64 << 20);
+    assert_eq!(spec["timeout_s"], 900);
+    let push_token = spec["push"]["token"].as_str().unwrap().to_owned();
+    let artifacts_key = s3_key(spec["artifacts_url"].as_str().unwrap());
+    // The push password works at the token service for this project only.
+    let scope = format!("repository:{project_ref}/web:push,pull");
+    let granted = registry_token(
+        app,
+        Some(&basic_auth("oxa-build", &push_token)),
+        &format!("service={REGISTRY_HOST}&scope={scope}"),
+    )
+    .await;
+    granted.assert(StatusCode::OK, "");
+    assert_eq!(jwt_claims(granted.body["token"].as_str().unwrap())["access"][0]["actions"], json!(["push", "pull"]));
+    let (stored,): (String,) =
+        sqlx::query_as("SELECT spec::text FROM instances WHERE kind = 'build'").fetch_one(&app.owner_db).await.unwrap();
+    assert!(!stored.contains("X-Amz-Signature") && !stored.contains(&push_token), "{stored}");
+    assert!(instances(&c.node.desired(0, 0).await.body).iter().all(|i| i["kind"] != "build"), "builds run on builders");
+
+    // The builder works, uploads its artifacts and reports the result.
+    let report = |state: &'static str, block: Value| {
+        let (builder, build) = (&builder, &build);
+        async move {
+            let desired = builder.desired(0, 0).await.body;
+            let mut body = common::agent::SimAgent::report_body(
+                desired["generation"].as_i64().unwrap(),
+                json!([{ "id": build["id"], "generation": build["generation"], "state": state, "restarts": 0, "build": block }]),
+                json!([]),
+            );
+            body["log_chunks"] = json!([]);
+            builder.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+        }
+    };
+    report("running", json!({ "phase": "building", "current_service": "web", "services": [], "failure": null })).await;
+    builds().await;
+    assert_eq!(c.deployment(id).await["status"], "building");
+    let artifacts = tar_zst(&[("oxarium.toml", WEB_ONLY.as_bytes()), ("result.json", b"{}")]);
+    s3.bodies.lock().unwrap().insert(artifacts_key.clone(), artifacts);
+    s3.put(&artifacts_key);
+    let digest = format!("sha256:{}", "5e".repeat(32));
+    report(
+        "stopped",
+        json!({ "phase": "done", "failure": null, "services": [
+            { "name": "web", "state": "succeeded", "builder": "node", "runtime": "container", "digest": digest,
+              "image_bytes": 81234567, "start": "node server.js", "duration_ms": 84211 }
+        ]}),
+    )
+    .await;
+    builds().await;
+    let d = c.finish(id).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let built = &d["builds"][0];
+    assert_eq!(built["service_name"], "web");
+    assert_eq!(built["location"], "builder");
+    assert_eq!(built["builder"], "node");
+    assert_eq!(built["state"], "succeeded");
+    assert_eq!(built["start"], "node server.js");
+    assert_eq!(built["image_bytes"], 81234567);
+    assert_eq!(built["image"], format!("{REGISTRY_HOST}/{project_ref}/web@{digest}"));
+    assert_eq!(c.runtime(prod, "web").await["status"], "running");
+    assert!(instances(&builder.desired(0, 0).await.body).is_empty(), "the build instance is gone");
+    assert!(s3.keys().is_empty(), "source and artifacts are deleted: {:?}", s3.keys());
+
+    // A build that fails fails its deployment with the builder's reason;
+    // the running version stays.
+    let failing = app.post(&deployments, &developer, upload(10)).await;
+    let failing_id = uuid_at(&failing.body, "/id");
+    let key = s3_key(failing.body["upload"]["url"].as_str().unwrap());
+    s3.bodies.lock().unwrap().insert(key.clone(), vec![1u8; 10]);
+    s3.put(&key);
+    app.post_empty(&format!("/v1/deployments/{failing_id}/start"), &developer).await.assert(StatusCode::OK, "");
+    builds().await;
+    let desired = builder.desired(0, 0).await.body;
+    let build = instances(&desired).into_iter().find(|i| i["kind"] == "build").expect("a build instance");
+    let mut body = common::agent::SimAgent::report_body(
+        desired["generation"].as_i64().unwrap(),
+        json!([{ "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0,
+                 "build": { "phase": "building", "services": [], "failure": "build_out_of_memory",
+                            "failure_detail": "next build was killed" } }]),
+        json!([]),
+    );
+    body["log_chunks"] = json!([]);
+    builder.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+    builds().await;
+    let failed = c.deployment(failing_id).await;
+    assert_eq!(
+        (failed["status"].as_str(), failed["status_message"].as_str()),
+        (Some("failed"), Some("build_out_of_memory"))
+    );
+    assert!(instances(&builder.desired(0, 0).await.body).is_empty());
+    assert_eq!(c.runtime(prod, "web").await["status"], "running");
+
+    // What a builder says beyond its project is not taken: an unknown
+    // service fails the deployment.
+    let odd = app.post(&deployments, &developer, upload(10)).await;
+    let odd_id = uuid_at(&odd.body, "/id");
+    let key = s3_key(odd.body["upload"]["url"].as_str().unwrap());
+    s3.bodies.lock().unwrap().insert(key.clone(), vec![1u8; 10]);
+    s3.put(&key);
+    app.post_empty(&format!("/v1/deployments/{odd_id}/start"), &developer).await.assert(StatusCode::OK, "");
+    builds().await;
+    let desired = builder.desired(0, 0).await.body;
+    let build = instances(&desired).into_iter().find(|i| i["kind"] == "build").expect("a build instance");
+    let mut body = common::agent::SimAgent::report_body(
+        desired["generation"].as_i64().unwrap(),
+        json!([{ "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0,
+                 "build": { "phase": "done", "failure": null, "services": [
+                    { "name": "ghost", "state": "succeeded", "runtime": "container", "digest": digest }] } }]),
+        json!([]),
+    );
+    body["log_chunks"] = json!([]);
+    builder.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+    builds().await;
+    let refused = c.deployment(odd_id).await;
+    assert_eq!(
+        (refused["status"].as_str(), refused["status_message"].as_str()),
+        (Some("failed"), Some("config_invalid"))
+    );
+
+    // Cancel while building: the instance goes away.
+    let canceled = app.post(&deployments, &developer, upload(10)).await;
+    let canceled_id = uuid_at(&canceled.body, "/id");
+    let key = s3_key(canceled.body["upload"]["url"].as_str().unwrap());
+    s3.bodies.lock().unwrap().insert(key.clone(), vec![1u8; 10]);
+    s3.put(&key);
+    app.post_empty(&format!("/v1/deployments/{canceled_id}/start"), &developer).await.assert(StatusCode::OK, "");
+    builds().await;
+    assert_eq!(instances(&builder.desired(0, 0).await.body).len(), 1);
+    app.post_empty(&format!("/v1/deployments/{canceled_id}/cancel"), &developer).await.assert(StatusCode::OK, "");
+    builds().await;
+    assert!(instances(&builder.desired(0, 0).await.body).is_empty());
+
+    // Tokens: builds per workspace and hour are limited, people are not.
+    let (_, token) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let preview = format!("/v1/environments/{staging}/deployments");
+    app.post(&preview, &token, upload(10)).await.assert(StatusCode::CREATED, "");
+    app.post(&preview, &token, upload(10)).await.assert(StatusCode::CREATED, "");
+    let limited = app.post(&preview, &token, upload(10)).await;
+    limited.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(limited.headers.contains_key("retry-after"));
+    app.post(&preview, &developer, upload(10)).await.assert(StatusCode::CREATED, "");
+    // Images built elsewhere are not builds.
+    c.deploy(&token, staging, json!({ "web": image("web", 2) }), None).await.assert(StatusCode::CREATED, "");
+}

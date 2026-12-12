@@ -39,6 +39,10 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 }
 
 pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
-    let features = features(&state.config);
+    let mut features = features(&state.config);
+    // A builder node exists, or the system node may build.
+    if crate::compute::builds::available(&state).await.unwrap_or(false) {
+        features.push("builds");
+    }
     Json(Meta { version: env!("CARGO_PKG_VERSION"), setup_required: !state.setup.is_done(), features })
 }

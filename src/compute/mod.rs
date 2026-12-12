@@ -3,6 +3,7 @@
 //! instance specs, default hostnames, the operator's wildcard certificate
 //! and the routes snapshot for HTTP routers.
 
+pub mod builds;
 pub mod config;
 pub mod controller;
 pub mod domains;
@@ -350,6 +351,7 @@ pub async fn maintenance(state: &AppState) {
     retention::maintenance(state).await;
     domains::maintenance(state).await;
     logs::maintenance(state).await;
+    builds::run(state).await;
     if let Err(err) = crate::service::previews::expire(state).await {
         tracing::warn!(error = ?err, "removing idle previews failed");
     }

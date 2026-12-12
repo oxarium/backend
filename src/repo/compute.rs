@@ -741,6 +741,39 @@ pub struct NewDeployment<'a> {
 
 /// Inserts the deployment with the environment's next number (the caller
 /// holds the environment's lock).
+/// Locks a deployment that is `building`; answers its `needs_approval`.
+pub async fn lock_building(conn: &mut PgConnection, id: Uuid) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT needs_approval FROM deployments WHERE id = $1 AND status = 'building' FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// A built deployment takes its configuration and goes back to `queued`
+/// (the images exist now), or fails with `failed`.
+pub async fn fill_deployment(
+    conn: &mut PgConnection,
+    id: Uuid,
+    failed: Option<(&str, &str)>,
+    config_text: Option<&str>,
+    release_command: Option<&Value>,
+) -> Result<Option<DeploymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "UPDATE deployments SET status = CASE WHEN $2::text IS NULL THEN 'queued' ELSE 'failed' END, \
+                status_message = $2, status_detail = left($3, 2000), config_text = $4, release_command = $5, \
+                finished_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END \
+         WHERE id = $1 AND status = 'building' RETURNING ",
+        deployment_columns!()
+    ))
+    .bind(id)
+    .bind(failed.map(|f| f.0))
+    .bind(failed.map(|f| f.1))
+    .bind(config_text)
+    .bind(release_command)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
 pub async fn insert_deployment(conn: &mut PgConnection, d: &NewDeployment<'_>) -> Result<DeploymentRow, sqlx::Error> {
     sqlx::query_as(concat!(
         "INSERT INTO deployments (id, number, workspace_id, project_id, environment_id, status, status_message, \

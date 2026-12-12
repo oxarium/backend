@@ -214,6 +214,12 @@ pub struct SourceInput {
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub images: Option<BTreeMap<String, String>>,
+    /// git: the commit, or the branch whose head is deployed.
+    pub sha: Option<String>,
+    pub branch: Option<String>,
+    /// upload: the archive's digest and size.
+    pub sha256: Option<String>,
+    pub size_bytes: Option<i64>,
     pub config: Option<String>,
     pub migrations: Option<Vec<MigrationFileInput>>,
     pub seed: Option<String>,

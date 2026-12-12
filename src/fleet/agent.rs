@@ -512,6 +512,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
         inject_backup_secrets(state, &mut instances, &keys)?;
+        crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
             .iter_mut()
             .filter(|i| i.kind == "container")
@@ -738,6 +739,13 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
     record_database_reports(&mut tx, node_id, &postgres, &report.volumes).await?;
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
+    let mut builds_changed = false;
+    for i in report.instances.iter().filter(|i| i.build.is_some()) {
+        // Kept small: a few services, a short failure detail.
+        let block =
+            i.build.as_ref().filter(|b| serde_json::to_vec(b).map(|v| v.len()).unwrap_or(usize::MAX) <= 16 << 10);
+        builds_changed |= repo::builds::record_report(&mut *tx, node_id, i.id, i.state.as_str(), block).await?;
+    }
     if !report.log_chunks.is_empty() {
         let ids: Vec<Uuid> = report.log_chunks.iter().take(1000).filter_map(|id| Uuid::try_parse(id).ok()).collect();
         repo::logs::confirm(&mut *tx, node_id, &ids).await?;
@@ -780,6 +788,9 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         ..Effects::default()
     };
     effects.commit(state, tx).await?;
+    if builds_changed {
+        crate::compute::builds::kick(state);
+    }
     if outcome.old_status == NodeStatus::Joining {
         state.fleet.forget_node(node_id);
     }

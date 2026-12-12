@@ -1,0 +1,303 @@
+//! Builds (`builds`) and their `build` instances.
+
+use serde_json::Value;
+use sqlx::{PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct BuildRow {
+    pub deployment_id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+    pub source: Value,
+    pub state: String,
+    pub location: Option<String>,
+    pub instance_id: Option<Uuid>,
+    pub node_id: Option<Uuid>,
+    pub artifacts_key: Option<String>,
+    pub report: Option<Value>,
+    pub instance_state: Option<String>,
+    pub queued_at: Option<OffsetDateTime>,
+    pub started_at: Option<OffsetDateTime>,
+    /// The deployment's status.
+    pub status: String,
+}
+
+pub struct NewBuild<'a> {
+    pub deployment_id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub environment_id: Uuid,
+    pub source: &'a Value,
+    pub by_token: bool,
+    pub queued: bool,
+}
+
+pub async fn insert(db: impl PgExecutor<'_>, b: &NewBuild<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO builds (deployment_id, workspace_id, project_id, environment_id, source, by_token, state, queued_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7 THEN 'queued' ELSE 'awaiting_upload' END, \
+                 CASE WHEN $7 THEN now() END)",
+    )
+    .bind(b.deployment_id)
+    .bind(b.workspace_id)
+    .bind(b.project_id)
+    .bind(b.environment_id)
+    .bind(b.source)
+    .bind(b.by_token)
+    .bind(b.queued)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Builds tokens started in the workspace within the last hour, and when
+/// the oldest of them leaves the window (seconds from now).
+pub async fn by_tokens_last_hour(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+) -> Result<(i64, Option<f64>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT count(*), EXTRACT(EPOCH FROM (min(created_at) + interval '1 hour' - now()))::float8 FROM builds \
+         WHERE workspace_id = $1 AND by_token AND created_at > now() - interval '1 hour'",
+    )
+    .bind(workspace_id)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn lock(conn: &mut PgConnection, deployment_id: Uuid) -> Result<Option<BuildRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT b.deployment_id, b.workspace_id, b.project_id, b.environment_id, b.source, b.state, \
+                b.location, b.instance_id, b.node_id, b.artifacts_key, b.report, b.instance_state, \
+                b.queued_at, b.started_at, d.status \
+         FROM builds b JOIN deployments d ON d.id = b.deployment_id \
+         WHERE b.deployment_id = $1 FOR UPDATE OF b",
+    )
+    .bind(deployment_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// Builds that wait for a node or run, oldest first.
+pub async fn open(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT deployment_id, environment_id FROM builds WHERE state IN ('queued', 'building') \
+         ORDER BY created_at LIMIT 200",
+    )
+    .fetch_all(db)
+    .await
+}
+
+pub async fn set_queued(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE builds SET state = 'queued', queued_at = now() WHERE deployment_id = $1 AND state = 'awaiting_upload'",
+    )
+    .bind(deployment_id)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// Nodes a build may run on with the builds they run now: `builder` nodes,
+/// and `system` nodes when allowed.
+pub async fn nodes(db: impl PgExecutor<'_>, system: bool) -> Result<Vec<(Uuid, String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT n.id, n.pool, (SELECT count(*) FROM instances i WHERE i.node_id = n.id AND i.kind = 'build') \
+         FROM nodes n WHERE n.status = 'ready' AND n.health = 'healthy' \
+           AND (n.pool = 'builder' OR ($1 AND n.pool = 'system')) \
+         ORDER BY (n.pool = 'builder') DESC, 3, n.id",
+    )
+    .bind(system)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn builder_exists(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE pool = 'builder' AND status = 'ready')")
+        .fetch_one(db)
+        .await
+}
+
+pub struct NewInstance<'a> {
+    pub id: Uuid,
+    pub node_id: Uuid,
+    pub spec: &'a Value,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+}
+
+pub async fn insert_instance(db: impl PgExecutor<'_>, i: &NewInstance<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO instances (id, workload_id, node_id, kind, generation, spec, cpu_millis, memory_bytes) \
+         VALUES ($1, NULL, $2, 'build', 1, $3, $4, $5)",
+    )
+    .bind(i.id)
+    .bind(i.node_id)
+    .bind(i.spec)
+    .bind(i.cpu_millis)
+    .bind(i.memory_bytes)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn delete_instance(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM instances WHERE id = $1 AND kind = 'build'").bind(id).execute(db).await.map(|_| ())
+}
+
+pub async fn set_building(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    instance_id: Uuid,
+    node_id: Uuid,
+    location: &str,
+    artifacts_key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE builds SET state = 'building', instance_id = $2, node_id = $3, location = $4, artifacts_key = $5, \
+                           started_at = now() WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .bind(instance_id)
+    .bind(node_id)
+    .bind(location)
+    .bind(artifacts_key)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn finish(db: impl PgExecutor<'_>, deployment_id: Uuid, state: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE builds SET state = $2, finished_at = now() WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .bind(state)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The agent's `build` block of an instance the node runs; `true` when a
+/// build took it.
+pub async fn record_report(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+    instance_id: Uuid,
+    instance_state: &str,
+    report: Option<&Value>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE builds SET report = COALESCE($4, report), instance_state = $3 \
+         WHERE instance_id = $1 AND node_id = $2 AND state = 'building' \
+           AND (instance_state IS DISTINCT FROM $3 OR ($4::jsonb IS NOT NULL AND report IS DISTINCT FROM $4))",
+    )
+    .bind(instance_id)
+    .bind(node_id)
+    .bind(instance_state)
+    .bind(report)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// What a node's `build` instances need injected into their specs.
+#[derive(Debug, sqlx::FromRow)]
+pub struct InstanceBuild {
+    pub instance_id: Uuid,
+    pub project_id: Uuid,
+    pub source: Value,
+    pub artifacts_key: Option<String>,
+}
+
+pub async fn of_instances(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<InstanceBuild>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT instance_id, project_id, source, artifacts_key FROM builds \
+         WHERE instance_id = ANY($1) AND state = 'building'",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+}
+
+/// Marks a `building` deployment as built or failed (`None`: it is no
+/// longer building).
+pub async fn close_deployment(
+    conn: &mut PgConnection,
+    deployment_id: Uuid,
+    failure: Option<(&str, &str)>,
+) -> Result<bool, sqlx::Error> {
+    let done = match failure {
+        Some((message, detail)) => {
+            sqlx::query(
+                "UPDATE deployments SET status = 'failed', status_message = $2, status_detail = left($3, 2000), \
+                                        finished_at = now() \
+                 WHERE id = $1 AND status IN ('queued', 'building')",
+            )
+            .bind(deployment_id)
+            .bind(message)
+            .bind(detail)
+            .execute(&mut *conn)
+            .await?
+        }
+        None => {
+            sqlx::query("UPDATE deployments SET status = 'queued' WHERE id = $1 AND status = 'building'")
+                .bind(deployment_id)
+                .execute(&mut *conn)
+                .await?
+        }
+    };
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn set_deployment_building(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query("UPDATE deployments SET status = 'building', started_at = COALESCE(started_at, now()) WHERE id = $1 AND status = 'queued'")
+        .bind(deployment_id)
+        .execute(db)
+        .await
+        .map(|r| r.rows_affected() == 1)
+}
+
+pub async fn set_deployment_queued(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query("UPDATE deployments SET status = 'queued' WHERE id = $1 AND status = 'awaiting_upload'")
+        .bind(deployment_id)
+        .execute(db)
+        .await
+        .map(|r| r.rows_affected() == 1)
+}
+
+/// `true` while the deployment's build has not produced images.
+pub async fn pending(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM builds WHERE deployment_id = $1 AND state IN ('awaiting_upload', 'queued', 'building'))",
+    )
+    .bind(deployment_id)
+    .fetch_one(db)
+    .await
+}
+
+/// The size an upload build's archive must have.
+pub async fn source_size(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT (source->>'size_bytes')::bigint FROM builds WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
+}
+
+/// A service's image came out of this deployment's own build.
+pub async fn mark_built(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    service_id: Uuid,
+    duration_ms: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployment_services SET state = 'succeeded', duration_ms = $3 WHERE deployment_id = $1 AND service_id = $2")
+        .bind(deployment_id)
+        .bind(service_id)
+        .bind(duration_ms)
+        .execute(db)
+        .await
+        .map(|_| ())
+}

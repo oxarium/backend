@@ -75,6 +75,11 @@ impl S3Client {
         action.sign(valid)
     }
 
+    /// A URL that reads `key`.
+    pub fn presign_get(&self, key: &str, valid: Duration) -> url::Url {
+        self.bucket.get_object(Some(&self.credentials), key).sign(valid)
+    }
+
     /// The object's bytes (`None`: no such object).
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>, S3Error> {
         let url = self.bucket.get_object(Some(&self.credentials), key).sign(SIGN_FOR);

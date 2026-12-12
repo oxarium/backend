@@ -382,6 +382,10 @@ async fn advance(
         // The images exist (builds come before this); the migration plan
         // is computed against the environment's database.
         S::Queued => {
+            // A build in progress: the images do not exist yet ([`super::builds`]).
+            if matches!(d.source_type.as_str(), "git" | "upload") && repo::builds::pending(&mut *conn, d.id).await? {
+                return Ok(false);
+            }
             if d.migration_plan.is_none() {
                 // A preview's database is created with its first deployment:
                 // the plan waits until it is there.

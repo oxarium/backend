@@ -8,6 +8,7 @@
 pub mod accounts;
 pub mod approvals;
 pub mod audit;
+pub mod builds;
 pub mod compute;
 pub mod databases;
 pub mod domains;

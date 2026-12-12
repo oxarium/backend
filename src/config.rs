@@ -208,8 +208,18 @@ pub struct ComputeConfig {
     /// Size of a static service on any tier.
     pub static_cpu_millis: i32,
     pub static_memory_bytes: i64,
-    /// Builds may run on a `system` node (builds are a later slice).
+    /// Builds may run on a `system` node.
     pub build_on_system_node: bool,
+    /// The builder image (`BUILDER_IMAGE`): without it no build runs.
+    pub builder_image: Option<String>,
+    /// The image static services are built on (`STATIC_BASE_IMAGE`).
+    pub static_base_image: Option<String>,
+    /// Overrides of a build's memory and CPU limits (else by location).
+    pub build_memory_mb: Option<u32>,
+    pub build_cpu_millis: Option<u32>,
+    pub build_timeout: Duration,
+    /// Builds tokens may start per workspace and hour.
+    pub build_rate_per_hour: u32,
     /// Old instances keep their in-flight requests this long after a route
     /// switch (`COMPUTE_DRAIN_S`; the contract's 30 s).
     pub drain: Duration,
@@ -780,6 +790,16 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         }
         None => None,
     };
+    let mut optional_image = |name: &str| match text(name) {
+        Some(image) if is_image_ref(&image) => Some(image),
+        Some(_) => {
+            errors.push(format!("{name} must be an image reference (registry/name:tag[@sha256:...])"));
+            None
+        }
+        None => None,
+    };
+    let builder_image = optional_image("BUILDER_IMAGE");
+    let static_base_image = optional_image("STATIC_BASE_IMAGE");
     let http_router_replicas = parse_num(get("HTTP_ROUTER_REPLICAS"), 1, 0..=100, "HTTP_ROUTER_REPLICAS", errors);
     let tls_cert_file = text("APPS_TLS_CERT_FILE");
     let tls_key_file = text("APPS_TLS_KEY_FILE");
@@ -864,6 +884,22 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         static_cpu_millis: small(static_cpu),
         static_memory_bytes: static_memory * MIB,
         build_on_system_node,
+        builder_image,
+        static_base_image,
+        build_memory_mb: get("BUILD_MEMORY_MB")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| parse_num(Some(v), 384, 128..=65536, "BUILD_MEMORY_MB", errors)),
+        build_cpu_millis: get("BUILD_CPU_MILLIS")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| parse_num(Some(v), 1000, 100..=64000, "BUILD_CPU_MILLIS", errors)),
+        build_timeout: Duration::from_secs(parse_num(
+            get("BUILD_TIMEOUT_S"),
+            900,
+            30..=86400,
+            "BUILD_TIMEOUT_S",
+            errors,
+        )),
+        build_rate_per_hour: parse_num(get("BUILD_RATE_PER_HOUR"), 10, 1..=10000, "BUILD_RATE_PER_HOUR", errors),
         drain: Duration::from_secs(drain_s),
         release_command_timeout: Duration::from_secs(release_timeout_s),
     }

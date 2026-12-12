@@ -9,8 +9,11 @@
 //! Creating a deployment only writes rows; the controller
 //! ([`crate::compute::controller`]) moves it on.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::config::{self, File, ServiceConfig};
@@ -134,6 +137,11 @@ struct Planned {
     runtime: String,
     config: Value,
     reused: bool,
+    /// What a build decided (`None` for images built elsewhere).
+    builder: Option<String>,
+    start: Option<String>,
+    image_bytes: Option<i64>,
+    duration_ms: Option<i64>,
 }
 
 struct Plan<'a> {
@@ -151,6 +159,9 @@ struct Plan<'a> {
     failure: Option<(&'static str, String)>,
     services: Vec<Planned>,
     by: &'a Actor,
+    /// A built deployment that takes its images now: its id and where it
+    /// was built (`None`: a new deployment).
+    fill: Option<(Uuid, &'a str)>,
 }
 
 /// Inserts the deployment, its services and the runtimes it needs; older
@@ -162,6 +173,34 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
         Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
         None => (DeploymentStatus::Queued, None, None),
     };
+    let row = match plan.fill {
+        Some((id, _)) => {
+            let failed = message.zip(detail);
+            repo::compute::fill_deployment(conn, id, failed, plan.config_text, plan.release_command.as_ref())
+                .await?
+                .ok_or_else(AppError::not_found)?
+        }
+        None => insert_new(conn, plan, status, message, detail).await?,
+    };
+    if plan.failure.is_some() {
+        return Ok(row);
+    }
+    attach(conn, state, plan, &row).await?;
+    if plan.fill.is_none() {
+        repo::compute::close_superseded_approvals(&mut *conn, env.id, row.id).await?;
+        repo::compute::supersede_open(&mut *conn, env.id, row.id).await?;
+    }
+    Ok(row)
+}
+
+async fn insert_new(
+    conn: &mut PgConnection,
+    plan: &Plan<'_>,
+    status: DeploymentStatus,
+    message: Option<&str>,
+    detail: Option<&str>,
+) -> AppResult<DeploymentRow> {
+    let env = plan.env;
     let row = repo::compute::insert_deployment(
         conn,
         &repo::compute::NewDeployment {
@@ -184,9 +223,12 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
         },
     )
     .await?;
-    if plan.failure.is_some() {
-        return Ok(row);
-    }
+    Ok(row)
+}
+
+/// The deployment's services with their images, and their runtime rows.
+async fn attach(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>, row: &DeploymentRow) -> AppResult<()> {
+    let env = plan.env;
     for s in &plan.services {
         let cfg = ServiceConfig::from_stored(&s.config);
         repo::compute::insert_runtime(
@@ -201,22 +243,24 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
                 service_id: s.service_id,
                 service_name: &s.name,
                 kind: s.kind,
-                // Built outside the platform, or by an earlier deployment.
-                location: "external",
-                builder: None,
+                // Built outside the platform or by an earlier deployment,
+                // unless this deployment's own build made it.
+                location: plan.fill.map_or("external", |(_, location)| location),
+                builder: s.builder.as_deref(),
                 runtime: &s.runtime,
-                start: cfg.start.as_deref(),
+                start: cfg.start.as_deref().or(s.start.as_deref()),
                 image: &s.image,
-                image_bytes: None,
+                image_bytes: s.image_bytes,
                 reused: s.reused,
                 config: &s.config,
             },
         )
         .await?;
+        if plan.fill.is_some() {
+            repo::builds::mark_built(&mut *conn, row.id, s.service_id, s.duration_ms).await?;
+        }
     }
-    repo::compute::close_superseded_approvals(&mut *conn, env.id, row.id).await?;
-    repo::compute::supersede_open(&mut *conn, env.id, row.id).await?;
-    Ok(row)
+    Ok(())
 }
 
 async fn audit_created(
@@ -379,10 +423,10 @@ pub async fn create(
     let Some(source) = req.source else { return Err(AppError::field("source", "required")) };
     match source.kind.as_deref() {
         None => return Err(AppError::field("source.type", "required")),
-        Some("images") => {}
-        Some("git" | "upload") => return Err(builds_unavailable()),
+        Some("images" | "git" | "upload") => {}
         Some(_) => return Err(AppError::field("source.type", "invalid_format")),
     }
+    let needs_build = source.kind.as_deref() != Some("images");
     let mut errors = Vec::new();
     // `preview { branch }` on the production environment: the deployment
     // goes to that branch's preview environment.
@@ -404,8 +448,15 @@ pub async fn create(
             }
         },
     };
-    let images = source.images.unwrap_or_default();
-    if images.is_empty() {
+    let upload =
+        if needs_build { Some(build_source(state, caller, &env_ref, &source, &mut errors).await?) } else { None };
+    let images = source.images.clone().unwrap_or_default();
+    if needs_build {
+        // The builder reads configuration and migrations from the source.
+        if !images.is_empty() {
+            errors.push(FieldError::new("source.images", "invalid_value"));
+        }
+    } else if images.is_empty() {
         errors.push(FieldError::new("source.images", "required"));
     } else if images.len() > MAX_IMAGES {
         errors.push(FieldError::new("source.images", "too_many"));
@@ -431,6 +482,9 @@ pub async fn create(
         return Err(AppError::validation(errors));
     }
 
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
     let audit = AuditCtx::from_caller(caller);
     let env_ref = match preview_branch {
         Some(branch) => {
@@ -439,14 +493,85 @@ pub async fn create(
         }
         None => env_ref,
     };
+    if let Some(build) = upload {
+        return create_build(state, caller, &audit, &env_ref, build, git).await;
+    }
+    let input = Images {
+        images,
+        config: source.config,
+        migrations,
+        seed: source.seed,
+        git,
+        by_token: caller.principal.is_token(),
+        fill: None,
+    };
+    let id = apply(state, &audit, env_ref.id, input).await?.ok_or_else(AppError::not_found)?;
+    Ok(DeploymentCreated { deployment: load_view(state, id).await?, upload: None })
+}
+
+/// What a deployment releases: one image per service with the
+/// configuration file, migrations and seed that travel with them.
+struct Images {
+    images: BTreeMap<String, String>,
+    config: Option<String>,
+    migrations: Vec<user_migrations::File>,
+    seed: Option<String>,
+    git: Option<Value>,
+    by_token: bool,
+    /// The deployment whose build produced them (`None`: a new one).
+    fill: Option<Fill>,
+}
+
+struct Fill {
+    deployment_id: Uuid,
+    location: String,
+    services: Vec<BuiltService>,
+}
+
+/// One service of a finished build.
+#[derive(Debug)]
+pub struct BuiltService {
+    pub name: String,
+    /// `sha256:…`
+    pub digest: String,
+    pub builder: Option<String>,
+    pub runtime: String,
+    pub start: Option<String>,
+    pub image_bytes: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+/// What a finished build hands to its deployment.
+pub struct Built {
+    pub services: Vec<BuiltService>,
+    pub config: Option<String>,
+    pub migrations: Vec<(String, String)>,
+    pub seed: Option<String>,
+    pub location: String,
+}
+
+/// Records the images (services from the file, runtimes, migration files)
+/// on a new deployment, or on the built one in `input.fill`. `Ok(None)`:
+/// the built deployment is no longer building.
+async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: Images) -> AppResult<Option<Uuid>> {
+    let images = &input.images;
+    let migrations = &input.migrations;
     let mut tx = state.db.begin().await?;
-    let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
+    let env = repo::compute::lock_environment(&mut tx, environment_id).await?.ok_or_else(AppError::not_found)?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    // A built deployment keeps what was decided when it was created.
+    let mut filled_approval = None;
+    if let Some(fill) = &input.fill {
+        match repo::compute::lock_building(&mut tx, fill.deployment_id).await? {
+            Some(needs_approval) => filled_approval = Some(needs_approval),
+            None => return Ok(None),
+        }
+    }
     let mut existing = repo::compute::services_of_project(&mut *tx, env.project_id).await?;
 
     // The file is strict: an unknown key fails the deployment and names it.
     let mut release_command = None;
-    let parsed = match source.config.as_deref() {
+    let parsed = match input.config.as_deref() {
         None => Ok(None),
         Some(text) => config::parse_file(text).map(Some).map_err(|e| e.detail),
     };
@@ -474,13 +599,23 @@ pub async fn create(
                 .filter(|name| !known(name))
                 .map(|name| FieldError::new(format!("source.images.{name}"), "unknown_service"))
                 .collect();
-            if !unknown.is_empty() {
+            let too_many =
+                existing.len() + resolved.create.len() > usize::try_from(repo::compute::MAX_SERVICES).unwrap_or(10);
+            if input.fill.is_some() && (!unknown.is_empty() || too_many) {
+                // Nobody waits for an answer: the built deployment fails.
+                let detail = match unknown.first() {
+                    Some(first) => {
+                        format!("the build produced `{}`, which is not a service of the project", first.field)
+                    }
+                    None => "the project would have too many services".to_owned(),
+                };
+                failure = Some(("config_invalid", detail));
+            } else if !unknown.is_empty() {
                 return Err(AppError::validation(unknown));
-            }
-            if existing.len() + resolved.create.len() > usize::try_from(repo::compute::MAX_SERVICES).unwrap_or(10) {
+            } else if too_many {
                 return Err(crate::service::compute::too_many_services());
             }
-            for (id, root, cfg, keys) in &resolved.update {
+            for (id, root, cfg, keys) in resolved.update.iter().filter(|_| failure.is_none()) {
                 if let Some(updated) =
                     repo::compute::update_service(&mut *tx, *id, root, &cfg.to_stored(), keys).await?
                     && let Some(slot) = existing.iter_mut().find(|s| s.id == *id)
@@ -488,7 +623,7 @@ pub async fn create(
                     *slot = updated;
                 }
             }
-            for (name, kind, root, cfg, keys) in &resolved.create {
+            for (name, kind, root, cfg, keys) in resolved.create.iter().filter(|_| failure.is_none()) {
                 let row = repo::compute::insert_service(
                     &mut *tx,
                     &repo::compute::NewService {
@@ -524,14 +659,19 @@ pub async fn create(
             .iter()
             .filter_map(|(name, image)| {
                 let row = existing.iter().find(|s| s.name == *name)?;
+                let built = input.fill.as_ref().and_then(|f| f.services.iter().find(|b| b.name == *name));
                 Some(Planned {
                     service_id: row.id,
                     name: row.name.clone(),
                     kind: row.kind,
                     image: image.clone(),
-                    runtime: spec::CONTAINER_RUNTIME.to_owned(),
+                    runtime: built.map_or_else(|| spec::CONTAINER_RUNTIME.to_owned(), |b| b.runtime.clone()),
                     config: row.config.clone(),
                     reused: false,
+                    builder: built.and_then(|b| b.builder.clone()),
+                    start: built.and_then(|b| b.start.clone()),
+                    image_bytes: built.and_then(|b| b.image_bytes),
+                    duration_ms: built.and_then(|b| b.duration_ms),
                 })
             })
             .collect()
@@ -545,14 +685,16 @@ pub async fn create(
             source_type: "images",
             source_deployment_id: None,
             source_kind: None,
-            git,
-            config_text: source.config.as_deref(),
+            git: input.git.clone(),
+            config_text: input.config.as_deref(),
             release_command,
-            needs_approval: env.kind == EnvironmentKind::Production && (caller.principal.is_token() || by_setting),
+            needs_approval: filled_approval
+                .unwrap_or(env.kind == EnvironmentKind::Production && (input.by_token || by_setting)),
             schema_newer: false,
             failure,
             services,
             by: &audit.actor,
+            fill: input.fill.as_ref().map(|f| (f.deployment_id, f.location.as_str())),
         },
     )
     .await?;
@@ -571,7 +713,7 @@ pub async fn create(
         )
         .await?;
     }
-    if let Some(seed) = source.seed.as_deref() {
+    if let Some(seed) = input.seed.as_deref() {
         repo::compute::insert_deployment_file(
             &mut *tx,
             row.id,
@@ -585,29 +727,218 @@ pub async fn create(
         )
         .await?;
     }
-    audit_created(
-        &mut tx,
-        &audit,
-        &env,
-        &row,
-        "deployment.created",
-        json!({ "services": images.keys().collect::<Vec<_>>(), "migration_files": migrations.len() }),
-    )
-    .await?;
-    if row.status == DeploymentStatus::Failed {
+    if input.fill.is_none() {
         audit_created(
             &mut tx,
-            &audit,
+            audit,
             &env,
             &row,
-            "deployment.failed",
-            json!({ "status_message": row.status_message }),
+            "deployment.created",
+            json!({ "services": images.keys().collect::<Vec<_>>(), "migration_files": migrations.len() }),
         )
         .await?;
     }
+    if row.status == DeploymentStatus::Failed {
+        audit_created(&mut tx, audit, &env, &row, "deployment.failed", json!({ "status_message": row.status_message }))
+            .await?;
+    }
     let id = row.id;
     Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
-    Ok(DeploymentCreated { deployment: load_view(state, id).await?, upload: None })
+    Ok(Some(id))
+}
+
+/// A build ended well: the deployment takes its images, the configuration
+/// file and the migrations found in the source, checked like a request's.
+/// What does not pass fails the deployment (`config_invalid`).
+pub async fn fill_built(state: &AppState, deployment_id: Uuid, built: Built) -> AppResult<()> {
+    let Some(row) = repo::compute::deployment(&state.db, deployment_id).await? else { return Ok(()) };
+    let env = repo::compute::environment(&state.db, row.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let registry = state.config.compute.registry_host.as_deref().unwrap_or_default();
+    // The repository is ours to name; the builder only says the digest.
+    let images: BTreeMap<String, String> = built
+        .services
+        .iter()
+        .filter(|s| config::is_service_name(&s.name))
+        .map(|s| (s.name.clone(), format!("{registry}/{}/{}@{}", env.project_ref, s.name, s.digest)))
+        .collect();
+    let mut errors = Vec::new();
+    if images.len() != built.services.len() || images.values().any(|image| !is_image(image)) {
+        errors.push(FieldError::new("services", "invalid_format"));
+    }
+    if built.config.as_ref().is_some_and(|c| c.len() > config::FILE_MAX_BYTES) {
+        errors.push(FieldError::new("oxarium.toml", "too_long"));
+    }
+    let raw: Vec<(Option<String>, Option<String>)> =
+        built.migrations.into_iter().map(|(name, sql)| (Some(name), Some(sql))).collect();
+    let migrations = user_migrations::validate(&raw, "migrations", &mut errors);
+    if built.seed.as_deref().is_some_and(|seed| seed.len() > SQL_MAX || seed.contains('\0')) {
+        errors.push(FieldError::new("seed.sql", "invalid_format"));
+    }
+    if let Some(first) = errors.first() {
+        let detail = format!("the build's output was refused: `{}` ({})", first.field, first.code);
+        let mut tx = state.db.begin().await?;
+        repo::compute::lock_environment(&mut tx, env.id).await?;
+        if repo::compute::lock_building(&mut tx, deployment_id).await?.is_some() {
+            repo::compute::fill_deployment(&mut tx, deployment_id, Some(("config_invalid", &detail)), None, None)
+                .await?;
+            audit_created(
+                &mut tx,
+                &AuditCtx::system(),
+                &env,
+                &row,
+                "deployment.failed",
+                json!({ "status_message": "config_invalid" }),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+    let input = Images {
+        images,
+        config: built.config,
+        migrations,
+        seed: built.seed,
+        git: row.git.clone(),
+        by_token: row.created_by_type == "token",
+        fill: Some(Fill { deployment_id, location: built.location, services: built.services }),
+    };
+    apply(state, &AuditCtx::system(), env.id, input).await?;
+    Ok(())
+}
+
+/// A validated `git` or `upload` source.
+struct BuildSource {
+    stored: Value,
+    /// upload: the archive's size.
+    size: Option<u64>,
+}
+
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn build_source(
+    state: &AppState,
+    caller: &Caller,
+    env: &crate::repo::environments::EnvironmentRef,
+    source: &crate::compute::model::SourceInput,
+    errors: &mut Vec<FieldError>,
+) -> AppResult<BuildSource> {
+    if !crate::compute::builds::available(state).await? {
+        return Err(builds_unavailable());
+    }
+    // Builds by tokens use builder time before any approval.
+    if caller.principal.is_token() {
+        let (count, wait) = repo::builds::by_tokens_last_hour(&state.db, env.workspace_id).await?;
+        if count >= i64::from(state.config.compute.build_rate_per_hour) {
+            // Truncation is fine: a wait in seconds within the hour.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            return Err(AppError::rate_limited(wait.unwrap_or(60.0).clamp(1.0, 3600.0).ceil() as u64));
+        }
+    }
+    if source.kind.as_deref() == Some("git") {
+        let stored = crate::service::github::git_source(state, env.project_id, source, errors).await?;
+        return Ok(BuildSource { stored, size: None });
+    }
+    match source.sha256.as_deref() {
+        None => errors.push(FieldError::new("source.sha256", "required")),
+        Some(sha) if !is_hex(sha, 64) => errors.push(FieldError::new("source.sha256", "invalid_format")),
+        Some(_) => {}
+    }
+    let size = match source.size_bytes {
+        None => {
+            errors.push(FieldError::new("source.size_bytes", "required"));
+            0
+        }
+        Some(n) if n < 1 => {
+            errors.push(FieldError::new("source.size_bytes", "invalid_value"));
+            0
+        }
+        Some(n) => u64::try_from(n).unwrap_or(u64::MAX),
+    };
+    if size > crate::compute::builds::SOURCE_MAX_BYTES {
+        return Err(AppError::new(
+            hyper::StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::SourceTooLarge,
+            "The source archive is larger than 100 MiB.",
+        ));
+    }
+    Ok(BuildSource {
+        stored: json!({ "type": "upload", "sha256": source.sha256, "size_bytes": size }),
+        size: Some(size),
+    })
+}
+
+/// Creates a deployment that waits for its upload (`awaiting_upload`) or,
+/// for a git source, for a builder (`queued`).
+async fn create_build(
+    state: &AppState,
+    caller: &Caller,
+    audit: &AuditCtx,
+    env_ref: &crate::repo::environments::EnvironmentRef,
+    mut build: BuildSource,
+    git: Option<Value>,
+) -> AppResult<DeploymentCreated> {
+    let source_type = if build.size.is_some() { "upload" } else { "git" };
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
+    let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
+    let status = if build.size.is_some() { DeploymentStatus::AwaitingUpload } else { DeploymentStatus::Queued };
+    let plan = Plan {
+        env: &env,
+        source_type,
+        source_deployment_id: None,
+        source_kind: None,
+        git,
+        config_text: None,
+        release_command: None,
+        needs_approval: env.kind == EnvironmentKind::Production && (caller.principal.is_token() || by_setting),
+        schema_newer: false,
+        failure: None,
+        services: Vec::new(),
+        by: &audit.actor,
+        fill: None,
+    };
+    let row = insert_new(&mut tx, &plan, status, None, None).await?;
+    repo::compute::close_superseded_approvals(&mut *tx, env.id, row.id).await?;
+    repo::compute::supersede_open(&mut *tx, env.id, row.id).await?;
+    let key = crate::compute::builds::source_key(row.id);
+    if build.size.is_some() {
+        build.stored["key"] = json!(key);
+    }
+    repo::builds::insert(
+        &mut *tx,
+        &repo::builds::NewBuild {
+            deployment_id: row.id,
+            workspace_id: env.workspace_id,
+            project_id: env.project_id,
+            environment_id: env.id,
+            source: &build.stored,
+            by_token: caller.principal.is_token(),
+            queued: build.size.is_none(),
+        },
+    )
+    .await?;
+    audit_created(&mut tx, audit, &env, &row, "deployment.created", json!({ "source": source_type })).await?;
+    tx.commit().await?;
+    let upload = match build.size {
+        Some(size) => {
+            let storage = crate::compute::logs::storage(state).ok_or_else(builds_unavailable)?;
+            let url = storage.presign_put(&key, Some(size), crate::compute::builds::UPLOAD_VALID);
+            let expires = OffsetDateTime::now_utc() + crate::compute::builds::UPLOAD_VALID;
+            Some(json!({
+                "url": url.as_str(),
+                "headers": {},
+                "expires_at": expires.format(&time::format_description::well_known::Rfc3339).map_err(AppError::internal)?,
+            }))
+        }
+        None => {
+            crate::compute::builds::kick(state);
+            None
+        }
+    };
+    Ok(DeploymentCreated { deployment: load_view(state, row.id).await?, upload })
 }
 
 fn reuse(services: &[DeploymentServiceRow]) -> Vec<Planned> {
@@ -622,6 +953,10 @@ fn reuse(services: &[DeploymentServiceRow]) -> Vec<Planned> {
                 runtime: s.runtime.clone().unwrap_or_else(|| spec::CONTAINER_RUNTIME.to_owned()),
                 config: s.config.clone(),
                 reused: true,
+                builder: None,
+                start: None,
+                image_bytes: None,
+                duration_ms: None,
             })
         })
         .collect()
@@ -679,6 +1014,7 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
             failure: None,
             services,
             by: &audit.actor,
+            fill: None,
         },
     )
     .await?;
@@ -766,6 +1102,7 @@ pub async fn rollback(
             failure: None,
             services,
             by: &audit.actor,
+            fill: None,
         },
     )
     .await?;
@@ -814,6 +1151,10 @@ pub async fn restart_locked(
                 runtime: r.runtime.clone().unwrap_or_else(|| spec::CONTAINER_RUNTIME.to_owned()),
                 config: r.config.clone(),
                 reused: true,
+                builder: None,
+                start: None,
+                image_bytes: None,
+                duration_ms: None,
             })
         })
         .collect();
@@ -846,6 +1187,7 @@ pub async fn restart_locked(
             failure: None,
             services,
             by,
+            fill: None,
         },
     )
     .await?;
@@ -899,9 +1241,23 @@ pub async fn start(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Dep
     if row.status != DeploymentStatus::AwaitingUpload {
         return Err(AppError::conflict(ErrorCode::Conflict, "The deployment is not waiting for an upload."));
     }
-    // Upload sources arrive with builds: until then no deployment is ever
-    // `awaiting_upload`.
-    Err(builds_unavailable())
+    let storage = crate::compute::logs::storage(state).ok_or_else(builds_unavailable)?;
+    let key = crate::compute::builds::source_key(id);
+    let expected = repo::builds::source_size(&state.db, id).await?;
+    // The signed length makes any other size impossible; a missing object
+    // means nothing was uploaded.
+    match storage.size(&key).await.map_err(AppError::internal)? {
+        Some(size) if Some(size) == expected.and_then(|n| u64::try_from(n).ok()) => {}
+        _ => return Err(AppError::conflict(ErrorCode::Conflict, "The source archive has not been uploaded.")),
+    }
+    let mut tx = state.db.begin().await?;
+    repo::compute::lock_environment(&mut tx, row.environment_id).await?.ok_or_else(AppError::not_found)?;
+    if !repo::builds::set_deployment_queued(&mut *tx, id).await? || !repo::builds::set_queued(&mut *tx, id).await? {
+        return Err(AppError::conflict(ErrorCode::Conflict, "The deployment is not waiting for an upload."));
+    }
+    tx.commit().await?;
+    crate::compute::builds::kick(state);
+    load_view(state, id).await
 }
 
 /// `POST /v1/deployments/{id}/cancel`: until `migrating` starts.

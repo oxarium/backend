@@ -109,6 +109,11 @@ All variables are read once and validated at startup; every problem is reported 
 | `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token` and pull tokens in instance specs |
 | `IMAGE_RETENTION` | `10` | successful deployments per environment whose images are kept (1–100) |
 | `PREVIEW_LIMIT` | `10` | preview environments a project may have (0–100) |
+| `BUILDER_IMAGE` | — | The builder image; with `REGISTRY_HOST` and `BACKUP_S3_*` it makes builds possible |
+| `STATIC_BASE_IMAGE` | — | Image static services are built on |
+| `BUILD_MEMORY_MB` / `BUILD_CPU_MILLIS` | by location | Limits of a build (builder: 4096 / 2000; system: 384 / 1000) |
+| `BUILD_TIMEOUT_S` | `900` | Wall time of a build |
+| `BUILD_RATE_PER_HOUR` | `10` | Builds tokens may start per workspace and hour |
 | `LOG_RETENTION_DAYS` | `7` | Days runtime logs are kept in object storage |
 | `DNS_RESOLVER_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint with JSON answers; checks the records of custom domains |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
@@ -849,6 +854,34 @@ the control plane keeps one index row per chunk (`log_chunks`).
 - **Retention:** the minute job deletes runtime chunks after `LOG_RETENTION_DAYS`, output of
   deployments that no longer exist, and uploads never confirmed within a day (objects
   first, then rows).
+
+### Builds
+
+`Meta.features` lists `builds` when `BUILDER_IMAGE`, `REGISTRY_HOST` and object storage are
+set and a `builder` node is ready (or `BUILD_ON_SYSTEM_NODE=true`); otherwise a `git` or
+`upload` source answers `409 builds_unavailable`.
+
+- **Upload:** `POST …/deployments { source: { type: upload, sha256, size_bytes } }` answers
+  `201`, `status: awaiting_upload` and `upload { url, headers, expires_at }` (15 min; the
+  signed `content-length` is the size; more than 100 MiB is `413 source_too_large`).
+  `POST /v1/deployments/{id}/start` checks the object and queues the build (`409 conflict`
+  before the upload or twice).
+- **Tokens** may start `BUILD_RATE_PER_HOUR` builds per workspace and hour (`429` with
+  `Retry-After`).
+- **Build:** `compute::builds::run` (after requests and reports, and every minute) places one
+  `build` instance per deployment on a `builder` node (2 at once) or the system node (1);
+  10 minutes without room fail it with `insufficient_capacity`. The stored spec has no
+  secret: the source URL (or clone token), the 1 h push password and the artifacts URL are
+  added when the node fetches its desired state.
+- **Result:** the agent's `build` block gives each service's digest; the artifacts archive
+  (`tar.zst`, ≤ 2 MiB) gives `oxarium.toml`, `migrations/*.sql` and `seed.sql`. Repositories
+  are named by the control plane (`<REGISTRY_HOST>/<project ref>/<service>@<digest>`), and
+  file and migrations pass the same checks as an `images` request; what fails them fails the
+  deployment (`config_invalid`). The deployment then goes on like one with images
+  (`builds[].location` = `builder` or `system`). A reported `failure`, a builder that stops
+  without a result, or no report within `BUILD_TIMEOUT_S` + 2 min fail it.
+- Cancel or supersede removes the build instance. Source and artifacts are deleted after
+  the build.
 
 ## Tests
 
