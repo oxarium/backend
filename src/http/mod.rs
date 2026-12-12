@@ -22,7 +22,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use handlers::{admin, approvals, auth, compute, databases, me, projects, system, workspaces};
+use handlers::{admin, approvals, auth, compute, databases, enduser, me, projects, system, workspaces};
 
 /// Default request body limit.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -180,6 +180,10 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/workspaces/{workspace_id}/database/access", get(databases::list_access))
         .route("/v1/workspaces/{workspace_id}/database/access/{project_id}", put(databases::put_access))
+        // end-user sign-in (iteration 5, auth.md)
+        .route("/v1/workspaces/{workspace_id}/auth", get(enduser::get_workspace).put(enduser::put_workspace))
+        .route("/v1/projects/{project_id}/auth", get(enduser::get_project).patch(enduser::patch_project))
+        .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
