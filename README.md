@@ -106,7 +106,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `APP_PAID_MAX_CPU_MILLIS` / `_MAX_MEMORY_MB` / `_MAX_REPLICAS` | `4000` / `8192` / `10` | what a paid service may ask for |
 | `APP_STATIC_CPU_MILLIS` / `_MEMORY_MB` | `50` / `32` | size of a service with the `static` runtime |
 | `COMPUTE_DRAIN_S` | `30` | seconds an old instance keeps in-flight requests after a release switched (0–300) |
-| `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token` and pull tokens in instance specs |
+| `REGISTRY_HOST` | empty | the instance's registry (`host[:port]`); enables `GET /v1/registry/token`, `GET /v1/registry/jwks` and pull tokens in instance specs |
 | `IMAGE_RETENTION` | `10` | successful deployments per environment whose images are kept (1–100) |
 | `PREVIEW_LIMIT` | `10` | preview environments a project may have (0–100) |
 | `BUILDER_IMAGE` | — | The builder image; with `REGISTRY_HOST` and `BACKUP_S3_*` it makes builds possible |
@@ -749,6 +749,12 @@ project's build (pull and push there, pull of `oxarium/*`). Valid credentials al
 token; what they may not do is left out of `access`. Tokens are ES256 JWS, 5 minutes, signed
 with a key kept sealed in `instance_secrets` (`compute::registry::signer(..).jwks()` is what
 the registry is configured with; the `kid` is the key's RFC 7638 thumbprint).
+
+`GET /v1/registry/jwks` serves that JWK set: no authentication, the public key only
+(`kty`, `crv`, `alg`, `use`, `kid`, `x`, `y`), `Cache-Control: public, max-age=300`. It is what
+the operator gives `registry:3` as its JWKS (`REGISTRY_AUTH_TOKEN_JWKS` is a file: save the
+answer and mount it). Without `REGISTRY_HOST`, or while compute is off, it answers
+`501 not_supported` and creates no key; with it, the first call creates the signing key.
 
 `POST /v1/registry/token` (the OAuth2 form current Docker and BuildKit try first) answers
 `404 not_found` whatever is sent, so those clients go on with the `GET`. The path is outside

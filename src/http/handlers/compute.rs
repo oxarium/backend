@@ -302,6 +302,17 @@ pub async fn delete_registry_credential(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /v1/registry/jwks`: the public keys registry tokens are verified
+/// with (the registry's `auth.token.jwks`). Public; `501` on an instance
+/// without a registry.
+pub async fn registry_jwks(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+    if !crate::compute::Part::Registries.on(&state) || state.config.compute.registry_host.is_none() {
+        return Err(AppError::not_supported("a registry"));
+    }
+    let signer = crate::compute::registry::signer(&state).await?;
+    Ok(([(CACHE_CONTROL, "public, max-age=300")], Json(signer.jwks())))
+}
+
 /// `POST /v1/registry/token`: the OAuth2 form of the token service is not
 /// offered. `404` makes docker and BuildKit use the `GET`; the request's
 /// body, credentials and cookies are not read.

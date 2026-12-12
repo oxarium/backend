@@ -1644,6 +1644,8 @@ async fn compute_not_ready_without_configuration() {
         assert_eq!(r.body["status"], 501, "{}", r.text);
         app.get(&path, &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "");
     }
+    // No registry: no keys to hand out, and none are made.
+    app.get("/v1/registry/jwks", &Auth::None).await.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
     let any = Uuid::now_v7();
     for path in [
         format!("/v1/projects/{project}/services"),
@@ -1691,6 +1693,13 @@ async fn compute_not_ready_without_configuration() {
     assert!(!features.contains(&"logs") && !features.contains(&"domains"), "{features:?}");
     let (project, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "Shop").await;
     c.app.get(&format!("/v1/projects/{project}/deploy-settings"), &c.owner.auth).await.assert(StatusCode::OK, "");
+    // Compute without `REGISTRY_HOST` has no registry either.
+    c.app.get("/v1/registry/jwks", &Auth::None).await.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM instance_secrets WHERE name = 'registry-signing-key'")
+        .fetch_one(&c.app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(keys, 0);
     for path in [format!("/v1/environments/{prod}/logs"), format!("/v1/environments/{prod}/domains")] {
         c.app.get(&path, &c.owner.auth).await.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
     }
@@ -2280,6 +2289,38 @@ async fn registry_tokens_and_pull_credentials() {
         ])
     );
     assert_eq!(signer.jwks()["keys"][0]["kid"], signer.kid);
+
+    // The registry's JWKS: public, cacheable, the key the tokens name, and
+    // nothing but the public half of it.
+    for auth in [&Auth::None, owner] {
+        let jwks = app.get("/v1/registry/jwks", auth).await;
+        jwks.assert(StatusCode::OK, "");
+        assert_eq!(jwks.headers["cache-control"], "public, max-age=300");
+        assert!(jwks.headers["content-type"].to_str().unwrap().starts_with("application/json"));
+        assert_eq!(jwks.body, signer.jwks());
+        let keys = jwks.body["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1);
+        let key = keys[0].as_object().unwrap();
+        let mut members: Vec<&str> = key.keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x", "y"], "public members only (no `d`)");
+        assert_eq!(
+            (key["kty"].as_str(), key["crv"].as_str(), key["alg"].as_str()),
+            (Some("EC"), Some("P-256"), Some("ES256"))
+        );
+        for coordinate in ["x", "y"] {
+            let raw = data_encoding::BASE64URL_NOPAD.decode(key[coordinate].as_str().unwrap().as_bytes()).unwrap();
+            assert_eq!(raw.len(), 32);
+        }
+        let header = granted.body["token"].as_str().unwrap().split('.').next().unwrap();
+        let header: Value =
+            serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(header.as_bytes()).unwrap()).unwrap();
+        assert_eq!(header["kid"], key["kid"]);
+    }
+    // The private key appears nowhere in the answer: neither its DER nor its scalar.
+    let jwks_text = app.get("/v1/registry/jwks", &Auth::None).await.text;
+    assert!(!jwks_text.contains("\"d\"") && !jwks_text.contains("PRIVATE"), "{jwks_text}");
+    app.call(http::Method::POST, "/v1/registry/jwks", owner, None).await.assert(StatusCode::METHOD_NOT_ALLOWED, "");
     // The signing key is stored sealed.
     let (sealed,): (Vec<u8>,) =
         sqlx::query_as("SELECT sealed FROM instance_secrets WHERE name = 'registry-signing-key'")

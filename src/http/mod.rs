@@ -213,6 +213,7 @@ fn api_routes() -> Router<AppState> {
             "/v1/projects/{project_id}/registry-credentials/{registry_host}",
             put(compute::set_registry_credential).delete(compute::delete_registry_credential),
         )
+        .route("/v1/registry/jwks", get(compute::registry_jwks))
         // The OAuth2 form docker and BuildKit try first answers 404: they
         // fall back to the GET.
         .route("/v1/registry/token", get(compute::registry_token).post(compute::registry_token_oauth))
