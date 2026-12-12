@@ -79,6 +79,9 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     .await?;
     // A role in the Workspace DB and `WORKSPACE_DATABASE_URL` in production.
     let effects = crate::service::databases::on_project_created(&mut tx, state, workspace_id, project.id).await?;
+    // `OXARIUM_*` of end-user sign-in when the workspace has it on.
+    crate::service::enduser_auth::on_environment_created(&mut tx, state, workspace_id, project.id, production.id)
+        .await?;
     effects.commit(state, tx).await?;
     Ok(project.into())
 }

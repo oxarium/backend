@@ -74,6 +74,8 @@ pub async fn create(
     )
     .await?;
     crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id).await?;
+    crate::service::enduser_auth::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
+        .await?;
     tx.commit().await?;
     Ok(env)
 }

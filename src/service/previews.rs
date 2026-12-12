@@ -118,6 +118,8 @@ pub async fn find_or_create(
         kind: EnvironmentKind::Preview,
     };
     crate::service::databases::on_environment_created(&mut tx, state, env.workspace_id, env.project_id, env.id).await?;
+    crate::service::enduser_auth::on_environment_created(&mut tx, state, env.workspace_id, env.project_id, env.id)
+        .await?;
     // Variables: copied once, from the environment the project names.
     let settings = repo::settings::deploy_settings(&mut *tx, env.project_id).await?;
     let mut copied = 0;
