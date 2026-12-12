@@ -280,6 +280,7 @@ pub struct Config {
     pub fleet: FleetConfig,
     pub databases: DatabaseConfig,
     pub compute: ComputeConfig,
+    pub auth: AuthConfig,
 }
 
 impl fmt::Debug for Config {
@@ -308,6 +309,7 @@ impl fmt::Debug for Config {
             .field("fleet", &self.fleet)
             .field("databases", &self.databases)
             .field("compute", &self.compute)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -329,6 +331,12 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl Config {
+    /// End-user sign-in is usable: `AUTH_DOMAIN` is set and databases and
+    /// compute are available (auth.md "Hosts").
+    pub fn auth_enabled(&self) -> bool {
+        self.auth.configured() && self.databases.enabled() && self.compute.enabled()
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -491,6 +499,10 @@ impl Config {
         let fleet = parse_fleet(&get, bind_addr, &mut errors);
         let databases = parse_databases(&get, &mut errors);
         let compute = parse_compute(&get, &mut errors);
+        let auth = parse_auth(&get, &mut errors);
+        if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
+            errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
+        }
 
         if !errors.is_empty() {
             return Err(ConfigError(errors));
@@ -521,6 +533,7 @@ impl Config {
             fleet,
             databases,
             compute,
+            auth,
         })
     }
 
@@ -752,7 +765,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
 
 /// Host of `https://host[:port]` (no path, query, credentials).
 /// A DNS name of at least two labels (`apps.example.com`), lower case.
-fn is_domain_name(name: &str) -> bool {
+pub fn is_domain_name(name: &str) -> bool {
     name.len() <= 190
         && name.split('.').count() >= 2
         && name.split('.').all(|label| {
@@ -918,6 +931,164 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         drain: Duration::from_secs(drain_s),
         release_command_timeout: Duration::from_secs(release_timeout_s),
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SmtpSettings {
+    pub host: String,
+    pub port: u16,
+    pub tls: SmtpTls,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpTls {
+    /// TLS from the first byte (port 465).
+    Implicit,
+    /// STARTTLS is required before anything else is sent.
+    StartTls,
+    /// No TLS: a local catcher such as Mailpit.
+    None,
+}
+
+impl fmt::Debug for SmtpSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpSettings")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The instance's default sender (auth.md "Email"):
+/// `smtp://[user:pass@]host[:587]` (STARTTLS), `smtps://[user:pass@]host[:465]`
+/// (implicit TLS), `smtp://host:1025?tls=none` (no TLS: a local catcher).
+pub fn parse_mail_url(raw: &str) -> Option<SmtpSettings> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    let query = parsed.query().unwrap_or("");
+    let tls = match (parsed.scheme(), query) {
+        ("smtps", "") => SmtpTls::Implicit,
+        ("smtp", "") => SmtpTls::StartTls,
+        ("smtp", "tls=none") => SmtpTls::None,
+        _ => return None,
+    };
+    if host.is_empty() || !matches!(parsed.path(), "" | "/") || parsed.fragment().is_some() {
+        return None;
+    }
+    let username = if parsed.username().is_empty() { None } else { Some(percent_decode(parsed.username())?) };
+    let password = match parsed.password() {
+        Some(p) => Some(percent_decode(p)?),
+        None => None,
+    };
+    let port = parsed.port().unwrap_or(if tls == SmtpTls::Implicit { 465 } else { 587 });
+    Some(SmtpSettings { host, port, tls, username, password })
+}
+
+/// End-user sign-in (auth.md). On when `AUTH_DOMAIN` is set and databases
+/// and compute are available.
+#[derive(Clone, Debug)]
+pub struct AuthConfig {
+    /// Sign-in hosts are `<workspace slug>.<AUTH_DOMAIN>`.
+    pub domain: Option<String>,
+    /// The auth runtime's listener (plain HTTP behind the HTTP router).
+    pub bind_addr: SocketAddr,
+    /// The instance's sender; `None`: only workspaces with their own sender send mail.
+    pub mail: Option<SmtpSettings>,
+    pub mail_from: Option<String>,
+}
+
+impl AuthConfig {
+    pub fn configured(&self) -> bool {
+        self.domain.is_some()
+    }
+}
+
+/// `Name <address>` or a bare address, one line.
+pub fn is_mail_from(value: &str) -> bool {
+    let address = match value.rsplit_once('<') {
+        Some((name, rest)) => {
+            let Some(address) = rest.strip_suffix('>') else { return false };
+            if name.contains(['<', '>', '"', '\\']) {
+                return false;
+            }
+            address
+        }
+        None => value,
+    };
+    value.len() <= 200
+        && !value.chars().any(char::is_control)
+        && address.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && local.len() <= 64
+                && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+                && is_domain_name(&domain.to_ascii_lowercase())
+        })
+}
+
+fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> AuthConfig {
+    let domain = match get("AUTH_DOMAIN").map(|d| d.to_ascii_lowercase()) {
+        Some(domain) if is_domain_name(&domain) => Some(domain),
+        Some(_) => {
+            errors.push("AUTH_DOMAIN must be a DNS name such as auth.example.com".into());
+            None
+        }
+        None => None,
+    };
+    let bind_addr = match get("AUTH_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8081".into()).parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            errors.push("AUTH_BIND_ADDR must be an address such as 0.0.0.0:8081".into());
+            SocketAddr::from(([0, 0, 0, 0], 8081))
+        }
+    };
+    let mail = match get("MAIL_SMTP_URL") {
+        Some(raw) => match parse_mail_url(&raw) {
+            Some(transport) => Some(transport),
+            None => {
+                errors.push(
+                    "MAIL_SMTP_URL must be smtp://[user:pass@]host[:port] (STARTTLS), smtps://… (implicit TLS) \
+                     or smtp://host:port?tls=none"
+                        .into(),
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let mail_from = match get("MAIL_FROM") {
+        Some(from) if is_mail_from(&from) => Some(from),
+        Some(_) => {
+            errors.push("MAIL_FROM must be an address such as `Oxarium <login@example.com>`".into());
+            None
+        }
+        None => None,
+    };
+    if mail.is_some() && mail_from.is_none() {
+        errors.push("MAIL_FROM is required with MAIL_SMTP_URL".into());
+    }
+    AuthConfig { domain, bind_addr, mail, mail_from }
 }
 
 fn agent_url_host(url: &str) -> Option<String> {
@@ -1250,5 +1421,55 @@ mod tests {
         // domain, image, sandbox, certificate without key, certificate without
         // domain, paid maximum below the paid default, free memory
         assert_eq!(err.len(), 7, "{err:?}");
+    }
+
+    #[test]
+    fn auth_settings() {
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("COOKIE_SECURE", "false"),
+            ("ALLOWED_ORIGINS", "http://localhost:5180"),
+        ];
+        let cfg = config(&base).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!cfg.auth.configured() && !cfg.auth_enabled());
+        assert_eq!(cfg.auth.bind_addr.port(), 8081);
+
+        let mut ok = base.to_vec();
+        ok.extend([
+            ("AUTH_DOMAIN", "Auth.Example.Test"),
+            ("AUTH_BIND_ADDR", "127.0.0.1:9081"),
+            ("MAIL_SMTP_URL", "smtps://login%40x:p%3Ass@smtp.example.test"),
+            ("MAIL_FROM", "Oxarium <login@example.test>"),
+        ]);
+        let cfg = config(&ok).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.auth.domain.as_deref(), Some("auth.example.test"));
+        // Databases and compute are not configured: auth is not usable.
+        assert!(cfg.auth.configured() && !cfg.auth_enabled());
+        let smtp = cfg.auth.mail.clone().unwrap_or_else(|| panic!("smtp"));
+        assert_eq!((smtp.host.as_str(), smtp.port, smtp.tls), ("smtp.example.test", 465, SmtpTls::Implicit));
+        assert_eq!((smtp.username.as_deref(), smtp.password.as_deref()), (Some("login@x"), Some("p:ss")));
+        assert!(!format!("{:?}", cfg.auth).contains("p:ss"), "the SMTP password is not logged");
+
+        assert_eq!(parse_mail_url("smtp://mail.test").map(|s| (s.port, s.tls)), Some((587, SmtpTls::StartTls)));
+        assert_eq!(parse_mail_url("smtp://mail:1025?tls=none").map(|s| s.tls), Some(SmtpTls::None));
+        for bad in ["http://mail.test", "smtp://mail.test/x", "smtps://mail.test?tls=none", "smtp://"] {
+            assert!(parse_mail_url(bad).is_none(), "{bad}");
+        }
+        assert!(is_mail_from("login@example.test") && is_mail_from("Biome <login@biome.id>"));
+        for bad in ["login", "a <b@c.d", "x\r\n<a@b.cd>", "<>@b.cd", "\"q\" <a@b.cd>"] {
+            assert!(!is_mail_from(bad), "{bad}");
+        }
+
+        let mut bad = base.to_vec();
+        bad.extend([
+            ("AUTH_DOMAIN", "auth"),
+            ("AUTH_BIND_ADDR", "nowhere"),
+            ("MAIL_SMTP_URL", "smtp://mail.test"),
+            ("MAIL_FROM", "not an address"),
+        ]);
+        let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
+        // domain, bind address, MAIL_FROM malformed (and therefore missing)
+        assert_eq!(err.len(), 4, "{err:?}");
     }
 }
