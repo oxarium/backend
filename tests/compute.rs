@@ -3270,6 +3270,184 @@ fn s3_key(url: &str) -> String {
     url.path().trim_start_matches(&format!("/{}/", common::s3::BUCKET)).to_owned()
 }
 
+/// Build output: the builder's chunks of a `build` instance are stored with
+/// the deployment and read through its logs, also after the instance is
+/// gone; only the node that runs the build may send them.
+#[tokio::test]
+async fn build_output_is_stored_with_the_deployment() {
+    let _ = logs();
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+            ("REGISTRY_HOST", REGISTRY_HOST.to_owned()),
+            ("BUILDER_IMAGE", "registry.example/oxarium-builder:1".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (_project, prod) = app.create_project(owner, ws, "shop").await;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let outsider = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await;
+        app.add_member(owner, r.id_at("/id"), "stranger@example.com", "owner").await.auth
+    };
+    let builder = app.ready_node(&c.fleet, owner, "builder", "builder-1").await;
+    let builds = || oxarium_backend::compute::builds::run(&app.state);
+    let now = time::OffsetDateTime::now_utc();
+    let at = |seconds_ago: i64| stamp(now - time::Duration::seconds(seconds_ago));
+
+    // A build that runs on the builder node.
+    let sha = "c0".repeat(32);
+    let created = app
+        .post(
+            &format!("/v1/environments/{prod}/deployments"),
+            &developer,
+            json!({ "source": { "type": "upload", "sha256": sha, "size_bytes": 1000 } }),
+        )
+        .await;
+    created.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&created.body, "/id");
+    let source_key = s3_key(created.body["upload"]["url"].as_str().unwrap());
+    s3.bodies.lock().unwrap().insert(source_key.clone(), vec![7u8; 1000]);
+    s3.put(&source_key);
+    app.post_empty(&format!("/v1/deployments/{id}/start"), &developer).await.assert(StatusCode::OK, "");
+    builds().await;
+    c.settle().await;
+    assert_eq!(c.deployment(id).await["status"], "building");
+    let desired = builder.desired(0, 0).await.body;
+    let build = instances(&desired).into_iter().find(|i| i["kind"] == "build").expect("a build instance");
+    let instance = uuid_at(&build, "/id");
+
+    async fn ask_at(
+        node: &SimAgent,
+        instance_id: Uuid,
+        span: (String, String),
+        bytes: usize,
+    ) -> common::agent::AgentResp {
+        let body = json!({
+            "instance_id": instance_id, "first_ts": span.0, "last_ts": span.1, "lines": 2, "bytes": bytes,
+            "dropped_lines": 0
+        });
+        node.call("POST", "/agent/v1/logs/chunks", Some(&body)).await
+    }
+    let ask = |node, instance_id, bytes| ask_at(node, instance_id, (at(50), at(20)), bytes);
+    let store = |asked: &common::agent::AgentResp, packed: Vec<u8>| {
+        let key = s3_key(asked.body["upload_url"].as_str().unwrap());
+        s3.bodies.lock().unwrap().insert(key.clone(), packed);
+        s3.put(&key);
+        key
+    };
+    // What the builder reports: its build instance (while it has one) and
+    // the chunks it uploaded.
+    let report = |instances: Value, chunks: Value| {
+        let builder = &builder;
+        async move {
+            let desired = builder.desired(0, 0).await.body;
+            let mut body =
+                common::agent::SimAgent::report_body(desired["generation"].as_i64().unwrap(), instances, json!([]));
+            body["log_chunks"] = chunks;
+            builder.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+        }
+    };
+    let logs_of = format!("/v1/deployments/{id}/logs");
+    let texts = |r: &common::Resp| -> Vec<String> {
+        r.body["data"].as_array().unwrap().iter().map(|l| l["line"].as_str().unwrap().to_owned()).collect()
+    };
+
+    // Only the node the build is placed on gets an upload URL for it.
+    for other in [&c.node, &c.edge] {
+        ask(other, instance, 100).await.assert(404, "not_found");
+    }
+    let first = log_chunk(&[(&at(50), "stdout", "#1 resolve image config"), (&at(40), "stderr", "#2 pnpm install")]);
+    let asked = ask(&builder, instance, first.len()).await;
+    asked.assert(200, "");
+    let first_key = store(&asked, first);
+    assert!(first_key.starts_with(&format!("logs/{prod}/_/")), "{first_key}");
+    let first_chunk = asked.body["chunk_id"].clone();
+    // Not confirmed yet: nothing is read.
+    assert!(texts(&app.get(&logs_of, &developer).await).is_empty());
+    let running = json!([{ "id": build["id"], "generation": build["generation"], "state": "running", "restarts": 0,
+        "build": { "phase": "building", "current_service": "web", "services": [], "failure": null } }]);
+    // Another node cannot confirm the chunk.
+    let mut foreign = common::agent::SimAgent::report_body(0, json!([]), json!([]));
+    foreign["log_chunks"] = json!([first_chunk]);
+    c.node.call("POST", "/agent/v1/report", Some(&foreign)).await.assert(200, "");
+    assert!(texts(&app.get(&logs_of, &developer).await).is_empty());
+    report(running, json!([first_chunk])).await;
+
+    // The deployment's output has the build's lines, attributed to it.
+    let page = app.get(&logs_of, &developer).await;
+    page.assert(StatusCode::OK, "");
+    assert_eq!(texts(&page), ["#1 resolve image config", "#2 pnpm install"]);
+    for line in page.body["data"].as_array().unwrap() {
+        assert_eq!(line["stream"], "build", "{line}");
+        assert_eq!(line["deployment_id"], json!(id));
+        assert_eq!(line["instance_id"], json!(instance));
+        assert_eq!(line["service_id"], Value::Null);
+    }
+    // Readers need access to the deployment's project.
+    app.get(&logs_of, &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.get(&logs_of, &outsider).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&logs_of, &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "");
+    // Build output is no runtime output of the environment.
+    assert!(texts(&app.get(&format!("/v1/environments/{prod}/logs"), &developer).await).is_empty());
+    let (source, environment, deployment): (String, Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT source, environment_id, deployment_id FROM log_chunks WHERE instance_id = $1")
+            .bind(instance)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!((source.as_str(), environment, deployment), ("build", prod, Some(id)));
+
+    // The build fails and its instance goes away; what was stored stays, and
+    // the builder's last chunk is still taken (from that node only).
+    report(
+        json!([{ "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0,
+            "build": { "phase": "building", "services": [], "failure": "build_failed",
+                       "failure_detail": "pnpm install exited with 1" } }]),
+        json!([]),
+    )
+    .await;
+    builds().await;
+    assert_eq!(c.deployment(id).await["status"], "failed");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM instances WHERE id = $1")
+        .bind(instance)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the build instance is gone");
+    assert_eq!(texts(&app.get(&logs_of, &developer).await), ["#1 resolve image config", "#2 pnpm install"]);
+    ask(&c.node, instance, 100).await.assert(404, "not_found");
+    let last = log_chunk(&[(&at(30), "stderr", "ERR_PNPM_OUTDATED_LOCKFILE"), (&at(20), "system", "exited with 1")]);
+    let asked = ask(&builder, instance, last.len()).await;
+    asked.assert(200, "");
+    store(&asked, last);
+    report(json!([]), json!([asked.body["chunk_id"]])).await;
+    let page = app.get(&logs_of, &developer).await;
+    assert_eq!(
+        texts(&page),
+        ["#1 resolve image config", "#2 pnpm install", "ERR_PNPM_OUTDATED_LOCKFILE", "exited with 1"]
+    );
+    assert!(page.body["data"].as_array().unwrap().iter().all(|l| l["stream"] == "build"), "{}", page.text);
+
+    // System workloads stay outside: the router's output is not taken.
+    let (router,): (Uuid,) = sqlx::query_as("SELECT id FROM instances WHERE workload_id IS NOT NULL LIMIT 1")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    ask(&c.edge, router, 100).await.assert(404, "not_found");
+}
+
 /// Builds: an uploaded source is built by a simulated builder on a
 /// `builder` node, its images are released; failures, the token rate limit
 /// and cancellation; no secret is stored with the build instance.

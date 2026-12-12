@@ -852,6 +852,14 @@ the control plane keeps one index row per chunk (`log_chunks`).
   confirms uploads; only confirmed chunks are read. `POST /agent/v1/logs/tail` takes NDJSON
   lines for live subscribers; the desired state lists `log_tails` while somebody follows an
   environment.
+- **Whose chunks:** app instances (stored with their environment, service and deployment) and
+  `build` instances. A build instance has no environment of its own: its row in `builds`
+  names the deployment, and its chunks are stored as `source = build` under
+  `logs/<environment>/_/`, with the stream `build` when read. `removed_instances` remembers
+  both kinds for a day (migration `0014`), so the last chunks of a build that ended are still
+  taken. The instance must be placed on the asking node; for every other instance (system
+  workloads such as the routers, databases) the answer is `404`. Build instances are not in
+  `log_tails`: build output is read from the deployment's logs, not followed live.
 - **Search:** `GET /v1/environments/{id}/logs` (`service_id`, `deployment_id`, `instance_id`,
   `stream`, `since` default 1 h ago, `until`, `q`, `direction`, `limit` ≤ 1000, `cursor`).
   Chunks of the range are read in order, decompressed and filtered; a request stops after

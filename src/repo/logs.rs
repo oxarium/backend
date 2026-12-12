@@ -24,12 +24,18 @@ impl Owner {
     }
 }
 
-/// The owner of an app instance on `node_id`, also for a day after the
-/// instance was removed.
+/// The owner of an app or `build` instance on `node_id`, also for a day
+/// after the instance was removed. A build instance carries no environment
+/// of its own: its build names the deployment its output belongs to.
+/// Anything else on the node (system workloads, databases) has no owner.
 pub async fn owner(db: impl PgExecutor<'_>, node_id: Uuid, instance_id: Uuid) -> Result<Option<Owner>, sqlx::Error> {
     sqlx::query_as(
         "SELECT environment_id, service_id, deployment_id, kind, one_off FROM instances \
          WHERE id = $1 AND node_id = $2 AND environment_id IS NOT NULL \
+         UNION ALL \
+         SELECT b.environment_id, NULL::uuid, b.deployment_id, i.kind, false \
+         FROM instances i JOIN builds b ON b.instance_id = i.id \
+         WHERE i.id = $1 AND i.node_id = $2 AND i.kind = 'build' \
          UNION ALL \
          SELECT environment_id, service_id, deployment_id, kind, one_off FROM removed_instances \
          WHERE id = $1 AND node_id = $2 LIMIT 1",
