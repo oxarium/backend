@@ -1,0 +1,2035 @@
+//! Compute and deploy (iteration 4, slice 1): deployments of pre-built
+//! images released onto a simulated compute node and routed by a simulated
+//! HTTP router (`common::http_router`), with rollback, promote, cancel,
+//! approvals, tier limits, cron runs, permissions and the project summary.
+//!
+//! The controller does not run on its own here: tests call
+//! `scheduler::run_pass` (system workloads) and
+//! `compute::controller::run_pass` (deployments), and the simulated node
+//! reports what it "runs".
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use common::agent::SimAgent;
+use common::http_router::{HttpRouterSim, Routes};
+use common::{Auth, Fleet, Resp, TestApp, User};
+use http::StatusCode;
+use oxarium_backend::compute::controller;
+use oxarium_backend::fleet::scheduler;
+use serde_json::{Value, json};
+use tracing_subscriber::fmt::MakeWriter;
+use uuid::Uuid;
+
+const APPS_DOMAIN: &str = "apps.example.test";
+const ROUTER_IMAGE: &str = "registry.example/oxarium-http-router:0.4.0";
+
+/// All log output of this test binary, at TRACE level.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn logs() -> &'static Captured {
+    static LOGS: OnceLock<Captured> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(captured.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        captured
+    })
+}
+
+/// `registry.example/acme/<name>@sha256:<n repeated>`.
+fn image(name: &str, n: u8) -> String {
+    format!("registry.example/acme/{name}@sha256:{}", format!("{n:02x}").repeat(32))
+}
+
+fn uuid_at(value: &Value, pointer: &str) -> Uuid {
+    value.pointer(pointer).and_then(Value::as_str).unwrap_or_else(|| panic!("no {pointer} in {value}")).parse().unwrap()
+}
+
+fn instances(desired: &Value) -> Vec<Value> {
+    desired["instances"].as_array().cloned().unwrap_or_default()
+}
+
+/// App instances of `desired` that belong to the service called `name`.
+fn of_service(desired: &Value, name: &str) -> Vec<Value> {
+    instances(desired).into_iter().filter(|i| i["spec"]["env"]["OXARIUM_SERVICE"] == name).collect()
+}
+
+const WEB_API_JOBS: &str = r#"
+[services.web]
+kind = "web"
+port = 3000
+health = { path = "/healthz" }
+
+[services.api]
+kind = "api"
+public = false
+
+[services.jobs]
+kind = "worker"
+start = "node worker.js"
+"#;
+
+const WEB_ONLY: &str = "[services.web]\nkind = \"web\"\n";
+
+struct Cluster {
+    app: TestApp,
+    fleet: Fleet,
+    owner: User,
+    edge: SimAgent,
+    node: SimAgent,
+    router: HttpRouterSim,
+    /// Overlay address of the edge node (where instances reach the router).
+    router_overlay: String,
+    /// What the simulated node says about an instance instead of
+    /// "running and healthy": instance id -> (state, healthy, message).
+    faults: Mutex<HashMap<String, (String, Option<bool>, String)>>,
+}
+
+impl Cluster {
+    async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(customize: impl FnOnce(&mut HashMap<String, String>)) -> Self {
+        Self::build(customize, 4000).await
+    }
+
+    /// `node_cpu`: CPU capacity of the compute node (CPU is never overcommitted).
+    async fn build(customize: impl FnOnce(&mut HashMap<String, String>), node_cpu: i64) -> Self {
+        let app = TestApp::spawn_with(|env| {
+            env.insert("APPS_DOMAIN".to_owned(), APPS_DOMAIN.to_owned());
+            env.insert("HTTP_ROUTER_IMAGE".to_owned(), ROUTER_IMAGE.to_owned());
+            customize(env);
+        })
+        .await;
+        let owner = app.setup_owner().await;
+        let fleet = app.start_fleet().await;
+        oxarium_backend::compute::startup(&app.state).await.unwrap();
+        // With managed databases configured the edge node runs a DB router too.
+        oxarium_backend::db::ensure_router_workload(&app.state).await.unwrap();
+
+        let edge = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
+        let token = app.join_token(&owner.auth, "compute").await.body["token"].as_str().unwrap().to_owned();
+        let mut node = app.agent(&fleet);
+        let mut body = node.join_body(&token, "compute-1");
+        body["capacity"]["cpu_millis"] = json!(node_cpu);
+        node.join_with(&body).await.assert(201, "");
+        node.report(0, json!([]), json!([])).await.assert(200, "");
+        schedule(&app).await;
+        let desired = edge.desired(0, 0).await.body;
+        let routers: Vec<&Value> = desired["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["spec"]["identity"] == "http-router")
+            .collect();
+        assert_eq!(routers.len(), 1, "{desired}");
+        let spec = &routers[0]["spec"];
+        assert_eq!(spec["image"], ROUTER_IMAGE);
+        assert_eq!(spec["network"], "host");
+        assert!(spec["env"].as_object().unwrap().is_empty(), "the router is configured by its snapshot: {spec}");
+        let ports: Vec<(i64, &str)> = spec["host_ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["port"].as_i64().unwrap(), p["interface"].as_str().unwrap()))
+            .collect();
+        assert!(ports.contains(&(443, "advertise")) && ports.contains(&(80, "advertise")), "{spec}");
+        assert!(ports.contains(&(80, "overlay")), "{spec}");
+        edge.report_running(&desired).await.assert(200, "");
+        let router = HttpRouterSim::start(&edge, uuid_at(routers[0], "/id")).await;
+        let router_overlay = edge.join["overlay_address"].as_str().expect("overlay address").to_owned();
+
+        let cluster =
+            Self { app, fleet, owner, edge, node, router, router_overlay, faults: Mutex::new(HashMap::new()) };
+        cluster.settle().await;
+        cluster
+    }
+
+    /// Controller passes until nothing is due right now.
+    async fn settle(&self) {
+        for _ in 0..20 {
+            if !controller::run_pass(&self.app.state).await.unwrap().more {
+                return;
+            }
+        }
+        panic!("the deployment controller never settles");
+    }
+
+    async fn desired(&self, node: &SimAgent) -> Value {
+        let r = node.desired(0, 0).await;
+        r.assert(200, "");
+        r.body
+    }
+
+    /// The node reports every app instance it was asked to run: running and
+    /// healthy (or what `faults` says), stopped when asked to stop.
+    async fn run(&self, node: &SimAgent) -> Value {
+        let desired = self.desired(node).await;
+        let faults = self.faults.lock().unwrap().clone();
+        let reports: Vec<Value> = instances(&desired)
+            .iter()
+            .map(|inst| {
+                let id = inst["id"].as_str().unwrap();
+                let stopped = inst["desired_state"] == "stopped";
+                let cron = inst["spec"]["service"]["kind"] == "cron";
+                let (state, healthy, message) = match faults.get(id) {
+                    Some((state, healthy, message)) => (state.clone(), *healthy, Some(message.clone())),
+                    None if stopped || cron => ("stopped".to_owned(), None, None),
+                    None => ("running".to_owned(), Some(true), None),
+                };
+                json!({
+                    "id": id, "generation": inst["generation"], "state": state, "restarts": 0,
+                    "healthy": healthy, "message": message, "started_at": "2026-01-01T00:00:00Z",
+                    "address": address_of(id),
+                    "app": { "connections": 0, "memory_bytes": 64 << 20, "cpu_millis": 5 },
+                })
+            })
+            .collect();
+        node.report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([])).await.assert(200, "");
+        desired
+    }
+
+    fn fail_instance(&self, id: &Value, message: &str) {
+        self.faults
+            .lock()
+            .unwrap()
+            .insert(id.as_str().unwrap().to_owned(), ("failed".to_owned(), Some(false), message.to_owned()));
+    }
+
+    async fn deploy(&self, auth: &Auth, environment_id: Uuid, images: Value, config: Option<&str>) -> Resp {
+        let mut source = json!({ "type": "images", "images": images });
+        if let Some(config) = config {
+            source["config"] = json!(config);
+        }
+        self.app
+            .post(&format!("/v1/environments/{environment_id}/deployments"), auth, json!({ "source": source }))
+            .await
+    }
+
+    async fn deployment(&self, id: Uuid) -> Value {
+        let r = self.app.get(&format!("/v1/deployments/{id}"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    }
+
+    /// Drives a deployment to its end: the controller acts, the node runs
+    /// what it is asked to, until the status no longer moves.
+    async fn finish(&self, id: Uuid) -> Value {
+        for _ in 0..12 {
+            self.settle().await;
+            let d = self.deployment(id).await;
+            if matches!(d["status"].as_str().unwrap(), "ready" | "failed" | "canceled" | "superseded") {
+                return d;
+            }
+            if d["status"] == "awaiting_approval" {
+                return d;
+            }
+            self.run(&self.node).await;
+        }
+        panic!("deployment {id} never finished: {}", self.deployment(id).await);
+    }
+
+    /// Deploys and expects `ready`.
+    async fn released(&self, environment_id: Uuid, images: Value, config: Option<&str>) -> Value {
+        let r = self.deploy(&self.owner.auth, environment_id, images, config).await;
+        r.assert(StatusCode::CREATED, "");
+        let d = self.finish(uuid_at(&r.body, "/id")).await;
+        assert_eq!(d["status"], "ready", "{d}");
+        d
+    }
+
+    /// Old instances past their drain: stop them, let the node confirm.
+    async fn drain_out(&self) {
+        sqlx::query(
+            "UPDATE instances SET draining_since = draining_since - interval '1 hour' WHERE draining_since IS NOT NULL",
+        )
+        .execute(&self.app.owner_db)
+        .await
+        .unwrap();
+        let envs: Vec<Uuid> =
+            sqlx::query_scalar("SELECT DISTINCT environment_id FROM instances WHERE draining_since IS NOT NULL")
+                .fetch_all(&self.app.owner_db)
+                .await
+                .unwrap();
+        oxarium_backend::compute::attention(&self.app.state, &envs).await;
+        self.settle().await;
+    }
+
+    async fn runtimes(&self, environment_id: Uuid) -> Vec<Value> {
+        let r = self.app.get(&format!("/v1/environments/{environment_id}/services"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"].as_array().unwrap().clone()
+    }
+
+    async fn runtime(&self, environment_id: Uuid, name: &str) -> Value {
+        self.runtimes(environment_id)
+            .await
+            .into_iter()
+            .find(|r| r["service_name"] == name)
+            .unwrap_or_else(|| panic!("no service {name}"))
+    }
+
+    async fn project_ref(&self, project_id: Uuid) -> String {
+        let r = self.app.get(&format!("/v1/projects/{project_id}"), &self.owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body["ref"].as_str().expect("project ref").to_owned()
+    }
+}
+
+/// A stable address per instance (what the agent would assign).
+fn address_of(instance_id: &str) -> String {
+    let n = Uuid::parse_str(instance_id).unwrap().as_u128();
+    format!("10.90.{}.{}", (n >> 8) & 0xff, n & 0xff)
+}
+
+async fn schedule(app: &TestApp) {
+    for _ in 0..100 {
+        if !scheduler::run_pass(&app.state, true).await.unwrap().skipped {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("scheduler lock never free");
+}
+
+// ---------------------------------------------------------------------------
+
+/// Deploy pre-built images, release them rank by rank, route them, replace
+/// them make-before-break, survive a bad deployment, roll back. And no
+/// secret in any answer, audit row or log line on the way.
+#[tokio::test]
+async fn deploy_release_route_and_roll_back() {
+    let logs = logs();
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let project_ref = c.project_ref(project).await;
+    let secret = "s3cr3t-value-9d41c7f2";
+    app.put(&format!("/v1/environments/{prod}/variables/API_KEY"), owner, json!({ "value": secret }))
+        .await
+        .assert(StatusCode::OK, "");
+    let mut answers: Vec<String> = Vec::new();
+
+    // Nothing to roll back to yet.
+    app.post_empty(&format!("/v1/environments/{prod}/rollback"), owner)
+        .await
+        .assert(StatusCode::CONFLICT, "no_rollback_target");
+
+    // --- deployment 1 -------------------------------------------------------
+    let images = json!({ "web": image("web", 1), "api": image("api", 1), "jobs": image("jobs", 1) });
+    let created = c.deploy(owner, prod, images, Some(WEB_API_JOBS)).await;
+    created.assert(StatusCode::CREATED, "");
+    answers.push(created.text.clone());
+    let d1 = uuid_at(&created.body, "/id");
+    assert_eq!(created.body["status"], "queued");
+    assert_eq!(created.body["number"], 1);
+    assert_eq!(created.body["source"]["type"], "images");
+    assert_eq!(created.body["trigger"], "api");
+    assert_eq!(created.body["migrations"], Value::Null);
+    assert_eq!(created.body["builds"].as_array().unwrap().len(), 3);
+    assert!(created.body["upload"].is_null());
+
+    // The services were created from the file.
+    let services = app.get(&format!("/v1/projects/{project}/services"), owner).await;
+    services.assert(StatusCode::OK, "");
+    let names: Vec<&str> =
+        services.body["data"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["api", "jobs", "web"]);
+    let web_service = services.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "web").unwrap().clone();
+    assert_eq!(web_service["config"]["port"], 3000);
+    assert_eq!(web_service["config_keys_from_file"], json!(["health", "port"]));
+
+    // Rank 1: the worker, alone.
+    c.settle().await;
+    assert_eq!(c.deployment(d1).await["status"], "releasing");
+    let desired = c.desired(&c.node).await;
+    assert_eq!(instances(&desired).len(), 1, "{desired}");
+    let jobs = &of_service(&desired, "jobs")[0];
+    assert_eq!(jobs["kind"], "container");
+    assert_eq!(jobs["desired_state"], "running");
+    let spec = &jobs["spec"];
+    assert_eq!(spec["image"], image("jobs", 1));
+    assert_eq!(spec["sandbox"], "gvisor");
+    assert_eq!(spec["command"], json!(["/bin/sh", "-c", "node worker.js"]));
+    assert_eq!(spec["restart"], "always");
+    assert_eq!(spec["resources"], json!({ "cpu_millis": 250, "memory_bytes": 256 << 20 }));
+    assert_eq!(spec["ports"], json!([]));
+    assert_eq!(spec["health"], Value::Null);
+    assert_eq!(spec["sleep_after_s"], Value::Null, "workers never sleep");
+    assert_eq!(spec["schedule"], Value::Null);
+    assert_eq!(spec["service"]["kind"], "worker");
+    assert_eq!(spec["service"]["environment_id"], prod.to_string());
+    assert_eq!(spec["service"]["deployment_id"], d1.to_string());
+    assert_eq!(spec["env"]["OXARIUM_ENVIRONMENT"], "production");
+    assert_eq!(spec["env"]["OXARIUM_ENVIRONMENT_KIND"], "production");
+    assert_eq!(spec["env"]["OXARIUM_PROJECT_ID"], project.to_string());
+    assert_eq!(spec["env"]["OXARIUM_DEPLOYMENT_ID"], d1.to_string());
+    // The environment's variables travel as secret_env, never as env.
+    assert_eq!(spec["secret_env"], json!({ "API_KEY": secret }));
+    assert!(!spec["env"].to_string().contains(secret));
+    // One isolation group per environment; only the routers may talk to it.
+    assert_eq!(spec["isolation"]["group"], prod.to_string());
+    assert_eq!(spec["isolation"]["ingress_from"], json!([format!("{}/32", c.router_overlay)]));
+    assert_eq!(spec["isolation"]["egress_routers"], json!([c.router_overlay]));
+    assert_eq!(spec["hosts"], json!({ "api.internal": c.router_overlay, "web.internal": c.router_overlay }));
+
+    // Rank 2 (api) only starts once rank 1 is healthy, rank 3 (web) after it.
+    c.settle().await;
+    assert_eq!(instances(&c.desired(&c.node).await).len(), 1, "the api waits for the worker");
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    assert_eq!(instances(&desired).len(), 2, "{desired}");
+    let api = &of_service(&desired, "api")[0]["spec"];
+    assert_eq!(api["ports"], json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]));
+    assert_eq!(api["health"]["http_path"], Value::Null, "no path: a TCP accept on the port");
+    assert_eq!(api["sleep_after_s"], 300, "free services sleep after 5 minutes");
+    assert_eq!(api["env"]["PORT"], "8080");
+    assert!(api.get("command").is_none(), "no start command: the image's own");
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    assert_eq!(instances(&desired).len(), 3, "{desired}");
+    let web1 = of_service(&desired, "web")[0].clone();
+    let host = format!("web-{project_ref}.{APPS_DOMAIN}");
+    assert_eq!(web1["spec"]["env"]["OXARIUM_URL"], format!("https://{host}"));
+    assert_eq!(web1["spec"]["env"]["PORT"], "3000");
+    assert_eq!(
+        web1["spec"]["health"],
+        json!({ "http_path": "/healthz", "port": 3000, "interval_s": 10, "timeout_s": 2, "failure_threshold": 3,
+                "start_timeout_s": 60 })
+    );
+
+    // Not routed before the switch: the web instance is healthy on the node
+    // but the deployment has not been switched to.
+    c.run(&c.node).await;
+    let before = c.router.snapshot().await;
+    assert!(before.service_for(&host).is_none_or(|s| Routes::upstreams(s).is_empty()), "{before:?}");
+    assert_eq!(c.runtime(prod, "web").await["status"], "not_deployed");
+
+    c.settle().await;
+    let d = c.deployment(d1).await;
+    answers.push(d.to_string());
+    assert_eq!(d["status"], "ready", "{d}");
+    assert!(d["finished_at"].is_string() && d["started_at"].is_string());
+
+    // The routes: host -> service -> upstream.
+    let routes = c.router.snapshot().await;
+    answers.push(routes.0.to_string());
+    assert!(routes.generation() > before.generation());
+    assert_eq!(routes.0["apps_domain"], APPS_DOMAIN);
+    let entry = routes.host(&host).unwrap_or_else(|| panic!("no host {host}: {routes:?}"));
+    assert_eq!(entry["certificate_id"], Value::Null, "no operator certificate configured");
+    let service = routes.service_for(&host).unwrap();
+    assert_eq!(service["name"], "web");
+    assert_eq!(service["environment_id"], prod.to_string());
+    assert_eq!(service["status"], "active");
+    assert_eq!(service["port"], 3000);
+    assert_eq!(
+        service["limits"],
+        json!({ "max_requests": 200, "max_body_bytes": 100 * 1024 * 1024, "response_head_timeout_s": 60 })
+    );
+    let upstream = &service["upstreams"][0];
+    assert_eq!(upstream["instance_id"], web1["id"]);
+    assert_eq!(upstream["node_id"], c.node.node_id.unwrap().to_string());
+    assert_eq!(upstream["address"], address_of(web1["id"].as_str().unwrap()));
+    assert_eq!(upstream["port"], 3000);
+    assert_eq!(upstream["state"], "running");
+    assert!(
+        upstream["wake_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/node/v1/instances/{}/wake", web1["id"].as_str().unwrap()))
+    );
+    // The private api has no hostname, only its internal name.
+    assert!(routes.host(&format!("api-{project_ref}.{APPS_DOMAIN}")).is_none());
+    let api_route = routes.internal(prod, "api").expect("api.internal");
+    assert_eq!(Routes::upstreams(api_route).len(), 1);
+    // Workers are not routed at all.
+    assert!(routes.internal(prod, "jobs").is_none());
+    // Only this environment's instances may use its internal names.
+    let mut sources = routes.sources(prod);
+    sources.sort();
+    let mut expected: Vec<String> = instances(&desired).iter().map(|i| address_of(i["id"].as_str().unwrap())).collect();
+    expected.sort();
+    assert_eq!(sources, expected);
+
+    // What the API says about the running services.
+    let listed = app.get(&format!("/v1/environments/{prod}/services"), owner).await;
+    answers.push(listed.text.clone());
+    let web = c.runtime(prod, "web").await;
+    assert_eq!(web["status"], "running", "{web}");
+    assert_eq!(web["url"], format!("https://{host}"));
+    assert_eq!(web["internal_host"], "web.internal");
+    assert_eq!(web["deployment_id"], d1.to_string());
+    assert_eq!(web["image"], image("web", 1));
+    assert_eq!(web["tier"], "free");
+    assert_eq!(web["replicas"], 1);
+    assert_eq!(web["public"], true);
+    assert_eq!(web["config_stale"], false);
+    assert_eq!(web["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(web["instances"][0]["state"], "running");
+    assert!(web["instances"][0].get("node_id").is_none() && web["instances"][0].get("address").is_none());
+    let api = c.runtime(prod, "api").await;
+    assert_eq!((&api["url"], &api["public"]), (&Value::Null, &json!(false)));
+    assert_eq!(api["internal_host"], "api.internal");
+    let jobs = c.runtime(prod, "jobs").await;
+    assert_eq!(
+        (&jobs["status"], &jobs["url"], &jobs["internal_host"]),
+        (&json!("running"), &Value::Null, &Value::Null)
+    );
+
+    // The router's counters reach the service.
+    let report = c
+        .router
+        .report(json!([{ "id": service["id"], "requests": 12, "status_2xx": 11, "status_5xx": 1,
+        "bytes_in": 100, "bytes_out": 9000, "latency_p50_ms": 4, "latency_p95_ms": 20 }]))
+        .await;
+    report.assert(204, "");
+    assert!(c.runtime(prod, "web").await["last_request_at"].is_string());
+
+    // A variable changed after the release: the services run with stale values.
+    app.put(&format!("/v1/environments/{prod}/variables/FEATURE"), owner, json!({ "value": "on" }))
+        .await
+        .assert(StatusCode::OK, "");
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], true);
+
+    // --- deployment 2: make before break ------------------------------------
+    let images = json!({ "web": image("web", 2), "api": image("api", 2), "jobs": image("jobs", 2) });
+    let created = c.deploy(owner, prod, images, Some(WEB_API_JOBS)).await;
+    created.assert(StatusCode::CREATED, "");
+    let d2 = uuid_at(&created.body, "/id");
+    assert_eq!(created.body["number"], 2);
+    c.settle().await;
+    // The new worker runs next to the old one; the old web keeps serving.
+    let desired = c.desired(&c.node).await;
+    assert_eq!(of_service(&desired, "jobs").len(), 2, "{desired}");
+    let serving = c.router.snapshot().await;
+    assert_eq!(
+        Routes::upstreams(serving.service_for(&host).unwrap()),
+        [(web1["id"].as_str().unwrap().to_owned(), "running".to_owned())]
+    );
+    c.run(&c.node).await;
+    c.settle().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let webs = of_service(&desired, "web");
+    assert_eq!(webs.len(), 2, "old and new web side by side: {desired}");
+    let web2 = webs.iter().find(|i| i["id"] != web1["id"]).unwrap().clone();
+    assert_eq!(web2["spec"]["image"], image("web", 2));
+    assert_eq!(web2["spec"]["secret_env"], json!({ "API_KEY": secret, "FEATURE": "on" }));
+    assert_eq!(web1["spec"]["secret_env"], json!({ "API_KEY": secret }), "a release keeps the values it took");
+    let d = c.finish(d2).await;
+    assert_eq!(d["status"], "ready", "{d}");
+
+    // After the switch: the new instance takes the requests, the old one drains.
+    let routes = c.router.snapshot().await;
+    let mut expected = vec![
+        (web1["id"].as_str().unwrap().to_owned(), "draining".to_owned()),
+        (web2["id"].as_str().unwrap().to_owned(), "running".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(Routes::upstreams(routes.service_for(&host).unwrap()), expected);
+    // The old worker has no requests in flight: it is asked to stop at once.
+    let desired = c.desired(&c.node).await;
+    let old_job = of_service(&desired, "jobs").into_iter().find(|i| i["spec"]["image"] == image("jobs", 1));
+    assert!(old_job.is_none_or(|i| i["desired_state"] == "stopped"), "{desired}");
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["deployment_id"], &web["image"]), (&json!(d2.to_string()), &json!(image("web", 2))));
+    assert_eq!(web["config_stale"], false);
+    // Both are listed while the old one drains, each with its deployment.
+    let listed: Vec<&str> =
+        web["instances"].as_array().unwrap().iter().map(|i| i["deployment_id"].as_str().unwrap()).collect();
+    assert_eq!(listed.len(), 2, "{web}");
+    assert!(listed.contains(&d1.to_string().as_str()) && listed.contains(&d2.to_string().as_str()), "{web}");
+
+    // 30 s later the old instances are stopped and then gone.
+    c.drain_out().await;
+    let routes = c.router.snapshot().await;
+    assert_eq!(
+        Routes::upstreams(routes.service_for(&host).unwrap()),
+        [(web2["id"].as_str().unwrap().to_owned(), "running".to_owned())]
+    );
+    let desired = c.desired(&c.node).await;
+    let old: Vec<&Value> = desired["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["spec"]["service"]["deployment_id"] == d1.to_string())
+        .collect();
+    assert!(old.iter().all(|i| i["desired_state"] == "stopped"), "{desired}");
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    assert_eq!(instances(&desired).len(), 3, "the old set is gone: {desired}");
+    assert!(instances(&desired).iter().all(|i| i["spec"]["service"]["deployment_id"] == d2.to_string()));
+
+    // --- deployment 3 never becomes healthy ----------------------------------
+    let images = json!({ "web": image("web", 3), "api": image("api", 3), "jobs": image("jobs", 3) });
+    let created = c.deploy(owner, prod, images, Some(WEB_API_JOBS)).await;
+    created.assert(StatusCode::CREATED, "");
+    let d3 = uuid_at(&created.body, "/id");
+    for _ in 0..2 {
+        c.settle().await;
+        c.run(&c.node).await;
+    }
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let web3 =
+        of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 3)).expect("new web");
+    c.fail_instance(&web3["id"], "container exited with code 1");
+    let d = c.finish(d3).await;
+    assert_eq!(d["status"], "failed", "{d}");
+    assert_eq!(d["status_message"], "unhealthy");
+    assert!(d["status_detail"].as_str().unwrap().contains("web"), "{d}");
+    // Every instance of the failed deployment is removed, the previous one serves.
+    let desired = c.desired(&c.node).await;
+    assert_eq!(instances(&desired).len(), 3, "{desired}");
+    assert!(instances(&desired).iter().all(|i| i["spec"]["service"]["deployment_id"] == d2.to_string()));
+    let routes = c.router.snapshot().await;
+    assert_eq!(
+        Routes::upstreams(routes.service_for(&host).unwrap()),
+        [(web2["id"].as_str().unwrap().to_owned(), "running".to_owned())]
+    );
+    assert_eq!(routes.service_for(&host).unwrap()["status"], "active");
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["status"], &web["deployment_id"]), (&json!("running"), &json!(d2.to_string())));
+
+    // --- rollback -----------------------------------------------------------
+    let rolled = app.post_empty(&format!("/v1/environments/{prod}/rollback"), owner).await;
+    rolled.assert(StatusCode::CREATED, "");
+    answers.push(rolled.text.clone());
+    assert_eq!(rolled.body["source"], json!({ "type": "deployment", "deployment_id": d1, "kind": "rollback" }));
+    assert_eq!(rolled.body["number"], 4);
+    let d4 = uuid_at(&rolled.body, "/id");
+    let d = c.finish(d4).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert!(d["builds"].as_array().unwrap().iter().all(|b| b["reused"] == true), "{d}");
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["deployment_id"], &web["image"]), (&json!(d4.to_string()), &json!(image("web", 1))));
+    // A chosen target must be an earlier ready deployment of this environment.
+    app.post(&format!("/v1/environments/{prod}/rollback"), owner, json!({ "deployment_id": d3 }))
+        .await
+        .assert(StatusCode::CONFLICT, "no_rollback_target");
+    app.post(&format!("/v1/environments/{prod}/rollback"), owner, json!({ "deployment_id": Uuid::now_v7() }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // The history, newest first, paged and filtered.
+    let list = app.get(&format!("/v1/environments/{prod}/deployments?limit=3"), owner).await;
+    list.assert(StatusCode::OK, "");
+    answers.push(list.text.clone());
+    let numbers: Vec<i64> =
+        list.body["data"].as_array().unwrap().iter().map(|d| d["number"].as_i64().unwrap()).collect();
+    assert_eq!(numbers, [4, 3, 2]);
+    let cursor = list.body["next_cursor"].as_str().expect("a second page");
+    let rest = app.get(&format!("/v1/environments/{prod}/deployments?limit=3&cursor={cursor}"), owner).await;
+    assert_eq!(rest.body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(rest.body["next_cursor"], Value::Null);
+    let failed = app.get(&format!("/v1/environments/{prod}/deployments?status=failed"), owner).await;
+    assert_eq!(failed.body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(failed.body["data"][0]["id"], d3.to_string());
+    app.get(&format!("/v1/environments/{prod}/deployments?status=nope"), owner)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // The audit trail.
+    let audit = app.get(&format!("/v1/workspaces/{}/audit?limit=100", c.owner.workspace_id), owner).await;
+    audit.assert(StatusCode::OK, "");
+    answers.push(audit.text.clone());
+    let actions: Vec<&str> =
+        audit.body["data"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for expected in
+        ["service.created", "deployment.created", "deployment.ready", "deployment.failed", "deployment.rolled_back"]
+    {
+        assert!(actions.contains(&expected), "no {expected} in {actions:?}");
+    }
+
+    // The secret: in the node's desired state only.
+    for answer in &answers {
+        assert!(!answer.contains(secret), "secret in an API answer: {answer}");
+    }
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT metadata::text FROM audit_events").fetch_all(&app.owner_db).await.unwrap();
+    assert!(rows.iter().all(|m| !m.contains(secret)), "secret in the audit log");
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT spec::text FROM instances").fetch_all(&app.owner_db).await.unwrap();
+    assert!(stored.iter().all(|s| !s.contains(secret)), "secret stored in clear in an instance spec");
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(captured.contains("request completed"), "log capture is not working");
+    assert!(!captured.contains(secret), "secret in the logs");
+}
+
+/// Promote a ready deployment to production with the same images; cancel
+/// only until the release starts; a newer deployment supersedes the ones
+/// that still wait.
+#[tokio::test]
+async fn promote_cancel_and_supersede() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let project_ref = c.project_ref(project).await;
+
+    let a = c.released(staging, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let a_id = uuid_at(&a, "/id");
+    // Preview hostnames carry the environment's name.
+    let staging_host = format!("web-staging-{project_ref}.{APPS_DOMAIN}");
+    assert_eq!(c.runtime(staging, "web").await["url"], format!("https://{staging_host}"));
+    assert!(c.router.snapshot().await.service_for(&staging_host).is_some());
+
+    // Only a ready deployment can be promoted, and not into its own environment.
+    let b = c.deploy(owner, staging, json!({ "web": image("web", 2) }), None).await;
+    b.assert(StatusCode::CREATED, "");
+    let b_id = uuid_at(&b.body, "/id");
+    app.post_empty(&format!("/v1/deployments/{b_id}/promote"), owner)
+        .await
+        .assert(StatusCode::CONFLICT, "deployment_not_promotable");
+    app.post(&format!("/v1/deployments/{a_id}/promote"), owner, json!({ "environment_id": staging }))
+        .await
+        .assert(StatusCode::CONFLICT, "deployment_not_promotable");
+
+    // Cancel while it waits; a finished deployment cannot be canceled again.
+    let canceled = app.post_empty(&format!("/v1/deployments/{b_id}/cancel"), owner).await;
+    canceled.assert(StatusCode::OK, "");
+    assert_eq!(canceled.body["status"], "canceled");
+    app.post_empty(&format!("/v1/deployments/{b_id}/cancel"), owner).await.assert(StatusCode::CONFLICT, "conflict");
+    c.settle().await;
+    assert_eq!(c.deployment(b_id).await["status"], "canceled");
+    assert_eq!(c.runtime(staging, "web").await["image"], image("web", 1));
+
+    // Promote: a new deployment in production from the same images.
+    let promoted = app.post_empty(&format!("/v1/deployments/{a_id}/promote"), owner).await;
+    promoted.assert(StatusCode::CREATED, "");
+    assert_eq!(promoted.body["environment_id"], prod.to_string());
+    assert_eq!(promoted.body["source"], json!({ "type": "deployment", "deployment_id": a_id, "kind": "promote" }));
+    let p = c.finish(uuid_at(&promoted.body, "/id")).await;
+    assert_eq!(p["status"], "ready", "{p}");
+    let web = c.runtime(prod, "web").await;
+    assert_eq!(web["image"], image("web", 1));
+    let prod_host = format!("web-{project_ref}.{APPS_DOMAIN}");
+    assert_eq!(web["url"], format!("https://{prod_host}"));
+    let routes = c.router.snapshot().await;
+    let (in_prod, in_staging) = (routes.service_for(&prod_host).unwrap(), routes.service_for(&staging_host).unwrap());
+    assert_ne!(in_prod["id"], in_staging["id"], "one routed service per environment");
+    assert_eq!(Routes::upstreams(in_prod).len(), 1);
+    // Environments are isolated from each other: their sources differ.
+    let (prod_sources, staging_sources) = (routes.sources(prod), routes.sources(staging));
+    assert_eq!((prod_sources.len(), staging_sources.len()), (1, 1));
+    assert_ne!(prod_sources, staging_sources);
+
+    // A newer deployment supersedes one that still waits.
+    let first = c.deploy(owner, staging, json!({ "web": image("web", 3) }), None).await;
+    let second = c.deploy(owner, staging, json!({ "web": image("web", 4) }), None).await;
+    let (first, second) = (uuid_at(&first.body, "/id"), uuid_at(&second.body, "/id"));
+    assert_eq!(c.deployment(first).await["status"], "superseded");
+    // Once it releases it can no longer be canceled, and newer ones wait.
+    c.settle().await;
+    assert_eq!(c.deployment(second).await["status"], "releasing");
+    app.post_empty(&format!("/v1/deployments/{second}/cancel"), owner)
+        .await
+        .assert(StatusCode::CONFLICT, "deployment_in_progress");
+    let third = c.deploy(owner, staging, json!({ "web": image("web", 5) }), None).await;
+    let third = uuid_at(&third.body, "/id");
+    c.settle().await;
+    assert_eq!(c.deployment(third).await["status"], "queued", "one deployment at a time per environment");
+    let fourth = c.deploy(owner, staging, json!({ "web": image("web", 6) }), None).await;
+    let fourth = uuid_at(&fourth.body, "/id");
+    assert_eq!(c.deployment(third).await["status"], "superseded");
+    assert_eq!(c.deployment(second).await["status"], "releasing", "a release in progress is never superseded");
+    assert_eq!(c.finish(second).await["status"], "ready");
+    assert_eq!(c.finish(fourth).await["status"], "ready");
+    assert_eq!(c.runtime(staging, "web").await["image"], image("web", 6));
+    // Production was not touched by any of it.
+    assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
+}
+
+/// A token that deploys, promotes or changes a service on production is
+/// held for a human; rollback and restart never are.
+#[tokio::test]
+async fn tokens_on_production_wait_for_approval() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "Shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let (_, token) =
+        app.create_token(owner, ws, &["deployments:read", "deployments:write", "approvals:read"], None).await;
+
+    // On a preview environment a token deploys directly.
+    let r = c.deploy(&token, staging, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    r.assert(StatusCode::CREATED, "");
+    let staged = c.finish(uuid_at(&r.body, "/id")).await;
+    assert_eq!(staged["status"], "ready", "{staged}");
+    assert_eq!(staged["approval_id"], Value::Null);
+    assert_eq!(staged["created_by"]["type"], "token");
+
+    // On production the deployment waits before anything changes.
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 1) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let d1 = uuid_at(&r.body, "/id");
+    let d = c.finish(d1).await;
+    assert_eq!(d["status"], "awaiting_approval", "{d}");
+    let approval_id = uuid_at(&d, "/approval_id");
+    assert!(
+        instances(&c.desired(&c.node).await).iter().all(|i| i["spec"]["service"]["environment_id"] != prod.to_string())
+    );
+    let approval = app.get(&format!("/v1/approvals/{approval_id}"), &token).await;
+    approval.assert(StatusCode::OK, "");
+    assert_eq!(approval.body["action"], "deployment.release");
+    assert_eq!(approval.body["status"], "pending");
+    assert_eq!(approval.body["resource"]["deployment_id"], d1.to_string());
+    assert_eq!(approval.body["resource"]["environment_id"], prod.to_string());
+    // Tokens never approve.
+    let refused = app.post_empty(&format!("/v1/approvals/{approval_id}/approve"), &token).await;
+    assert!(refused.status == StatusCode::FORBIDDEN || refused.status == StatusCode::UNAUTHORIZED, "{}", refused.text);
+    c.settle().await;
+    assert_eq!(c.deployment(d1).await["status"], "awaiting_approval");
+
+    // Approved by a human: it continues.
+    app.post_empty(&format!("/v1/approvals/{approval_id}/approve"), owner).await.assert(StatusCode::OK, "");
+    let d = c.finish(d1).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
+
+    // Rejected: the deployment fails, production keeps serving.
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 2) }), None).await;
+    let d2 = uuid_at(&r.body, "/id");
+    let approval_id = uuid_at(&c.finish(d2).await, "/approval_id");
+    app.post(&format!("/v1/approvals/{approval_id}/reject"), owner, json!({ "note": "not on a Friday" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let d = c.finish(d2).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("approval_rejected")), "{d}");
+    assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
+
+    // Canceled while it waits: the approval is closed with it.
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 3) }), None).await;
+    let d3 = uuid_at(&r.body, "/id");
+    let approval_id = uuid_at(&c.finish(d3).await, "/approval_id");
+    app.post_empty(&format!("/v1/deployments/{d3}/cancel"), &token).await.assert(StatusCode::OK, "");
+    assert_ne!(app.get(&format!("/v1/approvals/{approval_id}"), owner).await.body["status"], "pending");
+    app.post_empty(&format!("/v1/approvals/{approval_id}/approve"), owner).await.assert(StatusCode::CONFLICT, "");
+
+    // Superseded while it waits: the same.
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 4) }), None).await;
+    let d4 = uuid_at(&r.body, "/id");
+    let approval_id = uuid_at(&c.finish(d4).await, "/approval_id");
+    let d5 = c.released(prod, json!({ "web": image("web", 5) }), None).await;
+    assert_eq!(c.deployment(d4).await["status"], "superseded");
+    assert_ne!(app.get(&format!("/v1/approvals/{approval_id}"), owner).await.body["status"], "pending");
+
+    // Expired while it waits: the deployment fails and says so.
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 6) }), None).await;
+    let d6 = uuid_at(&r.body, "/id");
+    let approval_id = uuid_at(&c.finish(d6).await, "/approval_id");
+    sqlx::query("UPDATE approvals SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(approval_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::compute::maintenance(&app.state).await;
+    let d = c.deployment(d6).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("approval_expired")), "{d}");
+    c.settle().await;
+    assert_eq!(c.runtime(prod, "web").await["image"], image("web", 5));
+
+    // Promote to production by a token: held too.
+    let r = app.post_empty(&format!("/v1/deployments/{}/promote", uuid_at(&staged, "/id")), &token).await;
+    r.assert(StatusCode::CREATED, "");
+    let promoted = c.finish(uuid_at(&r.body, "/id")).await;
+    assert_eq!(promoted["status"], "awaiting_approval", "{promoted}");
+    app.post_empty(&format!("/v1/deployments/{}/cancel", uuid_at(&promoted, "/id")), owner)
+        .await
+        .assert(StatusCode::OK, "");
+
+    // Rollback and restart by a token on production: no approval.
+    let r = app.post_empty(&format!("/v1/environments/{prod}/rollback"), &token).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["source"]["deployment_id"], d1.to_string());
+    let rolled = c.finish(uuid_at(&r.body, "/id")).await;
+    assert_eq!((&rolled["status"], &rolled["approval_id"]), (&json!("ready"), &Value::Null), "{rolled}");
+    assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
+    app.post_empty(&format!("/v1/environments/{prod}/restart"), &token).await.assert(StatusCode::NO_CONTENT, "");
+    // One at a time: a second restart while the first runs is refused.
+    app.post_empty(&format!("/v1/environments/{prod}/restart"), &token)
+        .await
+        .assert(StatusCode::CONFLICT, "deployment_in_progress");
+    let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
+    let restart = latest.body["data"][0].clone();
+    assert_eq!(restart["source"]["kind"], "restart");
+    assert_eq!(c.finish(uuid_at(&restart, "/id")).await["status"], "ready");
+    let _ = d5;
+
+    // A service change by a token on production is held (`service.update`) and
+    // applied when approved.
+    let web = c.runtime(prod, "web").await;
+    let service_id = uuid_at(&web, "/service_id");
+    let path = format!("/v1/environments/{prod}/services/{service_id}");
+    let held = app.patch(&path, &token, json!({ "sleep_after_s": 120 })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "service.update");
+    assert_eq!(held.body["resource"]["service_id"], service_id.to_string());
+    assert_eq!(c.runtime(prod, "web").await["sleep_after_s"], 300);
+    let approved = app.post_empty(&format!("/v1/approvals/{}/approve", uuid_at(&held.body, "/id")), owner).await;
+    approved.assert(StatusCode::OK, "");
+    assert_eq!(c.runtime(prod, "web").await["sleep_after_s"], 120);
+    // The same change on staging is applied at once.
+    let staging_path = format!("/v1/environments/{staging}/services/{service_id}");
+    let applied = app.patch(&staging_path, &token, json!({ "sleep_after_s": 60 })).await;
+    applied.assert(StatusCode::OK, "");
+    assert_eq!(applied.body["sleep_after_s"], 60);
+    // In-place: the running instance gets the new idle time, no restart.
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let staged_web: Vec<Value> = of_service(&desired, "web")
+        .into_iter()
+        .filter(|i| i["spec"]["service"]["environment_id"] == staging.to_string())
+        .collect();
+    assert_eq!(staged_web.len(), 1);
+    assert_eq!(staged_web[0]["spec"]["sleep_after_s"], 60);
+}
+
+/// When the new instances do not fit next to the old ones, or the service
+/// asks for it, the release recreates: the router holds the requests while
+/// the old set goes and the new one starts.
+#[tokio::test]
+async fn recreate_when_the_new_set_does_not_fit() {
+    // Room for one free instance (250 m), not for two.
+    let c = Cluster::build(|_| {}, 400).await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+
+    let d1 = c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    assert_eq!(d1["builds"][0]["strategy"], "rolling");
+
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let d2 = uuid_at(&r.body, "/id");
+    c.settle().await;
+    let d = c.deployment(d2).await;
+    assert_eq!(d["status"], "releasing", "{d}");
+    assert_eq!(d["builds"][0]["strategy"], "recreate");
+    // The old instance is gone, the new one is starting: requests are held.
+    let desired = c.desired(&c.node).await;
+    assert_eq!(instances(&desired).len(), 1, "{desired}");
+    assert_eq!(instances(&desired)[0]["spec"]["image"], image("web", 2));
+    let routes = c.router.snapshot().await;
+    let service = routes.service_for(&host).unwrap();
+    assert_eq!(service["status"], "releasing");
+    assert!(Routes::upstreams(service).is_empty());
+    assert_eq!(c.finish(d2).await["status"], "ready");
+    let routes = c.router.snapshot().await;
+    let service = routes.service_for(&host).unwrap();
+    assert_eq!(service["status"], "active");
+    assert_eq!(Routes::upstreams(service).len(), 1);
+
+    // A failed recreate leaves nothing serving, but the requests are no longer held.
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 3) }), None).await;
+    let d3 = uuid_at(&r.body, "/id");
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    c.fail_instance(&instances(&desired)[0]["id"], "failed to pull image: manifest unknown");
+    let d = c.finish(d3).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("image_pull_failed")), "{d}");
+    c.settle().await;
+    assert_eq!(c.router.snapshot().await.service_for(&host).unwrap()["status"], "active");
+    // The service converges back to the deployment it serves.
+    c.run(&c.node).await;
+    c.settle().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    let web = c.runtime(prod, "web").await;
+    assert_eq!(
+        (&web["status"], &web["image"]),
+        (&json!("running"), &json!(image("web", 2))),
+        "{web}\n{}",
+        c.desired(&c.node).await
+    );
+
+    // A second service does not fit at all: the deployment fails and says so.
+    let two = "[services.web]\nkind = \"web\"\n[services.api]\nkind = \"api\"\n";
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2), "api": image("api", 1) }), Some(two)).await;
+    let d = c.finish(uuid_at(&r.body, "/id")).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("insufficient_capacity")), "{d}");
+    assert_eq!(c.runtime(prod, "web").await["status"], "running");
+
+    // `deploy.strategy = "recreate"` asks for it even when there is room.
+    let roomy = Cluster::start().await;
+    let (app, owner) = (&roomy.app, &roomy.owner.auth);
+    let (_, prod) = app.create_project(owner, roomy.owner.workspace_id, "Shop").await;
+    let asks = "[services.web]\nkind = \"web\"\ndeploy = { strategy = \"recreate\" }\n";
+    roomy.released(prod, json!({ "web": image("web", 1) }), Some(asks)).await;
+    let d = roomy.released(prod, json!({ "web": image("web", 2) }), Some(asks)).await;
+    assert_eq!(d["builds"][0]["strategy"], "recreate");
+    assert_eq!(instances(&roomy.desired(&roomy.node).await).len(), 1);
+}
+
+/// What a tier allows, what an operator may change, and how resource
+/// changes reach the running instances.
+#[tokio::test]
+async fn tier_limits_and_operator_changes() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let web = c.runtime(prod, "web").await;
+    let service_id = uuid_at(&web, "/service_id");
+    let path = format!("/v1/environments/{prod}/services/{service_id}");
+    assert_eq!(app.get(&path, owner).await.body, web);
+
+    // Free: one replica, the free size, sleeps after at most 5 minutes.
+    let r = app
+        .patch(
+            &path,
+            owner,
+            json!({ "replicas": 2, "resources": { "cpu_millis": 500, "memory_bytes": 512 << 20 }, "sleep_after_s": null }),
+        )
+        .await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "tier_limit_exceeded");
+    assert_eq!(
+        r.body["errors"],
+        json!([
+            { "field": "replicas", "code": "tier_limit", "limit": 1 },
+            { "field": "resources.cpu_millis", "code": "tier_limit", "limit": 250 },
+            { "field": "resources.memory_bytes", "code": "tier_limit", "limit": 256 << 20 },
+            { "field": "sleep_after_s", "code": "tier_limit", "limit": 300 },
+        ])
+    );
+    // Shape errors are validation errors, not tier limits.
+    let r = app.patch(&path, owner, json!({ "replicas": 11, "public": false })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let fields: Vec<&str> = r.body["errors"].as_array().unwrap().iter().map(|e| e["field"].as_str().unwrap()).collect();
+    assert_eq!(fields, ["replicas", "public"], "web is always public");
+    // Within the tier.
+    let r = app.patch(&path, owner, json!({ "sleep_after_s": 120 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["sleep_after_s"], 120);
+
+    // Operators change the tier; tenants cannot reach the operator endpoint.
+    let admin_path = format!("/v1/admin/environments/{prod}/services/{service_id}");
+    let member = app.add_member(owner, c.owner.workspace_id, "admin@example.com", "admin").await;
+    let refused = app.patch(&admin_path, &member.auth, json!({ "tier": "paid" })).await;
+    assert!(matches!(refused.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{}", refused.text);
+    app.patch(&admin_path, owner, json!({ "tier": "gold" })).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    // gVisor installations never run tenant code under runc.
+    app.patch(&admin_path, owner, json!({ "sandbox": "runc" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.patch(&admin_path, owner, json!({ "tier": "paid" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["tier"], "paid");
+    assert_eq!(r.body["resources"], json!({ "cpu_millis": 500, "memory_bytes": 512 << 20 }));
+    assert_eq!(r.body["sleep_after_s"], Value::Null, "paid services never sleep by default");
+
+    // New resources come with a new instance, make-before-break, without a deployment.
+    let old = of_service(&c.desired(&c.node).await, "web")[0].clone();
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let webs = of_service(&desired, "web");
+    assert_eq!(webs.len(), 2, "{desired}");
+    let new = webs.iter().find(|i| i["id"] != old["id"]).unwrap().clone();
+    assert_eq!(new["spec"]["resources"], json!({ "cpu_millis": 500, "memory_bytes": 512 << 20 }));
+    assert_eq!(new["spec"]["sleep_after_s"], Value::Null);
+    assert_eq!(new["spec"]["image"], image("web", 1));
+    c.run(&c.node).await;
+    c.settle().await;
+    c.drain_out().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    assert_eq!(of_service(&desired, "web").len(), 1, "{desired}");
+    assert_eq!(of_service(&desired, "web")[0]["id"], new["id"]);
+    // The paid limits of the routes follow the tier.
+    let routes = c.router.snapshot().await;
+    let service = routes.internal(prod, "web").unwrap();
+    assert_eq!(service["limits"]["max_requests"], 2000);
+
+    // Paid: several replicas, up to the paid maximum.
+    let r = app.patch(&path, owner, json!({ "replicas": 3 })).await;
+    r.assert(StatusCode::OK, "");
+    c.settle().await;
+    assert_eq!(of_service(&c.desired(&c.node).await, "web").len(), 3);
+    c.run(&c.node).await;
+    c.settle().await;
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["status"], web["instances"].as_array().unwrap().len()), (&json!("running"), 3), "{web}");
+    assert_eq!(Routes::upstreams(c.router.snapshot().await.internal(prod, "web").unwrap()).len(), 3);
+    let r = app.patch(&path, owner, json!({ "replicas": 11 })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.patch(&path, owner, json!({ "resources": { "cpu_millis": 4000, "memory_bytes": 9_i64 << 30 } })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // An operator may go past the tier.
+    let r =
+        app.patch(&admin_path, owner, json!({ "resources": { "cpu_millis": 100, "memory_bytes": 64 << 20 } })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["resources"], json!({ "cpu_millis": 100, "memory_bytes": 64 << 20 }));
+
+    // Scale to zero: stopped, nothing runs, the service stays.
+    let r = app.patch(&path, owner, json!({ "replicas": 0 })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "stopped");
+    c.settle().await;
+    c.drain_out().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    assert!(of_service(&c.desired(&c.node).await, "web").is_empty());
+    // And it cannot be placed when the node has no room: the runtime says why.
+    let r =
+        app.patch(&admin_path, owner, json!({ "resources": { "cpu_millis": 4000, "memory_bytes": 64 << 20 } })).await;
+    r.assert(StatusCode::OK, "");
+    app.patch(&path, owner, json!({ "replicas": 2 })).await.assert(StatusCode::OK, "");
+    c.settle().await;
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((&web["status"], &web["status_message"]), (&json!("failed"), &json!("unschedulable")), "{web}");
+}
+
+/// Cron services keep no container: the agent starts one per run and
+/// reports the runs; "run now" is an operation for the agent.
+#[tokio::test]
+async fn cron_runs_are_recorded_and_run_on_demand() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let file = "[services.nightly]\nkind = \"cron\"\nstart = \"node nightly.js\"\nschedule = \"0 18 * * *\"\n\
+                timeout_s = 600\n\n[services.web]\nkind = \"web\"\n";
+    c.released(prod, json!({ "nightly": image("nightly", 1), "web": image("web", 1) }), Some(file)).await;
+
+    let desired = c.desired(&c.node).await;
+    let cron = of_service(&desired, "nightly")[0].clone();
+    assert_eq!(cron["spec"]["schedule"], json!({ "cron": "0 18 * * *", "timeout_s": 600 }));
+    assert_eq!(cron["spec"]["restart"], "never");
+    assert_eq!(cron["spec"]["ports"], json!([]));
+    assert_eq!(cron["spec"]["health"], Value::Null);
+    assert_eq!(cron["spec"]["sleep_after_s"], Value::Null);
+    assert_eq!(cron["spec"]["command"], json!(["/bin/sh", "-c", "node nightly.js"]));
+
+    let nightly = c.runtime(prod, "nightly").await;
+    let service_id = uuid_at(&nightly, "/service_id");
+    assert_eq!(nightly["status"], "scheduled", "{nightly}");
+    assert_eq!(nightly["schedule"], "0 18 * * *");
+    assert!(nightly["next_run_at"].as_str().unwrap().contains("T18:00:00"), "{nightly}");
+    assert_eq!(nightly["last_run"], Value::Null);
+    assert_eq!((&nightly["url"], &nightly["internal_host"]), (&Value::Null, &Value::Null));
+    // Other kinds have none of the cron fields.
+    assert!(c.runtime(prod, "web").await.get("schedule").is_none());
+    // Not routed.
+    assert!(c.router.snapshot().await.internal(prod, "nightly").is_none());
+
+    // The agent reports its runs with the instance.
+    let report_runs = async |runs: Value, operations: Value| {
+        let desired = c.desired(&c.node).await;
+        let reports: Vec<Value> = instances(&desired)
+            .iter()
+            .map(|inst| {
+                let cron = inst["spec"]["service"]["kind"] == "cron";
+                let mut report = json!({
+                    "id": inst["id"], "generation": inst["generation"], "restarts": 0,
+                    "state": if cron { "stopped" } else { "running" },
+                    "healthy": if cron { Value::Null } else { json!(true) },
+                    "address": address_of(inst["id"].as_str().unwrap()),
+                });
+                if cron {
+                    report["app"] = json!({ "runs": runs });
+                }
+                report
+            })
+            .collect();
+        c.node.report(desired["generation"].as_i64().unwrap(), Value::Array(reports), operations).await
+    };
+    report_runs(
+        json!([
+            { "scheduled_for": "2026-01-01T18:00:00Z", "started_at": "2026-01-01T18:00:01Z",
+              "finished_at": "2026-01-01T18:00:09Z", "state": "succeeded", "exit_code": 0 },
+            { "scheduled_for": "2026-01-02T18:00:00Z", "started_at": "2026-01-02T18:00:01Z",
+              "finished_at": "2026-01-02T18:00:03Z", "state": "failed", "exit_code": 3 },
+            { "scheduled_for": "2026-01-03T18:00:00Z", "state": "skipped_overlap" },
+        ]),
+        json!([]),
+    )
+    .await
+    .assert(200, "");
+    let runs_path = format!("/v1/environments/{prod}/services/{service_id}/runs");
+    let runs = app.get(&runs_path, owner).await;
+    runs.assert(StatusCode::OK, "");
+    let states: Vec<(&str, &str)> = runs.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["state"].as_str().unwrap(), r["trigger"].as_str().unwrap()))
+        .collect();
+    assert_eq!(states, [("skipped_overlap", "schedule"), ("failed", "schedule"), ("succeeded", "schedule")]);
+    assert_eq!(runs.body["data"][1]["exit_code"], 3);
+    assert_eq!(c.runtime(prod, "nightly").await["last_run"]["state"], "skipped_overlap");
+    // A run is reported again when it ends: one row per scheduled time.
+    report_runs(
+        json!([{ "scheduled_for": "2026-01-02T18:00:00Z", "started_at": "2026-01-02T18:00:01Z",
+                 "finished_at": "2026-01-02T18:00:05Z", "state": "succeeded", "exit_code": 0 }]),
+        json!([]),
+    )
+    .await
+    .assert(200, "");
+    let runs = app.get(&runs_path, owner).await;
+    assert_eq!(runs.body["data"].as_array().unwrap().len(), 3);
+    assert_eq!(runs.body["data"][1]["state"], "succeeded");
+    // An unknown run state is refused.
+    report_runs(json!([{ "scheduled_for": "2026-01-04T18:00:00Z", "state": "exploded" }]), json!([]))
+        .await
+        .assert(422, "validation_failed");
+
+    // Run now: an `instance.run` operation for the node that holds the instance.
+    app.post_empty(&runs_path, owner).await.assert(StatusCode::NO_CONTENT, "");
+    app.post_empty(&runs_path, owner).await.assert(StatusCode::CONFLICT, "conflict");
+    let desired = c.desired(&c.node).await;
+    let operations = desired["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 1, "{desired}");
+    assert_eq!(operations[0]["kind"], "instance.run");
+    assert_eq!(operations[0]["params"]["instance_id"], cron["id"]);
+    let now = time::OffsetDateTime::now_utc();
+    let stamp = |t: time::OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap();
+    report_runs(
+        json!([{ "scheduled_for": stamp(now), "started_at": stamp(now), "finished_at": stamp(now),
+                 "state": "succeeded", "exit_code": 0 }]),
+        json!([{ "id": operations[0]["id"], "state": "succeeded" }]),
+    )
+    .await
+    .assert(200, "");
+    let runs = app.get(&runs_path, owner).await;
+    assert_eq!(runs.body["data"][0]["trigger"], "manual", "{}", runs.text);
+    assert!(c.desired(&c.node).await["operations"].as_array().unwrap().is_empty());
+    app.post_empty(&runs_path, owner).await.assert(StatusCode::NO_CONTENT, "");
+
+    // Only the last 100 runs of a service are kept.
+    for batch in 0..6 {
+        let runs: Vec<Value> = (0..20)
+            .map(|i| {
+                let minute = batch * 20 + i;
+                json!({ "scheduled_for": format!("2026-02-01T{:02}:{:02}:00Z", minute / 60, minute % 60),
+                        "state": "succeeded", "exit_code": 0 })
+            })
+            .collect();
+        report_runs(Value::Array(runs), json!([])).await.assert(200, "");
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM cron_runs").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(kept, 100);
+    assert!(app.get(&runs_path, owner).await.body["data"].as_array().unwrap().len() <= 100);
+
+    // Only cron services run on demand.
+    let web = uuid_at(&c.runtime(prod, "web").await, "/service_id");
+    app.post_empty(&format!("/v1/environments/{prod}/services/{web}/runs"), owner)
+        .await
+        .assert(StatusCode::CONFLICT, "conflict");
+    // A schedule the platform cannot run fails the deployment and names the key.
+    let bad = "[services.nightly]\nkind = \"cron\"\nstart = \"x\"\nschedule = \"every day\"\n";
+    let r = c.deploy(owner, prod, json!({ "nightly": image("nightly", 2) }), Some(bad)).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["status"], &r.body["status_message"]), (&json!("failed"), &json!("config_invalid")));
+    assert!(r.body["status_detail"].as_str().unwrap().contains("schedule"), "{}", r.text);
+}
+
+/// Service definitions: created by hand or by `oxarium.toml`, at most ten
+/// per project, strict configuration.
+#[tokio::test]
+async fn service_definitions() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let services = format!("/v1/projects/{project}/services");
+
+    let created = app
+        .post(&services, owner, json!({ "name": "api", "kind": "api", "root": "apps/api", "config": { "port": 4000 } }))
+        .await;
+    created.assert(StatusCode::CREATED, "");
+    let api = uuid_at(&created.body, "/id");
+    assert_eq!(created.body["project_id"], project.to_string());
+    assert_eq!((&created.body["kind"], &created.body["root"]), (&json!("api"), &json!("apps/api")));
+    assert_eq!(created.body["config"]["port"], 4000);
+    assert_eq!(created.body["config_keys_from_file"], json!([]));
+    app.post(&services, owner, json!({ "name": "api", "kind": "web" }))
+        .await
+        .assert(StatusCode::CONFLICT, "name_taken");
+    let bad = app.post(&services, owner, json!({ "name": "Bad_Name", "kind": "lambda", "root": "../up" })).await;
+    bad.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let fields: Vec<&str> =
+        bad.body["errors"].as_array().unwrap().iter().map(|e| e["field"].as_str().unwrap()).collect();
+    assert_eq!(fields, ["name", "kind", "root"]);
+    // Unknown and misplaced keys are named.
+    let bad = app.post(&services, owner, json!({ "name": "w", "kind": "worker", "config": { "prot": 1 } })).await;
+    bad.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(bad.body["errors"][0]["field"], "config.prot");
+    let bad =
+        app.post(&services, owner, json!({ "name": "n", "kind": "cron", "config": { "schedule": "every day" } })).await;
+    bad.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(bad.body["errors"][0]["field"], "config.schedule", "{}", bad.text);
+    // Only cron services have a schedule.
+    let bad =
+        app.post(&services, owner, json!({ "name": "n", "kind": "web", "config": { "schedule": "0 3 * * *" } })).await;
+    bad.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    let got = app.get(&format!("/v1/services/{api}"), owner).await;
+    got.assert(StatusCode::OK, "");
+    assert_eq!(got.body, created.body);
+    let patched =
+        app.patch(&format!("/v1/services/{api}"), owner, json!({ "config": { "start": "node api.js" } })).await;
+    patched.assert(StatusCode::OK, "");
+    assert_eq!(
+        (&patched.body["config"]["start"], &patched.body["config"]["port"]),
+        (&json!("node api.js"), &json!(4000))
+    );
+
+    // A deployment's file updates the definition; what the file sets stays the file's.
+    let file = "[services.api]\nkind = \"api\"\nport = 5000\n";
+    c.released(prod, json!({ "api": image("api", 1) }), Some(file)).await;
+    let got = app.get(&format!("/v1/services/{api}"), owner).await;
+    assert_eq!(got.body["config"]["port"], 5000);
+    assert_eq!(got.body["config"]["start"], "node api.js", "keys the file does not set keep their value");
+    assert_eq!(got.body["config_keys_from_file"], json!(["port"]));
+    let refused = app.patch(&format!("/v1/services/{api}"), owner, json!({ "config": { "port": 6000 } })).await;
+    refused.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(refused.body["errors"], json!([{ "field": "config.port", "code": "set_by_file" }]));
+    // The kind of an existing service cannot change through the file.
+    let other_kind = "[services.api]\nkind = \"worker\"\n";
+    let r = c.deploy(owner, prod, json!({ "api": image("api", 2) }), Some(other_kind)).await;
+    assert_eq!(
+        (&r.body["status"], &r.body["status_message"]),
+        (&json!("failed"), &json!("config_invalid")),
+        "{}",
+        r.text
+    );
+
+    // A strict file: the unknown key is named, nothing is released.
+    let typo = "[services.api]\nkind = \"api\"\nprot = 3000\n";
+    let r = c.deploy(owner, prod, json!({ "api": image("api", 2) }), Some(typo)).await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!((&r.body["status"], &r.body["status_message"]), (&json!("failed"), &json!("config_invalid")));
+    assert!(r.body["status_detail"].as_str().unwrap().contains("prot"), "{}", r.text);
+    assert_eq!(c.runtime(prod, "api").await["image"], image("api", 1));
+    // 64 KiB at most; images must be pinned by digest; services must exist.
+    let big = format!("# {}\n", "x".repeat(64 * 1024));
+    let r = c.deploy(owner, prod, json!({ "api": image("api", 2) }), Some(&big)).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["field"], "source.config");
+    let r = c.deploy(owner, prod, json!({ "api": "registry.example/acme/api:latest" }), None).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["field"], "source.images.api");
+    let r = c.deploy(owner, prod, json!({ "ghost": image("ghost", 1) }), None).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"], json!([{ "field": "source.images.ghost", "code": "unknown_service" }]));
+    // Sources that need the build pipeline are a later slice.
+    for kind in ["git", "upload"] {
+        app.post(&format!("/v1/environments/{prod}/deployments"), owner, json!({ "source": { "type": kind } }))
+            .await
+            .assert(StatusCode::CONFLICT, "builds_unavailable");
+    }
+    app.post(&format!("/v1/environments/{prod}/deployments"), owner, json!({ "source": { "type": "deployment" } }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // Migration files are accepted and recorded; the plan is not evaluated yet.
+    let r = app
+        .post(
+            &format!("/v1/environments/{prod}/deployments"),
+            owner,
+            json!({
+                "source": { "type": "images", "images": { "api": image("api", 3) },
+                    "migrations": [{ "name": "0001_init.sql", "sql": "CREATE TABLE t (id int);" }],
+                    "seed": "INSERT INTO t VALUES (1);" },
+                "git": { "sha": "0123456789abcdef0123456789abcdef01234567", "branch": "main", "message": "init" },
+            }),
+        )
+        .await;
+    r.assert(StatusCode::CREATED, "");
+    assert_eq!(r.body["migrations"], Value::Null);
+    assert_eq!(r.body["git"]["sha"], "0123456789abcdef0123456789abcdef01234567");
+    assert!(!r.text.contains("CREATE TABLE"), "migration SQL is not echoed");
+    let files: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deployment_files").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(files, 2);
+    let d = c.finish(uuid_at(&r.body, "/id")).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let desired = c.desired(&c.node).await;
+    let current = of_service(&desired, "api").into_iter().find(|i| i["spec"]["image"] == image("api", 3)).unwrap();
+    assert_eq!(current["spec"]["env"]["OXARIUM_GIT_SHA"], "0123456789abcdef0123456789abcdef01234567");
+
+    // Ten services per project.
+    for i in 0..9 {
+        app.post(&services, owner, json!({ "name": format!("w{i}"), "kind": "worker" }))
+            .await
+            .assert(StatusCode::CREATED, "");
+    }
+    app.post(&services, owner, json!({ "name": "w9", "kind": "worker" }))
+        .await
+        .assert(StatusCode::CONFLICT, "conflict");
+    let extra = "[services.api]\nkind = \"api\"\n[services.eleventh]\nkind = \"worker\"\n";
+    let r = c.deploy(owner, prod, json!({ "api": image("api", 4), "eleventh": image("w", 1) }), Some(extra)).await;
+    r.assert(StatusCode::CONFLICT, "conflict");
+    assert_eq!(app.get(&services, owner).await.body["data"].as_array().unwrap().len(), 10);
+
+    // Delete: by name, and only when no environment runs it.
+    let path = format!("/v1/services/{api}");
+    app.delete_json(&path, owner, json!({ "confirm_name": "nope" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    app.delete_json(&path, owner, json!({ "confirm_name": "api" })).await.assert(StatusCode::CONFLICT, "conflict");
+    // Stop running it in production: its instances leave the node and the routes.
+    app.delete(&format!("/v1/environments/{prod}/services/{api}"), owner).await.assert(StatusCode::NO_CONTENT, "");
+    assert!(of_service(&c.desired(&c.node).await, "api").is_empty());
+    assert!(c.router.snapshot().await.internal(prod, "api").is_none());
+    assert!(c.runtimes(prod).await.is_empty());
+    app.delete_json(&path, owner, json!({ "confirm_name": "api" })).await.assert(StatusCode::NO_CONTENT, "");
+    app.get(&path, owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    c.settle().await;
+}
+
+/// The whole "Permissions and approvals" table that this slice serves.
+#[tokio::test]
+async fn permissions() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "Shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let (other_project, other_prod) = app.create_project(owner, ws, "Other").await;
+    let viewer = app.add_member(owner, ws, "viewer@example.com", "viewer").await.auth;
+    let developer = app.add_member(owner, ws, "dev@example.com", "developer").await.auth;
+    let admin = app.add_member(owner, ws, "admin@example.com", "admin").await.auth;
+    let (_, read_token) = app.create_token(owner, ws, &["deployments:read"], None).await;
+    let (_, write_token) = app.create_token(owner, ws, &["deployments:read", "deployments:write"], None).await;
+    let (_, unrelated) = app.create_token(owner, ws, &["variables:read", "logs:read"], None).await;
+    let (_, pinned) =
+        app.create_token(owner, ws, &["deployments:read", "deployments:write"], Some(other_project)).await;
+    // Someone from another workspace.
+    let stranger = {
+        let r = app.post("/v1/workspaces", owner, json!({ "name": "Elsewhere" })).await;
+        r.assert(StatusCode::CREATED, "");
+        let elsewhere = r.id_at("/id");
+        app.add_member(owner, elsewhere, "stranger@example.com", "owner").await.auth
+    };
+
+    let d = c.released(staging, json!({ "web": image("web", 1), "nightly": image("nightly", 1) }),
+        Some("[services.web]\nkind = \"web\"\n[services.nightly]\nkind = \"cron\"\nstart = \"x\"\nschedule = \"0 3 * * *\"\n")).await;
+    let d_id = uuid_at(&d, "/id");
+    let promoted = app.post_empty(&format!("/v1/deployments/{d_id}/promote"), owner).await;
+    assert_eq!(c.finish(uuid_at(&promoted.body, "/id")).await["status"], "ready");
+    let web = uuid_at(&c.runtime(prod, "web").await, "/service_id");
+    let nightly = uuid_at(&c.runtime(prod, "nightly").await, "/service_id");
+
+    // Reads: viewer+ and `deployments:read`.
+    let reads = [
+        format!("/v1/projects/{project}/services"),
+        format!("/v1/services/{web}"),
+        format!("/v1/environments/{prod}/services"),
+        format!("/v1/environments/{prod}/services/{web}"),
+        format!("/v1/environments/{prod}/services/{nightly}/runs"),
+        format!("/v1/environments/{prod}/deployments"),
+        format!("/v1/deployments/{d_id}"),
+    ];
+    for path in &reads {
+        for who in [&viewer, &developer, &admin, owner, &read_token, &write_token] {
+            app.get(path, who).await.assert(StatusCode::OK, "");
+        }
+        app.get(path, &unrelated).await.assert(StatusCode::FORBIDDEN, "forbidden");
+        // Not visible at all: another workspace, a token pinned to another project.
+        app.get(path, &stranger).await.assert(StatusCode::NOT_FOUND, "not_found");
+        app.get(path, &pinned).await.assert(StatusCode::NOT_FOUND, "not_found");
+        app.get(path, &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "");
+    }
+    app.get(&format!("/v1/environments/{other_prod}/services"), &pinned).await.assert(StatusCode::OK, "");
+
+    // Service definitions: developer+ and `deployments:write`; delete is admin+ and human-only.
+    let services = format!("/v1/projects/{project}/services");
+    let new = |name: &str| json!({ "name": name, "kind": "worker" });
+    app.post(&services, &viewer, new("a")).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&services, &read_token, new("a")).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&services, &pinned, new("a")).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let a = app.post(&services, &developer, new("a")).await;
+    a.assert(StatusCode::CREATED, "");
+    let b = app.post(&services, &write_token, new("b")).await;
+    b.assert(StatusCode::CREATED, "");
+    let (a, b) = (a.id_at("/id"), b.id_at("/id"));
+    app.patch(&format!("/v1/services/{a}"), &viewer, json!({ "root": "x" })).await.assert(StatusCode::FORBIDDEN, "");
+    app.patch(&format!("/v1/services/{a}"), &write_token, json!({ "root": "x" })).await.assert(StatusCode::OK, "");
+    let confirm = |name: &str| json!({ "confirm_name": name });
+    app.delete_json(&format!("/v1/services/{a}"), &developer, confirm("a")).await.assert(StatusCode::FORBIDDEN, "");
+    app.delete_json(&format!("/v1/services/{a}"), &write_token, confirm("a")).await.assert(StatusCode::FORBIDDEN, "");
+    app.delete_json(&format!("/v1/services/{a}"), &admin, confirm("a")).await.assert(StatusCode::NO_CONTENT, "");
+    app.delete_json(&format!("/v1/services/{b}"), owner, confirm("b")).await.assert(StatusCode::NO_CONTENT, "");
+
+    // Deploy, cancel, rollback, restart: developer+ and `deployments:write`.
+    let body = json!({ "source": { "type": "images", "images": { "web": image("web", 2) } } });
+    let deployments = format!("/v1/environments/{staging}/deployments");
+    app.post(&deployments, &viewer, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&deployments, &read_token, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post(&deployments, &stranger, body.clone()).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.post(&deployments, &pinned, body.clone()).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let queued = app.post(&deployments, &developer, body.clone()).await;
+    queued.assert(StatusCode::CREATED, "");
+    let queued = queued.id_at("/id");
+    app.post_empty(&format!("/v1/deployments/{queued}/cancel"), &viewer).await.assert(StatusCode::FORBIDDEN, "");
+    app.post_empty(&format!("/v1/deployments/{queued}/cancel"), &read_token).await.assert(StatusCode::FORBIDDEN, "");
+    app.post_empty(&format!("/v1/deployments/{queued}/cancel"), &pinned).await.assert(StatusCode::NOT_FOUND, "");
+    app.post_empty(&format!("/v1/deployments/{queued}/cancel"), &developer).await.assert(StatusCode::OK, "");
+    for who in [&viewer, &read_token] {
+        app.post_empty(&format!("/v1/deployments/{d_id}/promote"), who).await.assert(StatusCode::FORBIDDEN, "");
+        app.post_empty(&format!("/v1/environments/{prod}/rollback"), who).await.assert(StatusCode::FORBIDDEN, "");
+        app.post_empty(&format!("/v1/environments/{prod}/restart"), who).await.assert(StatusCode::FORBIDDEN, "");
+    }
+    // A developer deploys to production without approval (a human).
+    let r = app.post(&format!("/v1/environments/{prod}/deployments"), &developer, body.clone()).await;
+    r.assert(StatusCode::CREATED, "");
+    let by_developer = c.finish(r.id_at("/id")).await;
+    assert_eq!((&by_developer["status"], &by_developer["approval_id"]), (&json!("ready"), &Value::Null));
+    app.post_empty(&format!("/v1/environments/{prod}/rollback"), &developer).await.assert(StatusCode::CREATED, "");
+    c.settle().await;
+
+    // Replicas, resources, sleep, public: developer+, production admin+.
+    let change = json!({ "sleep_after_s": 200 });
+    let on_staging = format!("/v1/environments/{staging}/services/{web}");
+    let on_prod = format!("/v1/environments/{prod}/services/{web}");
+    app.patch(&on_staging, &viewer, change.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.patch(&on_staging, &read_token, change.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.patch(&on_staging, &developer, change.clone()).await.assert(StatusCode::OK, "");
+    app.patch(&on_staging, &write_token, change.clone()).await.assert(StatusCode::OK, "");
+    app.patch(&on_prod, &developer, change.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.patch(&on_prod, &admin, change.clone()).await.assert(StatusCode::OK, "");
+    app.patch(&on_prod, &write_token, json!({ "sleep_after_s": 100 })).await.assert(StatusCode::ACCEPTED, "");
+
+    // Run a cron service now: developer+; a token on production is held (`service.run`).
+    let run_staging = format!("/v1/environments/{staging}/services/{nightly}/runs");
+    let run_prod = format!("/v1/environments/{prod}/services/{nightly}/runs");
+    app.post_empty(&run_staging, &viewer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post_empty(&run_staging, &read_token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post_empty(&run_staging, &write_token).await.assert(StatusCode::NO_CONTENT, "");
+    let held = app.post_empty(&run_prod, &write_token).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "service.run");
+    assert!(c.desired(&c.node).await["operations"].as_array().unwrap().len() == 1, "only the staging run");
+    app.post_empty(&format!("/v1/approvals/{}/approve", held.id_at("/id")), &admin).await.assert(StatusCode::OK, "");
+    assert_eq!(c.desired(&c.node).await["operations"].as_array().unwrap().len(), 2);
+    app.post_empty(&run_prod, &developer).await.assert(StatusCode::CONFLICT, "conflict");
+
+    // Stop running a service in an environment: admin+; a token on production is held.
+    app.delete(&on_staging, &developer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let held = app.delete(&on_prod, &write_token).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "service.remove");
+    app.delete(&on_staging, &admin).await.assert(StatusCode::NO_CONTENT, "");
+
+    // The operator endpoint is for operators.
+    let admin_path = format!("/v1/admin/environments/{prod}/services/{web}");
+    for who in [&admin, &developer, &write_token] {
+        let r = app.patch(&admin_path, who, json!({ "tier": "paid" })).await;
+        assert!(
+            matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED),
+            "{}",
+            r.text
+        );
+    }
+    assert_eq!(c.runtime(prod, "web").await["tier"], "free");
+
+    // The new scopes exist; unknown ones do not.
+    let r = app
+        .post(&format!("/v1/workspaces/{ws}/tokens"), owner, json!({ "name": "x", "scopes": ["deployments:deploy"] }))
+        .await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+}
+
+/// Without `APPS_DOMAIN` and `HTTP_ROUTER_IMAGE` the compute API says so
+/// and nothing else changes.
+#[tokio::test]
+async fn compute_not_ready_without_configuration() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let (project, prod) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let meta = app.get("/v1/meta", &Auth::None).await;
+    let features: Vec<&str> = meta.body["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(!features.contains(&"compute"), "{features:?}");
+    let any = Uuid::now_v7();
+    for path in [
+        format!("/v1/projects/{project}/services"),
+        format!("/v1/environments/{prod}/services"),
+        format!("/v1/environments/{prod}/deployments"),
+    ] {
+        app.get(&path, &owner.auth).await.assert(StatusCode::CONFLICT, "compute_not_ready");
+    }
+    let body = json!({ "source": { "type": "images", "images": { "web": image("web", 1) } } });
+    app.post(&format!("/v1/environments/{prod}/deployments"), &owner.auth, body)
+        .await
+        .assert(StatusCode::CONFLICT, "compute_not_ready");
+    app.post(&format!("/v1/projects/{project}/services"), &owner.auth, json!({ "name": "web", "kind": "web" }))
+        .await
+        .assert(StatusCode::CONFLICT, "compute_not_ready");
+    app.post_empty(&format!("/v1/environments/{prod}/rollback"), &owner.auth)
+        .await
+        .assert(StatusCode::CONFLICT, "compute_not_ready");
+    app.post_empty(&format!("/v1/environments/{prod}/restart"), &owner.auth)
+        .await
+        .assert(StatusCode::CONFLICT, "compute_not_ready");
+    // Not found and forbidden still come first.
+    app.get(&format!("/v1/environments/{any}/services"), &owner.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&format!("/v1/deployments/{any}"), &owner.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["variables:read"], None).await;
+    app.get(&format!("/v1/environments/{prod}/services"), &token).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    // No http-router workload is created, and the project summary has no compute part.
+    oxarium_backend::compute::startup(&app.state).await.unwrap();
+    let workloads: i64 = sqlx::query_scalar("SELECT count(*) FROM system_workloads WHERE name = 'http-router'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(workloads, 0);
+    let summary = app.get(&format!("/v1/projects/{project}/summary"), &owner.auth).await;
+    summary.assert(StatusCode::OK, "");
+    assert_eq!(summary.body["compute"], Value::Null);
+
+    // With the configuration the feature is announced.
+    let c = Cluster::start().await;
+    let meta = c.app.get("/v1/meta", &Auth::None).await;
+    assert!(meta.body["features"].as_array().unwrap().contains(&json!("compute")), "{}", meta.text);
+}
+
+/// The project Overview in one request, and approvals filtered by project.
+#[tokio::test]
+async fn project_summary_and_approvals_filter() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "Shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let (other_project, other_prod) = app.create_project(owner, ws, "Other").await;
+    let project_ref = c.project_ref(project).await;
+    let path = format!("/v1/projects/{project}/summary");
+
+    // An empty project.
+    let empty = app.get(&path, owner).await;
+    empty.assert(StatusCode::OK, "");
+    assert_eq!(empty.headers.get("cache-control").unwrap(), "private, max-age=5");
+    assert_eq!(empty.body["project_id"], project.to_string());
+    assert_eq!(empty.body["environment_id"], prod.to_string(), "production by default");
+    assert_eq!(empty.body["database"], Value::Null);
+    assert_eq!(
+        empty.body["compute"],
+        json!({ "services": 0, "running": 0, "sleeping": 0, "failed": 0, "active_deployment": null,
+                "latest_deployment": null, "url": null })
+    );
+    assert_eq!(
+        (&empty.body["auth"], &empty.body["billing"], &empty.body["analytics"]),
+        (&Value::Null, &Value::Null, &Value::Null)
+    );
+    assert_eq!(empty.body["approvals"], json!({ "pending": 0 }));
+    assert_eq!(empty.body["last_activity"]["action"], "environment.created");
+
+    let two = "[services.web]\nkind = \"web\"\n[services.jobs]\nkind = \"worker\"\n";
+    let d1 = app
+        .post(
+            &format!("/v1/environments/{prod}/deployments"),
+            owner,
+            json!({ "source": { "type": "images", "images": { "web": image("web", 1), "jobs": image("jobs", 1) }, "config": two },
+                    "git": { "sha": "89abcdef0123456789abcdef0123456789abcdef", "message": "first release\n\nbody" } }),
+        )
+        .await;
+    d1.assert(StatusCode::CREATED, "");
+    let d1 = d1.id_at("/id");
+    assert_eq!(c.finish(d1).await["status"], "ready");
+    // A later deployment that failed is the latest, not the active one.
+    let r = c
+        .deploy(owner, prod, json!({ "web": image("web", 2) }), Some("[services.web]\nkind = \"web\"\nnope = 1\n"))
+        .await;
+    let d2 = r.id_at("/id");
+    let (_, token) =
+        app.create_token(owner, ws, &["deployments:read", "deployments:write", "approvals:read"], None).await;
+    // Pending approvals: two in this project, one in another.
+    let web = uuid_at(&c.runtime(prod, "web").await, "/service_id");
+    let held =
+        app.patch(&format!("/v1/environments/{prod}/services/{web}"), &token, json!({ "sleep_after_s": 90 })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    app.put(&format!("/v1/environments/{prod}/variables/FLAG"), &token, json!({ "value": "1" })).await;
+    let (_, vars_token) = app.create_token(owner, ws, &["variables:write", "approvals:read"], None).await;
+    app.put(&format!("/v1/environments/{prod}/variables/FLAG"), &vars_token, json!({ "value": "1" }))
+        .await
+        .assert(StatusCode::ACCEPTED, "");
+    app.put(&format!("/v1/environments/{other_prod}/variables/FLAG"), &vars_token, json!({ "value": "1" }))
+        .await
+        .assert(StatusCode::ACCEPTED, "");
+
+    let summary = app.get(&path, owner).await;
+    summary.assert(StatusCode::OK, "");
+    let compute = &summary.body["compute"];
+    assert_eq!(
+        (&compute["services"], &compute["running"], &compute["failed"]),
+        (&json!(2), &json!(2), &json!(0)),
+        "{compute}"
+    );
+    assert_eq!(compute["url"], format!("https://web-{project_ref}.{APPS_DOMAIN}"));
+    assert_eq!(compute["active_deployment"]["id"], d1.to_string());
+    assert_eq!(compute["active_deployment"]["number"], 1);
+    assert_eq!(compute["active_deployment"]["status"], "ready");
+    assert_eq!(compute["active_deployment"]["git_sha"], "89abcdef0123456789abcdef0123456789abcdef");
+    assert_eq!(compute["active_deployment"]["git_message"], "first release\n\nbody");
+    assert_eq!(compute["latest_deployment"]["id"], d2.to_string());
+    assert_eq!(compute["latest_deployment"]["status"], "failed");
+    assert_eq!(summary.body["approvals"], json!({ "pending": 2 }));
+    assert_eq!(summary.body["last_activity"]["action"], "approval.requested");
+    assert_eq!(summary.body["last_activity"]["actor"]["type"], "token");
+    // Another environment of the project; one of another project is not found.
+    let staged = app.get(&format!("{path}?environment_id={staging}"), owner).await;
+    staged.assert(StatusCode::OK, "");
+    assert_eq!(staged.body["environment_id"], staging.to_string());
+    assert_eq!(staged.body["compute"]["services"], 0);
+    app.get(&format!("{path}?environment_id={other_prod}"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&format!("{path}?environment_id=nope"), owner)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // What the caller may not read is left out, not refused.
+    let (_, narrow) = app.create_token(owner, ws, &["projects:read"], None).await;
+    let narrow_summary = app.get(&path, &narrow).await;
+    narrow_summary.assert(StatusCode::OK, "");
+    assert_eq!(narrow_summary.body["compute"], Value::Null);
+    assert_eq!(narrow_summary.body["approvals"], json!({ "pending": 0 }));
+    assert_eq!(narrow_summary.body["last_activity"], Value::Null);
+    let (_, elsewhere) = app.create_token(owner, ws, &["deployments:read"], Some(other_project)).await;
+    app.get(&path, &elsewhere).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&path, &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "");
+
+    // Approvals of one project, filtered on the server, paged correctly.
+    let approvals = format!("/v1/workspaces/{ws}/approvals");
+    let all = app.get(&approvals, owner).await;
+    assert_eq!(all.body["data"].as_array().unwrap().len(), 3);
+    let mine = app.get(&format!("{approvals}?project_id={project}"), owner).await;
+    mine.assert(StatusCode::OK, "");
+    assert_eq!(mine.body["data"].as_array().unwrap().len(), 2);
+    assert!(mine.body["data"].as_array().unwrap().iter().all(|a| a["resource"]["project_id"] == project.to_string()));
+    let page = app.get(&format!("{approvals}?project_id={project}&limit=1"), owner).await;
+    assert_eq!(page.body["data"].as_array().unwrap().len(), 1);
+    let cursor = page.body["next_cursor"].as_str().expect("a second page");
+    let rest = app.get(&format!("{approvals}?project_id={project}&limit=1&cursor={cursor}"), owner).await;
+    assert_eq!(rest.body["data"].as_array().unwrap().len(), 1);
+    assert_ne!(rest.body["data"][0]["id"], page.body["data"][0]["id"]);
+    assert_eq!(rest.body["next_cursor"], Value::Null);
+    let theirs = app.get(&format!("{approvals}?project_id={other_project}&status=pending"), owner).await;
+    assert_eq!(theirs.body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(app.get(&format!("{approvals}?project_id={}", Uuid::now_v7()), owner).await.body["data"], json!([]));
+    app.get(&format!("{approvals}?project_id=nope"), owner)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // A token pinned to one project sees nothing of another.
+    let (_, pinned) = app.create_token(owner, ws, &["approvals:read"], Some(other_project)).await;
+    assert_eq!(app.get(&approvals, &pinned).await.body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(app.get(&format!("{approvals}?project_id={project}"), &pinned).await.body["data"], json!([]));
+}
+
+/// The `http-router` identity, the operator's wildcard certificate, the
+/// routes long-poll and router reports.
+#[tokio::test]
+async fn http_router_endpoints_and_operator_certificate() {
+    // A certificate for *.<APPS_DOMAIN> as the operator would supply it.
+    let key = common::agent::new_key();
+    let cert = rcgen::CertificateParams::new(vec![format!("*.{APPS_DOMAIN}")]).unwrap().self_signed(&key).unwrap();
+    let dir = std::env::temp_dir().join(format!("oxarium-test-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert_file, key_file) = (dir.join("apps.crt"), dir.join("apps.key"));
+    std::fs::write(&cert_file, cert.pem()).unwrap();
+    std::fs::write(&key_file, key.serialize_pem()).unwrap();
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_TLS_CERT_FILE".to_owned(), cert_file.to_str().unwrap().to_owned());
+        env.insert("APPS_TLS_KEY_FILE".to_owned(), key_file.to_str().unwrap().to_owned());
+        env.insert("TRUSTED_PROXIES".to_owned(), "203.0.113.0/24".to_owned());
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+
+    // Identities: a node is not a router, a router is not a node, and the
+    // http-router certificate opens nothing but its own endpoints.
+    c.node.call("GET", "/agent/v1/http-router/routes?since=0&wait=0", None).await.assert(403, "");
+    c.node
+        .call("POST", "/agent/v1/http-router/report", Some(&json!({ "router_version": "x", "services": [] })))
+        .await
+        .assert(403, "");
+    for path in ["/agent/v1/desired?since=0&wait=0", "/agent/v1/router/routes?since=0&wait=0"] {
+        let r = c.router.call("GET", path, None).await;
+        assert!(matches!(r.status, 401 | 403 | 409), "{path}: {} {}", r.status, r.text);
+        assert!(r.body.get("instances").is_none() && r.body.get("databases").is_none(), "{path}: {}", r.text);
+    }
+    let r = c.router.call("POST", "/agent/v1/report", Some(&SimAgent::report_body(0, json!([]), json!([])))).await;
+    assert!(matches!(r.status, 401 | 403), "{}", r.text);
+
+    // The snapshot before anything is deployed.
+    let first = c.router.snapshot().await;
+    assert_eq!(first.0["apps_domain"], APPS_DOMAIN);
+    assert_eq!(first.0["trusted_proxies"], json!(["203.0.113.0/24"]));
+    assert_eq!(first.0["acme_challenges"], json!([]));
+    assert_eq!(
+        (&first.0["services"], &first.0["hosts"], &first.0["environments"]),
+        (&json!([]), &json!([]), &json!([]))
+    );
+    let certificates = first.0["certificates"].as_array().unwrap();
+    assert_eq!(certificates.len(), 1, "{:?}", first.0);
+    assert_eq!(certificates[0]["names"], json!([format!("*.{APPS_DOMAIN}")]));
+    assert_eq!(certificates[0]["chain_pem"], cert.pem());
+    assert_eq!(certificates[0]["key_pem"], key.serialize_pem());
+    assert!(certificates[0]["not_after"].is_string());
+    // The key is stored sealed.
+    let stored: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT key_sealed FROM certificates").fetch_all(&app.owner_db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(!String::from_utf8_lossy(&stored[0]).contains("PRIVATE KEY"));
+    // Loading it again (another replica, a restart) keeps the one row.
+    oxarium_backend::compute::startup(&app.state).await.unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM certificates").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(rows, 1);
+    std::fs::remove_dir_all(&dir).ok();
+
+    // Unchanged: 204 at once with wait=0; a waiting router is woken by a change.
+    let generation = first.generation();
+    c.router.routes(generation, 0).await.assert(204, "");
+    let waiting = {
+        let sim = HttpRouterSim {
+            addr: c.router.addr,
+            connector: c.router.connector.clone(),
+            instance_id: c.router.instance_id,
+            cert_pem: c.router.cert_pem.clone(),
+        };
+        tokio::spawn(async move { sim.routes(generation, 20).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let d = c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let woken = waiting.await.unwrap();
+    woken.assert(200, "");
+    assert!(woken.elapsed < Duration::from_secs(15), "woken by the change, not the timeout: {:?}", woken.elapsed);
+    assert!(woken.body["generation"].as_i64().unwrap() > generation);
+
+    // The wildcard certificate covers the default hostname.
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.host(&host).unwrap()["certificate_id"], certificates[0]["id"]);
+    assert_eq!(routes.host(&host).unwrap()["redirect_to"], Value::Null);
+    let service = routes.service_for(&host).unwrap().clone();
+
+    // Reports: counters add up per service; unknown services are ignored.
+    let stats = |n: u64| {
+        json!([{ "id": service["id"], "requests": n, "status_2xx": n, "bytes_in": 10, "bytes_out": 20,
+        "latency_p50_ms": 3, "latency_p95_ms": 9, "wakes": { "count": 1, "p50_ms": 300, "p95_ms": 300, "max_ms": 300 } },
+        { "id": Uuid::now_v7(), "requests": 5 }])
+    };
+    c.router.report(stats(4)).await.assert(204, "");
+    c.router.report(stats(6)).await.assert(204, "");
+    let (requests, wakes): (i64, i64) =
+        sqlx::query_as("SELECT requests, wakes FROM http_service_stats").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!((requests, wakes), (10, 2));
+    c.router
+        .call("POST", "/agent/v1/http-router/report", Some(&json!({ "services": [] })))
+        .await
+        .assert(422, "validation_failed");
+
+    // A sleeping instance stays an upstream (the router wakes it through the node).
+    let web = of_service(&c.desired(&c.node).await, "web")[0].clone();
+    c.faults
+        .lock()
+        .unwrap()
+        .insert(web["id"].as_str().unwrap().to_owned(), ("sleeping".to_owned(), None, String::new()));
+    c.run(&c.node).await;
+    let routes = c.router.snapshot().await;
+    assert_eq!(
+        Routes::upstreams(routes.service_for(&host).unwrap()),
+        [(web["id"].as_str().unwrap().to_owned(), "sleeping".to_owned())]
+    );
+    assert_eq!(c.runtime(prod, "web").await["status"], "sleeping");
+    // An unhealthy one is not.
+    c.faults.lock().unwrap().insert(
+        web["id"].as_str().unwrap().to_owned(),
+        ("running".to_owned(), Some(false), "health check failed".to_owned()),
+    );
+    c.run(&c.node).await;
+    assert!(Routes::upstreams(c.router.snapshot().await.service_for(&host).unwrap()).is_empty());
+    let rt = c.runtime(prod, "web").await;
+    assert_eq!((&rt["status"], &rt["status_message"]), (&json!("failed"), &json!("unhealthy")), "{rt}");
+    let _ = d;
+}
+
+/// Instances follow their nodes: a node that goes down loses them to
+/// another node, a drained node gives them up make-before-break, and a
+/// deleted environment takes its instances with it.
+#[tokio::test]
+async fn nodes_come_and_go_and_environments_are_deleted() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let project_ref = c.project_ref(project).await;
+    let host = format!("web-{project_ref}.{APPS_DOMAIN}");
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    c.released(staging, json!({ "web": image("web", 1) }), None).await;
+    assert_eq!(instances(&c.desired(&c.node).await).len(), 2);
+
+    // Drain the node: replacements start on the second node first.
+    let second = c.app.ready_node(&c.fleet, owner, "compute", "compute-2").await;
+    let first_id = c.node.node_id.unwrap();
+    app.post(&format!("/v1/admin/nodes/{first_id}/drain"), owner, json!({})).await.ok();
+    schedule(app).await;
+    c.settle().await;
+    assert_eq!(instances(&c.desired(&second).await).len(), 2, "replacements placed");
+    assert_eq!(instances(&c.desired(&c.node).await).len(), 2, "the old ones still serve");
+    let routes = c.router.snapshot().await;
+    assert_eq!(Routes::upstreams(routes.service_for(&host).unwrap()).len(), 1);
+    assert_eq!(routes.service_for(&host).unwrap()["upstreams"][0]["node_id"], first_id.to_string());
+    c.run(&second).await;
+    c.settle().await;
+    c.drain_out().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    assert!(instances(&c.desired(&c.node).await).is_empty(), "the drained node is empty");
+    let routes = c.router.snapshot().await;
+    let upstreams = routes.service_for(&host).unwrap()["upstreams"].as_array().unwrap().clone();
+    assert_eq!(upstreams.len(), 1);
+    assert_eq!(upstreams[0]["node_id"], second.node_id.unwrap().to_string());
+    assert_eq!(c.runtime(prod, "web").await["status"], "running");
+
+    // The node goes down: its instances are placed again elsewhere.
+    let third = c.app.ready_node(&c.fleet, owner, "compute", "compute-3").await;
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(second.node_id.unwrap())
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::fleet::health::run_once(&app.state).await.unwrap();
+    assert!(
+        Routes::upstreams(c.router.snapshot().await.service_for(&host).unwrap()).is_empty(),
+        "a down node serves nothing"
+    );
+    c.settle().await;
+    let desired = c.desired(&third).await;
+    assert_eq!(instances(&desired).len(), 2, "{desired}");
+    assert_eq!(c.runtime(prod, "web").await["status"], "starting");
+    c.run(&third).await;
+    c.settle().await;
+    assert_eq!(c.runtime(prod, "web").await["status"], "running");
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.service_for(&host).unwrap()["upstreams"][0]["node_id"], third.node_id.unwrap().to_string());
+
+    // Deleting an environment removes what it runs, from the node and the routes.
+    app.delete(&format!("/v1/environments/{staging}"), owner).await.assert(StatusCode::NO_CONTENT, "");
+    let desired = c.desired(&third).await;
+    assert_eq!(instances(&desired).len(), 1, "{desired}");
+    assert_eq!(instances(&desired)[0]["spec"]["service"]["environment_id"], prod.to_string());
+    let routes = c.router.snapshot().await;
+    assert!(routes.host(&format!("web-staging-{project_ref}.{APPS_DOMAIN}")).is_none());
+    assert!(routes.sources(staging).is_empty());
+    c.settle().await;
+    // And so does deleting the project.
+    app.delete_json(&format!("/v1/projects/{project}"), owner, json!({ "confirm_name": "Shop" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert!(instances(&c.desired(&third).await).is_empty());
+    assert_eq!(c.router.snapshot().await.0["services"], json!([]));
+    c.settle().await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM deployments").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Managed variables reach the instances, and rotating a database password
+/// restarts the services that use it.
+#[tokio::test]
+async fn managed_variables_and_rotation_restart() {
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.1-1".to_owned()),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0".to_owned()),
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let db = app.post_empty(&format!("/v1/environments/{prod}/database"), owner).await;
+    db.assert(StatusCode::CREATED, "");
+    let db_id = db.id_at("/id");
+
+    let d1 = c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let desired = c.desired(&c.node).await;
+    let web = of_service(&desired, "web")[0].clone();
+    let url = web["spec"]["secret_env"]["DATABASE_URL"].as_str().expect("DATABASE_URL").to_owned();
+    assert!(url.starts_with("postgres://app."), "the app role's URL");
+    assert!(web["spec"]["secret_env"]["DATABASE_MIGRATION_URL"].is_string());
+    // The database is reached through a DB router, by name.
+    assert_eq!(web["spec"]["hosts"]["db.oxarium.internal"], c.router_overlay);
+    assert_eq!(web["spec"]["isolation"]["egress_routers"], json!([c.router_overlay]));
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false);
+
+    // Rotation: a restart deployment by the system, with the new value.
+    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
+    let restart = latest.body["data"][0].clone();
+    assert_ne!(restart["id"], d1["id"], "{}", latest.text);
+    assert_eq!(restart["source"], json!({ "type": "deployment", "deployment_id": d1["id"], "kind": "restart" }));
+    assert_eq!(restart["created_by"]["type"], "system");
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], true);
+    let done = c.finish(uuid_at(&restart, "/id")).await;
+    assert_eq!(done["status"], "ready", "{done}");
+    let desired = c.desired(&c.node).await;
+    let new = of_service(&desired, "web").into_iter().find(|i| i["id"] != web["id"]).expect("a new instance");
+    let rotated = new["spec"]["secret_env"]["DATABASE_URL"].as_str().unwrap();
+    assert_ne!(rotated, url);
+    assert_eq!(new["spec"]["image"], image("web", 1));
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false);
+    // Neither value is in an API answer or the audit log.
+    let password = |u: &str| u.split('@').next().unwrap().rsplit(':').next().unwrap().to_owned();
+    let answers = [
+        app.get(&format!("/v1/environments/{prod}/deployments"), owner).await.text,
+        app.get(&format!("/v1/environments/{prod}/services"), owner).await.text,
+        app.get(&format!("/v1/workspaces/{}/audit?limit=100", c.owner.workspace_id), owner).await.text,
+    ];
+    for answer in &answers {
+        assert!(!answer.contains(&password(&url)) && !answer.contains(&password(rotated)), "{answer}");
+    }
+    assert!(answers[2].contains("service.restarted"), "{}", answers[2]);
+    // While a deployment is in progress no second restart is queued.
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    let list = app.get(&format!("/v1/environments/{prod}/deployments"), owner).await;
+    assert_eq!(list.body["data"].as_array().unwrap().len(), 3, "{}", list.text);
+    assert_eq!(c.finish(r.id_at("/id")).await["status"], "ready");
+    assert_eq!(c.runtime(prod, "web").await["config_stale"], false, "the release took the rotated value");
+}

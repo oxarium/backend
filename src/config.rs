@@ -1064,4 +1064,64 @@ mod tests {
         // image, endpoint, bucket, keys missing, memory, port
         assert_eq!(err.len(), 6, "{err:?}");
     }
+
+    #[test]
+    fn compute_settings() {
+        let base = [("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+        let cfg = config(&base).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!cfg.compute.enabled(), "off until APPS_DOMAIN and HTTP_ROUTER_IMAGE are set");
+        assert_eq!(cfg.compute.sandbox, Sandbox::Gvisor);
+        assert_eq!(cfg.compute.http_router_replicas, 1);
+        assert_eq!(cfg.compute.drain, Duration::from_secs(30));
+        assert!(!cfg.compute.build_on_system_node);
+        let free = &cfg.compute.free;
+        assert_eq!((free.cpu_millis, free.memory_bytes, free.sleep_after_s), (250, 256 << 20, Some(300)));
+        assert_eq!((free.max_cpu_millis, free.max_memory_bytes, free.max_replicas), (250, 256 << 20, 1));
+        let paid = &cfg.compute.paid;
+        assert_eq!((paid.cpu_millis, paid.memory_bytes, paid.sleep_after_s), (500, 512 << 20, None));
+        assert_eq!((paid.max_cpu_millis, paid.max_memory_bytes, paid.max_replicas), (4000, 8192 << 20, 10));
+        assert_eq!((cfg.compute.static_cpu_millis, cfg.compute.static_memory_bytes), (50, 32 << 20));
+
+        // One of the two is not enough.
+        let mut half = base.to_vec();
+        half.push(("APPS_DOMAIN", "Apps.Example.com"));
+        let cfg = config(&half).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!cfg.compute.enabled());
+        assert_eq!(cfg.compute.apps_domain.as_deref(), Some("apps.example.com"));
+
+        let mut full = half.clone();
+        full.extend([
+            ("HTTP_ROUTER_IMAGE", "registry.example/oxarium-http-router:0.4.0"),
+            ("HTTP_ROUTER_REPLICAS", "2"),
+            ("COMPUTE_SANDBOX", "runc"),
+            ("APP_FREE_SLEEP_AFTER_S", "never"),
+            ("APP_PAID_MAX_REPLICAS", "4"),
+            ("COMPUTE_DRAIN_S", "0"),
+            ("BUILD_ON_SYSTEM_NODE", "true"),
+            ("TRUSTED_PROXIES", "203.0.113.0/24, 198.51.100.7"),
+        ]);
+        let cfg = config(&full).unwrap_or_else(|e| panic!("{e}"));
+        assert!(cfg.compute.enabled());
+        assert_eq!(cfg.compute.sandbox, Sandbox::Runc);
+        assert_eq!(cfg.compute.http_router_replicas, 2);
+        assert_eq!(cfg.compute.free.sleep_after_s, None);
+        assert_eq!(cfg.compute.paid.max_replicas, 4);
+        assert_eq!(cfg.compute.drain, Duration::ZERO);
+        assert!(cfg.compute.build_on_system_node);
+        assert_eq!(cfg.trusted_proxies.len(), 2);
+
+        let mut bad = base.to_vec();
+        bad.extend([
+            ("APPS_DOMAIN", "not a domain"),
+            ("HTTP_ROUTER_IMAGE", "has space"),
+            ("COMPUTE_SANDBOX", "kata"),
+            ("APPS_TLS_CERT_FILE", "/etc/oxarium/apps.crt"),
+            ("APP_PAID_MAX_CPU_MILLIS", "100"),
+            ("APP_FREE_MEMORY_MB", "1"),
+        ]);
+        let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
+        // domain, image, sandbox, certificate without key, certificate without
+        // domain, paid maximum below the paid default, free memory
+        assert_eq!(err.len(), 7, "{err:?}");
+    }
 }

@@ -154,11 +154,14 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
         *known = seen;
         changed
     };
+    let mut effects = Effects::default();
     if !changed.is_empty() {
         repo::compute::enqueue_for_nodes(&mut *conn, &changed).await?;
+        // Upstreams on a node that went down or came back (a node that
+        // reports again after `down` does so without any instance change).
+        effects.http_routes_changed = true;
     }
 
-    let mut effects = Effects::default();
     let mut more = false;
     for round in 0..ROUNDS {
         let ids = repo::compute::take_due(&mut *conn, BATCH).await?;

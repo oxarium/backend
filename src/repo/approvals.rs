@@ -284,13 +284,15 @@ pub async fn expire_due(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<u
         "WITH expired AS ( \
            UPDATE approvals SET status = 'expired', value_key_id = NULL, value_sealed = NULL, decided_at = expires_at \
            WHERE status = 'pending' AND expires_at <= now() AND ($1::uuid IS NULL OR id = $1) \
-           RETURNING id, workspace_id, project_id, environment_id, action, key, database_id) \
+           RETURNING id, workspace_id, project_id, environment_id, action, key, database_id, deployment_id, \
+                     service_id) \
          INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, metadata) \
          SELECT workspace_id, 'system', NULL, 'system', 'approval.expired', 'approval', id::text, \
                 COALESCE(key, action), project_id, \
                 jsonb_strip_nulls(jsonb_build_object('approval_action', action, 'environment_id', environment_id, \
-                                                     'key', key, 'database_id', database_id)) \
+                                                     'key', key, 'database_id', database_id, \
+                                                     'deployment_id', deployment_id, 'service_id', service_id)) \
          FROM expired",
     )
     .bind(only)

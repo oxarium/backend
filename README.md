@@ -1,7 +1,7 @@
-# Oxarium control plane API (iteration 3: managed databases)
+# Oxarium control plane API (iteration 4: compute and deploy, slice 1)
 
-Rust implementation of `../contract/openapi.yaml`, `../contract/fleet-protocol.md` and
-`../contract/database.md`:
+Rust implementation of `../contract/openapi.yaml`, `../contract/fleet-protocol.md`,
+`../contract/database.md` and (slice 1: pre-built images) `../contract/compute.md`:
 accounts with TOTP MFA (required for owners, admins and operators), workspaces, roles and
 invitations, projects and environments, write-only encrypted environment variables, API tokens
 for agents, approvals for agent changes to production, an append-only audit log, and the
@@ -11,13 +11,18 @@ for system workloads; and **managed Postgres**: one database per environment plu
 DB, placed on `db-free` / `db-paid` nodes, managed `DATABASE_URL` variables, control-plane
 generated SCRAM credentials, DB routers fed by a routes long-poll, backups with point-in-time
 restore, make-before-break restore / move / tier change, temporary logins, an SQL console,
-schema browser and a WebSocket tunnel for the CLI.
+schema browser and a WebSocket tunnel for the CLI; and **compute**: services, deployments of
+pre-built images released make-before-break onto `compute` nodes behind HTTP routers fed by a
+routes long-poll, with rollback, promote, restart, cron runs and approvals for agents on
+production (see "Compute and deploy").
 
 Stack: Rust 1.100 (edition 2024), axum 0.8 on hyper 1 (HTTP/1.1 only), tokio, sqlx 0.9 +
 Postgres 18, rustls 0.23 (TLS 1.3, ring), rcgen 0.14 + x509-parser 0.18 (fleet CA), Argon2id,
 XChaCha20-Poly1305, totp-rs, governor, tracing (JSON), mimalloc; iteration 3 adds axum `ws`
-(tungstenite), rusty-s3 (SigV4 signing only) and a ~500-line Postgres wire client of its own. Static musl binary on a
-`scratch` image.
+(tungstenite), rusty-s3 (SigV4 signing only) and a ~500-line Postgres wire client of its own;
+iteration 4 adds `toml` 1.2 (parse only: `oxarium.toml`, at most 64 KiB, into a strict set of
+keys; pulls in `toml_parser`, `toml_datetime`, `serde_spanned`, `winnow`; no advisories).
+Static musl binary on a `scratch` image.
 
 ## Run it
 
@@ -65,7 +70,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `PUBLIC_DASHBOARD_URL` | first allowed origin | base of invitation links; its origin is also CSRF-allowed |
 | `COOKIE_SECURE` | `true` | `__Host-sid` + `Secure` + HSTS; `false` only for local HTTP (`sid`) |
 | `SETUP_TOKEN` | generated + logged once | first-run setup secret (16–128 chars) |
-| `TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-For` is honoured |
+| `TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-For` is honoured; also sent to HTTP routers (`trusted_proxies` of the routes snapshot) |
 | `REQUEST_TIMEOUT_SECS` | `30` | per-request timeout (`503`) |
 | `DB_MAX_CONNECTIONS` | `10` | pool size (compose sets 20) |
 | `API_MAX_IN_FLIGHT` | `256` | `/v1/*` requests in progress at once; more are answered `503 overloaded` at once (see "Load shedding") |
@@ -92,6 +97,16 @@ All variables are read once and validated at startup; every problem is reported 
 | `BACKUP_S3_FORCE_PATH_STYLE` | `true` | `http://host/bucket/key` URLs; `false` for virtual-hosted style |
 | `DB_FREE_CPU_MILLIS` / `_MEMORY_MB` / `_QUOTA_MB` / `_SLEEP_AFTER_S` | `250` / `256` / `1024` / `600` | free tier (`db-free` pool); `SLEEP_AFTER_S` is 60–86400 or `never` |
 | `DB_PAID_CPU_MILLIS` / `_MEMORY_MB` / `_QUOTA_MB` / `_SLEEP_AFTER_S` | `1000` / `1024` / `10240` / `never` | paid tier (`db-paid` pool) |
+| `APPS_DOMAIN`, `HTTP_ROUTER_IMAGE` | empty | default hostnames are `<service>-<project ref>.<APPS_DOMAIN>`; image of the `http-router` system workload. Compute is offered (`compute` in `/v1/meta` `features`) only when both are set; otherwise compute endpoints answer `409 compute_not_ready` |
+| `HTTP_ROUTER_REPLICAS` | `1` | replicas of the `http-router` system workload (`edge` pool, host network), 0–100 |
+| `APPS_TLS_CERT_FILE`, `APPS_TLS_KEY_FILE` | empty | the operator's certificate for `*.<APPS_DOMAIN>` (PEM; both or none; needs `APPS_DOMAIN`). Checked at startup, stored with the key sealed, served to routers |
+| `COMPUTE_SANDBOX` | `gvisor` | sandbox of tenant containers: `gvisor` or `runc`. Operators can set `runc` per service only when this is `runc` |
+| `APP_FREE_CPU_MILLIS` / `_MEMORY_MB` / `_SLEEP_AFTER_S` | `250` / `256` / `300` | free tier: exactly this size, 1 replica, sleeps after at most this idle time (`never` = no sleep) |
+| `APP_PAID_CPU_MILLIS` / `_MEMORY_MB` / `_SLEEP_AFTER_S` | `500` / `512` / `never` | paid tier defaults |
+| `APP_PAID_MAX_CPU_MILLIS` / `_MAX_MEMORY_MB` / `_MAX_REPLICAS` | `4000` / `8192` / `10` | what a paid service may ask for |
+| `APP_STATIC_CPU_MILLIS` / `_MEMORY_MB` | `50` / `32` | size of a service with the `static` runtime |
+| `COMPUTE_DRAIN_S` | `30` | seconds an old instance keeps in-flight requests after a release switched (0–300) |
+| `BUILD_ON_SYSTEM_NODE` | `false` | parsed only (builds are a later slice) |
 
 `.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
 `BIND_ADDR` (used by the image's `HEALTHCHECK`, since the image has no shell).
@@ -465,6 +480,208 @@ inside it with a temporary login (`POST …/sessions`, TTL 60 s–8 h).
 - Node detail (`GET /v1/admin/nodes/{id}`, `instances[]`) lists postgres instances too
   (`kind: postgres`, `workload_id: null`, `workload_name` = ref, `database_id` set). There is
   no `GET /v1/admin/instances` list (the contract has none).
+
+## Compute and deploy (iteration 4, slice 1)
+
+Implements the control-plane core of `../contract/compute.md`, the compute parts of
+`openapi.yaml` and of `fleet-protocol.md` ("App instances", "HTTP router endpoints") for
+**pre-built images**: deploy, run, route, roll back. Off unless `APPS_DOMAIN` and
+`HTTP_ROUTER_IMAGE` are set (`compute` in `/v1/meta` `features`; otherwise every compute
+endpoint answers `409 compute_not_ready`, after `404`/`403`).
+
+**Model.** A project has up to 10 **services** (`web`, `api`, `worker`, `cron`; the definition
+is the stored `ServiceConfig`, written by hand through the API or by the `oxarium.toml` of a
+deployment, which wins key by key: `config_keys_from_file`). An environment runs a service as a
+**service runtime** (`service_runtimes`: tier, replicas, resources, sleep, `public`, the
+deployment and image it serves). A **deployment** carries one image per service
+(`deployment_services`, with the service's configuration as it was) and moves
+`queued → planned → (awaiting_approval) → migrating → releasing → ready`, or ends `failed`,
+`canceled`, `superseded`. App instances are rows of `instances` (`kind = 'container'`,
+`service_id`/`environment_id`/`deployment_id` set) placed on `compute` nodes (`system` accepts
+everything); memory is overcommitted 2.0 there, CPU never.
+
+**Controller** (`src/compute/controller.rs`). There is no task per service or deployment.
+Everything that needs a look puts the environment into `compute_attention` (an upsert with a
+due time): API changes after their commit, node reports that change an app instance (inside the
+report's own statement), node status/health changes, timers the controller sets for itself
+(health-gate deadlines, drains), and a resync once a minute. The fleet scheduler's loop (one
+leader, advisory lock) takes the due environments after its own pass, at most 8 rounds of 50,
+and does one step per environment and transaction under the environment's row lock:
+
+- `queued → planned` (nothing to build or plan in this slice), `planned → awaiting_approval`
+  with a `deployment.release` approval when a token deploys or promotes to production,
+  `→ migrating → releasing` (migration files are stored, not run). Entering `releasing` seals
+  the environment's variables as the deployment takes them (`deployment_env`, XChaCha20-Poly1305
+  with the deployment id as AAD) and records the variables version.
+- **Release** (`src/compute/release.rs`, pure): services start in rank order (workers and cron,
+  then api, then web). The new set of a rank is placed next to the old one and must report
+  healthy before the next rank starts (deadline: `health.start_timeout_s` + 120 s for pull and
+  placement). When all are healthy the runtimes switch to the new deployment and one routes
+  generation moves every service; old instances get `draining_since` (routed: 30 s, then
+  `desired_state: stopped`, removed when the agent reports them stopped or after
+  `stop_grace_s`; workers stop at once; a cron instance stays while it reports a run in
+  progress, up to its timeout). A failed or late instance fails the deployment
+  (`unhealthy`, `image_pull_failed`): its instances are removed and the old ones never stopped
+  serving.
+- **Recreate** when the service asks (`deploy.strategy = "recreate"`) or the new set does not
+  fit next to the old one: the old instances are removed, the routed service is marked
+  `releasing` (the router holds requests) and the new set starts. Nothing to recreate and no
+  room: `failed / insufficient_capacity`.
+- **Steady state:** replica count, instances lost with a down node (placed again), instances on
+  a draining node and instances whose resources or sandbox no longer match the runtime
+  (replaced make-before-break without a deployment), `hosts` / `isolation` / `sleep_after_s` /
+  `health` / `schedule` converged in place when routers or settings change, leftovers of failed
+  deployments removed. A runtime that cannot be placed says `unschedulable` and is retried
+  every 15 s.
+- One deployment at a time per environment: a new one supersedes those still waiting (their
+  pending approval is closed) and waits in `queued` while another is `migrating`/`releasing`.
+  Cancel works until `migrating` starts (`409 deployment_in_progress` after).
+- **Rollback** and **promote** are new deployments from the images of an earlier ready one
+  (`source: {type: deployment, kind: rollback|promote}`); **restart**
+  (`POST /v1/environments/{id}/restart`, and automatically when a managed variable is rotated)
+  is one too (`kind: restart`): same images, the variables of now, make-before-break.
+
+**Routes** (`src/compute/routes.rs`). `fleet_state.http_routes_generation` is bumped after every
+committed change routers must see; `GET /agent/v1/http-router/routes?since=&wait=` is the same
+long-poll machinery as the DB routers' (snapshot built once per generation and replica,
+streamed from a repeatable-read cursor, shared by all waiters, `NOTIFY` between replicas).
+
+**Hostnames and certificates.** `<service>-<project ref>.<APPS_DOMAIN>` for production,
+`<service>-<environment>-<project ref>.<APPS_DOMAIN>` for previews (cut to 63 characters with
+the first 6 hex characters of SHA-256(environment name)). `projects.ref` is 10 random
+characters `[a-z0-9]`, first a letter. With `APPS_TLS_CERT_FILE`/`APPS_TLS_KEY_FILE` the
+operator's wildcard certificate is checked at startup (chain parses, key matches, DNS names),
+stored with its key sealed and handed to routers in the snapshot; hosts it covers reference it.
+
+**Layout.** `src/compute/` (`config.rs` `oxarium.toml` and `ServiceConfig`, `hostnames.rs`,
+`spec.rs` desired-state spec and secrets, `release.rs`, `controller.rs`, `routes.rs`,
+`model.rs` API bodies, `mod.rs` router workload, operator certificate, maintenance),
+`src/service/compute.rs` and `deployments.rs` (authorization, transactions, audit),
+`src/repo/compute.rs` (SQL), `src/http/handlers/compute.rs`, `migrations/0005_compute.sql`.
+Lock order: approval → deployment rows; environment row (first lock of every compute change)
+→ project row → node rows → instances and runtimes. Variable writes do not take the
+environment row (their version lives in `environment_versions`).
+
+### API operations of iteration 4
+
+Implemented: `listServices`, `createService`, `getService`, `updateService`, `deleteService`
+(`/v1/projects/{id}/services`, `/v1/services/{id}`), `listServiceRuntimes`,
+`getServiceRuntime`, `updateServiceRuntime`, `DELETE` (stop running a service in an
+environment) under `/v1/environments/{id}/services[/{service_id}]`, `…/runs` (`GET` the last
+100 cron runs, `POST` run now), `POST /v1/environments/{id}/restart`,
+`PATCH /v1/admin/environments/{id}/services/{service_id}` (tier, resources, sandbox),
+`/v1/environments/{id}/deployments` (`GET` paged with `status=`, `POST` for
+`source.type = images`), `GET /v1/deployments/{id}`, `…/cancel`, `…/promote`,
+`POST /v1/environments/{id}/rollback`, `GET /v1/projects/{id}/summary`,
+`GET /v1/workspaces/{id}/approvals?project_id=`, approvals `deployment.release`,
+`service.update`, `service.remove`, `service.run`, scopes `deployments:read`,
+`deployments:write`, `logs:read`.
+
+Left for later slices (they answer `404`, or as noted): `source.type = git | upload`
+(`409 builds_unavailable`) and everything about builds and uploads, migration planning and
+execution (`migrations[]` and `seed` are stored; `Deployment.migrations` stays `null`; the
+release command is recorded as `skipped`), logs, custom domains and ACME, GitHub, registry
+tokens, preview environments per branch (`preview` in the request is `422 not_supported`),
+the `static` runtime's image (the sizing and spec rules exist).
+
+### What the node agent must match
+
+App instances arrive in `GET /agent/v1/desired` like other instances (`kind: "container"`,
+`workload_id: null`) with this `spec`:
+
+| Field | Value |
+| --- | --- |
+| `image` | as deployed, always `…@sha256:<64 hex>` |
+| `sandbox` | `gvisor` or `runc` (`COMPUTE_SANDBOX`, an operator override per service, `runc` for the `static` runtime) |
+| `command` | only when the service has `start`: `["/bin/sh", "-c", <start>]`; absent = the image's own |
+| `env` | `PORT`, `OXARIUM_ENVIRONMENT`, `OXARIUM_ENVIRONMENT_KIND`, `OXARIUM_PROJECT_ID`, `OXARIUM_SERVICE`, `OXARIUM_DEPLOYMENT_ID`, and when known `OXARIUM_GIT_SHA`, `OXARIUM_URL` |
+| `secret_env` | the environment's variables as the release took them (including managed ones such as `DATABASE_URL`); `{}` for the `static` runtime. Only in the desired state, never stored in clear |
+| `image_pull` | absent in this slice (images are pulled anonymously) |
+| `resources` | `{cpu_millis, memory_bytes}` |
+| `ports` | routed services: `[{name: "http", container_port: <port>, protocol: "tcp"}]`; worker and cron: `[]` |
+| `health` | routed: `{http_path, port, interval_s: 10, timeout_s: 2, failure_threshold: 3, start_timeout_s: 60}` (defaults; `http_path: null` = TCP accept on the port); worker and cron: `null` |
+| `restart` | `always`; cron `never` |
+| `stop_grace_s` | default 10 |
+| `sleep_after_s` | routed services: seconds or `null` (never); `null` for worker and cron |
+| `service` | `{id, environment_id, deployment_id, kind}` |
+| `isolation` | `{group: <environment id>, ingress_from: ["<http router overlay>/32", …], egress_routers: [<router overlay addresses, HTTP and DB>]}` |
+| `hosts` | `<service>.internal` for every routed service of the environment → one HTTP router's overlay address; `db.oxarium.internal` → one DB router's |
+| `schedule` | cron: `{cron: "<5 fields, UTC>", timeout_s: 900}`; others `null` |
+
+`hosts`, `isolation`, `sleep_after_s`, `health` and `schedule` change in place (same instance
+id, new generation); anything else comes as a new instance. `desired_state: stopped` asks for
+`SIGTERM`, then `SIGKILL` after `stop_grace_s`. Reports may carry `state: sleeping` and an
+`app` block per instance: `{connections, last_active_at, last_exit: oom|error|signal,
+exit_code, memory_bytes, cpu_millis, runs: [{scheduled_for, started_at,
+finished_at, state: succeeded|failed|timeout|skipped_overlap|running, exit_code}]}` (at most 20
+runs per report; a run is reported again when it ends, keyed by `scheduled_for`; while the
+newest run is `running` an old cron instance is kept through its drain). A failure
+message containing `pull` is shown as `image_pull_failed`, one containing `sandbox` or `runsc`
+as `sandbox_unavailable`. Operations: `instance.run` (`params.instance_id`, deadline 10 min;
+the run it starts is reported like a scheduled one and recorded as `manual`) and `image.prune`
+(`params.keep`: the `sha256:…` digests the node's app instances use; weekly per node, deadline
+1 h). The wake endpoint routers call is `https://<node overlay>:8491/node/v1/instances/{id}/wake`.
+
+### What the HTTP router must match
+
+The `http-router` system workload: pool `edge`, host network, `runc`, identity `http-router`,
+no environment variables of its own (the agent supplies the identity ones), 500 m / 256 MiB,
+health `GET /healthz` on loopback port 9480, host ports 443 and 80 on the advertise address,
+80 on the overlay address (allowed from the fleet's instance and overlay ranges). Its service
+certificate (`POST /agent/v1/instances/{id}/certificate`) is accepted only on
+`/agent/v1/http-router/*`.
+
+`GET /agent/v1/http-router/routes?since=&wait=` → `204` when unchanged, else:
+
+```
+{ "generation": 12, "apps_domain": "apps.example.com", "trusted_proxies": ["203.0.113.0/24"],
+  "certificates": [{ "id", "names", "chain_pem", "key_pem", "not_after" }],
+  "acme_challenges": [],
+  "services": [{ "id", "environment_id", "name", "status": "active|releasing",
+                 "internal_name": "<name>.internal", "port",
+                 "limits": { "max_requests", "max_body_bytes", "response_head_timeout_s" },
+                 "upstreams": [{ "instance_id", "node_id", "address", "port",
+                                 "state": "running|sleeping|draining", "wake_url" }] }],
+  "hosts": [{ "hostname", "service_id", "certificate_id", "redirect_to" }],
+  "environments": [{ "id", "sources": ["<instance address>", …] }] }
+```
+
+`services[].id` is the service **runtime** id (a service in one environment), so it is unique
+in the snapshot; `hosts[].service_id` refers to it. Internal names resolve per environment:
+a request arriving on the overlay listener belongs to the environment whose `sources` hold its
+peer address. Limits: `max_requests` 200 (free) / 2000 (paid), `max_body_bytes` 100 MiB,
+`response_head_timeout_s` 60. Upstreams list only instances of the deployment being served that
+run and are not unhealthy (`running`), sleep (`sleeping`: call `wake_url`, then proxy), or
+drain after a switch (`draining`: no new requests). `status: releasing` with no upstream means
+"hold requests" (recreate). `POST /agent/v1/http-router/report` (`204`):
+`{router_version, services: [{id, requests, status_2xx…5xx, bytes_in, bytes_out,
+latency_p50_ms, latency_p95_ms, wakes: {count, p50_ms, p95_ms, max_ms}, held, shed}]}`,
+counters since the previous report; unknown ids are ignored.
+
+### Deviations from the contract and open decisions
+
+- `source.type = deployment` is not accepted on create (the openapi enum is
+  `git | upload | images`); promote, rollback and restart create such deployments.
+- A new deployment also supersedes one that is `planned` or `awaiting_approval`; the pending
+  approval is closed as rejected with a note. Canceling a deployment that waits for approval
+  closes the approval the same way.
+- `oxarium.toml`: `deploy = { strategy = … }` is stored as `deploy_strategy`. A service named in
+  the file without an image in the deployment is created or updated but not released. A file
+  that would change an existing service's kind fails the deployment (`config_invalid`).
+- A `config_invalid` deployment is still created (`201`, `status: failed`,
+  `status_detail` names the key); shape errors of the request itself are `422`.
+- The service limit and "service still runs somewhere" are `409 conflict`.
+- `ServiceRuntime.instances` lists draining instances of the previous deployment too (each
+  with its `deployment_id`) until they are asked to stop.
+- `ProjectSummary.compute` is `null` when compute is not configured or the caller may not
+  read it; `approvals.pending` and `last_activity` likewise fall back to `0` / `null`.
+- Runtime changes: tokens on production are held (`service.update`) whoever created them;
+  humans need admin there. Removing a service from an environment is admin+ (tokens of
+  admins; production → `service.remove` approval).
+- A manual cron run is recognised as the first run its instance reports as started after the
+  `instance.run` operation was created (reports carry no trigger).
+- `COMPUTE_DRAIN_S` (default 30, the contract's value) exists for tests and small installations.
+- Paid services get `max_requests: 2000` (the contract only gives the free value).
 
 ## Tests
 

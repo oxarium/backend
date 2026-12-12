@@ -266,6 +266,11 @@ ALTER TABLE instances
     -- Set when a release switched the routes away from this instance: it is
     -- listed as `draining`, stopped after 30 s and removed after its stop grace.
     ADD COLUMN draining_since timestamptz,
+    -- Reports about this generation or a later one describe the container
+    -- as it runs now. `hosts`, `isolation`, `sleep_after_s`, `health` and
+    -- `schedule` change in place: they raise `generation` but not this, so
+    -- a running instance keeps its routes while the agent catches up.
+    ADD COLUMN run_generation bigint NOT NULL DEFAULT 1,
     -- The agent's `app` report block (connections, last exit, memory, CPU).
     ADD COLUMN app jsonb;
 ALTER TABLE instances DROP CONSTRAINT instances_kind_check;

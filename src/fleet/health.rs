@@ -19,6 +19,9 @@ const INTERVAL: Duration = Duration::from_secs(5);
 pub async fn run_once(state: &AppState) -> AppResult<usize> {
     let changes = repo::fleet::refresh_health(&state.db).await?;
     let mut reschedule = false;
+    // HTTP routers stop sending requests to a node that is down, and start
+    // again when it is back, without waiting for the controller.
+    let mut routes = false;
     let audit = AuditCtx::system();
     let mut tx = state.db.begin().await?;
     for change in &changes {
@@ -26,6 +29,7 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
             "node health changed");
         if change.new == NodeHealth::Down || change.old == NodeHealth::Down {
             reschedule = true;
+            routes = state.config.compute.enabled();
             repo::audit::insert(
                 &mut *tx,
                 &audit
@@ -42,6 +46,9 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
     tx.commit().await?;
     if reschedule {
         state.fleet.kick_scheduler();
+    }
+    if routes {
+        crate::compute::routes::changed(state).await;
     }
     Ok(changes.len())
 }

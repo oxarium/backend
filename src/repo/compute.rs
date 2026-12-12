@@ -398,6 +398,9 @@ pub struct AppInstanceRow {
     pub desired_state: String,
     pub state: String,
     pub state_generation: Option<i64>,
+    /// Reports from this generation on are about the container as it runs
+    /// now (in-place spec changes raise `generation` only).
+    pub run_generation: i64,
     pub healthy: Option<bool>,
     pub message: Option<String>,
     pub restarts: i32,
@@ -409,16 +412,17 @@ pub struct AppInstanceRow {
 }
 
 impl AppInstanceRow {
-    /// The reported state is about the current generation.
+    /// The reported state is about the container as it is wanted now.
     pub fn current(&self) -> bool {
-        self.state_generation == Some(self.generation)
+        self.state_generation.is_some_and(|g| g >= self.run_generation)
     }
 }
 
 macro_rules! app_instance_columns {
     () => {
         "id, node_id, service_id, deployment_id, generation, spec, cpu_millis, memory_bytes, \
-     desired_state, state, state_generation, healthy, message, restarts, started_at, address, draining_since, app, \
+     desired_state, state, state_generation, run_generation, healthy, message, restarts, started_at, address, \
+     draining_since, app, \
      created_at"
     };
 }
@@ -499,7 +503,8 @@ pub async fn set_draining(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), s
 /// Asks the agent to stop an instance (a new generation).
 pub async fn stop_instance(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE instances SET desired_state = 'stopped', generation = generation + 1, generation_since = now() \
+        "UPDATE instances SET desired_state = 'stopped', generation = generation + 1, \
+                run_generation = generation + 1, generation_since = now() \
          WHERE id = $1 AND desired_state <> 'stopped'",
     )
     .bind(id)
@@ -1439,7 +1444,7 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
         "SELECT r.id AS runtime_id, r.environment_id, s.name, r.tier, r.public, r.route_status, \
                 (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
                 e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
-                i.state_generation = i.generation AS state_current, i.healthy, i.desired_state, \
+                i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
                 i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
                 n.overlay_address, n.health AS node_health \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \

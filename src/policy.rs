@@ -391,4 +391,45 @@ mod tests {
         let pinned = Access::for_token(ws, ScopeSet::all(), Role::Owner, Some(Uuid::now_v7()));
         assert!(!ok(&pinned, WorkspaceDatabaseRead));
     }
+
+    /// compute.md "Permissions and approvals", the rows of slice 1.
+    #[test]
+    fn compute_matrix() {
+        let ws = Uuid::now_v7();
+        let viewer = Access::for_account(ws, Uuid::now_v7(), Role::Viewer);
+        let dev = Access::for_account(ws, Uuid::now_v7(), Role::Developer);
+        let admin = Access::for_account(ws, Uuid::now_v7(), Role::Admin);
+        let owner = Access::for_account(ws, Uuid::now_v7(), Role::Owner);
+        let humans = |a: Action| [ok(&viewer, a), ok(&dev, a), ok(&admin, a), ok(&owner, a)];
+        assert_eq!(humans(ComputeRead), [true, true, true, true]);
+        assert_eq!(humans(ServiceWrite), [false, true, true, true]);
+        assert_eq!(humans(ServiceDelete), [false, false, true, true]);
+        assert_eq!(humans(DeploymentWrite), [false, true, true, true]);
+        assert_eq!(humans(RuntimeWrite), [false, true, true, true]);
+        assert_eq!(humans(RuntimeWriteProduction), [false, false, true, true]);
+        assert_eq!(humans(RuntimeRemove), [false, false, true, true]);
+
+        let read = Access::for_token(ws, [Scope::DeploymentsRead].into_iter().collect(), Role::Developer, None);
+        let write = Access::for_token(ws, [Scope::DeploymentsWrite].into_iter().collect(), Role::Developer, None);
+        let logs = Access::for_token(ws, [Scope::LogsRead].into_iter().collect(), Role::Developer, None);
+        assert!(ok(&read, ComputeRead) && !ok(&read, DeploymentWrite) && !ok(&read, ServiceWrite));
+        assert!(ok(&write, DeploymentWrite) && ok(&write, ServiceWrite) && ok(&write, RuntimeWrite));
+        assert!(!ok(&write, ComputeRead), "write does not imply read");
+        assert!(!ok(&logs, ComputeRead) && !ok(&logs, DeploymentWrite));
+        // Deleting a service definition is human-only.
+        let all = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
+        assert_eq!(all.require(ServiceDelete).err().map(|e| e.code()), Some(ErrorCode::Forbidden));
+        // A token never has more than its creator: a viewer's token cannot deploy.
+        let viewer_token = Access::for_token(ws, ScopeSet::all(), Role::Viewer, None);
+        assert!(ok(&viewer_token, ComputeRead) && !ok(&viewer_token, DeploymentWrite));
+        // A pinned token reaches its project's compute and nothing else's.
+        let project = Uuid::now_v7();
+        let pinned = Access::for_token(ws, ScopeSet::all(), Role::Owner, Some(project));
+        assert!(pinned.require_in_project(DeploymentWrite, project).is_ok());
+        assert_eq!(
+            pinned.require_in_project(DeploymentWrite, Uuid::now_v7()).err().map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+        assert!(pinned.allows_in_project(ComputeRead, project) && !pinned.allows_in_project(ComputeRead, ws));
+    }
 }

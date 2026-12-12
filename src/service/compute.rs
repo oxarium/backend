@@ -712,6 +712,10 @@ pub async fn update_runtime(
     access.require_in_project(Action::RuntimeWrite, env_ref.project_id)?;
     ensure_enabled(state)?;
     let env = compute_env(state, env_ref.id).await?;
+    // Humans need admin on production; tokens are held for approval there.
+    if env.kind == EnvironmentKind::Production && !caller.principal.is_token() {
+        access.require_in_project(Action::RuntimeWriteProduction, env.project_id)?;
+    }
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     let change = parse_change(&req, rt.kind)?;
     check_tier(&state.config.compute, rt.tier, &change)?;
@@ -722,9 +726,6 @@ pub async fn update_runtime(
             let params = serde_json::to_value(&change).map_err(AppError::internal)?;
             let approval = hold(state, &audit, &env, ApprovalAction::ServiceUpdate, &rt, detail, params).await?;
             return Ok(Outcome::HeldForApproval(Box::new(approval)));
-        }
-        if env.kind == EnvironmentKind::Production {
-            access.require_in_project(Action::RuntimeWriteProduction, env.project_id)?;
         }
         let mut tx = state.db.begin().await?;
         let env = repo::compute::lock_environment(&mut tx, env.id).await?.ok_or_else(AppError::not_found)?;
