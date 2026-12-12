@@ -122,6 +122,10 @@ All variables are read once and validated at startup; every problem is reported 
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
 | `RELEASE_COMMAND_TIMEOUT_S` | `900` | how long a deployment's release command may run (1–3600) |
 | `BUILD_ON_SYSTEM_NODE` | `false` | builds may run on `system` nodes when there is no `builder` node |
+| `AUTH_DOMAIN` | empty | end-user sign-in (iteration 5): sign-in hosts are `<workspace slug>.<AUTH_DOMAIN>`. `auth` is in `/v1/meta` `features` only with it set and databases and compute available; otherwise the auth endpoints answer `409 auth_not_ready` |
+| `AUTH_BIND_ADDR` | `0.0.0.0:8081` | the auth runtime's listener (plain HTTP behind the HTTP router; started only with `auth` available) |
+| `MAIL_SMTP_URL` | empty | the instance's sender for sign-in emails: `smtp://[user:pass@]host[:587]` (STARTTLS required), `smtps://…[:465]` (implicit TLS), `smtp://host:port?tls=none` (a local catcher only) |
+| `MAIL_FROM` | empty | sender address of `MAIL_SMTP_URL` (`Name <address>`); required with it |
 
 `.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
 `BIND_ADDR` (used by the image's `HEALTHCHECK`, since the image has no shell).
@@ -904,6 +908,85 @@ set and a `builder` node is ready (or `BUILD_ON_SYSTEM_NODE=true`); otherwise a 
   without a result, or no report within `BUILD_TIMEOUT_S` + 2 min fail it.
 - Cancel or supersede removes the build instance. Source and artifacts are deleted after
   the build.
+
+## Unified Auth (iteration 5, slice 1: control plane)
+
+Implements part of `../contract-it5/auth.md`: end-user sign-in settings, signing keys and
+the Workspace DB schemas. **The sign-in flows themselves (`/authorize`, `/token`, pages,
+mail, limits) are not built yet**; they need the runtime to reach a Workspace DB as
+`platform`, which the DB router does not allow yet (below).
+
+- `auth` is in `Meta.features` when `AUTH_DOMAIN` is set and databases and compute are
+  available; otherwise every auth endpoint answers `409 auth_not_ready`.
+- `GET/PUT /v1/workspaces/{id}/auth` (read viewer+ / `auth:read`; write admin+, humans only).
+  `PUT` replaces the document: left-out fields return to their defaults (`signup: open`,
+  methods `email_code` only, no Google client, the instance's sender); only
+  `google.client_secret` and `sender.smtp_password` are kept when left out (the SMTP
+  password only while the workspace keeps its own sender). Secrets are sealed with
+  `ENCRYPTION_KEY` (AAD = workspace + name) and never returned. `enabled: true` checks: a
+  method is on; Google needs client id + secret; `email_code`/`password` need a sender
+  (instance `MAIL_SMTP_URL` or the workspace's); the slug is a DNS label
+  (`^[a-z][a-z0-9-]{0,29}[a-z0-9]$`, not reserved). It then creates the Workspace DB when
+  missing, mints the `platform` role's credentials, ensures a signing key, and writes
+  `OXARIUM_AUTH_ISSUER`, `OXARIUM_CLIENT_ID` and (once per environment) `OXARIUM_SECRET_KEY`
+  as managed variables of every environment (new projects and environments get them at
+  creation). `slug` may change only while the workspace has no users (`409 issuer_in_use`;
+  `409 name_taken`). `custom_domain` is refused (`422 not_supported`) in this slice.
+  Audit: `auth.settings_updated`.
+- `GET/PATCH /v1/projects/{id}/auth`: branding, `disabled_methods` (never the last one),
+  `redirect_uris` / `post_logout_redirect_uris` (≤ 20, exact, https, `http` on loopback only,
+  reverse-domain schemes for native apps; no wildcard, fragment or credentials). Branding and
+  methods: developer+ / `auth:write`; URIs decide where production users are sent and need
+  admin+ (`auth:write` for tokens). `oidc.automatic_redirect_uris` are `/auth/callback` on the
+  default hostnames and active custom domains of the project's public services.
+- `POST /v1/environments/{id}/auth/secret-key/rotate` (admin+, humans only): a new `oxs_…`
+  key (stored as SHA-256), the old one valid 24 h; `OXARIUM_SECRET_KEY` is rewritten and the
+  environment's services restart. Audit `auth.secret_key_rotated`.
+- **Signing keys** (`auth_signing_keys`): ES256 (P-256, `ring`), private half sealed (AAD =
+  workspace + kid), `kid` = first 16 hex of the RFC 7638 thumbprint. The maintenance job
+  rotates keys older than 90 days (`auth.signing_key_rotated`), lists the previous key for
+  24 h and deletes it an hour later.
+- **Auth runtime** listener (`AUTH_BIND_ADDR`, started only with `auth` available): the
+  workspace is chosen by `Host` = `<slug>.<AUTH_DOMAIN>` (one label, any port); unknown
+  hosts and disabled workspaces are `404`. Serves `GET /.well-known/jwks.json`
+  (`Cache-Control: public, max-age=600`). Every answer carries
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Frame-Options:
+  DENY`, `nosniff`, `Referrer-Policy: no-referrer`.
+- **Workspace DB** (system migrations, queued only for workspaces with sign-in enabled):
+  `auth_0001_platform_role` creates the login role `platform` (member of `oxarium_system`,
+  SCRAM verifier from the control plane, `statement_timeout` 15 s);
+  `auth_0002_schema` creates `auth` (users, identities, attributes, user_attributes,
+  consents, project_roles) and `auth_private` (passwords, codes, sessions, grants,
+  refresh_tokens, outbox, attempts), row security on every table (policy for
+  `oxarium_system` members only), the three views of auth.md, revokes `pg_read_all_data`
+  from `readonly` and grants it `SELECT` on what `migration` owns instead. Every script runs
+  twice without error. Deviation: `auth.users.email` is lower-case `text` with a unique
+  index, not `citext` (the extension belongs to the tenant).
+
+### What other repos must change for Unified Auth
+
+- **DB router** (`router`): accept `{"mode":"trusted","ref":…,"role":"platform"}` on the
+  `control` listener, logging in upstream with the `platform` entry of `roles` in the routes
+  snapshot (it is there now, with `client_key`/`server_key`); never accept `platform` on the
+  `pg` listener or in `relay` mode (it has no entry in `logins`).
+- **Node agent** (`node`): role convergence must leave the role `platform` alone (it is not
+  in the instance spec's `roles`; the system migration creates it and sets its verifier);
+  `pg_hba` should admit `platform` only from the routers' addresses. Workspace DB instances
+  must stop making `readonly` a member of `pg_read_all_data` (the migration revokes it, a
+  re-convergence must not grant it back); `SELECT` grants to new `project_<ref>` roles on
+  `auth.user_attributes_view` and `auth.project_users_view` are still to be agreed (the
+  migration grants the roles that exist when it runs).
+- **HTTP router**: route `*.<AUTH_DOMAIN>` (TLS) to the auth runtime as a platform service
+  (`fleet-protocol.md` `services[].platform: "auth"`); not in the routes snapshot yet.
+- **CLI / dashboard**: the three endpoints above (`oxa auth`), `auth:read` / `auth:write`
+  token scopes.
+
+### Not built yet (rest of iteration 5)
+
+Discovery, `/authorize`, `/token`, `/userinfo`, `/revoke`, `/logout`, sessions, consent,
+hosted pages, the mailer, sign-in limits (the runtime needs the router change above); the
+users/attributes API, webhooks, the server API, Google sign-in, custom sign-in domains,
+user counters (`users` are zero until the runtime counts them).
 
 ## Tests
 
