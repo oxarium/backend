@@ -1912,10 +1912,18 @@ impl Apps<'_> {
                 report
             })
             .collect();
-        self.node
-            .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
-            .await
-            .assert(200, "");
+        // This test reports faster than a node may on a quiet machine (20
+        // reports, then two a second): wait as the agent would.
+        let generation = desired["generation"].as_i64().unwrap();
+        let mut answer = self.node.report(generation, Value::Array(reports.clone()), json!([])).await;
+        for _ in 0..20 {
+            if answer.status != 429 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            answer = self.node.report(generation, Value::Array(reports.clone()), json!([])).await;
+        }
+        answer.assert(200, "");
         desired
     }
 
