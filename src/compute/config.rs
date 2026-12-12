@@ -74,7 +74,7 @@ impl KeyError {
 
 fn text(value: &Value, max: usize) -> Result<String, &'static str> {
     match value.as_str() {
-        Some(s) if s.is_empty() => Err("too_short"),
+        Some("") => Err("too_short"),
         Some(s) if s.chars().count() > max => Err("too_long"),
         Some(s) if s.chars().any(char::is_control) => Err("invalid_format"),
         Some(s) => Ok(s.to_owned()),

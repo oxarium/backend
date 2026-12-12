@@ -109,9 +109,16 @@ struct Cluster {
     router: HttpRouterSim,
     /// Overlay address of the edge node (where instances reach the router).
     router_overlay: String,
-    /// What the simulated node says about an instance instead of
-    /// "running and healthy": instance id -> (state, healthy, message).
-    faults: Mutex<HashMap<String, (String, Option<bool>, String)>>,
+    /// What the simulated node says about an instance (by id) instead of
+    /// "running and healthy".
+    faults: Mutex<HashMap<String, Fault>>,
+}
+
+#[derive(Clone)]
+struct Fault {
+    state: &'static str,
+    healthy: Option<bool>,
+    message: &'static str,
 }
 
 impl Cluster {
@@ -203,9 +210,9 @@ impl Cluster {
                 let stopped = inst["desired_state"] == "stopped";
                 let cron = inst["spec"]["service"]["kind"] == "cron";
                 let (state, healthy, message) = match faults.get(id) {
-                    Some((state, healthy, message)) => (state.clone(), *healthy, Some(message.clone())),
-                    None if stopped || cron => ("stopped".to_owned(), None, None),
-                    None => ("running".to_owned(), Some(true), None),
+                    Some(fault) => (fault.state, fault.healthy, Some(fault.message)),
+                    None if stopped || cron => ("stopped", None, None),
+                    None => ("running", Some(true), None),
                 };
                 json!({
                     "id": id, "generation": inst["generation"], "state": state, "restarts": 0,
@@ -219,11 +226,12 @@ impl Cluster {
         desired
     }
 
-    fn fail_instance(&self, id: &Value, message: &str) {
-        self.faults
-            .lock()
-            .unwrap()
-            .insert(id.as_str().unwrap().to_owned(), ("failed".to_owned(), Some(false), message.to_owned()));
+    fn fault(&self, id: &Value, state: &'static str, healthy: Option<bool>, message: &'static str) {
+        self.faults.lock().unwrap().insert(id.as_str().unwrap().to_owned(), Fault { state, healthy, message });
+    }
+
+    fn fail_instance(&self, id: &Value, message: &'static str) {
+        self.fault(id, "failed", Some(false), message);
     }
 
     async fn deploy(&self, auth: &Auth, environment_id: Uuid, images: Value, config: Option<&str>) -> Resp {
@@ -477,6 +485,9 @@ async fn deploy_release_route_and_roll_back() {
     assert_eq!(Routes::upstreams(api_route).len(), 1);
     // Workers are not routed at all.
     assert!(routes.internal(prod, "jobs").is_none());
+    // Tenant containers run on compute nodes; the edge node keeps to its router.
+    let on_edge = instances(&c.desired(&c.edge).await);
+    assert!(on_edge.iter().all(|i| i["spec"]["identity"] == "http-router"), "{on_edge:?}");
     // Only this environment's instances may use its internal names.
     let mut sources = routes.sources(prod);
     sources.sort();
@@ -1854,10 +1865,7 @@ async fn http_router_endpoints_and_operator_certificate() {
 
     // A sleeping instance stays an upstream (the router wakes it through the node).
     let web = of_service(&c.desired(&c.node).await, "web")[0].clone();
-    c.faults
-        .lock()
-        .unwrap()
-        .insert(web["id"].as_str().unwrap().to_owned(), ("sleeping".to_owned(), None, String::new()));
+    c.fault(&web["id"], "sleeping", None, "");
     c.run(&c.node).await;
     let routes = c.router.snapshot().await;
     assert_eq!(
@@ -1866,10 +1874,7 @@ async fn http_router_endpoints_and_operator_certificate() {
     );
     assert_eq!(c.runtime(prod, "web").await["status"], "sleeping");
     // An unhealthy one is not.
-    c.faults.lock().unwrap().insert(
-        web["id"].as_str().unwrap().to_owned(),
-        ("running".to_owned(), Some(false), "health check failed".to_owned()),
-    );
+    c.fault(&web["id"], "running", Some(false), "health check failed");
     c.run(&c.node).await;
     assert!(Routes::upstreams(c.router.snapshot().await.service_for(&host).unwrap()).is_empty());
     let rt = c.runtime(prod, "web").await;
