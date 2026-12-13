@@ -117,6 +117,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `GITHUB_URL` | `https://github.com` | GitHub's web address (GitHub Enterprise) |
 | `GITHUB_API_URL` | `https://api.github.com` | GitHub's API address |
 | `PUBLIC_API_URL` | the dashboard's URL | Where GitHub reaches this API (webhook URL in the app manifest) |
+| `VERCEL_API_URL` | `https://api.vercel.com` | Vercel's REST API for imports (`migration.md`); an http(s) URL, reached through the outbound client (a stand-in must be in `OUTBOUND_ALLOW_HOSTS`) |
 | `LOG_RETENTION_DAYS` | `7` | Days runtime logs are kept in object storage |
 | `DNS_RESOLVER_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint with JSON answers; checks the records of custom domains |
 | `OUTBOUND_ALLOW_HOSTS` | empty | `host[:port]` list exempt from the outbound address check (also over plain `http`): a registry on the operator's own network |
