@@ -143,7 +143,8 @@ CREATE TABLE billing_workspaces (
     subscriptions_until timestamptz,
     entries_at          timestamptz,
     reconciled_at       timestamptz,
-    metered_at          timestamptz
+    metered_at          timestamptz,
+    integrity_at        timestamptz
 );
 CREATE INDEX billing_workspaces_open_idx ON billing_workspaces (open_until) WHERE open_until IS NOT NULL;
 
@@ -161,6 +162,6 @@ CREATE TABLE billing_volume_daily (
     paid_count     bigint NOT NULL DEFAULT 0,
     refunded_amount bigint NOT NULL DEFAULT 0,
     updated_at     timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (workspace_id, environment_id, day, currency)
+    PRIMARY KEY (workspace_id, environment_id, day, currency, mode)
 );
 CREATE INDEX billing_volume_daily_day_idx ON billing_volume_daily (day);
