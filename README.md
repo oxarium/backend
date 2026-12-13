@@ -124,6 +124,8 @@ All variables are read once and validated at startup; every problem is reported 
 | `BUILD_ON_SYSTEM_NODE` | `false` | builds may run on `system` nodes when there is no `builder` node |
 | `AUTH_DOMAIN` | empty | end-user sign-in (iteration 5): sign-in hosts are `<workspace slug>.<AUTH_DOMAIN>`. `auth` is in `/v1/meta` `features` only with it set and databases and compute available; otherwise the auth endpoints answer `409 auth_not_ready` |
 | `AUTH_BIND_ADDR` | `0.0.0.0:8081` | the auth runtime's listener (plain HTTP behind the HTTP router; started only with `auth` available) |
+| `AUTH_UPSTREAMS` | the listener's address (`127.0.0.1` for `0.0.0.0`) | where HTTP routers reach the auth runtime: comma-separated `ip:port`, at most 16 (the `auth` platform service's upstreams) |
+| `AUTH_TLS_CERT_FILE` / `AUTH_TLS_KEY_FILE` | empty | the operator's PEM certificate and key for `*.<AUTH_DOMAIN>` (set together); stored sealed like the `APPS_TLS_*` one and served for the sign-in hosts |
 | `MAIL_SMTP_URL` | empty | the instance's sender for sign-in emails: `smtp://[user:pass@]host[:587]` (STARTTLS required), `smtps://…[:465]` (implicit TLS), `smtp://host:port?tls=none` (a local catcher only) |
 | `MAIL_FROM` | empty | sender address of `MAIL_SMTP_URL` (`Name <address>`); required with it |
 
@@ -1055,8 +1057,16 @@ signing_key_rotated|disabled` (URLs without their query).
   re-convergence must not grant it back); `SELECT` grants to new `project_<ref>` roles on
   `auth.user_attributes_view` and `auth.project_users_view` are still to be agreed (the
   migration grants the roles that exist when it runs).
-- **HTTP router**: route `*.<AUTH_DOMAIN>` (TLS) to the auth runtime as a platform service
-  (`fleet-protocol.md` `services[].platform: "auth"`); not in the routes snapshot yet.
+- **HTTP router** (`http-router`): the snapshot now carries the platform service `auth`
+  (fixed id `00000000-0000-8000-8000-617574680001`, no `environment_id`, upstreams from
+  `AUTH_UPSTREAMS`, `state: running`, `wake_url: null`), one host `<slug>.<AUTH_DOMAIN>` per
+  workspace with sign-in enabled (certificate from `AUTH_TLS_*` when it covers the host), and
+  `hosts[].paths` (`[{prefix, service_id}]`, longest first, left out when empty) from service
+  `mount`s. The router's iteration-5 branch reads all three. Still needed there: webhook
+  deliveries to `http://<service>.internal` come from the control plane, which is in no
+  environment's `sources`, so the internal listener answers `403`; it must accept the
+  control plane's overlay address with the environment named by the request (proposal:
+  `X-Oxarium-Environment`, accepted only from control-plane sources).
 - **CLI / dashboard**: the three endpoints above (`oxa auth`), `auth:read` / `auth:write`
   token scopes.
 
