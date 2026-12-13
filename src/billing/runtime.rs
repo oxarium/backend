@@ -6,11 +6,12 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFRESH};
+use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
@@ -68,26 +69,35 @@ type Host = Extension<Arc<Tenant>>;
 // ------------------------------------------------------------ secret keys
 
 /// The environment the request's secret key belongs to: `401` unless the
-/// key is valid and of this workspace.
-async fn owner(state: &AppState, tenant: &Tenant, headers: &HeaderMap) -> AppResult<Arc<SecretKeyOwner>> {
-    ensure_ready(state)?;
-    let key = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|key| looks_like_secret_key(key))
-        .ok_or_else(AppError::unauthenticated)?;
-    let hash = sha256(key.as_bytes());
-    let found = match state.billing.secret_keys.get(&hash) {
-        Some(cached) => cached,
-        None => {
-            let epoch = state.billing.secret_keys.epoch();
-            let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
-            state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
-            found
-        }
-    };
-    found.filter(|owner| owner.workspace_id == tenant.workspace_id).ok_or_else(AppError::unauthenticated)
+/// key is valid and of this workspace. An extractor, so that it runs
+/// before the body is looked at.
+struct Key(Arc<SecretKeyOwner>);
+
+impl FromRequestParts<AppState> for Key {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        ensure_ready(state)?;
+        let tenant = parts.extensions.get::<Arc<Tenant>>().ok_or_else(AppError::not_found)?;
+        let key = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|key| looks_like_secret_key(key))
+            .ok_or_else(AppError::unauthenticated)?;
+        let hash = sha256(key.as_bytes());
+        let found = match state.billing.secret_keys.get(&hash) {
+            Some(cached) => cached,
+            None => {
+                let epoch = state.billing.secret_keys.epoch();
+                let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
+                state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
+                found
+            }
+        };
+        found.filter(|owner| owner.workspace_id == tenant.workspace_id).map(Key).ok_or_else(AppError::unauthenticated)
+    }
 }
 
 fn id(raw: &str) -> AppResult<Uuid> {
@@ -103,10 +113,10 @@ fn idempotency_key(headers: &HeaderMap) -> Option<&str> {
 async fn create_checkout(
     State(state): State<AppState>,
     Extension(tenant): Host,
+    Key(owner): Key,
     headers: HeaderMap,
     ApiJson(req): ApiJson<CheckoutRequest>,
 ) -> AppResult<Response> {
-    let owner = owner(&state, &tenant, &headers).await?;
     let (created, replayed) = checkout::create(&state, &tenant, &owner, idempotency_key(&headers), req).await?;
     let status = if replayed { StatusCode::OK } else { StatusCode::CREATED };
     Ok((status, Json(created)).into_response())
@@ -123,10 +133,9 @@ struct PaymentsQuery {
 async fn list_payments(
     State(state): State<AppState>,
     Extension(tenant): Host,
-    headers: HeaderMap,
+    Key(owner): Key,
     Query(query): Query<PaymentsQuery>,
 ) -> AppResult<Json<Page<Payment>>> {
-    let owner = owner(&state, &tenant, &headers).await?;
     let mut v = Validator::new();
     let page = PageRequest::parse(&mut v, query.limit.as_deref(), query.cursor.as_deref());
     let user_id = match query.user_id.as_deref().filter(|u| !u.is_empty()) {
@@ -171,10 +180,9 @@ async fn list_payments(
 async fn get_payment(
     State(state): State<AppState>,
     Extension(tenant): Host,
-    headers: HeaderMap,
+    Key(owner): Key,
     Path(payment_id): Path<String>,
 ) -> AppResult<Json<Payment>> {
-    let owner = owner(&state, &tenant, &headers).await?;
     let mut conn = connect(&state, tenant.workspace_id).await?;
     let row = payments::get(&mut conn, id(&payment_id)?)
         .await?
@@ -186,10 +194,9 @@ async fn get_payment(
 async fn user_entitlements(
     State(state): State<AppState>,
     Extension(tenant): Host,
-    headers: HeaderMap,
+    Key(owner): Key,
     Path(user_id): Path<String>,
 ) -> AppResult<Response> {
-    let owner = owner(&state, &tenant, &headers).await?;
     let mut conn = connect(&state, tenant.workspace_id).await?;
     let data = access::entitlements(&mut conn, owner.environment_id, id(&user_id)?).await?;
     Ok(Json(json!({ "data": data })).into_response())
@@ -198,10 +205,9 @@ async fn user_entitlements(
 async fn user_subscriptions(
     State(state): State<AppState>,
     Extension(tenant): Host,
-    headers: HeaderMap,
+    Key(owner): Key,
     Path(user_id): Path<String>,
 ) -> AppResult<Response> {
-    let owner = owner(&state, &tenant, &headers).await?;
     let filter = access::SubscriptionFilter {
         project_id: owner.project_id,
         environment_id: Some(owner.environment_id),
@@ -221,10 +227,9 @@ async fn user_subscriptions(
 async fn user_balances(
     State(state): State<AppState>,
     Extension(tenant): Host,
-    headers: HeaderMap,
+    Key(owner): Key,
     Path(user_id): Path<String>,
 ) -> AppResult<Response> {
-    let owner = owner(&state, &tenant, &headers).await?;
     ensure_ledger(&state)?;
     let data =
         ledgers_service::balances_of_user(&state, tenant.workspace_id, id(&user_id)?, Some(owner.project_id)).await?;
@@ -234,12 +239,12 @@ async fn user_balances(
 async fn ledger_move(
     state: AppState,
     tenant: Arc<Tenant>,
+    owner: Arc<SecretKeyOwner>,
     headers: HeaderMap,
     name: String,
     direction: Direction,
     req: MoveRequest,
 ) -> AppResult<Json<Entry>> {
-    let owner = owner(&state, &tenant, &headers).await?;
     ensure_ledger(&state)?;
     state.billing.ledger_rate.check(&owner.project_id)?;
     let _slot = state.billing.ledger_slot(owner.project_id)?;
@@ -286,21 +291,23 @@ async fn ledger_move(
 async fn ledger_credit(
     State(state): State<AppState>,
     Extension(tenant): Host,
+    Key(owner): Key,
     Path(name): Path<String>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<MoveRequest>,
 ) -> AppResult<Json<Entry>> {
-    ledger_move(state, tenant, headers, name, Direction::Credit, req).await
+    ledger_move(state, tenant, owner, headers, name, Direction::Credit, req).await
 }
 
 async fn ledger_debit(
     State(state): State<AppState>,
     Extension(tenant): Host,
+    Key(owner): Key,
     Path(name): Path<String>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<MoveRequest>,
 ) -> AppResult<Json<Entry>> {
-    ledger_move(state, tenant, headers, name, Direction::Debit, req).await
+    ledger_move(state, tenant, owner, headers, name, Direction::Debit, req).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -313,11 +320,10 @@ struct EntriesQuery {
 async fn ledger_entries(
     State(state): State<AppState>,
     Extension(tenant): Host,
+    Key(owner): Key,
     Path(name): Path<String>,
-    headers: HeaderMap,
     Query(query): Query<EntriesQuery>,
 ) -> AppResult<Json<Page<Entry>>> {
-    let owner = owner(&state, &tenant, &headers).await?;
     ensure_ledger(&state)?;
     let mut v = Validator::new();
     let page = PageRequest::parse(&mut v, query.limit.as_deref(), query.cursor.as_deref());
