@@ -877,11 +877,27 @@ pub async fn job_ready(state: &AppState, row: &ImportRow, report: &Report) -> Ap
             Err(err) => {
                 tracing::info!(import = %row.id, error = %err, "agent-mode cutover not requested");
                 sp.rollback().await?;
+                // The import stays `ready`; `error` says why nobody was asked.
+                let (code, message) = agent_mode_refused(&err);
+                repo::imports::set_error(&mut *tx, row.id, Some((code, message))).await?;
             }
         }
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Why agent mode filed no cutover approval although the verification
+/// passed, in the words of migration.md's error table.
+fn agent_mode_refused(err: &AppError) -> (&'static str, &'static str) {
+    if err.code() == ErrorCode::AuthDisabled {
+        (
+            "auth_disabled",
+            "No cutover was requested: turn on end-user sign-in for the workspace, then request the cutover.",
+        )
+    } else {
+        ("internal", "No cutover was requested because of an internal error; request the cutover again.")
+    }
 }
 
 pub async fn cutover_started(state: &AppState, row: &ImportRow) -> AppResult<()> {
@@ -945,6 +961,18 @@ pub async fn expire(state: &AppState, id: Uuid) -> AppResult<()> {
     let Some(row) = repo::imports::lock(&mut tx, id).await? else { return Ok(()) };
     if !matches!(row.state.as_str(), "ready" | "awaiting_approval") {
         return Ok(());
+    }
+    // A pending cutover approval ends with the import: approving it later
+    // would have nothing to run.
+    if let Some(approval_id) = row.approval_id.filter(|_| row.state == "awaiting_approval") {
+        repo::approvals::decide(
+            &mut *tx,
+            approval_id,
+            crate::domain::ApprovalStatus::Expired,
+            &audit.actor,
+            Some("import expired"),
+        )
+        .await?;
     }
     end(&mut tx, &audit, &row, "expired", "migration.expired", json!({})).await?;
     tx.commit().await?;
