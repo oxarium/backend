@@ -3026,6 +3026,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             "auth_0001_platform_role",
             oxarium_backend::enduser::schema::SCHEMA,
             oxarium_backend::enduser::schema::LATEST,
+            oxarium_backend::enduser::schema::USERS,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST
         ]

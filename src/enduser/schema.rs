@@ -349,5 +349,46 @@ pub const SIGN_IN_SQL: &str = concat!(
     reserved_connections_sql!()
 );
 
-/// Name of the last auth migration: sign-in works once it is recorded.
+/// Name of the auth migration sign-in needs: it works once it is recorded.
+/// Later auth migrations only add what newer features use, so a database
+/// that has not run them yet keeps signing users in.
 pub const LATEST: &str = "auth_0003_sign_in";
+
+/// What the user API, the account page and the new-device notice add (only
+/// additions): indexes for the user lists (email and name prefix, the
+/// attribute filter, a project's users in id order, banned users) and the
+/// device cookies seen per user (hashes only, auth.md "Email").
+///
+/// System migrations run in one transaction, so the indexes cannot be built
+/// `CONCURRENTLY`; `auth.users` and `auth.user_attributes` of one workspace
+/// are small enough for that (a build holds a `SHARE` lock: reads go on,
+/// writes wait for it).
+pub const USERS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+CREATE INDEX IF NOT EXISTS users_email_prefix_idx ON auth.users (email text_pattern_ops);
+CREATE INDEX IF NOT EXISTS users_name_prefix_idx ON auth.users (lower(name) text_pattern_ops)
+    WHERE name IS NOT NULL;
+CREATE INDEX IF NOT EXISTS users_banned_idx ON auth.users (id) WHERE status = 'banned';
+CREATE INDEX IF NOT EXISTS user_attributes_value_idx ON auth.user_attributes (attribute_id, (value #>> '{}'), user_id);
+CREATE INDEX IF NOT EXISTS consents_project_user_idx ON auth.consents (project_id, user_id);
+
+-- Browsers a user signed in from (auth.md "Email": "new device"): the
+-- SHA-256 of the device cookie, and when it was last seen.
+CREATE TABLE IF NOT EXISTS auth_private.devices (
+    user_id      uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    hash         bytea NOT NULL,
+    last_seen_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, hash)
+);
+CREATE INDEX IF NOT EXISTS devices_seen_idx ON auth_private.devices (last_seen_at);
+REVOKE ALL ON auth_private.devices FROM PUBLIC;
+ALTER TABLE auth_private.devices ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.devices;
+CREATE POLICY oxarium_system_all ON auth_private.devices TO oxarium_system USING (true) WITH CHECK (true);
+
+RESET ROLE;
+"#;
+
+/// Name of [`USERS_SQL`].
+pub const USERS: &str = "auth_0004_users";
