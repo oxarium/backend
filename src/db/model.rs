@@ -65,6 +65,9 @@ pub struct Database {
     pub backup: BackupInfo,
     /// The database this one was restored from (restore into a new database).
     pub restored_from: Option<Value>,
+    /// In a crash loop: when the agent starts the server next.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub restart_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -100,6 +103,10 @@ struct ReportedPostgres {
     retention_failed_at: Option<OffsetDateTime>,
     #[serde(default)]
     retention_error: Option<String>,
+    #[serde(default)]
+    crash_loop: bool,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    restart_at: Option<OffsetDateTime>,
 }
 
 fn reported(row: &DatabaseRow) -> ReportedPostgres {
@@ -142,7 +149,13 @@ pub fn present(row: &DatabaseRow) -> Database {
     if status == "ready" && row.inst_state.as_deref() == Some("sleeping") {
         status = "sleeping".to_owned();
     }
+    // A crash loop (#39) shows as failed while the agent reports it.
+    let crash_loop = pg.crash_loop && matches!(status.as_str(), "ready" | "sleeping" | "failed");
+    if crash_loop && row.status_message.is_none() {
+        status = "failed".to_owned();
+    }
     let status_message = row.status_message.clone().or_else(|| match status.as_str() {
+        _ if crash_loop => Some("crash_loop".to_owned()),
         "ready" | "sleeping" if pg.over_quota => Some("over_quota".to_owned()),
         "ready" | "sleeping" if pg.archive_failing => Some("archive_failing".to_owned()),
         _ => None,
@@ -190,6 +203,7 @@ pub fn present(row: &DatabaseRow) -> Database {
             storage_bytes: row.backup_storage_bytes,
         },
         restored_from: row.restored_from.clone(),
+        restart_at: pg.restart_at.filter(|_| crash_loop),
         created_at: row.created_at,
     }
 }

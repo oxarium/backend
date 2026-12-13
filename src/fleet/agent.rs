@@ -662,6 +662,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
                     && unique_names(&parsed.backups)
                     && parsed.oom_is_valid()
                     && parsed.retention_is_valid()
+                    && parsed.exits_are_valid()
                     && serde_json::to_vec(&block).map(|b| b.len()).unwrap_or(usize::MAX) <= RESULT_MAX_BYTES =>
             {
                 postgres.push((inst.id, block, parsed));
@@ -836,6 +837,35 @@ async fn record_database_reports(
                 "instance_id": change.instance_id,
                 "node_id": node_id,
                 "error": parsed.and_then(|p| p.retention_error.as_deref()),
+            }));
+        if let Some(project_id) = project_id {
+            event = event.project(project_id);
+        }
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+    // The server keeps crashing (#39): one audit event when a loop starts.
+    // It is not moved: whatever makes it crash would move with it.
+    for change in changes.iter().filter(|c| !c.crash_before && c.crash_after) {
+        let Some((database_id, workspace_id, project_id, db_ref)) =
+            repo::databases::served_by(&mut *conn, change.instance_id).await?
+        else {
+            continue;
+        };
+        let Some(parsed) = postgres.iter().find(|(id, _, _)| *id == change.instance_id).map(|(_, _, p)| p) else {
+            continue;
+        };
+        let killed = parsed.recent_exits.iter().any(|e| e.reason == "oom_killed");
+        let activity = parsed.last_oom.as_ref().filter(|_| killed).map(|o| &o.activity);
+        let audit = AuditCtx::system();
+        let mut event = audit
+            .event(workspace_id, "database.crash_loop")
+            .resource(repo::audit::Resource::new("database", database_id, &db_ref))
+            .meta(json!({
+                "exits": parsed.recent_exits,
+                "restart_at": parsed.restart_at.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()),
+                "instance_id": change.instance_id,
+                "node_id": node_id,
+                "activity": activity,
             }));
         if let Some(project_id) = project_id {
             event = event.project(project_id);

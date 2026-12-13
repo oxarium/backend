@@ -1581,6 +1581,77 @@ async fn backup_retention_failures_are_reported_and_audited() {
         .assert(422, "validation_failed");
 }
 
+/// A crash loop (YouTube P0 #39): the agent reports it; the database shows
+/// `failed` / `crash_loop` with the agent's next start, one audit event per
+/// loop (with the activity before an OOM kill), and it is not moved.
+#[tokio::test]
+async fn crash_loops_show_and_are_audited_once() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let instance = uuid_at(&c.admin_db(id).await, "/instance_id");
+    let exits = json!([
+        { "at": "2026-12-13T05:00:00Z", "reason": "oom_killed" },
+        { "at": "2026-12-13T05:01:00Z", "reason": "signal" },
+        { "at": "2026-12-13T05:02:00Z", "reason": "signal" },
+        { "at": "2026-12-13T05:03:00Z", "reason": "error" },
+    ]);
+    {
+        let mut block = c.pg_block.lock().unwrap();
+        block["crash_loop"] = json!(true);
+        block["recent_exits"] = exits.clone();
+        block["restart_at"] = json!("2026-12-13T05:03:08Z");
+        block["oom_kills"] = json!(1);
+        block["last_oom"] = json!({ "at": "2026-12-13T05:00:00Z",
+            "activity": [{ "queryid": 42, "duration_ms": 9000, "usename": "app" }] });
+    }
+    c.converge(&c.db_node).await;
+    let shown = c.get_db(id).await;
+    assert_eq!((&shown["status"], &shown["status_message"]), (&json!("failed"), &json!("crash_loop")), "{shown}");
+    assert_eq!(shown["restart_at"], "2026-12-13T05:03:08Z");
+    let events = c.audit_actions("database.crash_loop").await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let meta = &events[0]["metadata"];
+    assert_eq!(meta["exits"], exits);
+    assert_eq!(meta["activity"], json!([{ "queryid": 42, "duration_ms": 9000, "usename": "app" }]));
+    assert_eq!(meta["instance_id"], instance.to_string());
+
+    // Still looping: no second event, and nothing moves it.
+    c.pg_block.lock().unwrap()["restart_at"] = json!("2026-12-13T05:03:24Z");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.audit_actions("database.crash_loop").await.len(), 1);
+    assert_eq!(uuid_at(&c.admin_db(id).await, "/instance_id"), instance);
+
+    // Calm again: ready, no restart time.
+    {
+        let mut block = c.pg_block.lock().unwrap();
+        block["crash_loop"] = json!(false);
+        block["restart_at"] = Value::Null;
+    }
+    c.converge(&c.db_node).await;
+    let shown = c.get_db(id).await;
+    assert_eq!(
+        (&shown["status"], &shown["status_message"], &shown["restart_at"]),
+        (&json!("ready"), &Value::Null, &Value::Null),
+        "{shown}"
+    );
+
+    // Unknown exit reasons are refused.
+    c.pg_block.lock().unwrap()["recent_exits"] = json!([{ "at": "2026-12-13T05:00:00Z", "reason": "boom" }]);
+    let desired = c.db_node.desired(0, 0).await.body;
+    let mut reports = Vec::new();
+    for inst in desired["instances"].as_array().unwrap() {
+        reports.push(c.instance_report(inst, None).await);
+    }
+    c.db_node
+        .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
+        .await
+        .assert(422, "validation_failed");
+}
+
 #[tokio::test]
 async fn delete_releases_the_volume_and_prunes_backups_after_retention() {
     let c = Cluster::start().await;

@@ -806,7 +806,25 @@ pub struct PostgresReport {
     pub retention_failed_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub retention_error: Option<String>,
+    /// More than 3 unexpected exits in 10 minutes (#39).
+    #[serde(default)]
+    pub crash_loop: bool,
+    #[serde(default)]
+    pub recent_exits: Vec<ExitReport>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub restart_at: Option<OffsetDateTime>,
 }
+
+/// One unexpected exit of the server.
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct ExitReport {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub reason: String,
+}
+
+/// Entries of `recent_exits` the control plane takes.
+pub const RECENT_EXITS_MAX: usize = 10;
 
 /// The agent's last `pg_stat_activity` snapshot before an OOM kill: ids and
 /// durations only, never query text.
@@ -832,6 +850,12 @@ pub const OOM_ACTIVITY_MAX: usize = 10;
 
 impl PostgresReport {
     /// The retention fields are in range.
+    /// The crash-loop fields are in range.
+    pub fn exits_are_valid(&self) -> bool {
+        self.recent_exits.len() <= RECENT_EXITS_MAX
+            && self.recent_exits.iter().all(|e| matches!(e.reason.as_str(), "oom_killed" | "signal" | "error"))
+    }
+
     pub fn retention_is_valid(&self) -> bool {
         self.retention_failures >= 0
             && self.retention_error.as_ref().is_none_or(|e| e.chars().count() <= RETENTION_ERROR_MAX)

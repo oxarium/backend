@@ -1248,6 +1248,8 @@ pub struct ReportChange {
     pub oom_after: i64,
     pub retention_before: i64,
     pub retention_after: i64,
+    pub crash_before: bool,
+    pub crash_after: bool,
 }
 
 /// Stores each postgres instance's report block. Returns, for every block
@@ -1271,7 +1273,9 @@ pub async fn record_postgres_reports(
                    COALESCE((old.postgres->>'oom_kills')::bigint, 0) AS oom_before, \
                    COALESCE((new.postgres->>'oom_kills')::bigint, 0) AS oom_after, \
                    COALESCE((old.postgres->>'retention_failures')::bigint, 0) AS retention_before, \
-                   COALESCE((new.postgres->>'retention_failures')::bigint, 0) AS retention_after",
+                   COALESCE((new.postgres->>'retention_failures')::bigint, 0) AS retention_after, \
+                   COALESCE((old.postgres->>'crash_loop')::boolean, false) AS crash_before, \
+                   COALESCE((new.postgres->>'crash_loop')::boolean, false) AS crash_after",
     )
     .bind(node_id)
     .bind(&ids)
