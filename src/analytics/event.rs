@@ -238,6 +238,7 @@ pub fn seen_hash(visitor: u64, dimension: Dimension, key: &str) -> i64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
