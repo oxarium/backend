@@ -294,6 +294,8 @@ pub struct Config {
     /// `host[:port]` entries exempt from the outbound address check
     /// (`OUTBOUND_ALLOW_HOSTS`; see [`crate::outbound`]).
     pub outbound_allow: Vec<String>,
+    /// Vercel's REST API for imports (`VERCEL_API_URL`, migration.md).
+    pub vercel_api_url: String,
     pub request_timeout: Duration,
     /// API requests in flight (`API_MAX_IN_FLIGHT`); more are answered
     /// `503 overloaded`.
@@ -327,6 +329,7 @@ impl fmt::Debug for Config {
             .field("access_log", &self.access_log)
             .field("dashboard_dir", &self.dashboard_dir)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("vercel_api_url", &self.vercel_api_url)
             .field("request_timeout", &self.request_timeout)
             .field("max_in_flight", &self.max_in_flight)
             .field("password_hash_concurrency", &self.password_hash_concurrency)
@@ -528,6 +531,13 @@ impl Config {
             }
         }
 
+        let vercel_api_url = get("VERCEL_API_URL").unwrap_or_else(|| "https://api.vercel.com".into());
+        if !(vercel_api_url.starts_with("https://") || vercel_api_url.starts_with("http://"))
+            || vercel_api_url.parse::<url::Url>().is_err()
+        {
+            errors.push("VERCEL_API_URL must be an http(s) URL".into());
+        }
+
         let totp_issuer = get("TOTP_ISSUER").unwrap_or_else(|| "Oxarium".into());
         if totp_issuer.len() > 64 || totp_issuer.contains(':') {
             errors.push("TOTP_ISSUER must be at most 64 characters and must not contain ':'".into());
@@ -564,6 +574,7 @@ impl Config {
             dashboard_dir,
             trusted_proxies,
             outbound_allow,
+            vercel_api_url,
             request_timeout: Duration::from_secs(request_timeout_secs),
             max_in_flight,
             password_hash_concurrency,
