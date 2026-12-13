@@ -70,6 +70,14 @@ impl OAuthError {
     }
 }
 
+impl OAuthError {
+    /// The status and RFC 6749 error code, for adapters that answer in
+    /// another shape.
+    pub(crate) fn parts(&self) -> (StatusCode, &'static str) {
+        (self.status, self.error)
+    }
+}
+
 impl From<AppError> for OAuthError {
     fn from(err: AppError) -> Self {
         match err.status() {
@@ -204,9 +212,9 @@ fn claims(into: &mut Value, user: &User, scope: &str) {
 // ------------------------------------------------------------------ client authentication
 
 /// Who called: the client, and whether it proved itself with its secret key.
-struct Caller {
-    client: std::sync::Arc<crate::enduser::clients::Client>,
-    confidential: bool,
+pub(crate) struct Caller {
+    pub client: std::sync::Arc<crate::enduser::clients::Client>,
+    pub confidential: bool,
 }
 
 /// `client_secret_basic` (RFC 6749 2.3.1: form-encoded id and secret),
@@ -304,7 +312,10 @@ async fn token_inner(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, 
     let caller = authenticate(state, ctx, &form).await?;
     match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => authorization_code(state, ctx, &caller, &form).await,
-        Some("refresh_token") => refresh(state, ctx, &caller, &form).await,
+        Some("refresh_token") => {
+            let token = form.get("refresh_token").map(String::as_str).unwrap_or("");
+            refresh(state, ctx, &caller, token).await.map(|(answer, _)| answer)
+        }
         _ => Err(OAuthError::new(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
@@ -325,10 +336,27 @@ async fn authorization_code(
     caller: &Caller,
     form: &std::collections::HashMap<String, String>,
 ) -> Result<Value, OAuthError> {
-    let code = form.get("code").filter(|c| is_token(c)).ok_or_else(OAuthError::invalid_grant)?;
+    let code = form.get("code").map(String::as_str).unwrap_or("");
     let redirect_uri =
         form.get("redirect_uri").ok_or_else(|| OAuthError::invalid_request("redirect_uri is required"))?;
-    let verifier = form.get("code_verifier").filter(|v| is_verifier(v)).ok_or_else(OAuthError::invalid_grant)?;
+    let verifier = form.get("code_verifier").map(String::as_str).unwrap_or("");
+    redeem(state, ctx, caller, code, Some(redirect_uri), verifier).await.map(|(answer, _)| answer)
+}
+
+/// Uses an authorization code up and answers with its tokens and user id.
+/// The PKCE verifier must match; so must the redirect URI, unless `None`
+/// (the `supabase-js` adapter's codes, whose redirect is not sent back).
+pub(crate) async fn redeem(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &Caller,
+    code: &str,
+    redirect_uri: Option<&str>,
+    verifier: &str,
+) -> Result<(Value, Uuid), OAuthError> {
+    if !is_token(code) || !is_verifier(verifier) {
+        return Err(OAuthError::invalid_grant());
+    }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let granted = store::redeem_grant(&mut conn, &token_hash(code)).await?.ok_or_else(OAuthError::invalid_grant)?;
     let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
@@ -337,16 +365,29 @@ async fn authorization_code(
     let valid = pkce_ok
         && !granted.expired
         && granted.client_id == caller.client.id()
-        && granted.redirect_uri.as_deref() == Some(redirect_uri.as_str())
+        && redirect_uri.is_none_or(|uri| granted.redirect_uri.as_deref() == Some(uri))
         && granted.user.active();
     if !valid {
         return Err(OAuthError::invalid_grant());
     }
+    let answer = issue(state, ctx, &mut conn, &granted, caller.confidential).await?;
+    Ok((answer, granted.user.id))
+}
+
+/// The tokens of a redeemed grant: a new refresh token family when
+/// `offline_access` was granted, and the signed tokens.
+pub(crate) async fn issue(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut crate::wsdb::Conn,
+    granted: &Granted,
+    confidential: bool,
+) -> Result<Value, OAuthError> {
     let keys = key_set(state, ctx.tenant.workspace_id).await?;
     let refresh = if granted.scope.split(' ').any(|s| s == "offline_access") {
         let token = new_token()?;
         store::create_refresh(
-            &mut conn,
+            conn,
             &NewRefresh {
                 id: Uuid::now_v7(),
                 family_id: granted.family_id,
@@ -357,7 +398,7 @@ async fn authorization_code(
                 project_id: granted.project_id,
                 scope: &granted.scope,
                 env: &granted.env,
-                confidential: caller.confidential,
+                confidential,
             },
         )
         .await?;
@@ -365,16 +406,19 @@ async fn authorization_code(
     } else {
         None
     };
-    Ok(mint(&keys, &ctx.tenant, &granted, granted.nonce.as_deref(), refresh.as_deref())?)
+    Ok(mint(&keys, &ctx.tenant, granted, granted.nonce.as_deref(), refresh.as_deref())?)
 }
 
-async fn refresh(
+/// The refresh grant: the new tokens and the user's id.
+pub(crate) async fn refresh(
     state: &AppState,
     ctx: &Ctx,
     caller: &Caller,
-    form: &std::collections::HashMap<String, String>,
-) -> Result<Value, OAuthError> {
-    let token = form.get("refresh_token").filter(|t| is_token(t)).ok_or_else(OAuthError::invalid_grant)?;
+    token: &str,
+) -> Result<(Value, Uuid), OAuthError> {
+    if !is_token(token) {
+        return Err(OAuthError::invalid_grant());
+    }
     let keys = key_set(state, ctx.tenant.workspace_id).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let Some(presented) = store::lock_refresh(&mut conn, &token_hash(token)).await? else {
@@ -412,7 +456,7 @@ async fn refresh(
             let answer = mint(&keys, &ctx.tenant, g, None, Some(&new_token))?;
             let sealed = state.keyring.seal(answer.to_string().as_bytes(), aad(presented.id))?;
             store::rotate(&mut conn, presented.id, &new, &sealed.key_id, &sealed.blob).await?;
-            Ok(answer)
+            Ok((answer, g.user.id))
         }
         Some(age) if age <= REFRESH_GRACE_S => {
             conn.rollback().await?;
@@ -421,7 +465,7 @@ async fn refresh(
             };
             let blob = BASE64.decode(reply.replace(['\n', '\r'], "").as_bytes()).map_err(AppError::internal)?;
             let opened = state.keyring.open(key_id, &blob, aad(presented.id))?;
-            Ok(serde_json::from_slice(&opened).map_err(AppError::internal)?)
+            Ok((serde_json::from_slice(&opened).map_err(AppError::internal)?, g.user.id))
         }
         Some(_) => {
             // Used again after the grace period: treated as theft.
