@@ -134,12 +134,39 @@ pub struct MigrationPlan {
     pub pending: Vec<PlannedMigration>,
     pub applied_count: i64,
     pub destructive: bool,
+    /// Pending files that run only after the route switch (contract, #27):
+    /// the first file with a destructive finding and every later one.
+    #[serde(default)]
+    pub after_switch: Vec<String>,
+    /// `None` until the deployment's release serves; then `pending`, `done`
+    /// or `failed`.
+    #[serde(default)]
+    pub after_switch_state: Option<String>,
+    #[serde(default)]
+    pub after_switch_error: Option<String>,
 }
 
 impl MigrationPlan {
     /// Nothing to apply.
     pub fn empty(database_id: Option<Uuid>) -> Self {
-        Self { database_id, pending: Vec::new(), applied_count: 0, destructive: false }
+        Self {
+            database_id,
+            pending: Vec::new(),
+            applied_count: 0,
+            destructive: false,
+            after_switch: Vec::new(),
+            after_switch_state: None,
+            after_switch_error: None,
+        }
+    }
+
+    /// Splits the pending files for a deployment that replaces a serving
+    /// one: from the first file with a destructive finding on, they run
+    /// after the switch, when no old code needs what they remove.
+    pub fn defer_contract(&mut self) {
+        if let Some(at) = self.pending.iter().position(|p| p.destructive) {
+            self.after_switch = self.pending[at..].iter().map(|p| p.name.clone()).collect();
+        }
     }
 }
 
@@ -187,6 +214,9 @@ pub fn plan(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<Mi
         pending,
         applied_count: i64::try_from(applied.len()).unwrap_or(i64::MAX),
         destructive,
+        after_switch: Vec::new(),
+        after_switch_state: None,
+        after_switch_error: None,
     })
 }
 
@@ -492,6 +522,29 @@ mod tests {
         assert!(old.warnings.is_empty());
     }
 
+    #[test]
+    fn contract_files_are_split_off_after_the_first_destructive_one() {
+        let id = Uuid::now_v7();
+        let files = [
+            file("0001_add.sql", "ALTER TABLE a ADD COLUMN b int;"),
+            file("0002_drop.sql", "ALTER TABLE a DROP COLUMN c;"),
+            file("0003_add.sql", "CREATE TABLE d (id int);"),
+        ];
+        let mut split = plan(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(split.after_switch.is_empty(), "nothing is deferred unless asked");
+        split.defer_contract();
+        assert_eq!(split.after_switch, ["0002_drop.sql", "0003_add.sql"]);
+        let mut plain = plan(id, &[files[0].clone(), files[2].clone()], &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        plain.defer_contract();
+        assert!(plain.after_switch.is_empty());
+        let json = serde_json::to_value(&split).unwrap_or_default();
+        assert_eq!(json["after_switch_state"], serde_json::Value::Null);
+        let old: MigrationPlan = serde_json::from_value(serde_json::json!({
+            "database_id": null, "pending": [], "applied_count": 0, "destructive": false
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(old.after_switch.is_empty() && old.after_switch_state.is_none());
+    }
 
     #[test]
     fn request_files_are_validated_and_sorted() {

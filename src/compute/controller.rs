@@ -348,9 +348,16 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
 
     let open = repo::compute::open_deployments(&mut *conn, id).await?;
     let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));
-    let acted = match active {
-        Some(d) => advance(conn, cx, cap, &world, d).await?,
-        None => {
+    // The serving deployment's contract files run first: newer deployments
+    // wait for them (#27).
+    let contract = match world.env.active_deployment_id {
+        Some(id) if active.is_none() && repo::migrations::after_switch_pending(&mut *conn, id).await? => Some(id),
+        _ => None,
+    };
+    let acted = match (contract, active) {
+        (Some(id), _) => contract_step(conn, cx, &world, id).await?,
+        (None, Some(d)) => advance(conn, cx, cap, &world, d).await?,
+        (None, None) => {
             // Latest wins: anything older that still waits is superseded.
             let waiting: Vec<&DeploymentRow> = open
                 .iter()
@@ -529,10 +536,31 @@ enum JobStatus {
     Failed(&'static str, String),
 }
 
+/// The contract files of the serving deployment `id` (#27): they run once
+/// no old instance serves any more, because those may still use what the
+/// files remove. A failure leaves the release serving (the job recorded it).
+async fn contract_step(conn: &mut PgConnection, cx: &mut Cx<'_>, world: &World, id: Uuid) -> AppResult<bool> {
+    if world.instances.iter().any(|i| i.deployment_id != id && i.draining_since.is_some()) {
+        cx.again(JOB_RECHECK_S);
+        return Ok(false);
+    }
+    match job_of(conn, cx, id, jobs::CONTRACT).await? {
+        JobStatus::Running => Ok(false),
+        JobStatus::Done | JobStatus::Failed(..) => {
+            repo::migrations::clear_job(&mut *conn, id).await?;
+            Ok(true)
+        }
+    }
+}
+
 /// The state of the deployment's job `kind`; starts it when it does not run
 /// (never started, or its process is gone).
 async fn job(conn: &mut PgConnection, cx: &mut Cx<'_>, d: &DeploymentRow, kind: &'static str) -> AppResult<JobStatus> {
-    if let Some(row) = repo::migrations::job(&mut *conn, d.id).await?
+    job_of(conn, cx, d.id, kind).await
+}
+
+async fn job_of(conn: &mut PgConnection, cx: &mut Cx<'_>, id: Uuid, kind: &'static str) -> AppResult<JobStatus> {
+    if let Some(row) = repo::migrations::job(&mut *conn, id).await?
         && row.job.as_deref() == Some(kind)
     {
         match row.job_state.as_deref() {
@@ -553,8 +581,8 @@ async fn job(conn: &mut PgConnection, cx: &mut Cx<'_>, d: &DeploymentRow, kind: 
             _ => {}
         }
     }
-    repo::migrations::start_job(&mut *conn, d.id, kind).await?;
-    cx.jobs.push((d.id, kind));
+    repo::migrations::start_job(&mut *conn, id, kind).await?;
+    cx.jobs.push((id, kind));
     cx.again(JOB_RECHECK_S);
     Ok(JobStatus::Running)
 }

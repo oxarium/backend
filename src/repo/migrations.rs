@@ -19,12 +19,13 @@ pub struct JobRow {
     pub project_id: Uuid,
     pub workspace_id: Uuid,
     pub number: i32,
+    pub migration_plan: Option<Value>,
 }
 
 pub async fn job(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<JobRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT job, job_state, extract(epoch FROM now() - job_beat_at)::float8 AS beat_age_s, job_error, status, \
-                environment_id, project_id, workspace_id, number \
+                environment_id, project_id, workspace_id, number, migration_plan \
          FROM deployments WHERE id = $1",
     )
     .bind(deployment_id)
@@ -58,7 +59,7 @@ pub async fn clear_job(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<(
 pub async fn beat_job(db: impl PgExecutor<'_>, deployment_id: Uuid, kind: &str) -> Result<bool, sqlx::Error> {
     sqlx::query(
         "UPDATE deployments SET job_beat_at = now() WHERE id = $1 AND job = $2 AND job_state = 'running' \
-           AND status NOT IN ('ready', 'failed', 'canceled', 'superseded')",
+           AND (status NOT IN ('ready', 'failed', 'canceled', 'superseded') OR (status = 'ready' AND job = 'contract'))",
     )
     .bind(deployment_id)
     .bind(kind)
@@ -108,6 +109,38 @@ pub async fn set_migrated(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Resul
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// Sets `after_switch_state` (and its error) in the deployment's plan.
+pub async fn set_after_switch(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    state: &str,
+    error: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE deployments SET migration_plan = migration_plan \
+                || jsonb_build_object('after_switch_state', $2::text, 'after_switch_error', $3::text) \
+         WHERE id = $1 AND migration_plan IS NOT NULL",
+    )
+    .bind(deployment_id)
+    .bind(state)
+    .bind(error)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Whether the serving deployment `deployment_id` has contract files that
+/// wait to run (#27). A primary-key lookup: the controller asks on every pass.
+pub async fn after_switch_pending(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deployments WHERE id = $1 AND status = 'ready' \
+            AND migration_plan->>'after_switch_state' = 'pending')",
+    )
+    .bind(deployment_id)
+    .fetch_one(db)
+    .await
 }
 
 pub async fn set_needs_approval(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<(), sqlx::Error> {

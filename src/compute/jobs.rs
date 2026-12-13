@@ -26,6 +26,8 @@ use crate::state::AppState;
 
 pub const PLAN: &str = "plan";
 pub const MIGRATE: &str = "migrate";
+/// The contract files of a deployment, after its switch (#27).
+pub const CONTRACT: &str = "contract";
 /// Record name of a preview database's seed in `_platform.migrations`.
 pub const SEED_NAME: &str = "oxarium:seed";
 
@@ -110,7 +112,15 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
                 Some((id, db_ref, _)) => plan(state, *id, db_ref, &migrations).await,
             };
             match outcome {
-                Ok(plan) => {
+                Ok(mut plan) => {
+                    // Old code keeps serving until the switch: what it may
+                    // still need is removed only after it (#27).
+                    let serving = repo::compute::environment(&state.db, job.environment_id)
+                        .await?
+                        .is_some_and(|e| e.active_deployment_id.is_some_and(|id| id != deployment_id));
+                    if serving {
+                        plan.defer_contract();
+                    }
                     let plan = serde_json::to_value(&plan).map_err(AppError::internal)?;
                     repo::migrations::finish_job(&state.db, deployment_id, kind, Some(&plan), 0, None).await?;
                 }
@@ -128,7 +138,18 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
             let preview = repo::compute::environment(&state.db, job.environment_id)
                 .await?
                 .is_some_and(|e| e.kind == crate::domain::EnvironmentKind::Preview);
-            let seed = seed.filter(|_| preview);
+            let contract = kind == CONTRACT;
+            let after_switch: Vec<String> = job
+                .migration_plan
+                .as_ref()
+                .and_then(|p| p.get("after_switch"))
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            if !contract {
+                migrations.retain(|f| !after_switch.contains(&f.name));
+            }
+            let seed = seed.filter(|_| preview && !contract);
             let (applied, failure) = migrate(state, database_id, &db_ref, &migrations, seed.as_deref()).await;
             repo::migrations::record_applied(&state.db, database_id, &applied, Some(deployment_id)).await?;
             let error = failure.as_ref().map(|f| {
@@ -143,6 +164,15 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
             let mut lines: Vec<String> = applied.iter().map(|name| format!("applied {name}")).collect();
             if let Some(f) = &failure {
                 lines.push(format!("failed: {}", f.audit_detail()));
+            } else if !contract && !after_switch.is_empty() {
+                lines.push(format!("after the switch: {}", after_switch.join(", ")));
+            }
+            if contract {
+                let detail = failure.as_ref().map(Failure::audit_detail);
+                let state_now = if failure.is_some() { "failed" } else { "done" };
+                repo::migrations::set_after_switch(&state.db, deployment_id, state_now, detail.as_deref()).await?;
+            } else if failure.is_none() && !after_switch.is_empty() {
+                repo::migrations::set_after_switch(&state.db, deployment_id, "pending", None).await?;
             }
             if let Err(err) =
                 crate::compute::logs::write(state, job.environment_id, deployment_id, "migration", &lines).await
@@ -151,7 +181,7 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
             }
             let finished =
                 repo::migrations::finish_job(&state.db, deployment_id, kind, None, count, error.as_ref()).await?;
-            if finished && !applied.is_empty() {
+            if finished && (!applied.is_empty() || (contract && failure.is_some())) {
                 let name = format!("#{}", job.number);
                 let ctx = AuditCtx::system();
                 let event = ctx
@@ -163,6 +193,7 @@ async fn run(state: &AppState, deployment_id: Uuid, kind: &'static str) -> AppRe
                         "database_id": database_id,
                         "applied": applied,
                         "failed": failure.is_some(),
+                        "after_switch": contract,
                     }));
                 repo::audit::insert(&state.db, &event).await?;
             }
