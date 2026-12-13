@@ -59,6 +59,31 @@ pub async fn claim_reconciliation(db: impl PgExecutor<'_>, limit: i64) -> Result
     .await
 }
 
+/// Workspaces with billing activity lately (payments, subscriptions or
+/// ledger entries): the ones whose outbox may hold events.
+pub async fn active_workspaces(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT workspace_id FROM billing_workspaces \
+          WHERE open_until > now() - interval '1 day' OR subscriptions_until > now() \
+             OR entries_at > now() - interval '1 hour' \
+          ORDER BY workspace_id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// (environment, project) of every environment of the workspace.
+pub async fn workspace_environments(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, project_id FROM environments WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .fetch_all(db)
+        .await
+}
+
 /// Workspaces whose subscriptions the timer watches.
 pub async fn subscription_workspaces(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(

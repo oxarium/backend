@@ -103,6 +103,8 @@ pub struct Billing {
     /// Provider calls of the timers in flight (at most 8).
     pub provider_calls: Arc<Semaphore>,
     ticks: std::sync::atomic::AtomicU64,
+    /// Workspaces with an outbox relay about to run on this replica.
+    relaying: Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl Default for Billing {
@@ -119,6 +121,7 @@ impl Default for Billing {
             ledger_slots: Mutex::new(HashMap::new()),
             provider_calls: Arc::new(Semaphore::new(8)),
             ticks: std::sync::atomic::AtomicU64::new(0),
+            relaying: Mutex::new(std::collections::HashSet::new()),
         }
     }
 }
@@ -159,6 +162,17 @@ impl Billing {
             .or_insert_with(|| Arc::new(Semaphore::new(LEDGER_CONCURRENCY)))
             .clone();
         slots.try_acquire_owned().map_err(|_| AppError::rate_limited(1))
+    }
+
+    /// Whether the caller is the one to schedule the workspace's outbox
+    /// relay (`false`: one is already about to run).
+    pub fn relay_claim(&self, workspace_id: Uuid) -> bool {
+        self.relaying.lock().unwrap_or_else(PoisonError::into_inner).insert(workspace_id)
+    }
+
+    /// The scheduled relay starts: changes from now on schedule a new one.
+    pub fn relay_release(&self, workspace_id: Uuid) {
+        self.relaying.lock().unwrap_or_else(PoisonError::into_inner).remove(&workspace_id);
     }
 }
 

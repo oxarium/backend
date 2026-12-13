@@ -6,6 +6,8 @@
 //! Every pass claims its workspaces with one `UPDATE … RETURNING`, so two
 //! replicas do not do the same work, and visits a bounded number of them.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -33,6 +35,16 @@ pub async fn maintenance(state: &AppState) {
         return;
     }
     let tick = state.billing.tick();
+    match repo::billing::active_workspaces(&state.db, 500).await {
+        Ok(workspaces) => {
+            for workspace_id in workspaces {
+                if let Err(err) = relay_outbox(state, workspace_id).await {
+                    tracing::warn!(workspace = %workspace_id, error = %err, "billing outbox relay failed");
+                }
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "billing outbox relay failed"),
+    }
     if let Err(err) = reconcile(state).await {
         tracing::warn!(error = %err, "payment reconciliation failed");
     }
@@ -49,6 +61,115 @@ pub async fn maintenance(state: &AppState) {
     {
         tracing::warn!(error = %err, "ledger integrity check failed");
     }
+}
+
+#[derive(Deserialize)]
+struct OutboxRow {
+    id: Uuid,
+    #[serde(rename = "type")]
+    event_type: String,
+    project_id: Option<Uuid>,
+    environment_id: Option<Uuid>,
+    payload: serde_json::Value,
+}
+
+/// How long a change waits for others before its relay runs.
+const RELAY_DELAY: Duration = Duration::from_millis(500);
+
+/// Events one relay moves.
+const RELAY_BATCH: usize = 200;
+
+/// Moves the workspace's billing events (`billing.outbox`, written in the
+/// transaction of each change) into the webhook queue and deletes them.
+/// A payment's or subscription's event goes to the endpoints of its
+/// environment; an entry of a workspace ledger to every environment of the
+/// workspace. The queue's commit comes first: after a crash in between the
+/// rows are moved again, and the event id derived from the row and the
+/// environment makes the second copy a no-op. Returns how many rows moved.
+pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
+    let mut conn = connect(state, workspace_id).await?;
+    conn.begin().await?;
+    let rows: Vec<OutboxRow> = conn
+        .query(
+            "SELECT jsonb_build_object('id', o.id, 'type', o.type, 'project_id', o.project_id, \
+                                       'environment_id', o.environment_id, 'payload', o.payload) \
+               FROM billing.outbox o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
+            params![RELAY_BATCH as i64],
+        )
+        .await?;
+    if rows.is_empty() {
+        conn.rollback().await?;
+        return Ok(0);
+    }
+    let mut queue = state.db.begin().await?;
+    let environments = if rows.iter().any(|row| row.environment_id.is_none()) {
+        repo::billing::workspace_environments(&mut *queue, workspace_id).await?
+    } else {
+        Vec::new()
+    };
+    for row in &rows {
+        if !crate::webhooks::is_event_type(&row.event_type) {
+            tracing::warn!(outbox_id = %row.id, "billing outbox row with an invalid type dropped");
+            continue;
+        }
+        let subject = row.payload.pointer("/payment/reference").and_then(serde_json::Value::as_str);
+        let origin = row
+            .payload
+            .get("origin_project_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| Uuid::try_parse(id).ok());
+        let targets: Vec<Uuid> = match row.environment_id {
+            Some(environment_id) => vec![environment_id],
+            None => environments
+                .iter()
+                .filter(|(_, project_id)| row.project_id.is_none_or(|own| own == *project_id))
+                // Not to the project that made the entry itself.
+                .filter(|(_, project_id)| origin != Some(*project_id))
+                .map(|(environment_id, _)| *environment_id)
+                .collect(),
+        };
+        for environment_id in targets {
+            let event = crate::webhooks::NewEvent {
+                id: Some(crate::webhooks::outbox::event_id_for(row.id, environment_id)),
+                event_type: &row.event_type,
+                environment_id,
+                subject,
+                data: &row.payload,
+            };
+            crate::webhooks::enqueue(&mut queue, &event).await?;
+        }
+    }
+    queue.commit().await?;
+    let ids: Vec<String> = rows.iter().map(|row| row.id.to_string()).collect();
+    conn.execute("DELETE FROM billing.outbox WHERE id = ANY(string_to_array($1, ',')::uuid[])", params![ids.join(",")])
+        .await?;
+    conn.commit().await?;
+    Ok(rows.len())
+}
+
+/// Relays the workspace's events now, without making the caller wait:
+/// called after a change, so that a webhook leaves within a second. The
+/// minute pass picks up whatever this misses.
+pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
+    if !state.billing.relay_claim(workspace_id) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // One relay for what a busy second writes, not one per change.
+        tokio::time::sleep(RELAY_DELAY).await;
+        state.billing.relay_release(workspace_id);
+        loop {
+            match relay_outbox(&state, workspace_id).await {
+                Ok(RELAY_BATCH) => {}
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::debug!(workspace = %workspace_id, error = %err, "billing outbox relay failed; the timer retries");
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Open payments: those past their time expire; the provider is asked
