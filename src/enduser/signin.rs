@@ -359,6 +359,56 @@ async fn signed_in(
     }
 }
 
+/// What a password check found.
+pub(crate) enum PasswordOutcome {
+    Valid(store::User),
+    /// Unknown user, wrong password, or the user's failures are over the limit.
+    Wrong,
+    /// The address's failures are over the limit.
+    TooMany,
+    /// Right password, but the user may not sign in (banned).
+    Inactive,
+}
+
+/// Checks an email and password against the limits of auth.md: unknown users
+/// cost the same hashing work, failures are counted per user and address,
+/// and an older hash is replaced.
+pub(crate) async fn check_password(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    email: &str,
+    password: String,
+) -> AppResult<PasswordOutcome> {
+    let user_key = failure_key("password_user", email.as_bytes());
+    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
+    let check = store::password_check(conn, email, &user_key, &address_key).await?;
+    if check.address_failures >= ADDRESS_FAILURES {
+        return Ok(PasswordOutcome::TooMany);
+    }
+    if check.user_failures >= USER_FAILURES {
+        // auth.md: further attempts for that user fail without hashing.
+        return Ok(PasswordOutcome::Wrong);
+    }
+    // Unknown users and users without a password cost the same hashing work.
+    let stored = check.user.as_ref().and(check.hash.clone());
+    let verified = state.passwords.verify(password.clone(), stored).await?;
+    let Some(user) = check.user.filter(|_| verified.valid) else {
+        store::password_failed(conn, &user_key, &address_key).await?;
+        return Ok(PasswordOutcome::Wrong);
+    };
+    if !user.active() {
+        return Ok(PasswordOutcome::Inactive);
+    }
+    if verified.needs_rehash
+        && let Ok(hash) = state.passwords.hash(password).await
+        && let Err(err) = store::rehash(conn, user.id, &hash).await
+    {
+        tracing::warn!(error = %err, "password rehash failed");
+    }
+    Ok(PasswordOutcome::Valid(user))
+}
+
 /// `POST /signin/password`.
 pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
@@ -377,44 +427,17 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     if password.is_empty() || password.len() > PASSWORD_MAX * 4 {
         return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
     }
-    let user_key = failure_key("password_user", email.as_bytes());
-    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let check = match store::password_check(&mut conn, &email, &user_key, &address_key).await {
-        Ok(check) => check,
-        Err(err) => return failure_page(&ctx, c.lang, err.into()),
-    };
-    if check.address_failures >= ADDRESS_FAILURES {
-        return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS);
-    }
-    if check.user_failures >= USER_FAILURES {
-        // auth.md: further attempts for that user fail without hashing.
-        return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
-    }
-    // Unknown users and users without a password cost the same hashing work.
-    let stored = check.user.as_ref().and(check.hash.clone());
-    let verified = match state.passwords.verify(password.clone(), stored).await {
-        Ok(v) => v,
+    let user = match check_password(&state, &ctx, &mut conn, &email, password).await {
+        Ok(PasswordOutcome::Valid(user)) => user,
+        Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
+        Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
+        Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let Some(user) = check.user.filter(|_| verified.valid) else {
-        if let Err(err) = store::password_failed(&mut conn, &user_key, &address_key).await {
-            return failure_page(&ctx, c.lang, err.into());
-        }
-        return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
-    };
-    if !user.active() {
-        return again(T::CannotSignIn, StatusCode::FORBIDDEN);
-    }
-    if verified.needs_rehash
-        && let Ok(hash) = state.passwords.hash(password).await
-        && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
-    {
-        tracing::warn!(error = %err, "password rehash failed");
-    }
     signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
 }
 
@@ -484,7 +507,7 @@ pub async fn email_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) ->
     }
 }
 
-enum CodeError {
+pub(crate) enum CodeError {
     Mail,
     App(crate::error::AppError),
 }
@@ -506,6 +529,49 @@ async fn send_code(
     email: &str,
     purpose: Purpose,
 ) -> Result<bool, CodeError> {
+    let intent = match purpose {
+        Purpose::SignIn => "signin",
+        Purpose::SignUp => "signup",
+        Purpose::Reset => "reset",
+    };
+    mail_code(
+        state,
+        ctx,
+        &CodeRequest {
+            code_id,
+            email,
+            purpose,
+            flow: &format!("{intent}|{}", c.sealed),
+            browser_hash: &token_hash(pre),
+            allow_new: purpose != Purpose::Reset && c.signup_open(ctx),
+            lang: c.lang,
+            app: c.app_name(ctx),
+            link_path: "/signin/link",
+        },
+    )
+    .await
+}
+
+/// A code to store and mail.
+pub(crate) struct CodeRequest<'a> {
+    pub code_id: Uuid,
+    pub email: &'a str,
+    pub purpose: Purpose,
+    /// Stored with the code: what its use continues.
+    pub flow: &'a str,
+    /// The browser that may use it.
+    pub browser_hash: &'a str,
+    /// An address without a user may get one (sign-up open).
+    pub allow_new: bool,
+    pub lang: Lang,
+    pub app: &'a str,
+    /// Path of the magic link on the sign-in host (`?token=` is appended).
+    pub link_path: &'a str,
+}
+
+/// Stores a code and mails it with its magic link; `Ok(false)` when it is
+/// silently not sent.
+pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) -> Result<bool, CodeError> {
     let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(CodeError::Mail) };
     if sender.instance {
         let ws = ctx.tenant.workspace_id;
@@ -516,42 +582,40 @@ async fn send_code(
     let code = six_digits()?;
     let secret = random_array::<32>()?;
     let mut link_token = Vec::with_capacity(48);
-    link_token.extend_from_slice(code_id.as_bytes());
+    link_token.extend_from_slice(r.code_id.as_bytes());
     link_token.extend_from_slice(&secret);
     let link_token = BASE64URL_NOPAD.encode(&link_token);
     let hex = data_encoding::HEXLOWER;
-    let (db_purpose, intent) = match purpose {
-        Purpose::SignIn => ("signin", "signin"),
-        Purpose::SignUp => ("signin", "signup"),
-        Purpose::Reset => ("password", "reset"),
+    let db_purpose = match r.purpose {
+        Purpose::SignIn | Purpose::SignUp => "signin",
+        Purpose::Reset => "password",
     };
-    let stored_flow = format!("{intent}|{}", c.sealed);
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let created = store::create_code(
         &mut conn,
         &store::NewCode {
-            id: code_id,
-            email,
+            id: r.code_id,
+            email: r.email,
             purpose: db_purpose,
-            code_hash: &hex.encode(&ctx.macs.code_hash(code_id, &code)),
+            code_hash: &hex.encode(&ctx.macs.code_hash(r.code_id, &code)),
             link_hash: &hex.encode(&sha256(&secret)),
-            browser_hash: &token_hash(pre),
-            flow: &stored_flow,
-            allow_new: purpose != Purpose::Reset && c.signup_open(ctx),
+            browser_hash: r.browser_hash,
+            flow: r.flow,
+            allow_new: r.allow_new,
         },
     )
     .await?;
     if !created {
         return Ok(false);
     }
-    let link = format!("{}/signin/link?token={link_token}", ctx.tenant.issuer);
+    let link = format!("{}{}?token={link_token}", ctx.tenant.issuer, r.link_path);
     let mail = mail::code_mail(
         &sender,
         &mail::CodeMail {
-            to: email,
-            lang: c.lang,
-            purpose,
-            app: c.app_name(ctx),
+            to: r.email,
+            lang: r.lang,
+            purpose: r.purpose,
+            app: r.app,
             workspace: &ctx.tenant.workspace_name,
             code: &code,
             link: &link,
@@ -655,7 +719,7 @@ pub async fn code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Respo
 }
 
 /// The code id and secret of a magic link token.
-fn parse_link(token: &str) -> Option<(Uuid, Vec<u8>)> {
+pub(crate) fn parse_link(token: &str) -> Option<(Uuid, Vec<u8>)> {
     if token.len() != 64 {
         return None;
     }
