@@ -6,10 +6,13 @@
 //! The same engine serves deployments and the standalone endpoints
 //! (`/v1/databases/{id}/migrations`).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::config::MigrationLock;
 use crate::db::console;
 use crate::db::pgwire::PgError;
 use crate::db::sqlscan::{self, Finding, Warning};
@@ -233,6 +236,12 @@ pub enum Failure {
     },
     /// The database could not be reached or answered unexpectedly.
     Unavailable(AppError),
+    /// A statement kept losing its lock wait (#29); its file was rolled back.
+    LockTimeout {
+        file: String,
+        line: u32,
+        attempts: u32,
+    },
 }
 
 impl Failure {
@@ -245,6 +254,9 @@ impl Failure {
                 format!("{file}:{line}: {message} (SQLSTATE {sqlstate})")
             }
             Failure::Unavailable(_) => "the database could not be reached".to_owned(),
+            Failure::LockTimeout { file, line, attempts } => {
+                format!("{file}:{line}: the table stayed locked by other sessions; gave up after {attempts} attempts")
+            }
         }
     }
 
@@ -262,6 +274,7 @@ impl Failure {
             Failure::Changed(changed) => changed.into_error(),
             Failure::Sql { ref sqlstate, .. } => AppError::query_failed(self.detail(), sqlstate.clone(), None),
             Failure::Unavailable(err) => err,
+            Failure::LockTimeout { .. } => AppError::conflict(ErrorCode::MigrationLockTimeout, self.detail()),
         }
     }
 }
@@ -320,7 +333,22 @@ fn error_line(statement: &sqlscan::Statement, position: Option<u32>) -> u32 {
     statement.line + u32::try_from(newlines).unwrap_or(0)
 }
 
-async fn apply_file(conn: &mut Conn, file: &File) -> Result<(), Failure> {
+/// `55P03`: the statement gave up waiting for a lock (`lock_timeout`).
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+fn lost_lock(err: &PgError) -> bool {
+    matches!(err, PgError::Server(e) if e.code == LOCK_NOT_AVAILABLE)
+}
+
+/// The pause before retry `n` (0-based): `backoff · 2ⁿ`, ±25 % jitter.
+fn backoff(lock: &MigrationLock, n: u32, spin: u16) -> Duration {
+    let base = lock.backoff_ms.saturating_mul(1u64 << n.min(16));
+    // 75 % .. 125 % of the base.
+    let ms = base.saturating_mul(3) / 4 + base.saturating_mul(u64::from(spin)) / (2 * 65_536);
+    Duration::from_millis(ms)
+}
+
+async fn apply_file(conn: &mut Conn, file: &File, lock: &MigrationLock) -> Result<(), Failure> {
     let statements = sqlscan::statements(&file.sql);
     let transactional = sqlscan::transactional(&file.sql);
     // Name and digest are validated character sets: safe as literals.
@@ -338,17 +366,47 @@ async fn apply_file(conn: &mut Conn, file: &File) -> Result<(), Failure> {
     };
     let timeout = format!("SET statement_timeout = '{STATEMENT_TIMEOUT}'");
     conn.run(&[&timeout], 0, 0, 0).await.map_err(lost)?;
-    if transactional {
-        conn.run(&["BEGIN"], 0, 0, 0).await.map_err(lost)?;
-    }
-    for statement in &statements {
-        if let Err(err) = conn.run(&[&statement.text], 0, 0, 0).await {
-            let failure = failed(Some(statement), err);
+    // A short lock wait (#29): a busy table stalls behind us for at most
+    // this long; we try again later instead.
+    let short = format!("SET lock_timeout = '{}ms'", lock.timeout_ms);
+    // Concurrent forms wait without blocking anyone: no short timeout.
+    let patient = "SET lock_timeout = 0";
+    let mut waits_short = None;
+    let mut attempts = 1u32;
+    // A transactional file runs again from the start; otherwise from the
+    // statement that lost (the earlier ones are committed).
+    let mut from = 0;
+    'attempt: loop {
+        if transactional {
+            conn.run(&["BEGIN"], 0, 0, 0).await.map_err(lost)?;
+        }
+        for (index, statement) in statements.iter().enumerate().skip(from) {
+            let short_wait = !statement.is_concurrent();
+            if waits_short != Some(short_wait) {
+                let set: &str = if short_wait { &short } else { patient };
+                conn.run(&[set], 0, 0, 0).await.map_err(lost)?;
+                waits_short = Some(short_wait);
+            }
+            let Err(err) = conn.run(&[&statement.text], 0, 0, 0).await else { continue };
             if transactional {
                 let _ = conn.run(&["ROLLBACK"], 0, 0, 0).await;
+                // The rollback also undid the `SET` made in the transaction.
+                waits_short = None;
             }
-            return Err(failure);
+            if !lost_lock(&err) {
+                return Err(failed(Some(statement), err));
+            }
+            if attempts > lock.retries {
+                return Err(Failure::LockTimeout { file: file.name.clone(), line: statement.line, attempts });
+            }
+            tracing::info!(file = %file.name, line = statement.line, attempts, "migration lost a lock wait; retrying");
+            let spin = crate::crypto::random_array::<2>().map(u16::from_le_bytes).unwrap_or(32_768);
+            tokio::time::sleep(backoff(lock, attempts - 1, spin)).await;
+            attempts += 1;
+            from = if transactional { 0 } else { index };
+            continue 'attempt;
         }
+        break;
     }
     let end: &[&str] = if transactional { &[&record, "COMMIT"] } else { &[&record] };
     for sql in end {
@@ -396,7 +454,7 @@ pub async fn apply(state: &AppState, db_ref: &str, database_id: Uuid, files: &[F
     };
     for planned in &pending {
         let Some(file) = files.iter().find(|f| f.name == planned.name) else { continue };
-        match apply_file(&mut conn, file).await {
+        match apply_file(&mut conn, file, &state.config.databases.migration_lock).await {
             Ok(()) => out.applied.push(file.name.clone()),
             Err(failure) => {
                 out.failure = Some(failure);
@@ -433,7 +491,7 @@ pub async fn apply_seed(state: &AppState, db_ref: &str, record: &str, shown: &st
         Ok(true) => {}
         Ok(false) => {
             let file = File { name: record.to_owned(), sql: sql.to_owned() };
-            match apply_file(&mut conn, &file).await {
+            match apply_file(&mut conn, &file, &state.config.databases.migration_lock).await {
                 Ok(()) => out.applied.push(shown.to_owned()),
                 Err(Failure::Sql { line, sqlstate, message, .. }) => {
                     out.failure = Some(Failure::Sql { file: shown.to_owned(), line, sqlstate, message });
@@ -452,6 +510,16 @@ mod tests {
 
     fn file(name: &str, sql: &str) -> File {
         File { name: name.to_owned(), sql: sql.to_owned() }
+    }
+
+    #[test]
+    fn lock_retries_back_off_doubling_with_jitter() {
+        let lock = MigrationLock { timeout_ms: 2000, retries: 5, backoff_ms: 1000 };
+        let ms = |n, spin| backoff(&lock, n, spin).as_millis();
+        // 1, 2, 4, 8, 16 s at the middle; 75 %..125 % at the ends.
+        assert_eq!([0, 1, 2, 3, 4].map(|n| ms(n, 32_768)), [1000, 2000, 4000, 8000, 16_000]);
+        assert_eq!((ms(0, 0), ms(0, u16::MAX)), (750, 1249));
+        assert!(backoff(&MigrationLock { backoff_ms: u64::MAX, ..lock }, 40, u16::MAX).as_millis() > 0, "no overflow");
     }
 
     #[test]

@@ -63,6 +63,7 @@ pub enum ErrorCode {
     NotSupported,
     TierLimitExceeded,
     MigrationChanged,
+    MigrationLockTimeout,
     // Unified Auth (auth.md "Failure mapping").
     AuthNotReady,
     AuthDisabled,
@@ -138,6 +139,7 @@ impl ErrorCode {
             Self::NotSupported => "not_supported",
             Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::MigrationChanged => "migration_changed",
+            Self::MigrationLockTimeout => "migration_lock_timeout",
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
             Self::IssuerInUse => "issuer_in_use",

@@ -286,6 +286,12 @@ pub fn statements(sql: &str) -> Vec<Statement> {
 }
 
 impl Statement {
+    /// `CREATE INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY` and the like:
+    /// they wait without blocking anyone.
+    pub fn is_concurrent(&self) -> bool {
+        self.words.iter().any(|(w, _)| w == "CONCURRENTLY")
+    }
+
     fn top(&self) -> impl Iterator<Item = &str> {
         self.words.iter().filter(|(_, depth)| *depth == 0).map(|(w, _)| w.as_str())
     }

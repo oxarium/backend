@@ -1925,6 +1925,77 @@ fn files(list: &[(&str, &str)]) -> Value {
 const TABLE_COUNT: &str =
     "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('items', 'notes', 'half')";
 
+/// Migrations wait briefly for a lock and retry (YouTube P0 #29): a held
+/// lock makes the apply give up with `migration_lock_timeout`; a lock
+/// released between tries lets it through. A `no-transaction` file retries
+/// only the statement that lost.
+#[tokio::test]
+async fn migrations_wait_briefly_for_locks_and_retry() {
+    let c = Cluster::start_with(|env| {
+        env.insert("DB_MIGRATION_LOCK_TIMEOUT_MS".into(), "100".into());
+        env.insert("DB_MIGRATION_LOCK_RETRIES".into(), "2".into());
+        env.insert("DB_MIGRATION_LOCK_BACKOFF_MS".into(), "50".into());
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let (project, _) = app.create_project(owner, c.owner.workspace_id, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let db = c.ready_db(owner, staging).await;
+    let (id, db_ref) = (uuid_at(&db, "/id"), db["ref"].as_str().unwrap().to_owned());
+    let path = format!("/v1/databases/{id}/migrations");
+    c.platform_schema(&db_ref).await;
+    let init = ("0001_init.sql", "CREATE TABLE items (id int PRIMARY KEY);");
+    app.post(&path, owner, files(&[init])).await.assert(StatusCode::OK, "");
+
+    let url = c.router.pg.url_for(&pg_database(&db_ref));
+    let hold = || {
+        let url = url.clone();
+        async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            sqlx::raw_sql("BEGIN; LOCK TABLE items IN ACCESS EXCLUSIVE MODE;").execute(&mut conn).await.unwrap();
+            conn
+        }
+    };
+
+    // Held throughout: three tries (1 + 2 retries), then a clear failure.
+    let note = ("0002_note.sql", "SELECT 1;\nALTER TABLE items ADD COLUMN note text;");
+    let held = hold().await;
+    let r = app.post(&path, owner, files(&[init, note])).await;
+    r.assert(StatusCode::CONFLICT, "migration_lock_timeout");
+    let detail = r.body["detail"].as_str().unwrap();
+    assert!(detail.starts_with("0002_note.sql:2:") && detail.contains("3 attempts"), "{detail}");
+    let listed = app.get(&path, owner).await;
+    assert_eq!(listed.body["data"].as_array().unwrap().len(), 1, "nothing recorded");
+
+    // Released while the applier backs off: it gets through.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        held.close().await.ok();
+    });
+    let r = app.post(&path, owner, files(&[init, note])).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["applied"], json!(["0002_note.sql"]));
+    release.await.unwrap();
+
+    // No transaction: the statement before the lost one ran once and stays.
+    let split = (
+        "0003_split.sql",
+        "-- oxarium: no-transaction\nCREATE TABLE notes (id int);\nALTER TABLE items ADD COLUMN extra text;",
+    );
+    let held = hold().await;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        held.close().await.ok();
+    });
+    let r = app.post(&path, owner, files(&[init, note, split])).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["applied"], json!(["0003_split.sql"]));
+    release.await.unwrap();
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 2);
+    c.drop_test_databases().await;
+}
+
 /// `/v1/databases/{id}/migrations`: plan, apply in name order, one
 /// transaction per file, changed files refused, approvals on production.
 #[tokio::test]

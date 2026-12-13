@@ -102,6 +102,18 @@ pub struct DatabaseConfig {
     pub backup: Option<BackupStorage>,
     pub free: TierDefaults,
     pub paid: TierDefaults,
+    pub migration_lock: MigrationLock,
+}
+
+/// How the migration applier waits for locks (#29, `DB_MIGRATION_LOCK_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationLock {
+    /// `lock_timeout` of each statement.
+    pub timeout_ms: u64,
+    /// Further tries of a file (or statement) that lost a lock wait.
+    pub retries: u32,
+    /// Pause before the first retry; doubled for each next one.
+    pub backoff_ms: u64,
 }
 
 impl DatabaseConfig {
@@ -775,7 +787,34 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     let free = tier("DB_FREE", 250, 256, 1024, Some(600), errors);
     let paid = tier("DB_PAID", 1000, 1024, 10 * 1024, None, errors);
 
-    DatabaseConfig { postgres_image, router_image, router_replicas, router_control_port, backup, free, paid }
+    let migration_lock = MigrationLock {
+        timeout_ms: parse_num(
+            get("DB_MIGRATION_LOCK_TIMEOUT_MS"),
+            2000,
+            50..=60_000,
+            "DB_MIGRATION_LOCK_TIMEOUT_MS",
+            errors,
+        ),
+        retries: parse_num(get("DB_MIGRATION_LOCK_RETRIES"), 5, 0..=10, "DB_MIGRATION_LOCK_RETRIES", errors),
+        backoff_ms: parse_num(
+            get("DB_MIGRATION_LOCK_BACKOFF_MS"),
+            1000,
+            0..=60_000,
+            "DB_MIGRATION_LOCK_BACKOFF_MS",
+            errors,
+        ),
+    };
+
+    DatabaseConfig {
+        postgres_image,
+        router_image,
+        router_replicas,
+        router_control_port,
+        backup,
+        free,
+        paid,
+        migration_lock,
+    }
 }
 
 /// Host of `https://host[:port]` (no path, query, credentials).
@@ -1366,6 +1405,11 @@ mod tests {
         assert_eq!(cfg.databases.free.sleep_after_s, Some(600));
         assert_eq!(cfg.databases.paid.sleep_after_s, None);
         assert_eq!(cfg.databases.router_control_port, 7432);
+        assert_eq!(
+            cfg.databases.migration_lock,
+            MigrationLock { timeout_ms: 2000, retries: 5, backoff_ms: 1000 },
+            "short lock waits, retried (#29)"
+        );
 
         let mut full = base.to_vec();
         full.extend([
