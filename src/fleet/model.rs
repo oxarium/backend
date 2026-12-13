@@ -617,6 +617,9 @@ pub struct DesiredState {
     /// Instances whose new lines a subscriber is following.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub log_tails: Vec<crate::compute::logs::LogTail>,
+    /// Images to hold before they are needed (iteration 8).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefetch: Vec<crate::fleet::prefetch::Prefetch>,
     /// Last: the peer set is appended to it when serializing.
     pub network: Network,
 }

@@ -24,6 +24,7 @@ pub async fn run_once(state: &AppState) {
     }
     crate::db::maintenance(state).await;
     crate::fleet::autoscale::maintenance(state).await;
+    crate::fleet::prefetch::maintenance(state).await;
     crate::compute::maintenance(state).await;
     crate::enduser::maintenance(state).await;
     crate::webhooks::maintenance(state).await;

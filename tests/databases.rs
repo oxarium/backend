@@ -3845,3 +3845,24 @@ async fn database_metrics_from_agent_and_router_reports() {
     assert_eq!(m["at"].as_array().unwrap().len(), 144);
     c.drop_test_databases().await;
 }
+
+/// Iteration 8 (RTO): database nodes are told to hold the Postgres image
+/// before a restore needs it; the list is re-sent only when it changes.
+#[tokio::test]
+async fn database_nodes_prefetch_the_postgres_image() {
+    let c = Cluster::start().await;
+    let desired = c.db_node.desired(0, 0).await;
+    desired.assert(200, "");
+    assert_eq!(desired.body["prefetch"], json!([{ "image": POSTGRES_IMAGE, "kind": "postgres" }]), "{}", desired.body);
+    // The edge node gets none (the field is left out).
+    let edge = c.edge.desired(0, 0).await.body;
+    assert!(edge.get("prefetch").is_none(), "{edge}");
+
+    // First refresh records the digests (and re-sends); the next is a no-op.
+    let generation = c.db_node.desired(0, 0).await.body["generation"].as_i64().unwrap();
+    assert!(oxarium_backend::fleet::prefetch::refresh(&c.app.state).await.unwrap() >= 1);
+    assert_eq!(oxarium_backend::fleet::prefetch::refresh(&c.app.state).await.unwrap(), 0);
+    let after = c.db_node.desired(0, 0).await.body["generation"].as_i64().unwrap();
+    assert!(after > generation, "the node was told to fetch its desired state again");
+    c.drop_test_databases().await;
+}

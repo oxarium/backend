@@ -416,7 +416,7 @@ async fn reports_drive_readiness_and_health_with_audited_transitions() {
     agent.call("POST", "/agent/v1/report", Some(&bad)).await.assert(422, "validation_failed");
     agent.call("POST", "/agent/v1/report", Some(&json!({ "nope": 1 }))).await.assert(422, "");
 
-    // Silence: suspect after 30 s, down after 2 min; one audit event each way.
+    // Silence: suspect after 20 s, down after 60 s; one audit event each way.
     age_reports(&app, node_id, 45).await;
     assert_eq!(node(&app, &owner, node_id).await["health"], "suspect");
     age_reports(&app, node_id, 180).await;

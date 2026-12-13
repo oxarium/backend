@@ -522,6 +522,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         drop(apps);
 
         let log_tails = crate::compute::logs::desired_tails(state, node_id).await?;
+        let prefetch = crate::fleet::prefetch::for_node(state, node_id, node.pool).await?;
         let ipam = state.fleet.ipam;
         desired = DesiredState {
             generation: node.generation,
@@ -529,6 +530,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
             instances,
             operations,
             log_tails,
+            prefetch,
             network: Network {
                 overlay_cidr: ipam.overlay.to_string(),
                 overlay_address: node.overlay_address,
@@ -1024,6 +1026,7 @@ mod tests {
             instances: Vec::new(),
             operations: Vec::new(),
             log_tails: Vec::new(),
+            prefetch: Vec::new(),
             network: Network {
                 overlay_cidr: "10.90.0.0/16".into(),
                 overlay_address: "10.90.0.2".into(),

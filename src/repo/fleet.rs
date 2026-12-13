@@ -539,35 +539,31 @@ pub struct HealthChange {
     pub new: NodeHealth,
 }
 
-/// Re-derives every node's health from its last report (healthy < 30 s,
-/// suspect < 2 min, down after; unknown if it never reported). Rows are
-/// only touched when the value changes, so concurrent runs on several
-/// replicas each see a transition once. The rows to change are locked in id
-/// order first (the fleet lock order), so the sweep cannot deadlock with a
+/// Re-derives every node's health from its last report (healthy < 20 s,
+/// suspect < 60 s, down after; unknown if it never reported). With
+/// `allow_down` false a silent node stays `suspect` (one already `down`
+/// stays down): the guards of [`crate::fleet::health`]. Rows are only
+/// touched when the value changes, so concurrent runs on several replicas
+/// each see a transition once. The rows to change are locked in id order
+/// first (the fleet lock order), so the sweep cannot deadlock with a
 /// scheduler pass or another replica's sweep.
-pub async fn refresh_health(db: impl PgExecutor<'_>) -> Result<Vec<HealthChange>, sqlx::Error> {
+pub async fn refresh_health(db: impl PgExecutor<'_>, allow_down: bool) -> Result<Vec<HealthChange>, sqlx::Error> {
     let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "WITH derived AS ( \
              SELECT id, CASE WHEN last_report_at IS NULL THEN 'unknown' \
-                             WHEN last_report_at > now() - interval '30 seconds' THEN 'healthy' \
-                             WHEN last_report_at > now() - interval '2 minutes' THEN 'suspect' \
-                             ELSE 'down' END AS health \
+                             WHEN last_report_at > now() - interval '20 seconds' THEN 'healthy' \
+                             WHEN last_report_at > now() - interval '60 seconds' THEN 'suspect' \
+                             WHEN $1 OR health = 'down' THEN 'down' \
+                             ELSE 'suspect' END AS health \
              FROM nodes WHERE status <> 'removed'), \
          locked AS ( \
-             SELECT n.id FROM nodes n JOIN derived d ON d.id = n.id WHERE n.health <> d.health \
+             SELECT n.id, d.health FROM nodes n JOIN derived d ON d.id = n.id WHERE n.health <> d.health \
              ORDER BY n.id FOR NO KEY UPDATE OF n) \
-         UPDATE nodes n SET health = CASE WHEN n.last_report_at IS NULL THEN 'unknown' \
-                                          WHEN n.last_report_at > now() - interval '30 seconds' THEN 'healthy' \
-                                          WHEN n.last_report_at > now() - interval '2 minutes' THEN 'suspect' \
-                                          ELSE 'down' END, \
-                            updated_at = now() \
-         FROM locked l WHERE n.id = l.id \
-           AND n.health <> CASE WHEN n.last_report_at IS NULL THEN 'unknown' \
-                                WHEN n.last_report_at > now() - interval '30 seconds' THEN 'healthy' \
-                                WHEN n.last_report_at > now() - interval '2 minutes' THEN 'suspect' \
-                                ELSE 'down' END \
+         UPDATE nodes n SET health = l.health, updated_at = now() \
+         FROM locked l WHERE n.id = l.id AND n.health <> l.health \
          RETURNING n.id, n.hostname, old.health, new.health",
     )
+    .bind(allow_down)
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -576,6 +572,18 @@ pub async fn refresh_health(db: impl PgExecutor<'_>) -> Result<Vec<HealthChange>
             Some(HealthChange { id, hostname, old: NodeHealth::parse(&old)?, new: NodeHealth::parse(&new)? })
         })
         .collect())
+}
+
+/// Nodes that are not removed and have reported, and how many of them
+/// have been silent for 60 s or more without being `down` yet.
+pub async fn silence(db: impl PgExecutor<'_>) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE last_report_at IS NOT NULL), \
+                count(*) FILTER (WHERE health <> 'down' AND last_report_at <= now() - interval '60 seconds') \
+         FROM nodes WHERE status <> 'removed'",
+    )
+    .fetch_one(db)
+    .await
 }
 
 // ------------------------------------------------------------------ desired state snapshot

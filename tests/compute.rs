@@ -2001,7 +2001,7 @@ async fn nodes_come_and_go_and_environments_are_deleted() {
 
     // The node of the only instance is suspect: the router is told to hold
     // requests (`releasing`), and the upstream stays.
-    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '1 minute' WHERE id = $1")
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '40 seconds' WHERE id = $1")
         .bind(second.node_id.unwrap())
         .execute(&app.owner_db)
         .await
@@ -4213,4 +4213,27 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
     let r = c.deploy(owner, prod, json!({ "web": image("web", 2), "api": image("api", 2) }), Some(bad)).await;
     assert!(r.status.is_client_error() || r.body["status"] == "failed", "{}", r.text);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Iteration 8 (RTO): a compute node holds the current image of apps placed
+/// on other nodes of its pool, with the pull credential, so a reschedule
+/// does not wait for a pull; never what it runs itself.
+#[tokio::test]
+async fn compute_nodes_prefetch_the_images_of_apps_elsewhere() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let mine = c.desired(&c.node).await;
+    assert!(mine.get("prefetch").is_none(), "the node runs it: {mine}");
+
+    let second = c.app.ready_node(&c.fleet, owner, "compute", "compute-2").await;
+    let other = c.desired(&second).await;
+    let list = other["prefetch"].as_array().cloned().unwrap_or_default();
+    assert_eq!(list.len(), 1, "{other}");
+    assert_eq!(list[0]["image"], image("web", 1));
+    assert_eq!(list[0]["kind"], "app");
+    assert!(list[0].get("secret_env").is_none(), "only the image and its pull credential");
+    assert!(oxarium_backend::fleet::prefetch::refresh(&app.state).await.unwrap() >= 1);
+    assert_eq!(oxarium_backend::fleet::prefetch::refresh(&app.state).await.unwrap(), 0);
 }
