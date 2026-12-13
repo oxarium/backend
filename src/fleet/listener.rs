@@ -177,7 +177,7 @@ fn json_body(body: Vec<u8>) -> Response {
 async fn router_routes(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
-    RouterCaller(_, _): RouterCaller,
+    RouterCaller(router, _): RouterCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
     let (since, wait) = query.parse()?;
@@ -185,7 +185,7 @@ async fn router_routes(
         return Err(AppError::database_not_ready("Managed databases are not configured on this installation."));
     }
     let slot = slot.as_ref().map(|Extension(slot)| slot);
-    match crate::db::routes::routes(&state, since, Duration::from_secs(wait), slot).await? {
+    match crate::db::routes::routes(&state, router, since, Duration::from_secs(wait), slot).await? {
         crate::db::routes::Routes::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
         crate::db::routes::Routes::State(snapshot) => {
             let mut response =

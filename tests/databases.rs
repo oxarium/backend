@@ -2558,10 +2558,33 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     c.pass().await;
     let desired = c.db_node.desired(0, 0).await.body;
     assert!(!desired.to_string().contains("\"platform\""), "{desired}");
+    let route_of = |routes: &Value| {
+        routes["databases"].as_array().unwrap().iter().find(|d| d["ref"] == db_ref.as_str()).unwrap().clone()
+    };
+    // A router that has not reported, or reports a version older than the
+    // one that understands the role, never gets `roles.platform`: it would
+    // refuse the whole database entry (auth.md "Rollout without downtime").
+    let route = route_of(&c.sync_routes().await);
+    assert!(route["roles"].get("app").is_some(), "{route}");
+    assert!(route["roles"].get("platform").is_none(), "no report yet: {route}");
+    let report = |version: &str| json!({ "router_version": version, "databases": [] });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.3.0"))).await.assert(204, "");
     let routes = c.sync_routes().await;
-    let route = routes["databases"].as_array().unwrap().iter().find(|d| d["ref"] == db_ref.as_str()).unwrap().clone();
+    assert!(route_of(&routes)["roles"].get("platform").is_none(), "old router: {routes}");
+    let old_generation = routes["generation"].as_i64().unwrap();
+    // Every router (the only one) understands it: a new generation carries it.
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    assert!(routes["generation"].as_i64().unwrap() > old_generation, "the gate bumps the generation");
+    let route = route_of(&routes);
     assert!(route["roles"].get("platform").is_some(), "{route}");
     assert!(!route["logins"].as_array().unwrap().iter().any(|l| l["user"] == "platform"), "{route}");
+    // A rollback to an old router closes the gate again.
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.3.9"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    assert!(route_of(&routes)["roles"].get("platform").is_none(), "rolled back: {routes}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.1"))).await.assert(204, "");
+    assert!(route_of(&c.sync_routes().await)["roles"].get("platform").is_some());
     let listed = c.get_db(id).await;
     assert!(!listed.to_string().contains("platform"), "not a tenant role: {listed}");
 

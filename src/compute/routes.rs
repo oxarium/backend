@@ -389,7 +389,13 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     if body.capacity() - body.len() > body.len() / 8 {
         body.shrink_to_fit();
     }
-    Ok(Snapshot { generation, body: Arc::new(body), databases: out.services, build_time: started.elapsed() })
+    Ok(Snapshot {
+        generation,
+        body: Arc::new(body),
+        databases: out.services,
+        build_time: started.elapsed(),
+        platform: false,
+    })
 }
 
 /// The snapshot for the current generation (built at most once per

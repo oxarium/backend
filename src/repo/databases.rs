@@ -713,6 +713,49 @@ pub async fn routes_generation(db: impl PgExecutor<'_>) -> Result<i64, sqlx::Err
     sqlx::query_scalar("SELECT routes_generation FROM fleet_state").fetch_one(db).await
 }
 
+/// Whether the snapshot of the current generation carries `roles.platform`.
+pub async fn routes_platform(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT routes_platform FROM fleet_state").fetch_one(db).await
+}
+
+/// The latest reported version of every DB router instance on a node that
+/// is not removed (`None`: it has not reported yet).
+pub async fn db_router_versions(db: impl PgExecutor<'_>, identity: &str) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT r.router_version FROM instances i \
+         JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
+         LEFT JOIN router_reports r ON r.instance_id = i.id \
+         WHERE w.spec->>'identity' = $1 AND n.status <> 'removed'",
+    )
+    .bind(identity)
+    .fetch_all(db)
+    .await
+}
+
+/// The latest version one router instance reported.
+pub async fn router_version(db: impl PgExecutor<'_>, instance_id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT router_version FROM router_reports WHERE instance_id = $1")
+        .bind(instance_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Sets the `platform` gate; when it changes, the routes generation is
+/// bumped in the same statement (returned), so routers see the change.
+pub async fn set_routes_platform(conn: &mut PgConnection, platform: bool) -> Result<Option<i64>, sqlx::Error> {
+    let generation: Option<i64> = sqlx::query_scalar(
+        "UPDATE fleet_state SET routes_platform = $1, routes_generation = routes_generation + 1 \
+         WHERE routes_platform IS DISTINCT FROM $1 RETURNING routes_generation",
+    )
+    .bind(platform)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(generation) = generation {
+        sqlx::query("SELECT pg_notify($1, $2)").bind(ROUTES_CHANNEL).bind(generation.to_string()).execute(conn).await?;
+    }
+    Ok(generation)
+}
+
 pub async fn scram_mock(db: impl PgExecutor<'_>) -> Result<Option<(String, Vec<u8>)>, sqlx::Error> {
     let row: (Option<String>, Option<Vec<u8>>) =
         sqlx::query_as("SELECT scram_mock_key_id, scram_mock_sealed FROM fleet_state").fetch_one(db).await?;

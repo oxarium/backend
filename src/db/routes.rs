@@ -62,18 +62,29 @@ pub struct Snapshot {
     pub body: Arc<Vec<u8>>,
     pub databases: usize,
     pub build_time: Duration,
+    /// Carries `roles.platform` entries.
+    pub platform: bool,
 }
 
 pub struct RoutesHub {
     generation: watch::Sender<i64>,
     cache: Mutex<Option<Arc<Snapshot>>>,
+    /// The same generation without `roles.platform`, for a router that has
+    /// not reported a version that understands it (a new or rolled-back
+    /// instance); built only when one asks.
+    fallback: Mutex<Option<Arc<Snapshot>>>,
     /// Serializes rebuilds so a generation is built once.
     pub(crate) building: tokio::sync::Mutex<()>,
 }
 
 impl Default for RoutesHub {
     fn default() -> Self {
-        Self { generation: watch::channel(0).0, cache: Mutex::new(None), building: tokio::sync::Mutex::new(()) }
+        Self {
+            generation: watch::channel(0).0,
+            cache: Mutex::new(None),
+            fallback: Mutex::new(None),
+            building: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -100,11 +111,7 @@ impl RoutesHub {
     }
 
     pub(crate) fn cached(&self, generation: i64) -> Option<Arc<Snapshot>> {
-        let guard = match self.cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.as_ref().filter(|s| s.generation == generation).cloned()
+        cached_in(&self.cache, generation)
     }
 
     /// Size of the cached snapshot (capacity hint for the next build).
@@ -117,14 +124,80 @@ impl RoutesHub {
     }
 
     pub(crate) fn store(&self, snapshot: Arc<Snapshot>) {
-        let mut guard = match self.cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if guard.as_ref().is_none_or(|s| s.generation <= snapshot.generation) {
-            *guard = Some(snapshot);
-        }
+        store_in(&self.cache, snapshot);
     }
+}
+
+fn cached_in(slot: &Mutex<Option<Arc<Snapshot>>>, generation: i64) -> Option<Arc<Snapshot>> {
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.as_ref().filter(|s| s.generation == generation).cloned()
+}
+
+fn store_in(slot: &Mutex<Option<Arc<Snapshot>>>, snapshot: Arc<Snapshot>) {
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.as_ref().is_none_or(|s| s.generation <= snapshot.generation) {
+        *guard = Some(snapshot);
+    }
+}
+
+/// The first DB router version that understands `roles.platform` in the
+/// routes snapshot (router `iteration-5`). A router older than this refuses
+/// the whole database entry when it meets the unknown role.
+pub const PLATFORM_ROUTER_VERSION: (u64, u64, u64) = (0, 4, 0);
+
+/// Whether a reported `router_version` is at or above
+/// [`PLATFORM_ROUTER_VERSION`]. Anything that does not parse as
+/// `MAJOR.MINOR.PATCH` is not; a pre-release (`0.4.0-rc.1`) ranks below its
+/// release, as in SemVer, so it is not either.
+pub fn understands_platform(version: &str) -> bool {
+    let (core, pre) = match version.split_once(['-', '+']) {
+        Some((core, rest)) => (core, version.as_bytes().get(core.len()) == Some(&b'-') && !rest.is_empty()),
+        None => (version, false),
+    };
+    let mut parts = core.split('.');
+    let mut next = || -> Option<u64> {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (Some(major), Some(minor), Some(patch)) = (next(), next(), next()) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let parsed = (major, minor, patch);
+    parsed > PLATFORM_ROUTER_VERSION || (parsed == PLATFORM_ROUTER_VERSION && !pre)
+}
+
+/// `roles.platform` may be sent only when there is at least one DB router
+/// and every one of them reported a version that understands it (a router
+/// that has not reported yet counts as too old).
+pub fn platform_ready(versions: &[Option<String>]) -> bool {
+    !versions.is_empty() && versions.iter().all(|v| v.as_deref().is_some_and(understands_platform))
+}
+
+/// Re-evaluates the `platform` gate from the routers' latest reports and,
+/// when it changed, bumps the generation (one statement) and wakes the
+/// waiting routers. Runs after each router report has committed, so the last
+/// router to upgrade sees every other report.
+pub async fn refresh_platform_gate(state: &AppState) -> AppResult<()> {
+    let versions = repo::databases::db_router_versions(&state.db, crate::db::ROUTER_WORKLOAD).await?;
+    let ready = platform_ready(&versions);
+    let mut conn = state.db.acquire().await?;
+    if let Some(generation) = repo::databases::set_routes_platform(&mut conn, ready).await? {
+        tracing::info!(platform = ready, generation, "DB routes: platform role gate changed");
+        state.databases.routes.publish(generation);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -252,7 +325,12 @@ fn route_of(row: &repo::databases::RouteRow) -> Route {
 
 /// Adds a role's upstream key and its own login (nothing for a database
 /// without credentials: a LEFT JOIN row).
-fn add_credential(state: &AppState, route: &mut Route, row: repo::databases::RouteRow) -> AppResult<()> {
+fn add_credential(
+    state: &AppState,
+    route: &mut Route,
+    row: repo::databases::RouteRow,
+    with_platform: bool,
+) -> AppResult<()> {
     let (Some(role), Some(key_id), Some(sealed), Some(iterations), Some(salt), Some(stored_key), Some(server_key)) = (
         row.role,
         row.client_key_key_id,
@@ -264,6 +342,9 @@ fn add_credential(state: &AppState, route: &mut Route, row: repo::databases::Rou
     ) else {
         return Ok(());
     };
+    if role == spec::PLATFORM_ROLE && !with_platform {
+        return Ok(());
+    }
     let client_key = state.keyring.open(&key_id, &sealed, Aad::DbClientKey { database_id: row.id, role: &role })?;
     route.roles.insert(
         role.clone(),
@@ -287,12 +368,15 @@ fn add_credential(state: &AppState, route: &mut Route, row: repo::databases::Rou
 /// Builds the snapshot of `generation` (or newer) from the database. Rows
 /// are streamed and each database is serialized as soon as it is complete,
 /// so memory is about one copy of the body (not rows + structs + body).
-async fn build(state: &AppState) -> AppResult<Snapshot> {
+/// `roles.platform` is included when the gate of this generation is open and
+/// `allow_platform`.
+async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
     let started = Instant::now();
     let hint = state.databases.routes.cached_len() + 64 * 1024;
     let mut conn = state.db.acquire().await?;
     let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let generation = repo::databases::routes_generation(&mut *tx).await?;
+    let platform = allow_platform && repo::databases::routes_platform(&mut *tx).await?;
     let mut sessions: HashMap<Uuid, Vec<repo::databases::RouteSessionRow>> = HashMap::new();
     for session in repo::databases::route_sessions(&mut tx).await? {
         sessions.entry(session.database_id).or_default().push(session);
@@ -322,7 +406,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
                 current = Some(route_of(&row));
             }
             if let Some(route) = current.as_mut() {
-                add_credential(state, route, row)?;
+                add_credential(state, route, row, platform)?;
             }
         }
         if let Some(done) = current.take() {
@@ -332,7 +416,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     tx.commit().await?;
     drop(conn);
     let (body, databases) = out.finish();
-    Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed() })
+    Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed(), platform })
 }
 
 /// The snapshot for the current generation (built at most once per
@@ -347,7 +431,7 @@ pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
     if let Some(cached) = hub.cached(generation) {
         return Ok(cached);
     }
-    let built = Arc::new(build(state).await?);
+    let built = Arc::new(build(state, true).await?);
     tracing::debug!(
         generation = built.generation,
         databases = built.databases,
@@ -360,6 +444,31 @@ pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
     Ok(built)
 }
 
+/// The snapshot for one router: without `roles.platform` when the shared one
+/// carries it and this router has not reported a version that understands
+/// it (it fetches routes before its first report).
+async fn snapshot_for(state: &AppState, router: Uuid) -> AppResult<Arc<Snapshot>> {
+    let shared = snapshot(state).await?;
+    if !shared.platform {
+        return Ok(shared);
+    }
+    let version = repo::databases::router_version(&state.db, router).await?;
+    if version.as_deref().is_some_and(understands_platform) {
+        return Ok(shared);
+    }
+    let hub = &state.databases.routes;
+    if let Some(cached) = cached_in(&hub.fallback, shared.generation) {
+        return Ok(cached);
+    }
+    let _guard = hub.building.lock().await;
+    if let Some(cached) = cached_in(&hub.fallback, shared.generation) {
+        return Ok(cached);
+    }
+    let built = Arc::new(build(state, false).await?);
+    store_in(&hub.fallback, built.clone());
+    Ok(built)
+}
+
 pub enum Routes {
     State(Arc<Snapshot>),
     Unchanged,
@@ -369,6 +478,7 @@ pub enum Routes {
 /// otherwise waits for a bump (or `wait`).
 pub async fn routes(
     state: &AppState,
+    router: Uuid,
     since: i64,
     wait: Duration,
     slot: Option<&crate::http::inflight::Slot>,
@@ -406,7 +516,7 @@ pub async fn routes(
     if let Some(slot) = slot {
         slot.reacquire().await?;
     }
-    Ok(Routes::State(snapshot(state).await?))
+    Ok(Routes::State(snapshot_for(state, router).await?))
 }
 
 /// Most databases one router report may carry.
@@ -455,7 +565,7 @@ pub async fn record_report(
     let mut tx = state.db.begin().await?;
     repo::databases::record_router_report(&mut tx, instance_id, node_id, &report.router_version, &stats).await?;
     tx.commit().await?;
-    Ok(())
+    refresh_platform_gate(state).await
 }
 
 /// Re-reads the generation when routers wait (lost notifications).
@@ -479,6 +589,26 @@ mod tests {
         assert_eq!(mode_of("project_ab12cd34ef56gh"), "transaction");
         assert_eq!(mode_of("migration"), "session");
         assert_eq!(mode_of("readonly"), "session");
+    }
+
+    #[test]
+    fn platform_router_versions() {
+        for ok in ["0.4.0", "0.4.1", "0.10.0", "1.0.0", "0.4.0+build.7", "0.5.0-rc.1"] {
+            assert!(understands_platform(ok), "{ok}");
+        }
+        for old in ["0.3.0", "0.3.99", "0.4.0-rc.1", "0.4", "0.4.0.1", "v0.4.0", "", "x", "0.4.x", "-1.4.0"] {
+            assert!(!understands_platform(old), "{old}");
+        }
+    }
+
+    #[test]
+    fn platform_gate_needs_every_router() {
+        let v = |s: &str| Some(s.to_owned());
+        assert!(!platform_ready(&[]), "no router reported anything");
+        assert!(platform_ready(&[v("0.4.0")]));
+        assert!(platform_ready(&[v("0.4.0"), v("0.5.2")]));
+        assert!(!platform_ready(&[v("0.4.0"), v("0.3.0")]), "one old router");
+        assert!(!platform_ready(&[v("0.4.0"), None]), "one router has not reported");
     }
 
     #[tokio::test]
