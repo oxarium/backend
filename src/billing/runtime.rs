@@ -60,6 +60,7 @@ pub fn routes() -> Router<AppState> {
         .route("/pay/{token}/qr", get(pay_qr))
         .route("/pay/{token}/proof", post(pay_proof).layer(DefaultBodyLimit::max(PROOF_BODY_MAX)))
         .route("/receipts/{token}", get(receipt_page))
+        .layer(axum::middleware::from_fn(crate::http::inflight::shed_pool_timeouts))
 }
 
 type Host = Extension<Arc<Tenant>>;
