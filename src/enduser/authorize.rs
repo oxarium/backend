@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, token_hash};
-use crate::enduser::pages::{Page, T, html};
+use crate::enduser::pages::{Page, T, html, html_to, origin_of};
 use crate::enduser::store::{self, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
 use crate::enduser::{connect, key_set};
@@ -303,7 +303,9 @@ pub async fn consent_page(State(state): State<AppState>, ctx: Ctx, RawQuery(quer
     page.button(page.t(T::Allow), Some(("decision", "allow")), false);
     page.button(page.t(T::Deny), Some(("decision", "deny")), true);
     page.end_form();
-    web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(Some(&client)))), &[cookie])
+    // Allow and Deny both end in a redirect to the app.
+    let targets: Vec<String> = origin_of(&flow.redirect_uri).into_iter().collect();
+    web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(Some(&client))), &targets), &[cookie])
 }
 
 /// `POST /consent`.
@@ -449,7 +451,9 @@ pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): Ra
     page.form("/logout", &ctx.macs.csrf(&pre), &keep);
     page.button(page.t(T::LogOut), None, false);
     page.end_form();
-    web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(client.as_deref()))), &[cookie])
+    // Confirming ends in a redirect to the registered logout URI.
+    let targets: Vec<String> = location.as_deref().and_then(origin_of).into_iter().collect();
+    web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(client.as_deref())), &targets), &[cookie])
 }
 
 /// `POST /logout` (the confirmation).

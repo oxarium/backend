@@ -295,6 +295,18 @@ pub async fn code_attempt(conn: &mut Conn, id: Uuid, browser_hash: &str) -> DbRe
     conn.query_opt(&sql, params![id, browser_hash]).await
 }
 
+/// The flow stored with a live code (read only, no attempt counted).
+pub async fn code_flow(conn: &mut Conn, id: Uuid) -> DbResult<Option<String>> {
+    let row: Option<serde_json::Value> = conn
+        .query_opt(
+            "SELECT jsonb_build_object('flow', flow) FROM auth_private.codes \
+              WHERE id = $1 AND consumed_at IS NULL AND expires_at > now()",
+            params![id],
+        )
+        .await?;
+    Ok(row.and_then(|r| r["flow"].as_str().map(str::to_owned)))
+}
+
 /// Uses the code up; `false` when another request was first.
 pub async fn consume_code(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
     Ok(conn

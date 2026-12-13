@@ -1589,3 +1589,62 @@ async fn new_browsers_and_password_changes_are_mailed() {
     assert_eq!(notices("eko@example.test", "password"), 1);
     site.stack.teardown().await;
 }
+
+#[tokio::test]
+async fn forms_that_end_at_the_app_allow_its_origin_in_form_action() {
+    let site = Site::open().await;
+    let csp = |p: &Page| p.headers["content-security-policy"].to_str().unwrap().to_owned();
+    let allows_app = "form-action 'self' https://accounts.google.com https://app.example.test;";
+    let mut b = Browser::new("198.51.100.90:5000");
+    let page = site.start(&mut b).await;
+    assert!(csp(&page).contains(allows_app), "sign-in page: {}", csp(&page));
+    let bare = site.get(&mut Browser::new("198.51.100.91:5000"), "/signin").await;
+    assert!(csp(&bare).contains("form-action 'self' https://accounts.google.com;"), "{}", csp(&bare));
+
+    let after = site.sign_up(&mut b, "csp@example.test").await;
+    let consent = site.get(&mut b, &after.location()).await;
+    assert_eq!(consent.status, StatusCode::OK);
+    assert!(csp(&consent).contains(allows_app), "consent page: {}", csp(&consent));
+
+    // The magic-link page continues the flow stored with the code.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '2 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut other = Browser::new("198.51.100.92:5000");
+    let page = site.start(&mut other).await;
+    let sent = site
+        .post_form(
+            Some(&mut other),
+            "/signin/email",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &page.field("flow")),
+                ("intent", "signin"),
+                ("email", "csp@example.test"),
+            ],
+            None,
+        )
+        .await;
+    assert!(csp(&sent).contains(allows_app), "code page: {}", csp(&sent));
+    let (_, token) = site.mail_to("csp@example.test").unwrap();
+    let link = site.get(&mut other, &format!("/signin/link?token={token}")).await;
+    assert!(csp(&link).contains(allows_app), "link page: {}", csp(&link));
+
+    // The logout confirmation names the registered logout URI's origin only.
+    let logout = |uri: &str| {
+        format!(
+            "/logout?client_id={}&post_logout_redirect_uri={}",
+            site.client_id,
+            url::form_urlencoded::byte_serialize(uri.as_bytes()).collect::<String>()
+        )
+    };
+    let r = site.get(&mut b, &logout(LOGOUT_URI)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(csp(&r).contains(allows_app), "logout page: {}", csp(&r));
+    let r = site.get(&mut b, &logout("https://evil.example.test/")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(!csp(&r).contains("evil.example.test"), "{}", csp(&r));
+    site.stack.teardown().await;
+}

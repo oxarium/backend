@@ -2,7 +2,9 @@
 //! stylesheet, no script, English and Bahasa Indonesia by
 //! `Accept-Language` (`ui_locales` overrides). Every value that reaches the
 //! markup goes through [`esc`]. Every page carries the CSP of the contract
-//! and `frame-ancestors 'none'`.
+//! and `frame-ancestors 'none'`; a page whose forms can end in a redirect
+//! to the app adds the origin of the flow's registered redirect URI to
+//! `form-action` (browsers apply it to the redirects after a form post).
 
 use std::fmt::Write as _;
 
@@ -374,10 +376,42 @@ impl Page {
 
 /// An HTML answer with the pages' headers.
 pub fn html(status: StatusCode, document: String) -> Response {
+    html_to(status, document, &[])
+}
+
+/// The origin (`scheme://host[:port]`) of an `http(s)` URI, as `form-action`
+/// names it. Callers pass only URIs already checked against a client's
+/// registered ones.
+pub fn origin_of(uri: &str) -> Option<String> {
+    let url = url::Url::parse(uri).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+/// The CSP with these origins added to `form-action`.
+pub fn csp_with(form_targets: &[String]) -> String {
+    let mut extra = String::new();
+    for origin in form_targets {
+        // An origin is scheme, host and port: nothing that could end the
+        // directive or the header.
+        let safe = origin.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:/[]".contains(&b));
+        if safe && !extra.split(' ').any(|o| o == origin) && origin != "https://accounts.google.com" {
+            extra.push(' ');
+            extra.push_str(origin);
+        }
+    }
+    CSP.replacen("https://accounts.google.com;", &format!("https://accounts.google.com{extra};"), 1)
+}
+
+/// [`html`] for a page whose forms may end in a redirect to `form_targets`.
+pub fn html_to(status: StatusCode, document: String, form_targets: &[String]) -> Response {
     let mut response = (status, document).into_response();
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    headers.insert(http::header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    let csp = HeaderValue::from_str(&csp_with(form_targets)).unwrap_or(HeaderValue::from_static(CSP));
+    headers.insert(http::header::CONTENT_SECURITY_POLICY, csp);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }

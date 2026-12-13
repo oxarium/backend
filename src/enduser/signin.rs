@@ -27,7 +27,7 @@ use crate::enduser::connect;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
 use crate::enduser::limits::{ADDRESS_FAILURES, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
-use crate::enduser::pages::{Lang, Page, T, html};
+use crate::enduser::pages::{Lang, Page, T, html_to, origin_of};
 use crate::enduser::store;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::error::AppResult;
@@ -182,6 +182,11 @@ impl Context {
         url
     }
 
+    /// Where this page's forms may end: the app's redirect URI.
+    fn form_targets(&self) -> Vec<String> {
+        self.flow.as_ref().and_then(|f| origin_of(&f.redirect_uri)).into_iter().collect()
+    }
+
     fn signup_open(&self, ctx: &Ctx) -> bool {
         ctx.tenant.settings.signup == "open"
     }
@@ -261,7 +266,7 @@ fn render_signin(
         }
     }
     let document = page.render(title, &ctx.brand(c.client.as_deref()));
-    web::with_cookies(html(status, document), cookies)
+    web::with_cookies(html_to(status, document, &c.form_targets()), cookies)
 }
 
 /// `GET /signin?flow=…&view=signin|signup|forgot`.
@@ -426,7 +431,7 @@ fn render_code(ctx: &Ctx, c: &Context, pre: &str, code_id: Uuid, error: Option<T
     page.button(page.t(T::Verify), None, false);
     page.end_form();
     page.link(&c.href("signin"), page.t(T::StartOver));
-    html(status, page.render(title, &ctx.brand(c.client.as_deref())))
+    html_to(status, page.render(title, &ctx.brand(c.client.as_deref())), &c.form_targets())
 }
 
 /// A random 6-digit code (uniform: rejection sampling).
@@ -605,7 +610,7 @@ fn render_set_password(
     );
     page.button(page.t(T::Continue), None, false);
     page.end_form();
-    html(status, page.render(title, &ctx.brand(c.client.as_deref())))
+    html_to(status, page.render(title, &ctx.brand(c.client.as_deref())), &c.form_targets())
 }
 
 /// `POST /signin/code`.
@@ -667,6 +672,7 @@ pub async fn link_page(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
         Ok(found) => found,
         Err(err) => return failure_page(&ctx, lang, err),
     };
+    let targets = link_targets(&state, &ctx, token).await;
     let mut page = Page::new(lang);
     let title = page.t(T::LinkTitle);
     let ask = page.t(T::LinkAsk);
@@ -674,7 +680,17 @@ pub async fn link_page(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
     page.form("/signin/link", &ctx.macs.csrf(&pre), &[("token", token)]);
     page.button(page.t(T::Continue), None, false);
     page.end_form();
-    web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(None))), &[cookie])
+    web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(None)), &targets), &[cookie])
+}
+
+/// The redirect origin of the flow a magic link continues (read only: the
+/// link is not used here); none when the link names no live code.
+async fn link_targets(state: &AppState, ctx: &Ctx, token: &str) -> Vec<String> {
+    let Some((code_id, _)) = parse_link(token) else { return Vec::new() };
+    let Ok(mut conn) = connect(state, ctx.tenant.workspace_id).await else { return Vec::new() };
+    let Ok(Some(stored)) = store::code_flow(&mut conn, code_id).await else { return Vec::new() };
+    let sealed = stored.split_once('|').map_or("", |(_, sealed)| sealed);
+    ctx.macs.open_flow(sealed, OffsetDateTime::now_utc()).and_then(|f| origin_of(&f.redirect_uri)).into_iter().collect()
 }
 
 /// `POST /signin/link`: the magic link, in the browser that asked for it.
