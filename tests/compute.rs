@@ -4125,6 +4125,8 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
             ("AUTH_UPSTREAMS", "10.90.0.7:8081,10.90.0.8:8081"),
             ("AUTH_TLS_CERT_FILE", cert_file.to_str().unwrap()),
             ("AUTH_TLS_KEY_FILE", key_file.to_str().unwrap()),
+            ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none"),
+            ("MAIL_FROM", "Oxarium <login@example.test>"),
         ] {
             env.insert(k.to_owned(), v.to_owned());
         }
