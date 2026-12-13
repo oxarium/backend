@@ -67,6 +67,15 @@ pub enum ErrorCode {
     AuthDisabled,
     IssuerInUse,
     WebhookLimitReached,
+    // Ledger and Billing (billing.md "Failure mapping").
+    BillingNotReady,
+    LedgerNotEnabled,
+    NoPaymentConnection,
+    UserRequired,
+    InsufficientBalance,
+    IdempotencyKeyReused,
+    ConnectionCheckFailed,
+    DatabaseUnavailable,
     // Agent listener (fleet-protocol.md).
     JoinTokenInvalid,
     ClientCertificateRequired,
@@ -131,6 +140,14 @@ impl ErrorCode {
             Self::AuthDisabled => "auth_disabled",
             Self::IssuerInUse => "issuer_in_use",
             Self::WebhookLimitReached => "webhook_limit_reached",
+            Self::BillingNotReady => "billing_not_ready",
+            Self::LedgerNotEnabled => "ledger_not_enabled",
+            Self::NoPaymentConnection => "no_payment_connection",
+            Self::UserRequired => "user_required",
+            Self::InsufficientBalance => "insufficient_balance",
+            Self::IdempotencyKeyReused => "idempotency_key_reused",
+            Self::ConnectionCheckFailed => "connection_check_failed",
+            Self::DatabaseUnavailable => "database_unavailable",
             Self::JoinTokenInvalid => "join_token_invalid",
             Self::ClientCertificateRequired => "client_certificate_required",
             Self::CertificateExpired => "certificate_expired",
@@ -188,6 +205,8 @@ pub struct Problem {
     /// `query_failed` only: the Postgres SQLSTATE and 1-based error position.
     pub sqlstate: Option<String>,
     pub position: Option<u32>,
+    /// `insufficient_balance` only: the balance the debit met.
+    pub balance: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -206,6 +225,8 @@ struct ProblemBody<'a> {
     sqlstate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance: Option<i64>,
 }
 
 impl Problem {
@@ -217,6 +238,7 @@ impl Problem {
             errors: Vec::new(),
             sqlstate: None,
             position: None,
+            balance: None,
         }
     }
 
@@ -231,6 +253,7 @@ impl Problem {
             request_id,
             sqlstate: self.sqlstate.as_deref(),
             position: self.position,
+            balance: self.balance,
         };
         // Serialising plain strings and integers cannot fail; fall back to a
         // minimal body rather than panicking.
@@ -265,6 +288,7 @@ impl AppError {
                 errors: Vec::new(),
                 sqlstate: None,
                 position: None,
+                balance: None,
             },
             retry_after: None,
             pool_exhausted: false,
@@ -279,7 +303,15 @@ impl AppError {
 
     fn bare(status: StatusCode, code: ErrorCode) -> Self {
         Self {
-            problem: Problem { status, code, detail: None, errors: Vec::new(), sqlstate: None, position: None },
+            problem: Problem {
+                status,
+                code,
+                detail: None,
+                errors: Vec::new(),
+                sqlstate: None,
+                position: None,
+                balance: None,
+            },
             retry_after: None,
             pool_exhausted: false,
         }
@@ -432,6 +464,54 @@ impl AppError {
             ErrorCode::IssuerInUse,
             "The sign-in host cannot change while the workspace has users: their sessions and tokens name it.",
         )
+    }
+
+    /// Billing needs end-user sign-in on the instance and the billing schema
+    /// in the workspace's Workspace DB.
+    pub fn billing_not_ready() -> Self {
+        Self::conflict(ErrorCode::BillingNotReady, "Billing is not ready for this workspace yet.")
+    }
+
+    pub fn ledger_not_enabled() -> Self {
+        Self::conflict(ErrorCode::LedgerNotEnabled, "Balances are not turned on on this server.")
+    }
+
+    pub fn no_payment_connection() -> Self {
+        Self::conflict(
+            ErrorCode::NoPaymentConnection,
+            "No payment connection is in effect for this environment's mode.",
+        )
+    }
+
+    pub fn user_required() -> Self {
+        Self::unprocessable(ErrorCode::UserRequired, "A guest can buy one-time products only: send `user_id`.")
+    }
+
+    /// `409 insufficient_balance` with the balance the debit met.
+    pub fn insufficient_balance(balance: i64) -> Self {
+        let mut err = Self::conflict(ErrorCode::InsufficientBalance, "The balance is too low for this debit.");
+        err.problem.balance = Some(balance);
+        err
+    }
+
+    pub fn idempotency_key_reused() -> Self {
+        Self::conflict(ErrorCode::IdempotencyKeyReused, "This Idempotency-Key was already used with other parameters.")
+    }
+
+    /// `422 connection_check_failed` with the provider's own message.
+    pub fn connection_check_failed(message: impl Into<String>) -> Self {
+        Self::unprocessable(ErrorCode::ConnectionCheckFailed, message)
+    }
+
+    /// `503 database_unavailable`: the Workspace DB did not answer; retry.
+    pub fn database_unavailable() -> Self {
+        let mut err = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::DatabaseUnavailable,
+            "The workspace database is not reachable right now; retry shortly.",
+        );
+        err.retry_after = Some(2);
+        err
     }
 
     pub fn database_busy() -> Self {
