@@ -67,7 +67,10 @@ pub fn is_bcrypt(hash: &str) -> bool {
     bytes.len() == 60
         && matches!(&bytes[..4], b"$2a$" | b"$2b$" | b"$2y$")
         && bytes[6] == b'$'
-        && std::str::from_utf8(&bytes[4..6]).ok().and_then(|c| c.parse::<u32>().ok()).is_some_and(|c| BCRYPT_COSTS.contains(&c))
+        && std::str::from_utf8(&bytes[4..6])
+            .ok()
+            .and_then(|c| c.parse::<u32>().ok())
+            .is_some_and(|c| BCRYPT_COSTS.contains(&c))
         && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'/')
 }
 
