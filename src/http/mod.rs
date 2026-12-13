@@ -22,7 +22,9 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use handlers::{admin, analytics, approvals, auth, compute, databases, enduser, me, projects, system, webhooks, workspaces};
+use handlers::{
+    admin, analytics, approvals, auth, compute, databases, enduser, me, projects, system, webhooks, workspaces,
+};
 
 /// Default request body limit.
 pub const BODY_LIMIT: usize = 64 * 1024;

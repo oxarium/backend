@@ -225,8 +225,12 @@ async fn counts_visitors_visits_and_breakdowns() {
     .await;
     // A again within the visit (another referrer does not start one), and a
     // third visitor on staging.
-    count_now(&app, prod, &[json!({ "path": "/", "referrer": "bing", "visitor": a }), json!({ "name": "signup", "visitor": a })])
-        .await;
+    count_now(
+        &app,
+        prod,
+        &[json!({ "path": "/", "referrer": "bing", "visitor": a }), json!({ "name": "signup", "visitor": a })],
+    )
+    .await;
     count_now(&app, staging, &[json!({ "path": "/", "visitor": c })]).await;
 
     for range in ["24h", "7d", "30d", "90d"] {
@@ -242,12 +246,15 @@ async fn counts_visitors_visits_and_breakdowns() {
         assert_eq!(n["totals"]["revenue"], Value::Null);
         assert_eq!(n["currency"], Value::Null);
         let series = n["series"].as_array().unwrap();
-        assert_eq!(series.len(), match range {
-            "24h" => 24,
-            "7d" => 7,
-            "30d" => 30,
-            _ => 90,
-        });
+        assert_eq!(
+            series.len(),
+            match range {
+                "24h" => 24,
+                "7d" => 7,
+                "30d" => 30,
+                _ => 90,
+            }
+        );
         let last = series.last().unwrap();
         assert_eq!((last["visitors"].as_i64(), last["pageviews"].as_i64()), (Some(2), Some(4)), "{range}: {n}");
         assert_eq!(series.iter().map(|p| p["pageviews"].as_i64().unwrap()).sum::<i64>(), 4);
@@ -293,7 +300,9 @@ async fn counts_visitors_visits_and_breakdowns() {
     assert!(analytics::target_of_environment(&app.state, prod).await.unwrap().is_none());
 
     // Erasing removes the counts and keeps the settings.
-    let r = app.delete_json(&format!("/v1/projects/{project}/analytics"), &owner.auth, json!({ "confirm_name": "Shop" })).await;
+    let r = app
+        .delete_json(&format!("/v1/projects/{project}/analytics"), &owner.auth, json!({ "confirm_name": "Shop" }))
+        .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
     let n = numbers(&app, &owner.auth, project, "").await;
     assert_eq!(n["totals"]["pageviews"], 0, "{n}");
@@ -336,8 +345,12 @@ async fn caps_keep_every_table_bounded() {
     count_with(&app, &caps, prod, &events).await;
     count_with(&app, &caps, prod, &[json!({ "name": "d" }), json!({ "name": "b" })]).await;
     let n = numbers(&app, &owner.auth, project, "").await;
-    assert_eq!(n["events"], json!([{ "key": "a", "visitors": 0, "pageviews": 2 }, { "key": "b", "visitors": 0, "pageviews": 2 }]));
-    let dropped: i64 = sqlx::query_scalar("SELECT sum(dropped)::bigint FROM analytics_days").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(
+        n["events"],
+        json!([{ "key": "a", "visitors": 0, "pageviews": 2 }, { "key": "b", "visitors": 0, "pageviews": 2 }])
+    );
+    let dropped: i64 =
+        sqlx::query_scalar("SELECT sum(dropped)::bigint FROM analytics_days").fetch_one(&app.owner_db).await.unwrap();
     assert_eq!(dropped, 2);
 
     // Past the exact cap one visitor in 16 is tracked and counts 16 times;
@@ -555,10 +568,7 @@ async fn router_report_snapshot_and_back_pressure() {
 
     // More events for one service than a report may carry.
     let many = vec![json!({ "path": "/" }); 2001];
-    router
-        .report(json!([{ "id": shop_web, "analytics": many }]))
-        .await
-        .assert(422, "validation_failed");
+    router.report(json!([{ "id": shop_web, "analytics": many }])).await.assert(422, "validation_failed");
 
     // Shutdown counts what is still queued.
     app.state.analytics.push(chunk(&app, shop_env, &[json!({ "path": "/bye" })]).await);

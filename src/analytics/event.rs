@@ -202,7 +202,10 @@ impl Chunk {
             }
         };
         let now_s = now.unix_timestamp();
-        let at = wire.at.map(OffsetDateTime::unix_timestamp).filter(|at| (now_s - AT_PAST_S..=now_s + AT_FUTURE_S).contains(at));
+        let at = wire
+            .at
+            .map(OffsetDateTime::unix_timestamp)
+            .filter(|at| (now_s - AT_PAST_S..=now_s + AT_FUTURE_S).contains(at));
         let event = Event {
             target,
             at: at.unwrap_or(now_s),
@@ -300,7 +303,8 @@ mod tests {
         let mut chunk = Chunk::with_capacity(2);
         let t = chunk.add_target(target(&[]));
         let old = (now - time::Duration::hours(3)).format(&time::format_description::well_known::Rfc3339).unwrap();
-        let recent = (now - time::Duration::seconds(20)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let recent =
+            (now - time::Duration::seconds(20)).format(&time::format_description::well_known::Rfc3339).unwrap();
         let long = "x".repeat(61);
         assert!(chunk.push(t, &wire(&format!(r#"{{"path":"/","at":"{old}","utm_campaign":"{long}"}}"#)), now));
         assert!(chunk.push(t, &wire(&format!(r#"{{"path":"/café","at":"{recent}"}}"#)), now));

@@ -370,7 +370,8 @@ pub async fn purge(db: &sqlx::PgPool, hourly_hours: i32, daily_days: i32) -> Res
         .rows_affected();
     // Two days: a day is still open somewhere on earth for 26 hours after
     // it ended in UTC.
-    removed += sqlx::query("DELETE FROM analytics_seen WHERE day < current_date - 2").execute(db).await?.rows_affected();
+    removed +=
+        sqlx::query("DELETE FROM analytics_seen WHERE day < current_date - 2").execute(db).await?.rows_affected();
     Ok(removed)
 }
 

@@ -83,11 +83,8 @@ pub async fn track(state: &AppState, workspace_id: Uuid, key: Option<&str>, body
     let visitor = (!user_id.is_empty()).then(|| format!("{:016x}", visitor_of(target.project_id, user_id)));
     let mut chunk = Chunk::with_capacity(1);
     let index = chunk.add_target(target);
-    let wire = WireEvent {
-        name: name.into(),
-        visitor: visitor.as_deref().unwrap_or("").into(),
-        ..WireEvent::default()
-    };
+    let wire =
+        WireEvent { name: name.into(), visitor: visitor.as_deref().unwrap_or("").into(), ..WireEvent::default() };
     chunk.push(index, &wire, OffsetDateTime::now_utc());
     state.analytics.push(chunk);
     Ok(())
