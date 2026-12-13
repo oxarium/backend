@@ -57,6 +57,43 @@ pub struct ServiceConfig {
     pub stop_grace_s: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_strategy: Option<String>,
+    /// Also served under `path` of another public service of the
+    /// environment (compute.md "Path routes", iteration 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<Mount>,
+}
+
+/// `mount = { service = "web", path = "/api" }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    pub service: String,
+    pub path: String,
+}
+
+/// A mount path: `/` followed by segments of `[A-Za-z0-9._~-]`, none of
+/// them `.` or `..`, no trailing `/`, at most 64 characters.
+pub fn is_mount_path(path: &str) -> bool {
+    path.len() <= 64
+        && path.starts_with('/')
+        && path[1..].split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+        })
+}
+
+fn mount_from(value: &Value) -> Result<Mount, &'static str> {
+    let Some(table) = value.as_object() else { return Err("invalid_type") };
+    if table.keys().any(|k| k != "service" && k != "path") {
+        return Err("invalid_value");
+    }
+    let service = table.get("service").and_then(Value::as_str).filter(|s| is_service_name(s));
+    let path = table.get("path").and_then(Value::as_str).filter(|p| is_mount_path(p));
+    match (service, path) {
+        (Some(service), Some(path)) => Ok(Mount { service: service.to_owned(), path: path.to_owned() }),
+        _ => Err("invalid_value"),
+    }
 }
 
 /// A rejected key: its path (`health.path`) and a stable code.
@@ -316,6 +353,13 @@ impl ServiceConfig {
                     Ok(v) => self.stop_grace_s = Some(v),
                     Err(code) => fail(code),
                 },
+                "mount" if null => self.mount = None,
+                // Only routed services can be served under another's path.
+                "mount" if !matches!(kind, ServiceKind::Web | ServiceKind::Api) => fail("invalid_value"),
+                "mount" => match mount_from(value) {
+                    Ok(mount) => self.mount = Some(mount),
+                    Err(code) => fail(code),
+                },
                 "deploy_strategy" if null => self.deploy_strategy = None,
                 "deploy_strategy" => match value.as_str() {
                     Some(v @ ("rolling" | "recreate")) => self.deploy_strategy = Some(v.to_owned()),
@@ -401,6 +445,7 @@ impl ServiceConfig {
             "timeout_s": self.timeout_s.unwrap_or(900),
             "stop_grace_s": self.stop_grace_s(),
             "deploy_strategy": self.deploy_strategy.as_deref().unwrap_or("rolling"),
+            "mount": self.mount,
         })
     }
 }
@@ -644,7 +689,39 @@ pub fn parse_file(text: &str) -> Result<File, FileError> {
             _ => return Err(FileError::key(section.clone(), "unknown_key")),
         }
     }
+    check_mounts(&file)?;
     Ok(file)
+}
+
+/// compute.md "Path routes": the target is another service, public and not
+/// mounted itself (checked here when the file describes it); one path per
+/// target once.
+fn check_mounts(file: &File) -> Result<(), FileError> {
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for (name, service) in &file.services {
+        let Some(mount) = &service.config.mount else { continue };
+        let key = || FileError::key(format!("services.{name}.mount"), "invalid_value");
+        if mount.service == *name {
+            return Err(key());
+        }
+        // A target the file does not describe is checked against the
+        // environment when routes are built (an unsatisfiable mount is left
+        // out there).
+        if let Some(target) = file.services.get(&mount.service) {
+            let public = match target.kind {
+                Some(kind) => target.config.public_default(kind),
+                None => target.config.public != Some(false),
+            };
+            if target.config.mount.is_some() || !public {
+                return Err(key());
+            }
+        }
+        if seen.contains(&(mount.service.as_str(), mount.path.as_str())) {
+            return Err(key());
+        }
+        seen.push((&mount.service, &mount.path));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -696,6 +773,34 @@ service = "api"
         match parse_file(text) {
             Ok(file) => panic!("accepted: {file:?}"),
             Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn mounts() {
+        let ok = "[services.web]\nkind = \"web\"\n[services.api]\nkind = \"api\"\npublic = false\n\
+                  mount = { service = \"web\", path = \"/api\" }\n";
+        let file = parsed(ok);
+        let mount = file.services["api"].config.mount.clone().unwrap_or_else(|| panic!("no mount"));
+        assert_eq!((mount.service.as_str(), mount.path.as_str()), ("web", "/api"));
+        for bad in [
+            // itself, a private target, a mounted target, a duplicate, bad paths, a worker
+            "[services.api]\nkind = \"api\"\nmount = { service = \"api\", path = \"/api\" }\n",
+            "[services.web]\nkind = \"api\"\npublic = false\n[services.api]\nkind = \"api\"\n\
+             mount = { service = \"web\", path = \"/api\" }\n",
+            "[services.web]\nkind = \"web\"\n[services.a]\nkind = \"api\"\nmount = { service = \"web\", path = \"/a\" }\n\
+             [services.b]\nkind = \"api\"\nmount = { service = \"a\", path = \"/b\" }\n",
+            "[services.web]\nkind = \"web\"\n[services.a]\nkind = \"api\"\nmount = { service = \"web\", path = \"/x\" }\n\
+             [services.b]\nkind = \"api\"\nmount = { service = \"web\", path = \"/x\" }\n",
+            "[services.web]\nkind = \"web\"\n[services.api]\nkind = \"api\"\nmount = { service = \"web\", path = \"/api/\" }\n",
+            "[services.web]\nkind = \"web\"\n[services.api]\nkind = \"api\"\nmount = { service = \"web\", path = \"/a/../b\" }\n",
+            "[services.web]\nkind = \"web\"\n[services.jobs]\nkind = \"worker\"\nmount = { service = \"web\", path = \"/j\" }\n",
+        ] {
+            assert!(parse_file(bad).is_err(), "{bad}");
+        }
+        assert!(is_mount_path("/api") && is_mount_path("/v1/api-2"));
+        for bad in ["/", "api", "/api/", "//a", "/a//b", "/*", "/a?b", "/a#b", "/.", "/.."] {
+            assert!(!is_mount_path(bad), "{bad}");
         }
     }
 
