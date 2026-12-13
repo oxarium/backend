@@ -454,3 +454,31 @@ async fn the_outbox_relay_moves_rows_once() {
         sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries").fetch_one(&app.owner_db).await.unwrap();
     assert_eq!(deliveries, 3);
 }
+
+/// `cargo test --release --test webhooks -- --ignored enqueue_latency --nocapture`:
+/// p50/p99 of one event written with its deliveries (two matching endpoints)
+/// in its own transaction, commit included.
+#[tokio::test]
+#[ignore = "benchmark: run with --release"]
+async fn enqueue_latency() {
+    let web = FakeWeb::start().await;
+    let app = spawn(&web).await;
+    let (owner, _project, prod, _preview) = setup(&app).await;
+    for _ in 0..2 {
+        let r = app.post(&hooks(prod), &owner.auth, json!({ "url": web.url("/h") })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    }
+    let data = json!({ "user": { "id": "usr_0123456789", "email": "ana@example.test" } });
+    for _ in 0..100 {
+        enqueue(&app, "user.updated", prod, data.clone()).await;
+    }
+    let mut samples = Vec::with_capacity(2000);
+    for _ in 0..2000 {
+        let started = std::time::Instant::now();
+        enqueue(&app, "user.updated", prod, data.clone()).await;
+        samples.push(started.elapsed());
+    }
+    samples.sort();
+    let at = |q: f64| samples[((samples.len() as f64 * q) as usize).min(samples.len() - 1)];
+    println!("webhook enqueue: n={} p50={:?} p99={:?}", samples.len(), at(0.50), at(0.99));
+}
