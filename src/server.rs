@@ -52,19 +52,23 @@ pub fn open_files_limit() -> Option<u64> {
 /// restart (the self-host installer's upgrade) queues new connections in the
 /// kernel while the old process drains, instead of refusing them.
 pub async fn listener(name: &str, addr: SocketAddr) -> Result<tokio::net::TcpListener, String> {
-    let passed = std::env::var("LISTEN_FDNAMES").ok().and_then(|names| names.split(':').position(|n| n == name));
-    if let Some(index) = passed {
-        let socket = listenfd::ListenFd::from_env()
-            .take_tcp_listener(index)
-            .map_err(|e| format!("socket {name} from systemd: {e}"))?;
-        if let Some(socket) = socket {
-            socket.set_nonblocking(true).map_err(|e| format!("socket {name} from systemd: {e}"))?;
-            let socket = tokio::net::TcpListener::from_std(socket).map_err(|e| format!("socket {name}: {e}"))?;
-            tracing::info!(socket = name, addr = ?socket.local_addr().ok(), "listening on a socket from systemd");
-            return Ok(socket);
-        }
-    }
-    tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"))
+    // `ListenFd::from_env` takes LISTEN_FDS out of the environment: read it once for all sockets.
+    static PASSED: std::sync::OnceLock<std::sync::Mutex<listenfd::ListenFd>> = std::sync::OnceLock::new();
+    let named = std::env::var("LISTEN_FDNAMES").ok().and_then(|names| names.split(':').position(|n| n == name));
+    let Some(index) = named else {
+        return tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"));
+    };
+    let fds = PASSED.get_or_init(|| std::sync::Mutex::new(listenfd::ListenFd::from_env()));
+    let socket = fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_tcp_listener(index)
+        .map_err(|e| format!("socket {name} from systemd: {e}"))?
+        .ok_or_else(|| format!("socket {name} is named in LISTEN_FDNAMES but was not passed"))?;
+    socket.set_nonblocking(true).map_err(|e| format!("socket {name} from systemd: {e}"))?;
+    let socket = tokio::net::TcpListener::from_std(socket).map_err(|e| format!("socket {name}: {e}"))?;
+    tracing::info!(socket = name, addr = ?socket.local_addr().ok(), "listening on a socket from systemd");
+    Ok(socket)
 }
 
 pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
