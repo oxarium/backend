@@ -170,7 +170,7 @@ text_enum!(
 );
 
 impl Scope {
-    fn bit(self) -> u16 {
+    fn bit(self) -> u32 {
         match self {
             Scope::ProjectsRead => 1,
             Scope::ProjectsWrite => 1 << 1,
@@ -186,14 +186,15 @@ impl Scope {
             Scope::LogsRead => 1 << 11,
             Scope::AuthRead => 1 << 12,
             Scope::AuthWrite => 1 << 13,
-            Scope::MetricsRead => 1 << 14,
+            // 14 and 15 are `billing:read` / `billing:write` (iteration 6).
+            Scope::MetricsRead => 1 << 16,
         }
     }
 }
 
-/// Small bitset of scopes.
+/// Small bitset of scopes (in memory only: tokens store scope names).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ScopeSet(u16);
+pub struct ScopeSet(u32);
 
 impl ScopeSet {
     pub fn all() -> Self {
