@@ -867,6 +867,12 @@ pub async fn node_usage(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, i64, i64)>
         .await
 }
 
+/// The CPU architecture each node reported when it joined (`x86_64`,
+/// `aarch64`); nodes that did not report one are left out.
+pub async fn node_arches(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, arch FROM nodes WHERE arch IS NOT NULL").fetch_all(db).await
+}
+
 /// Nodes with postgres instances.
 pub async fn postgres_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT DISTINCT node_id FROM instances WHERE kind = 'postgres' ORDER BY node_id")

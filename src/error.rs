@@ -46,6 +46,7 @@ pub enum ErrorCode {
     ExtensionNotAllowed,
     ExtensionInUse,
     RestoreTargetOutOfRange,
+    RestoreArchMismatch,
     ApprovalInvalid,
     // Compute (compute.md).
     ComputeNotReady,
@@ -121,6 +122,7 @@ impl ErrorCode {
             Self::ExtensionNotAllowed => "extension_not_allowed",
             Self::ExtensionInUse => "extension_in_use",
             Self::RestoreTargetOutOfRange => "restore_target_out_of_range",
+            Self::RestoreArchMismatch => "restore_arch_mismatch",
             Self::ApprovalInvalid => "approval_invalid",
             Self::ComputeNotReady => "compute_not_ready",
             Self::BuildsUnavailable => "builds_unavailable",
