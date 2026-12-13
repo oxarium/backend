@@ -224,6 +224,7 @@ SELECT jsonb_build_object( \
     'entry', (SELECT to_jsonb(e) FROM entry e), \
     'existing', (SELECT j FROM existing), \
     'user', EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $3::uuid), \
+    'email', (SELECT u.email FROM auth.users u WHERE u.id = $3::uuid), \
     'balance', (SELECT a.balance FROM ledger.accounts a WHERE a.ledger = $2 AND a.user_id = $3::uuid))";
 
 #[derive(Deserialize)]
@@ -231,6 +232,7 @@ struct Posted {
     entry: Option<EntryRow>,
     existing: Option<EntryRow>,
     user: bool,
+    email: Option<String>,
     balance: Option<i64>,
 }
 
@@ -308,8 +310,8 @@ pub async fn post(conn: &mut Conn, post: &Post<'_>) -> AppResult<Outcome> {
             .and_then(|mut rows| rows.pop())
             .ok_or_else(|| DbError::Decode("ledger post answered no row".into()))?;
         return match posted {
-            Posted { entry: Some(entry), .. } => Ok(Outcome::Applied(entry)),
-            Posted { existing: Some(existing), .. } => replay(existing, &hash),
+            Posted { entry: Some(entry), email, .. } => Ok(Outcome::Applied(EntryRow { email, ..entry })),
+            Posted { existing: Some(existing), email, .. } => replay(EntryRow { email, ..existing }, &hash),
             Posted { user: false, .. } => Err(AppError::not_found().with_detail("No such user in this workspace.")),
             Posted { balance, .. } => Err(AppError::insufficient_balance(balance.unwrap_or(0))),
         };
