@@ -9,6 +9,7 @@ pub mod controller;
 pub mod migrations;
 pub mod model;
 pub mod pgwire;
+pub mod reap;
 pub mod routes;
 pub mod s3;
 pub mod scram;
@@ -179,6 +180,9 @@ pub async fn maintenance(state: &AppState) {
     }
     if let Err(err) = count_backup_storage(state).await {
         tracing::warn!(error = ?err, "counting backup storage failed");
+    }
+    if let Err(err) = reap::run(state).await {
+        tracing::warn!(error = ?err, "archiving unused databases failed");
     }
 }
 

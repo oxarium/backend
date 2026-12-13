@@ -317,6 +317,9 @@ async fn reconcile(
         Some("move") => {
             move_step(conn, state, cap, &row, serving, target, &mut nodes, &mut routes).await?;
         }
+        Some("archive") => {
+            archive_step(conn, cap, &row, serving, &mut nodes, &mut routes).await?;
+        }
         _ => {
             if plain_step(conn, state, cap, &row, serving, &mut nodes, &mut routes).await? {
                 // A drain started a move: take its first step now.
@@ -543,6 +546,14 @@ async fn move_step(
             remove(conn, t, nodes).await?;
         }
         repo::databases::set_instances(&mut *conn, row.id, row.instance_id, None).await?;
+        if reason == UNARCHIVE {
+            // Still archived: its backups are untouched.
+            finish_op(conn, row.id, "archived", Some("restore_failed")).await?;
+            audit(conn, row, "database.unarchive_failed", json!({ "detail": target.and_then(|t| t.message.clone()) }))
+                .await?;
+            *routes = true;
+            return Ok(());
+        }
         match serving {
             Some(s) if !cap.is_down(s.node_id) => {
                 // Bring the old instance back.
@@ -590,6 +601,10 @@ async fn move_step(
         None => {
             let mut exclude: Vec<Uuid> = serving.map(|s| s.node_id).into_iter().collect();
             exclude.extend(cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id)));
+            // An archived database comes back on the architecture that wrote it.
+            if let Some(arch) = row.archived_arch.as_deref() {
+                exclude.extend(cap.arch.iter().filter(|(_, a)| a.as_str() != arch).map(|(id, _)| *id));
+            }
             let init = spec::init_restore(row.id, json!("latest"));
             if let Some(id) = place_new(conn, state, cap, row, preferred, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
@@ -601,6 +616,12 @@ async fn move_step(
                 remove(conn, old, nodes).await?;
             }
             finish_op(conn, row.id, "ready", None).await?;
+            if reason == UNARCHIVE {
+                repo::databases::set_unarchived(&mut *conn, row.id).await?;
+                audit(conn, row, "database.unarchived", json!({ "node_id": t.node_id })).await?;
+                *routes = true;
+                return Ok(());
+            }
             audit(
                 conn,
                 row,
@@ -612,6 +633,91 @@ async fn move_step(
         }
         Some(_) => {}
     }
+    Ok(())
+}
+
+/// The `reason` of the move that brings an archived database back (#44).
+pub const UNARCHIVE: &str = "unarchive";
+
+/// Archives an unused free database (#44): a final base backup, a clean
+/// stop as for a move, then the instance goes (its volume 24 h later) and
+/// the database is `archived`. Any failure leaves it `ready` and tries
+/// again a day later.
+async fn archive_step(
+    conn: &mut PgConnection,
+    cap: &Capacity,
+    row: &DatabaseRow,
+    serving: Option<&DbInstanceRow>,
+    nodes: &mut BTreeSet<Uuid>,
+    routes: &mut bool,
+) -> AppResult<()> {
+    let mut params = row.op_params.clone().unwrap_or_else(|| json!({}));
+    let phase = params.get("phase").and_then(Value::as_str).unwrap_or("backup").to_owned();
+    let since = row.op_started_at.unwrap_or_else(OffsetDateTime::now_utc);
+    let backup = repo::databases::backup_state_since(&mut *conn, row.id, since).await?;
+    let failure = match serving {
+        _ if timed_out(row) => Some("timed out"),
+        None => Some("no instance"),
+        Some(s) if cap.is_down(s.node_id) || failed(s) => Some("the instance is not running"),
+        _ if backup.as_deref() == Some("failed") => Some("the final backup failed"),
+        _ => None,
+    };
+    if let Some(why) = failure {
+        if let Some(s) = serving.filter(|s| !cap.is_down(s.node_id) && s.desired_state == "stopped") {
+            repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+            if repo::databases::set_desired_state(conn, s.id, "running").await? {
+                nodes.insert(s.node_id);
+            }
+        }
+        finish_op(conn, row.id, "ready", None).await?;
+        repo::databases::clear_reap(&mut *conn, row.id).await?;
+        repo::databases::set_reap_at(&mut *conn, row.id, OffsetDateTime::now_utc() + time::Duration::DAY).await?;
+        audit(conn, row, "database.archive_failed", json!({ "detail": why })).await?;
+        *routes = true;
+        return Ok(());
+    }
+    let Some(s) = serving else { return Ok(()) };
+    if phase == "backup" {
+        match backup.as_deref() {
+            Some("succeeded") => {
+                params["phase"] = json!("stopping");
+                repo::databases::set_op_params(&mut *conn, row.id, &params).await?;
+            }
+            Some(_) => return Ok(()),
+            None => {
+                repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+                let queued = repo::databases::insert_operation(
+                    conn,
+                    s.node_id,
+                    Some(row.id),
+                    None,
+                    "postgres.backup",
+                    &json!({ "instance_id": s.id }),
+                    &Actor::system(),
+                    3600,
+                )
+                .await?;
+                if queued {
+                    nodes.insert(s.node_id);
+                }
+                return Ok(());
+            }
+        }
+    }
+    if !(stopped(s) && s.desired_state == "stopped") {
+        // A clean stop: WAL switch and archive flush first.
+        repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+        if repo::databases::set_desired_state(conn, s.id, "stopped").await? {
+            nodes.insert(s.node_id);
+        }
+        return Ok(());
+    }
+    let arch = cap.arch.get(&s.node_id).cloned();
+    remove(conn, s, nodes).await?;
+    repo::databases::set_archived(&mut *conn, row.id, arch.as_deref()).await?;
+    audit(conn, row, "database.archived", json!({ "node_id": s.node_id, "last_client_at": row.last_client_at }))
+        .await?;
+    *routes = true;
     Ok(())
 }
 
