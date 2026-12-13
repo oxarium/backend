@@ -42,13 +42,32 @@ pub fn pool_size(tier: DatabaseTier) -> u32 {
     }
 }
 
-/// Postgres settings of a tier (database.md "Tiers").
+/// Postgres settings of a tier (database.md "Tiers"). The node adds the
+/// platform tuning shared by both tiers; paid databases scale with their
+/// memory limit `M`. Changes reach existing databases with a reload; the
+/// ones read only at server start (`shared_buffers`, `max_connections`)
+/// wait for the database's next start.
 pub fn settings(tier: DatabaseTier, memory_bytes: i64) -> Value {
+    const MIB: i64 = 1024 * 1024;
     match tier {
-        DatabaseTier::Free => json!({ "shared_buffers": "32MB", "max_connections": 20, "work_mem": "2MB" }),
+        // 15: router pool 5, session and console logins, and the 3 reserved
+        // platform slots, with one to spare.
+        DatabaseTier::Free => json!({ "shared_buffers": "32MB", "max_connections": 15, "work_mem": "2MB" }),
         DatabaseTier::Paid => {
-            let mb = (memory_bytes / 4 / (1024 * 1024)).max(32);
-            json!({ "shared_buffers": format!("{mb}MB"), "max_connections": 60, "work_mem": "4MB" })
+            let m = memory_bytes.max(256 * MIB) / MIB;
+            json!({
+                "shared_buffers": format!("{}MB", (m / 4).max(32)),
+                // The planner's view of the cache: 60 % leaves room for
+                // backends and WAL-G inside the cgroup.
+                "effective_cache_size": format!("{}MB", m * 6 / 10),
+                "maintenance_work_mem": format!("{}MB", (m / 16).min(256)),
+                "max_wal_size": "1GB",
+                "autovacuum_max_workers": 3,
+                "autovacuum_naptime": "30s",
+                // About one backend per 32 MiB on top of 10, never above 60.
+                "max_connections": (10 + m / 32).min(60),
+                "work_mem": "4MB",
+            })
         }
     }
 }
@@ -174,8 +193,19 @@ mod tests {
 
     #[test]
     fn tier_settings() {
-        assert_eq!(settings(DatabaseTier::Free, 256 << 20)["max_connections"], 20);
-        assert_eq!(settings(DatabaseTier::Paid, 1 << 30)["shared_buffers"], "256MB");
+        assert_eq!(settings(DatabaseTier::Free, 256 << 20)["max_connections"], 15);
+        let paid = settings(DatabaseTier::Paid, 1 << 30);
+        assert_eq!(paid["shared_buffers"], "256MB");
+        assert_eq!(paid["effective_cache_size"], "614MB");
+        assert_eq!(paid["maintenance_work_mem"], "64MB");
+        assert_eq!(paid["max_wal_size"], "1GB");
+        assert_eq!(paid["autovacuum_max_workers"], 3);
+        assert_eq!(paid["autovacuum_naptime"], "30s");
+        assert_eq!(paid["max_connections"], 42);
+        let big = settings(DatabaseTier::Paid, 8 << 30);
+        assert_eq!(big["max_connections"], 60, "capped");
+        assert_eq!(big["maintenance_work_mem"], "256MB", "capped");
+        assert_eq!(big["shared_buffers"], "2048MB");
         assert_eq!(backup_mode(DatabaseTier::Paid), "pitr");
         assert_eq!(
             connection_url("app", "k3x9p2m7q4r8tz", "pw"),
