@@ -2286,6 +2286,11 @@ pub async fn admin_restore_elsewhere(state: &AppState, caller: &Caller, node_id:
             "The node is not down: drain it instead (its databases move with a clean stop).",
         ));
     }
+    if state.config.databases.backup.is_none() {
+        return Err(AppError::database_not_ready(
+            "Backup storage is not configured (BACKUP_S3_*, Cloudflare R2): there is nothing to restore from.",
+        ));
+    }
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let mut queued = Vec::new();

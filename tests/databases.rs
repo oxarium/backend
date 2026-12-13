@@ -3866,3 +3866,19 @@ async fn database_nodes_prefetch_the_postgres_image() {
     assert!(after > generation, "the node was told to fetch its desired state again");
     c.drop_test_databases().await;
 }
+
+#[tokio::test]
+async fn restore_elsewhere_says_when_backup_storage_is_not_configured() {
+    let c = Cluster::start_with(|env| env.retain(|k, _| !k.starts_with("BACKUP_S3_"))).await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let lost = c.db_node.node_id.unwrap();
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(lost)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    health::run_once(&app.state).await.unwrap();
+    let r = app.post(&format!("/v1/admin/nodes/{lost}/restore-elsewhere"), auth, json!({})).await;
+    r.assert(StatusCode::CONFLICT, "database_not_ready");
+    assert!(r.text.contains("Backup storage is not configured"), "{}", r.text);
+}
