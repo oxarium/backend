@@ -1250,6 +1250,8 @@ pub struct ReportChange {
     pub retention_after: i64,
     pub crash_before: bool,
     pub crash_after: bool,
+    pub disk_high_before: bool,
+    pub disk_high_after: bool,
 }
 
 /// Stores each postgres instance's report block. Returns, for every block
@@ -1275,7 +1277,9 @@ pub async fn record_postgres_reports(
                    COALESCE((old.postgres->>'retention_failures')::bigint, 0) AS retention_before, \
                    COALESCE((new.postgres->>'retention_failures')::bigint, 0) AS retention_after, \
                    COALESCE((old.postgres->>'crash_loop')::boolean, false) AS crash_before, \
-                   COALESCE((new.postgres->>'crash_loop')::boolean, false) AS crash_after",
+                   COALESCE((new.postgres->>'crash_loop')::boolean, false) AS crash_after, \
+                   COALESCE((old.postgres->>'disk_high')::boolean, false) AS disk_high_before, \
+                   COALESCE((new.postgres->>'disk_high')::boolean, false) AS disk_high_after",
     )
     .bind(node_id)
     .bind(&ids)

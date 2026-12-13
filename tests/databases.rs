@@ -1652,6 +1652,35 @@ async fn crash_loops_show_and_are_audited_once() {
         .assert(422, "validation_failed");
 }
 
+/// 75 % of the disk quota (YouTube P0 #45): `disk_high` while ready, one
+/// audit event per crossing.
+#[tokio::test]
+async fn disk_warning_at_three_quarters_of_the_quota() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let set = |on: bool| c.pg_block.lock().unwrap()["disk_high"] = json!(on);
+    set(true);
+    c.converge(&c.db_node).await;
+    let shown = c.get_db(id).await;
+    assert_eq!((&shown["status"], &shown["status_message"]), (&json!("ready"), &json!("disk_high")), "{shown}");
+    c.converge(&c.db_node).await;
+    assert_eq!(c.audit_actions("database.disk_high").await.len(), 1, "once per crossing");
+    // Over quota says more.
+    c.pg_block.lock().unwrap()["over_quota"] = json!(true);
+    c.converge(&c.db_node).await;
+    assert_eq!(c.get_db(id).await["status_message"], "over_quota");
+    c.pg_block.lock().unwrap()["over_quota"] = json!(false);
+    set(false);
+    c.converge(&c.db_node).await;
+    assert_eq!(c.get_db(id).await["status_message"], Value::Null);
+    set(true);
+    c.converge(&c.db_node).await;
+    assert_eq!(c.audit_actions("database.disk_high").await.len(), 2);
+}
+
 #[tokio::test]
 async fn delete_releases_the_volume_and_prunes_backups_after_retention() {
     let c = Cluster::start().await;

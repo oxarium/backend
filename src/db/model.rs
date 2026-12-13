@@ -105,6 +105,8 @@ struct ReportedPostgres {
     retention_error: Option<String>,
     #[serde(default)]
     crash_loop: bool,
+    #[serde(default)]
+    disk_high: bool,
     #[serde(default, with = "time::serde::rfc3339::option")]
     restart_at: Option<OffsetDateTime>,
 }
@@ -157,6 +159,7 @@ pub fn present(row: &DatabaseRow) -> Database {
     let status_message = row.status_message.clone().or_else(|| match status.as_str() {
         _ if crash_loop => Some("crash_loop".to_owned()),
         "ready" | "sleeping" if pg.over_quota => Some("over_quota".to_owned()),
+        "ready" | "sleeping" if pg.disk_high => Some("disk_high".to_owned()),
         "ready" | "sleeping" if pg.archive_failing => Some("archive_failing".to_owned()),
         _ => None,
     });

@@ -843,6 +843,25 @@ async fn record_database_reports(
         }
         repo::audit::insert(&mut *conn, &event).await?;
     }
+    // The volume holds 75 % of its quota (#45): one audit event per crossing,
+    // so the tenant can act before writes stop.
+    for change in changes.iter().filter(|c| !c.disk_high_before && c.disk_high_after) {
+        let Some((database_id, workspace_id, project_id, db_ref)) =
+            repo::databases::served_by(&mut *conn, change.instance_id).await?
+        else {
+            continue;
+        };
+        let size = postgres.iter().find(|(id, _, _)| *id == change.instance_id).and_then(|(_, _, p)| p.size_bytes);
+        let audit = AuditCtx::system();
+        let mut event = audit
+            .event(workspace_id, "database.disk_high")
+            .resource(repo::audit::Resource::new("database", database_id, &db_ref))
+            .meta(json!({ "instance_id": change.instance_id, "node_id": node_id, "size_bytes": size }));
+        if let Some(project_id) = project_id {
+            event = event.project(project_id);
+        }
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
     // The server keeps crashing (#39): one audit event when a loop starts.
     // It is not moved: whatever makes it crash would move with it.
     for change in changes.iter().filter(|c| !c.crash_before && c.crash_after) {
