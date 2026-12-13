@@ -283,6 +283,7 @@ text_enum!(
         ServiceUpdate => "service.update",
         ServiceRemove => "service.remove",
         ServiceRun => "service.run",
+        MigrationCutover => "migration.cutover",
     }
 );
 
