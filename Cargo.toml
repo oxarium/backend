@@ -40,6 +40,8 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 sha2 = { version = "0.11.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
+# QRIS codes on the checkout page, drawn as SVG paths here (no image crate).
+qrcode = { version = "0.15.0", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 totp-rs = { version = "6.0.0", default-features = false }
 data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
