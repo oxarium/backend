@@ -12,14 +12,18 @@
 //! - [`api`]: the runtime API (`/v1/me`, the server API of project
 //!   backends); [`users`] is its SQL, shared with the control plane, and
 //!   [`attributes`] checks attribute writes.
+//! - [`account`]: the user's own page (`/account`); [`device`] names
+//!   browsers and addresses on it.
 //! - [`relay`]: moves `auth_private.outbox` rows to the webhook queue.
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is configuration only in this slice.
 
+pub mod account;
 pub mod api;
 pub mod attributes;
 pub mod authorize;
 pub mod clients;
+pub mod device;
 pub mod flow;
 pub mod keys;
 pub mod limits;

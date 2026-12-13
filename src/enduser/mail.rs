@@ -125,6 +125,30 @@ pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
     Mail { smtp: sender.smtp.clone(), from: sender.from.clone(), to: to.to_owned(), subject, text, html }
 }
 
+/// A plain message: a subject and paragraphs (an optional code shown
+/// large), text and simple HTML, every value escaped. Used for the notices
+/// and for codes that are not a sign-in (no magic link).
+pub fn plain_mail(sender: &Sender, to: &str, subject: String, paragraphs: &[&str], code: Option<&str>) -> Mail {
+    let mut text = String::new();
+    let mut html = String::from("<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#16181d\">");
+    for (i, p) in paragraphs.iter().enumerate() {
+        text.push_str(p);
+        text.push_str("\n\n");
+        html.push_str(&format!("<p>{}</p>", esc(p)));
+        if i == 0
+            && let Some(code) = code
+        {
+            text.push_str(&format!("    {code}\n\n"));
+            html.push_str(&format!(
+                "<p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>",
+                esc(code)
+            ));
+        }
+    }
+    html.push_str("</body></html>");
+    Mail { smtp: sender.smtp.clone(), from: sender.from.clone(), to: to.to_owned(), subject, text, html }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

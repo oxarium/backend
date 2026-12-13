@@ -1,0 +1,980 @@
+//! `/account` (auth.md "Account page (AU-01)"): the user's own page on the
+//! sign-in host, with the SSO session. Profile, email change (a code to the
+//! new address, a notice to the old one), password, sessions, connected
+//! projects, export and "delete my account".
+//!
+//! Every form posts with the CSRF token of the pre-session. Changes that
+//! matter (email, password, export, delete) need a **recent sign-in**
+//! (`auth_time` within 10 minutes); otherwise the page asks for the
+//! password, or an email code for users without one, first. An email
+//! change to an address another user has gets the same answer and no mail.
+
+use std::collections::HashMap;
+
+use axum::body::Bytes;
+use axum::extract::{RawQuery, State};
+use axum::response::{IntoResponse, Response};
+use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use http::{HeaderValue, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::crypto::random_array;
+use crate::enduser::authorize::csrf_ok;
+use crate::enduser::flow::{self, token_hash};
+use crate::enduser::limits::{ADDRESS_FAILURES, USER_FAILURES, address_bytes, failure_key};
+use crate::enduser::pages::{Lang, Page, T, esc, html};
+use crate::enduser::store::{self, Session};
+use crate::enduser::users;
+use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
+use crate::enduser::{connect, device, mail, relay};
+use crate::error::{AppError, AppResult};
+use crate::mailer::Priority;
+use crate::params;
+use crate::state::AppState;
+use crate::wsdb::{Conn, statement};
+
+/// A sign-in at most this old counts as recent.
+pub const RECENT_S: i64 = 600;
+/// Sessions listed on the page.
+const SESSIONS_SHOWN: i64 = 50;
+const PICTURE_MAX: usize = 2048;
+const NAME_MAX: usize = 200;
+
+/// The page's own texts.
+#[derive(Clone, Copy, Debug)]
+enum A {
+    Title,
+    Profile,
+    Name,
+    Picture,
+    Save,
+    EmailTitle,
+    NewEmail,
+    ChangeEmail,
+    PasswordTitle,
+    SetPassword,
+    Sessions,
+    ThisBrowser,
+    Revoke,
+    RevokeOthers,
+    Projects,
+    NoProjects,
+    Withdraw,
+    ExportTitle,
+    Export,
+    DeleteTitle,
+    DeleteHelp,
+    Delete,
+    ConfirmTitle,
+    ConfirmHelp,
+    ConfirmCodeHelp,
+    Confirm,
+    NeedsConfirm,
+    Saved,
+    EmailCodeSent,
+    EmailInUse,
+    Deleted,
+    WrongEmail,
+    BadPicture,
+    SignOut,
+}
+
+fn a(lang: Lang, key: A) -> &'static str {
+    use A::*;
+    match (lang, key) {
+        (Lang::En, Title) => "Your account",
+        (Lang::Id, Title) => "Akun Anda",
+        (Lang::En, Profile) => "Profile",
+        (Lang::Id, Profile) => "Profil",
+        (Lang::En, Name) => "Name",
+        (Lang::Id, Name) => "Nama",
+        (Lang::En, Picture) => "Picture URL (https)",
+        (Lang::Id, Picture) => "URL foto (https)",
+        (Lang::En, Save) => "Save",
+        (Lang::Id, Save) => "Simpan",
+        (Lang::En, EmailTitle) => "Email address",
+        (Lang::Id, EmailTitle) => "Alamat email",
+        (Lang::En, NewEmail) => "New email address",
+        (Lang::Id, NewEmail) => "Alamat email baru",
+        (Lang::En, ChangeEmail) => "Change email",
+        (Lang::Id, ChangeEmail) => "Ganti email",
+        (Lang::En, PasswordTitle) => "Password",
+        (Lang::Id, PasswordTitle) => "Kata sandi",
+        (Lang::En, SetPassword) => "Save password (signs out your other sessions)",
+        (Lang::Id, SetPassword) => "Simpan kata sandi (sesi lain akan keluar)",
+        (Lang::En, Sessions) => "Where you are signed in",
+        (Lang::Id, Sessions) => "Tempat Anda masuk",
+        (Lang::En, ThisBrowser) => "this browser",
+        (Lang::Id, ThisBrowser) => "browser ini",
+        (Lang::En, Revoke) => "Sign out",
+        (Lang::Id, Revoke) => "Keluarkan",
+        (Lang::En, RevokeOthers) => "Sign out everywhere else",
+        (Lang::Id, RevokeOthers) => "Keluar dari semua tempat lain",
+        (Lang::En, Projects) => "Connected apps",
+        (Lang::Id, Projects) => "Aplikasi terhubung",
+        (Lang::En, NoProjects) => "No app uses your account yet.",
+        (Lang::Id, NoProjects) => "Belum ada aplikasi yang memakai akun Anda.",
+        (Lang::En, Withdraw) => "Disconnect",
+        (Lang::Id, Withdraw) => "Putuskan",
+        (Lang::En, ExportTitle) => "Your data",
+        (Lang::Id, ExportTitle) => "Data Anda",
+        (Lang::En, Export) => "Download my data (JSON)",
+        (Lang::Id, Export) => "Unduh data saya (JSON)",
+        (Lang::En, DeleteTitle) => "Delete my account",
+        (Lang::Id, DeleteTitle) => "Hapus akun saya",
+        (Lang::En, DeleteHelp) => "This cannot be undone. Type your email address to confirm.",
+        (Lang::Id, DeleteHelp) => "Ini tidak dapat dibatalkan. Ketik alamat email Anda untuk konfirmasi.",
+        (Lang::En, Delete) => "Delete my account",
+        (Lang::Id, Delete) => "Hapus akun saya",
+        (Lang::En, ConfirmTitle) => "Confirm it is you",
+        (Lang::Id, ConfirmTitle) => "Konfirmasi bahwa ini Anda",
+        (Lang::En, ConfirmHelp) => "To change your email or password, export or delete, enter your password.",
+        (Lang::Id, ConfirmHelp) => {
+            "Untuk mengganti email atau kata sandi, mengekspor atau menghapus, masukkan kata sandi Anda."
+        }
+        (Lang::En, ConfirmCodeHelp) => "To change your email or password, export or delete, confirm with a code.",
+        (Lang::Id, ConfirmCodeHelp) => {
+            "Untuk mengganti email atau kata sandi, mengekspor atau menghapus, konfirmasi dengan kode."
+        }
+        (Lang::En, Confirm) => "Confirm",
+        (Lang::Id, Confirm) => "Konfirmasi",
+        (Lang::En, NeedsConfirm) => "Confirm it is you first.",
+        (Lang::Id, NeedsConfirm) => "Konfirmasi dulu bahwa ini Anda.",
+        (Lang::En, Saved) => "Saved.",
+        (Lang::Id, Saved) => "Tersimpan.",
+        (Lang::En, EmailCodeSent) => "If this address can be used, we sent it a 6-digit code. Enter it to finish.",
+        (Lang::Id, EmailCodeSent) => {
+            "Jika alamat ini dapat dipakai, kami telah mengirim kode 6 digit. Masukkan untuk menyelesaikan."
+        }
+        (Lang::En, EmailInUse) => "This address cannot be used. Try another one.",
+        (Lang::Id, EmailInUse) => "Alamat ini tidak dapat dipakai. Coba alamat lain.",
+        (Lang::En, Deleted) => "Your account was deleted.",
+        (Lang::Id, Deleted) => "Akun Anda telah dihapus.",
+        (Lang::En, WrongEmail) => "That is not your email address.",
+        (Lang::Id, WrongEmail) => "Itu bukan alamat email Anda.",
+        (Lang::En, BadPicture) => "The picture must be an https URL of at most 2 KiB.",
+        (Lang::Id, BadPicture) => "Foto harus berupa URL https paling panjang 2 KiB.",
+        (Lang::En, SignOut) => "Sign out of this browser",
+        (Lang::Id, SignOut) => "Keluar dari browser ini",
+    }
+}
+
+// ------------------------------------------------------------------ SQL
+
+#[derive(Debug, Deserialize)]
+struct Listed {
+    id: Uuid,
+    ip: Option<String>,
+    user_agent: Option<String>,
+    last_seen_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Consent {
+    project_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct Overview {
+    has_password: bool,
+    sessions: Vec<Listed>,
+    consents: Vec<Consent>,
+}
+
+async fn overview(conn: &mut Conn, user_id: Uuid) -> AppResult<Overview> {
+    let sql = format!(
+        "SELECT jsonb_build_object( \
+           'has_password', EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = $1), \
+           'sessions', COALESCE((SELECT jsonb_agg(x ORDER BY x->>'last_seen_at' DESC) FROM ( \
+                SELECT jsonb_build_object('id', s.id, 'ip', s.ip, 'user_agent', s.user_agent, \
+                                          'last_seen_at', s.last_seen_at) AS x \
+                  FROM auth_private.sessions s WHERE s.user_id = $1 AND s.expires_at > now() \
+                 ORDER BY s.last_seen_at DESC LIMIT {SESSIONS_SHOWN}) l), '[]'::jsonb), \
+           'consents', COALESCE((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id) ORDER BY c.granted_at) \
+                                   FROM auth.consents c WHERE c.user_id = $1), '[]'::jsonb))"
+    );
+    Ok(conn.query_one(&sql, params![user_id]).await?)
+}
+
+/// A sign-in proved again: the session's `auth_time` is now.
+async fn reauthenticated(conn: &mut Conn, session_id: Uuid, amr: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE auth_private.sessions SET auth_time = now(), \
+                amr = ARRAY(SELECT DISTINCT unnest(amr || ARRAY[$2::text])) WHERE id = $1",
+        params![session_id, amr],
+    )
+    .await?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ context
+
+/// The signed-in user of this browser.
+struct Me {
+    conn: Conn,
+    session: Session,
+    lang: Lang,
+}
+
+impl Me {
+    fn recent(&self) -> bool {
+        (OffsetDateTime::now_utc() - self.session.auth_time).whole_seconds() <= RECENT_S
+    }
+}
+
+/// The session of the SSO cookie, or the answer that sends the browser to
+/// the sign-in page.
+async fn me(state: &AppState, ctx: &Ctx) -> Result<Me, Response> {
+    let lang = ctx.lang(None);
+    let Some(token) = ctx.sso_token() else { return Err(see_other("/signin", &[])) };
+    let mut conn = connect(state, ctx.tenant.workspace_id).await.map_err(|e| failure_page(ctx, lang, e))?;
+    match store::session(&mut conn, &token_hash(&token), None).await {
+        Ok(Some(session)) if session.user.active() => Ok(Me { conn, session, lang }),
+        Ok(_) => Err(see_other("/signin", &[flow::clear_sso_cookie()])),
+        Err(err) => Err(failure_page(ctx, lang, err.into())),
+    }
+}
+
+/// A form post of the page: limits, the form, CSRF, the session.
+async fn post(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<(HashMap<String, String>, String, Me), Response> {
+    ctx.page_limit(state)?;
+    let lang = ctx.lang(None);
+    let Some(form) = web::form(&ctx.headers, body) else {
+        return Err(message_page(ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest));
+    };
+    let pre = flow::token_cookie(&ctx.headers, flow::PRE_COOKIE);
+    let Some(pre) = pre.filter(|_| csrf_ok(ctx, &form)) else {
+        return Err(message_page(ctx, None, lang, StatusCode::FORBIDDEN, T::Expired));
+    };
+    let me = me(state, ctx).await?;
+    Ok((form, pre, me))
+}
+
+fn back(notice: &str) -> Response {
+    see_other(&format!("/account?done={notice}"), &[])
+}
+
+fn when(raw: &str) -> String {
+    OffsetDateTime::parse(raw, &Rfc3339).map(device::utc_minute).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ the page
+
+/// `GET /account`.
+pub async fn account_page(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let q = pairs(query.as_deref().unwrap_or("").as_bytes()).unwrap_or_default();
+    let notice = q.contains_key("done").then(|| a(ctx.lang(None), A::Saved));
+    let mut me = match me(&state, &ctx).await {
+        Ok(me) => me,
+        Err(answer) => return answer,
+    };
+    render(&state, &ctx, &mut me, None, notice, StatusCode::OK).await
+}
+
+async fn render(
+    state: &AppState,
+    ctx: &Ctx,
+    me: &mut Me,
+    error: Option<&str>,
+    notice: Option<&str>,
+    status: StatusCode,
+) -> Response {
+    let lang = me.lang;
+    let overview = match overview(&mut me.conn, me.session.user.id).await {
+        Ok(o) => o,
+        Err(err) => return failure_page(ctx, lang, err),
+    };
+    let ids: Vec<Uuid> = overview.consents.iter().map(|c| c.project_id).collect();
+    let names = match crate::repo::enduser::project_names(&state.db, ctx.tenant.workspace_id, &ids).await {
+        Ok(names) => names,
+        Err(err) => return failure_page(ctx, lang, err.into()),
+    };
+    let (pre, cookie) = match ctx.pre_session() {
+        Ok(found) => found,
+        Err(err) => return failure_page(ctx, lang, err),
+    };
+    let csrf = ctx.macs.csrf(&pre);
+    let user = &me.session.user;
+    let mut page = Page::new(lang);
+    let title = a(lang, A::Title);
+    page.h1(title);
+    page.p(&user.email);
+    page.error(error);
+    if let Some(notice) = notice {
+        page.raw(&format!("<p class=\"notice\" role=\"status\">{}</p>", esc(notice)));
+    }
+
+    page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::Profile))));
+    page.form("/account/profile", &csrf, &[]);
+    optional_input(&mut page, a(lang, A::Name), "name", user.name.as_deref().unwrap_or(""), NAME_MAX);
+    optional_input(&mut page, a(lang, A::Picture), "picture_url", user.picture.as_deref().unwrap_or(""), PICTURE_MAX);
+    page.button(a(lang, A::Save), None, false);
+    page.end_form();
+
+    if me.recent() {
+        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::EmailTitle))));
+        page.form("/account/email", &csrf, &[]);
+        page.input(a(lang, A::NewEmail), "email", "email", "", "autocomplete=\"email\" maxlength=\"254\"");
+        page.button(a(lang, A::ChangeEmail), None, false);
+        page.end_form();
+        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::PasswordTitle))));
+        page.p(page.t(T::PasswordRules));
+        page.form("/account/password", &csrf, &[]);
+        page.input(
+            page.t(T::NewPassword),
+            "password",
+            "password",
+            "",
+            "autocomplete=\"new-password\" minlength=\"10\" maxlength=\"128\"",
+        );
+        page.button(a(lang, A::SetPassword), None, false);
+        page.end_form();
+    } else {
+        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::ConfirmTitle))));
+        if overview.has_password {
+            page.p(a(lang, A::ConfirmHelp));
+            page.form("/account/reauth", &csrf, &[]);
+            page.input(
+                page.t(T::Password),
+                "password",
+                "password",
+                "",
+                "autocomplete=\"current-password\" maxlength=\"128\"",
+            );
+            page.button(a(lang, A::Confirm), None, false);
+        } else {
+            page.p(a(lang, A::ConfirmCodeHelp));
+            page.form("/account/reauth/code", &csrf, &[]);
+            page.button(page.t(T::SendCode), None, false);
+        }
+        page.end_form();
+    }
+
+    page.raw(&format!("<h2>{}</h2><ul>", esc(a(lang, A::Sessions))));
+    for s in &overview.sessions {
+        let current = s.id == me.session.id;
+        let mut line = device::label(s.user_agent.as_deref());
+        if let Some(ip) = device::short_ip(s.ip.as_deref()) {
+            line.push_str(&format!(", {ip}"));
+        }
+        line.push_str(&format!(", {}", when(&s.last_seen_at)));
+        if current {
+            line.push_str(&format!(" ({})", a(lang, A::ThisBrowser)));
+        }
+        page.raw(&format!("<li>{}", esc(&line)));
+        if !current {
+            let id = s.id.to_string();
+            page.form("/account/sessions/revoke", &csrf, &[("session_id", &id)]);
+            page.button(a(lang, A::Revoke), None, true);
+            page.end_form();
+        }
+        page.raw("</li>");
+    }
+    page.raw("</ul>");
+    if overview.sessions.len() > 1 {
+        page.form("/account/sessions/revoke", &csrf, &[("session_id", "others")]);
+        page.button(a(lang, A::RevokeOthers), None, true);
+        page.end_form();
+    }
+    page.link("/logout", a(lang, A::SignOut));
+
+    page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::Projects))));
+    if names.is_empty() {
+        page.p(a(lang, A::NoProjects));
+    }
+    for consent in &overview.consents {
+        let Some((_, name)) = names.iter().find(|(id, _)| *id == consent.project_id) else { continue };
+        page.p(name);
+        let id = consent.project_id.to_string();
+        page.form("/account/consents/withdraw", &csrf, &[("project_id", &id)]);
+        page.button(a(lang, A::Withdraw), None, true);
+        page.end_form();
+    }
+
+    if me.recent() {
+        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::ExportTitle))));
+        page.form("/account/export", &csrf, &[]);
+        page.button(a(lang, A::Export), None, true);
+        page.end_form();
+        page.raw(&format!("<h2>{}</h2>", esc(a(lang, A::DeleteTitle))));
+        page.p(a(lang, A::DeleteHelp));
+        page.form("/account/delete", &csrf, &[]);
+        page.input(page.t(T::Email), "confirm_email", "email", "", "autocomplete=\"off\" maxlength=\"254\"");
+        page.button(a(lang, A::Delete), None, true);
+        page.end_form();
+    }
+    web::with_cookies(html(status, page.render(title, &ctx.brand(None))), &[cookie])
+}
+
+fn optional_input(page: &mut Page, label: &str, name: &str, value: &str, max: usize) {
+    page.raw(&format!(
+        "<label>{}<input name=\"{}\" type=\"text\" value=\"{}\" maxlength=\"{max}\"></label>",
+        esc(label),
+        esc(name),
+        esc(value)
+    ));
+}
+
+/// Re-renders the page with an error.
+async fn again(state: &AppState, ctx: &Ctx, me: &mut Me, error: &str, status: StatusCode) -> Response {
+    render(state, ctx, me, Some(error), None, status).await
+}
+
+/// The page answer for a change that needs a recent sign-in.
+async fn needs_recent(state: &AppState, ctx: &Ctx, me: &mut Me) -> Option<Response> {
+    if me.recent() {
+        return None;
+    }
+    let text = a(me.lang, A::NeedsConfirm);
+    Some(again(state, ctx, me, text, StatusCode::FORBIDDEN).await)
+}
+
+// ------------------------------------------------------------------ profile
+
+/// `POST /account/profile` (`name`, `picture_url`): `user.updated`.
+pub async fn profile(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let name = form.get("name").map(|n| n.trim()).filter(|n| !n.is_empty());
+    let picture = form.get("picture_url").map(|p| p.trim()).filter(|p| !p.is_empty());
+    if name.is_some_and(|n| n.chars().count() > NAME_MAX || n.chars().any(char::is_control)) {
+        let text = crate::enduser::pages::t(me.lang, T::BadRequest);
+        return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
+    }
+    let picture_ok = picture.is_none_or(|p| {
+        p.len() <= PICTURE_MAX
+            && url::Url::parse(p)
+                .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty())
+    });
+    if !picture_ok {
+        let text = a(me.lang, A::BadPicture);
+        return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
+    }
+    let update = "UPDATE auth.users SET name = $2, picture_url = $3, \
+                         updated_at = CASE WHEN name IS DISTINCT FROM $2 OR picture_url IS DISTINCT FROM $3 \
+                                           THEN now() ELSE updated_at END WHERE id = $1";
+    let announce = users::updated_events("c.user_id = $1");
+    let user_id = me.session.user.id;
+    let result = me
+        .conn
+        .run(&[statement(update, params![user_id, name, picture]), statement(&announce, params![user_id])])
+        .await;
+    match result {
+        Ok(_) => {
+            relay::relay_soon(&state, ctx.tenant.workspace_id);
+            back("profile")
+        }
+        Err(err) => failure_page(&ctx, me.lang, err.into()),
+    }
+}
+
+// ------------------------------------------------------------------ codes
+
+/// Mails a 6-digit code (no magic link) for an account step; stores it
+/// bound to this browser. `Ok(false)` when it is silently not sent (the
+/// address's limits).
+/// What [`send_code`] mails: to whom, the flow stored with the code, the
+/// subject and the line above the code.
+struct CodeMail<'a> {
+    to: &'a str,
+    stored_flow: &'a str,
+    subject: String,
+    intro: &'a str,
+}
+
+async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeMail<'_>) -> AppResult<Option<Uuid>> {
+    let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(AppError::database_unavailable()) };
+    let ws = ctx.tenant.workspace_id;
+    if sender.instance
+        && (state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err())
+    {
+        return Ok(None);
+    }
+    let code_id = Uuid::now_v7();
+    let code = crate::enduser::signin::six_digits()?;
+    let hex = data_encoding::HEXLOWER;
+    let created = store::create_code(
+        &mut me.conn,
+        &store::NewCode {
+            id: code_id,
+            email: m.to,
+            purpose: "signin",
+            code_hash: &hex.encode(&ctx.macs.code_hash(code_id, &code)),
+            // No link for these codes: a random hash nobody holds.
+            link_hash: &hex.encode(&random_array::<32>()?),
+            browser_hash: &token_hash(pre),
+            flow: m.stored_flow,
+            allow_new: true,
+        },
+    )
+    .await?;
+    if !created {
+        return Ok(None);
+    }
+    let valid = match me.lang {
+        Lang::En => "The code is valid for 10 minutes. If you did not ask for it, you can ignore this email.",
+        Lang::Id => "Kode berlaku 10 menit. Jika Anda tidak memintanya, abaikan email ini.",
+    };
+    let message = mail::plain_mail(&sender, m.to, m.subject, &[m.intro, valid], Some(&code));
+    state.mailer.send(message, Priority::Code).map_err(|_| AppError::database_unavailable())?;
+    Ok(Some(code_id))
+}
+
+/// The code entry page of an account step.
+fn code_page(
+    ctx: &Ctx,
+    me: &Me,
+    pre: &str,
+    action: &str,
+    code_id: Uuid,
+    error: Option<&str>,
+    status: StatusCode,
+) -> Response {
+    let lang = me.lang;
+    let mut page = Page::new(lang);
+    let title = page.t(T::CodeSentTitle);
+    page.h1(title);
+    page.error(error);
+    page.p(a(lang, A::EmailCodeSent));
+    let id = code_id.to_string();
+    page.form(action, &ctx.macs.csrf(pre), &[("code_id", &id)]);
+    page.input(
+        page.t(T::Code),
+        "code",
+        "text",
+        "",
+        "inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\"",
+    );
+    page.button(page.t(T::Verify), None, false);
+    page.end_form();
+    page.link("/account", page.t(T::StartOver));
+    html(status, page.render(title, &ctx.brand(None)))
+}
+
+/// Checks a code of this browser (counting the attempt) and uses it up;
+/// the flow it was stored with, or `None`.
+async fn take_code(ctx: &Ctx, me: &mut Me, pre: &str, form: &HashMap<String, String>) -> AppResult<Option<String>> {
+    let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
+    let code = form.get("code").map(|c| c.trim().to_owned()).unwrap_or_default();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let Some(row) = store::code_attempt(&mut me.conn, code_id, &token_hash(pre)).await? else { return Ok(None) };
+    let expected = data_encoding::HEXLOWER.encode(&ctx.macs.code_hash(code_id, &code));
+    if !bool::from(expected.as_bytes().ct_eq(row.code_hash.as_bytes())) {
+        return Ok(None);
+    }
+    if !store::consume_code(&mut me.conn, code_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(row.flow))
+}
+
+// ------------------------------------------------------------------ re-authentication
+
+/// `POST /account/reauth` (`password`): a recent sign-in again, with the
+/// failure limits of the sign-in page.
+pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let password = form.get("password").cloned().unwrap_or_default();
+    let lang = me.lang;
+    let bad = crate::enduser::pages::t(lang, T::BadCredentials);
+    if password.is_empty() || password.len() > crate::enduser::signin::PASSWORD_MAX * 4 {
+        return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
+    }
+    let email = me.session.user.email.clone();
+    let user_key = failure_key("password_user", email.as_bytes());
+    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
+    let check = match store::password_check(&mut me.conn, &email, &user_key, &address_key).await {
+        Ok(check) => check,
+        Err(err) => return failure_page(&ctx, lang, err.into()),
+    };
+    if check.address_failures >= ADDRESS_FAILURES {
+        let text = crate::enduser::pages::t(lang, T::TooMany);
+        return again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await;
+    }
+    if check.user_failures >= USER_FAILURES {
+        return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
+    }
+    let verified = match state.passwords.verify(password, check.hash).await {
+        Ok(v) => v,
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    if !verified.valid {
+        if let Err(err) = store::password_failed(&mut me.conn, &user_key, &address_key).await {
+            return failure_page(&ctx, lang, err.into());
+        }
+        return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
+    }
+    match reauthenticated(&mut me.conn, me.session.id, "pwd").await {
+        Ok(()) => see_other("/account", &[]),
+        Err(err) => failure_page(&ctx, lang, err),
+    }
+}
+
+/// `POST /account/reauth/code`: a code to the user's own address (users
+/// without a password).
+pub async fn reauth_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (_, pre, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let to = me.session.user.email.clone();
+    let stored = format!("reauth|{}", me.session.id);
+    let (subject, intro) = match me.lang {
+        Lang::En => {
+            (format!("Your confirmation code for {}", ctx.tenant.workspace_name), "Use this code to confirm it is you:")
+        }
+        Lang::Id => (
+            format!("Kode konfirmasi {} Anda", ctx.tenant.workspace_name),
+            "Gunakan kode ini untuk konfirmasi bahwa ini Anda:",
+        ),
+    };
+    match send_code(&state, &ctx, &mut me, &pre, CodeMail { to: &to, stored_flow: &stored, subject, intro }).await {
+        // Not sent (limits): the same page; the code just never arrives.
+        Ok(id) => {
+            code_page(&ctx, &me, &pre, "/account/reauth/verify", id.unwrap_or_else(Uuid::now_v7), None, StatusCode::OK)
+        }
+        Err(err) => failure_page(&ctx, me.lang, err),
+    }
+}
+
+/// `POST /account/reauth/verify` (`code_id`, `code`).
+pub async fn reauth_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, pre, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let expected = format!("reauth|{}", me.session.id);
+    match take_code(&ctx, &mut me, &pre, &form).await {
+        Ok(Some(flow)) if flow == expected => match reauthenticated(&mut me.conn, me.session.id, "otp").await {
+            Ok(()) => see_other("/account", &[]),
+            Err(err) => failure_page(&ctx, me.lang, err),
+        },
+        Ok(_) => {
+            let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
+            let text = crate::enduser::pages::t(me.lang, T::BadCode);
+            code_page(&ctx, &me, &pre, "/account/reauth/verify", code_id, Some(text), StatusCode::UNAUTHORIZED)
+        }
+        Err(err) => failure_page(&ctx, me.lang, err),
+    }
+}
+
+// ------------------------------------------------------------------ email
+
+/// `POST /account/email` (`email`, recent sign-in): a code to the new
+/// address. An address in use gets the same page and no mail.
+pub async fn email_start(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, pre, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
+        return answer;
+    }
+    let Some(new) = form.get("email").and_then(|e| web::email(e)) else {
+        let text = crate::enduser::pages::t(me.lang, T::InvalidEmail);
+        return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
+    };
+    if new == me.session.user.email {
+        let text = a(me.lang, A::EmailInUse);
+        return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
+    }
+    let taken: AppResult<Value> = me
+        .conn
+        .query_one(
+            "SELECT jsonb_build_object('taken', EXISTS (SELECT 1 FROM auth.users WHERE email = $1))",
+            params![new],
+        )
+        .await
+        .map_err(Into::into);
+    let taken = match taken {
+        Ok(v) => v["taken"].as_bool().unwrap_or(true),
+        Err(err) => return failure_page(&ctx, me.lang, err),
+    };
+    if taken {
+        // No enumeration: the same page, a code id that names nothing.
+        return code_page(&ctx, &me, &pre, "/account/email/verify", Uuid::now_v7(), None, StatusCode::OK);
+    }
+    let stored = format!("email|{}|{new}", me.session.user.id);
+    let (subject, intro) = match me.lang {
+        Lang::En => (
+            format!("Confirm your new email for {}", ctx.tenant.workspace_name),
+            "Use this code to confirm your new email address:",
+        ),
+        Lang::Id => (
+            format!("Konfirmasi email baru Anda untuk {}", ctx.tenant.workspace_name),
+            "Gunakan kode ini untuk mengonfirmasi alamat email baru Anda:",
+        ),
+    };
+    match send_code(&state, &ctx, &mut me, &pre, CodeMail { to: &new, stored_flow: &stored, subject, intro }).await {
+        Ok(id) => {
+            code_page(&ctx, &me, &pre, "/account/email/verify", id.unwrap_or_else(Uuid::now_v7), None, StatusCode::OK)
+        }
+        Err(err) => failure_page(&ctx, me.lang, err),
+    }
+}
+
+/// `POST /account/email/verify` (`code_id`, `code`): the change takes
+/// effect, `user.updated` goes out, the old address gets a notice.
+pub async fn email_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, pre, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let user_id = me.session.user.id;
+    let new = match take_code(&ctx, &mut me, &pre, &form).await {
+        Ok(Some(flow)) => match flow.strip_prefix(&format!("email|{user_id}|")) {
+            Some(new) => new.to_owned(),
+            None => String::new(),
+        },
+        Ok(None) => String::new(),
+        Err(err) => return failure_page(&ctx, me.lang, err),
+    };
+    if new.is_empty() {
+        let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
+        let text = crate::enduser::pages::t(me.lang, T::BadCode);
+        return code_page(&ctx, &me, &pre, "/account/email/verify", code_id, Some(text), StatusCode::UNAUTHORIZED);
+    }
+    let old = me.session.user.email.clone();
+    let announce = users::updated_events("c.user_id = $1");
+    let result = me
+        .conn
+        .run(&[
+            statement(
+                "UPDATE auth.users SET email = $2, email_verified = true, updated_at = now() WHERE id = $1",
+                params![user_id, new],
+            ),
+            statement(
+                "UPDATE auth.identities SET subject = $2 WHERE user_id = $1 AND provider IN ('email', 'password')",
+                params![user_id, new],
+            ),
+            statement(&announce, params![user_id]),
+        ])
+        .await;
+    match result {
+        Ok(_) => {}
+        Err(err) if err.unique_violation().is_some() => {
+            // Taken in the meantime.
+            let text = a(me.lang, A::EmailInUse);
+            return again(&state, &ctx, &mut me, text, StatusCode::CONFLICT).await;
+        }
+        Err(err) => return failure_page(&ctx, me.lang, err.into()),
+    }
+    relay::relay_soon(&state, ctx.tenant.workspace_id);
+    if let Some(sender) = mail::sender(&state, &ctx.tenant) {
+        let (subject, text) = match me.lang {
+            Lang::En => (
+                format!("Your email for {} was changed", ctx.tenant.workspace_name),
+                format!(
+                    "The email address of your account was changed to {new}. If you did not do this, contact the app's support."
+                ),
+            ),
+            Lang::Id => (
+                format!("Email Anda untuk {} telah diganti", ctx.tenant.workspace_name),
+                format!(
+                    "Alamat email akun Anda telah diganti menjadi {new}. Jika bukan Anda, hubungi dukungan aplikasi."
+                ),
+            ),
+        };
+        let notice = mail::plain_mail(&sender, &old, subject, &[&text], None);
+        if state.mailer.send(notice, Priority::Notice).is_err() {
+            tracing::warn!(workspace = %ctx.tenant.workspace_id, "email change notice not queued");
+        }
+    }
+    back("email")
+}
+
+// ------------------------------------------------------------------ password
+
+/// `POST /account/password` (`password`, recent sign-in): set or change;
+/// every other session ends.
+pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
+        return answer;
+    }
+    let password = form.get("password").cloned().unwrap_or_default();
+    let email = me.session.user.email.clone();
+    if !crate::enduser::signin::password_acceptable(&password, &email) {
+        let text = crate::enduser::pages::t(me.lang, T::WeakPassword);
+        return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
+    }
+    let hash = match state.passwords.hash(password).await {
+        Ok(hash) => hash,
+        Err(err) => return failure_page(&ctx, me.lang, err),
+    };
+    let user_id = me.session.user.id;
+    let result = me
+        .conn
+        .run(&[
+            statement(
+                "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
+                 ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, updated_at = now()",
+                params![user_id, hash],
+            ),
+            statement(
+                "INSERT INTO auth.identities (user_id, provider, subject) VALUES ($1, 'password', $2) ON CONFLICT DO NOTHING",
+                params![user_id, email],
+            ),
+            statement("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2", params![user_id, me.session.id]),
+        ])
+        .await;
+    match result {
+        Ok(_) => back("password"),
+        Err(err) => failure_page(&ctx, me.lang, err.into()),
+    }
+}
+
+// ------------------------------------------------------------------ sessions and consents
+
+/// `POST /account/sessions/revoke` (`session_id`, or `others`): the
+/// session ends with its refresh tokens.
+pub async fn revoke_session(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let user_id = me.session.user.id;
+    let current = me.session.id;
+    let result = match form.get("session_id").map(String::as_str) {
+        Some("others") => {
+            me.conn
+                .execute("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2", params![user_id, current])
+                .await
+        }
+        Some(raw) => match Uuid::try_parse(raw) {
+            Ok(id) if id != current => {
+                me.conn
+                    .execute("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id = $2", params![user_id, id])
+                    .await
+            }
+            _ => Ok(0),
+        },
+        None => Ok(0),
+    };
+    match result {
+        Ok(_) => back("sessions"),
+        Err(err) => failure_page(&ctx, me.lang, err.into()),
+    }
+}
+
+/// `POST /account/consents/withdraw` (`project_id`): the project's refresh
+/// tokens of the user end and it gets `user.disconnected` (auth.md
+/// "Consent").
+pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    let Some(project_id) = form.get("project_id").and_then(|p| Uuid::try_parse(p).ok()) else {
+        return back("projects");
+    };
+    let user_id = me.session.user.id;
+    let announce = users::events_sql("user.disconnected", "c.user_id = $1 AND c.project_id = $2", false);
+    let result = me
+        .conn
+        .run(&[
+            statement(&announce, params![user_id, project_id]),
+            statement(
+                "DELETE FROM auth_private.refresh_tokens WHERE user_id = $1 AND project_id = $2",
+                params![user_id, project_id],
+            ),
+            statement("DELETE FROM auth.consents WHERE user_id = $1 AND project_id = $2", params![user_id, project_id]),
+        ])
+        .await;
+    match result {
+        Ok(_) => {
+            relay::relay_soon(&state, ctx.tenant.workspace_id);
+            back("projects")
+        }
+        Err(err) => failure_page(&ctx, me.lang, err.into()),
+    }
+}
+
+// ------------------------------------------------------------------ export and delete
+
+/// `POST /account/export` (recent sign-in): the admin export's JSON, as a
+/// download.
+pub async fn export(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (_, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
+        return answer;
+    }
+    match users::export(&mut me.conn, me.session.user.id).await {
+        Ok(Some(doc)) => {
+            let mut response = (StatusCode::OK, serde_json::to_vec_pretty(&doc).unwrap_or_default()).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"account.json\""));
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Ok(None) => see_other("/signin", &[]),
+        Err(err) => failure_page(&ctx, me.lang, err.into()),
+    }
+}
+
+/// `POST /account/delete` (`confirm_email`, recent sign-in): the admin's
+/// erasure, audited as `user.deleted` by the user.
+pub async fn delete(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let (form, _, mut me) = match post(&state, &ctx, &body).await {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
+    if let Some(answer) = needs_recent(&state, &ctx, &mut me).await {
+        return answer;
+    }
+    let typed = form.get("confirm_email").map(|e| crate::validation::normalize_email(e)).unwrap_or_default();
+    if typed != me.session.user.email {
+        let text = a(me.lang, A::WrongEmail);
+        return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
+    }
+    let user_id = me.session.user.id;
+    let projects = match users::erase(&mut me.conn, user_id).await {
+        Ok(told) => told.unwrap_or(0),
+        Err(err) => return failure_page(&ctx, me.lang, err.into()),
+    };
+    relay::relay_soon(&state, ctx.tenant.workspace_id);
+    // The actor columns know accounts, tokens and the system: an end user
+    // is recorded as `system` named "end user", with `metadata.actor`.
+    let actor = crate::domain::Actor::from_columns("system", None, "end user".to_owned());
+    let name = user_id.to_string();
+    let event = crate::repo::audit::NewEvent {
+        workspace_id: Some(ctx.tenant.workspace_id),
+        actor: &actor,
+        action: "user.deleted",
+        resource: Some(crate::repo::audit::Resource::new("end_user", user_id, &name)),
+        project_id: None,
+        ip: None,
+        metadata: json!({ "actor": "user", "projects_told": projects }),
+        reason: None,
+    };
+    if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
+        tracing::error!(error = %err, "audit of a self-deletion failed");
+    }
+    let lang = me.lang;
+    let mut page = Page::new(lang);
+    let title = a(lang, A::DeleteTitle);
+    page.h1(title).p(a(lang, A::Deleted));
+    web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(None))), &[flow::clear_sso_cookie()])
+}

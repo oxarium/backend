@@ -187,6 +187,35 @@ impl Site {
         Some((code.to_owned(), token.to_owned()))
     }
 
+    /// The 6-digit code of the last captured mail to `to` (no link needed).
+    fn code_to(&self, to: &str) -> Option<String> {
+        let mail = self.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == to)?;
+        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()))?;
+        Some(code.to_owned())
+    }
+
+    /// Signs in with the password in a new browser (an extra session).
+    async fn password_session(&self, addr: &str, email: &str, password: &str) -> Browser {
+        let mut b = Browser::new(addr);
+        let page = self.start(&mut b).await;
+        let r = self
+            .post_form(
+                Some(&mut b),
+                "/signin/password",
+                &[
+                    ("csrf", &page.field("csrf")),
+                    ("flow", &page.field("flow")),
+                    ("email", email),
+                    ("password", password),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        assert!(b.sso().is_some());
+        b
+    }
+
     fn mails(&self) -> usize {
         self.stack.app.state.mailer.captured().len()
     }
@@ -297,7 +326,10 @@ impl Site {
         let r = self
             .stack
             .app
-            .post_empty(&format!("/v1/environments/{}/auth/secret-key/rotate", self.environment), &self.stack.owner.auth)
+            .post_empty(
+                &format!("/v1/environments/{}/auth/secret-key/rotate", self.environment),
+                &self.stack.owner.auth,
+            )
             .await;
         r.assert(StatusCode::OK, "");
         r.body["secret_key"].as_str().unwrap().to_owned()
@@ -1067,19 +1099,23 @@ async fn runtime_api_serves_me_and_the_server_api() {
     assert_eq!(me.headers["cache-control"], "no-store");
 
     // The user writes what is writable by users, and nothing else.
-    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
+    let r =
+        site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.json()["attributes"], json!({ "theme": "dark" }));
-    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "plan": "pro" } }))).await;
+    let r =
+        site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "plan": "pro" } }))).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
     assert_eq!(r.json()["errors"][0]["field"], "plan");
-    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "blue" } }))).await;
+    let r =
+        site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "blue" } }))).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
     assert_eq!(r.json()["errors"][0]["field"], "theme");
     let events = site.events().await;
     assert_eq!(events.iter().filter(|t| *t == "user.updated").count(), 1, "{events:?}");
     // Writing the same value again changes nothing and announces nothing.
-    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
+    let r =
+        site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(site.events().await.iter().filter(|t| *t == "user.updated").count(), 1);
     // A bad or missing token: 401 as a problem document.
@@ -1102,14 +1138,21 @@ async fn runtime_api_serves_me_and_the_server_api() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.json()["attributes"], json!({ "theme": "dark", "plan": "pro", "score": 7 }));
-    for bad in [json!({ "plan": "PRO" }), json!({ "score": -1 }), json!({ "nope": 1 }), json!({ "plan": "x".repeat(11) })] {
+    for bad in
+        [json!({ "plan": "PRO" }), json!({ "score": -1 }), json!({ "nope": 1 }), json!({ "plan": "x".repeat(11) })]
+    {
         let r = site
             .api(Method::PATCH, &format!("/v1/users/{id}/attributes"), &key, Some(json!({ "attributes": bad })))
             .await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", r.text);
     }
     let r = site
-        .api(Method::PATCH, &format!("/v1/users/{id}/attributes"), &key, Some(json!({ "attributes": { "plan": null } })))
+        .api(
+            Method::PATCH,
+            &format!("/v1/users/{id}/attributes"),
+            &key,
+            Some(json!({ "attributes": { "plan": null } })),
+        )
         .await;
     assert_eq!(r.json()["attributes"], json!({ "theme": "dark", "score": 7 }), "cleared");
 
@@ -1128,13 +1171,24 @@ async fn runtime_api_serves_me_and_the_server_api() {
     let r = site.api(Method::GET, "/v1/users?email=IRA@example.test", &key, None).await.json();
     assert_eq!(r["data"].as_array().unwrap().len(), 1);
     let r = site.api(Method::GET, "/v1/users?attribute=score&value=7", &key, None).await.json();
-    assert_eq!(r["data"].as_array().unwrap().iter().map(|u| u["email"].clone()).collect::<Vec<_>>(), [json!("ira@example.test")]);
-    assert_eq!(site.api(Method::GET, "/v1/users?attribute=score", &key, None).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r["data"].as_array().unwrap().iter().map(|u| u["email"].clone()).collect::<Vec<_>>(),
+        [json!("ira@example.test")]
+    );
+    assert_eq!(
+        site.api(Method::GET, "/v1/users?attribute=score", &key, None).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(site.api(Method::GET, "/v1/users?limit=101", &key, None).await.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(site.api(Method::GET, "/v1/users?email=kiki@example.test", &key, None).await.json()["data"], json!([]));
     assert_eq!(site.api(Method::GET, &format!("/v1/users/{stranger}"), &key, None).await.status, StatusCode::NOT_FOUND);
     let r = site
-        .api(Method::PATCH, &format!("/v1/users/{stranger}/attributes"), &key, Some(json!({ "attributes": { "plan": "x" } })))
+        .api(
+            Method::PATCH,
+            &format!("/v1/users/{stranger}/attributes"),
+            &key,
+            Some(json!({ "attributes": { "plan": "x" } })),
+        )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
 
@@ -1142,7 +1196,8 @@ async fn runtime_api_serves_me_and_the_server_api() {
     let sid = site.claims(&access).await["sid"].as_str().unwrap().to_owned();
     let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": sid }))).await;
     assert_eq!(r.json(), json!({ "active": true, "user_id": id }), "{}", r.text);
-    let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": uuid::Uuid::now_v7() }))).await;
+    let r =
+        site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": uuid::Uuid::now_v7() }))).await;
     assert_eq!(r.json(), json!({ "active": false, "user_id": null }));
 
     // A wrong key is 401; a key of another workspace's project is no key here.
@@ -1154,7 +1209,9 @@ async fn runtime_api_serves_me_and_the_server_api() {
     let mut admin = site.stack.admin().await;
     sqlx::query("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
     assert_eq!(site.api(Method::GET, "/v1/me", &access, None).await.status, StatusCode::UNAUTHORIZED);
-    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "light" } }))).await;
+    let r = site
+        .api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "light" } })))
+        .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": sid }))).await;
     assert_eq!(r.json()["active"], false);
@@ -1196,7 +1253,9 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     assert_eq!(r.body["data"].as_array().unwrap().len(), 1, "{}", r.text);
     let r = app.get(&format!("/v1/workspaces/{ws}/users?search=%25"), owner).await;
     assert_eq!(r.body["data"], json!([]), "LIKE characters are literal");
-    app.get(&format!("/v1/workspaces/{ws}/users?status=gone"), owner).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.get(&format!("/v1/workspaces/{ws}/users?status=gone"), owner)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
     // Admin attribute write, then the detail.
     let r = app
@@ -1217,14 +1276,19 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     assert_eq!(r.body["sessions"], 1);
     let r = app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}?project_id={}", site.project), owner).await;
     assert_eq!(r.body["attributes"], json!({ "plan": "pro", "score": 3 }));
-    app.get(&format!("/v1/workspaces/{ws}/users/{}", uuid::Uuid::now_v7()), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.get(&format!("/v1/workspaces/{ws}/users/{}", uuid::Uuid::now_v7()), owner)
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
 
     // Ban: sessions and refresh tokens end at once, the project is told.
     let r = app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/ban"), owner, json!({ "reason": "spam" })).await;
     r.assert(StatusCode::OK, "");
     assert_eq!((&r.body["status"], &r.body["banned_reason"]), (&json!("banned"), &json!("spam")));
     assert_eq!(site.refresh(lia["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
-    assert_eq!(site.api(Method::GET, "/v1/me", lia["access_token"].as_str().unwrap(), None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        site.api(Method::GET, "/v1/me", lia["access_token"].as_str().unwrap(), None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     let r = app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/unban"), owner, json!({})).await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["status"], "active");
@@ -1249,11 +1313,19 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/ban"), &writer, json!({ "reason": "x" }))
         .await
         .assert(StatusCode::FORBIDDEN, "forbidden");
-    app.post_empty(&format!("/v1/workspaces/{ws}/users/{lia_id}/sessions/revoke"), &writer).await.assert(StatusCode::NO_CONTENT, "");
-    app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}/export"), &writer).await.assert(StatusCode::FORBIDDEN, "forbidden");
-    app.delete_json(&format!("/v1/workspaces/{ws}/users/{lia_id}"), &writer, json!({ "confirm_email": "lia@example.test" }))
+    app.post_empty(&format!("/v1/workspaces/{ws}/users/{lia_id}/sessions/revoke"), &writer)
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}/export"), &writer)
         .await
         .assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete_json(
+        &format!("/v1/workspaces/{ws}/users/{lia_id}"),
+        &writer,
+        json!({ "confirm_email": "lia@example.test" }),
+    )
+    .await
+    .assert(StatusCode::FORBIDDEN, "forbidden");
     assert_eq!(site.sessions().await, 1, "only made's session is left");
 
     // Export, then erase with the email typed back.
@@ -1262,12 +1334,20 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     assert_eq!(r.body["user"]["email"], "lia@example.test");
     assert_eq!(r.body["consents"].as_array().unwrap().len(), 1);
     assert!(!r.text.contains("argon2"), "no hash in an export");
-    app.delete_json(&format!("/v1/workspaces/{ws}/users/{lia_id}"), owner, json!({ "confirm_email": "made@example.test" }))
-        .await
-        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
-    app.delete_json(&format!("/v1/workspaces/{ws}/users/{lia_id}"), owner, json!({ "confirm_email": "LIA@example.test" }))
-        .await
-        .assert(StatusCode::NO_CONTENT, "");
+    app.delete_json(
+        &format!("/v1/workspaces/{ws}/users/{lia_id}"),
+        owner,
+        json!({ "confirm_email": "made@example.test" }),
+    )
+    .await
+    .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.delete_json(
+        &format!("/v1/workspaces/{ws}/users/{lia_id}"),
+        owner,
+        json!({ "confirm_email": "LIA@example.test" }),
+    )
+    .await
+    .assert(StatusCode::NO_CONTENT, "");
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users WHERE email = 'lia@example.test'").await, 0);
     let events = site.events().await;
     assert_eq!(events.iter().filter(|e| *e == "user.deleted").count(), 1, "{events:?}");
@@ -1286,9 +1366,149 @@ async fn admins_list_ban_revoke_export_and_erase_users() {
     let actions: Vec<&str> = audit.iter().map(|(a, _)| a.as_str()).collect();
     assert_eq!(
         actions,
-        ["user.attributes_updated", "user.banned", "user.unbanned", "user.sessions_revoked", "user.exported", "user.deleted"]
+        [
+            "user.attributes_updated",
+            "user.banned",
+            "user.unbanned",
+            "user.sessions_revoked",
+            "user.exported",
+            "user.deleted"
+        ]
     );
     assert!(audit.iter().all(|(_, m)| !m.contains("@example.test")), "no email in the audit log");
     let _ = loner;
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn the_account_page_changes_email_password_sessions_and_deletes() {
+    let site = Site::open().await;
+    let ws = site.stack.owner.workspace_id;
+    let (mut b, tokens) = site.signed_up("198.51.100.60:5000", "lia@example.test").await;
+    site.signed_up("198.51.100.61:5000", "made@example.test").await;
+
+    // Without a session: to the sign-in page.
+    let r = site.get(&mut Browser::new("198.51.100.62:5000"), "/account").await;
+    assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, "/signin".to_owned()));
+    let page = site.get(&mut b, "/account").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.text.contains("lia@example.test") && page.text.contains("this browser"), "{}", page.text);
+    assert!(page.text.contains("ReIntrview"), "the connected project");
+    let csrf = page.field("csrf");
+
+    // Every form needs the CSRF token.
+    let r = site.post_form(Some(&mut b), "/account/profile", &[("name", "Lia")], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = site.post_form(Some(&mut b), "/account/profile", &[("csrf", &csrf), ("name", "Lia")], None).await;
+    assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, "/account?done=profile".to_owned()));
+    let r = site
+        .post_form(Some(&mut b), "/account/profile", &[("csrf", &csrf), ("picture_url", "javascript:alert(1)")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Email change: a code to the new address; a taken address looks the
+    // same and gets nothing.
+    let mails = site.mails();
+    let r =
+        site.post_form(Some(&mut b), "/account/email", &[("csrf", &csrf), ("email", "made@example.test")], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.mails(), mails, "no mail for an address in use");
+    let taken_page = r.text.replace(&r.field("code_id"), "");
+    let r = site
+        .post_form(Some(&mut b), "/account/email", &[("csrf", &csrf), ("email", "Lia.New@example.test")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.text.replace(&r.field("code_id"), ""), taken_page, "the same page either way");
+    let code = site.code_to("lia.new@example.test").expect("a code to the new address");
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/account/email/verify",
+            &[("csrf", &csrf), ("code_id", &r.field("code_id")), ("code", &code)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let notice = site.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == "lia@example.test").unwrap();
+    assert!(notice.subject.contains("changed") && notice.text.contains("lia.new@example.test"), "{}", notice.text);
+    let me = site.api(Method::GET, "/v1/me", tokens["access_token"].as_str().unwrap(), None).await;
+    assert_eq!((&me.json()["email"], &me.json()["name"]), (&json!("lia.new@example.test"), &json!("Lia")));
+
+    // A new password ends every other session.
+    site.password_session("198.51.100.63:5000", "lia.new@example.test", PASSWORD).await;
+    assert_eq!(site.sessions().await, 3);
+    let r = site.post_form(Some(&mut b), "/account/password", &[("csrf", &csrf), ("password", "short")], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let new_password = "another long passphrase";
+    let r =
+        site.post_form(Some(&mut b), "/account/password", &[("csrf", &csrf), ("password", new_password)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(site.sessions().await, 2, "made's and this browser's");
+
+    // Sessions: one, then all the others.
+    site.password_session("198.51.100.64:5000", "lia.new@example.test", new_password).await;
+    site.password_session("198.51.100.65:5000", "lia.new@example.test", new_password).await;
+    let page = site.get(&mut b, "/account").await;
+    let one = page.field("session_id");
+    let r =
+        site.post_form(Some(&mut b), "/account/sessions/revoke", &[("csrf", &csrf), ("session_id", &one)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(site.sessions().await, 3);
+    let r = site
+        .post_form(Some(&mut b), "/account/sessions/revoke", &[("csrf", &csrf), ("session_id", "others")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(site.sessions().await, 2);
+    assert!(b.sso().is_some() && site.get(&mut b, "/account").await.status == StatusCode::OK);
+
+    // An old sign-in must be confirmed again before export or delete.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.sessions SET auth_time = now() - interval '11 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let page = site.get(&mut b, "/account").await;
+    assert!(page.text.contains("action=\"/account/reauth\""), "{}", page.text);
+    assert!(!page.text.contains("action=\"/account/delete\""));
+    let r = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = site.post_form(Some(&mut b), "/account/reauth", &[("csrf", &csrf), ("password", PASSWORD)], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "the old password");
+    let r = site.post_form(Some(&mut b), "/account/reauth", &[("csrf", &csrf), ("password", new_password)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let r = site.post_form(Some(&mut b), "/account/export", &[("csrf", &csrf)], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.headers["content-disposition"].to_str().unwrap().starts_with("attachment"));
+    assert_eq!(r.json()["user"]["email"], "lia.new@example.test");
+
+    // Withdrawing consent ends the project's tokens and tells it.
+    let id = site.project.to_string();
+    let r =
+        site.post_form(Some(&mut b), "/account/consents/withdraw", &[("csrf", &csrf), ("project_id", &id)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(site.refresh(tokens["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+    assert!(site.events().await.iter().any(|e| e == "user.disconnected"));
+    assert!(!site.get(&mut b, "/account").await.text.contains("ReIntrview"));
+
+    // Delete: the email typed back.
+    let r = site
+        .post_form(Some(&mut b), "/account/delete", &[("csrf", &csrf), ("confirm_email", "made@example.test")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = site
+        .post_form(Some(&mut b), "/account/delete", &[("csrf", &csrf), ("confirm_email", "LIA.NEW@example.test")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(b.sso().is_none(), "the cookie is cleared");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users").await, 1);
+    let (actor, name, meta): (String, String, String) = sqlx::query_as(
+        "SELECT actor_type, actor_name, metadata::text FROM audit_events WHERE workspace_id = $1 AND action = 'user.deleted'",
+    )
+    .bind(ws)
+    .fetch_one(&site.stack.app.db)
+    .await
+    .unwrap();
+    assert_eq!((actor.as_str(), name.as_str()), ("system", "end user"));
+    assert!(meta.contains("\"actor\": \"user\"") && !meta.contains("@"), "{meta}");
     site.stack.teardown().await;
 }

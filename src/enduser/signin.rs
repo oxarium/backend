@@ -420,7 +420,7 @@ fn render_code(ctx: &Ctx, c: &Context, pre: &str, code_id: Uuid, error: Option<T
 }
 
 /// A random 6-digit code (uniform: rejection sampling).
-fn six_digits() -> AppResult<String> {
+pub(crate) fn six_digits() -> AppResult<String> {
     loop {
         let n = u32::from_be_bytes(random_array::<4>()?);
         if n < 4_294_000_000 {

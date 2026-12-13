@@ -5,8 +5,8 @@
 //!
 //! Serves discovery and the public keys, the OIDC endpoints
 //! ([`super::authorize`], [`super::token`]), the hosted pages
-//! ([`super::signin`]) and their stylesheet, billing's server API and pages,
-//! and the analytics event endpoint.
+//! ([`super::signin`], [`super::account`]) and their stylesheet, billing's
+//! server API and pages, and the analytics event endpoint.
 
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ pub const CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const JWKS_CACHE: &str = "public, max-age=600";
 
 pub fn router(state: AppState) -> Router {
-    use crate::enduser::{authorize, signin, token};
+    use crate::enduser::{account, authorize, signin, token};
     let form_limit = axum::extract::DefaultBodyLimit::max(crate::enduser::web::FORM_MAX);
     // Called by apps (browser-only public clients included): no cookies, so
     // any origin may call them.
@@ -50,6 +50,18 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/code", post(signin::code))
         .route("/signin/link", get(signin::link_page).post(signin::link))
         .route("/signin/password/set", post(signin::set_password))
+        .route("/account", get(account::account_page))
+        .route("/account/profile", post(account::profile))
+        .route("/account/email", post(account::email_start))
+        .route("/account/email/verify", post(account::email_verify))
+        .route("/account/password", post(account::password))
+        .route("/account/reauth", post(account::reauth))
+        .route("/account/reauth/code", post(account::reauth_code))
+        .route("/account/reauth/verify", post(account::reauth_verify))
+        .route("/account/sessions/revoke", post(account::revoke_session))
+        .route("/account/consents/withdraw", post(account::withdraw))
+        .route("/account/export", post(account::export))
+        .route("/account/delete", post(account::delete))
         .route("/assets/signin.css", get(stylesheet))
         .route("/assets/accent/{file}", get(accent));
     Router::new()
