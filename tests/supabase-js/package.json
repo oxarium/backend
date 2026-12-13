@@ -1,0 +1,9 @@
+{
+  "name": "oxarium-supabase-js-compat-test",
+  "private": true,
+  "type": "module",
+  "description": "Drives the sign-in host's /auth/v1 adapter with the real supabase-js client (tests/supabase_js.rs).",
+  "dependencies": {
+    "@supabase/supabase-js": "2.120.0"
+  }
+}

@@ -8,3 +8,6 @@
 # Test and load-test output
 /loadtest-results
 *.profraw
+
+# The supabase-js compatibility test installs its client here (npm ci).
+/tests/supabase-js/node_modules
