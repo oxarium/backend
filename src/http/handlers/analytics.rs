@@ -18,7 +18,8 @@ pub async fn get(
     Path(project_id): Path<String>,
     Query(query): Query<AnalyticsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::get(&state, &caller, path_id(&project_id)?, query).await?))
+    let body = service::get(&state, &caller, path_id(&project_id)?, query).await?;
+    Ok(([(http::header::CONTENT_TYPE, "application/json")], body))
 }
 
 pub async fn erase(

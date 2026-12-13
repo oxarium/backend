@@ -39,6 +39,14 @@ pub enum Range {
 }
 
 impl Range {
+    /// The range's part of the answer cache's key.
+    fn index(self) -> u8 {
+        match self {
+            Range::Day => 0,
+            Range::Days(days) => u8::try_from(days).unwrap_or(u8::MAX),
+        }
+    }
+
     fn parse(raw: Option<&str>) -> AppResult<(Self, &'static str)> {
         match raw.unwrap_or("7d") {
             "24h" => Ok((Range::Day, "24h")),
@@ -166,25 +174,58 @@ fn rows_of(rows: &mut Vec<BreakdownRow>, dimension: Dimension) -> Vec<Row> {
     out
 }
 
-/// `GET /v1/projects/{id}/analytics`: three index-range queries on one
-/// connection (series, totals with the previous range, the top keys).
-pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid, query: AnalyticsQuery) -> AppResult<Analytics> {
+/// `GET /v1/projects/{id}/analytics` as JSON. An answer is three
+/// index-range queries on one connection (series, totals with the previous
+/// range, the top keys); it is kept for 15 seconds per environment and
+/// range, or until the project counts its next batch, and at most two are
+/// computed at a time, so a busy dashboard costs the database one query set
+/// per environment and range, whatever the number of viewers.
+pub async fn get(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    query: AnalyticsQuery,
+) -> AppResult<axum::body::Bytes> {
     ensure_enabled(state)?;
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::AnalyticsRead, project.id)?;
     let (range, range_name) = Range::parse(query.range.as_deref())?;
-    let mut conn = state.db.acquire().await?;
     let environment_id = match query.environment_id.as_deref() {
         Some(raw) => {
             let id = Uuid::try_parse(raw).map_err(|_| AppError::field("environment_id", "invalid_format"))?;
-            let environment = repo::environments::get_ref(&mut *conn, id).await?;
+            let environment = repo::environments::get_ref(&state.db, id).await?;
             environment.filter(|e| e.project_id == project.id).ok_or_else(AppError::not_found)?.id
         }
         None => {
-            repo::analytics::production_environment(&mut *conn, project.id).await?.ok_or_else(AppError::not_found)?
+            repo::analytics::production_environment(&state.db, project.id).await?.ok_or_else(AppError::not_found)?
         }
     };
-    let settings = repo::analytics::settings(&mut *conn, project.id).await?;
+    let cache = &state.analytics.answers;
+    let key = (environment_id, range.index());
+    if let Some((_, body)) = cache.get(&key) {
+        return Ok(body);
+    }
+    let _permit = state.analytics.queries.acquire().await.map_err(AppError::internal)?;
+    // Whoever held the permit may have computed this very answer.
+    if let Some((_, body)) = cache.get(&key) {
+        return Ok(body);
+    }
+    let epoch = cache.epoch();
+    let answer = compute(state, project.id, environment_id, range, range_name).await?;
+    let body = axum::body::Bytes::from(serde_json::to_vec(&answer).map_err(AppError::internal)?);
+    cache.insert_if_epoch(epoch, key, (project.id, body.clone()));
+    Ok(body)
+}
+
+async fn compute(
+    state: &AppState,
+    project_id: Uuid,
+    environment_id: Uuid,
+    range: Range,
+    range_name: &'static str,
+) -> AppResult<Analytics> {
+    let mut conn = state.db.acquire().await?;
+    let settings = repo::analytics::settings(&mut *conn, project_id).await?;
     let zone = settings.time_zone.as_str();
     let (series, (totals, previous), estimated, mut rows) = match range {
         Range::Day => (
@@ -206,7 +247,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid, query: Ana
     };
     drop(conn);
     Ok(Analytics {
-        project_id: project.id,
+        project_id,
         environment_id,
         range: range_name,
         currency: None,

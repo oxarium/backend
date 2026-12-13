@@ -42,6 +42,8 @@ const UNIX_EPOCH_JULIAN_DAY: i64 = 2_440_588;
 pub struct Applied {
     /// Projects that counted their first event with this batch.
     pub first_events: Vec<Uuid>,
+    /// Every project of the batch.
+    pub projects: Vec<Uuid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +128,7 @@ pub async fn apply<'a>(db: &PgPool, caps: &Caps, chunks: &'a [Chunk]) -> Result<
     let mut visitor_of: HashMap<(u32, u64), usize> = HashMap::new();
     let mut names: HashMap<Uuid, HashSet<&'a str>> = HashMap::new();
     let mut first_events: HashSet<Uuid> = HashSet::new();
+    let mut projects: HashSet<Uuid> = HashSet::new();
 
     for chunk in chunks {
         for event in &chunk.events {
@@ -145,6 +148,7 @@ pub async fn apply<'a>(db: &PgPool, caps: &Caps, chunks: &'a [Chunk]) -> Result<
             });
             let hour = local.div_euclid(3_600) * 3_600 - target.offset_s;
             places.push(Place { bucket, hour });
+            projects.insert(target.project_id);
             if !target.receiving {
                 first_events.insert(target.project_id);
             }
@@ -185,7 +189,7 @@ pub async fn apply<'a>(db: &PgPool, caps: &Caps, chunks: &'a [Chunk]) -> Result<
         }
     }
     if places.is_empty() {
-        return Ok(Applied { first_events: Vec::new() });
+        return Ok(Applied { first_events: Vec::new(), projects: Vec::new() });
     }
 
     let mut tx = db.begin().await?;
@@ -447,5 +451,5 @@ pub async fn apply<'a>(db: &PgPool, caps: &Caps, chunks: &'a [Chunk]) -> Result<
         repo::analytics::mark_receiving(&mut *tx, &first_events).await?;
     }
     tx.commit().await?;
-    Ok(Applied { first_events })
+    Ok(Applied { first_events, projects: projects.into_iter().collect() })
 }

@@ -57,6 +57,12 @@ const ATTEMPTS: u32 = 3;
 /// Settings reach the ingest path of other replicas within this time.
 const TARGET_TTL: Duration = Duration::from_secs(30);
 const TARGET_CAPACITY: usize = 20_000;
+/// An answer of the analytics API is reused this long, unless the project
+/// counted a batch in between (then it is computed again at once).
+const ANSWER_TTL: Duration = Duration::from_secs(15);
+const ANSWER_CAPACITY: usize = 2_000;
+/// Analytics answers computed at the same time (each holds one connection).
+const QUERY_CONCURRENCY: usize = 2;
 /// The writer looks at the queue at least this often.
 const IDLE_WAKE: Duration = Duration::from_secs(1);
 /// Retention runs every tenth maintenance pass (10 minutes).
@@ -108,6 +114,11 @@ pub struct Analytics {
     targets: TtlCache<Uuid, Option<Arc<Target>>>,
     /// SHA-256 of a secret key -> (workspace, environment) it belongs to.
     keys: TtlCache<[u8; 32], Option<(Uuid, Uuid)>>,
+    /// Serialized answers of `GET .../analytics` by (environment, range),
+    /// each with its project; dropped when a batch of the project is counted.
+    pub answers: TtlCache<(Uuid, u8), (Uuid, axum::body::Bytes)>,
+    /// Answers being computed at once: the reads' own connection limit.
+    pub queries: tokio::sync::Semaphore,
     pub caps: Caps,
     pub stats: Stats,
     pub salt: salt::Salts,
@@ -132,6 +143,8 @@ impl Analytics {
             passes: AtomicU64::new(0),
             targets: TtlCache::new(TARGET_TTL, TARGET_CAPACITY),
             keys: TtlCache::new(TARGET_TTL, TARGET_CAPACITY),
+            answers: TtlCache::new(ANSWER_TTL, ANSWER_CAPACITY),
+            queries: tokio::sync::Semaphore::new(QUERY_CONCURRENCY),
             caps,
             stats: Stats::default(),
             salt: salt::Salts::default(),
@@ -185,9 +198,18 @@ impl Analytics {
         batch
     }
 
-    /// Drops this replica's cached settings of a project (they changed).
+    /// Drops this replica's cached settings and answers of a project (they
+    /// changed).
     pub fn forget_project(&self, project_id: Uuid) {
         self.targets.remove_where(|t| t.as_ref().is_some_and(|t| t.project_id == project_id));
+        self.forget_answers(&[project_id]);
+    }
+
+    /// Drops the cached answers of projects (new counts, or erased ones).
+    pub fn forget_answers(&self, project_ids: &[Uuid]) {
+        if !self.answers.is_empty() {
+            self.answers.remove_where(|(project_id, _)| project_ids.contains(project_id));
+        }
     }
 
     /// Waits until the queue is empty and the writer is idle (tests, and
@@ -259,6 +281,7 @@ async fn write(state: &AppState, batch: &[Chunk]) {
         match count::apply(&state.db, &analytics.caps, batch).await {
             Ok(applied) => {
                 analytics.stats.counted.fetch_add(events as u64, Ordering::Relaxed);
+                analytics.forget_answers(&applied.projects);
                 // Their settings row now says `receiving`.
                 for project_id in applied.first_events {
                     analytics.forget_project(project_id);
@@ -319,6 +342,7 @@ pub async fn shutdown(state: &AppState, mut worker: JoinHandle<()>) {
 pub async fn maintenance(state: &AppState) {
     state.analytics.targets.purge_expired();
     state.analytics.keys.purge_expired();
+    state.analytics.answers.purge_expired();
     salt::rotate(state).await;
     if !state.analytics.passes.fetch_add(1, Ordering::Relaxed).is_multiple_of(PURGE_EVERY) {
         return;
