@@ -2,6 +2,10 @@
 //! schema browser: startup, SCRAM-SHA-256, and the extended query protocol
 //! with text-format results.
 //!
+//! It also streams `COPY` for imports (migration.md): one message at a time
+//! in, a 64 KiB buffer out, so a table of any size passes through bounded
+//! memory.
+//!
 //! Why not a full client library: the console must return every value in
 //! its text form (JSON value rules in database.md), run exactly one statement
 //! (the extended protocol's Parse refuses several), and bound rows and bytes
@@ -116,9 +120,23 @@ pub enum TxStatus {
     Failed,
 }
 
+/// One step of reading a `COPY … TO STDOUT`.
+#[derive(Debug)]
+pub enum CopyOut {
+    /// One `CopyData` payload (a row in text format).
+    Data(Vec<u8>),
+    /// The copy ended: rows the server reported.
+    Done(u64),
+}
+
+/// `CopyData` bytes buffered before they are written to the stream.
+const COPY_BUFFER: usize = 64 * 1024;
+
 pub struct PgConn<S> {
     stream: S,
     buf: Vec<u8>,
+    /// Pending `CopyData` of a `COPY … FROM STDIN`.
+    out: Vec<u8>,
     pub parameters: HashMap<String, String>,
     /// As of the last ReadyForQuery a [`PgConn::pipeline`] read.
     pub tx_status: TxStatus,
@@ -168,6 +186,12 @@ fn read_cstr(b: &[u8], at: usize) -> Option<(&[u8], usize)> {
     Some((&b[at..end], end + 1))
 }
 
+/// Rows of a CommandComplete tag such as `COPY 42`.
+fn command_rows(body: &[u8]) -> u64 {
+    let (tag, _) = read_cstr(body, 0).unwrap_or((b"", 0));
+    std::str::from_utf8(tag).ok().and_then(|t| t.rsplit(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 fn protocol(what: impl Into<String>) -> PgError {
     PgError::Protocol(what.into())
 }
@@ -209,7 +233,13 @@ fn parse_data_row(body: &[u8]) -> Result<(Vec<Option<String>>, usize), PgError> 
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     pub fn new(stream: S) -> Self {
-        Self { stream, buf: Vec::with_capacity(8192), parameters: HashMap::new(), tx_status: TxStatus::Idle }
+        Self {
+            stream,
+            buf: Vec::with_capacity(8192),
+            out: Vec::new(),
+            parameters: HashMap::new(),
+            tx_status: TxStatus::Idle,
+        }
     }
 
     pub fn into_inner(self) -> S {
@@ -510,6 +540,186 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         exec.extend_from_slice(&0u32.to_be_bytes());
         put_message(out, b'E', &exec);
         Ok(())
+    }
+
+    fn set_tx_status(&mut self, body: &[u8]) {
+        self.tx_status = match body.first() {
+            Some(b'I') => TxStatus::Idle,
+            Some(b'T') => TxStatus::InTransaction,
+            _ => TxStatus::Failed,
+        };
+    }
+
+    async fn send_query(&mut self, sql: &str) -> Result<(), PgError> {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        put_cstr(&mut body, sql);
+        let mut out = Vec::with_capacity(body.len() + 5);
+        put_message(&mut out, b'Q', &body);
+        self.send(&out).await
+    }
+
+    /// Runs `sql` with the simple query protocol and discards any rows.
+    /// The server runs every statement in the string, so `sql` must be text
+    /// the caller built itself (transaction control, `SET`, savepoints, a
+    /// `COPY` with quoted identifiers), never text from elsewhere.
+    pub async fn simple(&mut self, sql: &str) -> Result<(), PgError> {
+        self.send_query(sql).await?;
+        let mut error: Option<ServerError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'C' | b'I' | b'T' | b'D' => {}
+                b'E' => {
+                    if error.is_none() {
+                        error = Some(parse_error(&msg.body));
+                    }
+                }
+                b'Z' => {
+                    self.set_tx_status(&msg.body);
+                    break;
+                }
+                other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
+            }
+        }
+        match error {
+            Some(err) => Err(PgError::Server(Box::new(err))),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits for `want` (CopyOutResponse `H` or CopyInResponse `G`) after a
+    /// COPY query; an error ends at ReadyForQuery and is returned.
+    async fn copy_response(&mut self, want: u8) -> Result<(), PgError> {
+        let mut error: Option<ServerError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                tag if tag == want && error.is_none() => return Ok(()),
+                b'E' => {
+                    if error.is_none() {
+                        error = Some(parse_error(&msg.body));
+                    }
+                }
+                b'Z' => {
+                    self.set_tx_status(&msg.body);
+                    return Err(match error {
+                        Some(err) => PgError::Server(Box::new(err)),
+                        None => protocol("the statement did not start a COPY"),
+                    });
+                }
+                b'C' | b'I' => {}
+                other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
+            }
+        }
+    }
+
+    /// Starts `COPY … TO STDOUT` (`sql` built by the caller, see [`Self::simple`]);
+    /// read it with [`Self::copy_out_next`] to the end.
+    pub async fn copy_out_start(&mut self, sql: &str) -> Result<(), PgError> {
+        self.send_query(sql).await?;
+        self.copy_response(b'H').await
+    }
+
+    /// The next row of a started `COPY … TO STDOUT`, or its end.
+    pub async fn copy_out_next(&mut self) -> Result<CopyOut, PgError> {
+        let mut rows = 0u64;
+        let mut error: Option<ServerError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'd' if error.is_none() => return Ok(CopyOut::Data(msg.body)),
+                b'd' | b'c' => {}
+                b'C' => rows = command_rows(&msg.body),
+                b'E' => {
+                    if error.is_none() {
+                        error = Some(parse_error(&msg.body));
+                    }
+                }
+                b'Z' => {
+                    self.set_tx_status(&msg.body);
+                    return match error {
+                        Some(err) => Err(PgError::Server(Box::new(err))),
+                        None => Ok(CopyOut::Done(rows)),
+                    };
+                }
+                other => return Err(protocol(format!("unexpected message {:?} in COPY", char::from(other)))),
+            }
+        }
+    }
+
+    /// Starts `COPY … FROM STDIN` (`sql` built by the caller); send rows with
+    /// [`Self::copy_in_data`], end with [`Self::copy_in_finish`] or
+    /// [`Self::copy_in_fail`].
+    pub async fn copy_in_start(&mut self, sql: &str) -> Result<(), PgError> {
+        self.out.clear();
+        self.send_query(sql).await?;
+        self.copy_response(b'G').await
+    }
+
+    /// Queues one `CopyData` message; writes once [`COPY_BUFFER`] is full.
+    pub async fn copy_in_data(&mut self, data: &[u8]) -> Result<(), PgError> {
+        if data.len() + 5 > MAX_MESSAGE {
+            return Err(protocol("COPY row too large"));
+        }
+        put_message(&mut self.out, b'd', data);
+        if self.out.len() >= COPY_BUFFER {
+            self.stream.write_all(&self.out).await?;
+            self.stream.flush().await?;
+            self.out.clear();
+        }
+        Ok(())
+    }
+
+    /// Sends CopyDone and returns the rows the server wrote.
+    pub async fn copy_in_finish(&mut self) -> Result<u64, PgError> {
+        put_message(&mut self.out, b'c', &[]);
+        let out = std::mem::take(&mut self.out);
+        self.send(&out).await?;
+        self.out = out;
+        self.out.clear();
+        let mut rows = 0u64;
+        let mut error: Option<ServerError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'C' => rows = command_rows(&msg.body),
+                b'E' => {
+                    if error.is_none() {
+                        error = Some(parse_error(&msg.body));
+                    }
+                }
+                b'Z' => {
+                    self.set_tx_status(&msg.body);
+                    return match error {
+                        Some(err) => Err(PgError::Server(Box::new(err))),
+                        None => Ok(rows),
+                    };
+                }
+                other => return Err(protocol(format!("unexpected message {:?} after COPY", char::from(other)))),
+            }
+        }
+    }
+
+    /// Aborts a started `COPY … FROM STDIN` (CopyFail); the server answers
+    /// with an error, which is expected and swallowed.
+    pub async fn copy_in_fail(&mut self, reason: &str) -> Result<(), PgError> {
+        self.out.clear();
+        let mut body = Vec::with_capacity(reason.len() + 1);
+        put_cstr(&mut body, reason);
+        let mut out = Vec::with_capacity(body.len() + 5);
+        put_message(&mut out, b'f', &body);
+        self.send(&out).await?;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'Z' => {
+                    self.set_tx_status(&msg.body);
+                    return Ok(());
+                }
+                b'E' | b'C' => {}
+                other => return Err(protocol(format!("unexpected message {:?} after CopyFail", char::from(other)))),
+            }
+        }
     }
 
     /// Terminate (best effort).
