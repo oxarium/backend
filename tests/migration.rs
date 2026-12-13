@@ -175,6 +175,11 @@ fn pg_host_port() -> String {
 
 /// A small Supabase-shaped database, owned by a SCRAM login role.
 async fn seed_source() -> Source {
+    seed_source_with("").await
+}
+
+/// The same with `extra` run last (`{owner}` is the source's login role).
+async fn seed_source_with(extra: &str) -> Source {
     let pg = common::router::PgTarget::from_env();
     let name = format!("oxsrc_{}", &Uuid::now_v7().simple().to_string()[20..]);
     let mut admin = PgConnection::connect(&pg.admin_url).await.unwrap();
@@ -245,7 +250,9 @@ async fn seed_source() -> Source {
         ALTER VIEW public.profile_stats OWNER TO {name}; ALTER SEQUENCE public.tickets OWNER TO {name};
         GRANT USAGE ON SCHEMA auth, extensions TO {name};
         GRANT SELECT ON ALL TABLES IN SCHEMA auth TO {name};
-        "#
+        {extra}
+        "#,
+        extra = extra.replace("{owner}", &name)
     )))
     .execute(&mut db)
     .await
@@ -817,4 +824,437 @@ async fn source_failures_cancel_and_permissions() {
         }
     }
     w.stack.teardown().await;
+}
+
+// ------------------------------------------------------------------ untested paths
+
+impl World {
+    async fn exec(&self, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&self.stack.app.db).await.unwrap();
+    }
+
+    async fn i64(&self, sql: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned())).fetch_one(&self.stack.app.db).await.unwrap()
+    }
+
+    async fn text(&self, sql: &str) -> Option<String> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned())).fetch_one(&self.stack.app.db).await.unwrap()
+    }
+
+    /// The import as a worker that died mid-job leaves it: `state`, taken by
+    /// `attempts` workers, its lease run out.
+    async fn lapse(&self, id: Uuid, state: &str, attempts: i32) {
+        self.exec(&format!(
+            "UPDATE imports SET state = '{state}', attempts = {attempts}, lease_until = now() - interval '1 second' \
+             WHERE id = '{id}'"
+        ))
+        .await;
+    }
+
+    async fn rows(&self, db_ref: &str, sql: &str) -> i64 {
+        let mut db = self.target(db_ref).await;
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned())).fetch_one(&mut db).await.unwrap();
+        db.close().await.ok();
+        n
+    }
+
+    /// Runs a cutover job; the node runs the production database it creates.
+    async fn run_cutover(&self) -> usize {
+        let state = self.stack.app.state.clone();
+        let job = tokio::spawn(async move { oxarium_backend::imports::run_pending(&state).await });
+        if self.db_ref_of(self.prod).await.is_none() || !self.provisioned_prod().await {
+            for _ in 0..200 {
+                if self.db_ref_of(self.prod).await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            self.converge().await;
+        }
+        job.await.unwrap()
+    }
+
+    async fn provisioned_prod(&self) -> bool {
+        let Some(db_ref) = self.db_ref_of(self.prod).await else { return false };
+        self.provisioned.lock().unwrap().contains(&db_ref)
+    }
+
+    async fn approve_cutover(&self, id: Uuid) -> Uuid {
+        let app = &self.stack.app;
+        let held = app.post_empty(&format!("/v1/imports/{id}/cutover"), &self.stack.owner.auth).await;
+        held.assert(StatusCode::ACCEPTED, "");
+        let approval = held.id_at("/id");
+        app.post_empty(&format!("/v1/approvals/{approval}/approve"), &self.stack.owner.auth)
+            .await
+            .assert(StatusCode::OK, "");
+        assert_eq!(self.import(id).await["state"], "cutover_queued");
+        approval
+    }
+
+    async fn cleanup(&self) {
+        let provisioned = self.provisioned.lock().unwrap().clone();
+        for db_ref in provisioned {
+            if db_ref != self.stack.db_ref {
+                self.stack.router.drop_database(&db_ref).await;
+            }
+        }
+        self.stack.teardown().await;
+    }
+}
+
+fn vercel_only(request_cutover: bool) -> Value {
+    json!({ "vercel": { "token": VERCEL_TOKEN, "project": "my-app" }, "request_cutover": request_cutover })
+}
+
+/// A worker that stops mid-job: another one takes the job over after the
+/// lease, the first one can no longer write, a restore that committed
+/// before the worker could record it is not run twice, and the job fails
+/// with `interrupted` once three workers stopped.
+#[tokio::test]
+async fn a_lost_lease_is_taken_over_and_three_stops_are_interrupted() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let path = format!("/v1/projects/{}/imports", w.project);
+    let r = app.post(&path, owner, request(&source, true)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    let preview = r.id_at("/preview_environment_id");
+    w.converge().await;
+    let preview_ref = w.db_ref_of(preview).await.unwrap();
+
+    // Worker 1 claims the job and dies without running it.
+    let first = oxarium_backend::repo::imports::claim(&app.db).await.unwrap().expect("a job to claim");
+    assert_eq!((first.id, first.attempts, first.state.as_str()), (id, 1, "importing"));
+    assert_eq!(w.run().await, 0, "the lease still holds");
+    w.exec(&format!("UPDATE imports SET lease_until = now() - interval '1 second' WHERE id = '{id}'")).await;
+    // Worker 2 takes it over and finishes it.
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "awaiting_approval", "{imp:#}");
+    assert_eq!(w.i64(&format!("SELECT attempts::bigint FROM imports WHERE id = '{id}'")).await, 2);
+    assert_eq!(w.rows(&preview_ref, "SELECT count(*) FROM public.notes").await, 3);
+    // Worker 1 has lost the job: it can neither renew nor write.
+    assert!(!oxarium_backend::repo::imports::renew(&app.db, id, 1).await.unwrap());
+    assert!(!oxarium_backend::repo::imports::save_report(&app.db, id, 1, &json!({})).await.unwrap());
+
+    // A worker that committed the restore and stopped before recording
+    // it: the next one finds the tables and keeps them.
+    let approval = imp["approval_id"].as_str().unwrap().to_owned();
+    app.post(&format!("/v1/approvals/{approval}/reject"), owner, json!({ "note": "redo" }))
+        .await
+        .assert(StatusCode::OK, "");
+    w.exec(&format!(
+        "UPDATE imports SET report = jsonb_set(jsonb_set(report, '{{database,restored}}', 'false'), \
+                                     '{{database,committing}}', 'true') - 'auth' - 'verification' \
+         WHERE id = '{id}'"
+    ))
+    .await;
+    w.lapse(id, "importing", 1).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "awaiting_approval", "{imp:#}");
+    let db = &imp["report"]["database"];
+    assert_eq!(db["restored"], true);
+    assert!(db.get("committing").is_none(), "{db:#}");
+    assert!(db["failed"].as_array().unwrap().is_empty(), "nothing restored twice: {:#}", db["failed"]);
+    assert_eq!(entry(&db["tables"], "name", "notes")["rows_written"], 3);
+    assert_eq!(imp["report"]["auth"]["importable"], 4);
+    assert_eq!(imp["report"]["verification"]["passed"], true);
+    assert_eq!(w.rows(&preview_ref, "SELECT count(*) FROM public.notes").await, 3);
+    assert_ne!(imp["approval_id"].as_str().unwrap(), approval, "a new approval was filed");
+
+    // Three workers stopped: the fourth fails the import as interrupted.
+    app.post_empty(&format!("/v1/imports/{id}/cancel"), owner).await.assert(StatusCode::OK, "");
+    let r = app.post(&path, owner, vercel_only(false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    assert_eq!(w.i64(&format!("SELECT count(*) FROM import_variables WHERE import_id = '{id}'")).await, 1);
+    w.lapse(id, "importing", 3).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "failed", "{imp:#}");
+    assert_eq!(imp["error"]["code"], "interrupted");
+    assert_eq!(w.i64(&format!("SELECT count(*) FROM import_variables WHERE import_id = '{id}'")).await, 0);
+    let hook = w
+        .text(&format!(
+            "SELECT body FROM webhook_events WHERE type = 'migration.failed' AND body LIKE '%{id}%' LIMIT 1"
+        ))
+        .await
+        .unwrap();
+    assert!(hook.contains("interrupted") && hook.contains("\"stage\":\"import\""), "{hook}");
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// Imports not cut over within 7 days of `ready` expire in the minute
+/// sweep (the clock is moved by rewriting `ready_at`): secrets erased, a
+/// pending cutover approval ends with them; younger imports stay.
+#[tokio::test]
+async fn imports_expire_seven_days_after_ready() {
+    let w = World::start().await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let ws = w.stack.owner.workspace_id;
+    let (second, _) = app.create_project(owner, ws, "second").await;
+    let (third, _) = app.create_project(owner, ws, "third").await;
+    let mut ids = Vec::new();
+    for (project, agent) in [(w.project, false), (second, true), (third, false)] {
+        let r = app.post(&format!("/v1/projects/{project}/imports"), owner, vercel_only(agent)).await;
+        r.assert(StatusCode::CREATED, "");
+        ids.push(r.id_at("/id"));
+    }
+    assert_eq!(w.run().await, 3);
+    let [old, held, young] = [ids[0], ids[1], ids[2]];
+    assert_eq!(w.import(old).await["state"], "ready");
+    let imp = w.import(held).await;
+    assert_eq!(imp["state"], "awaiting_approval", "{imp:#}");
+    let approval = imp["approval_id"].as_str().unwrap().to_owned();
+    assert!(imp["expires_at"].is_string(), "{imp:#}");
+
+    // Nothing is due yet.
+    oxarium_backend::imports::maintenance(&app.state).await;
+    for id in [old, held, young] {
+        assert_ne!(w.import(id).await["state"], "expired");
+    }
+    w.exec(&format!(
+        "UPDATE imports SET ready_at = now() - interval '7 days 1 minute' WHERE id IN ('{old}', '{held}'); \
+         UPDATE imports SET ready_at = now() - interval '6 days 23 hours' WHERE id = '{young}'"
+    ))
+    .await;
+    oxarium_backend::imports::maintenance(&app.state).await;
+    for id in [old, held] {
+        let imp = w.import(id).await;
+        assert_eq!(imp["state"], "expired", "{imp:#}");
+        assert!(imp["finished_at"].is_string());
+        assert_eq!(w.i64(&format!("SELECT count(*) FROM import_variables WHERE import_id = '{id}'")).await, 0);
+    }
+    assert_eq!(w.import(young).await["state"], "ready");
+    assert_eq!(w.i64(&format!("SELECT count(*) FROM import_variables WHERE import_id = '{young}'")).await, 1);
+    let r = app.get(&format!("/v1/approvals/{approval}"), owner).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "expired", "{}", r.text);
+    let r = app.post_empty(&format!("/v1/approvals/{approval}/approve"), owner).await;
+    assert!(r.status.is_client_error(), "an expired import's approval cannot be approved: {}", r.text);
+    assert_eq!(w.import(held).await["state"], "expired");
+    assert_eq!(w.i64("SELECT count(*) FROM audit_events WHERE action = 'migration.expired'").await, 2);
+    // The sweep is idempotent.
+    oxarium_backend::imports::maintenance(&app.state).await;
+    assert_eq!(w.i64("SELECT count(*) FROM audit_events WHERE action = 'migration.expired'").await, 2);
+
+    w.cleanup().await;
+}
+
+/// Agent mode files no approval when the verification fails (a table the
+/// import cannot create), nor when sign-in is off; the import stays
+/// `ready` and says why.
+#[tokio::test]
+async fn agent_mode_asks_for_nothing_when_verification_fails() {
+    let w = World::start().await;
+    let source = seed_source_with(
+        "CREATE DOMAIN public.positive AS int CHECK (VALUE > 0); \
+         CREATE TABLE public.scores (id int PRIMARY KEY, points public.positive); \
+         INSERT INTO public.scores VALUES (1, 5), (2, 7); ALTER TABLE public.scores OWNER TO {owner};",
+    )
+    .await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let path = format!("/v1/projects/{}/imports", w.project);
+    let r = app.post(&path, owner, request(&source, true)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    assert_eq!(imp["approval_id"], Value::Null);
+    assert_eq!(imp["error"], Value::Null);
+    let verification = &imp["report"]["verification"];
+    assert_eq!(verification["passed"], false, "{verification:#}");
+    let rows = entry(&verification["checks"], "name", "rows");
+    assert_eq!(rows["status"], "failed");
+    assert!(rows["detail"].as_str().unwrap().contains("1 tables differ or failed"), "{rows}");
+    assert_ne!(entry(&imp["report"]["database"]["tables"], "name", "scores")["status"], "imported");
+    assert_eq!(w.i64("SELECT count(*) FROM approvals WHERE action = 'migration.cutover'").await, 0);
+    let passed = w
+        .text("SELECT (metadata->>'verification_passed') FROM audit_events WHERE action = 'migration.preview_ready'")
+        .await;
+    assert_eq!(passed.as_deref(), Some("false"));
+
+    // The verification passes, but end-user sign-in is off: no approval,
+    // and `error` says why.
+    app.post_empty(&format!("/v1/imports/{id}/cancel"), owner).await.assert(StatusCode::OK, "");
+    let mut src = PgConnection::connect(&common::router::PgTarget::from_env().url_for(&source.name)).await.unwrap();
+    sqlx::raw_sql("DROP TABLE public.scores; DROP DOMAIN public.positive").execute(&mut src).await.unwrap();
+    src.close().await.ok();
+    w.exec(&format!("UPDATE workspace_auth SET enabled = false WHERE workspace_id = '{}'", w.stack.owner.workspace_id))
+        .await;
+    let r = app.post(&path, owner, request(&source, true)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    assert_eq!(imp["report"]["verification"]["passed"], true, "{:#}", imp["report"]["verification"]);
+    assert_eq!(imp["approval_id"], Value::Null);
+    assert_eq!(imp["error"]["code"], "auth_disabled", "{imp:#}");
+    assert_eq!(w.i64("SELECT count(*) FROM approvals WHERE action = 'migration.cutover'").await, 0);
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// A cutover that fails after the database and the users (a staged value
+/// that no longer opens), then is interrupted, then is asked for again:
+/// it continues at the variables, and nothing is written twice.
+#[tokio::test]
+async fn a_failed_cutover_resumes_where_it_stopped() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    assert_eq!(w.import(id).await["state"], "ready");
+
+    // The staged production value is damaged: the variables step fails.
+    let original: Vec<u8> = sqlx::query_scalar("SELECT value_sealed FROM import_variables WHERE import_id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let mut damaged = original.clone();
+    *damaged.last_mut().unwrap() ^= 0xff;
+    let set_blob = async |blob: &[u8]| {
+        sqlx::query("UPDATE import_variables SET value_sealed = $2 WHERE import_id = $1")
+            .bind(id)
+            .bind(blob)
+            .execute(&app.db)
+            .await
+            .unwrap();
+    };
+    set_blob(&damaged).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    assert_eq!(imp["error"]["code"], "internal");
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["database"]["rows"], 6, "{cut:#}");
+    assert_eq!(cut["users"]["inserted"], 4, "{cut:#}");
+    assert!(cut.get("variables").is_none() && cut.get("domains").is_none(), "{cut:#}");
+    let prod_ref = w.db_ref_of(w.prod).await.unwrap();
+    assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
+    let users = "SELECT count(*) FROM auth.users WHERE email IN \
+                 ('ada@example.com', 'grace@example.com', 'linus@example.com', 'old@example.com')";
+    assert_eq!(w.ws_scalar(users).await, 4);
+    let hook = w.text("SELECT body FROM webhook_events WHERE type = 'migration.failed' LIMIT 1").await.unwrap();
+    assert!(hook.contains("\"stage\":\"cutover\""), "{hook}");
+
+    // Asked again, then three workers stop: interrupted, back to ready
+    // with the finished steps kept.
+    w.approve_cutover(id).await;
+    w.lapse(id, "cutting_over", 3).await;
+    assert_eq!(w.run().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "ready", "{imp:#}");
+    assert_eq!(imp["error"]["code"], "interrupted");
+    assert_eq!(imp["report"]["cutover"]["users"]["inserted"], 4);
+
+    // An earlier attempt already put one domain on production.
+    let service: Uuid = imp["report"]["vercel"]["service"]["id"].as_str().unwrap().parse().unwrap();
+    oxarium_backend::repo::domains::insert(
+        &app.db,
+        &oxarium_backend::repo::domains::NewDomain {
+            id: Uuid::now_v7(),
+            workspace_id: w.stack.owner.workspace_id,
+            project_id: w.project,
+            environment_id: w.prod,
+            service_id: service,
+            hostname: "app.example.com",
+            redirect_to: None,
+            verification_token: "earlier-attempt-token",
+        },
+    )
+    .await
+    .unwrap();
+
+    // Fixed and asked again: it continues at the variables.
+    set_blob(&original).await;
+    w.approve_cutover(id).await;
+    assert_eq!(w.run_cutover().await, 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    assert_eq!(imp["error"], Value::Null);
+    let cut = &imp["report"]["cutover"];
+    assert_eq!(cut["users"]["inserted"], 4, "the users step was not run again: {cut:#}");
+    assert_eq!(cut["variables"]["written"], json!(["API_KEY"]));
+    assert_eq!(cut["domains"]["added"], json!(["app.example.com", "www.example.com"]), "{cut:#}");
+    assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.profiles").await, 3);
+    assert_eq!(w.rows(&prod_ref, "SELECT count(*) FROM public.notes").await, 3);
+    assert_eq!(w.ws_scalar(users).await, 4);
+    let domains = format!("SELECT count(*) FROM domains WHERE environment_id = '{}'", w.prod);
+    assert_eq!(w.i64(&domains).await, 2);
+    let vars = app.get(&format!("/v1/environments/{}/variables", w.prod), owner).await;
+    assert!(vars.text.contains("API_KEY"), "{}", vars.text);
+    assert_eq!(w.i64("SELECT count(*) FROM approvals WHERE action = 'migration.cutover'").await, 3);
+    let (sealed, staged): (bool, i64) = sqlx::query_as(
+        "SELECT source_sealed IS NOT NULL, (SELECT count(*) FROM import_variables WHERE import_id = $1) FROM imports WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!((sealed, staged), (false, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// The approvals table allows every action of the contract (openapi
+/// `Approval.action`, 0056) and every action the code knows.
+#[tokio::test]
+async fn approvals_allow_every_contract_action() {
+    let app = common::TestApp::spawn().await;
+    let (def, valid): (String, bool) = sqlx::query_as(
+        "SELECT pg_get_constraintdef(oid), convalidated FROM pg_constraint WHERE conname = 'approvals_action_check'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(valid, "the check is validated");
+    let contract = [
+        "variable.set",
+        "variable.delete",
+        "database.create",
+        "database.backup",
+        "database.restore",
+        "database.credentials_rotate",
+        "database.extension_add",
+        "database.extension_remove",
+        "database.session",
+        "database.query",
+        "database.migration",
+        "deployment.release",
+        "service.update",
+        "service.remove",
+        "service.run",
+        "user.ban",
+        "user.unban",
+        "billing.connection",
+        "billing.product",
+        "billing.entitlement",
+        "ledger.adjust",
+        "migration.cutover",
+    ];
+    let known = oxarium_backend::domain::ApprovalAction::ALL.iter().map(|a| a.as_str());
+    for action in contract.into_iter().chain(known) {
+        assert!(def.contains(&format!("'{action}'")), "{action} is not allowed: {def}");
+    }
 }
