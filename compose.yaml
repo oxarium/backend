@@ -21,6 +21,9 @@ services:
       POSTGRES_USER: oxarium
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing - run scripts/dev-env.sh}"
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    # Sized for a 1 GB server (the control plane's data is small): 48 MB of
+    # buffers instead of 128 MB. compose.test.yaml replaces this command.
+    command: [postgres, -c, shared_buffers=48MB]
     volumes:
       - pgdata:/var/lib/postgresql
     ports:
@@ -77,7 +80,7 @@ services:
       # Runtime role: DML only. Migrations run as the schema owner.
       DATABASE_URL: postgres://oxarium_app:${POSTGRES_APP_PASSWORD}@postgres:5432/oxarium
       MIGRATION_DATABASE_URL: postgres://oxarium_owner:${POSTGRES_OWNER_PASSWORD}@postgres:5432/oxarium
-      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-20}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-5}
       ENCRYPTION_KEY: "${ENCRYPTION_KEY:?ENCRYPTION_KEY missing - run scripts/dev-env.sh}"
       ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
       BIND_ADDR: 0.0.0.0:8080

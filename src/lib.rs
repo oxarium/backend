@@ -73,7 +73,9 @@ async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<
             .max_connections(max_connections)
             .min_connections(1)
             .acquire_timeout(Duration::from_secs(5))
-            .idle_timeout(Duration::from_secs(600))
+            // Each idle server process holds ~5-10 MB of caches: an idle
+            // pool shrinks back to one within a minute (1 GB servers).
+            .idle_timeout(Duration::from_secs(60))
             .connect_with(options.clone())
             .await;
         match attempt {

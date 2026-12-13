@@ -494,7 +494,7 @@ impl Config {
         };
         let log_level = get("LOG_LEVEL").or_else(|| get("RUST_LOG")).unwrap_or_else(|| "info".into());
 
-        let db_max_connections = parse_num(get("DB_MAX_CONNECTIONS"), 10, 1..=500, "DB_MAX_CONNECTIONS", &mut errors);
+        let db_max_connections = parse_num(get("DB_MAX_CONNECTIONS"), 5, 1..=500, "DB_MAX_CONNECTIONS", &mut errors);
         let request_timeout_secs =
             parse_num(get("REQUEST_TIMEOUT_SECS"), 30, 1..=300, "REQUEST_TIMEOUT_SECS", &mut errors);
         let password_hash_concurrency =
