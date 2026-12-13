@@ -22,9 +22,15 @@ const JAKARTA: UtcOffset = match UtcOffset::from_hms(7, 0, 0) {
 /// What the routes snapshot carries (`analytics`).
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Salt {
+    /// The day in Asia/Jakarta, `YYYY-MM-DD`.
+    #[serde(serialize_with = "iso_date")]
     pub day: Date,
     /// Base64 of 32 random bytes.
     pub salt: String,
+}
+
+fn iso_date<S: serde::Serializer>(day: &Date, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{:04}-{:02}-{:02}", day.year(), u8::from(day.month()), day.day()))
 }
 
 /// This replica's copy of today's salt.
