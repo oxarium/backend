@@ -25,6 +25,7 @@ pub mod authorize;
 pub mod clients;
 pub mod device;
 pub mod flow;
+pub mod google;
 pub mod keys;
 pub mod limits;
 pub mod mail;

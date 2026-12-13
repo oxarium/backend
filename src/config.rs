@@ -1101,6 +1101,9 @@ pub struct AuthConfig {
     /// The operator's wildcard certificate for `*.<AUTH_DOMAIN>`.
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
+    /// `AUTH_GOOGLE_ISSUER`: where Google sign-in finds its provider
+    /// (discovery under it); `None` is Google. Dev and tests only.
+    pub google_issuer: Option<String>,
 }
 
 impl AuthConfig {
@@ -1205,7 +1208,29 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
             false
         }
     };
-    AuthConfig { domain, bind_addr, mail, mail_from, mail_capture, upstreams, tls_cert_file, tls_key_file }
+    let google_issuer = match get("AUTH_GOOGLE_ISSUER") {
+        Some(raw) => match url::Url::parse(&raw) {
+            Ok(u) if matches!(u.scheme(), "https" | "http") && u.host_str().is_some() && u.query().is_none() => {
+                Some(raw.trim_end_matches('/').to_owned())
+            }
+            _ => {
+                errors.push("AUTH_GOOGLE_ISSUER must be an http(s) URL such as https://accounts.google.com".into());
+                None
+            }
+        },
+        None => None,
+    };
+    AuthConfig {
+        domain,
+        bind_addr,
+        mail,
+        mail_from,
+        mail_capture,
+        upstreams,
+        tls_cert_file,
+        tls_key_file,
+        google_issuer,
+    }
 }
 
 fn agent_url_host(url: &str) -> Option<String> {
