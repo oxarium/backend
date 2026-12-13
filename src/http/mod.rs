@@ -167,6 +167,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/nodes/{node_id}/uncordon", post(admin::uncordon))
         .route("/v1/admin/nodes/{node_id}/drain", post(admin::drain))
         .route("/v1/admin/nodes/{node_id}/restore-elsewhere", post(databases::admin_restore_elsewhere))
+        .route("/v1/admin/databases/{database_id}/verify", post(databases::admin_verify))
         .route("/v1/admin/join-tokens", get(admin::list_join_tokens).post(admin::create_join_token))
         .route("/v1/admin/join-tokens/{join_token_id}", delete(admin::revoke_join_token))
         .route("/v1/admin/workloads", get(admin::list_workloads).post(admin::create_workload))
@@ -191,6 +192,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/databases/{database_id}/unarchive", post(databases::unarchive))
         .route("/v1/databases/{database_id}/credentials/rotate", post(databases::rotate))
         .route("/v1/databases/{database_id}/annotations", get(databases::annotations))
+        .route("/v1/databases/{database_id}/metrics", get(databases::metrics))
         .route("/v1/databases/{database_id}/extensions", get(databases::extensions))
         .route(
             "/v1/databases/{database_id}/extensions/{extension}",
