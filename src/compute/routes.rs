@@ -104,6 +104,12 @@ pub const AUTH_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_617
 /// Requests to the sign-in hosts: forms and token requests are small.
 const AUTH_MAX_BODY_BYTES: u64 = 1024 * 1024;
 const AUTH_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
+/// The id of the console's platform service (self-host.md: the dashboard and
+/// API published through the HTTP router on a single server).
+pub const CONSOLE_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_636f_6e73_0001);
+/// The largest API request is a source upload (100 MiB).
+const CONSOLE_MAX_BODY_BYTES: u64 = super::builds::SOURCE_MAX_BYTES + (1 << 20);
+const CONSOLE_RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
 
 #[derive(Serialize)]
 struct PlatformUpstream {
@@ -127,17 +133,27 @@ struct PlatformService {
 }
 
 fn auth_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
+    platform_service(AUTH_SERVICE_ID, "auth", upstreams, AUTH_MAX_BODY_BYTES, AUTH_RESPONSE_HEAD_TIMEOUT_S)
+}
+
+fn console_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
+    platform_service(CONSOLE_SERVICE_ID, "console", upstreams, CONSOLE_MAX_BODY_BYTES, CONSOLE_RESPONSE_HEAD_TIMEOUT_S)
+}
+
+fn platform_service(
+    id: Uuid,
+    platform: &'static str,
+    upstreams: &[std::net::SocketAddr],
+    max_body_bytes: u64,
+    response_head_timeout_s: u32,
+) -> PlatformService {
     PlatformService {
-        id: AUTH_SERVICE_ID,
-        platform: "auth",
-        name: "auth",
+        id,
+        platform,
+        name: platform,
         status: "active",
-        port: upstreams.first().map_or(8081, std::net::SocketAddr::port),
-        limits: Limits {
-            max_requests: None,
-            max_body_bytes: AUTH_MAX_BODY_BYTES,
-            response_head_timeout_s: AUTH_RESPONSE_HEAD_TIMEOUT_S,
-        },
+        port: upstreams.first().map_or(80, std::net::SocketAddr::port),
+        limits: Limits { max_requests: None, max_body_bytes, response_head_timeout_s },
         upstreams: upstreams
             .iter()
             .map(|a| PlatformUpstream { address: a.ip().to_string(), port: a.port(), state: "running", wake_url: None })
@@ -467,9 +483,10 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
     }
     // The auth runtime behind the sign-in hosts, when sign-in is usable.
+    let mut comma = out.services > 0;
     let sign_in = match (state.config.auth_enabled(), state.config.auth.domain.as_deref()) {
         (true, Some(domain)) if !state.config.auth.upstreams.is_empty() => {
-            if out.services > 0 {
+            if std::mem::replace(&mut comma, true) {
                 out.body.push(b',');
             }
             serde_json::to_writer(&mut out.body, &auth_service(&state.config.auth.upstreams))
@@ -479,10 +496,23 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
         _ => Vec::new(),
     };
+    // The dashboard and API on a single server (CONSOLE_UPSTREAMS).
+    let console = state.config.console_host();
+    if console.is_some() {
+        if comma {
+            out.body.push(b',');
+        }
+        serde_json::to_writer(&mut out.body, &console_service(&state.config.console_upstreams))
+            .map_err(AppError::internal)?;
+    }
     out.body.extend_from_slice(b"]");
     for hostname in sign_in {
         let certificate_id = out.certificate_for(&hostname);
         out.hosts.push(HostEntry { hostname, service_id: AUTH_SERVICE_ID, certificate_id, redirect_to: None });
+    }
+    if let Some(hostname) = console {
+        let certificate_id = out.certificate_for(&hostname);
+        out.hosts.push(HostEntry { hostname, service_id: CONSOLE_SERVICE_ID, certificate_id, redirect_to: None });
     }
     // Custom domains of services that are in the snapshot.
     for (hostname, runtime_id, certificate_id, redirect_to) in custom_hosts {
@@ -819,6 +849,19 @@ mod tests {
                 PathRoute { prefix: "/api".into(), service_id: api }
             ]
         );
+    }
+
+    #[test]
+    fn the_console_platform_service() {
+        let upstreams: Vec<std::net::SocketAddr> = vec!["127.0.0.1:8080".parse().unwrap_or_else(|_| panic!("addr"))];
+        let value = serde_json::to_value(console_service(&upstreams)).unwrap_or_default();
+        assert_eq!(value["id"], "00000000-0000-8000-8000-636f6e730001");
+        assert_eq!(
+            (&value["platform"], &value["name"], &value["port"]),
+            (&"console".into(), &"console".into(), &8080.into())
+        );
+        assert_eq!(value["limits"]["max_body_bytes"], (101u64 << 20));
+        assert!(value.get("environment_id").is_none());
     }
 
     #[test]

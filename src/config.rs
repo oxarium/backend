@@ -286,6 +286,9 @@ pub struct Config {
     /// CORS allowlist (exact origins).
     pub allowed_origins: Vec<String>,
     pub public_dashboard_url: String,
+    /// The API listener as the edge reaches it (`CONSOLE_UPSTREAMS`,
+    /// self-host.md): the HTTP router then publishes the dashboard host.
+    pub console_upstreams: Vec<SocketAddr>,
     pub cookie_secure: bool,
     pub setup_token: Option<String>,
     pub log_format: LogFormat,
@@ -326,6 +329,7 @@ impl fmt::Debug for Config {
             .field("bind_addr", &self.bind_addr)
             .field("allowed_origins", &self.allowed_origins)
             .field("public_dashboard_url", &self.public_dashboard_url)
+            .field("console_upstreams", &self.console_upstreams)
             .field("cookie_secure", &self.cookie_secure)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "<redacted>"))
             .field("log_format", &self.log_format)
@@ -479,6 +483,14 @@ impl Config {
             },
         };
 
+        let console_upstreams = match get("CONSOLE_UPSTREAMS") {
+            Some(raw) => parse_upstreams(&raw, "CONSOLE_UPSTREAMS", "10.90.0.1:8080", &mut errors),
+            None => Vec::new(),
+        };
+        if !console_upstreams.is_empty() && !public_dashboard_url.starts_with("https://") {
+            errors.push("CONSOLE_UPSTREAMS needs an https:// PUBLIC_DASHBOARD_URL (its host is published)".into());
+        }
+
         let cookie_secure = parse_bool(get("COOKIE_SECURE"), true, "COOKIE_SECURE", &mut errors);
         let access_log = parse_bool(get("ACCESS_LOG"), true, "ACCESS_LOG", &mut errors);
 
@@ -572,6 +584,7 @@ impl Config {
             bind_addr,
             allowed_origins,
             public_dashboard_url,
+            console_upstreams,
             cookie_secure,
             setup_token,
             log_format,
@@ -609,6 +622,18 @@ impl Config {
 
     pub fn cookie_name(&self) -> &'static str {
         if self.cookie_secure { "__Host-sid" } else { "sid" }
+    }
+
+    /// The dashboard host the HTTP router publishes (self-host.md): the host
+    /// of `PUBLIC_DASHBOARD_URL`, when `CONSOLE_UPSTREAMS` is set.
+    pub fn console_host(&self) -> Option<String> {
+        if self.console_upstreams.is_empty() {
+            return None;
+        }
+        let rest = self.public_dashboard_url.strip_prefix("https://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
+        (!host.is_empty()).then(|| host.to_ascii_lowercase())
     }
 }
 
@@ -1201,19 +1226,7 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
         errors.push("MAIL_FROM is required with MAIL_SMTP_URL".into());
     }
     let upstreams = match get("AUTH_UPSTREAMS") {
-        Some(raw) => {
-            let parsed: Option<Vec<SocketAddr>> =
-                raw.split(',').map(str::trim).filter(|a| !a.is_empty()).map(|a| a.parse().ok()).collect();
-            match parsed {
-                Some(list) if !list.is_empty() && list.len() <= 16 && list.iter().all(|a| !a.ip().is_unspecified()) => {
-                    list
-                }
-                _ => {
-                    errors.push("AUTH_UPSTREAMS must be a list of up to 16 addresses such as 10.90.0.1:8081".into());
-                    Vec::new()
-                }
-            }
-        }
+        Some(raw) => parse_upstreams(&raw, "AUTH_UPSTREAMS", "10.90.0.1:8081", errors),
         None if bind_addr.ip().is_unspecified() => vec![SocketAddr::from(([127, 0, 0, 1], bind_addr.port()))],
         None => vec![bind_addr],
     };
@@ -1286,6 +1299,19 @@ fn valid_key_id(id: &str) -> bool {
 
 fn decode_key(raw: &str) -> Option<[u8; 32]> {
     BASE64.decode(raw.as_bytes()).ok().and_then(|bytes| bytes.try_into().ok())
+}
+
+/// A comma-separated list of 1-16 `ip:port` addresses (not `0.0.0.0`).
+fn parse_upstreams(raw: &str, var: &str, example: &str, errors: &mut Vec<String>) -> Vec<SocketAddr> {
+    let parsed: Option<Vec<SocketAddr>> =
+        raw.split(',').map(str::trim).filter(|a| !a.is_empty()).map(|a| a.parse().ok()).collect();
+    match parsed {
+        Some(list) if !list.is_empty() && list.len() <= 16 && list.iter().all(|a| !a.ip().is_unspecified()) => list,
+        _ => {
+            errors.push(format!("{var} must be a list of up to 16 addresses such as {example}"));
+            Vec::new()
+        }
+    }
 }
 
 fn parse_bool(value: Option<String>, default: bool, name: &str, errors: &mut Vec<String>) -> bool {
@@ -1391,6 +1417,37 @@ mod tests {
         assert_eq!(cfg.public_dashboard_url, "http://localhost:5180");
         assert_eq!(cfg.cookie_name(), "sid");
         assert_eq!(cfg.encryption_key.id, "k1");
+    }
+
+    #[test]
+    fn console_upstreams_publish_the_dashboard_host() {
+        let base = [("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = base.to_vec();
+            vars.extend_from_slice(extra);
+            config(&vars)
+        };
+        let cfg = match with(&[
+            ("PUBLIC_DASHBOARD_URL", "https://Console.example.com:443/"),
+            ("CONSOLE_UPSTREAMS", "127.0.0.1:8080"),
+        ]) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(cfg.console_host().as_deref(), Some("console.example.com"));
+        assert_eq!(cfg.console_upstreams, vec![SocketAddr::from(([127, 0, 0, 1], 8080))]);
+        let plain = match with(&[("PUBLIC_DASHBOARD_URL", "https://console.example.com")]) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(plain.console_host(), None);
+        for bad in [
+            [("PUBLIC_DASHBOARD_URL", "http://console.example.com"), ("CONSOLE_UPSTREAMS", "127.0.0.1:8080")],
+            [("PUBLIC_DASHBOARD_URL", "https://console.example.com"), ("CONSOLE_UPSTREAMS", "0.0.0.0:8080")],
+        ] {
+            let err = with(&bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("CONSOLE_UPSTREAMS"), "{err}");
+        }
     }
 
     #[test]
