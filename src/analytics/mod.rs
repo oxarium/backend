@@ -24,6 +24,7 @@
 pub mod count;
 pub mod event;
 pub mod salt;
+pub mod track;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -105,6 +106,8 @@ pub struct Analytics {
     closed: AtomicBool,
     passes: AtomicU64,
     targets: TtlCache<Uuid, Option<Arc<Target>>>,
+    /// SHA-256 of a secret key -> (workspace, environment) it belongs to.
+    keys: TtlCache<[u8; 32], Option<(Uuid, Uuid)>>,
     pub caps: Caps,
     pub stats: Stats,
     pub salt: salt::Salts,
@@ -128,6 +131,7 @@ impl Analytics {
             closed: AtomicBool::new(false),
             passes: AtomicU64::new(0),
             targets: TtlCache::new(TARGET_TTL, TARGET_CAPACITY),
+            keys: TtlCache::new(TARGET_TTL, TARGET_CAPACITY),
             caps,
             stats: Stats::default(),
             salt: salt::Salts::default(),
@@ -314,6 +318,7 @@ pub async fn shutdown(state: &AppState, mut worker: JoinHandle<()>) {
 /// Retention: one `DELETE` per table, every 10 minutes.
 pub async fn maintenance(state: &AppState) {
     state.analytics.targets.purge_expired();
+    state.analytics.keys.purge_expired();
     salt::rotate(state).await;
     if !state.analytics.passes.fetch_add(1, Ordering::Relaxed).is_multiple_of(PURGE_EVERY) {
         return;

@@ -31,6 +31,11 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/.well-known/jwks.json", get(jwks))
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
+        .route(
+            "/v1/events",
+            axum::routing::post(track_event)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::analytics::track::BODY_MAX)),
+        )
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(from_fn_with_state(state.clone(), resolve_tenant))
         .layer(CatchPanicLayer::custom(|_| AppError::internal("handler panicked").into_response()))
@@ -39,6 +44,19 @@ pub fn router(state: AppState) -> Router {
         // `Referrer-Policy`, `Cache-Control: no-store` unless set).
         .layer(from_fn_with_state(state.clone(), crate::http::middleware::envelope))
         .with_state(state)
+}
+
+/// `POST /v1/events` (insights.md "API"): a custom analytics event from a
+/// project's backend, with the environment's secret key. `202`, no body.
+async fn track_event(
+    State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<Arc<Tenant>>,
+    headers: http::HeaderMap,
+    crate::http::extract::JsonBytes(body): crate::http::extract::JsonBytes,
+) -> Result<StatusCode, AppError> {
+    let key = crate::http::extract::bearer(&headers).and_then(Result::ok);
+    crate::analytics::track::track(&state, tenant.workspace_id, key, &body).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// Finds the workspace of the `Host`; unknown hosts and workspaces without
