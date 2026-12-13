@@ -1,13 +1,20 @@
 //! `oxarium-backend [serve]` runs the API; `oxarium-backend healthcheck` probes a
-//! running instance (used by the container HEALTHCHECK: the image has no shell).
+//! running instance (used by the container HEALTHCHECK: the image has no shell);
+//! `oxarium-backend join-token` makes a join token for the self-host installer.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use uuid::Uuid;
+
 use oxarium_backend::config::{Config, healthcheck_target};
+use oxarium_backend::crypto::new_join_token;
+use oxarium_backend::domain::{Actor, Pool};
 use oxarium_backend::password::PasswordService;
+use oxarium_backend::repo::{self, audit::Resource};
+use oxarium_backend::service::AuditCtx;
 use oxarium_backend::state::AppState;
 use oxarium_backend::{connect, fleet, http, jobs, prepare_database, server, telemetry};
 
@@ -18,15 +25,92 @@ fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         None | Some("serve") => serve(),
         Some("healthcheck") => healthcheck(),
+        Some("join-token") => join_token(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|version]");
+            eprintln!("unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|version]");
             ExitCode::from(2)
         }
     }
+}
+
+/// `oxarium-backend join-token [--pool system] [--minutes 30]`: makes a join
+/// token as the system actor and prints `{"token", "ca_pin", "server"}`.
+/// Reads the same environment as `serve` (database access, so root only on a
+/// self-host install): the installer joins the server before any account
+/// exists (self-host.md).
+fn join_token() -> ExitCode {
+    const USAGE: &str = "usage: oxarium-backend join-token [--pool <pool>] [--minutes <5-1440>]";
+    let mut pool = Pool::System;
+    let mut minutes: i32 = 30;
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        match (flag.as_str(), args.next()) {
+            ("--pool", Some(value)) if Pool::parse(&value).is_some() => pool = Pool::parse(&value).unwrap_or(pool),
+            ("--minutes", Some(value)) if value.parse().is_ok_and(|m: i32| (5..=1440).contains(&m)) => {
+                minutes = value.parse().unwrap_or(minutes);
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(make_join_token(&config, pool, minutes)) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("join-token: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn make_join_token(config: &Config, pool: Pool, minutes: i32) -> Result<serde_json::Value, String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let db = connect(config, Duration::from_secs(10)).await.map_err(|e| format!("database: {e}"))?;
+    let ca = repo::fleet::load_ca(&db)
+        .await
+        .map_err(|e| format!("database: {e}"))?
+        .ok_or("no fleet CA yet: start the backend once first")?;
+    let der = CertificateDer::from_pem_slice(ca.cert_pem.as_bytes()).map_err(|e| format!("fleet CA: {e}"))?;
+    let ca_pin = fleet::pki::spki_pin(der.as_ref()).ok_or("fleet CA: no public key")?;
+    let id = Uuid::now_v7();
+    let (token, hash) = new_join_token(id).map_err(|e| format!("{e:?}"))?;
+    let mut tx = db.begin().await.map_err(|e| format!("database: {e}"))?;
+    repo::fleet::insert_join_token(&mut *tx, id, &hash, pool, minutes, &Actor::system())
+        .await
+        .map_err(|e| format!("database: {e}"))?;
+    repo::audit::insert(
+        &mut *tx,
+        &AuditCtx::system()
+            .event(None, "join_token.created")
+            .resource(Resource::new("join_token", id, pool.as_str()))
+            .meta(serde_json::json!({ "pool": pool, "expires_in_minutes": minutes, "via": "join-token command" })),
+    )
+    .await
+    .map_err(|e| format!("database: {e}"))?;
+    tx.commit().await.map_err(|e| format!("database: {e}"))?;
+    Ok(serde_json::json!({ "token": token, "ca_pin": ca_pin, "server": config.fleet.public_url }))
 }
 
 fn serve() -> ExitCode {
