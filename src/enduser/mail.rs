@@ -1,0 +1,156 @@
+//! The sign-in emails (auth.md "Email"): built-in templates in English and
+//! Bahasa Indonesia, plain text and simple HTML, sent from the workspace's
+//! own sender when it has one, else from the instance's.
+
+use crate::config::{SmtpSettings, SmtpTls};
+use crate::crypto::Aad;
+use crate::enduser::Tenant;
+use crate::enduser::pages::{Lang, esc};
+use crate::mailer::Mail;
+use crate::state::AppState;
+
+/// Which sender a workspace's mail leaves through.
+pub struct Sender {
+    pub smtp: SmtpSettings,
+    pub from: String,
+    /// The instance's sender: the daily and per-minute caps apply.
+    pub instance: bool,
+}
+
+pub fn sender(state: &AppState, tenant: &Tenant) -> Option<Sender> {
+    let s = &tenant.settings;
+    if let (Some(host), Some(from)) = (&s.smtp_host, &s.sender_from) {
+        let password = match (&s.smtp_password_key_id, &s.smtp_password_sealed) {
+            (Some(key_id), Some(sealed)) => {
+                let aad = Aad::AuthSecret { workspace_id: tenant.workspace_id, name: "smtp_password" };
+                match state.keyring.open(key_id, sealed, aad) {
+                    Ok(bytes) => String::from_utf8(bytes).ok(),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "workspace SMTP password does not open");
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let port = s.smtp_port.and_then(|p| u16::try_from(p).ok()).unwrap_or(587);
+        let smtp = SmtpSettings {
+            host: host.clone(),
+            port,
+            tls: if port == 465 { SmtpTls::Implicit } else { SmtpTls::StartTls },
+            username: s.smtp_username.clone(),
+            password,
+        };
+        return Some(Sender { smtp, from: from.clone(), instance: false });
+    }
+    let smtp = state.config.auth.mail.clone()?;
+    let from = state.config.auth.mail_from.clone()?;
+    Some(Sender { smtp, from, instance: true })
+}
+
+/// What the code is for, as the email says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    SignIn,
+    SignUp,
+    Reset,
+}
+
+/// What a code email says.
+pub struct CodeMail<'a> {
+    pub to: &'a str,
+    pub lang: Lang,
+    pub purpose: Purpose,
+    pub app: &'a str,
+    pub workspace: &'a str,
+    pub code: &'a str,
+    pub link: &'a str,
+}
+
+/// The email with a sign-in code and its magic link.
+pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
+    let CodeMail { to, lang, purpose, app, workspace, code, link } = *m;
+    let (subject, intro, ignore) = match (lang, purpose) {
+        (Lang::En, Purpose::SignIn) => (
+            format!("Your sign-in code for {app}: {code}"),
+            "Use this code to sign in to",
+            "If you did not ask to sign in, you can ignore this email.",
+        ),
+        (Lang::En, Purpose::SignUp) => (
+            format!("Confirm your email for {app}: {code}"),
+            "Use this code to create your account for",
+            "If you did not ask for an account, you can ignore this email.",
+        ),
+        (Lang::En, Purpose::Reset) => (
+            format!("Reset your password for {app}: {code}"),
+            "Use this code to choose a new password for",
+            "If you did not ask for this, you can ignore this email; your password stays the same.",
+        ),
+        (Lang::Id, Purpose::SignIn) => (
+            format!("Kode masuk {app} Anda: {code}"),
+            "Gunakan kode ini untuk masuk ke",
+            "Jika Anda tidak meminta untuk masuk, abaikan email ini.",
+        ),
+        (Lang::Id, Purpose::SignUp) => (
+            format!("Konfirmasi email Anda untuk {app}: {code}"),
+            "Gunakan kode ini untuk membuat akun Anda di",
+            "Jika Anda tidak meminta akun, abaikan email ini.",
+        ),
+        (Lang::Id, Purpose::Reset) => (
+            format!("Atur ulang kata sandi {app}: {code}"),
+            "Gunakan kode ini untuk memilih kata sandi baru di",
+            "Jika Anda tidak memintanya, abaikan email ini; kata sandi Anda tidak berubah.",
+        ),
+    };
+    let (or_link, valid) = match lang {
+        Lang::En => ("Or open this link in the same browser:", "The code and the link are valid for 10 minutes."),
+        Lang::Id => ("Atau buka tautan ini di browser yang sama:", "Kode dan tautan berlaku selama 10 menit."),
+    };
+    let text = format!("{intro} {app} ({workspace}):\n\n    {code}\n\n{or_link}\n{link}\n\n{valid}\n{ignore}\n");
+    let html = format!(
+        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#16181d\">\
+         <p>{} <strong>{}</strong> ({}):</p>\
+         <p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>\
+         <p>{}<br><a href=\"{}\">{}</a></p><p style=\"color:#555\">{}<br>{}</p></body></html>",
+        esc(intro),
+        esc(app),
+        esc(workspace),
+        esc(code),
+        esc(or_link),
+        esc(link),
+        esc(link),
+        esc(valid),
+        esc(ignore)
+    );
+    Mail { smtp: sender.smtp.clone(), from: sender.from.clone(), to: to.to_owned(), subject, text, html }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_mails_carry_code_and_link_escaped() {
+        let sender = Sender {
+            smtp: SmtpSettings { host: "h".into(), port: 25, tls: SmtpTls::None, username: None, password: None },
+            from: "Biome <login@biome.test>".into(),
+            instance: true,
+        };
+        let mail = code_mail(
+            &sender,
+            &CodeMail {
+                to: "ana@example.test",
+                lang: Lang::Id,
+                purpose: Purpose::SignIn,
+                app: "<App>",
+                workspace: "Biome",
+                code: "123456",
+                link: "https://biome.auth.test/signin/link?token=a&b",
+            },
+        );
+        assert!(mail.subject.contains("123456"));
+        assert!(mail.text.contains("https://biome.auth.test/signin/link?token=a&b"));
+        assert!(mail.html.contains("&lt;App&gt;") && !mail.html.contains("<App>"));
+        assert!(mail.html.contains("token=a&amp;b"));
+    }
+}

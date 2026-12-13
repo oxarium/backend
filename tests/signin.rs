@@ -1,0 +1,982 @@
+//! Unified Auth (iteration 5, `contract-it8/auth.md`): the sign-in flows on
+//! the sign-in host against a real Workspace DB (reached as `platform`
+//! through the fake DB router): discovery, `/authorize` with PKCE, the
+//! hosted pages (password, email codes, magic links, sign-up, reset),
+//! consent, sessions and logout, `/token` with refresh rotation,
+//! `/userinfo`, `/revoke`, the brute-force limits and the outbox relay.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use common::stack::{HOST, Stack};
+use data_encoding::BASE64;
+use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::http::extract::PeerAddr;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const CALLBACK: &str = "https://app.example.test/auth/callback";
+const LOGOUT_URI: &str = "https://app.example.test/";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const PASSWORD: &str = "a long and unusual pass";
+
+struct Site {
+    stack: Stack,
+    client_id: String,
+}
+
+#[derive(Debug)]
+struct Page {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+}
+
+impl Page {
+    fn location(&self) -> String {
+        self.headers.get("location").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default()
+    }
+
+    /// The value of a hidden or prefilled input.
+    fn field(&self, name: &str) -> String {
+        let marker = format!("name=\"{name}\" value=\"");
+        let start =
+            self.text.find(&marker).unwrap_or_else(|| panic!("no field {name} in {}", self.text)) + marker.len();
+        let end = self.text[start..].find('"').unwrap();
+        self.text[start..start + end].replace("&amp;", "&")
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
+    }
+
+    /// Query parameters of the redirect.
+    fn redirect_query(&self) -> HashMap<String, String> {
+        let url = url::Url::parse(&self.location()).unwrap();
+        url.query_pairs().into_owned().collect()
+    }
+}
+
+/// A browser: its cookies on the sign-in host and its address.
+#[derive(Clone)]
+struct Browser {
+    cookies: HashMap<String, String>,
+    addr: SocketAddr,
+}
+
+impl Browser {
+    fn new(addr: &str) -> Self {
+        Self { cookies: HashMap::new(), addr: addr.parse().unwrap() }
+    }
+
+    fn sso(&self) -> Option<&String> {
+        self.cookies.get("__Host-oxa_sso")
+    }
+}
+
+impl Site {
+    async fn open() -> Self {
+        let stack = Stack::start_with(|vars| {
+            vars.insert("MAIL_CAPTURE".into(), "on".into());
+        })
+        .await;
+        let ws = stack.owner.workspace_id;
+        let r = stack
+            .app
+            .put(
+                &format!("/v1/workspaces/{ws}/auth"),
+                &stack.owner.auth,
+                json!({ "enabled": true, "slug": "biome", "methods": { "email_code": true, "password": true } }),
+            )
+            .await;
+        r.assert(StatusCode::OK, "");
+        let (project, environment) = stack.app.create_project(&stack.owner.auth, ws, "ReIntrview").await;
+        let r = stack
+            .app
+            .patch(
+                &format!("/v1/projects/{project}/auth"),
+                &stack.owner.auth,
+                json!({ "redirect_uris": [CALLBACK], "post_logout_redirect_uris": [LOGOUT_URI] }),
+            )
+            .await;
+        r.assert(StatusCode::OK, "");
+        let client_id = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
+        stack.hook(environment, "https://hooks.example.test/oxarium").await;
+        let _ = project;
+        Self { stack, client_id }
+    }
+
+    async fn send(&self, browser: Option<&mut Browser>, req: http::request::Builder, body: Body) -> Page {
+        let mut req = req.header("host", HOST);
+        if let Some(b) = &browser {
+            let cookie: Vec<String> = b.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            if !cookie.is_empty() {
+                req = req.header("cookie", cookie.join("; "));
+            }
+        }
+        let mut req = req.body(body).unwrap();
+        if let Some(b) = &browser {
+            req.extensions_mut().insert(PeerAddr(b.addr));
+        }
+        let router = oxarium_backend::enduser::runtime::router(self.stack.app.state.clone());
+        let response = router.oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        if let Some(b) = browser {
+            for value in headers.get_all("set-cookie") {
+                let pair = value.to_str().unwrap().split(';').next().unwrap();
+                let (k, v) = pair.split_once('=').unwrap();
+                if v.is_empty() {
+                    b.cookies.remove(k);
+                } else {
+                    b.cookies.insert(k.to_owned(), v.to_owned());
+                }
+            }
+        }
+        Page { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
+    }
+
+    async fn get(&self, browser: &mut Browser, path: &str) -> Page {
+        self.send(Some(browser), Request::builder().uri(path), Body::empty()).await
+    }
+
+    async fn post_form(
+        &self,
+        browser: Option<&mut Browser>,
+        path: &str,
+        form: &[(&str, &str)],
+        basic: Option<&str>,
+    ) -> Page {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(secret) = basic {
+            req = req.header(
+                "authorization",
+                format!("Basic {}", BASE64.encode(format!("{}:{secret}", self.client_id).as_bytes())),
+            );
+        }
+        self.send(browser, req, Body::from(body)).await
+    }
+
+    fn authorize_path(&self, extra: &str) -> String {
+        format!(
+            "/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile%20offline_access\
+             &state=st-1&nonce=n-1&code_challenge={CHALLENGE}&code_challenge_method=S256{extra}",
+            self.client_id,
+            url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>()
+        )
+    }
+
+    /// The last captured mail to `to`: (code, link token).
+    fn mail_to(&self, to: &str) -> Option<(String, String)> {
+        let to = to.to_lowercase();
+        let mail = self.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == to)?;
+        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()))?;
+        let token = mail.text.split("token=").nth(1)?.split_whitespace().next()?;
+        Some((code.to_owned(), token.to_owned()))
+    }
+
+    fn mails(&self) -> usize {
+        self.stack.app.state.mailer.captured().len()
+    }
+
+    /// `/authorize` without an SSO session: the sign-in page's form.
+    async fn start(&self, browser: &mut Browser) -> Page {
+        let r = self.get(browser, &self.authorize_path("")).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        assert!(r.location().starts_with("/signin?flow="), "{}", r.location());
+        let page = self.get(browser, &r.location()).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        page
+    }
+
+    /// Sign-up with a code, then a password; returns the response after the password.
+    async fn sign_up(&self, browser: &mut Browser, email: &str) -> Page {
+        let page = self.start(browser).await;
+        let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+        let sent = self
+            .post_form(
+                Some(browser),
+                "/signin/email",
+                &[("csrf", &csrf), ("flow", &flow), ("intent", "signup"), ("email", email)],
+                None,
+            )
+            .await;
+        assert_eq!(sent.status, StatusCode::OK, "{}", sent.text);
+        let (code, _) = self.mail_to(email).expect("a code was mailed");
+        let verified = self
+            .post_form(
+                Some(browser),
+                "/signin/code",
+                &[("csrf", &csrf), ("flow", &flow), ("code_id", &sent.field("code_id")), ("code", &code)],
+                None,
+            )
+            .await;
+        assert_eq!(verified.status, StatusCode::OK, "{}", verified.text);
+        self.post_form(
+            Some(browser),
+            "/signin/password/set",
+            &[("csrf", &csrf), ("flow", &flow), ("ticket", &verified.field("ticket")), ("password", PASSWORD)],
+            None,
+        )
+        .await
+    }
+
+    /// Allows the consent page the response points at; returns the redirect to the app.
+    async fn consent(&self, browser: &mut Browser, at: &Page) -> Page {
+        assert_eq!(at.status, StatusCode::SEE_OTHER, "{}", at.text);
+        assert!(at.location().starts_with("/consent?flow="), "{}", at.location());
+        let page = self.get(browser, &at.location()).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        let r = self
+            .post_form(
+                Some(browser),
+                "/consent",
+                &[("csrf", &page.field("csrf")), ("flow", &page.field("flow")), ("decision", "allow")],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        r
+    }
+
+    async fn exchange(&self, code: &str, verifier: &str) -> Page {
+        self.post_form(
+            None,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", verifier),
+                ("client_id", &self.client_id),
+            ],
+            None,
+        )
+        .await
+    }
+
+    async fn refresh(&self, token: &str) -> Page {
+        self.post_form(
+            None,
+            "/token",
+            &[("grant_type", "refresh_token"), ("refresh_token", token), ("client_id", &self.client_id)],
+            None,
+        )
+        .await
+    }
+
+    async fn sessions(&self) -> i64 {
+        self.stack.scalar("SELECT count(*) FROM auth_private.sessions").await
+    }
+
+    /// Claims of a token, checked against the workspace's JWKS.
+    async fn claims(&self, token: &str) -> Value {
+        let keys =
+            oxarium_backend::enduser::key_set(&self.stack.app.state, self.stack.owner.workspace_id).await.unwrap();
+        keys.verify(token).expect("signed by the workspace key")
+    }
+}
+
+#[tokio::test]
+async fn discovery_lists_what_the_runtime_serves() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.1:5000");
+    let r = site.get(&mut b, "/.well-known/openid-configuration").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let doc = r.json();
+    let issuer = format!("https://{HOST}");
+    assert_eq!(doc["issuer"], issuer);
+    for (key, path) in [
+        ("authorization_endpoint", "/authorize"),
+        ("token_endpoint", "/token"),
+        ("userinfo_endpoint", "/userinfo"),
+        ("jwks_uri", "/.well-known/jwks.json"),
+        ("revocation_endpoint", "/revoke"),
+        ("end_session_endpoint", "/logout"),
+    ] {
+        assert_eq!(doc[key], format!("{issuer}{path}"), "{key}");
+    }
+    assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(doc["response_types_supported"], json!(["code"]));
+    assert_eq!(doc["id_token_signing_alg_values_supported"], json!(["ES256"]));
+    assert_eq!(r.headers["cache-control"], "public, max-age=600");
+    assert_eq!(r.headers["access-control-allow-origin"], "*");
+
+    // Pages: the contract's CSP, no framing, the stylesheet and accent served.
+    let page = site.start(&mut b).await;
+    let csp = page.headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("frame-ancestors 'none'") && csp.contains("style-src 'self'"), "{csp}");
+    assert_eq!(page.headers["x-frame-options"], "DENY");
+    assert!(page.text.contains("ReIntrview"), "branded for the project");
+    let css = site.get(&mut b, "/assets/signin.css").await;
+    assert_eq!(css.status, StatusCode::OK);
+    assert!(css.headers["content-type"].to_str().unwrap().starts_with("text/css"));
+    assert_eq!(site.get(&mut b, "/assets/accent/4f46e5.css").await.status, StatusCode::OK);
+    assert_eq!(site.get(&mut b, "/assets/accent/zz.css").await.status, StatusCode::NOT_FOUND);
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn authorize_never_redirects_to_an_unregistered_uri() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.2:5000");
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    for uri in [
+        "https://app.example.test/auth/callback/extra",
+        "https://app.example.test/auth/callbac",
+        "https://app.example.test/auth/callback?x=1",
+        "https://evil.example/auth/callback",
+        "https://app.example.test.evil.example/auth/callback",
+        "http://app.example.test/auth/callback",
+    ] {
+        let path = format!(
+            "/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid&code_challenge={CHALLENGE}\
+             &code_challenge_method=S256",
+            site.client_id,
+            enc(uri)
+        );
+        let r = site.get(&mut b, &path).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text);
+        assert!(r.headers.get("location").is_none(), "{uri}");
+    }
+    // Unknown client, no redirect_uri: a page, never a redirect.
+    let r = site
+        .get(&mut b, "/authorize?response_type=code&client_id=zzzzzzzzzz&redirect_uri=https%3A%2F%2Fevil.example%2F")
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get("location").is_none());
+    let r = site.get(&mut b, &format!("/authorize?response_type=code&client_id={}", site.client_id)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // A repeated parameter is refused.
+    let r = site.get(&mut b, &format!("{}&state=again", site.authorize_path(""))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Registered URI: protocol errors go back to the app, with the state.
+    let base =
+        format!("/authorize?response_type=code&client_id={}&redirect_uri={}&state=s1", site.client_id, enc(CALLBACK));
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=S256");
+    for (extra, error) in [
+        ("&scope=openid".to_owned(), "invalid_request"),
+        (format!("&scope=openid&code_challenge={CHALLENGE}&code_challenge_method=plain"), "invalid_request"),
+        ("&scope=openid&code_challenge=short&code_challenge_method=S256".to_owned(), "invalid_request"),
+        (format!("&scope=email{pkce}"), "invalid_scope"),
+        (format!("&scope=openid{pkce}&prompt=none"), "login_required"),
+        (format!("&scope=openid{pkce}&prompt=none%20login"), "invalid_request"),
+    ] {
+        let r = site.get(&mut b, &format!("{base}{extra}")).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{extra}: {}", r.text);
+        assert!(r.location().starts_with(CALLBACK), "{}", r.location());
+        let q = r.redirect_query();
+        assert_eq!(q["error"], error, "{extra}");
+        assert_eq!(q["state"], "s1");
+        assert_eq!(q["iss"], format!("https://{HOST}"));
+    }
+    let r = site.get(&mut b, &format!("{}&response_type=token", base.replace("response_type=code&", ""))).await;
+    assert_eq!(r.redirect_query()["error"], "unsupported_response_type");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn sign_up_consent_tokens_refresh_userinfo_and_logout() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.3:5000");
+    let after_password = site.sign_up(&mut b, "Ana@Example.test").await;
+    assert!(b.sso().is_some(), "an SSO session cookie");
+    let set =
+        after_password.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let sso = set.iter().find(|c| c.starts_with("__Host-oxa_sso=")).unwrap();
+    for attribute in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
+        assert!(sso.contains(attribute), "{sso}");
+    }
+    let back = site.consent(&mut b, &after_password).await;
+    assert!(back.location().starts_with(CALLBACK));
+    let q = back.redirect_query();
+    assert_eq!(q["state"], "st-1");
+    assert_eq!(q["iss"], format!("https://{HOST}"));
+    let code = q["code"].clone();
+
+    // The first consent announced the user to the project's webhooks.
+    let mut created = 0i64;
+    for _ in 0..50 {
+        oxarium_backend::enduser::relay::relay_workspace(&site.stack.app.state, site.stack.owner.workspace_id)
+            .await
+            .unwrap();
+        created = sqlx::query_scalar("SELECT count(*) FROM webhook_events WHERE type = 'user.created'")
+            .fetch_one(&site.stack.app.db)
+            .await
+            .unwrap();
+        if created > 0 && site.stack.scalar("SELECT count(*) FROM auth_private.outbox").await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(created, 1);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.outbox").await, 0, "moved and deleted");
+    let body: String = sqlx::query_scalar("SELECT body FROM webhook_events WHERE type = 'user.created'")
+        .fetch_one(&site.stack.app.db)
+        .await
+        .unwrap();
+    let event: Value = serde_json::from_str(&body).unwrap();
+    let data = &event["data"];
+    assert_eq!(data["user"]["email"], "ana@example.test");
+    assert_eq!(data["user"]["email_verified"], true);
+
+    // Wrong verifier: the code is used up all the same.
+    let r = site.exchange(&code, &"x".repeat(43)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.json()["error"], "invalid_grant");
+    let r = site.exchange(&code, VERIFIER).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "single use");
+
+    // A new code through the SSO session (no page), then the exchange.
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(r.location().starts_with(CALLBACK), "SSO: straight back: {}", r.location());
+    let code = r.redirect_query()["code"].clone();
+    let r = site.exchange(&code, VERIFIER).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let tokens = r.json();
+    assert_eq!(tokens["token_type"], "Bearer");
+    assert_eq!(tokens["expires_in"], 600);
+    let id = site.claims(tokens["id_token"].as_str().unwrap()).await;
+    assert_eq!(id["iss"], format!("https://{HOST}"));
+    assert_eq!(id["aud"], site.client_id);
+    assert_eq!(id["nonce"], "n-1");
+    assert_eq!(id["email"], "ana@example.test");
+    assert_eq!(id["email_verified"], true);
+    assert_eq!(id["amr"], json!(["pwd"]));
+    let access = site.claims(tokens["access_token"].as_str().unwrap()).await;
+    assert_eq!(access["env"], "production");
+    assert_eq!(access["sub"], id["sub"]);
+    assert!(access["sid"].is_string());
+    assert_eq!(r.json()["error"], Value::Null);
+    let r = site.exchange(&code, VERIFIER).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    // Reusing the code revoked the tokens issued from it (RFC 6749 4.1.2).
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();
+    assert_eq!(site.refresh(&refresh).await.json()["error"], "invalid_grant");
+
+    // Again, and keep these tokens.
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    let tokens = site.exchange(&r.redirect_query()["code"], VERIFIER).await.json();
+    let access_token = tokens["access_token"].as_str().unwrap().to_owned();
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();
+
+    // /userinfo with the access token; an ID token is not an access token.
+    let info = site
+        .send(
+            None,
+            Request::builder().uri("/userinfo").header("authorization", format!("Bearer {access_token}")),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(info.status, StatusCode::OK, "{}", info.text);
+    assert_eq!(info.json()["email"], "ana@example.test");
+    let id_token = tokens["id_token"].as_str().unwrap();
+    let info = site
+        .send(
+            None,
+            Request::builder().uri("/userinfo").header("authorization", format!("Bearer {id_token}")),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(info.status, StatusCode::UNAUTHORIZED);
+
+    // Rotation: a new pair; the old token again within 30 s: the same pair.
+    let first = site.refresh(&refresh).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let first = first.json();
+    assert_ne!(first["refresh_token"], json!(refresh));
+    assert!(first["id_token"].is_string());
+    assert!(site.claims(first["id_token"].as_str().unwrap()).await.get("nonce").is_none(), "no nonce on refresh");
+    let again = site.refresh(&refresh).await.json();
+    assert_eq!(again, first, "the same answer within the grace period");
+    // The new token rotates on.
+    let second = site.refresh(first["refresh_token"].as_str().unwrap()).await.json();
+    assert!(second["refresh_token"].is_string(), "{second}");
+    // Thirty seconds later the old one is theft: family and session end.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.refresh_tokens SET rotated_at = now() - interval '31 seconds' WHERE rotated_at IS NOT NULL")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(site.refresh(&refresh).await.json()["error"], "invalid_grant");
+    assert_eq!(site.refresh(second["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+    assert_eq!(site.sessions().await, 0, "the SSO session is revoked");
+    let info = site
+        .send(
+            None,
+            Request::builder().uri("/userinfo").header("authorization", format!("Bearer {access_token}")),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(info.status, StatusCode::UNAUTHORIZED, "userinfo checks the session");
+
+    // Signed out by the revocation: /authorize shows the sign-in page; the
+    // password works, and consent is remembered.
+    let page = site.start(&mut b).await;
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/signin/password",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &page.field("flow")),
+                ("email", "ana@example.test"),
+                ("password", PASSWORD),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(r.location().starts_with(CALLBACK), "consented before: {}", r.location());
+    let tokens = site.exchange(&r.redirect_query()["code"], VERIFIER).await.json();
+
+    // /revoke ends the family.
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let r = site.post_form(None, "/revoke", &[("token", refresh), ("client_id", &site.client_id)], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.refresh(refresh).await.json()["error"], "invalid_grant");
+
+    // RP-initiated logout with an id_token_hint: no question, back to the app.
+    let path = format!(
+        "/logout?client_id={}&post_logout_redirect_uri={}&state=bye&id_token_hint={}",
+        site.client_id,
+        url::form_urlencoded::byte_serialize(LOGOUT_URI.as_bytes()).collect::<String>(),
+        tokens["id_token"].as_str().unwrap()
+    );
+    let r = site.get(&mut b, &path).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(r.location(), format!("{LOGOUT_URI}?state=bye"));
+    assert!(b.sso().is_none(), "cookie cleared");
+    assert_eq!(site.sessions().await, 0);
+    // An unregistered logout URI is refused.
+    let r = site
+        .get(
+            &mut b,
+            &format!("/logout?client_id={}&post_logout_redirect_uri=https%3A%2F%2Fevil.example%2F", site.client_id),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get("location").is_none());
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn logout_without_a_hint_asks_first() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.4:5000");
+    let r = site.sign_up(&mut b, "budi@example.test").await;
+    site.consent(&mut b, &r).await;
+    assert_eq!(site.sessions().await, 1);
+    let page = site.get(&mut b, "/logout").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert_eq!(site.sessions().await, 1, "a link alone signs no one out");
+    // Without the CSRF token: refused.
+    let r = site.post_form(Some(&mut b), "/logout", &[("csrf", "nope")], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = site.post_form(Some(&mut b), "/logout", &[("csrf", &page.field("csrf"))], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.sessions().await, 0);
+    assert!(b.sso().is_none());
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn email_codes_and_magic_links_work_in_the_asking_browser_only() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.5:5000");
+    let page = site.start(&mut b).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let sent = site
+        .post_form(
+            Some(&mut b),
+            "/signin/email",
+            &[("csrf", &csrf), ("flow", &flow), ("intent", "signin"), ("email", "citra@example.test")],
+            None,
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text);
+    let (_, link) = site.mail_to("citra@example.test").expect("mailed");
+    // Another browser (its own pre-session) cannot use the link.
+    let mut other = Browser::new("198.51.100.6:5000");
+    let confirm = site.get(&mut other, &format!("/signin/link?token={link}")).await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.text);
+    let r = site
+        .post_form(Some(&mut other), "/signin/link", &[("csrf", &confirm.field("csrf")), ("token", &link)], None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    // Following the link (a mail scanner) burns nothing; confirming does.
+    let confirm = site.get(&mut b, &format!("/signin/link?token={link}")).await;
+    let r =
+        site.post_form(Some(&mut b), "/signin/link", &[("csrf", &confirm.field("csrf")), ("token", &link)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(r.location().starts_with("/consent?flow="), "new user, signed up by code: {}", r.location());
+    let back = site.consent(&mut b, &r).await;
+    let tokens = site.exchange(&back.redirect_query()["code"], VERIFIER).await.json();
+    assert_eq!(site.claims(tokens["id_token"].as_str().unwrap()).await["amr"], json!(["otp"]));
+
+    // A second request within 60 s is silently not sent; the page is the same.
+    let mut c = Browser::new("198.51.100.7:5000");
+    let page = site.start(&mut c).await;
+    let before = site.mails();
+    let r = site
+        .post_form(
+            Some(&mut c),
+            "/signin/email",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &page.field("flow")),
+                ("intent", "signin"),
+                ("email", "citra@example.test"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(site.mails(), before, "one email per address per 60 s");
+
+    // Five wrong codes burn the code: the right one fails afterwards.
+    let page = site.start(&mut c).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let sent = site
+        .post_form(
+            Some(&mut c),
+            "/signin/email",
+            &[("csrf", &csrf), ("flow", &flow), ("intent", "signin"), ("email", "dewi@example.test")],
+            None,
+        )
+        .await;
+    let (code, _) = site.mail_to("dewi@example.test").unwrap();
+    let code_id = sent.field("code_id");
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..5 {
+        let r = site
+            .post_form(
+                Some(&mut c),
+                "/signin/code",
+                &[("csrf", &csrf), ("flow", &flow), ("code_id", &code_id), ("code", wrong)],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = site
+        .post_form(
+            Some(&mut c),
+            "/signin/code",
+            &[("csrf", &csrf), ("flow", &flow), ("code_id", &code_id), ("code", &code)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "burned after 5 attempts");
+
+    // Invite-only: an unknown address gets no mail and the same answer.
+    let ws = site.stack.owner.workspace_id;
+    site.stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({ "enabled": true, "slug": "biome", "signup": "invite_only", "methods": { "email_code": true, "password": true } }),
+        )
+        .await
+        .assert(StatusCode::OK, "");
+    site.stack.app.state.enduser.forget_workspace(ws);
+    let mut d = Browser::new("198.51.100.8:5000");
+    let page = site.start(&mut d).await;
+    let before = site.mails();
+    let r = site
+        .post_form(
+            Some(&mut d),
+            "/signin/email",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &page.field("flow")),
+                ("intent", "signin"),
+                ("email", "stranger@example.test"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.text.contains(&page.field("csrf")), "same code page");
+    assert_eq!(site.mails(), before, "no mail for an unknown address");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn password_reset_signs_out_everywhere_else() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.9:5000");
+    let r = site.sign_up(&mut b, "eko@example.test").await;
+    site.consent(&mut b, &r).await;
+    let mut other = Browser::new("198.51.100.10:5000");
+    let page = site.start(&mut other).await;
+    let flow = page.field("flow");
+    let csrf = page.field("csrf");
+    let forgot = site.get(&mut other, &format!("/signin?view=forgot&flow={flow}")).await;
+    assert_eq!(forgot.status, StatusCode::OK);
+    let mut admin = site.stack.admin().await;
+    // The sign-up code was under a minute ago: make room for the next one.
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '2 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let sent = site
+        .post_form(
+            Some(&mut other),
+            "/signin/email",
+            &[("csrf", &csrf), ("flow", &flow), ("intent", "reset"), ("email", "eko@example.test")],
+            None,
+        )
+        .await;
+    let (code, _) = site.mail_to("eko@example.test").unwrap();
+    let verified = site
+        .post_form(
+            Some(&mut other),
+            "/signin/code",
+            &[("csrf", &csrf), ("flow", &flow), ("code_id", &sent.field("code_id")), ("code", &code)],
+            None,
+        )
+        .await;
+    let ticket = verified.field("ticket");
+    // A weak password is refused, the ticket stays usable.
+    let r = site
+        .post_form(
+            Some(&mut other),
+            "/signin/password/set",
+            &[("csrf", &csrf), ("flow", &flow), ("ticket", &ticket), ("password", "1234567890")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = site
+        .post_form(
+            Some(&mut other),
+            "/signin/password/set",
+            &[("csrf", &csrf), ("flow", &flow), ("ticket", &ticket), ("password", "another unusual pass")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(site.sessions().await, 1, "only the new session is left");
+    // The first browser is signed out: /authorize shows the sign-in page.
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    assert!(r.location().starts_with("/signin?flow="), "{}", r.location());
+    // The ticket is bound to the browser that verified the code.
+    let page = site.start(&mut b).await;
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/signin/password/set",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &flow),
+                ("ticket", &ticket),
+                ("password", "a third unusual pass"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn brute_force_against_passwords_is_stopped() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.11:5000");
+    let r = site.sign_up(&mut b, "fajar@example.test").await;
+    site.consent(&mut b, &r).await;
+
+    let attempt = |addr: &'static str, email: &'static str, password: &'static str| {
+        let site = &site;
+        async move {
+            let mut browser = Browser::new(addr);
+            let page = site.start(&mut browser).await;
+            site.post_form(
+                Some(&mut browser),
+                "/signin/password",
+                &[
+                    ("csrf", &page.field("csrf")),
+                    ("flow", &page.field("flow")),
+                    ("email", email),
+                    ("password", password),
+                ],
+                None,
+            )
+            .await
+        }
+    };
+    // Unknown user and wrong password: the same answer.
+    let unknown = attempt("203.0.113.1:1", "nobody@example.test", "whatever-password").await;
+    let wrong = attempt("203.0.113.2:1", "fajar@example.test", "whatever-password").await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    let message = |p: &Page| p.text.split("role=\"alert\">").nth(1).unwrap().split('<').next().unwrap().to_owned();
+    assert_eq!(message(&unknown), message(&wrong));
+    // Five failures for the user (from different addresses): even the right
+    // password fails for 15 minutes.
+    for addr in ["203.0.113.3:1", "203.0.113.4:1", "203.0.113.5:1", "203.0.113.6:1"] {
+        assert_eq!(attempt(addr, "fajar@example.test", "wrong-password-x").await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(attempt("203.0.113.7:1", "fajar@example.test", PASSWORD).await.status, StatusCode::UNAUTHORIZED);
+    // Twenty failures from one address across users: 429 (one sign-in
+    // page, many posts: page loads have their own limit).
+    let mut one = Browser::new("203.0.113.50:1");
+    let page = site.start(&mut one).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    for i in 0..21 {
+        let email = format!("user{i}@example.test");
+        let r = site
+            .post_form(
+                Some(&mut one),
+                "/signin/password",
+                &[("csrf", &csrf), ("flow", &flow), ("email", &email), ("password", "wrong-password-y")],
+                None,
+            )
+            .await;
+        let expected = if i < 20 { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+        assert_eq!(r.status, expected, "attempt {i}");
+    }
+    // After the window (simulated), the right password works again.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.attempts SET at = now() - interval '16 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let r = attempt("203.0.113.8:1", "fajar@example.test", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    // Page loads per address: 60 a minute.
+    let mut flood = Browser::new("203.0.113.99:1");
+    let mut limited = false;
+    for _ in 0..70 {
+        if site.get(&mut flood, &site.authorize_path("")).await.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "page loads are limited per address");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn token_endpoint_checks_clients_and_csrf_protects_forms() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.12:5000");
+    let r = site.sign_up(&mut b, "gita@example.test").await;
+    let back = site.consent(&mut b, &r).await;
+    let code = back.redirect_query()["code"].clone();
+    // A wrong secret key: invalid_client, Basic challenge.
+    let r = site
+        .post_form(
+            None,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", VERIFIER),
+            ],
+            Some("oxs_wrongwrongwrongwrongwrongwrongwrongwrongwr"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    assert_eq!(r.json()["error"], "invalid_client");
+    // The code still works for the right client, with the right redirect URI only.
+    let r = site
+        .post_form(
+            None,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", "https://app.example.test/other"),
+                ("code_verifier", VERIFIER),
+                ("client_id", &site.client_id),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    let r = site.post_form(None, "/token", &[("grant_type", "password"), ("client_id", &site.client_id)], None).await;
+    assert_eq!(r.json()["error"], "unsupported_grant_type");
+    let r = site
+        .post_form(None, "/token", &[("grant_type", "authorization_code"), ("client_id", "zzzzzzzzzz")], None)
+        .await;
+    assert_eq!(r.json()["error"], "invalid_client");
+
+    // Form posts without the pre-session's CSRF token are refused.
+    let mut b = Browser::new("198.51.100.15:5000");
+    let page = site.start(&mut b).await;
+    let flow = page.field("flow");
+    for csrf in ["", "forged", &page.field("csrf")[1..]] {
+        let r = site
+            .post_form(
+                Some(&mut b),
+                "/signin/password",
+                &[("csrf", csrf), ("flow", &flow), ("email", "gita@example.test"), ("password", PASSWORD)],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{csrf}");
+    }
+    let mut stranger = Browser::new("198.51.100.13:5000");
+    let r = site
+        .post_form(
+            Some(&mut stranger),
+            "/signin/password",
+            &[("csrf", &page.field("csrf")), ("flow", &flow), ("email", "gita@example.test"), ("password", PASSWORD)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "another browser's token");
+    // A tampered flow is refused.
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/signin/password",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &format!("x{flow}")),
+                ("email", "gita@example.test"),
+                ("password", PASSWORD),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Deny on the consent page: access_denied back to the app.
+    let mut h = Browser::new("198.51.100.14:5000");
+    let r = site.sign_up(&mut h, "hana@example.test").await;
+    let consent = site.get(&mut h, &r.location()).await;
+    let denied = site
+        .post_form(
+            Some(&mut h),
+            "/consent",
+            &[("csrf", &consent.field("csrf")), ("flow", &consent.field("flow")), ("decision", "deny")],
+            None,
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::SEE_OTHER);
+    assert_eq!(denied.redirect_query()["error"], "access_denied");
+    assert_eq!(denied.redirect_query()["state"], "st-1");
+    // prompt=none with a session but no consent: consent_required.
+    let r = site.get(&mut h, &site.authorize_path("&prompt=none")).await;
+    assert_eq!(r.redirect_query()["error"], "consent_required");
+    site.stack.teardown().await;
+}

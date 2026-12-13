@@ -25,6 +25,11 @@ pub const CHANGE_REASON: HeaderName = HeaderName::from_static("x-change-reason")
 #[derive(Clone, Copy, Debug)]
 pub struct SpaResponse;
 
+/// Marks an error response whose body is a protocol's own (OAuth 2.0 errors
+/// are `{"error": …}` JSON, RFC 6749 5.2): it is not turned into a problem.
+#[derive(Clone, Copy, Debug)]
+pub struct ProtocolError;
+
 fn incoming_request_id(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(&REQUEST_ID)?.to_str().ok()?;
     let ok = (8..=64).contains(&value.len())
@@ -102,7 +107,7 @@ fn render_problem(mut response: Response, request_id: &str) -> Response {
             let already = response.headers().get(CONTENT_TYPE).is_some_and(|v| {
                 v.as_bytes().starts_with(b"application/problem+json") || v.as_bytes().starts_with(b"text/html")
             });
-            if already {
+            if already || response.extensions().get::<ProtocolError>().is_some() {
                 return response;
             }
             Problem::from_status(response.status())

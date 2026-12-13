@@ -1,0 +1,474 @@
+//! `GET /authorize` (OIDC authorization code flow with PKCE), the consent
+//! page (AU-04) and RP-initiated logout (auth.md "Endpoints").
+//!
+//! Until the client and its `redirect_uri` are known to be registered
+//! (exact match, no prefixes, no wildcards), every error is a page on the
+//! sign-in host and never a redirect: nothing here can be used as an open
+//! redirector. After that, errors go back to the app as `error=` on the
+//! registered URI (RFC 6749 4.1.2.1).
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{RawQuery, State};
+use axum::response::Response;
+use http::StatusCode;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::enduser::clients::Client;
+use crate::enduser::flow::{self, Flow, token_hash};
+use crate::enduser::pages::{Page, T, html};
+use crate::enduser::store::{self, Session};
+use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
+use crate::enduser::{connect, key_set};
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use crate::wsdb::Conn;
+
+/// Scopes of auth.md "Scopes"; others are ignored.
+pub const SCOPES: [&str; 5] = ["openid", "email", "profile", "offline_access", "attributes"];
+const STATE_MAX: usize = 1024;
+const NONCE_MAX: usize = 255;
+
+/// A PKCE `S256` challenge: 43 base64url characters (RFC 7636).
+fn is_challenge(value: &str) -> bool {
+    value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `GET /authorize`.
+pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let bad = |message| message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, message);
+    let Some(q) = pairs(query.as_deref().unwrap_or("").as_bytes()) else { return bad(T::BadRequest) };
+    let get = |name: &str| q.get(name).map(String::as_str).filter(|v| !v.is_empty());
+    let Some(client_id) = get("client_id") else { return bad(T::BadClient) };
+    let client = match web::client_of(&state, &ctx, client_id).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return bad(T::BadClient),
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    // Exactly one of the client's URIs, or nothing happens.
+    let Some(redirect_uri) = get("redirect_uri") else { return bad(T::BadClient) };
+    let Some(env) = client.redirect_env(redirect_uri) else { return bad(T::BadClient) };
+    let state_param = get("state");
+    let fail = |error: &str, description: &str| {
+        let mut pairs = vec![("error", error), ("error_description", description), ("iss", ctx.tenant.issuer.as_str())];
+        if let Some(s) = state_param {
+            pairs.push(("state", s));
+        }
+        match redirect_with(redirect_uri, &pairs) {
+            Some(location) => see_other(&location, &[]),
+            None => bad(T::BadClient),
+        }
+    };
+    if state_param.is_some_and(|s| s.len() > STATE_MAX) {
+        return bad(T::BadRequest);
+    }
+    if get("response_type") != Some("code") {
+        return fail("unsupported_response_type", "only response_type=code is supported");
+    }
+    if get("request").is_some() || get("request_uri").is_some() {
+        return fail("request_not_supported", "request objects are not supported");
+    }
+    if get("code_challenge_method") != Some("S256") {
+        return fail("invalid_request", "PKCE with code_challenge_method=S256 is required");
+    }
+    let Some(challenge) = get("code_challenge").filter(|c| is_challenge(c)) else {
+        return fail("invalid_request", "code_challenge must be a S256 challenge");
+    };
+    let scopes: Vec<&str> = get("scope").unwrap_or("").split(' ').filter(|s| SCOPES.contains(s)).collect();
+    if !scopes.contains(&"openid") {
+        return fail("invalid_scope", "the openid scope is required");
+    }
+    let scope = SCOPES.iter().filter(|s| scopes.contains(s)).copied().collect::<Vec<_>>().join(" ");
+    let nonce = get("nonce");
+    if nonce.is_some_and(|n| n.len() > NONCE_MAX) {
+        return fail("invalid_request", "nonce is too long");
+    }
+    let prompt: Vec<&str> = get("prompt").unwrap_or("").split(' ').filter(|p| !p.is_empty()).collect();
+    if prompt.iter().any(|p| !matches!(*p, "none" | "login" | "consent" | "select_account"))
+        || (prompt.contains(&"none") && prompt.len() > 1)
+    {
+        return fail("invalid_request", "unsupported prompt");
+    }
+    let max_age = match get("max_age").map(str::parse::<i64>) {
+        None => None,
+        Some(Ok(age)) if age >= 0 => Some(age),
+        Some(_) => return fail("invalid_request", "max_age must be a number of seconds"),
+    };
+    let login_hint = get("login_hint").and_then(web::email);
+    let now = OffsetDateTime::now_utc();
+    let mut flow = Flow {
+        client_id: client.id().to_owned(),
+        redirect_uri: redirect_uri.to_owned(),
+        state: state_param.map(str::to_owned),
+        nonce: nonce.map(str::to_owned),
+        code_challenge: challenge.to_owned(),
+        scope,
+        env: env.as_str().to_owned(),
+        fresh: prompt.contains(&"login"),
+        login_hint,
+        locale: get("ui_locales").filter(|l| l.len() <= 64).map(str::to_owned),
+        issued_at: now.unix_timestamp(),
+    };
+    let none = prompt.contains(&"none");
+    // A browser without an SSO cookie signs in: no database is woken.
+    let session = match (flow.fresh, ctx.sso_token()) {
+        (false, Some(token)) => {
+            let found = async {
+                let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+                let session = store::session(&mut conn, &token_hash(&token), Some(client.row.project_id)).await?;
+                Ok::<_, AppError>((conn, session))
+            };
+            match found.await {
+                Ok((conn, Some(session))) if session.user.active() => Some((conn, session)),
+                Ok(_) => None,
+                Err(err) => return failure_page(&ctx, lang, err),
+            }
+        }
+        _ => None,
+    };
+    let session = session.filter(|(_, s)| match max_age {
+        Some(age) => (now - s.auth_time).whole_seconds() <= age,
+        None => true,
+    });
+    if max_age.is_some() && session.is_none() {
+        flow.fresh = true;
+    }
+    match session {
+        Some((mut conn, session)) => {
+            if session.consented && !prompt.contains(&"consent") {
+                return finish(&ctx, &mut conn, &flow, &client, &session, &[]).await;
+            }
+            if none {
+                return fail("consent_required", "the user has not consented to this app");
+            }
+            see_other(&format!("/consent?flow={}", ctx.macs.flow(&flow)), &[])
+        }
+        None if none => fail("login_required", "the user is not signed in"),
+        None => see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
+    }
+}
+
+/// Issues the authorization code of a signed-in, consented flow and sends
+/// the browser back to the app (with `cookies`, e.g. a new SSO session).
+pub async fn finish(
+    ctx: &Ctx,
+    conn: &mut Conn,
+    flow: &Flow,
+    client: &Client,
+    session: &Session,
+    cookies: &[Option<http::HeaderValue>],
+) -> Response {
+    let lang = ctx.lang(Some(flow));
+    let issued = async {
+        let code = flow::new_token()?;
+        store::create_grant(
+            conn,
+            &store::NewGrant {
+                code_hash: &token_hash(&code),
+                family_id: Uuid::now_v7(),
+                client_id: &flow.client_id,
+                project_id: client.row.project_id,
+                redirect_uri: &flow.redirect_uri,
+                code_challenge: &flow.code_challenge,
+                user_id: session.user.id,
+                session_id: session.id,
+                scope: &flow.scope,
+                nonce: flow.nonce.as_deref(),
+                env: &flow.env,
+            },
+        )
+        .await?;
+        Ok::<_, AppError>(code)
+    };
+    let code = match issued.await {
+        Ok(code) => code,
+        Err(err) => return web::with_cookies(failure_page(ctx, lang, err), cookies),
+    };
+    let mut pairs = vec![("code", code.as_str()), ("iss", ctx.tenant.issuer.as_str())];
+    if let Some(s) = flow.state.as_deref() {
+        pairs.push(("state", s));
+    }
+    match redirect_with(&flow.redirect_uri, &pairs) {
+        Some(location) => see_other(&location, cookies),
+        None => message_page(ctx, Some(client), lang, StatusCode::BAD_REQUEST, T::BadClient),
+    }
+}
+
+/// Sends the browser back to the app with `error=access_denied` or another
+/// OAuth error.
+pub fn deny(ctx: &Ctx, flow: &Flow, error: &str) -> Response {
+    let mut pairs = vec![("error", error), ("iss", ctx.tenant.issuer.as_str())];
+    if let Some(s) = flow.state.as_deref() {
+        pairs.push(("state", s));
+    }
+    match redirect_with(&flow.redirect_uri, &pairs) {
+        Some(location) => see_other(&location, &[]),
+        None => message_page(ctx, None, ctx.lang(Some(flow)), StatusCode::BAD_REQUEST, T::BadClient),
+    }
+}
+
+/// After a sign-in: the code when the user consented to the project, else
+/// the consent page; without a flow, the "signed in" page.
+pub async fn continue_flow(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    flow: Option<&Flow>,
+    sso_token: &str,
+    cookies: &[Option<http::HeaderValue>],
+) -> Response {
+    let lang = ctx.lang(flow);
+    let Some(flow) = flow else {
+        return web::with_cookies(message_page(ctx, None, lang, StatusCode::OK, T::SignedIn), cookies);
+    };
+    let client = match web::client_of(state, ctx, &flow.client_id).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return message_page(ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient),
+        Err(err) => return failure_page(ctx, lang, err),
+    };
+    match store::session(conn, &token_hash(sso_token), Some(client.row.project_id)).await {
+        Ok(Some(session)) if session.consented => finish(ctx, conn, flow, &client, &session, cookies).await,
+        Ok(Some(_)) => see_other(&format!("/consent?flow={}", ctx.macs.flow(flow)), cookies),
+        Ok(None) => message_page(ctx, Some(&client), lang, StatusCode::BAD_REQUEST, T::Expired),
+        Err(err) => failure_page(ctx, lang, err.into()),
+    }
+}
+
+/// The flow and client of a page, or the page that says why not.
+async fn flow_and_client(state: &AppState, ctx: &Ctx, raw: Option<&String>) -> Result<(Flow, Arc<Client>), Response> {
+    let lang = ctx.lang(None);
+    let Some(flow) = raw.and_then(|f| ctx.macs.open_flow(f, OffsetDateTime::now_utc())) else {
+        return Err(message_page(ctx, None, lang, StatusCode::BAD_REQUEST, T::Expired));
+    };
+    match web::client_of(state, ctx, &flow.client_id).await {
+        Ok(Some(client)) if client.redirect_env(&flow.redirect_uri).is_some() => Ok((flow, client)),
+        Ok(_) => Err(message_page(ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient)),
+        Err(err) => Err(failure_page(ctx, lang, err)),
+    }
+}
+
+async fn current_session(state: &AppState, ctx: &Ctx, project: Uuid) -> AppResult<Option<(Conn, Session, String)>> {
+    let Some(token) = ctx.sso_token() else { return Ok(None) };
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let session = store::session(&mut conn, &token_hash(&token), Some(project)).await?;
+    Ok(session.filter(|s| s.user.active()).map(|s| (conn, s, token)))
+}
+
+/// `GET /consent?flow=…` (AU-04): what the project will receive.
+pub async fn consent_page(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let q = pairs(query.as_deref().unwrap_or("").as_bytes()).unwrap_or_default();
+    let (flow, client) = match flow_and_client(&state, &ctx, q.get("flow")).await {
+        Ok(found) => found,
+        Err(page) => return page,
+    };
+    let lang = ctx.lang(Some(&flow));
+    match current_session(&state, &ctx, client.row.project_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
+        Err(err) => return failure_page(&ctx, lang, err),
+    }
+    let (pre, cookie) = match ctx.pre_session() {
+        Ok(found) => found,
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    let mut page = Page::new(lang);
+    let title = page.t(T::ConsentTitle);
+    page.h1(title);
+    page.p(&format!("{} {}", client.branding.app_name, page.t(T::ConsentIntro)));
+    let mut items = String::from("<ul>");
+    for (scope, text) in [
+        ("openid", T::ScopeIdentity),
+        ("email", T::ScopeEmail),
+        ("profile", T::ScopeProfile),
+        ("attributes", T::ScopeAttributes),
+        ("offline_access", T::ScopeOffline),
+    ] {
+        if flow.has_scope(scope) {
+            items.push_str(&format!("<li>{}</li>", crate::enduser::pages::esc(page.t(text))));
+        }
+    }
+    items.push_str("</ul>");
+    page.raw(&items);
+    let sealed = ctx.macs.flow(&flow);
+    page.form("/consent", &ctx.macs.csrf(&pre), &[("flow", &sealed)]);
+    page.button(page.t(T::Allow), Some(("decision", "allow")), false);
+    page.button(page.t(T::Deny), Some(("decision", "deny")), true);
+    page.end_form();
+    web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(Some(&client)))), &[cookie])
+}
+
+/// `POST /consent`.
+pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let Some(form) = web::form(&ctx.headers, &body) else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
+    };
+    if !csrf_ok(&ctx, &form) {
+        return message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::Expired);
+    }
+    let (flow, client) = match flow_and_client(&state, &ctx, form.get("flow")).await {
+        Ok(found) => found,
+        Err(page) => return page,
+    };
+    let lang = ctx.lang(Some(&flow));
+    let (mut conn, session, _) = match current_session(&state, &ctx, client.row.project_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    if form.get("decision").map(String::as_str) != Some("allow") {
+        return deny(&ctx, &flow, "access_denied");
+    }
+    match store::consent(&mut conn, session.user.id, client.row.project_id, &flow.scope).await {
+        Ok(true) => crate::enduser::relay::relay_soon(&state, ctx.tenant.workspace_id),
+        Ok(false) => {}
+        Err(err) => return failure_page(&ctx, lang, err.into()),
+    }
+    finish(&ctx, &mut conn, &flow, &client, &session, &[]).await
+}
+
+/// Whether the form's CSRF token belongs to this browser's pre-session.
+pub fn csrf_ok(ctx: &Ctx, form: &std::collections::HashMap<String, String>) -> bool {
+    match (flow::token_cookie(&ctx.headers, flow::PRE_COOKIE), form.get("csrf")) {
+        (Some(pre), Some(token)) => ctx.macs.csrf_valid(&pre, token),
+        _ => false,
+    }
+}
+
+/// Where a logout may send the browser: a registered logout URI of the
+/// client, with `state`. `Err` when the URI is not registered.
+async fn logout_target(
+    state: &AppState,
+    ctx: &Ctx,
+    q: &std::collections::HashMap<String, String>,
+    hint_client: Option<String>,
+) -> Result<(Option<String>, Option<Arc<Client>>), ()> {
+    let get = |name: &str| q.get(name).map(String::as_str).filter(|v| !v.is_empty());
+    let client_id = get("client_id").map(str::to_owned).or(hint_client);
+    let client = match client_id {
+        Some(id) => web::client_of(state, ctx, &id).await.ok().flatten(),
+        None => None,
+    };
+    let Some(uri) = get("post_logout_redirect_uri") else { return Ok((None, client)) };
+    match &client {
+        Some(c) if c.logout_allowed(uri) => {
+            let location = match get("state") {
+                Some(s) => redirect_with(uri, &[("state", s)]),
+                None => Some(uri.to_owned()),
+            };
+            Ok((location, client))
+        }
+        _ => Err(()),
+    }
+}
+
+/// The client an `id_token_hint` was issued to, when it is one of ours
+/// (its expiry does not matter: RP-initiated logout 1.0).
+async fn hint_audience(state: &AppState, ctx: &Ctx, hint: Option<&String>) -> Option<String> {
+    let keys = key_set(state, ctx.tenant.workspace_id).await.ok()?;
+    let claims = keys.verify(hint?)?;
+    if !crate::enduser::keys::claims_valid(&claims, &ctx.tenant.issuer, None, OffsetDateTime::now_utc(), false) {
+        return None;
+    }
+    claims.get("aud").and_then(serde_json::Value::as_str).map(str::to_owned)
+}
+
+async fn end_session(state: &AppState, ctx: &Ctx) -> AppResult<()> {
+    if let Some(token) = ctx.sso_token() {
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        store::end_session(&mut conn, &token_hash(&token)).await?;
+    }
+    Ok(())
+}
+
+fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>) -> Response {
+    let cookies = [flow::clear_sso_cookie()];
+    match location {
+        Some(location) => see_other(&location, &cookies),
+        None => {
+            let lang = ctx.lang(None);
+            let mut page = Page::new(lang);
+            let title = page.t(T::LogoutTitle);
+            let text = page.t(T::SignedOut);
+            page.h1(title).p(text);
+            web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(client))), &cookies)
+        }
+    }
+}
+
+/// `GET /logout?client_id=&post_logout_redirect_uri=&state=&id_token_hint=`:
+/// with a valid `id_token_hint` the session ends at once; without one the
+/// user confirms (a plain link must not sign anyone out).
+pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let Some(q) = pairs(query.as_deref().unwrap_or("").as_bytes()) else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
+    };
+    let audience = hint_audience(&state, &ctx, q.get("id_token_hint")).await;
+    if let (Some(aud), Some(id)) = (&audience, q.get("client_id"))
+        && aud != id
+    {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
+    }
+    let Ok((location, client)) = logout_target(&state, &ctx, &q, audience.clone()).await else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient);
+    };
+    if audience.is_some() || ctx.sso_token().is_none() {
+        if let Err(err) = end_session(&state, &ctx).await {
+            return failure_page(&ctx, lang, err);
+        }
+        return signed_out(&ctx, client.as_deref(), location);
+    }
+    let (pre, cookie) = match ctx.pre_session() {
+        Ok(found) => found,
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    let mut page = Page::new(lang);
+    let title = page.t(T::LogoutTitle);
+    page.h1(title);
+    page.p(&format!("{} {}?", page.t(T::LogoutAsk), ctx.tenant.workspace_name));
+    let keep: Vec<(&str, &str)> = ["client_id", "post_logout_redirect_uri", "state"]
+        .into_iter()
+        .filter_map(|k| q.get(k).map(|v| (k, v.as_str())))
+        .collect();
+    page.form("/logout", &ctx.macs.csrf(&pre), &keep);
+    page.button(page.t(T::LogOut), None, false);
+    page.end_form();
+    web::with_cookies(html(StatusCode::OK, page.render(title, &ctx.brand(client.as_deref()))), &[cookie])
+}
+
+/// `POST /logout` (the confirmation).
+pub async fn logout_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let Some(form) = web::form(&ctx.headers, &body) else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
+    };
+    if !csrf_ok(&ctx, &form) {
+        return message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::Expired);
+    }
+    let Ok((location, client)) = logout_target(&state, &ctx, &form, None).await else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadClient);
+    };
+    if let Err(err) = end_session(&state, &ctx).await {
+        return failure_page(&ctx, lang, err);
+    }
+    signed_out(&ctx, client.as_deref(), location)
+}

@@ -3,9 +3,10 @@
 //! router, which terminates TLS for the sign-in hosts. The workspace is
 //! chosen by `Host` = `<slug>.<AUTH_DOMAIN>`; any other host is `404`.
 //!
-//! This slice serves the public keys only (`/.well-known/jwks.json`).
-//! Discovery, `/authorize`, `/token` and the sign-in pages come with the
-//! runtime's access to the Workspace DB (see the README, "Unified Auth").
+//! Serves discovery and the public keys, the OIDC endpoints
+//! ([`super::authorize`], [`super::token`]), the hosted pages
+//! ([`super::signin`]) and their stylesheet, billing's server API and pages,
+//! and the analytics event endpoint.
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use http::header::{CACHE_CONTROL, HOST};
 use http::{HeaderValue, StatusCode};
 use tower_http::catch_panic::CatchPanicLayer;
@@ -28,8 +29,33 @@ pub const CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const JWKS_CACHE: &str = "public, max-age=600";
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    use crate::enduser::{authorize, signin, token};
+    let form_limit = axum::extract::DefaultBodyLimit::max(crate::enduser::web::FORM_MAX);
+    // Called by apps (browser-only public clients included): no cookies, so
+    // any origin may call them.
+    let api = Router::new()
+        .route("/.well-known/openid-configuration", get(token::discovery))
         .route("/.well-known/jwks.json", get(jwks))
+        .route("/token", post(token::token))
+        .route("/userinfo", get(token::userinfo).post(token::userinfo))
+        .route("/revoke", post(token::revoke))
+        .layer(axum::middleware::from_fn(open_cors));
+    let pages = Router::new()
+        .route("/authorize", get(authorize::authorize))
+        .route("/consent", get(authorize::consent_page).post(authorize::consent_post))
+        .route("/logout", get(authorize::logout).post(authorize::logout_post))
+        .route("/signin", get(signin::signin_page))
+        .route("/signin/password", post(signin::password))
+        .route("/signin/email", post(signin::email_code))
+        .route("/signin/code", post(signin::code))
+        .route("/signin/link", get(signin::link_page).post(signin::link))
+        .route("/signin/password/set", post(signin::set_password))
+        .route("/assets/signin.css", get(stylesheet))
+        .route("/assets/accent/{file}", get(accent));
+    Router::new()
+        .merge(api)
+        .merge(pages)
+        .layer(form_limit)
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
         // Billing's server API, provider notifications and pay pages.
         .merge(crate::billing::runtime::routes())
@@ -79,6 +105,51 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
         Ok(None) => AppError::not_found().into_response(),
         Err(err) => err.into_response(),
     }
+}
+
+/// `Access-Control-Allow-Origin: *` and the preflight of the endpoints
+/// apps call directly (none of them reads a cookie).
+async fn open_cors(req: Request, next: Next) -> Response {
+    use http::header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE,
+    };
+    let preflight = req.method() == http::Method::OPTIONS;
+    let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    if preflight {
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type"));
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    }
+    response
+}
+
+/// Static for a day: the pages' stylesheet.
+const ASSET_CACHE: &str = "public, max-age=86400";
+
+async fn stylesheet() -> Response {
+    css(crate::enduser::pages::STYLESHEET.to_owned())
+}
+
+/// `/assets/accent/<rrggbb>.css`: a project's accent colour.
+async fn accent(Path(file): Path<String>) -> Response {
+    match file.strip_suffix(".css").and_then(crate::enduser::pages::accent_stylesheet) {
+        Some(body) => css(body),
+        None => AppError::not_found().into_response(),
+    }
+}
+
+fn css(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (http::header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8")),
+            (CACHE_CONTROL, HeaderValue::from_static(ASSET_CACHE)),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn jwks(State(state): State<AppState>, req: Request) -> Response {

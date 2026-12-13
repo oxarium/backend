@@ -1,0 +1,572 @@
+//! The sign-in flows' reads and writes in the Workspace DB (schemas `auth`
+//! and `auth_private`), as `platform` over [`crate::wsdb`]. One round trip
+//! per operation; every lookup goes through a primary key or an index of
+//! `auth_0002_schema`. Secrets are looked up by their SHA-256 (hex here,
+//! `bytea` there) and never stored in clear.
+
+use serde::Deserialize;
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::params;
+use crate::wsdb::{Conn, DbResult, rows, statement};
+
+/// `auth.users` columns the tokens and pages need.
+#[derive(Clone, Debug, Deserialize)]
+pub struct User {
+    pub id: Uuid,
+    pub email: String,
+    pub email_verified: bool,
+    pub name: Option<String>,
+    pub picture: Option<String>,
+    pub status: String,
+}
+
+impl User {
+    pub fn active(&self) -> bool {
+        self.status == "active"
+    }
+}
+
+const USER_JSON: &str = "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
+                         'name', u.name, 'picture', u.picture_url, 'status', u.status)";
+
+/// What a password sign-in needs, in one query.
+#[derive(Debug, Deserialize)]
+pub struct PasswordCheck {
+    pub user: Option<User>,
+    pub hash: Option<String>,
+    pub user_failures: i64,
+    pub address_failures: i64,
+}
+
+pub async fn password_check(
+    conn: &mut Conn,
+    email: &str,
+    user_key: &str,
+    address_key: &str,
+) -> DbResult<PasswordCheck> {
+    let window = super::limits::FAILURE_WINDOW_MIN;
+    let sql = format!(
+        "SELECT jsonb_build_object( \
+           'user', (SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1), \
+           'hash', (SELECT p.hash FROM auth.users u JOIN auth_private.passwords p ON p.user_id = u.id WHERE u.email = $1), \
+           'user_failures', (SELECT count(*) FROM auth_private.attempts \
+                              WHERE kind = 'password_user' AND key = decode($2, 'hex') AND at > now() - interval '{window} minutes'), \
+           'address_failures', (SELECT count(*) FROM auth_private.attempts \
+                              WHERE kind = 'password_address' AND key = decode($3, 'hex') AND at > now() - interval '{window} minutes'))"
+    );
+    conn.query_one(&sql, params![email, user_key, address_key]).await
+}
+
+/// Counts a failed password attempt for the user (by email) and the address.
+pub async fn password_failed(conn: &mut Conn, user_key: &str, address_key: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO auth_private.attempts (kind, key) VALUES ('password_user', decode($1, 'hex')), \
+                                                             ('password_address', decode($2, 'hex'))",
+        params![user_key, address_key],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Replaces an Argon2 hash that used older parameters.
+pub async fn rehash(conn: &mut Conn, user_id: Uuid, hash: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE auth_private.passwords SET hash = $2, updated_at = now() WHERE user_id = $1",
+        params![user_id, hash],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The user of a verified email: found, or created when `create` (sign-up
+/// allowed). The email is verified from now on and the identity recorded.
+pub async fn user_by_verified_email(
+    conn: &mut Conn,
+    email: &str,
+    create: bool,
+    provider: &str,
+) -> DbResult<Option<User>> {
+    let results = conn
+        .run(&[
+            statement(
+                "INSERT INTO auth.users (id, email, email_verified) SELECT $1::uuid, $2::text, true WHERE $3::boolean \
+                 ON CONFLICT (email) DO NOTHING",
+                params![Uuid::now_v7(), email, create],
+            ),
+            statement(
+                "UPDATE auth.users SET email_verified = true, updated_at = now() WHERE email = $1 AND NOT email_verified",
+                params![email],
+            ),
+            statement(
+                "INSERT INTO auth.identities (user_id, provider, subject) SELECT id, $2::text, $1::text FROM auth.users \
+                 WHERE email = $1 ON CONFLICT DO NOTHING",
+                params![email, provider],
+            ),
+            statement(&format!("SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1"), params![email]),
+        ])
+        .await?;
+    Ok(results.last().map(rows::<User>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Sets the user's password; every session of the user ends (auth.md
+/// "Recovery": a new password signs the user out everywhere else; the
+/// caller opens the new session afterwards).
+pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &str) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
+             ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, updated_at = now()",
+            params![user_id, hash],
+        ),
+        statement(
+            "INSERT INTO auth.identities (user_id, provider, subject) VALUES ($1, 'password', $2) ON CONFLICT DO NOTHING",
+            params![user_id, email],
+        ),
+        statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
+    ])
+    .await
+    .map(|_| ())
+}
+
+// ------------------------------------------------------------------ sessions
+
+pub struct NewSession<'a> {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub token_hash: &'a str,
+    pub amr: &'a str,
+    pub ip: Option<String>,
+    pub user_agent: Option<&'a str>,
+    /// The session this browser had before (replaced: a new token on every
+    /// sign-in, never a fixed one).
+    pub replaces: Option<&'a str>,
+}
+
+pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<()> {
+    let days = super::flow::SSO_MAX_AGE / 86_400;
+    let insert = format!(
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at) \
+         VALUES ($1, $2, decode($3, 'hex'), string_to_array($4, ','), $5, left($6, 300), now() + interval '{days} days')"
+    );
+    conn.run(&[
+        statement("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex')", params![s.replaces]),
+        statement(&insert, params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent]),
+        statement("UPDATE auth.users SET last_seen_at = now() WHERE id = $1", params![s.user_id]),
+    ])
+    .await
+    .map(|_| ())
+}
+
+/// A live SSO session with its user.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Session {
+    pub id: Uuid,
+    pub user: User,
+    #[serde(with = "time::serde::rfc3339")]
+    pub auth_time: OffsetDateTime,
+    pub amr: Vec<String>,
+    /// Whether the user consented to the project asked about.
+    #[serde(default)]
+    pub consented: bool,
+}
+
+/// The session of a cookie (and whether its user consented to `project`).
+/// A session seen again after an hour slides its 30 days forward.
+pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -> DbResult<Option<Session>> {
+    let days = super::flow::SSO_MAX_AGE / 86_400;
+    let results = conn
+        .run(&[
+            statement(
+                &format!(
+                    "UPDATE auth_private.sessions SET last_seen_at = now(), expires_at = now() + interval '{days} days' \
+                      WHERE token_hash = decode($1, 'hex') AND expires_at > now() \
+                        AND last_seen_at < now() - interval '1 hour'"
+                ),
+                params![token_hash],
+            ),
+            statement(
+                &format!(
+                    "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, \
+                            'consented', EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2)) \
+                       FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now()"
+                ),
+                params![token_hash, project],
+            ),
+        ])
+        .await?;
+    Ok(results.last().map(rows::<Session>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Ends a session; its refresh tokens and unused codes go with it (foreign
+/// keys `ON DELETE CASCADE`).
+pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
+    conn.execute("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex')", params![token_hash]).await
+}
+
+// ------------------------------------------------------------------ consent
+
+/// Records the user's consent to a project; the first one announces the
+/// user to the project (`user.created`, auth.md "Webhooks") in the same
+/// statement, so both or neither happen. Returns whether it was the first.
+pub async fn consent(conn: &mut Conn, user_id: Uuid, project_id: Uuid, scopes: &str) -> DbResult<bool> {
+    let sql = format!(
+        "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes) VALUES ($1, $2, string_to_array($3, ' ')) \
+                    ON CONFLICT DO NOTHING RETURNING user_id) \
+         INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
+         SELECT $4::uuid, 'user.created', $2::uuid, u.id, jsonb_build_object('subject', u.email, 'data', jsonb_build_object('user', \
+                {USER_JSON} || jsonb_build_object('attributes', {attrs}))) \
+           FROM c JOIN auth.users u ON u.id = c.user_id",
+        attrs = visible_attributes("u.id", "$2", false),
+    );
+    Ok(conn.execute(&sql, params![user_id, project_id, scopes, Uuid::now_v7()]).await? == 1)
+}
+
+/// `jsonb` of the attribute values a project sees of a user (workspace
+/// scope and its own); with `session_only` those marked
+/// `include_in_session` (the token's `attrs`).
+fn visible_attributes(user: &str, project: &str, session_only: bool) -> String {
+    let only = if session_only { " AND a.include_in_session" } else { "" };
+    format!(
+        "COALESCE((SELECT jsonb_object_agg(a.name, ua.value) FROM auth.user_attributes ua \
+                     JOIN auth.attributes a ON a.id = ua.attribute_id \
+                    WHERE ua.user_id = {user} AND (a.scope = 'workspace' OR a.project_id = {project}){only}), '{{}}'::jsonb)"
+    )
+}
+
+// ------------------------------------------------------------------ email codes
+
+pub struct NewCode<'a> {
+    pub id: Uuid,
+    pub email: &'a str,
+    /// `signin` or `password`.
+    pub purpose: &'a str,
+    pub code_hash: &'a str,
+    pub link_hash: &'a str,
+    pub browser_hash: &'a str,
+    pub flow: &'a str,
+    /// An address without a user may get a code (sign-up open).
+    pub allow_new: bool,
+}
+
+/// Stores a code unless the address had one in the last 60 s or five in
+/// the last hour, or may not sign in (auth.md "Limits": silently not sent).
+/// Returns whether it was stored (and so is to be sent).
+pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<bool> {
+    let n = conn
+        .execute(
+            "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at) \
+             SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), decode($6::text, 'hex'), $7::text, \
+                    now() + interval '10 minutes' \
+              WHERE NOT EXISTS (SELECT 1 FROM auth_private.codes WHERE email = $2 AND created_at > now() - interval '60 seconds') \
+                AND (SELECT count(*) FROM auth_private.codes WHERE email = $2 AND created_at > now() - interval '1 hour') < 5 \
+                AND NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
+                AND ($8::boolean OR EXISTS (SELECT 1 FROM auth.users WHERE email = $2))",
+            params![c.id, c.email, c.purpose, c.code_hash, c.link_hash, c.browser_hash, c.flow, c.allow_new],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
+/// A code row as an attempt sees it.
+#[derive(Debug, Deserialize)]
+pub struct CodeRow {
+    pub email: String,
+    pub purpose: String,
+    pub code_hash: String,
+    pub link_hash: String,
+    pub flow: String,
+}
+
+/// Counts an attempt on a live code of this browser and returns it; `None`
+/// when there is no such code, it expired, was used or has no attempts left.
+pub async fn code_attempt(conn: &mut Conn, id: Uuid, browser_hash: &str) -> DbResult<Option<CodeRow>> {
+    let sql = format!(
+        "UPDATE auth_private.codes SET attempts = attempts + 1 \
+          WHERE id = $1 AND browser_hash = decode($2, 'hex') AND consumed_at IS NULL AND expires_at > now() \
+            AND attempts < {} \
+         RETURNING jsonb_build_object('email', email, 'purpose', purpose, 'code_hash', encode(code_hash, 'hex'), \
+                                      'link_hash', encode(link_hash, 'hex'), 'flow', flow)",
+        super::limits::CODE_ATTEMPTS
+    );
+    conn.query_opt(&sql, params![id, browser_hash]).await
+}
+
+/// Uses the code up; `false` when another request was first.
+pub async fn consume_code(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
+    Ok(conn
+        .execute("UPDATE auth_private.codes SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL", params![id])
+        .await?
+        == 1)
+}
+
+// ------------------------------------------------------------------ authorization codes
+
+pub struct NewGrant<'a> {
+    pub code_hash: &'a str,
+    pub family_id: Uuid,
+    pub client_id: &'a str,
+    pub project_id: Uuid,
+    pub redirect_uri: &'a str,
+    pub code_challenge: &'a str,
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub scope: &'a str,
+    pub nonce: Option<&'a str>,
+    pub env: &'a str,
+}
+
+/// Stores an authorization code (60 s, single use).
+pub async fn create_grant(conn: &mut Conn, g: &NewGrant<'_>) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "INSERT INTO auth_private.grants (code_hash, family_id, client_id, project_id, redirect_uri, code_challenge, \
+                                              user_id, session_id, scope, nonce, env, expires_at) \
+             VALUES (decode($1, 'hex'), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + interval '60 seconds')",
+            params![
+                g.code_hash,
+                g.family_id,
+                g.client_id,
+                g.project_id,
+                g.redirect_uri,
+                g.code_challenge,
+                g.user_id,
+                g.session_id,
+                g.scope,
+                g.nonce,
+                g.env
+            ],
+        ),
+        statement(
+            "UPDATE auth.consents SET last_seen_at = now() WHERE user_id = $1 AND project_id = $2",
+            params![g.user_id, g.project_id],
+        ),
+    ])
+    .await
+    .map(|_| ())
+}
+
+/// Everything the token endpoint needs about a grant or refresh token.
+#[derive(Debug, Deserialize)]
+pub struct Granted {
+    pub family_id: Uuid,
+    pub client_id: String,
+    pub project_id: Uuid,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub code_challenge: Option<String>,
+    pub session_id: Uuid,
+    pub scope: String,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    pub env: String,
+    pub expired: bool,
+    pub user: User,
+    #[serde(with = "time::serde::rfc3339")]
+    pub auth_time: OffsetDateTime,
+    pub amr: Vec<String>,
+    pub attrs: Value,
+}
+
+/// Uses an authorization code up and returns it, unless it was used before
+/// (then every token issued from it is revoked: RFC 6749 4.1.2) or does
+/// not exist.
+pub async fn redeem_grant(conn: &mut Conn, code_hash: &str) -> DbResult<Option<Granted>> {
+    let sql = format!(
+        "UPDATE auth_private.grants g SET consumed_at = now() FROM auth.users u, auth_private.sessions s \
+          WHERE g.code_hash = decode($1, 'hex') AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
+         RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
+                     'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
+                     'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
+                     'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs})",
+        attrs = visible_attributes("u.id", "g.project_id", true),
+    );
+    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash]).await? {
+        return Ok(Some(granted));
+    }
+    conn.execute(
+        "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
+           (SELECT family_id FROM auth_private.grants WHERE code_hash = decode($1, 'hex'))",
+        params![code_hash],
+    )
+    .await?;
+    Ok(None)
+}
+
+// ------------------------------------------------------------------ refresh tokens
+
+pub struct NewRefresh<'a> {
+    pub id: Uuid,
+    pub family_id: Uuid,
+    pub token_hash: &'a str,
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub client_id: &'a str,
+    pub project_id: Uuid,
+    pub scope: &'a str,
+    pub env: &'a str,
+    pub confidential: bool,
+}
+
+/// Days a refresh token lives (sliding: each rotation starts anew).
+pub const REFRESH_DAYS: i64 = 30;
+
+fn insert_refresh(r: &NewRefresh<'_>) -> (String, Vec<Option<String>>) {
+    (
+        format!(
+            "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, project_id, \
+                                                      scope, env, confidential, expires_at) \
+             VALUES ($1, $2, decode($3, 'hex'), $4, $5, $6, $7, $8, $9, $10, now() + interval '{REFRESH_DAYS} days')"
+        ),
+        params![
+            r.id,
+            r.family_id,
+            r.token_hash,
+            r.user_id,
+            r.session_id,
+            r.client_id,
+            r.project_id,
+            r.scope,
+            r.env,
+            r.confidential
+        ],
+    )
+}
+
+pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<()> {
+    let (sql, params) = insert_refresh(r);
+    conn.execute(&sql, params).await.map(|_| ())
+}
+
+/// A refresh token as presented, locked for the rest of the transaction.
+#[derive(Debug, Deserialize)]
+pub struct Presented {
+    pub id: Uuid,
+    pub confidential: bool,
+    /// Seconds since its rotation (`None`: not rotated yet).
+    pub rotated_for: Option<f64>,
+    pub reply_key_id: Option<String>,
+    /// base64 of the sealed answer of its first use.
+    pub reply: Option<String>,
+    #[serde(flatten)]
+    pub granted: Granted,
+}
+
+/// Opens a transaction and locks the refresh token of `token_hash`. The
+/// caller ends the transaction ([`rotate`], [`revoke_family`] or
+/// [`Conn::commit`]).
+pub async fn lock_refresh(conn: &mut Conn, token_hash: &str) -> DbResult<Option<Presented>> {
+    conn.begin().await?;
+    let sql = format!(
+        "SELECT jsonb_build_object('id', t.id, 'confidential', t.confidential, \
+                  'rotated_for', EXTRACT(EPOCH FROM now() - t.rotated_at), 'reply_key_id', t.reply_key_id, \
+                  'reply', encode(t.reply_sealed, 'base64'), 'family_id', t.family_id, 'client_id', t.client_id, \
+                  'project_id', t.project_id, 'session_id', t.session_id, 'scope', t.scope, 'env', t.env, \
+                  'expired', t.expires_at <= now() OR s.expires_at <= now(), 'user', {USER_JSON}, \
+                  'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}) \
+           FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
+           JOIN auth_private.sessions s ON s.id = t.session_id \
+          WHERE t.token_hash = decode($1, 'hex') FOR UPDATE OF t",
+        attrs = visible_attributes("u.id", "t.project_id", true),
+    );
+    conn.query_opt(&sql, params![token_hash]).await
+}
+
+/// Rotates the locked token: the new one is stored, the old one remembers
+/// the sealed answer for the grace period, the session slides, and older
+/// answers of the family are forgotten. Commits.
+pub async fn rotate(
+    conn: &mut Conn,
+    old: Uuid,
+    new: &NewRefresh<'_>,
+    reply_key_id: &str,
+    reply_sealed: &[u8],
+) -> DbResult<()> {
+    let (insert, insert_params) = insert_refresh(new);
+    let days = super::flow::SSO_MAX_AGE / 86_400;
+    let slide = format!(
+        "UPDATE auth_private.sessions SET last_seen_at = now(), expires_at = now() + interval '{days} days' WHERE id = $1"
+    );
+    conn.run(&[
+        statement(&insert, insert_params),
+        statement(
+            "UPDATE auth_private.refresh_tokens SET rotated_at = now(), reply_key_id = $2, reply_sealed = decode($3, 'base64') \
+              WHERE id = $1",
+            params![old, reply_key_id, data_encoding::BASE64.encode(reply_sealed)],
+        ),
+        statement(
+            "UPDATE auth_private.refresh_tokens SET reply_key_id = NULL, reply_sealed = NULL \
+              WHERE family_id = $1 AND id <> $2 AND reply_sealed IS NOT NULL AND rotated_at < now() - interval '1 minute'",
+            params![new.family_id, old],
+        ),
+        statement(&slide, params![new.session_id]),
+        statement("COMMIT", Vec::new()),
+    ])
+    .await
+    .map(|_| ())
+}
+
+/// Theft (an old token used after the grace period), or a token of a
+/// banned user: the family and the SSO session end. Commits.
+pub async fn revoke_family(conn: &mut Conn, family_id: Uuid, session_id: Option<Uuid>) -> DbResult<()> {
+    conn.run(&[
+        statement("DELETE FROM auth_private.refresh_tokens WHERE family_id = $1", params![family_id]),
+        statement("DELETE FROM auth_private.sessions WHERE id = $1", params![session_id]),
+        statement("COMMIT", Vec::new()),
+    ])
+    .await
+    .map(|_| ())
+}
+
+/// RFC 7009: revokes the family of a refresh token of `client_id`.
+pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str) -> DbResult<u64> {
+    conn.execute(
+        "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
+           (SELECT family_id FROM auth_private.refresh_tokens WHERE token_hash = decode($1, 'hex') AND client_id = $2)",
+        params![token_hash, client_id],
+    )
+    .await
+}
+
+/// The user of an access token, while its session lasts and the user may
+/// sign in.
+pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid) -> DbResult<Option<User>> {
+    conn.query_opt(
+        &format!(
+            "SELECT {USER_JSON} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
+              WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND u.status = 'active'"
+        ),
+        params![user_id, session_id],
+    )
+    .await
+}
+
+/// Deletes what expired (codes, authorization codes, sessions with their
+/// tokens, failure rows), a bounded number per table and call.
+pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
+    let window = super::limits::FAILURE_WINDOW_MIN;
+    let purge = |table: &str, column: &str, condition: &str| {
+        format!(
+            "DELETE FROM auth_private.{table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM auth_private.{table} \
+              WHERE {column} {condition} LIMIT 1000))"
+        )
+    };
+    let codes = purge("codes", "expires_at", "< now() - interval '1 hour'");
+    let grants = purge("grants", "expires_at", "< now() - interval '1 hour'");
+    let refresh = purge("refresh_tokens", "expires_at", "< now()");
+    let sessions = purge("sessions", "expires_at", "< now()");
+    let attempts = purge("attempts", "at", &format!("< now() - interval '{window} minutes'"));
+    conn.run(&[
+        statement(&codes, Vec::new()),
+        statement(&grants, Vec::new()),
+        statement(&refresh, Vec::new()),
+        statement(&sessions, Vec::new()),
+        statement(&attempts, Vec::new()),
+    ])
+    .await
+    .map(|_| ())
+}

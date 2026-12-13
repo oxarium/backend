@@ -1,0 +1,474 @@
+//! The hosted pages (auth.md "Pages", AU-01): plain HTML and one
+//! stylesheet, no script, English and Bahasa Indonesia by
+//! `Accept-Language` (`ui_locales` overrides). Every value that reaches the
+//! markup goes through [`esc`]. Every page carries the CSP of the contract
+//! and `frame-ancestors 'none'`.
+
+use std::fmt::Write as _;
+
+use axum::response::{IntoResponse, Response};
+use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, StatusCode};
+
+/// auth.md "Pages".
+pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https:; \
+                       form-action 'self' https://accounts.google.com; frame-ancestors 'none'";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Id,
+}
+
+impl Lang {
+    fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Id => "id",
+        }
+    }
+
+    /// The first supported language of `ui_locales`, else of
+    /// `Accept-Language`, else English.
+    pub fn pick(ui_locales: Option<&str>, headers: &HeaderMap) -> Self {
+        let parse = |list: &str, sep: char| {
+            list.split(sep).take(10).find_map(|tag| {
+                let tag = tag.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                match tag.split(['-', '_']).next() {
+                    Some("id" | "in") => Some(Self::Id),
+                    Some("en") => Some(Self::En),
+                    _ => None,
+                }
+            })
+        };
+        ui_locales
+            .and_then(|l| parse(l, ' '))
+            .or_else(|| {
+                headers.get(http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).and_then(|v| parse(v, ','))
+            })
+            .unwrap_or(Self::En)
+    }
+}
+
+/// Every text of the pages.
+#[derive(Clone, Copy, Debug)]
+pub enum T {
+    SignInTo,
+    WithAccount,
+    Email,
+    Password,
+    NewPassword,
+    SignIn,
+    SendCode,
+    OrCode,
+    CreateAccount,
+    Forgot,
+    SignUpTitle,
+    ResetTitle,
+    Continue,
+    CodeSentTitle,
+    CodeSent,
+    Code,
+    Verify,
+    SetPasswordTitle,
+    PasswordRules,
+    ConsentTitle,
+    ConsentIntro,
+    ScopeIdentity,
+    ScopeEmail,
+    ScopeProfile,
+    ScopeOffline,
+    ScopeAttributes,
+    Allow,
+    Deny,
+    SignedInTitle,
+    SignedIn,
+    LogoutTitle,
+    LogoutAsk,
+    LogOut,
+    SignedOut,
+    Terms,
+    Privacy,
+    BadCredentials,
+    BadCode,
+    CannotSignIn,
+    TooMany,
+    Expired,
+    WeakPassword,
+    InvalidEmail,
+    MailFailed,
+    TryLater,
+    BadRequest,
+    BadClient,
+    LinkTitle,
+    LinkAsk,
+    StartOver,
+}
+
+pub fn t(lang: Lang, key: T) -> &'static str {
+    use T::*;
+    match (lang, key) {
+        (Lang::En, SignInTo) => "Sign in to",
+        (Lang::Id, SignInTo) => "Masuk ke",
+        (Lang::En, WithAccount) => "with your account of",
+        (Lang::Id, WithAccount) => "dengan akun",
+        (Lang::En, Email) => "Email",
+        (Lang::Id, Email) => "Email",
+        (Lang::En, Password) => "Password",
+        (Lang::Id, Password) => "Kata sandi",
+        (Lang::En, NewPassword) => "New password",
+        (Lang::Id, NewPassword) => "Kata sandi baru",
+        (Lang::En, SignIn) => "Sign in",
+        (Lang::Id, SignIn) => "Masuk",
+        (Lang::En, SendCode) => "Email me a code",
+        (Lang::Id, SendCode) => "Kirim kode ke email saya",
+        (Lang::En, OrCode) => "Or sign in with a code sent to your email",
+        (Lang::Id, OrCode) => "Atau masuk dengan kode yang dikirim ke email Anda",
+        (Lang::En, CreateAccount) => "Create an account",
+        (Lang::Id, CreateAccount) => "Buat akun",
+        (Lang::En, Forgot) => "Forgot your password?",
+        (Lang::Id, Forgot) => "Lupa kata sandi?",
+        (Lang::En, SignUpTitle) => "Create your account",
+        (Lang::Id, SignUpTitle) => "Buat akun Anda",
+        (Lang::En, ResetTitle) => "Reset your password",
+        (Lang::Id, ResetTitle) => "Atur ulang kata sandi",
+        (Lang::En, Continue) => "Continue",
+        (Lang::Id, Continue) => "Lanjutkan",
+        (Lang::En, CodeSentTitle) => "Check your email",
+        (Lang::Id, CodeSentTitle) => "Periksa email Anda",
+        (Lang::En, CodeSent) => {
+            "If this address can sign in, we sent it a 6-digit code and a link. The code is valid for 10 minutes."
+        }
+        (Lang::Id, CodeSent) => {
+            "Jika alamat ini dapat masuk, kami telah mengirim kode 6 digit dan tautan. Kode berlaku 10 menit."
+        }
+        (Lang::En, Code) => "Code",
+        (Lang::Id, Code) => "Kode",
+        (Lang::En, Verify) => "Verify",
+        (Lang::Id, Verify) => "Verifikasi",
+        (Lang::En, SetPasswordTitle) => "Choose a password",
+        (Lang::Id, SetPasswordTitle) => "Pilih kata sandi",
+        (Lang::En, PasswordRules) => "10 to 128 characters, not a common password and not your email.",
+        (Lang::Id, PasswordRules) => "10 sampai 128 karakter, bukan kata sandi umum dan bukan email Anda.",
+        (Lang::En, ConsentTitle) => "Allow access",
+        (Lang::Id, ConsentTitle) => "Izinkan akses",
+        (Lang::En, ConsentIntro) => "wants to use your account. It will receive:",
+        (Lang::Id, ConsentIntro) => "ingin menggunakan akun Anda. Aplikasi ini akan menerima:",
+        (Lang::En, ScopeIdentity) => "A user id for you",
+        (Lang::Id, ScopeIdentity) => "ID pengguna Anda",
+        (Lang::En, ScopeEmail) => "Your email address",
+        (Lang::Id, ScopeEmail) => "Alamat email Anda",
+        (Lang::En, ScopeProfile) => "Your name and picture",
+        (Lang::Id, ScopeProfile) => "Nama dan foto Anda",
+        (Lang::En, ScopeOffline) => "Access while you are away (stays signed in)",
+        (Lang::Id, ScopeOffline) => "Akses saat Anda tidak aktif (tetap masuk)",
+        (Lang::En, ScopeAttributes) => "The attributes of your account",
+        (Lang::Id, ScopeAttributes) => "Atribut akun Anda",
+        (Lang::En, Allow) => "Allow",
+        (Lang::Id, Allow) => "Izinkan",
+        (Lang::En, Deny) => "Deny",
+        (Lang::Id, Deny) => "Tolak",
+        (Lang::En, SignedInTitle) => "You are signed in",
+        (Lang::Id, SignedInTitle) => "Anda sudah masuk",
+        (Lang::En, SignedIn) => "Return to the app you came from.",
+        (Lang::Id, SignedIn) => "Kembali ke aplikasi asal Anda.",
+        (Lang::En, LogoutTitle) => "Sign out",
+        (Lang::Id, LogoutTitle) => "Keluar",
+        (Lang::En, LogoutAsk) => "Do you want to sign out of",
+        (Lang::Id, LogoutAsk) => "Apakah Anda ingin keluar dari",
+        (Lang::En, LogOut) => "Sign out",
+        (Lang::Id, LogOut) => "Keluar",
+        (Lang::En, SignedOut) => "You are signed out.",
+        (Lang::Id, SignedOut) => "Anda sudah keluar.",
+        (Lang::En, Terms) => "Terms",
+        (Lang::Id, Terms) => "Ketentuan",
+        (Lang::En, Privacy) => "Privacy",
+        (Lang::Id, Privacy) => "Privasi",
+        (Lang::En, BadCredentials) => "The email or password is not correct.",
+        (Lang::Id, BadCredentials) => "Email atau kata sandi salah.",
+        (Lang::En, BadCode) => "This code is not valid or has expired. Ask for a new one.",
+        (Lang::Id, BadCode) => "Kode tidak valid atau sudah kedaluwarsa. Minta kode baru.",
+        (Lang::En, CannotSignIn) => "This account cannot sign in.",
+        (Lang::Id, CannotSignIn) => "Akun ini tidak dapat masuk.",
+        (Lang::En, TooMany) => "Too many attempts. Wait a few minutes and try again.",
+        (Lang::Id, TooMany) => "Terlalu banyak percobaan. Tunggu beberapa menit lalu coba lagi.",
+        (Lang::En, Expired) => "This page has expired. Start again from the app.",
+        (Lang::Id, Expired) => "Halaman ini sudah kedaluwarsa. Mulai lagi dari aplikasi.",
+        (Lang::En, WeakPassword) => "Choose another password: 10 to 128 characters, not common, not your email.",
+        (Lang::Id, WeakPassword) => "Pilih kata sandi lain: 10 sampai 128 karakter, bukan yang umum, bukan email Anda.",
+        (Lang::En, InvalidEmail) => "Enter a valid email address.",
+        (Lang::Id, InvalidEmail) => "Masukkan alamat email yang valid.",
+        (Lang::En, MailFailed) => "The email could not be sent right now. Try again in a moment.",
+        (Lang::Id, MailFailed) => "Email tidak dapat dikirim saat ini. Coba lagi sebentar lagi.",
+        (Lang::En, TryLater) => "Sign-in is not available right now. Try again in a moment.",
+        (Lang::Id, TryLater) => "Masuk tidak tersedia saat ini. Coba lagi sebentar lagi.",
+        (Lang::En, BadRequest) => "This sign-in request is not valid.",
+        (Lang::Id, BadRequest) => "Permintaan masuk ini tidak valid.",
+        (Lang::En, BadClient) => "The app or its return address is not registered. Contact the app's owner.",
+        (Lang::Id, BadClient) => "Aplikasi atau alamat kembalinya tidak terdaftar. Hubungi pemilik aplikasi.",
+        (Lang::En, LinkTitle) => "Continue signing in",
+        (Lang::Id, LinkTitle) => "Lanjutkan masuk",
+        (Lang::En, LinkAsk) => "Continue signing in with the link from your email?",
+        (Lang::Id, LinkAsk) => "Lanjutkan masuk dengan tautan dari email Anda?",
+        (Lang::En, StartOver) => "Start over",
+        (Lang::Id, StartOver) => "Mulai lagi",
+    }
+}
+
+/// HTML-escapes text and attribute values.
+pub fn esc(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Who the page is for: the project that started the flow and its workspace.
+pub struct Brand<'a> {
+    pub workspace: &'a str,
+    pub app: Option<&'a str>,
+    pub accent: &'a str,
+    pub logo_url: Option<&'a str>,
+    pub terms_url: Option<&'a str>,
+    pub privacy_url: Option<&'a str>,
+}
+
+/// A page being written.
+pub struct Page {
+    pub lang: Lang,
+    body: String,
+}
+
+impl Page {
+    pub fn new(lang: Lang) -> Self {
+        Self { lang, body: String::with_capacity(2048) }
+    }
+
+    pub fn t(&self, key: T) -> &'static str {
+        t(self.lang, key)
+    }
+
+    pub fn raw(&mut self, html: &str) -> &mut Self {
+        self.body.push_str(html);
+        self
+    }
+
+    pub fn h1(&mut self, text: &str) -> &mut Self {
+        let _ = write!(self.body, "<h1>{}</h1>", esc(text));
+        self
+    }
+
+    pub fn p(&mut self, text: &str) -> &mut Self {
+        let _ = write!(self.body, "<p>{}</p>", esc(text));
+        self
+    }
+
+    pub fn error(&mut self, text: Option<&str>) -> &mut Self {
+        if let Some(text) = text {
+            let _ = write!(self.body, "<p class=\"error\" role=\"alert\">{}</p>", esc(text));
+        }
+        self
+    }
+
+    /// `<form method=post action=…>` with the CSRF token and hidden fields.
+    pub fn form(&mut self, action: &str, csrf: &str, hidden: &[(&str, &str)]) -> &mut Self {
+        let _ = write!(
+            self.body,
+            "<form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+            esc(action),
+            esc(csrf)
+        );
+        for (name, value) in hidden {
+            let _ = write!(self.body, "<input type=\"hidden\" name=\"{}\" value=\"{}\">", esc(name), esc(value));
+        }
+        self
+    }
+
+    pub fn input(&mut self, label: &str, name: &str, kind: &str, value: &str, extra: &str) -> &mut Self {
+        let _ = write!(
+            self.body,
+            "<label>{}<input name=\"{}\" type=\"{}\" value=\"{}\" required {}></label>",
+            esc(label),
+            esc(name),
+            esc(kind),
+            esc(value),
+            extra
+        );
+        self
+    }
+
+    pub fn button(&mut self, text: &str, name: Option<(&str, &str)>, secondary: bool) -> &mut Self {
+        let class = if secondary { " class=\"secondary\"" } else { "" };
+        let named = name.map(|(n, v)| format!(" name=\"{}\" value=\"{}\"", esc(n), esc(v))).unwrap_or_default();
+        let _ = write!(self.body, "<button type=\"submit\"{class}{named}>{}</button>", esc(text));
+        self
+    }
+
+    pub fn end_form(&mut self) -> &mut Self {
+        self.body.push_str("</form>");
+        self
+    }
+
+    pub fn link(&mut self, href: &str, text: &str) -> &mut Self {
+        let _ = write!(self.body, "<p class=\"link\"><a href=\"{}\">{}</a></p>", esc(href), esc(text));
+        self
+    }
+
+    /// The whole document.
+    pub fn render(&self, title: &str, brand: &Brand<'_>) -> String {
+        let mut out = String::with_capacity(self.body.len() + 1024);
+        let accent = brand.accent.trim_start_matches('#');
+        let _ = write!(
+            out,
+            "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+             <meta name=\"referrer\" content=\"no-referrer\"><title>{}</title>\
+             <link rel=\"stylesheet\" href=\"/assets/signin.css\">\
+             <link rel=\"stylesheet\" href=\"/assets/accent/{}.css\"></head><body><main>",
+            self.lang.code(),
+            esc(title),
+            esc(accent)
+        );
+        if let Some(logo) = brand.logo_url.filter(|u| u.starts_with("https://")) {
+            let _ = write!(out, "<img class=\"logo\" src=\"{}\" alt=\"\">", esc(logo));
+        }
+        let _ = write!(out, "<p class=\"brand\">{} ", esc(self.t(T::SignInTo)));
+        match brand.app {
+            Some(app) => {
+                let _ = write!(
+                    out,
+                    "<strong>{}</strong> {} <strong>{}</strong>",
+                    esc(app),
+                    esc(self.t(T::WithAccount)),
+                    esc(brand.workspace)
+                );
+            }
+            None => {
+                let _ = write!(out, "<strong>{}</strong>", esc(brand.workspace));
+            }
+        }
+        out.push_str("</p>");
+        out.push_str(&self.body);
+        let links: Vec<String> = [(brand.terms_url, T::Terms), (brand.privacy_url, T::Privacy)]
+            .into_iter()
+            .filter_map(|(url, key)| {
+                url.filter(|u| u.starts_with("https://"))
+                    .map(|u| format!("<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>", esc(u), esc(self.t(key))))
+            })
+            .collect();
+        if !links.is_empty() {
+            let _ = write!(out, "<footer>{}</footer>", links.join(" · "));
+        }
+        out.push_str("</main></body></html>");
+        out
+    }
+}
+
+/// An HTML answer with the pages' headers.
+pub fn html(status: StatusCode, document: String) -> Response {
+    let mut response = (status, document).into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(http::header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `/assets/signin.css`.
+pub const STYLESHEET: &str = "\
+*{box-sizing:border-box}\
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+font:16px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:#f4f5f7;color:#16181d}\
+main{width:100%;max-width:400px;margin:24px;padding:32px;background:#fff;border-radius:12px;\
+box-shadow:0 1px 3px rgba(0,0,0,.08),0 8px 24px rgba(0,0,0,.06)}\
+h1{font-size:22px;margin:0 0 16px}\
+.brand{color:#555;margin:0 0 20px;font-size:14px}\
+.logo{display:block;max-height:48px;max-width:160px;margin:0 0 16px}\
+label{display:block;margin:0 0 14px;font-size:14px;font-weight:600}\
+input{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;border:1px solid #c9ccd3;border-radius:8px}\
+input:focus{outline:2px solid var(--accent);outline-offset:1px}\
+button{width:100%;padding:11px;font:inherit;font-weight:600;border:0;border-radius:8px;\
+background:var(--accent);color:var(--on-accent);cursor:pointer;margin:4px 0 8px}\
+button.secondary{background:#e9eaee;color:#16181d}\
+form{margin:0 0 16px}\
+.error{color:#a3111a;background:#fdecee;padding:10px 12px;border-radius:8px;font-size:14px}\
+.link{margin:8px 0;font-size:14px}\
+a{color:inherit}\
+ul{padding-left:20px}\
+footer{margin-top:24px;font-size:13px;color:#666}\
+@media (prefers-color-scheme:dark){body{background:#111317;color:#e8e9ec}main{background:#1b1e24}\
+.brand,footer{color:#a4a8b1}input{background:#111317;color:inherit;border-color:#3a3f49}\
+button.secondary{background:#2a2e36;color:#e8e9ec}.error{background:#3a1418;color:#ffb3b9}}";
+
+/// `/assets/accent/<rrggbb>.css`: the project's colour and the text colour
+/// with the better contrast on it (WCAG relative luminance).
+pub fn accent_stylesheet(hex: &str) -> Option<String> {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |i: usize| {
+        let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0)) / 255.0;
+        if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+    // Contrast with white is 1.05 / (L + 0.05), with near-black (L + 0.05) / 0.06.
+    let on = if 1.05 / (luminance + 0.05) >= (luminance + 0.05) / 0.06 { "#ffffff" } else { "#111111" };
+    Some(format!(":root{{--accent:#{};--on-accent:{on}}}", hex.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaping() {
+        assert_eq!(esc("<a href=\"x\">'&'</a>"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
+    }
+
+    #[test]
+    fn languages() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(Lang::pick(None, &headers), Lang::En);
+        headers.insert(http::header::ACCEPT_LANGUAGE, HeaderValue::from_static("id-ID,id;q=0.9,en;q=0.8"));
+        assert_eq!(Lang::pick(None, &headers), Lang::Id);
+        assert_eq!(Lang::pick(Some("en"), &headers), Lang::En, "ui_locales overrides");
+        assert_eq!(Lang::pick(Some("fr de"), &headers), Lang::Id);
+        headers.insert(http::header::ACCEPT_LANGUAGE, HeaderValue::from_static("fr, en-GB;q=0.5"));
+        assert_eq!(Lang::pick(None, &headers), Lang::En);
+    }
+
+    #[test]
+    fn accent_contrast() {
+        assert_eq!(accent_stylesheet("FFE600").as_deref(), Some(":root{--accent:#ffe600;--on-accent:#111111}"));
+        assert_eq!(accent_stylesheet("1d4ed8").as_deref(), Some(":root{--accent:#1d4ed8;--on-accent:#ffffff}"));
+        assert_eq!(accent_stylesheet("1d4ed"), None);
+        assert_eq!(accent_stylesheet("zzzzzz"), None);
+    }
+
+    #[test]
+    fn pages_escape_brand_values() {
+        let brand = Brand {
+            workspace: "<script>",
+            app: Some("A&B"),
+            accent: "#1d4ed8",
+            logo_url: Some("javascript:alert(1)"),
+            terms_url: Some("https://example.test/terms?a=1&b=\"2\""),
+            privacy_url: None,
+        };
+        let mut page = Page::new(Lang::En);
+        page.h1("x");
+        let html = page.render("t", &brand);
+        assert!(html.contains("&lt;script&gt;") && !html.contains("<script>"));
+        assert!(html.contains("A&amp;B"));
+        assert!(!html.contains("javascript:"), "only https logos");
+        assert!(html.contains("b=&quot;2&quot;"));
+    }
+}

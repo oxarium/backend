@@ -258,6 +258,11 @@ pub enum Aad<'a> {
     BillingCredentials {
         connection_id: Uuid,
     },
+    /// The answer a rotated refresh token repeats for 30 s (JSON).
+    AuthRefreshReply {
+        workspace_id: Uuid,
+        token_id: Uuid,
+    },
 }
 
 impl Aad<'_> {
@@ -338,6 +343,12 @@ impl Aad<'_> {
             Self::BillingCredentials { connection_id } => {
                 out.extend_from_slice(b"billing-credentials/v1/");
                 out.extend_from_slice(connection_id.as_bytes());
+            }
+            Self::AuthRefreshReply { workspace_id, token_id } => {
+                out.extend_from_slice(b"auth-refresh-reply/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(token_id.as_bytes());
             }
         }
         out

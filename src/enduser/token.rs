@@ -1,0 +1,530 @@
+//! `POST /token` (authorization code with PKCE, refresh token with
+//! rotation), `GET|POST /userinfo`, `POST /revoke` (RFC 7009) and the
+//! discovery document (auth.md "Endpoints", "Tokens").
+//!
+//! Codes and refresh tokens are 256-bit random values stored as SHA-256;
+//! PKCE verifiers, secret keys and stored hashes are compared in constant
+//! time. Every failure answers after the same minimum delay, so
+//! `invalid_client` and `invalid_grant` look alike in timing.
+
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use data_encoding::{BASE64, BASE64URL_NOPAD};
+use http::header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA, WWW_AUTHENTICATE};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::{Aad, looks_like_secret_key, sha256};
+use crate::enduser::flow::{is_token, new_token, token_hash};
+use crate::enduser::keys::{KeySet, claims_valid};
+use crate::enduser::store::{self, Granted, NewRefresh, User};
+use crate::enduser::web::{self, Ctx};
+use crate::enduser::{Tenant, connect, key_set};
+use crate::error::AppError;
+use crate::repo;
+use crate::state::AppState;
+
+/// ID and access tokens live 10 minutes (auth.md "Tokens").
+pub const TOKEN_TTL_S: i64 = 600;
+/// A refresh token used again within this long of its rotation gets the
+/// same answer as its first use.
+pub const REFRESH_GRACE_S: f64 = 30.0;
+/// Failures answer no sooner than this after the request arrived.
+const FAILURE_FLOOR: Duration = Duration::from_millis(250);
+const CACHE: &str = "public, max-age=600";
+
+/// An OAuth error answer (RFC 6749 5.2).
+pub struct OAuthError {
+    status: StatusCode,
+    error: &'static str,
+    description: &'static str,
+    basic: bool,
+}
+
+impl OAuthError {
+    fn new(status: StatusCode, error: &'static str, description: &'static str) -> Self {
+        Self { status, error, description, basic: false }
+    }
+
+    fn invalid_grant() -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_grant", "the code or token is not valid")
+    }
+
+    fn invalid_client() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed")
+    }
+
+    fn invalid_request(description: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request", description)
+    }
+
+    fn unavailable() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again in a moment")
+    }
+}
+
+impl From<AppError> for OAuthError {
+    fn from(err: AppError) -> Self {
+        match err.status() {
+            StatusCode::TOO_MANY_REQUESTS => Self::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many requests"),
+            StatusCode::INTERNAL_SERVER_ERROR => {
+                tracing::error!(error = %err, "token endpoint failed");
+                Self::unavailable()
+            }
+            _ => Self::unavailable(),
+        }
+    }
+}
+
+impl From<crate::wsdb::DbError> for OAuthError {
+    fn from(err: crate::wsdb::DbError) -> Self {
+        AppError::from(err).into()
+    }
+}
+
+impl IntoResponse for OAuthError {
+    fn into_response(self) -> Response {
+        let mut response =
+            (self.status, Json(json!({ "error": self.error, "error_description": self.description }))).into_response();
+        response.extensions_mut().insert(crate::http::middleware::ProtocolError);
+        let headers = response.headers_mut();
+        no_store(headers);
+        if self.basic {
+            headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"oxarium\""));
+        }
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            headers.insert(http::header::RETRY_AFTER, HeaderValue::from_static("2"));
+        }
+        response
+    }
+}
+
+fn no_store(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+}
+
+// ------------------------------------------------------------------ discovery
+
+/// `GET /.well-known/openid-configuration`: only what the runtime serves.
+pub async fn discovery(ctx: Ctx) -> Response {
+    let issuer = &ctx.tenant.issuer;
+    let doc = json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "userinfo_endpoint": format!("{issuer}/userinfo"),
+        "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
+        "revocation_endpoint": format!("{issuer}/revoke"),
+        "end_session_endpoint": format!("{issuer}/logout"),
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["ES256"],
+        "scopes_supported": crate::enduser::authorize::SCOPES,
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "code_challenge_methods_supported": ["S256"],
+        "prompt_values_supported": ["none", "login", "consent"],
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "amr", "sid", "email",
+                             "email_verified", "name", "picture"],
+        "ui_locales_supported": ["en", "id"],
+        "authorization_response_iss_parameter_supported": true,
+        "request_parameter_supported": false,
+        "request_uri_parameter_supported": false,
+        "claims_parameter_supported": false,
+    });
+    let mut response = (StatusCode::OK, Json(doc)).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(CACHE));
+    response
+}
+
+// ------------------------------------------------------------------ minting
+
+/// The tokens of one answer.
+fn mint(
+    keys: &KeySet,
+    tenant: &Tenant,
+    g: &Granted,
+    nonce: Option<&str>,
+    refresh_token: Option<&str>,
+) -> Result<Value, AppError> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let has = |scope: &str| g.scope.split(' ').any(|s| s == scope);
+    let mut access = json!({
+        "iss": tenant.issuer, "sub": g.user.id, "aud": g.client_id, "client_id": g.client_id,
+        "sid": g.session_id, "scope": g.scope, "env": g.env,
+        "iat": now, "exp": now + TOKEN_TTL_S, "jti": Uuid::now_v7(),
+    });
+    if has("attributes") {
+        access["attrs"] = g.attrs.clone();
+    }
+    let mut id = json!({
+        "iss": tenant.issuer, "sub": g.user.id, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
+        "auth_time": g.auth_time.unix_timestamp(), "amr": g.amr, "sid": g.session_id,
+    });
+    if let Some(nonce) = nonce {
+        id["nonce"] = json!(nonce);
+    }
+    claims(&mut id, &g.user, &g.scope);
+    let mut answer = json!({
+        "access_token": keys.signer.sign(&access)?,
+        "token_type": "Bearer",
+        "expires_in": TOKEN_TTL_S,
+        "id_token": keys.signer.sign(&id)?,
+        "scope": g.scope,
+    });
+    if let Some(refresh) = refresh_token {
+        answer["refresh_token"] = json!(refresh);
+    }
+    Ok(answer)
+}
+
+/// The standard claims a scope releases.
+fn claims(into: &mut Value, user: &User, scope: &str) {
+    let has = |s: &str| scope.split(' ').any(|x| x == s);
+    if has("email") {
+        into["email"] = json!(user.email);
+        into["email_verified"] = json!(user.email_verified);
+    }
+    if has("profile") {
+        into["name"] = json!(user.name);
+        into["picture"] = json!(user.picture);
+    }
+}
+
+// ------------------------------------------------------------------ client authentication
+
+/// Who called: the client, and whether it proved itself with its secret key.
+struct Caller {
+    client: std::sync::Arc<crate::enduser::clients::Client>,
+    confidential: bool,
+}
+
+/// `client_secret_basic` (RFC 6749 2.3.1: form-encoded id and secret),
+/// `client_secret_post`, or a public client with `client_id` only.
+async fn authenticate(
+    state: &AppState,
+    ctx: &Ctx,
+    form: &std::collections::HashMap<String, String>,
+) -> Result<Caller, OAuthError> {
+    let basic = ctx.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| {
+        let (scheme, rest) = v.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("basic").then_some(rest.trim())
+    });
+    let (client_id, secret, used_basic) = match basic {
+        Some(encoded) => {
+            let decoded = BASE64.decode(encoded.as_bytes()).ok().and_then(|b| String::from_utf8(b).ok());
+            let Some((id, secret)) = decoded.as_deref().and_then(|d| d.split_once(':')) else {
+                return Err(OAuthError { basic: true, ..OAuthError::invalid_client() });
+            };
+            let decode =
+                |v: &str| url::form_urlencoded::parse(format!("x={v}").as_bytes()).next().map(|(_, v)| v.into_owned());
+            if form.contains_key("client_secret") {
+                return Err(OAuthError::invalid_request("use one client authentication method"));
+            }
+            (decode(id).unwrap_or_default(), decode(secret), true)
+        }
+        None => (form.get("client_id").cloned().unwrap_or_default(), form.get("client_secret").cloned(), false),
+    };
+    if let Some(body_id) = form.get("client_id")
+        && used_basic
+        && *body_id != client_id
+    {
+        return Err(OAuthError { basic: true, ..OAuthError::invalid_client() });
+    }
+    let fail = || OAuthError { basic: used_basic, ..OAuthError::invalid_client() };
+    if client_id.is_empty() {
+        return Err(fail());
+    }
+    let client = web::client_of(state, ctx, &client_id).await?.ok_or_else(fail)?;
+    state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, client_id.clone())).map_err(OAuthError::from)?;
+    let Some(secret) = secret else { return Ok(Caller { client, confidential: false }) };
+    if !looks_like_secret_key(&secret) {
+        return Err(fail());
+    }
+    let hash = sha256(secret.as_bytes());
+    let owner = match state.billing.secret_keys.get(&hash) {
+        Some(cached) => cached,
+        None => {
+            let epoch = state.billing.secret_keys.epoch();
+            let found = repo::enduser::secret_key_owner(&state.db, &hash)
+                .await
+                .map_err(AppError::from)?
+                .map(std::sync::Arc::new);
+            state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
+            found
+        }
+    };
+    // The lookup was by hash; the owner must be this client of this workspace.
+    match owner {
+        Some(o) if o.workspace_id == ctx.tenant.workspace_id && o.project_ref == client.row.project_ref => {
+            Ok(Caller { client, confidential: true })
+        }
+        _ => Err(fail()),
+    }
+}
+
+// ------------------------------------------------------------------ /token
+
+fn success(answer: Value) -> Response {
+    let mut response = (StatusCode::OK, Json(answer)).into_response();
+    no_store(response.headers_mut());
+    response
+}
+
+/// `POST /token`.
+pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let started = Instant::now();
+    if state.enduser.limits.token_blocked(ctx.ip) {
+        return OAuthError::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many failed requests").into_response();
+    }
+    match token_inner(&state, &ctx, &body).await {
+        Ok(answer) => success(answer),
+        Err(err) => {
+            if err.status != StatusCode::SERVICE_UNAVAILABLE {
+                state.enduser.limits.token_failed(ctx.ip);
+            }
+            tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
+            err.into_response()
+        }
+    }
+}
+
+async fn token_inner(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, OAuthError> {
+    let form = web::form(&ctx.headers, body).ok_or_else(|| OAuthError::invalid_request("a form body is required"))?;
+    let caller = authenticate(state, ctx, &form).await?;
+    match form.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => authorization_code(state, ctx, &caller, &form).await,
+        Some("refresh_token") => refresh(state, ctx, &caller, &form).await,
+        _ => Err(OAuthError::new(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "authorization_code or refresh_token",
+        )),
+    }
+}
+
+/// RFC 7636 4.1: 43–128 characters of `[A-Za-z0-9-._~]`.
+fn is_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+async fn authorization_code(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &Caller,
+    form: &std::collections::HashMap<String, String>,
+) -> Result<Value, OAuthError> {
+    let code = form.get("code").filter(|c| is_token(c)).ok_or_else(OAuthError::invalid_grant)?;
+    let redirect_uri =
+        form.get("redirect_uri").ok_or_else(|| OAuthError::invalid_request("redirect_uri is required"))?;
+    let verifier = form.get("code_verifier").filter(|v| is_verifier(v)).ok_or_else(OAuthError::invalid_grant)?;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let granted = store::redeem_grant(&mut conn, &token_hash(code)).await?.ok_or_else(OAuthError::invalid_grant)?;
+    let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
+    let pkce_ok =
+        granted.code_challenge.as_deref().is_some_and(|c| bool::from(c.as_bytes().ct_eq(challenge.as_bytes())));
+    let valid = pkce_ok
+        && !granted.expired
+        && granted.client_id == caller.client.id()
+        && granted.redirect_uri.as_deref() == Some(redirect_uri.as_str())
+        && granted.user.active();
+    if !valid {
+        return Err(OAuthError::invalid_grant());
+    }
+    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let refresh = if granted.scope.split(' ').any(|s| s == "offline_access") {
+        let token = new_token()?;
+        store::create_refresh(
+            &mut conn,
+            &NewRefresh {
+                id: Uuid::now_v7(),
+                family_id: granted.family_id,
+                token_hash: &token_hash(&token),
+                user_id: granted.user.id,
+                session_id: granted.session_id,
+                client_id: &granted.client_id,
+                project_id: granted.project_id,
+                scope: &granted.scope,
+                env: &granted.env,
+                confidential: caller.confidential,
+            },
+        )
+        .await?;
+        Some(token)
+    } else {
+        None
+    };
+    Ok(mint(&keys, &ctx.tenant, &granted, granted.nonce.as_deref(), refresh.as_deref())?)
+}
+
+async fn refresh(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &Caller,
+    form: &std::collections::HashMap<String, String>,
+) -> Result<Value, OAuthError> {
+    let token = form.get("refresh_token").filter(|t| is_token(t)).ok_or_else(OAuthError::invalid_grant)?;
+    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let Some(presented) = store::lock_refresh(&mut conn, &token_hash(token)).await? else {
+        conn.rollback().await?;
+        return Err(OAuthError::invalid_grant());
+    };
+    let g = &presented.granted;
+    // Another client's token, or a confidential client's token without its
+    // key: nothing is revealed and nothing changes.
+    if g.client_id != caller.client.id() || (presented.confidential && !caller.confidential) || g.expired {
+        conn.rollback().await?;
+        return Err(OAuthError::invalid_grant());
+    }
+    if !g.user.active() {
+        store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+        return Err(OAuthError::invalid_grant());
+    }
+    let aad = |id: Uuid| Aad::AuthRefreshReply { workspace_id: ctx.tenant.workspace_id, token_id: id };
+    match presented.rotated_for {
+        None => {
+            let new_token = new_token()?;
+            let new = NewRefresh {
+                id: Uuid::now_v7(),
+                family_id: g.family_id,
+                token_hash: &token_hash(&new_token),
+                user_id: g.user.id,
+                session_id: g.session_id,
+                client_id: &g.client_id,
+                project_id: g.project_id,
+                scope: &g.scope,
+                env: &g.env,
+                confidential: presented.confidential,
+            };
+            // A refreshed ID token has no nonce (auth.md "Tokens").
+            let answer = mint(&keys, &ctx.tenant, g, None, Some(&new_token))?;
+            let sealed = state.keyring.seal(answer.to_string().as_bytes(), aad(presented.id))?;
+            store::rotate(&mut conn, presented.id, &new, &sealed.key_id, &sealed.blob).await?;
+            Ok(answer)
+        }
+        Some(age) if age <= REFRESH_GRACE_S => {
+            conn.rollback().await?;
+            let (Some(key_id), Some(reply)) = (&presented.reply_key_id, &presented.reply) else {
+                return Err(OAuthError::invalid_grant());
+            };
+            let blob = BASE64.decode(reply.replace(['\n', '\r'], "").as_bytes()).map_err(AppError::internal)?;
+            let opened = state.keyring.open(key_id, &blob, aad(presented.id))?;
+            Ok(serde_json::from_slice(&opened).map_err(AppError::internal)?)
+        }
+        Some(_) => {
+            // Used again after the grace period: treated as theft.
+            tracing::info!(workspace = %ctx.tenant.workspace_id, "refresh token reused; family and session revoked");
+            store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+            Err(OAuthError::invalid_grant())
+        }
+    }
+}
+
+// ------------------------------------------------------------------ /revoke
+
+/// `POST /revoke` (RFC 7009): the refresh token's family ends; `200`
+/// whether or not the token was known.
+pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let started = Instant::now();
+    let result = async {
+        let form =
+            web::form(&ctx.headers, &body).ok_or_else(|| OAuthError::invalid_request("a form body is required"))?;
+        let caller = authenticate(&state, &ctx, &form).await?;
+        if let Some(token) = form.get("token").filter(|t| is_token(t)) {
+            let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+            store::revoke(&mut conn, &token_hash(token), caller.client.id()).await?;
+        }
+        Ok::<_, OAuthError>(())
+    };
+    match result.await {
+        Ok(()) => {
+            let mut response = StatusCode::OK.into_response();
+            no_store(response.headers_mut());
+            response
+        }
+        Err(err) => {
+            tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
+            err.into_response()
+        }
+    }
+}
+
+// ------------------------------------------------------------------ /userinfo
+
+fn unauthorized() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "invalid_token", "error_description": "the access token is not valid" })),
+    )
+        .into_response();
+    response.extensions_mut().insert(crate::http::middleware::ProtocolError);
+    response.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer error=\"invalid_token\""));
+    no_store(response.headers_mut());
+    response
+}
+
+/// `GET|POST /userinfo` with `Authorization: Bearer <access token>`: the
+/// standard claims of its scopes, while its session lasts.
+pub async fn userinfo(State(state): State<AppState>, ctx: Ctx) -> Response {
+    let Some(Ok(token)) = crate::http::extract::bearer(&ctx.headers) else { return unauthorized() };
+    let keys = match key_set(&state, ctx.tenant.workspace_id).await {
+        Ok(keys) => keys,
+        Err(err) => return OAuthError::from(err).into_response(),
+    };
+    let Some(claims) = keys.verify(token) else { return unauthorized() };
+    // An access token has `scope` and `sid`; an ID token is not accepted.
+    let text = |name: &str| claims.get(name).and_then(Value::as_str);
+    let (Some(sub), Some(sid), Some(scope)) = (text("sub"), text("sid"), text("scope")) else { return unauthorized() };
+    if !claims_valid(&claims, &ctx.tenant.issuer, None, OffsetDateTime::now_utc(), true) {
+        return unauthorized();
+    }
+    let (Ok(sub), Ok(sid)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return unauthorized() };
+    let user = async {
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        Ok::<_, AppError>(store::userinfo(&mut conn, sub, sid).await?)
+    };
+    match user.await {
+        Ok(Some(user)) => {
+            let mut answer = json!({ "sub": user.id });
+            claims_into(&mut answer, &user, scope);
+            let mut response = (StatusCode::OK, Json(answer)).into_response();
+            no_store(response.headers_mut());
+            response
+        }
+        Ok(None) => unauthorized(),
+        Err(err) => OAuthError::from(err).into_response(),
+    }
+}
+
+fn claims_into(into: &mut Value, user: &User, scope: &str) {
+    claims(into, user, scope);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifiers() {
+        assert!(is_verifier(&"a".repeat(43)));
+        assert!(is_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
+        assert!(!is_verifier(&"a".repeat(42)));
+        assert!(!is_verifier(&"a".repeat(129)));
+        assert!(!is_verifier(&format!("{}+", "a".repeat(43))));
+        // RFC 7636 appendix B.
+        let challenge = BASE64URL_NOPAD.encode(&sha256(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
+        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+}

@@ -541,3 +541,28 @@ pub async fn sign_in_slugs(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx:
     .fetch_all(db)
     .await
 }
+
+/// Workspaces whose auth outbox the relay visits: sign-in enabled, the
+/// Workspace DB ready with the sign-in schema and awake (a sleeping
+/// database is not woken for it; its rows move when it wakes). Primary-key
+/// order after `after`, `limit` at a time.
+pub async fn relay_targets(
+    db: impl PgExecutor<'_>,
+    migration: &str,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.workspace_id FROM workspace_auth a \
+           JOIN databases d ON d.workspace_id = a.workspace_id AND d.kind = 'workspace' AND d.status = 'ready' \
+           LEFT JOIN instances i ON i.id = d.instance_id \
+          WHERE a.enabled AND ($2::uuid IS NULL OR a.workspace_id > $2) AND i.state IS DISTINCT FROM 'sleeping' \
+            AND EXISTS (SELECT 1 FROM database_system_migrations m WHERE m.database_id = d.id AND m.name = $1) \
+          ORDER BY a.workspace_id LIMIT $3",
+    )
+    .bind(migration)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}

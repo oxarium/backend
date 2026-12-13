@@ -5,14 +5,28 @@
 //! - [`schema`]: the `auth` / `auth_private` schemas of a Workspace DB.
 //! - [`clients`]: projects as OIDC clients (redirect and logout URIs).
 //! - [`runtime`]: the auth runtime, a second HTTP listener of this binary
-//!   (`[D 1]`); in this slice it serves the JWKS.
+//!   (`[D 1]`): discovery, JWKS, the OIDC endpoints and the hosted pages.
+//! - [`authorize`], [`signin`], [`token`]: the sign-in flows; [`pages`]
+//!   renders them, [`flow`] keeps their state in the browser, [`store`] is
+//!   their SQL in the Workspace DB, [`limits`] their brute-force limits.
+//! - [`relay`]: moves `auth_private.outbox` rows to the webhook queue.
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is configuration only in this slice.
 
+pub mod authorize;
 pub mod clients;
+pub mod flow;
 pub mod keys;
+pub mod limits;
+pub mod mail;
+pub mod pages;
+pub mod relay;
 pub mod runtime;
 pub mod schema;
+pub mod signin;
+pub mod store;
+pub mod token;
+pub mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,6 +164,14 @@ pub struct EndUser {
     pub tenants: TtlCache<String, Option<Arc<Tenant>>>,
     pub keys: TtlCache<Uuid, Arc<keys::KeySet>>,
     pub clients: TtlCache<(Uuid, String), Option<Arc<clients::Client>>>,
+    /// Workspace → ref of its Workspace DB with the sign-in schema, 30 s.
+    pub refs: TtlCache<Uuid, String>,
+    /// The instance secret the runtime's MACs use ([`flow::runtime_key`]).
+    pub runtime_key: tokio::sync::OnceCell<[u8; 32]>,
+    /// Brute-force limits of this replica.
+    pub limits: limits::Limits,
+    /// Workspaces with an outbox relay about to run on this replica.
+    pub relaying: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 const LOOKUP_TTL: Duration = Duration::from_secs(5);
@@ -161,6 +183,10 @@ impl Default for EndUser {
             tenants: TtlCache::new(LOOKUP_TTL, 10_000),
             keys: TtlCache::new(KEYS_TTL, 10_000),
             clients: TtlCache::new(LOOKUP_TTL, 10_000),
+            refs: TtlCache::new(Duration::from_secs(30), 10_000),
+            runtime_key: tokio::sync::OnceCell::new(),
+            limits: limits::Limits::default(),
+            relaying: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 }
@@ -170,6 +196,7 @@ impl EndUser {
     /// clients changed); other replicas follow within the TTLs.
     pub fn forget_workspace(&self, workspace_id: Uuid) {
         self.keys.remove(&workspace_id);
+        self.refs.remove(&workspace_id);
         self.tenants.remove_where(|t| t.as_ref().is_some_and(|t| t.workspace_id == workspace_id));
         self.clients.remove_where(|c| c.as_ref().is_some_and(|c| c.row.workspace_id == workspace_id));
     }
@@ -183,7 +210,29 @@ impl EndUser {
         self.tenants.purge_expired();
         self.keys.purge_expired();
         self.clients.purge_expired();
+        self.refs.purge_expired();
+        self.limits.prune();
     }
+}
+
+/// A `platform` connection to the workspace's Workspace DB once the sign-in
+/// schema is in it: `503 database_unavailable` while the database or its
+/// migrations are not there yet (pages say "try again in a moment").
+pub async fn connect(state: &AppState, workspace_id: Uuid) -> AppResult<crate::wsdb::Conn> {
+    let db_ref = match state.enduser.refs.get(&workspace_id) {
+        Some(cached) => cached,
+        None => {
+            let epoch = state.enduser.refs.epoch();
+            match crate::repo::enduser::workspace_database(&state.db, workspace_id, schema::LATEST).await? {
+                Some((db_ref, status, true)) if status == "ready" => {
+                    state.enduser.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
+                    db_ref
+                }
+                _ => return Err(crate::error::AppError::database_unavailable()),
+            }
+        }
+    };
+    Ok(state.wsdb.acquire(state, &db_ref).await?)
 }
 
 /// The workspace a sign-in host label names, with sign-in enabled.

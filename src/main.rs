@@ -111,6 +111,9 @@ async fn run(config: Config) -> Result<(), String> {
         let _ = rx.wait_for(|stop| *stop).await;
     };
     let agents = tokio::spawn(fleet::listener::serve(agent_listener, state.clone(), stopped(stop_rx.clone())));
+    // `user.*` events from the Workspace DBs to the webhook queue.
+    let auth_relay =
+        state.config.auth_enabled().then(|| oxarium_backend::enduser::relay::spawn(&state, stop_rx.clone()));
     // The auth runtime (sign-in hosts), when end-user sign-in is usable.
     let auth_runtime = if state.config.auth_enabled() {
         let addr = state.config.auth.bind_addr;
@@ -134,6 +137,11 @@ async fn run(config: Config) -> Result<(), String> {
         && let Err(err) = task.await
     {
         tracing::warn!(error = %err, "auth runtime task ended abnormally");
+    }
+    if let Some(task) = auth_relay
+        && let Err(err) = task.await
+    {
+        tracing::warn!(error = %err, "auth outbox relay ended abnormally");
     }
     // The listeners are closed: count the analytics events still queued.
     oxarium_backend::analytics::shutdown(&state, analytics).await;

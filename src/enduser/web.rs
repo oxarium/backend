@@ -1,0 +1,257 @@
+//! What every handler of the sign-in host shares: the request context
+//! (workspace, MACs, address, limits), form bodies, redirects and the
+//! error pages.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use axum::extract::FromRequestParts;
+use axum::response::{IntoResponse, Response};
+use http::header::{CONTENT_TYPE, LOCATION, SET_COOKIE, USER_AGENT};
+use http::request::Parts;
+use http::{HeaderMap, HeaderValue, StatusCode};
+
+use crate::enduser::clients::Client;
+use crate::enduser::flow::{self, Flow, Macs};
+use crate::enduser::limits::address_key;
+use crate::enduser::pages::{Brand, Lang, Page, T, html};
+use crate::enduser::{Tenant, clients};
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+
+/// Largest form body of the pages and of `/token`.
+pub const FORM_MAX: usize = 16 * 1024;
+/// Longest single form or query value.
+const VALUE_MAX: usize = 4096;
+
+/// The context of a request on a sign-in host.
+pub struct Ctx {
+    pub tenant: Arc<Tenant>,
+    pub macs: Macs,
+    /// The address the limits count (IPv6 per /64).
+    pub ip: IpAddr,
+    /// The client's address as seen (stored with a session).
+    pub raw_ip: Option<IpAddr>,
+    pub headers: HeaderMap,
+}
+
+impl FromRequestParts<AppState> for Ctx {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let tenant =
+            parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(|| AppError::not_found().into_response())?;
+        // Every auth request of a workspace (auth.md: protects its database).
+        state.enduser.limits.workspace.check(&tenant.workspace_id).map_err(IntoResponse::into_response)?;
+        let key = flow::runtime_key(state).await.map_err(IntoResponse::into_response)?;
+        let raw_ip = crate::http::extract::client_ip(parts, state);
+        Ok(Self {
+            macs: Macs::new(key, tenant.workspace_id),
+            tenant,
+            ip: address_key(raw_ip),
+            raw_ip,
+            headers: parts.headers.clone(),
+        })
+    }
+}
+
+impl Ctx {
+    pub fn user_agent(&self) -> Option<&str> {
+        self.headers.get(USER_AGENT).and_then(|v| v.to_str().ok())
+    }
+
+    pub fn lang(&self, flow: Option<&Flow>) -> Lang {
+        Lang::pick(flow.and_then(|f| f.locale.as_deref()), &self.headers)
+    }
+
+    /// The pre-session of this browser, and the cookie that creates it when
+    /// it had none.
+    pub fn pre_session(&self) -> AppResult<(String, Option<HeaderValue>)> {
+        match flow::token_cookie(&self.headers, flow::PRE_COOKIE) {
+            Some(pre) => Ok((pre, None)),
+            None => {
+                let pre = flow::new_token()?;
+                let cookie = flow::pre_cookie(&pre);
+                Ok((pre, cookie))
+            }
+        }
+    }
+
+    pub fn sso_token(&self) -> Option<String> {
+        flow::token_cookie(&self.headers, flow::SSO_COOKIE)
+    }
+
+    /// Page loads and form posts of the address: 60 a minute.
+    pub fn page_limit(&self, state: &AppState) -> Result<(), Response> {
+        state.enduser.limits.pages.check(&(self.tenant.workspace_id, self.ip)).map_err(|_| {
+            let lang = self.lang(None);
+            message_page(self, None, lang, StatusCode::TOO_MANY_REQUESTS, T::TooMany)
+        })
+    }
+
+    /// Brand of the pages: the flow's project, else the workspace alone.
+    pub fn brand<'a>(&'a self, client: Option<&'a Client>) -> Brand<'a> {
+        match client {
+            Some(c) => Brand {
+                workspace: &self.tenant.workspace_name,
+                app: Some(&c.branding.app_name),
+                accent: &c.branding.accent,
+                logo_url: c.branding.logo_url.as_deref(),
+                terms_url: c.branding.terms_url.as_deref(),
+                privacy_url: c.branding.privacy_url.as_deref(),
+            },
+            None => Brand {
+                workspace: &self.tenant.workspace_name,
+                app: None,
+                accent: crate::service::enduser_auth::DEFAULT_ACCENT,
+                logo_url: None,
+                terms_url: None,
+                privacy_url: None,
+            },
+        }
+    }
+}
+
+/// The client a flow names (it existed when the flow was made).
+pub async fn client_of(state: &AppState, ctx: &Ctx, client_id: &str) -> AppResult<Option<Arc<Client>>> {
+    clients::find(state, ctx.tenant.workspace_id, client_id).await
+}
+
+/// A page with a title and one message.
+pub fn message_page(ctx: &Ctx, client: Option<&Client>, lang: Lang, status: StatusCode, message: T) -> Response {
+    let mut page = Page::new(lang);
+    let title = match status {
+        s if s.is_success() => page.t(T::SignedInTitle),
+        _ => page.t(T::SignIn),
+    };
+    page.h1(title);
+    if status.is_success() {
+        page.p(page.t(message));
+    } else {
+        page.error(Some(page.t(message)));
+    }
+    html(status, page.render(title, &ctx.brand(client)))
+}
+
+/// `503` page for an unreachable Workspace DB, `429` for a limit, else a
+/// generic error; the details go to the log only.
+pub fn failure_page(ctx: &Ctx, lang: Lang, err: AppError) -> Response {
+    let (status, message) = match err.status() {
+        StatusCode::TOO_MANY_REQUESTS => (StatusCode::TOO_MANY_REQUESTS, T::TooMany),
+        StatusCode::SERVICE_UNAVAILABLE => (StatusCode::SERVICE_UNAVAILABLE, T::TryLater),
+        StatusCode::INTERNAL_SERVER_ERROR => {
+            tracing::error!(error = %err, "sign-in page failed");
+            (StatusCode::SERVICE_UNAVAILABLE, T::TryLater)
+        }
+        _ => (StatusCode::BAD_REQUEST, T::BadRequest),
+    };
+    let mut response = message_page(ctx, None, lang, status, message);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        response.headers_mut().insert(http::header::RETRY_AFTER, HeaderValue::from_static("2"));
+    }
+    response
+}
+
+/// `303 See Other` to `location`, with cookies.
+pub fn see_other(location: &str, cookies: &[Option<HeaderValue>]) -> Response {
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(LOCATION, value);
+    }
+    for cookie in cookies.iter().flatten() {
+        response.headers_mut().append(SET_COOKIE, cookie.clone());
+    }
+    response
+}
+
+pub fn with_cookies(mut response: Response, cookies: &[Option<HeaderValue>]) -> Response {
+    for cookie in cookies.iter().flatten() {
+        response.headers_mut().append(SET_COOKIE, cookie.clone());
+    }
+    response
+}
+
+/// `uri` with `pairs` appended to its query (an OAuth redirect).
+pub fn redirect_with(uri: &str, pairs: &[(&str, &str)]) -> Option<String> {
+    let mut url = url::Url::parse(uri).ok()?;
+    {
+        let mut query = url.query_pairs_mut();
+        for (k, v) in pairs {
+            query.append_pair(k, v);
+        }
+    }
+    Some(url.into())
+}
+
+/// Query or form pairs; `None` when a name repeats (RFC 6749 3.1) or a
+/// value is too long.
+pub fn pairs(raw: &[u8]) -> Option<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    for (k, v) in url::form_urlencoded::parse(raw) {
+        if v.len() > VALUE_MAX || k.len() > 64 || out.len() > 32 {
+            return None;
+        }
+        if out.insert(k.into_owned(), v.into_owned()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A form body (`application/x-www-form-urlencoded`).
+pub fn form(headers: &HeaderMap, body: &[u8]) -> Option<HashMap<String, String>> {
+    let form = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        v.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+    });
+    if !form || body.len() > FORM_MAX {
+        return None;
+    }
+    pairs(body)
+}
+
+/// A normalised email: trimmed, lower case, of a plausible shape.
+pub fn email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    let (local, domain) = email.rsplit_once('@')?;
+    let ok = (3..=254).contains(&email.len())
+        && !local.is_empty()
+        && local.len() <= 64
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | ',' | ';'));
+    ok.then_some(email)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_parameters_are_refused() {
+        assert!(pairs(b"a=1&b=2").is_some());
+        assert!(pairs(b"a=1&a=2").is_none());
+        assert!(pairs(format!("a={}", "x".repeat(VALUE_MAX + 1)).as_bytes()).is_none());
+    }
+
+    #[test]
+    fn redirects_keep_the_registered_query() {
+        assert_eq!(
+            redirect_with("https://app.test/cb?x=1", &[("code", "a b"), ("state", "s&t")]).as_deref(),
+            Some("https://app.test/cb?x=1&code=a+b&state=s%26t")
+        );
+        assert_eq!(
+            redirect_with("com.example.app:/cb", &[("code", "c")]).as_deref(),
+            Some("com.example.app:/cb?code=c")
+        );
+    }
+
+    #[test]
+    fn emails() {
+        assert_eq!(email(" Ana@Example.TEST ").as_deref(), Some("ana@example.test"));
+        for bad in ["", "ana", "ana@", "@x.test", "ana@test", "a na@x.test", "a<b>@x.test", "ana@x.test."] {
+            assert_eq!(email(bad), None, "{bad}");
+        }
+    }
+}
