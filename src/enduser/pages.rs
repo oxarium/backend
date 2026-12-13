@@ -105,6 +105,10 @@ pub enum T {
     LinkTitle,
     LinkAsk,
     StartOver,
+    ContinueWithGoogle,
+    GoogleLinkTitle,
+    GoogleLinkAsk,
+    GoogleFailed,
 }
 
 pub fn t(lang: Lang, key: T) -> &'static str {
@@ -214,6 +218,18 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, LinkAsk) => "Lanjutkan masuk dengan tautan dari email Anda?",
         (Lang::En, StartOver) => "Start over",
         (Lang::Id, StartOver) => "Mulai lagi",
+        (Lang::En, ContinueWithGoogle) => "Continue with Google",
+        (Lang::Id, ContinueWithGoogle) => "Lanjutkan dengan Google",
+        (Lang::En, GoogleLinkTitle) => "Connect your Google account",
+        (Lang::Id, GoogleLinkTitle) => "Hubungkan akun Google Anda",
+        (Lang::En, GoogleLinkAsk) => {
+            "An account with this email already exists. Confirm it is yours once, with its password or a code we email to it."
+        }
+        (Lang::Id, GoogleLinkAsk) => {
+            "Akun dengan email ini sudah ada. Konfirmasi sekali bahwa ini milik Anda, dengan kata sandinya atau kode yang kami kirim."
+        }
+        (Lang::En, GoogleFailed) => "Signing in with Google did not work. Try again or use another method.",
+        (Lang::Id, GoogleFailed) => "Masuk dengan Google tidak berhasil. Coba lagi atau gunakan cara lain.",
     }
 }
 

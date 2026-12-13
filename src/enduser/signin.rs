@@ -36,6 +36,8 @@ use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
 use crate::wsdb::Conn;
 
+pub mod google;
+
 /// auth.md "Sign-in methods": 10–128 characters.
 pub const PASSWORD_MIN: usize = 10;
 pub const PASSWORD_MAX: usize = 128;
@@ -227,6 +229,11 @@ fn render_signin(
     page.error(error.map(|e| page.t(e)));
     match view {
         View::SignIn => {
+            if c.methods.google {
+                page.form("/signin/google", &csrf, &hidden);
+                page.button(page.t(T::ContinueWithGoogle), None, c.methods.password || c.methods.email_code);
+                page.end_form();
+            }
             if c.methods.password {
                 page.form("/signin/password", &csrf, &hidden);
                 page.input(page.t(T::Email), "email", "email", email, "autocomplete=\"username\" maxlength=\"254\"");

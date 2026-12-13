@@ -35,6 +35,8 @@ pub const SSO_COOKIE: &str = "__Host-oxa_sso";
 pub const DEVICE_COOKIE: &str = "__Host-oxa_dev";
 /// Browsers cap a cookie's life at 400 days.
 pub const DEVICE_MAX_AGE: i64 = 400 * 86_400;
+/// The state of a Google sign-in while the user is at Google.
+pub const GOOGLE_COOKIE: &str = "__Host-oxa_g";
 /// A flow older than this starts over at the app.
 pub const FLOW_TTL_S: i64 = 3600;
 /// Between a verified code and the new password.
@@ -141,6 +143,16 @@ impl Macs {
         (now.unix_timestamp() - flow.issued_at < FLOW_TTL_S).then_some(flow)
     }
 
+    /// Any JSON value MAC'd for `purpose` and bound to the pre-session
+    /// (expiry is the caller's: put a time in the value).
+    pub fn seal_json<V: Serialize>(&self, purpose: &[u8], pre: &str, value: &V) -> String {
+        self.seal(purpose, pre.as_bytes(), &serde_json::to_vec(value).unwrap_or_default())
+    }
+
+    pub fn open_json<V: serde::de::DeserializeOwned>(&self, purpose: &[u8], pre: &str, value: &str) -> Option<V> {
+        serde_json::from_slice(&self.open(purpose, pre.as_bytes(), value)?).ok()
+    }
+
     pub fn ticket(&self, pre: &str, ticket: &Ticket) -> String {
         let payload = serde_json::to_vec(ticket).unwrap_or_default();
         self.seal(b"verified/v1/", pre.as_bytes(), &payload)
@@ -231,6 +243,10 @@ pub fn sso_cookie(value: &str) -> Option<HeaderValue> {
 
 pub fn device_cookie(value: &str) -> Option<HeaderValue> {
     cookie(DEVICE_COOKIE, value, DEVICE_MAX_AGE)
+}
+
+pub fn google_cookie(value: &str, max_age: i64) -> Option<HeaderValue> {
+    cookie(GOOGLE_COOKIE, value, max_age)
 }
 
 pub fn clear_sso_cookie() -> Option<HeaderValue> {

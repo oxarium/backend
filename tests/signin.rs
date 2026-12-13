@@ -8,6 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/google.rs"]
+mod google_stub;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -84,8 +86,16 @@ impl Browser {
 
 impl Site {
     async fn open() -> Self {
+        Self::open_with(&[]).await
+    }
+
+    /// With extra environment variables.
+    async fn open_with(extra: &[(&str, &str)]) -> Self {
         let stack = Stack::start_with(|vars| {
             vars.insert("MAIL_CAPTURE".into(), "on".into());
+            for (k, v) in extra {
+                vars.insert((*k).into(), (*v).into());
+            }
         })
         .await;
         let ws = stack.owner.workspace_id;
@@ -1587,6 +1597,152 @@ async fn new_browsers_and_password_changes_are_mailed() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     assert_eq!(notices("eko@example.test", "password"), 1);
+    site.stack.teardown().await;
+}
+#[tokio::test]
+async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
+    let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
+    let site =
+        Site::open_with(&[("AUTH_GOOGLE_ISSUER", google.issuer()), ("OUTBOUND_ALLOW_HOSTS", google.host())]).await;
+    let ws = site.stack.owner.workspace_id;
+    let settings = |signup: &str| {
+        json!({
+            "enabled": true, "slug": "biome", "signup": signup,
+            "methods": { "google": true, "email_code": true, "password": true },
+            "google": { "client_id": "cid.apps.googleusercontent.com", "client_secret": "google-secret-value" },
+        })
+    };
+    let r = site.stack.app.put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings("open")).await;
+    r.assert(StatusCode::OK, "");
+    // To Google and back in browser `b`, as `sub` with `email`.
+    async fn go(
+        site: &Site,
+        google: &google_stub::Google,
+        b: &mut Browser,
+        sub: &str,
+        email: &str,
+        verified: bool,
+    ) -> Page {
+        let page = site.start(b).await;
+        assert!(page.text.contains("Continue with Google"), "{}", page.text);
+        let r = site
+            .post_form(Some(b), "/signin/google", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        assert!(r.location().starts_with(&format!("{}/authorize?", google.issuer())), "{}", r.location());
+        assert!(b.cookies.contains_key("__Host-oxa_g"));
+        let back = google.approve(&r.location(), sub, email, verified);
+        site.get(b, &format!("/signin/google/callback?{back}")).await
+    }
+
+    // An unknown email signs up (sign-up is open), verified as Google says.
+    let mut b = Browser::new("198.51.100.80:5000");
+    let r = go(&site, &google, &mut b, "g-100", "Gina@Example.test", true).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(r.location().starts_with("/consent?flow="), "{}", r.location());
+    assert!(b.sso().is_some() && !b.cookies.contains_key("__Host-oxa_g"), "signed in, state cookie gone");
+    assert_eq!(
+        site.stack.scalar("SELECT count(*) FROM auth.users u JOIN auth.identities i ON i.user_id = u.id \
+                           WHERE u.email = 'gina@example.test' AND u.email_verified AND i.provider = 'google' AND i.subject = 'g-100'")
+            .await,
+        1
+    );
+
+    // The state must match, once: a forged state and a replay both fail.
+    let mut other = Browser::new("198.51.100.81:5000");
+    let page = site.start(&mut other).await;
+    let r = site
+        .post_form(
+            Some(&mut other),
+            "/signin/google",
+            &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))],
+            None,
+        )
+        .await;
+    let back = google.approve(&r.location(), "g-101", "x@example.test", true);
+    let forged = back.replacen("state=", "state=x", 1);
+    let r = site.get(&mut other, &format!("/signin/google/callback?{forged}")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = site.get(&mut other, &format!("/signin/google/callback?{back}")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "the state cookie was cleared");
+    assert!(other.sso().is_none());
+
+    // An existing account links only after proof: its password...
+    let (_, _) = site.signed_up("198.51.100.82:5000", "lia@example.test").await;
+    let mut l = Browser::new("198.51.100.83:5000");
+    let r = go(&site, &google, &mut l, "g-200", "lia@example.test", true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("Connect your Google account") && l.sso().is_none(), "{}", r.text);
+    let form = |p: &Page, password: &str| {
+        vec![
+            ("csrf".to_owned(), p.field("csrf")),
+            ("flow".to_owned(), p.field("flow")),
+            ("link".to_owned(), p.field("link")),
+            ("password".to_owned(), password.to_owned()),
+        ]
+    };
+    let wrong = form(&r, "not the password");
+    let pairs: Vec<(&str, &str)> = wrong.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let bad = site.post_form(Some(&mut l), "/signin/google/link", &pairs, None).await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    let right = form(&r, PASSWORD);
+    let pairs: Vec<(&str, &str)> = right.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let ok = site.post_form(Some(&mut l), "/signin/google/link", &pairs, None).await;
+    assert_eq!(ok.status, StatusCode::SEE_OTHER, "{}", ok.text);
+    assert!(l.sso().is_some());
+    // ...then later Google sign-ins go straight through.
+    let mut l2 = Browser::new("198.51.100.84:5000");
+    let r = go(&site, &google, &mut l2, "g-200", "lia@example.test", true).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(l2.sso().is_some());
+
+    // ...or an email code to it.
+    let (_, _) = site.signed_up("198.51.100.85:5000", "made@example.test").await;
+    let mut m = Browser::new("198.51.100.86:5000");
+    let r = go(&site, &google, &mut m, "g-300", "made@example.test", true).await;
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '2 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let sent = site
+        .post_form(
+            Some(&mut m),
+            "/signin/google/link/code",
+            &[("csrf", &r.field("csrf")), ("flow", &r.field("flow")), ("link", &r.field("link"))],
+            None,
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text);
+    let code = site.code_to("made@example.test").unwrap();
+    // A code is not a sign-in on the code page.
+    let verified = site
+        .post_form(
+            Some(&mut m),
+            "/signin/google/link/verify",
+            &[
+                ("csrf", &sent.field("csrf")),
+                ("flow", &sent.field("flow")),
+                ("link", &sent.field("link")),
+                ("code_id", &sent.field("code_id")),
+                ("code", &code),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(verified.status, StatusCode::SEE_OTHER, "{}", verified.text);
+    assert!(m.sso().is_some());
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE provider = 'google'").await, 3);
+
+    // An unverified Google email never links; with sign-up closed nobody new gets in.
+    let r = go(&site, &google, &mut Browser::new("198.51.100.87:5000"), "g-400", "made@example.test", false).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r =
+        site.stack.app.put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings("invite_only")).await;
+    r.assert(StatusCode::OK, "");
+    let r = go(&site, &google, &mut Browser::new("198.51.100.88:5000"), "g-500", "nobody@example.test", true).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!r.text.contains("google-secret-value"));
     site.stack.teardown().await;
 }
 
