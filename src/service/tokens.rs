@@ -16,6 +16,11 @@ use crate::service::AuditCtx;
 use crate::state::AppState;
 use crate::validation::{NAME_MAX, Validator, parse_uuid};
 
+/// Lifetime of a new token when the request names none.
+pub const DEFAULT_EXPIRES_IN_DAYS: i64 = 30;
+/// The longest lifetime a token may have.
+pub const MAX_EXPIRES_IN_DAYS: i64 = 365;
+
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateTokenRequest {
     pub name: Option<String>,
@@ -73,12 +78,14 @@ pub async fn create(
             parsed
         }
     };
+    // Every new token expires (#41): no value means the default, and there
+    // is no "never". Tokens made before keep their `NULL` expiry.
     let expires_in_days = match req.expires_in_days {
-        None => None,
-        Some(days) if (1..=365).contains(&days) => i32::try_from(days).ok(),
+        None => DEFAULT_EXPIRES_IN_DAYS,
+        Some(days) if (1..=MAX_EXPIRES_IN_DAYS).contains(&days) => days,
         Some(_) => {
             v.error("expires_in_days", "out_of_range");
-            None
+            DEFAULT_EXPIRES_IN_DAYS
         }
     };
     v.finish()?;
@@ -106,7 +113,7 @@ pub async fn create(
             prefix: &prefix,
             scopes,
             project_id,
-            expires_in_days,
+            expires_in_days: i32::try_from(expires_in_days).ok(),
             created_by: creator.account_id,
             created_by_name: &creator.name,
         },

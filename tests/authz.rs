@@ -359,6 +359,37 @@ async fn token_scopes_and_project_restriction() {
         .await
         .assert(StatusCode::UNAUTHORIZED, "unauthenticated");
 
+    // Every new token expires: 30 days unless asked otherwise, at most 365,
+    // never "never" (#41). A token from before (no expiry) keeps working.
+    let r = app.get(&format!("/v1/workspaces/{ws}/tokens"), &owner.auth).await;
+    let day = |t: &Value| {
+        let at = time::OffsetDateTime::parse(
+            t["expires_at"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        (at - time::OffsetDateTime::now_utc()).whole_hours()
+    };
+    let listed = r.body["data"].as_array().unwrap();
+    assert!(listed.iter().all(|t| (29 * 24..=30 * 24).contains(&day(t))), "{}", r.text);
+    let tokens = format!("/v1/workspaces/{ws}/tokens");
+    for (days, hours) in [(json!(null), 30 * 24), (json!(365), 365 * 24), (json!(1), 24)] {
+        let body = json!({ "name": "t", "scopes": ["projects:read"], "expires_in_days": days });
+        let r = app.post(&tokens, &owner.auth, body).await;
+        r.assert(StatusCode::CREATED, "");
+        assert!((hours - 1..=hours).contains(&day(&r.body)), "{days}: {}", r.text);
+    }
+    let r = app
+        .post(&tokens, &owner.auth, json!({ "name": "t", "scopes": ["projects:read"], "expires_in_days": 366 }))
+        .await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let (old_id, old) = app.create_token(&owner.auth, ws, &["projects:read"], None).await;
+    sqlx::query("UPDATE api_tokens SET expires_at = NULL WHERE id = $1").bind(old_id).execute(&app.db).await.unwrap();
+    app.get(&format!("/v1/workspaces/{ws}/projects"), &old).await.assert(StatusCode::OK, "");
+    let r = app.get(&tokens, &owner.auth).await;
+    let listed = r.body["data"].as_array().unwrap();
+    assert!(listed.iter().any(|t| t["id"] == old_id.to_string() && t["expires_at"].is_null()), "{}", r.text);
+
     // Expired tokens are unauthenticated.
     let (exp_id, expiring) = app.create_token(&owner.auth, ws, &["projects:read"], None).await;
     sqlx::query("UPDATE api_tokens SET expires_at = now() - interval '1 second' WHERE id = $1")
