@@ -532,3 +532,12 @@ pub async fn project_roles(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Resul
     .fetch_all(db)
     .await
 }
+
+/// The slugs of workspaces with sign-in enabled (their sign-in hosts).
+pub async fn sign_in_slugs(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT w.slug FROM workspace_auth a JOIN workspaces w ON w.id = a.workspace_id WHERE a.enabled ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+}

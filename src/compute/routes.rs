@@ -75,6 +75,107 @@ struct Host<'a> {
     service_id: Uuid,
     certificate_id: Option<Uuid>,
     redirect_to: Option<&'a str>,
+    /// Path routes (iteration 5); left out when the host has none, so
+    /// older routers see the snapshot they know.
+    #[serde(skip_serializing_if = "<[PathRoute]>::is_empty")]
+    paths: &'a [PathRoute],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct PathRoute {
+    prefix: String,
+    service_id: Uuid,
+}
+
+/// A host collected while services stream (written at the end, when every
+/// mount is known).
+struct HostEntry {
+    hostname: String,
+    service_id: Uuid,
+    certificate_id: Option<Uuid>,
+    redirect_to: Option<String>,
+}
+
+/// The id of the auth runtime's platform service (fixed: routers key their
+/// state by it).
+pub const AUTH_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_6175_7468_0001);
+/// Requests to the sign-in hosts: forms and token requests are small.
+const AUTH_MAX_BODY_BYTES: u64 = 1024 * 1024;
+const AUTH_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
+
+#[derive(Serialize)]
+struct PlatformUpstream {
+    address: String,
+    port: u16,
+    state: &'static str,
+    wake_url: Option<String>,
+}
+
+/// The auth runtime as a platform service (auth.md "The auth runtime"): no
+/// `environment_id`, `internal_name` or wake URL; never a path target.
+#[derive(Serialize)]
+struct PlatformService {
+    id: Uuid,
+    platform: &'static str,
+    name: &'static str,
+    status: &'static str,
+    port: u16,
+    limits: Limits,
+    upstreams: Vec<PlatformUpstream>,
+}
+
+fn auth_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
+    PlatformService {
+        id: AUTH_SERVICE_ID,
+        platform: "auth",
+        name: "auth",
+        status: "active",
+        port: upstreams.first().map_or(8081, std::net::SocketAddr::port),
+        limits: Limits {
+            max_requests: None,
+            max_body_bytes: AUTH_MAX_BODY_BYTES,
+            response_head_timeout_s: AUTH_RESPONSE_HEAD_TIMEOUT_S,
+        },
+        upstreams: upstreams
+            .iter()
+            .map(|a| PlatformUpstream { address: a.ip().to_string(), port: a.port(), state: "running", wake_url: None })
+            .collect(),
+    }
+}
+
+/// A service as the mount rules see it.
+struct Routed {
+    runtime_id: Uuid,
+    public: bool,
+    mounted: bool,
+}
+
+/// compute.md "Path routes": the path routes of each target runtime. A
+/// mount whose target is not a public service of the same environment, is
+/// mounted itself, is the service itself, or repeats a path is left out
+/// (the deployment refuses such files; services changed through the API
+/// can still hold one).
+fn path_routes(
+    routed: &std::collections::HashMap<(Uuid, String), Routed>,
+    mounts: &[(Uuid, String, String, Uuid)],
+) -> std::collections::HashMap<Uuid, Vec<PathRoute>> {
+    let mut out: std::collections::HashMap<Uuid, Vec<PathRoute>> = std::collections::HashMap::new();
+    for (environment_id, target, path, runtime_id) in mounts {
+        let Some(t) = routed.get(&(*environment_id, target.clone())) else { continue };
+        if !t.public || t.mounted || t.runtime_id == *runtime_id || !crate::compute::config::is_mount_path(path) {
+            continue;
+        }
+        let list = out.entry(t.runtime_id).or_default();
+        if list.iter().any(|p| p.prefix == *path) {
+            continue;
+        }
+        list.push(PathRoute { prefix: path.clone(), service_id: *runtime_id });
+    }
+    for list in out.values_mut() {
+        // Longest prefix first (routers sort too).
+        list.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()).then_with(|| a.prefix.cmp(&b.prefix)));
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -156,7 +257,7 @@ fn upstream_of(row: &RouteRow, port: u16) -> Option<Upstream> {
 /// The response body, written one entry at a time.
 struct Writer {
     body: Vec<u8>,
-    hosts: Vec<u8>,
+    hosts: Vec<HostEntry>,
     services: usize,
     apps_domain: String,
     certificates: Vec<(Uuid, Vec<String>)>,
@@ -187,18 +288,14 @@ impl Writer {
             self.public.insert(service.id);
             let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
             let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
-            let certificate_id =
-                self.certificates.iter().find(|(_, names)| hostnames::covered_by(names, &hostname)).map(|(id, _)| *id);
-            if !self.hosts.is_empty() {
-                self.hosts.push(b',');
-            }
-            serde_json::to_writer(
-                &mut self.hosts,
-                &Host { hostname: &hostname, service_id: service.id, certificate_id, redirect_to: None },
-            )
-            .map_err(AppError::internal)?;
+            let certificate_id = self.certificate_for(&hostname);
+            self.hosts.push(HostEntry { hostname, service_id: service.id, certificate_id, redirect_to: None });
         }
         Ok(())
+    }
+
+    fn certificate_for(&self, hostname: &str) -> Option<Uuid> {
+        self.certificates.iter().find(|(_, names)| hostnames::covered_by(names, hostname)).map(|(id, _)| *id)
     }
 }
 
@@ -222,6 +319,7 @@ struct Current {
     environment_name: String,
     environment_kind: String,
     project_ref: String,
+    mount: Option<(String, String)>,
 }
 
 fn start(row: &RouteRow) -> Current {
@@ -250,6 +348,7 @@ fn start(row: &RouteRow) -> Current {
         environment_name: row.environment_name.clone(),
         environment_kind: row.environment_kind.clone(),
         project_ref: row.project_ref.clone(),
+        mount: row.mount_service.clone().zip(row.mount_path.clone()),
     }
 }
 
@@ -296,16 +395,25 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         certificates: certificates.into_iter().map(|c| (c.id, c.names)).collect(),
         public: std::collections::HashSet::new(),
     };
+    let mut routed: std::collections::HashMap<(Uuid, String), Routed> = std::collections::HashMap::new();
+    let mut mounts: Vec<(Uuid, String, String, Uuid)> = Vec::new();
     out.section("services");
     {
         let mut rows = repo::compute::route_rows(&mut tx);
         let mut current: Option<Current> = None;
-        let flush = |out: &mut Writer, mut done: Current| {
+        let mut flush = |out: &mut Writer, mut done: Current| {
             // The node of the only instances is `suspect`: the router holds
             // requests for new routes instead of failing them (compute.md
             // "The HTTP router"; it sees no node health itself).
             if done.service.status == "active" && done.serving > 0 && !done.on_healthy_node {
                 done.service.status = "releasing".to_owned();
+            }
+            routed.insert(
+                (done.service.environment_id, done.service.name.clone()),
+                Routed { runtime_id: done.service.id, public: done.public, mounted: done.mount.is_some() },
+            );
+            if let Some((target, path)) = done.mount.take() {
+                mounts.push((done.service.environment_id, target, path, done.service.id));
             }
             out.push_service(
                 &done.service,
@@ -335,27 +443,51 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             flush(&mut out, done)?;
         }
     }
+    // The auth runtime behind the sign-in hosts, when sign-in is usable.
+    let sign_in = match (state.config.auth_enabled(), state.config.auth.domain.as_deref()) {
+        (true, Some(domain)) if !state.config.auth.upstreams.is_empty() => {
+            if out.services > 0 {
+                out.body.push(b',');
+            }
+            serde_json::to_writer(&mut out.body, &auth_service(&state.config.auth.upstreams))
+                .map_err(AppError::internal)?;
+            let slugs = repo::enduser::sign_in_slugs(&mut *tx).await?;
+            slugs.into_iter().map(|slug| format!("{slug}.{domain}")).collect()
+        }
+        _ => Vec::new(),
+    };
     out.body.extend_from_slice(b"]");
+    for hostname in sign_in {
+        let certificate_id = out.certificate_for(&hostname);
+        out.hosts.push(HostEntry { hostname, service_id: AUTH_SERVICE_ID, certificate_id, redirect_to: None });
+    }
     // Custom domains of services that are in the snapshot.
-    for (hostname, runtime_id, certificate_id, redirect_to) in &custom_hosts {
-        if !out.public.contains(runtime_id) {
+    for (hostname, runtime_id, certificate_id, redirect_to) in custom_hosts {
+        if !out.public.contains(&runtime_id) {
             continue;
         }
-        if !out.hosts.is_empty() {
-            out.hosts.push(b',');
-        }
-        let host = Host {
-            hostname,
-            service_id: *runtime_id,
-            certificate_id: *certificate_id,
-            redirect_to: redirect_to.as_deref(),
-        };
-        serde_json::to_writer(&mut out.hosts, &host).map_err(AppError::internal)?;
+        out.hosts.push(HostEntry { hostname, service_id: runtime_id, certificate_id, redirect_to });
     }
+    let paths = path_routes(&routed, &mounts);
     out.section("hosts");
-    let hosts = std::mem::take(&mut out.hosts);
-    out.body.extend_from_slice(&hosts);
-    drop(hosts);
+    for (i, host) in std::mem::take(&mut out.hosts).iter().enumerate() {
+        if i > 0 {
+            out.body.push(b',');
+        }
+        // A redirecting host never serves, so it carries no path routes.
+        let routes = match host.redirect_to {
+            None => paths.get(&host.service_id).map_or(&[][..], Vec::as_slice),
+            Some(_) => &[][..],
+        };
+        let entry = Host {
+            hostname: &host.hostname,
+            service_id: host.service_id,
+            certificate_id: host.certificate_id,
+            redirect_to: host.redirect_to.as_deref(),
+            paths: routes,
+        };
+        serde_json::to_writer(&mut out.body, &entry).map_err(AppError::internal)?;
+    }
     out.body.extend_from_slice(b"]");
 
     out.section("environments");
@@ -581,6 +713,54 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport) -> AppRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_routes_follow_the_mount_rules() {
+        use std::collections::HashMap;
+        let env = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let (web, api, admin, docs, hidden) =
+            (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut routed = HashMap::new();
+        routed.insert((env, "web".to_owned()), Routed { runtime_id: web, public: true, mounted: false });
+        routed.insert((env, "api".to_owned()), Routed { runtime_id: api, public: false, mounted: true });
+        routed.insert((env, "admin".to_owned()), Routed { runtime_id: admin, public: true, mounted: true });
+        routed.insert((env, "hidden".to_owned()), Routed { runtime_id: hidden, public: false, mounted: false });
+        routed.insert((env, "docs".to_owned()), Routed { runtime_id: docs, public: true, mounted: true });
+        let m = |target: &str, path: &str, id: Uuid| (env, target.to_owned(), path.to_owned(), id);
+        let mounts = vec![
+            m("web", "/api", api),
+            m("web", "/api/admin", admin),
+            m("web", "/api", docs),                             // duplicate path: left out
+            m("admin", "/x", docs),                             // target mounted itself
+            m("hidden", "/x", docs),                            // target not public
+            m("nope", "/x", docs),                              // unknown target
+            m("web", "/bad/", docs),                            // invalid path
+            (other, "web".to_owned(), "/api".to_owned(), docs), // other environment
+        ];
+        let paths = path_routes(&routed, &mounts);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            paths[&web],
+            [
+                PathRoute { prefix: "/api/admin".into(), service_id: admin },
+                PathRoute { prefix: "/api".into(), service_id: api }
+            ]
+        );
+    }
+
+    #[test]
+    fn the_auth_platform_service() {
+        let upstreams: Vec<std::net::SocketAddr> = vec!["10.90.0.1:8081".parse().unwrap_or_else(|_| panic!("addr"))];
+        let value = serde_json::to_value(auth_service(&upstreams)).unwrap_or_default();
+        assert_eq!(value["platform"], "auth");
+        assert_eq!(value["status"], "active");
+        assert!(value.get("environment_id").is_none() && value.get("internal_name").is_none());
+        assert_eq!(
+            value["upstreams"],
+            serde_json::json!([{ "address": "10.90.0.1", "port": 8081, "state": "running", "wake_url": null }])
+        );
+    }
 
     #[test]
     fn upstream_states() {

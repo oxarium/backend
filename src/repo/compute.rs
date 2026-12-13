@@ -1498,6 +1498,9 @@ pub struct RouteRow {
     pub instance_deployment_id: Option<Uuid>,
     pub overlay_address: Option<String>,
     pub node_health: Option<String>,
+    /// `config.mount` (compute.md "Path routes").
+    pub mount_service: Option<String>,
+    pub mount_path: Option<String>,
 }
 
 /// Routed runtimes (web and api) ordered by runtime, each with its
@@ -1510,7 +1513,8 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
                 i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
-                n.overlay_address, n.health AS node_health \
+                n.overlay_address, n.health AS node_health, \
+                r.config->'mount'->>'service' AS mount_service, r.config->'mount'->>'path' AS mount_path \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          JOIN environments e ON e.id = r.environment_id JOIN projects p ON p.id = r.project_id \
          LEFT JOIN instances i ON i.environment_id = r.environment_id AND i.service_id = r.service_id \

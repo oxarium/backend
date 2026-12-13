@@ -464,7 +464,12 @@ pub async fn put_workspace(
             })),
     )
     .await?;
+    // The sign-in host appears, moves or goes away with the HTTP routes.
+    let sign_in_host_changed = current.enabled != row.enabled || (row.enabled && slug != workspace.slug);
     effects.commit(state, tx).await?;
+    if sign_in_host_changed {
+        crate::compute::routes::changed(state).await;
+    }
     state.enduser.forget_workspace(workspace_id);
     state.enduser.forget_host(&workspace.slug);
     state.enduser.forget_host(&slug);
