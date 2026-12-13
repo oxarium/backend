@@ -121,6 +121,35 @@ pub async fn is_enabled(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<b
         .await
 }
 
+/// Records where an attribute definition lives, so `/v1/attributes/{id}`
+/// finds its Workspace DB.
+pub async fn index_attribute(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO end_user_attributes (id, workspace_id, project_id) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(workspace_id)
+        .bind(project_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+pub async fn unindex_attribute(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM end_user_attributes WHERE id = $1").bind(id).execute(db).await.map(|_| ())
+}
+
+/// The workspace and project (none: workspace scope) of a definition.
+pub async fn attribute_home(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<(Uuid, Option<Uuid>)>, sqlx::Error> {
+    sqlx::query_as("SELECT workspace_id, project_id FROM end_user_attributes WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
 /// Changes a workspace's slug (unique on the instance).
 pub async fn set_slug(db: impl PgExecutor<'_>, workspace_id: Uuid, slug: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE workspaces SET slug = $2 WHERE id = $1")
