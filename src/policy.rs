@@ -108,6 +108,12 @@ pub enum Action {
     WorkspaceEndUserRead,
     /// Set end users' attribute values.
     EndUserAttributesWrite,
+    /// Define or change a workspace-scope attribute: every project sees it (admin+).
+    WorkspaceAttributeWrite,
+    /// Delete a project attribute and its values: humans only.
+    AttributeDelete,
+    /// Delete a workspace attribute and its values: admins, humans only.
+    WorkspaceAttributeDelete,
     /// Ban, unban, sign out everywhere (admin+; a token's ban waits for approval).
     EndUserModerate,
     /// Erase or export an end user: admins, humans only.
@@ -258,6 +264,9 @@ fn rule(action: Action) -> Rule {
         EndUserRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Project),
         WorkspaceEndUserRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Workspace),
         EndUserAttributesWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Workspace),
+        WorkspaceAttributeWrite => r(Admin, TokenRule::Scope(Scope::AuthWrite), Workspace),
+        AttributeDelete => r(Developer, Denied, Project),
+        WorkspaceAttributeDelete => r(Admin, Denied, Workspace),
         EndUserModerate => r(Admin, TokenRule::Scope(Scope::AuthWrite), Workspace),
         EndUserErase => r(Admin, Denied, Workspace),
         WebhookRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Project),

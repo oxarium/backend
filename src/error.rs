@@ -72,6 +72,7 @@ pub enum ErrorCode {
     AuthDisabled,
     IssuerInUse,
     WebhookLimitReached,
+    SessionAttributesTooLarge,
     // Ledger and Billing (billing.md "Failure mapping").
     BillingNotReady,
     LedgerNotEnabled,
@@ -149,6 +150,7 @@ impl ErrorCode {
             Self::AuthDisabled => "auth_disabled",
             Self::IssuerInUse => "issuer_in_use",
             Self::WebhookLimitReached => "webhook_limit_reached",
+            Self::SessionAttributesTooLarge => "session_attributes_too_large",
             Self::BillingNotReady => "billing_not_ready",
             Self::LedgerNotEnabled => "ledger_not_enabled",
             Self::NoPaymentConnection => "no_payment_connection",
