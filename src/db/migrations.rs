@@ -77,10 +77,16 @@ CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
         sql: crate::enduser::schema::PLATFORM_ROLE_SQL,
     },
     SystemMigration {
-        name: crate::enduser::schema::LATEST,
+        name: crate::enduser::schema::SCHEMA,
         workspace_only: true,
         auth_only: true,
         sql: crate::enduser::schema::SCHEMA_SQL,
+    },
+    SystemMigration {
+        name: crate::enduser::schema::LATEST,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::SIGN_IN_SQL,
     },
     // Ledger and Billing (billing.md): they need the `platform` role and
     // `auth.users`, so they follow the auth migrations and share their gate.
@@ -140,7 +146,7 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 2);
-        assert_eq!(count(DatabaseKind::Workspace, true), 6);
+        assert_eq!(count(DatabaseKind::Workspace, true), 7);
         assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::billing::schema::LATEST));
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::LATEST < crate::billing::schema::LEDGER);

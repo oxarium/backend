@@ -2688,6 +2688,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         run_system_migrations(&c, &db_ref).await,
         [
             "auth_0001_platform_role",
+            oxarium_backend::enduser::schema::SCHEMA,
             oxarium_backend::enduser::schema::LATEST,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST
@@ -2708,6 +2709,14 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     .await
     .unwrap();
     assert!(login && member);
+    // The slots of `reserved_connections` (Postgres 16+; migrations run as superuser here).
+    let reserved: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_has_role('{platform}', 'pg_use_reserved_connections', 'member')"
+    )))
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(reserved, "platform may use the reserved connection slots");
     let user_id = Uuid::now_v7();
     let as_role = |role: &str, sql: &str| format!("BEGIN; SET LOCAL ROLE {role}; {sql}; COMMIT;");
     // `platform` writes users and their secrets (row security lets it through).

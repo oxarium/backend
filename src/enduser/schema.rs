@@ -18,9 +18,39 @@
 /// Placeholder replaced by the `platform` role's SCRAM verifier.
 pub const VERIFIER_PLACEHOLDER: &str = "{{platform_verifier}}";
 
+// Lets `platform` use the slots kept by `reserved_connections` (Postgres
+// 16+), so sign-in still connects when tenants hold every ordinary slot.
+// Granting a predefined role needs superuser or `ADMIN OPTION` on it.
+// System migrations run as superuser, so the grant normally happens; where
+// that does not hold, or before Postgres 16 (no such role), it is skipped
+// with a `NOTICE` instead of failing the migration.
+macro_rules! reserved_connections_sql {
+    () => {
+        r#"
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_use_reserved_connections') THEN
+        RAISE NOTICE 'pg_use_reserved_connections does not exist (Postgres < 16): not granted';
+    ELSIF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+          OR pg_has_role(current_user, 'pg_use_reserved_connections', 'MEMBER WITH ADMIN OPTION') THEN
+        BEGIN
+            GRANT pg_use_reserved_connections TO "platform";
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE NOTICE 'pg_use_reserved_connections not granted: %', SQLERRM;
+        END;
+    ELSE
+        RAISE NOTICE 'pg_use_reserved_connections not granted: needs superuser or ADMIN OPTION on it';
+    END IF;
+END
+$$;
+"#
+    };
+}
+
 /// The login role of the control plane and the auth runtime. No tenant ever
 /// sees its password; the routers admit it only on the `control` listener.
-pub const PLATFORM_ROLE_SQL: &str = r#"
+pub const PLATFORM_ROLE_SQL: &str = concat!(
+    r#"
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform') THEN
@@ -39,7 +69,9 @@ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO "platform"', current_database());
 END
 $$;
-"#;
+"#,
+    reserved_connections_sql!()
+);
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION oxarium_system;
@@ -303,5 +335,19 @@ $$;
 RESET ROLE;
 "#;
 
+/// Name of the schema migration (tables, views, grants).
+pub const SCHEMA: &str = "auth_0002_schema";
+
+/// What the sign-in flows add (only additions: older binaries keep working):
+/// the sealed answer a refresh token gives when it is used again within
+/// 30 s of its rotation (auth.md "Concurrent refresh"), and the reserved
+/// connection slots for `platform` on databases that ran
+/// `auth_0001_platform_role` before it granted them.
+pub const SIGN_IN_SQL: &str = concat!(
+    "ALTER TABLE auth_private.refresh_tokens ADD COLUMN IF NOT EXISTS reply_key_id text;\n",
+    "ALTER TABLE auth_private.refresh_tokens ADD COLUMN IF NOT EXISTS reply_sealed bytea;\n",
+    reserved_connections_sql!()
+);
+
 /// Name of the last auth migration: sign-in works once it is recorded.
-pub const LATEST: &str = "auth_0002_schema";
+pub const LATEST: &str = "auth_0003_sign_in";
