@@ -69,6 +69,7 @@ impl Role {
                 Scope::DatabasesRead,
                 Scope::DeploymentsRead,
                 Scope::AuthRead,
+                Scope::MetricsRead,
             ]),
             Role::Developer => ScopeSet::from_iter([
                 Scope::ProjectsRead,
@@ -83,6 +84,7 @@ impl Role {
                 Scope::LogsRead,
                 Scope::AuthRead,
                 Scope::AuthWrite,
+                Scope::MetricsRead,
             ]),
             Role::Admin | Role::Owner => ScopeSet::all(),
         }
@@ -163,6 +165,7 @@ text_enum!(
         LogsRead => "logs:read",
         AuthRead => "auth:read",
         AuthWrite => "auth:write",
+        MetricsRead => "metrics:read",
     }
 );
 
@@ -183,6 +186,7 @@ impl Scope {
             Scope::LogsRead => 1 << 11,
             Scope::AuthRead => 1 << 12,
             Scope::AuthWrite => 1 << 13,
+            Scope::MetricsRead => 1 << 14,
         }
     }
 }
@@ -458,7 +462,7 @@ mod tests {
         assert_eq!(ScopeSet::from_iter([]).implied_role(), Role::Viewer);
         assert_eq!(ScopeSet::try_from(vec!["projects:read".to_owned()]).map(|s| s.implied_role()), Ok(Role::Viewer));
         assert!(ScopeSet::try_from(vec!["root".to_owned()]).is_err());
-        assert_eq!(ScopeSet::all().to_vec().len(), 14);
+        assert_eq!(ScopeSet::all().to_vec().len(), 15);
         assert!(Role::Viewer.grantable_scopes().contains(Scope::DeploymentsRead));
         assert!(!Role::Viewer.grantable_scopes().contains(Scope::LogsRead));
         assert!(Role::Developer.grantable_scopes().contains(Scope::DeploymentsWrite));

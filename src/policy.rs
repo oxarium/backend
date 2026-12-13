@@ -108,6 +108,11 @@ pub enum Action {
     WebhookDeliver,
     /// Rotate a project's webhook signing key: humans only.
     WebhookKeyRotate,
+    /// Analytics numbers and settings, metrics (insights.md "Permissions").
+    AnalyticsRead,
+    AnalyticsSettingsWrite,
+    /// Erase a project's analytics counts: humans only.
+    AnalyticsErase,
 }
 
 /// What API tokens may do for an action.
@@ -200,6 +205,9 @@ fn rule(action: Action) -> Rule {
         WebhookWriteProduction => r(Admin, Denied, Project),
         WebhookDeliver => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
         WebhookKeyRotate => r(Admin, Denied, Project),
+        AnalyticsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
+        AnalyticsSettingsWrite => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
+        AnalyticsErase => r(Admin, Denied, Project),
     }
 }
 
