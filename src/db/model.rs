@@ -68,6 +68,11 @@ pub struct Database {
     /// In a crash loop: when the agent starts the server next.
     #[serde(with = "time::serde::rfc3339::option")]
     pub restart_at: Option<OffsetDateTime>,
+    /// Unused free database: archived then unless a client connects (#44).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub reap_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -183,7 +188,8 @@ pub fn present(row: &DatabaseRow) -> Database {
         size_bytes: pg.size_bytes,
         quota_bytes: row.quota_bytes,
         connections: pg.connections,
-        last_active_at: pg.last_active_at,
+        // The control plane's record outlives the instance (#44).
+        last_active_at: pg.last_active_at.max(row.last_client_at),
         sleep_after_s: row.sleep_after_s,
         statement_timeout_ms: row.statement_timeout_ms,
         extensions: row.extensions.clone(),
@@ -207,6 +213,8 @@ pub fn present(row: &DatabaseRow) -> Database {
         },
         restored_from: row.restored_from.clone(),
         restart_at: pg.restart_at.filter(|_| crash_loop),
+        reap_at: row.reap_at,
+        archived_at: row.archived_at,
         created_at: row.created_at,
     }
 }

@@ -819,6 +819,16 @@ async fn record_database_reports(
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
         .collect();
     let changes = repo::databases::record_postgres_reports(conn, node_id, &blocks).await?;
+    // The latest client connection, kept on the database (#44).
+    let now = OffsetDateTime::now_utc();
+    let activity: Vec<(Uuid, OffsetDateTime)> = postgres
+        .iter()
+        .filter_map(|(id, _, p)| {
+            let at = if p.connections.is_some_and(|c| c > 0) { Some(now) } else { p.last_active_at };
+            at.map(|at| (*id, at))
+        })
+        .collect();
+    repo::databases::record_client_activity(conn, node_id, &activity).await?;
     // Deleting old backups failed twice in a row (#33): one audit event
     // per run of failures, when the count reaches 2.
     for change in changes.iter().filter(|c| c.retention_before < 2 && c.retention_after >= 2) {

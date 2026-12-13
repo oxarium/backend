@@ -103,6 +103,19 @@ pub struct DatabaseConfig {
     pub free: TierDefaults,
     pub paid: TierDefaults,
     pub migration_lock: MigrationLock,
+    pub reap: Reap,
+}
+
+/// When unused free databases are archived (#44, `DB_REAP_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reap {
+    /// Days without any client connection since creation; 0 turns the
+    /// rule off.
+    pub unused_days: u32,
+    /// Days since the last client connection.
+    pub idle_days: u32,
+    /// Days between the warning and the archive.
+    pub grace_days: u32,
 }
 
 /// How the migration applier waits for locks (#29, `DB_MIGRATION_LOCK_*`).
@@ -805,6 +818,12 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         ),
     };
 
+    let reap = Reap {
+        unused_days: parse_num(get("DB_REAP_UNUSED_DAYS"), 14, 0..=365, "DB_REAP_UNUSED_DAYS", errors),
+        idle_days: parse_num(get("DB_REAP_IDLE_DAYS"), 60, 1..=3650, "DB_REAP_IDLE_DAYS", errors),
+        grace_days: parse_num(get("DB_REAP_GRACE_DAYS"), 7, 1..=90, "DB_REAP_GRACE_DAYS", errors),
+    };
+
     DatabaseConfig {
         postgres_image,
         router_image,
@@ -814,6 +833,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         free,
         paid,
         migration_lock,
+        reap,
     }
 }
 
@@ -1409,6 +1429,11 @@ mod tests {
             cfg.databases.migration_lock,
             MigrationLock { timeout_ms: 2000, retries: 5, backoff_ms: 1000 },
             "short lock waits, retried (#29)"
+        );
+        assert_eq!(
+            cfg.databases.reap,
+            Reap { unused_days: 14, idle_days: 60, grace_days: 7 },
+            "unused free databases (#44)"
         );
 
         let mut full = base.to_vec();

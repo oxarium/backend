@@ -63,6 +63,12 @@ pub struct DatabaseRow {
     pub backup_storage_bytes: Option<i64>,
     /// `{ database_id, ref, target }` of a database restored from another.
     pub restored_from: Option<Value>,
+    /// Unused free databases (#44): the latest client connection, the
+    /// warning's archive time, and the archive.
+    pub last_client_at: Option<OffsetDateTime>,
+    pub reap_at: Option<OffsetDateTime>,
+    pub archived_at: Option<OffsetDateTime>,
+    pub archived_arch: Option<String>,
     // Names.
     pub workspace_name: Option<String>,
     pub project_name: Option<String>,
@@ -84,6 +90,7 @@ macro_rules! database_select {
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
+                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -1552,4 +1559,175 @@ pub async fn live_of_environment(db: impl PgExecutor<'_>, environment_id: Uuid) 
         .bind(environment_id)
         .fetch_all(db)
         .await
+}
+
+// ------------------------------------------------------------------ unused free databases (#44)
+
+/// Keeps the latest client connection the agents report, per database
+/// (`connections > 0` counts as now): a move or restore does not reset it.
+pub async fn record_client_activity(
+    conn: &mut PgConnection,
+    node_id: Uuid,
+    activity: &[(Uuid, OffsetDateTime)],
+) -> Result<(), sqlx::Error> {
+    if activity.is_empty() {
+        return Ok(());
+    }
+    let (ids, times): (Vec<Uuid>, Vec<OffsetDateTime>) = activity.iter().copied().unzip();
+    sqlx::query(
+        "UPDATE databases d SET last_client_at = a.at \
+           FROM unnest($1::uuid[], $2::timestamptz[]) AS a(instance_id, at), instances i \
+          WHERE i.id = a.instance_id AND i.database_id = d.id AND i.node_id = $3 \
+            AND a.at <= now() + interval '5 minutes' \
+            AND (d.last_client_at IS NULL OR d.last_client_at < a.at)",
+    )
+    .bind(&ids)
+    .bind(&times)
+    .bind(node_id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[derive(Debug, FromRow)]
+pub struct ReapCandidate {
+    pub id: Uuid,
+    #[sqlx(rename = "ref")]
+    pub db_ref: String,
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub last_client_at: Option<OffsetDateTime>,
+}
+
+/// Free project databases, ready and without a warning, that nobody used:
+/// no client since `activity_since` for `unused_days`, or none for
+/// `idle_days`.
+pub async fn reap_candidates(
+    db: impl PgExecutor<'_>,
+    unused_days: i32,
+    idle_days: i32,
+    limit: i64,
+) -> Result<Vec<ReapCandidate>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.ref, d.workspace_id, d.project_id, d.last_client_at FROM databases d \
+          WHERE d.tier = 'free' AND d.kind = 'project' AND d.status = 'ready' AND d.op IS NULL \
+            AND d.reap_at IS NULL AND d.instance_id IS NOT NULL \
+            AND ((d.last_client_at IS NULL AND d.activity_since < now() - make_interval(days => $1)) \
+                 OR d.last_client_at < now() - make_interval(days => $2)) \
+          ORDER BY d.id LIMIT $3",
+    )
+    .bind(unused_days)
+    .bind(idle_days)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Sets the warning's archive time once (`false`: the row changed meanwhile).
+pub async fn set_reap_at(db: impl PgExecutor<'_>, id: Uuid, at: OffsetDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE databases SET reap_at = $2, updated_at = now() WHERE id = $1 AND reap_at IS NULL AND status = 'ready'",
+    )
+    .bind(id)
+    .bind(at)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+#[derive(Debug, FromRow)]
+pub struct WarnedDatabase {
+    pub id: Uuid,
+    #[sqlx(rename = "ref")]
+    pub db_ref: String,
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub reap_at: OffsetDateTime,
+    /// A client connected after the warning.
+    pub used: bool,
+}
+
+/// Warned databases whose archive time has come or that a client used
+/// since the warning (`grace_days` before `reap_at`).
+pub async fn reap_due(
+    db: impl PgExecutor<'_>,
+    grace_days: i32,
+    limit: i64,
+) -> Result<Vec<WarnedDatabase>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.ref, d.workspace_id, d.project_id, d.reap_at, \
+                COALESCE(d.last_client_at > d.reap_at - make_interval(days => $1), false) AS used \
+           FROM databases d \
+          WHERE d.reap_at IS NOT NULL AND d.status = 'ready' AND d.op IS NULL \
+            AND (d.reap_at <= now() OR d.last_client_at > d.reap_at - make_interval(days => $1)) \
+          ORDER BY d.reap_at LIMIT $2",
+    )
+    .bind(grace_days)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn clear_reap(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET reap_at = NULL, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The archive is done: no instance, `archived`, the writer's architecture.
+pub async fn set_archived(db: impl PgExecutor<'_>, id: Uuid, arch: Option<&str>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE databases SET status = 'archived', status_message = NULL, op = NULL, op_params = NULL, \
+                op_started_at = NULL, instance_id = NULL, target_instance_id = NULL, reap_at = NULL, \
+                archived_at = now(), archived_arch = COALESCE($2, archived_arch), updated_at = now() \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(arch)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Unarchived: running again, and its activity clock starts over (someone
+/// asked for it: the full unused period before any new warning).
+pub async fn set_unarchived(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE databases SET archived_at = NULL, activity_since = now(), last_client_at = NULL, updated_at = now() \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// State of the newest `postgres.backup` of the database queued at or after
+/// `since` (the archive's final backup).
+pub async fn backup_state_since(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    since: OffsetDateTime,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT state FROM operations WHERE database_id = $1 AND kind = 'postgres.backup' AND created_at >= $2 \
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(database_id)
+    .bind(since)
+    .fetch_optional(db)
+    .await
+}
+
+/// Owners of a workspace with their email (the archive warning).
+pub async fn workspace_owner_emails(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.email FROM memberships m JOIN accounts a ON a.id = m.account_id \
+          WHERE m.workspace_id = $1 AND m.role = 'owner' ORDER BY a.email LIMIT 20",
+    )
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await
 }
