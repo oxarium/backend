@@ -14,6 +14,7 @@ pub mod enduser_auth;
 pub mod environments;
 pub mod github;
 pub mod invitations;
+pub mod ledgers;
 pub mod logs;
 pub mod me;
 pub mod members;
