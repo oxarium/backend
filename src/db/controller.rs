@@ -488,7 +488,9 @@ async fn restore_step(
     }
     match target {
         None => {
-            let init = spec::init_restore(row.id, restore_target);
+            // A restore into a new database reads the source's backups.
+            let from = params.get("from").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(row.id);
+            let init = spec::init_restore(from, restore_target);
             let exclude = cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id));
             if let Some(id) = place_new(conn, state, cap, row, None, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;

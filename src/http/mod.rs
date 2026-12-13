@@ -178,7 +178,8 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/databases/{database_id}", get(databases::get).patch(databases::update).delete(databases::delete))
         .route("/v1/databases/{database_id}/backups", get(databases::backups).post(databases::backup_now))
-        .route("/v1/databases/{database_id}/restore", post(databases::restore))
+        .route("/v1/databases/{database_id}/restore", post(databases::restore_new))
+        .route("/v1/databases/{database_id}/restore/in-place", post(databases::restore))
         .route("/v1/databases/{database_id}/credentials/rotate", post(databases::rotate))
         .route("/v1/databases/{database_id}/extensions", get(databases::extensions))
         .route(

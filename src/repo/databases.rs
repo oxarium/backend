@@ -61,6 +61,8 @@ pub struct DatabaseRow {
     pub earliest_backup_at: Option<OffsetDateTime>,
     pub last_backup_at: Option<OffsetDateTime>,
     pub backup_storage_bytes: Option<i64>,
+    /// `{ database_id, ref, target }` of a database restored from another.
+    pub restored_from: Option<Value>,
     // Names.
     pub workspace_name: Option<String>,
     pub project_name: Option<String>,
@@ -81,7 +83,7 @@ macro_rules! database_select {
         "SELECT d.id, d.ref, d.kind, d.workspace_id, d.project_id, d.environment_id, d.tier, d.status, \
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
-                d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, \
+                d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -227,6 +229,15 @@ pub async fn insert(db: impl PgExecutor<'_>, d: &NewDatabase<'_>) -> Result<(), 
     .execute(db)
     .await
     .map(|_| ())
+}
+
+pub async fn set_restored_from(db: impl PgExecutor<'_>, id: Uuid, from: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET restored_from = $2 WHERE id = $1")
+        .bind(id)
+        .bind(from)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 pub async fn backup_key(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<(String, Vec<u8>)>, sqlx::Error> {

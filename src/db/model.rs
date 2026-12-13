@@ -63,6 +63,8 @@ pub struct Database {
     pub extensions: Vec<String>,
     pub connection: Connection,
     pub backup: BackupInfo,
+    /// The database this one was restored from (restore into a new database).
+    pub restored_from: Option<Value>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -187,6 +189,7 @@ pub fn present(row: &DatabaseRow) -> Database {
             retention_error: pg.retention_error.clone().filter(|_| pg.retention_failures > 0),
             storage_bytes: row.backup_storage_bytes,
         },
+        restored_from: row.restored_from.clone(),
         created_at: row.created_at,
     }
 }
@@ -295,6 +298,15 @@ pub struct UpdateDatabaseRequest {
 pub struct RestoreRequest {
     pub target: Option<Value>,
     pub confirm_name: Option<String>,
+}
+
+/// Restore into a new database (#30).
+#[derive(Debug, Default, Deserialize)]
+pub struct RestoreNewRequest {
+    pub target: Option<Value>,
+    pub environment_name: Option<String>,
+    pub tier: Option<String>,
+    // `confirm_name` is accepted and ignored: nothing is lost.
 }
 
 #[derive(Debug, Default, Deserialize)]

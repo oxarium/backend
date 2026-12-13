@@ -1075,7 +1075,7 @@ async fn approval_gated_retry_and_applied_approvals() {
     c.converge(&c.db_node).await;
     let held = app
         .post(
-            &format!("/v1/databases/{id}/restore"),
+            &format!("/v1/databases/{id}/restore/in-place"),
             &token,
             json!({ "target": { "backup": "base_000000010000000000000003" }, "confirm_name": db_ref }),
         )
@@ -1088,6 +1088,99 @@ async fn approval_gated_retry_and_applied_approvals() {
 }
 
 // ====================================================================== restore and volumes
+
+/// Restore defaults to a new database (YouTube P0 #30): a new preview
+/// environment, a new ref and credentials, the source's backups and key;
+/// the source keeps serving.
+#[tokio::test]
+async fn restore_into_a_new_database_leaves_the_source_alone() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project_id, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let source_instance = uuid_at(&c.admin_db(id).await, "/instance_id");
+    c.pg_block.lock().unwrap()["backups"] = json!([
+        { "name": "base_A", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }
+    ]);
+    c.converge(&c.db_node).await;
+
+    let path = format!("/v1/databases/{id}/restore");
+    let restore = |body: Value| app.post(&path, auth, body);
+    restore(json!({ "target": { "backup": "base_Z" } }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+    // Not a bigger tier than the source's.
+    restore(json!({ "target": { "backup": "base_A" }, "tier": "paid" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    restore(json!({ "target": { "backup": "base_A" }, "environment_name": "Not A Name!" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // No confirmation needed (nothing is lost); an older client's is ignored.
+    let r = restore(json!({ "target": { "backup": "base_A" }, "confirm_name": "ignored" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let fork = r.body.clone();
+    let fork_id = uuid_at(&fork, "/id");
+    assert_ne!(fork_id, id);
+    assert_ne!(fork["ref"], db["ref"]);
+    assert_eq!(fork["status"], "restoring", "{fork}");
+    assert_eq!(fork["tier"], "free");
+    assert_eq!(fork["project_id"], project_id.to_string());
+    assert_eq!(fork["restored_from"], json!({ "database_id": id, "ref": db["ref"], "target": { "backup": "base_A" } }));
+    let env_id = uuid_at(&fork, "/environment_id");
+    assert_ne!(env_id, prod);
+    let (name, kind): (String, String) = sqlx::query_as("SELECT name, kind FROM environments WHERE id = $1")
+        .bind(env_id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (name.as_str(), kind.as_str()),
+        (format!("restore-{}", &fork["ref"].as_str().unwrap()[..8]).as_str(), "preview")
+    );
+    // Its own credentials, in its own environment's variables.
+    let url: String =
+        sqlx::query_scalar("SELECT count(*)::text FROM variables WHERE environment_id = $1 AND key = 'DATABASE_URL'")
+            .bind(env_id)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(url, "1");
+
+    // Its instance restores from the source's prefix with the source's key.
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let pg = postgres_instances(&desired);
+    assert_eq!(pg.len(), 2, "{desired}");
+    let source = pg.iter().find(|i| i["id"] == source_instance.to_string()).unwrap();
+    let new = pg.iter().find(|i| i["id"] != source_instance.to_string()).unwrap();
+    assert_eq!(
+        new["spec"]["init"],
+        json!({ "mode": "restore", "from_prefix": format!("databases/{id}/"), "target": { "backup": "base_A" } })
+    );
+    assert_eq!(new["spec"]["backup"]["storage"]["prefix"], format!("databases/{fork_id}/"), "it backs up under its own");
+    assert_eq!(new["spec"]["backup"]["encryption_key"], source["spec"]["backup"]["encryption_key"]);
+    c.report_one(&c.db_node, uuid_at(new, "/id"), "running").await;
+    c.pass().await;
+    assert_eq!(c.get_db(fork_id).await["status"], "ready");
+    // The source never moved.
+    let src = c.get_db(id).await;
+    assert_eq!(src["status"], "ready");
+    assert_eq!(uuid_at(&c.admin_db(id).await, "/instance_id"), source_instance);
+    let started = c.audit_actions("database.restore_started").await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["metadata"]["into"]["database_id"], fork_id.to_string());
+    assert_eq!(c.audit_actions("database.restored").await.len(), 1);
+
+    // The same environment name again is taken.
+    restore(json!({ "target": { "backup": "base_A" }, "environment_name": name }))
+        .await
+        .assert(StatusCode::CONFLICT, "name_taken");
+    c.drop_test_databases().await;
+}
 
 #[tokio::test]
 async fn restore_is_make_before_break_and_volumes_are_collected() {
@@ -1113,7 +1206,7 @@ async fn restore_is_make_before_break_and_volumes_are_collected() {
     assert_eq!(backups.body["latest_restore_at"], "2026-12-02T00:04:00Z");
     assert_eq!(c.get_db(id).await["backup"]["last_backup_at"], "2026-12-02T00:04:00Z");
 
-    let restore_path = format!("/v1/databases/{id}/restore");
+    let restore_path = format!("/v1/databases/{id}/restore/in-place");
     let restore = |body: Value| app.post(&restore_path, auth, body);
     restore(json!({ "target": { "backup": "base_A" }, "confirm_name": "wrong" }))
         .await

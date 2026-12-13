@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::db::model::{
     AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MoveDatabaseRequest, PutAccessRequest,
-    QueryRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest,
+    QueryRequest, RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest,
 };
 use crate::db::{control, tunnel};
 use crate::error::{AppError, AppResult};
@@ -125,6 +125,17 @@ pub async fn backup_now(
     Ok(held_empty(service::backup_now(&state, &caller, path_id(&database_id)?).await?))
 }
 
+/// Restore into a new database (the default, #30).
+pub async fn restore_new(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+    ApiJson(req): ApiJson<RestoreNewRequest>,
+) -> AppResult<Response> {
+    Ok(held(service::restore_new(&state, &caller, path_id(&database_id)?, req).await?, StatusCode::CREATED))
+}
+
+/// Restore in place: writes after the target are lost.
 pub async fn restore(
     State(state): State<AppState>,
     Auth(caller): Auth,

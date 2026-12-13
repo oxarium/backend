@@ -20,8 +20,9 @@ use crate::db::controller::{self, Effects};
 use crate::db::model::{
     AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, AppliedMigration, BackupList,
     CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
-    MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest, RestoreRequest,
-    RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, present, present_admin, restore_window,
+    MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest, RestoreNewRequest,
+    RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, present, present_admin,
+    restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
 use crate::db::spec;
@@ -463,10 +464,32 @@ async fn create_project_database(
     created_by: &Actor,
     approval_id: Option<Uuid>,
 ) -> AppResult<Effects> {
+    let key = random_array::<32>()?.to_vec();
+    insert_project_database(conn, state, audit, env, id, db_ref, created_by, approval_id, DatabaseTier::Free, &key)
+        .await
+}
+
+/// A project database of `tier` whose backups are encrypted with `key`.
+#[allow(clippy::too_many_arguments)]
+async fn insert_project_database(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &repo::environments::EnvironmentRef,
+    id: Uuid,
+    db_ref: &str,
+    created_by: &Actor,
+    approval_id: Option<Uuid>,
+    tier: DatabaseTier,
+    key: &[u8],
+) -> AppResult<Effects> {
     let tiers = &state.config.databases;
     let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
-    let backup_key = state.keyring.seal(&random_array::<32>()?, Aad::DbBackupKey { database_id: id })?;
-    let free = tiers.free;
+    let backup_key = state.keyring.seal(key, Aad::DbBackupKey { database_id: id })?;
+    let sizing = match tier {
+        DatabaseTier::Free => tiers.free,
+        DatabaseTier::Paid => tiers.paid,
+    };
     repo::databases::insert(
         &mut *conn,
         &NewDatabase {
@@ -476,12 +499,12 @@ async fn create_project_database(
             workspace_id: env.workspace_id,
             project_id: Some(env.project_id),
             environment_id: Some(env.id),
-            tier: DatabaseTier::Free,
+            tier,
             image: &image,
-            cpu_millis: free.cpu_millis,
-            memory_bytes: free.memory_bytes,
-            quota_bytes: free.quota_bytes,
-            sleep_after_s: free.sleep_after_s,
+            cpu_millis: sizing.cpu_millis,
+            memory_bytes: sizing.memory_bytes,
+            quota_bytes: sizing.quota_bytes,
+            sleep_after_s: sizing.sleep_after_s,
             backup_key: &backup_key,
             created_by,
         },
@@ -511,7 +534,7 @@ async fn create_project_database(
             .meta(json!({
                 "environment_id": env.id,
                 "environment_name": env.name,
-                "tier": DatabaseTier::Free,
+                "tier": tier,
                 "approval_id": approval_id,
                 "requested_by": approval_id.map(|_| created_by),
             })),
@@ -741,11 +764,7 @@ pub async fn restore(
     let target = restore_target(&row, &backups, req.target.as_ref())?;
     let audit = AuditCtx::from_caller(caller);
     if gate == Gate::Approval {
-        let detail = match (target.get("time"), target.get("backup")) {
-            (Some(t), _) => format!("restore to {}", t.as_str().unwrap_or_default()),
-            (_, Some(b)) => format!("restore backup {}", b.as_str().unwrap_or_default()),
-            _ => "restore".to_owned(),
-        };
+        let detail = format!("restore {} in place; writes after it are lost", describe_target(&target));
         let h = hold_for(&row, ApprovalAction::DatabaseRestore, detail, json!({ "target": target }))?;
         return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
     }
@@ -753,6 +772,142 @@ pub async fn restore(
     let effects = restore_locked(&mut tx, &audit, row.id, &target, None).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(reload(state, row.id).await?))
+}
+
+fn describe_target(target: &Value) -> String {
+    match (target.get("time"), target.get("backup")) {
+        (Some(t), _) => format!("to {}", t.as_str().unwrap_or_default()),
+        (_, Some(b)) => format!("backup {}", b.as_str().unwrap_or_default()),
+        _ => "latest".to_owned(),
+    }
+}
+
+/// Restore into a new database (the default, YouTube P0 #30): a new preview
+/// environment in the source's project gets a new database (new ref and
+/// credentials) restored from the source's backups. The source is untouched.
+pub async fn restore_new(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: RestoreNewRequest,
+) -> AppResult<Outcome<Database>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    let gate = authorize(&access, caller, &row, Need::Write)?;
+    let Some(project_id) = row.project_id.filter(|_| row.kind == DatabaseKind::Project) else {
+        return Err(AppError::conflict(
+            ErrorCode::DatabaseExists,
+            "A Workspace DB is one per workspace: restore it in place.",
+        ));
+    };
+    access.require_in_project(Action::EnvironmentWrite, project_id)?;
+    ensure_enabled(state)?;
+    let backups = repo::databases::backups(&state.db, row.id).await?;
+    let target = restore_target(&row, &backups, req.target.as_ref())?;
+    let tier = match req.tier.as_deref() {
+        None | Some("free") => DatabaseTier::Free,
+        // Not more than the source has.
+        Some("paid") if row.tier == DatabaseTier::Paid => DatabaseTier::Paid,
+        Some(_) => return Err(AppError::field("tier", "invalid_value")),
+    };
+    let id = Uuid::now_v7();
+    let db_ref = new_db_ref()?;
+    let environment_name = match req.environment_name {
+        Some(name) if crate::validation::is_environment_name(&name) => name,
+        Some(_) => return Err(AppError::field("environment_name", "invalid_format")),
+        None => format!("restore-{}", &db_ref[..8]),
+    };
+    let new = json!({ "id": id, "ref": db_ref, "environment_name": environment_name, "tier": tier });
+    let audit = AuditCtx::from_caller(caller);
+    if gate == Gate::Approval {
+        let detail = format!("restore {} into a new database in {environment_name}", describe_target(&target));
+        let h = hold_for(&row, ApprovalAction::DatabaseRestore, detail, json!({ "target": target, "new": new }))?;
+        return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
+    }
+    let mut tx = state.db.begin().await?;
+    let effects = restore_new_locked(&mut tx, state, &audit, row.id, &target, &new, &audit.actor, None).await?;
+    effects.commit(state, tx).await?;
+    Ok(Outcome::Applied(reload(state, id).await?))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_new_locked(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    source_id: Uuid,
+    target: &Value,
+    new: &Value,
+    requester: &Actor,
+    approval_id: Option<Uuid>,
+) -> AppResult<Effects> {
+    let peek = repo::databases::get(&mut *conn, source_id).await?.ok_or_else(AppError::not_found)?;
+    let (Some(workspace_id), Some(project_id)) = (peek.workspace_id, peek.project_id) else {
+        return Err(AppError::not_found());
+    };
+    // The project first, as when an environment is created.
+    repo::projects::lock(&mut *conn, project_id).await?.ok_or_else(AppError::not_found)?;
+    let src = repo::databases::lock_one(conn, source_id).await?.ok_or_else(AppError::not_found)?;
+    if src.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    let field = |name: &str| new.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let id: Uuid = field("id").parse().map_err(AppError::internal)?;
+    let db_ref = field("ref");
+    let environment_name = field("environment_name");
+    let tier = DatabaseTier::parse(&field("tier")).unwrap_or(DatabaseTier::Free);
+
+    crate::service::previews::ensure_room(conn, state, project_id).await?;
+    let env = match repo::environments::insert(
+        &mut *conn,
+        workspace_id,
+        project_id,
+        &environment_name,
+        EnvironmentKind::Preview,
+    )
+    .await
+    {
+        Ok(env) => env,
+        Err(err) if unique_violation(&err).is_some() => {
+            return Err(AppError::conflict(ErrorCode::NameTaken, "An environment with this name already exists."));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    repo::audit::insert(
+        &mut *conn,
+        &audit
+            .event(Some(workspace_id), "environment.created")
+            .resource(Resource::new("environment", env.id, &env.name))
+            .project(project_id)
+            .meta(json!({ "kind": env.kind, "restored_from": src.id })),
+    )
+    .await?;
+    on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
+    crate::service::enduser_auth::on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
+    let env = repo::environments::get_ref(&mut *conn, env.id).await?.ok_or_else(AppError::not_found)?;
+
+    // The source's key: the new database reads the source's backups.
+    let (key_id, blob) = repo::databases::backup_key(&mut *conn, src.id).await?.ok_or_else(AppError::not_found)?;
+    let key = state.keyring.open(&key_id, &blob, Aad::DbBackupKey { database_id: src.id })?;
+    let mut effects =
+        insert_project_database(conn, state, audit, &env, id, &db_ref, requester, approval_id, tier, &key).await?;
+    let params = json!({ "target": target, "from": src.id });
+    repo::databases::set_op(&mut *conn, id, "restoring", Some("restore"), Some(&params)).await?;
+    let from = json!({ "database_id": src.id, "ref": src.db_ref, "target": target });
+    repo::databases::set_restored_from(&mut *conn, id, &from).await?;
+    audit_db(
+        conn,
+        audit,
+        &src,
+        "database.restore_started",
+        json!({
+            "target": target,
+            "into": { "database_id": id, "ref": db_ref, "environment_id": env.id, "tier": tier },
+            "approval_id": approval_id,
+        }),
+    )
+    .await?;
+    effects.kick = true;
+    Ok(effects)
 }
 
 async fn restore_locked(
@@ -1313,7 +1468,13 @@ pub async fn apply_approved(
             let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
             let backups = repo::databases::backups(&mut *conn, database_id).await?;
             let target = restore_target(&row, &backups, params.get("target"))?;
-            restore_locked(conn, audit, database_id, &target, approval).await?
+            match params.get("new") {
+                Some(new) => {
+                    ensure_enabled(state)?;
+                    restore_new_locked(conn, state, audit, database_id, &target, new, requester, approval).await?
+                }
+                None => restore_locked(conn, audit, database_id, &target, approval).await?,
+            }
         }
         ApprovalAction::DatabaseCredentialsRotate => {
             let role = parse_rotate_role(params.get("role").and_then(Value::as_str))?;
