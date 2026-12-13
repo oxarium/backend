@@ -22,7 +22,10 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use handlers::{admin, approvals, auth, compute, databases, enduser, me, projects, system, webhooks, workspaces};
+use handlers::{
+    admin, analytics, approvals, auth, billing, compute, databases, enduser, ledgers, me, projects, system, webhooks,
+    workspaces,
+};
 
 /// Default request body limit.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -39,6 +42,10 @@ pub const DEPLOYMENT_BODY_LIMIT: usize = 6 * 1024 * 1024;
 /// transfer get the rest.
 const LONG_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// Required on every request that moves a balance, honoured on those that
+/// record money (billing.md "Ledger").
+pub const IDEMPOTENCY_KEY: http::HeaderName = http::HeaderName::from_static("idempotency-key");
+
 /// Retry of an approved database request.
 pub const APPROVAL_ID: http::HeaderName = http::HeaderName::from_static("x-approval-id");
 
@@ -49,7 +56,14 @@ fn cors(state: &AppState) -> CorsLayer {
         .allow_origin(AllowOrigin::list(origins))
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
-        .allow_headers([CONTENT_TYPE, AUTHORIZATION, middleware::REQUEST_ID, middleware::CHANGE_REASON, APPROVAL_ID])
+        .allow_headers([
+            CONTENT_TYPE,
+            AUTHORIZATION,
+            middleware::REQUEST_ID,
+            middleware::CHANGE_REASON,
+            APPROVAL_ID,
+            IDEMPOTENCY_KEY,
+        ])
         .expose_headers([middleware::REQUEST_ID, RETRY_AFTER])
         .max_age(Duration::from_secs(600))
 }
@@ -190,6 +204,48 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/webhooks/{webhook_id}/deliveries", get(webhooks::deliveries))
         .route("/v1/webhook-deliveries/{delivery_id}/redeliver", post(webhooks::redeliver))
         .route("/v1/projects/{project_id}/webhook-signing-key/rotate", post(webhooks::rotate_key))
+        // billing (iteration 6, billing.md "Control-plane API")
+        .route("/v1/workspaces/{workspace_id}/billing", get(billing::workspace_summary))
+        .route("/v1/workspaces/{workspace_id}/billing/connections", get(billing::workspace_connections))
+        .route(
+            "/v1/workspaces/{workspace_id}/billing/connections/{provider}/{mode}",
+            put(billing::put_workspace_connection).delete(billing::delete_workspace_connection),
+        )
+        .route("/v1/projects/{project_id}/billing/connections", get(billing::project_connections))
+        .route(
+            "/v1/projects/{project_id}/billing/connections/{provider}/{mode}",
+            put(billing::put_project_connection).delete(billing::delete_project_connection),
+        )
+        .route("/v1/projects/{project_id}/billing", get(billing::summary))
+        .route("/v1/projects/{project_id}/payments", get(billing::payments))
+        .route("/v1/projects/{project_id}/payments/{payment_id}", get(billing::payment))
+        .route("/v1/projects/{project_id}/payments/{payment_id}/review", post(billing::review_payment))
+        .route("/v1/projects/{project_id}/payments/{payment_id}/mark-refunded", post(billing::mark_refunded))
+        .route("/v1/projects/{project_id}/payments/{payment_id}/proof", get(billing::payment_proof))
+        .route("/v1/projects/{project_id}/subscriptions", get(billing::subscriptions))
+        .route("/v1/projects/{project_id}/subscriptions/{subscription_id}/cancel", post(billing::cancel_subscription))
+        .route(
+            "/v1/projects/{project_id}/users/{user_id}/entitlements",
+            get(billing::user_entitlements).post(billing::change_entitlement),
+        )
+        .route("/v1/projects/{project_id}/billing/settings", get(billing::settings).patch(billing::update_settings))
+        .route("/v1/projects/{project_id}/products", get(billing::products).post(billing::create_product))
+        .route(
+            "/v1/products/{product_id}",
+            get(billing::product).patch(billing::update_product).delete(billing::delete_product),
+        )
+        // ledgers (iteration 6, billing.md "Ledger")
+        .route("/v1/workspaces/{workspace_id}/ledgers", get(ledgers::list).post(ledgers::create))
+        .route("/v1/workspaces/{workspace_id}/ledgers/{ledger}", patch(ledgers::update).delete(ledgers::delete))
+        .route("/v1/workspaces/{workspace_id}/ledgers/{ledger}/balances", get(ledgers::balances))
+        .route("/v1/workspaces/{workspace_id}/ledgers/{ledger}/entries", get(ledgers::entries))
+        .route("/v1/workspaces/{workspace_id}/ledgers/{ledger}/adjust", post(ledgers::adjust))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/balances", get(ledgers::user_balances))
+        .route("/v1/projects/{project_id}/analytics", get(analytics::get).delete(analytics::erase))
+        .route(
+            "/v1/projects/{project_id}/analytics/settings",
+            get(analytics::settings).patch(analytics::update_settings),
+        )
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))

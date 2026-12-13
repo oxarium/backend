@@ -102,6 +102,7 @@ async fn run(config: Config) -> Result<(), String> {
     // Webhook attempts are leased: an attempt cut off by shutdown is retried
     // by another replica (or this one) after the lease.
     background.push(oxarium_backend::webhooks::spawn_worker(&state));
+    let analytics = oxarium_backend::analytics::spawn_worker(&state);
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -133,6 +134,8 @@ async fn run(config: Config) -> Result<(), String> {
     {
         tracing::warn!(error = %err, "auth runtime task ended abnormally");
     }
+    // The listeners are closed: count the analytics events still queued.
+    oxarium_backend::analytics::shutdown(&state, analytics).await;
     for task in background {
         task.abort();
     }

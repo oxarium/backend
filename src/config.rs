@@ -281,6 +281,7 @@ pub struct Config {
     pub databases: DatabaseConfig,
     pub compute: ComputeConfig,
     pub auth: AuthConfig,
+    pub billing: crate::billing::config::BillingConfig,
 }
 
 impl fmt::Debug for Config {
@@ -310,6 +311,7 @@ impl fmt::Debug for Config {
             .field("databases", &self.databases)
             .field("compute", &self.compute)
             .field("auth", &self.auth)
+            .field("billing", &self.billing)
             .finish()
     }
 }
@@ -335,6 +337,17 @@ impl Config {
     /// compute are available (auth.md "Hosts").
     pub fn auth_enabled(&self) -> bool {
         self.auth.configured() && self.databases.enabled() && self.compute.enabled()
+    }
+
+    /// Billing is offered wherever end-user sign-in is (billing.md: it needs
+    /// users and the workspace host).
+    pub fn billing_enabled(&self) -> bool {
+        self.auth_enabled()
+    }
+
+    /// Balances: billing plus the operator's switch (`LEDGER=on`).
+    pub fn ledger_enabled(&self) -> bool {
+        self.billing_enabled() && self.billing.ledger
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -500,6 +513,7 @@ impl Config {
         let databases = parse_databases(&get, &mut errors);
         let compute = parse_compute(&get, &mut errors);
         let auth = parse_auth(&get, &mut errors);
+        let billing = crate::billing::config::parse(&get, &mut errors);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
             errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
         }
@@ -534,6 +548,7 @@ impl Config {
             databases,
             compute,
             auth,
+            billing,
         })
     }
 

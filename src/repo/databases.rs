@@ -1175,29 +1175,42 @@ pub struct PostgresReport<'a> {
     pub postgres: &'a Value,
 }
 
-/// Stores each postgres instance's report block. Returns the ids of serving
-/// instances whose `address` changed (their routes must be republished).
+/// Stores each postgres instance's report block. Returns the instances
+/// whose `oom_kills` counter rose, with the counter before and after.
 pub async fn record_postgres_reports(
     conn: &mut PgConnection,
     node_id: Uuid,
     reports: &[PostgresReport<'_>],
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<(Uuid, i64, i64)>, sqlx::Error> {
     if reports.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ids: Vec<Uuid> = reports.iter().map(|r| r.instance_id).collect();
     let blocks: Vec<&Value> = reports.iter().map(|r| r.postgres).collect();
-    sqlx::query(
+    let changed: Vec<(Uuid, i64, i64)> = sqlx::query_as(
         "UPDATE instances i SET postgres = r.postgres \
          FROM UNNEST($2::uuid[], $3::jsonb[]) AS r(id, postgres) \
-         WHERE i.id = r.id AND i.node_id = $1 AND i.kind = 'postgres' AND i.postgres IS DISTINCT FROM r.postgres",
+         WHERE i.id = r.id AND i.node_id = $1 AND i.kind = 'postgres' AND i.postgres IS DISTINCT FROM r.postgres \
+         RETURNING new.id, COALESCE((old.postgres->>'oom_kills')::bigint, 0), \
+                   COALESCE((new.postgres->>'oom_kills')::bigint, 0)",
     )
     .bind(node_id)
     .bind(&ids)
     .bind(&blocks)
-    .execute(conn)
-    .await
-    .map(|_| ())
+    .fetch_all(conn)
+    .await?;
+    Ok(changed.into_iter().filter(|(_, before, after)| after > before).collect())
+}
+
+/// The database an instance serves: (id, workspace, project, ref).
+pub async fn served_by(
+    db: impl PgExecutor<'_>,
+    instance_id: Uuid,
+) -> Result<Option<(Uuid, Option<Uuid>, Option<Uuid>, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, workspace_id, project_id, ref FROM databases WHERE instance_id = $1")
+        .bind(instance_id)
+        .fetch_optional(db)
+        .await
 }
 
 pub struct BackupEntry<'a> {

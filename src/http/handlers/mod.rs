@@ -1,12 +1,15 @@
 //! Thin HTTP handlers: extract, call one service function, shape the response.
 
 pub mod admin;
+pub mod analytics;
 pub mod approvals;
 pub mod auth;
+pub mod billing;
 pub mod compute;
 pub mod databases;
 pub mod enduser;
 pub mod github;
+pub mod ledgers;
 pub mod me;
 pub mod projects;
 pub mod system;

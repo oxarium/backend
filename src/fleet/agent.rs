@@ -660,6 +660,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
                 if parsed.backups.len() <= MAX_REPORTED_BACKUPS
                     && parsed.backups.iter().all(|b| !b.name.is_empty() && b.name.len() <= BACKUP_NAME_MAX)
                     && unique_names(&parsed.backups)
+                    && parsed.oom_is_valid()
                     && serde_json::to_vec(&block).map(|b| b.len()).unwrap_or(usize::MAX) <= RESULT_MAX_BYTES =>
             {
                 postgres.push((inst.id, block, parsed));
@@ -815,7 +816,33 @@ async fn record_database_reports(
         .iter()
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
         .collect();
-    repo::databases::record_postgres_reports(conn, node_id, &blocks).await?;
+    let oom_killed = repo::databases::record_postgres_reports(conn, node_id, &blocks).await?;
+    // Postgres killed for memory (rare): one audit event per rise of the
+    // instance's counter, with what ran then.
+    for (instance_id, before, after) in oom_killed {
+        let Some((database_id, workspace_id, project_id, db_ref)) =
+            repo::databases::served_by(&mut *conn, instance_id).await?
+        else {
+            continue;
+        };
+        let last = postgres.iter().find(|(id, _, _)| *id == instance_id).and_then(|(_, _, p)| p.last_oom.as_ref());
+        let audit = AuditCtx::system();
+        let mut event = audit
+            .event(workspace_id, "database.oom_killed")
+            .resource(repo::audit::Resource::new("database", database_id, &db_ref))
+            .meta(json!({
+                "kills": after - before,
+                "total": after,
+                "instance_id": instance_id,
+                "node_id": node_id,
+                "at": last.and_then(|o| o.at).and_then(|at| at.format(&time::format_description::well_known::Rfc3339).ok()),
+                "activity": last.map(|o| &o.activity),
+            }));
+        if let Some(project_id) = project_id {
+            event = event.project(project_id);
+        }
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
     let ids: Vec<Uuid> = postgres.iter().map(|(id, _, _)| *id).collect();
     let entries: Vec<repo::databases::BackupEntry<'_>> = postgres
         .iter()

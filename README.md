@@ -1077,6 +1077,87 @@ hosted pages, the mailer, sign-in limits (the runtime needs the router change ab
 users/attributes API, the server API, Google sign-in, custom sign-in domains,
 user counters (`users` are zero until the runtime counts them).
 
+## Analytics (iteration 7, slice 1: web analytics)
+
+`insights.md` "Web analytics": counters, not trails. No raw event, no address and no cookie
+is stored; every table is capped per environment and day and has a retention.
+
+```
+HTTP router ── report every 10 s ──▶ /agent/v1/http-router/report ─┐
+project backend ── POST /v1/events (sign-in host, secret key) ─────┤
+                                                                   ▼
+                              parse borrowing from the body, pack into a chunk
+                                                                   ▼
+                              bounded queue (50 000 events per replica)
+                                                                   ▼
+                    one writer: ≤ 5 000 events per transaction (src/analytics/count.rs)
+                                                                   ▼
+        analytics_hourly (48 h) · analytics_daily (400 d) · analytics_days · analytics_seen (unlogged)
+```
+
+- **Cheap ingest.** A report's events are validated and packed into fixed-size records plus
+  one text buffer (`src/analytics/event.rs`): nothing is allocated per event. The writer
+  reduces a batch in memory and sends arrays: one upsert of the day's visitor rows (its
+  `RETURNING old.last_at` tells new visitors, new visits and new visitors of the hour), one
+  insert of (visitor, dimension, key) marks, one statement for both rollups, one for the day
+  rows. One connection per replica, so analytics cannot starve the API.
+- **Back-pressure.** Without room in the queue the whole router report is answered
+  `503 overloaded` with `Retry-After` *before* its counters are recorded, so the router
+  sends the same report again and nothing is counted twice. `POST /v1/events` answers the
+  same way. Never `500`. A batch that fails is retried twice, then dropped and logged.
+- **Shutdown** drains the queue after the listeners closed (10 s at most). A crash loses what
+  was queued: seconds of counts.
+- **Caps** (`analytics::Caps`): 300 keys per dimension, environment and day (later keys count
+  as `(other)`); 50 custom event names per project (later names are dropped and counted in
+  `analytics_days.dropped`); 400 000 `analytics_seen` rows per environment and day counted
+  exactly, then one visitor in 16 is tracked and counts 16 times, and at 500 000 the day
+  stores nothing more (page views stay exact; the answer says `estimated: true`).
+- **Retention** runs every 10 minutes, one `DELETE` per table.
+- **Counting rules.** Page views drive `total` (visitors, visits) and `path`. A visitor's
+  first page view after 30 minutes of silence starts a visit; referrer and UTM values count
+  once per visit, from its first page view. Custom events count in `event` only (a
+  server-side event's visitor is a hash of the user id, not a browser). `visitors` of an
+  hourly row counts a visitor in the hour of their first sight of the day, so hours add up to
+  the day; `active_visitors` (kept for `total`) is the distinct visitors of the hour and is
+  what the `24h` series shows.
+- **The salt** of visitor hashes is one row per day of Asia/Jakarta (`analytics_salts`,
+  deleted after 48 hours), created by whichever replica needs it first and sent with the
+  routes snapshot; at the change of day the routes generation is bumped.
+
+### What the HTTP router must match for analytics
+
+The contract does not spell these out yet (reported to the lead); this is what the control
+plane takes and sends:
+
+- Routes snapshot: top-level `"analytics": { "day": "YYYY-MM-DD", "salt": "<base64, 32 bytes>" }`
+  and, on services whose project collects, `"analytics": { "project_id": "<uuid>" }`
+  (absent otherwise: serve neither `/_oxarium/a.js` nor `/_oxarium/e`).
+- Report: `services[].analytics[]`, at most 2 000 per service and report (more: `422`), each
+  `{ "name"?, "path"?, "referrer"?, "utm_source"?, "utm_medium"?, "utm_campaign"?,
+  "visitor"?: "<16 hex digits>", "at"?: RFC 3339, "weight"?: n }`. `name` defaults to
+  `pageview`; a page view needs a `path` starting with `/`. Malformed events are skipped, the
+  report is still taken. `weight` > 1 marks the day as an estimate.
+- The report's body may be 4 MiB (provisional); a router with more sends a second report.
+- `503` with `Retry-After`: keep the report and send it again unchanged.
+- Also taken per service (PlanetScale notes, action 42): `latency_p999_ms`, `latency_max_ms`,
+  `bytes_to_client`. Stored in `http_service_stats`; no API shows them yet.
+
+### What the node agent must match (observability)
+
+- PlanetScale notes, action 31: the instance report's `postgres` block may carry
+  `"oom_kills": n` (the cgroup's `memory.events` `oom_kill`, counted since the instance was
+  created) and `"last_oom": { "at": RFC 3339, "activity": [{ "queryid", "duration_ms",
+  "usename" }] }` (at most 10 entries, never query text). A rise of the counter is the audit
+  event `database.oom_killed` (system actor) with `kills`, `total`, `at` and `activity`.
+
+### Not built yet (rest of iteration 7)
+
+The numbers of auth and billing in the analytics answer (`new_users`, `active_users`,
+`revenue`, the conversions: `null` until their counters exist here), the workspace summary's
+traffic, metrics (OB-01), alerts (OB-02), the status page (OB-03), the agent documents
+(AG-06). Analytics is off for every new project: nothing here knows that a project came from
+a template.
+
 ## Tests
 
 ```sh
@@ -1401,3 +1482,54 @@ One GitHub App per instance, registered by an operator through GitHub's manifest
 `deploys` (deploy settings and previews), `registries`, `builds` (a builder exists),
 `github` (the instance app is registered). Endpoints of `domains`, `logs`, `deploys` and
 `registries` answer `501 not_supported` when their part is off.
+
+## Billing and ledger (iteration 6)
+
+Implements `../contract-it6/billing.md`: payments of the end users of hosted apps (products,
+checkout, provider notifications, subscriptions, entitlements, receipts, refunds) and ledgers
+(balances with idempotent credit and debit). The platform never holds money; every amount is
+an integer of the currency's minor unit.
+
+- **Where it runs.** Control-plane endpoints under `/v1/…/billing`, `/products`, `/payments`,
+  `/subscriptions`, `/ledgers` (API listener). The server API for project backends
+  (`/v1/checkouts`, `/v1/payments`, `/v1/users/{id}/…`, `/v1/ledgers/{name}/…`, authenticated
+  with the environment's secret key), provider notifications (`/webhooks/{connection_id}`)
+  and the payer's pages (`/pay/{token}`, `/receipts/{token}`) are routes of the auth runtime
+  (`AUTH_BIND_ADDR`), on the workspace host.
+- **Where it is stored.** Configuration (connections with sealed credentials, products and
+  price versions, settings, ledger definitions) in the control-plane database
+  (`migrations/0030_billing.sql`). Payments, subscriptions, entitlements, receipts, ledger
+  accounts and entries in the workspace's Workspace DB (schemas `billing` and `ledger`,
+  `src/billing/schema.rs`), reached as role `platform` through the DB router.
+- **Switches.** Billing is offered when end-user sign-in is (`AUTH_DOMAIN`); balances only
+  with `LEDGER=on` (off by default). See `.env.example`.
+- **Providers.** Midtrans, Xendit and Stripe behind one trait (`src/billing/provider`). A
+  notification only names a transaction; the status always comes from a lookup at the
+  provider. `BILLING_*_URL` replace a provider's base URL for `test` connections only.
+- **Timers** (`src/billing/jobs.rs`, once a minute from the maintenance task): reconciliation
+  of open payments (every 5 minutes per workspace, 50 lookups per connection), subscription
+  reminders and expiry, the ledger integrity check, and volume metering into
+  `billing_volume_daily`.
+- **Events and email.** `payment.*`, `subscription.*` and `ledger.*` events are written to
+  `billing.outbox`, emails (receipts, credit notes, renewal reminders) to
+  `billing.mail_queue`, both in the transaction of the change. `billing::jobs::relay_outbox`
+  moves the events into the webhook queue (`webhooks::enqueue`) and deletes them: within a
+  second of a change on the replica that made it (one relay per workspace for a busy second),
+  and once a minute for every workspace with recent activity. An event of a payment or
+  subscription goes to the endpoints of its environment, a workspace-ledger entry to every
+  environment of the workspace except the project that made it. The event id is derived from
+  the outbox row and the environment, so a relay repeated after a crash stores nothing twice.
+  A payment's detail lists the deliveries of its events (found by the payment reference, the
+  events' subject). Emails are only queued: this branch has no sender for `billing.mail_queue`.
+- **Overload.** A write that carries an `Idempotency-Key` is answered `503` with
+  `Retry-After` when no pool connection was free in time, never `500`; sending it again with
+  the same key is safe.
+
+Tests (need `TEST_DATABASE_URL`; no provider is ever called, `tests/common/providers.rs`
+simulates the three):
+
+```sh
+cargo test -j1 --lib billing
+cargo test -j1 --test ledger
+cargo test -j1 --test billing -- --test-threads=1
+```

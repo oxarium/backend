@@ -50,7 +50,7 @@ pub fn session_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.trim().to_owned())
 }
 
-fn bearer(headers: &HeaderMap) -> Option<AppResult<&str>> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<AppResult<&str>> {
     let value = headers.get(AUTHORIZATION)?;
     Some(
         value
@@ -205,7 +205,9 @@ async fn read_body(req: Request) -> AppResult<Bytes> {
     })
 }
 
-fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> AppResult<T> {
+/// Parses a JSON body; `T` may borrow from it. `400` for malformed JSON,
+/// `422` with the field path for a wrong type.
+pub fn parse_json<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> AppResult<T> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let value: T = serde_path_to_error::deserialize(&mut de).map_err(|err| {
         let path = err.path().to_string();
@@ -238,6 +240,25 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
             return Err(AppError::bad_request("A JSON body is required."));
         }
         parse_json(&bytes).map(ApiJson)
+    }
+}
+
+/// A required JSON body as bytes, for types that borrow from it
+/// ([`parse_json`]): `415` without `Content-Type: application/json`.
+pub struct JsonBytes(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for JsonBytes {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(AppError::unsupported_media_type());
+        }
+        let bytes = read_body(req).await?;
+        if bytes.is_empty() {
+            return Err(AppError::bad_request("A JSON body is required."));
+        }
+        Ok(JsonBytes(bytes))
     }
 }
 

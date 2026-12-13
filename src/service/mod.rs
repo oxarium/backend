@@ -3,9 +3,11 @@
 //! writes the matching audit event inside that same transaction.
 
 pub mod admin;
+pub mod analytics;
 pub mod approvals;
 pub mod audit;
 pub mod auth;
+pub mod billing;
 pub mod compute;
 pub mod databases;
 pub mod deployments;
@@ -14,6 +16,7 @@ pub mod enduser_auth;
 pub mod environments;
 pub mod github;
 pub mod invitations;
+pub mod ledgers;
 pub mod logs;
 pub mod me;
 pub mod members;

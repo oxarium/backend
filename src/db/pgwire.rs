@@ -51,6 +51,8 @@ pub struct ServerError {
     pub hint: Option<String>,
     /// 1-based character position in the statement.
     pub position: Option<u32>,
+    /// The constraint a violation names.
+    pub constraint: Option<String>,
 }
 
 fn parse_error(body: &[u8]) -> ServerError {
@@ -66,6 +68,7 @@ fn parse_error(body: &[u8]) -> ServerError {
             b'D' => err.detail = Some(value),
             b'H' => err.hint = Some(value),
             b'P' => err.position = value.parse().ok(),
+            b'n' => err.constraint = Some(value),
             _ => {}
         }
     }
@@ -96,10 +99,29 @@ pub struct StatementResult {
     pub truncated: bool,
 }
 
+/// One statement of a [`PgConn::pipeline`]: SQL with text parameters
+/// (`None` = NULL). Parameter types are inferred by the server, so the SQL
+/// casts where a literal alone would be ambiguous (`$1::uuid`).
+#[derive(Clone, Debug)]
+pub struct Statement<'a> {
+    pub sql: &'a str,
+    pub params: Vec<Option<String>>,
+}
+
+/// Transaction state the server reported with its last ReadyForQuery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxStatus {
+    Idle,
+    InTransaction,
+    Failed,
+}
+
 pub struct PgConn<S> {
     stream: S,
     buf: Vec<u8>,
     pub parameters: HashMap<String, String>,
+    /// As of the last ReadyForQuery a [`PgConn::pipeline`] read.
+    pub tx_status: TxStatus,
 }
 
 fn put_cstr(out: &mut Vec<u8>, s: &str) {
@@ -187,7 +209,7 @@ fn parse_data_row(body: &[u8]) -> Result<(Vec<Option<String>>, usize), PgError> 
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     pub fn new(stream: S) -> Self {
-        Self { stream, buf: Vec::with_capacity(8192), parameters: HashMap::new() }
+        Self { stream, buf: Vec::with_capacity(8192), parameters: HashMap::new(), tx_status: TxStatus::Idle }
     }
 
     pub fn into_inner(self) -> S {
@@ -386,6 +408,108 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             Some(err) => Err(PgError::Server(Box::new(err))),
             None => Ok(result),
         }
+    }
+
+    /// Runs `statements` with their parameters in one round trip ending in
+    /// Sync: outside a transaction block they form one implicit transaction
+    /// (all or nothing). Every statement keeps its rows, as text; a statement
+    /// answering more than `max_rows` rows is a protocol error (callers bound
+    /// their queries with `LIMIT`). The first server error is returned after
+    /// ReadyForQuery, so the connection stays usable.
+    pub async fn pipeline(
+        &mut self,
+        statements: &[Statement<'_>],
+        max_rows: usize,
+    ) -> Result<Vec<StatementResult>, PgError> {
+        let mut out = Vec::with_capacity(256);
+        for statement in statements {
+            Self::queue_bound(&mut out, statement)?;
+        }
+        put_message(&mut out, b'S', &[]);
+        self.send(&out).await?;
+
+        let mut results: Vec<StatementResult> = Vec::with_capacity(statements.len());
+        let mut current = StatementResult::default();
+        let mut error: Option<ServerError> = None;
+        let mut overflow = false;
+        loop {
+            let msg = self.recv().await?;
+            match msg.tag {
+                b'1' | b'2' | b'n' => {}
+                b'T' => current.columns = parse_row_description(&msg.body)?,
+                b'D' => {
+                    if current.rows.len() >= max_rows {
+                        overflow = true;
+                        continue;
+                    }
+                    current.rows.push(parse_data_row(&msg.body)?.0);
+                }
+                b'C' | b'I' => {
+                    if msg.tag == b'C' {
+                        let (tag, _) = read_cstr(&msg.body, 0).unwrap_or((b"", 0));
+                        current.command_tag = String::from_utf8_lossy(tag).into_owned();
+                    }
+                    results.push(std::mem::take(&mut current));
+                }
+                b'E' => {
+                    if error.is_none() {
+                        error = Some(parse_error(&msg.body));
+                    }
+                }
+                b'Z' => {
+                    self.tx_status = match msg.body.first() {
+                        Some(b'I') => TxStatus::Idle,
+                        Some(b'T') => TxStatus::InTransaction,
+                        _ => TxStatus::Failed,
+                    };
+                    break;
+                }
+                other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
+            }
+        }
+        match error {
+            Some(err) => Err(PgError::Server(Box::new(err))),
+            None if overflow => Err(protocol(format!("a statement answered more than {max_rows} rows"))),
+            None if results.len() != statements.len() => Err(protocol("fewer results than statements")),
+            None => Ok(results),
+        }
+    }
+
+    /// Queues Parse + Bind (text parameters and results) + Describe portal +
+    /// Execute (all rows) of one statement.
+    fn queue_bound(out: &mut Vec<u8>, statement: &Statement<'_>) -> Result<(), PgError> {
+        let count = u16::try_from(statement.params.len()).map_err(|_| protocol("too many parameters"))?;
+        let mut parse = Vec::with_capacity(statement.sql.len() + 8);
+        put_cstr(&mut parse, "");
+        put_cstr(&mut parse, statement.sql);
+        parse.extend_from_slice(&0u16.to_be_bytes());
+        put_message(out, b'P', &parse);
+        let mut bind = Vec::with_capacity(16 + statement.params.iter().flatten().map(|p| p.len() + 4).sum::<usize>());
+        put_cstr(&mut bind, "");
+        put_cstr(&mut bind, "");
+        // No parameter format codes: all text.
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&count.to_be_bytes());
+        for param in &statement.params {
+            match param {
+                Some(value) => {
+                    let len = i32::try_from(value.len()).map_err(|_| protocol("parameter too large"))?;
+                    bind.extend_from_slice(&len.to_be_bytes());
+                    bind.extend_from_slice(value.as_bytes());
+                }
+                None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        // One result format code: text.
+        bind.extend_from_slice(&1u16.to_be_bytes());
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        put_message(out, b'B', &bind);
+        put_message(out, b'D', b"P\0");
+        let mut exec = Vec::with_capacity(5);
+        put_cstr(&mut exec, "");
+        exec.extend_from_slice(&0u32.to_be_bytes());
+        put_message(out, b'E', &exec);
+        Ok(())
     }
 
     /// Terminate (best effort).

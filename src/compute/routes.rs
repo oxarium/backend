@@ -19,6 +19,8 @@ use sqlx::Connection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::analytics::Chunk;
+use crate::analytics::event::WireEvent;
 use crate::compute::config::DEFAULT_PORT;
 use crate::compute::hostnames;
 use crate::crypto::Aad;
@@ -206,7 +208,17 @@ struct Service {
     internal_name: String,
     port: u16,
     limits: Limits,
+    /// Present when the project collects analytics: the router then serves
+    /// `/_oxarium/a.js` and takes `/_oxarium/e` on the service's hostnames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analytics: Option<ServiceAnalytics>,
     upstreams: Vec<Upstream>,
+}
+
+#[derive(Serialize)]
+struct ServiceAnalytics {
+    /// Goes into the visitor hash with the snapshot's salt.
+    project_id: Uuid,
 }
 
 /// How an instance appears among a service's upstreams (`None`: not at all).
@@ -340,6 +352,7 @@ fn start(row: &RouteRow) -> Current {
                 max_body_bytes: MAX_BODY_BYTES,
                 response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
             },
+            analytics: row.analytics.then_some(ServiceAnalytics { project_id: row.project_id }),
             upstreams: Vec::new(),
         },
         serving: 0,
@@ -356,6 +369,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     let started = Instant::now();
     let hint = state.compute.routes.cached_len() + 16 * 1024;
     let apps_domain = state.config.compute.apps_domain.clone().unwrap_or_default();
+    let salt = crate::analytics::salt::current(state).await?;
     let mut conn = state.db.acquire().await?;
     let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let generation = repo::compute::http_routes_generation(&mut *tx).await?;
@@ -367,6 +381,9 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     body.extend_from_slice(b",\"trusted_proxies\":");
     let proxies: Vec<String> = state.config.trusted_proxies.iter().map(ToString::to_string).collect();
     serde_json::to_writer(&mut body, &proxies).map_err(AppError::internal)?;
+    // The day's salt of visitor hashes (insights.md "Event").
+    body.extend_from_slice(b",\"analytics\":");
+    serde_json::to_writer(&mut body, &salt).map_err(AppError::internal)?;
     body.extend_from_slice(b",\"certificates\":[");
     for (i, row) in certificates.iter().enumerate() {
         if i > 0 {
@@ -627,7 +644,7 @@ pub struct WakeStats {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ServiceStats {
+pub struct ServiceStats<'a> {
     pub id: Uuid,
     #[serde(default)]
     pub requests: u64,
@@ -645,24 +662,37 @@ pub struct ServiceStats {
     pub bytes_out: u64,
     pub latency_p50_ms: Option<u64>,
     pub latency_p95_ms: Option<u64>,
+    /// The tail (routers from 0.5; older ones leave these out).
+    pub latency_p999_ms: Option<u64>,
+    pub latency_max_ms: Option<u64>,
+    /// Response bytes written to clients, headers included.
+    #[serde(default)]
+    pub bytes_to_client: u64,
     pub wakes: Option<WakeStats>,
     #[serde(default)]
     pub held: u64,
     #[serde(default)]
     pub shed: u64,
+    /// Analytics events since the last report (insights.md "Collection").
+    #[serde(borrow, default)]
+    pub analytics: Vec<WireEvent<'a>>,
 }
 
-/// `POST /agent/v1/http-router/report`.
+/// `POST /agent/v1/http-router/report`. Borrows from the request body:
+/// event strings are not copied until they are queued.
 #[derive(Debug, Deserialize)]
-pub struct HttpRouterReport {
+pub struct HttpRouterReport<'a> {
     #[serde(default)]
     pub router_version: String,
-    #[serde(default)]
-    pub services: Vec<ServiceStats>,
+    #[serde(borrow, default)]
+    pub services: Vec<ServiceStats<'a>>,
 }
 
 /// Most services one router report may carry.
 const REPORT_MAX_SERVICES: usize = 20_000;
+/// Most analytics events of one service in one report; a router with more
+/// sends every n-th with a `weight`.
+pub const REPORT_MAX_EVENTS: usize = 2_000;
 
 fn big(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -672,8 +702,32 @@ fn small(n: u64) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
-/// Adds a router's counters since its last report to the per-service totals.
-pub async fn record_report(state: &AppState, report: HttpRouterReport) -> AppResult<()> {
+/// The report's analytics events, validated and packed for the queue.
+/// Events of services whose project has analytics off are left out.
+async fn analytics_chunk(state: &AppState, services: &[&ServiceStats<'_>], events: usize) -> AppResult<Chunk> {
+    let mut chunk = Chunk::with_capacity(events);
+    if events == 0 {
+        return Ok(chunk);
+    }
+    let sending: Vec<&&ServiceStats<'_>> = services.iter().filter(|s| !s.analytics.is_empty()).collect();
+    let ids: Vec<Uuid> = sending.iter().map(|s| s.id).collect();
+    let targets = crate::analytics::targets_of_runtimes(state, &ids).await?;
+    let now = OffsetDateTime::now_utc();
+    for (service, target) in sending.iter().zip(targets) {
+        let Some(target) = target else { continue };
+        let target = chunk.add_target(target);
+        for event in &service.analytics {
+            chunk.push(target, event, now);
+        }
+    }
+    Ok(chunk)
+}
+
+/// Adds a router's counters since its last report to the per-service totals
+/// and queues its analytics events. Without room in the analytics queue the
+/// whole report is refused (`503` with `Retry-After`) before anything is
+/// recorded, so the router can send it again unchanged.
+pub async fn record_report(state: &AppState, report: HttpRouterReport<'_>) -> AppResult<()> {
     let mut v = crate::validation::Validator::new();
     if report.router_version.is_empty() || report.router_version.len() > 64 {
         v.error("router_version", "invalid_format");
@@ -681,12 +735,19 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport) -> AppRes
     if report.services.len() > REPORT_MAX_SERVICES {
         v.error("services", "too_many");
     }
+    if report.services.iter().any(|s| s.analytics.len() > REPORT_MAX_EVENTS) {
+        v.error("services.analytics", "too_many");
+    }
     v.finish()?;
     let mut seen = std::collections::HashSet::with_capacity(report.services.len());
-    let stats: Vec<repo::compute::HttpStat> = report
-        .services
+    let services: Vec<&ServiceStats<'_>> = report.services.iter().filter(|s| seen.insert(s.id)).collect();
+    let events: usize = services.iter().map(|s| s.analytics.len()).sum();
+    if events > 0 && !state.analytics.has_room(events) {
+        return Err(AppError::overloaded());
+    }
+    let chunk = analytics_chunk(state, &services, events).await?;
+    let stats: Vec<repo::compute::HttpStat> = services
         .iter()
-        .filter(|s| seen.insert(s.id))
         .map(|s| {
             let wakes = s.wakes.as_ref().filter(|w| w.count > 0);
             repo::compute::HttpStat {
@@ -697,6 +758,9 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport) -> AppRes
                 bytes_out: big(s.bytes_out),
                 latency_p50_ms: s.latency_p50_ms.filter(|_| s.requests > 0).map(small),
                 latency_p95_ms: s.latency_p95_ms.filter(|_| s.requests > 0).map(small),
+                latency_p999_ms: s.latency_p999_ms.filter(|_| s.requests > 0).map(small),
+                latency_max_ms: s.latency_max_ms.filter(|_| s.requests > 0).map(small),
+                bytes_to_client: big(s.bytes_to_client),
                 wakes: wakes.map_or(0, |w| big(w.count)),
                 wake_p50_ms: wakes.map(|w| small(w.p50_ms)),
                 wake_p95_ms: wakes.map(|w| small(w.p95_ms)),
@@ -707,6 +771,8 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport) -> AppRes
         })
         .collect();
     repo::compute::record_http_report(&state.db, &stats).await?;
+    // After the counters: a report that failed above is sent again whole.
+    state.analytics.push(chunk);
     Ok(())
 }
 

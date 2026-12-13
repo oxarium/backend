@@ -1,0 +1,424 @@
+//! The control plane's own access to a Workspace DB, as the role `platform`
+//! (auth.md "Workspace DB changes", billing.md "Where things are stored").
+//!
+//! A connection goes through a DB router's `control` listener in `trusted`
+//! mode ([`crate::db::control`]) and speaks the wire protocol of
+//! [`crate::db::pgwire`]. Three rules keep the hot paths short:
+//!
+//! - **One round trip per operation.** [`Conn::run`] sends every statement
+//!   of an operation in one pipeline; outside a transaction block the server
+//!   treats it as one implicit transaction. Multi-step work that must look at
+//!   intermediate results uses [`Conn::begin`] / [`Conn::commit`].
+//! - **Rows are JSON.** A query selects one `jsonb` column per row
+//!   (`to_jsonb(t)`, `jsonb_build_object(…)`) and [`Conn::query`] decodes it
+//!   with serde: timestamps are RFC 3339 whatever the session's `DateStyle`,
+//!   `bigint` stays exact, and no value is parsed by hand.
+//! - **Bounded connections.** At most `per_workspace` connections to one
+//!   Workspace DB and `total` overall; idle ones are reused, and closed
+//!   after [`IDLE_FOR`] by [`WsDb::prune`] or to make room for another
+//!   workspace.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::client::TlsStream;
+use uuid::Uuid;
+
+use crate::db::control;
+use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult, TxStatus};
+use crate::error::AppError;
+use crate::state::AppState;
+
+/// An idle connection older than this is closed.
+pub const IDLE_FOR: Duration = Duration::from_secs(30);
+/// How long a caller waits for a connection before `503`.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Rows one statement may answer (lists page with `LIMIT`, far below this).
+const MAX_ROWS: usize = 10_000;
+const DATABASE_NAME: &str = "postgres";
+
+pub const UNIQUE_VIOLATION: &str = "23505";
+
+#[derive(Debug)]
+pub enum DbError {
+    /// No connection: no router, the database is asleep or gone, a timeout.
+    Unavailable(String),
+    /// The statement failed in the database.
+    Server(Box<ServerError>),
+    /// A row did not have the expected shape (a bug or a schema mismatch).
+    Decode(String),
+}
+
+impl DbError {
+    /// The unique constraint a failed insert ran into.
+    pub fn unique_violation(&self) -> Option<&str> {
+        match self {
+            Self::Server(e) if e.code == UNIQUE_VIOLATION => Some(e.constraint.as_deref().unwrap_or("")),
+            _ => None,
+        }
+    }
+
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Server(e) => Some(&e.code),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(e) => write!(f, "workspace database unavailable: {e}"),
+            Self::Server(e) => write!(f, "workspace database: {} ({})", e.message, e.code),
+            Self::Decode(e) => write!(f, "workspace database row: {e}"),
+        }
+    }
+}
+
+impl From<DbError> for AppError {
+    fn from(err: DbError) -> Self {
+        match err {
+            DbError::Unavailable(cause) => {
+                tracing::warn!(error = %cause, "workspace database unavailable");
+                AppError::database_unavailable()
+            }
+            // Lock and statement timeouts of the role (5 s / 15 s): the
+            // database is there but did not answer in time.
+            DbError::Server(e) if matches!(e.code.as_str(), "55P03" | "57014" | "53300" | "57P03") => {
+                tracing::warn!(sqlstate = %e.code, error = %e.message, "workspace database busy");
+                AppError::database_unavailable()
+            }
+            other => AppError::internal(other),
+        }
+    }
+}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+/// A value as a text parameter.
+pub trait ToParam {
+    fn to_param(&self) -> Option<String>;
+}
+
+macro_rules! display_param {
+    ($($t:ty),*) => {$(
+        impl ToParam for $t {
+            fn to_param(&self) -> Option<String> {
+                Some(self.to_string())
+            }
+        }
+    )*};
+}
+display_param!(i16, i32, i64, u16, u32, bool, Uuid, str, String, serde_json::Value);
+
+impl ToParam for OffsetDateTime {
+    fn to_param(&self) -> Option<String> {
+        // Formatting a valid date as RFC 3339 only fails beyond year 9999.
+        self.format(&Rfc3339).ok()
+    }
+}
+
+impl<T: ToParam + ?Sized> ToParam for &T {
+    fn to_param(&self) -> Option<String> {
+        (**self).to_param()
+    }
+}
+
+impl<T: ToParam> ToParam for Option<T> {
+    fn to_param(&self) -> Option<String> {
+        self.as_ref().and_then(ToParam::to_param)
+    }
+}
+
+/// `params![a, b, c]`: the text parameters of a statement.
+#[macro_export]
+macro_rules! params {
+    ($($value:expr),* $(,)?) => {
+        vec![$($crate::wsdb::ToParam::to_param(&$value)),*]
+    };
+}
+
+type Wire = PgConn<TlsStream<TcpStream>>;
+
+struct Idle {
+    wire: Wire,
+    since: Instant,
+    /// Its share of the instance-wide bound.
+    slot: OwnedSemaphorePermit,
+}
+
+struct Pool {
+    db_ref: String,
+    idle: Mutex<Vec<Idle>>,
+    permits: Arc<Semaphore>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Critical sections are single collection operations: a poisoned lock
+    // holds consistent data.
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Every pool of this replica.
+pub struct WsDb {
+    pools: Mutex<HashMap<String, Arc<Pool>>>,
+    per_workspace: usize,
+    total: Arc<Semaphore>,
+}
+
+impl WsDb {
+    pub fn new(per_workspace: usize, total: usize) -> Self {
+        Self {
+            pools: Mutex::new(HashMap::new()),
+            per_workspace: per_workspace.max(1),
+            total: Arc::new(Semaphore::new(total.max(1))),
+        }
+    }
+
+    fn pool(&self, db_ref: &str) -> Arc<Pool> {
+        let mut pools = lock(&self.pools);
+        if let Some(pool) = pools.get(db_ref) {
+            return pool.clone();
+        }
+        let pool = Arc::new(Pool {
+            db_ref: db_ref.to_owned(),
+            idle: Mutex::new(Vec::new()),
+            permits: Arc::new(Semaphore::new(self.per_workspace)),
+        });
+        pools.insert(db_ref.to_owned(), pool.clone());
+        pool
+    }
+
+    /// Takes the longest-idle connection of any pool out, so that its slot
+    /// of the instance-wide bound can go to another workspace.
+    fn evict_one(&self) -> Option<Idle> {
+        let pools = lock(&self.pools);
+        let oldest = pools
+            .values()
+            .filter_map(|pool| lock(&pool.idle).first().map(|idle| (idle.since, pool.clone())))
+            .min_by_key(|(since, _)| *since)?;
+        let mut idle = lock(&oldest.1.idle);
+        (!idle.is_empty()).then(|| idle.remove(0))
+    }
+
+    /// Closes connections idle for longer than [`IDLE_FOR`] and forgets
+    /// pools nobody uses (the maintenance job, once a minute).
+    pub fn prune(&self) {
+        let mut pools = lock(&self.pools);
+        pools.retain(|_, pool| {
+            let mut idle = lock(&pool.idle);
+            idle.retain(|conn| conn.since.elapsed() < IDLE_FOR);
+            !idle.is_empty() || Arc::strong_count(pool) > 1
+        });
+    }
+
+    /// Open connections that are idle right now (tests, metrics).
+    pub fn idle_connections(&self) -> usize {
+        lock(&self.pools).values().map(|pool| lock(&pool.idle).len()).sum()
+    }
+
+    /// A `platform` connection to the Workspace DB `db_ref`.
+    pub async fn acquire(&self, state: &AppState, db_ref: &str) -> DbResult<Conn> {
+        let pool = self.pool(db_ref);
+        let waited = |what: &str| DbError::Unavailable(format!("no {what} within {ACQUIRE_TIMEOUT:?}"));
+        let permit = tokio::time::timeout(ACQUIRE_TIMEOUT, pool.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| waited("connection of this workspace"))?
+            .map_err(|_| DbError::Unavailable("pool closed".into()))?;
+        loop {
+            let reused = lock(&pool.idle).pop();
+            match reused {
+                Some(idle) if idle.since.elapsed() < IDLE_FOR => {
+                    return Ok(Conn { wire: Some(idle.wire), slot: Some(idle.slot), pool, _permit: permit });
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        let slot = match self.total.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                // Dropping the evicted connection closes it and frees its slot.
+                drop(self.evict_one());
+                tokio::time::timeout(ACQUIRE_TIMEOUT, self.total.clone().acquire_owned())
+                    .await
+                    .map_err(|_| waited("free connection"))?
+                    .map_err(|_| DbError::Unavailable("pool closed".into()))?
+            }
+        };
+        let wire = tokio::time::timeout(ACQUIRE_TIMEOUT, open(state, db_ref))
+            .await
+            .map_err(|_| waited("answer from the database router"))??;
+        Ok(Conn { wire: Some(wire), slot: Some(slot), pool, _permit: permit })
+    }
+}
+
+async fn open(state: &AppState, db_ref: &str) -> DbResult<Wire> {
+    let role = crate::db::spec::PLATFORM_ROLE;
+    let stream = control::connect_any(state, &control::trusted_preamble(db_ref, role))
+        .await
+        .map_err(|e| DbError::Unavailable(e.to_string()))?;
+    let mut wire = PgConn::new(stream);
+    let user = format!("{role}.{db_ref}");
+    wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
+        .await
+        .map_err(|e| DbError::Unavailable(e.to_string()))?;
+    Ok(wire)
+}
+
+/// A checked-out connection; it returns to its pool when dropped, unless it
+/// broke or was left inside a transaction (then it is closed, which rolls
+/// the transaction back).
+pub struct Conn {
+    wire: Option<Wire>,
+    slot: Option<OwnedSemaphorePermit>,
+    pool: Arc<Pool>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let (Some(wire), Some(slot)) = (self.wire.take(), self.slot.take())
+            && wire.tx_status == TxStatus::Idle
+        {
+            lock(&self.pool.idle).push(Idle { wire, since: Instant::now(), slot });
+        }
+    }
+}
+
+/// `sql` with its parameters, for [`Conn::run`].
+pub fn statement(sql: &str, params: Vec<Option<String>>) -> Statement<'_> {
+    Statement { sql, params }
+}
+
+/// Decodes the single `jsonb` column of every row.
+pub fn rows<T: DeserializeOwned>(result: &StatementResult) -> DbResult<Vec<T>> {
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            let text = row.first().and_then(Option::as_deref).ok_or_else(|| DbError::Decode("no column".into()))?;
+            serde_json::from_str(text).map_err(|e| DbError::Decode(e.to_string()))
+        })
+        .collect()
+}
+
+/// Rows a command changed (`INSERT 0 3`, `UPDATE 3`, `DELETE 3`).
+pub fn affected(result: &StatementResult) -> u64 {
+    result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+impl Conn {
+    /// The Workspace DB this connection belongs to.
+    pub fn db_ref(&self) -> &str {
+        &self.pool.db_ref
+    }
+
+    /// Runs the statements in one round trip (see the module text).
+    pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
+        let wire = self.wire.as_mut().ok_or_else(|| DbError::Unavailable("connection closed".into()))?;
+        match wire.pipeline(statements, MAX_ROWS).await {
+            Ok(results) => Ok(results),
+            Err(PgError::Server(e)) => Err(DbError::Server(e)),
+            Err(err) => {
+                // The stream is in an unknown state: never reuse it.
+                self.wire = None;
+                self.slot = None;
+                Err(DbError::Unavailable(err.to_string()))
+            }
+        }
+    }
+
+    async fn single(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<StatementResult> {
+        let mut results = self.run(&[Statement { sql, params }]).await?;
+        results.pop().ok_or_else(|| DbError::Decode("no result".into()))
+    }
+
+    pub async fn query<T: DeserializeOwned>(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<Vec<T>> {
+        rows(&self.single(sql, params).await?)
+    }
+
+    pub async fn query_opt<T: DeserializeOwned>(
+        &mut self,
+        sql: &str,
+        params: Vec<Option<String>>,
+    ) -> DbResult<Option<T>> {
+        Ok(self.query(sql, params).await?.into_iter().next())
+    }
+
+    pub async fn query_one<T: DeserializeOwned>(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<T> {
+        self.query_opt(sql, params).await?.ok_or_else(|| DbError::Decode("no row".into()))
+    }
+
+    pub async fn execute(&mut self, sql: &str, params: Vec<Option<String>>) -> DbResult<u64> {
+        Ok(affected(&self.single(sql, params).await?))
+    }
+
+    /// Opens a transaction block: later [`Conn::run`] calls belong to it
+    /// until [`Conn::commit`] or [`Conn::rollback`]. A connection dropped
+    /// before that is closed, which rolls back.
+    pub async fn begin(&mut self) -> DbResult<()> {
+        self.single("BEGIN", Vec::new()).await.map(|_| ())
+    }
+
+    pub async fn commit(&mut self) -> DbResult<()> {
+        self.single("COMMIT", Vec::new()).await.map(|_| ())
+    }
+
+    pub async fn rollback(&mut self) -> DbResult<()> {
+        self.single("ROLLBACK", Vec::new()).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameters_are_text_and_null() {
+        let id = Uuid::nil();
+        let none: Option<i64> = None;
+        let params = params![7i64, "text", id, none, Some(true), serde_json::json!({ "a": 1 })];
+        assert_eq!(
+            params,
+            vec![
+                Some("7".to_owned()),
+                Some("text".to_owned()),
+                Some("00000000-0000-0000-0000-000000000000".to_owned()),
+                None,
+                Some("true".to_owned()),
+                Some("{\"a\":1}".to_owned()),
+            ]
+        );
+        let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).ok();
+        assert_eq!(params![at], vec![Some("2027-01-15T08:00:00Z".to_owned())]);
+    }
+
+    #[test]
+    fn rows_decode_json_and_command_tags_count() {
+        #[derive(serde::Deserialize, PartialEq, Debug)]
+        struct Row {
+            n: i64,
+            #[serde(with = "time::serde::rfc3339")]
+            at: OffsetDateTime,
+        }
+        let result = StatementResult {
+            rows: vec![vec![Some(r#"{"n": 9007199254740993, "at": "2026-12-13T00:40:00.123456+00:00"}"#.to_owned())]],
+            command_tag: "UPDATE 3".to_owned(),
+            ..StatementResult::default()
+        };
+        let decoded: Vec<Row> = rows(&result).unwrap_or_default();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].n, 9_007_199_254_740_993, "bigint beyond 2^53 stays exact");
+        assert_eq!(decoded[0].at.unix_timestamp(), 1_797_122_400);
+        assert_eq!(affected(&result), 3);
+        assert!(rows::<Row>(&StatementResult { rows: vec![vec![None]], ..StatementResult::default() }).is_err());
+    }
+}

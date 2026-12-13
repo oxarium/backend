@@ -33,11 +33,14 @@ use crate::error::{AppError, AppResult};
 use crate::fleet::agent::{self, AgentConn, Desired};
 use crate::fleet::model::{JoinRequest, RenewRequest, Report, RouterReport};
 use crate::fleet::pki;
-use crate::http::extract::{ApiJson, PeerAddr};
+use crate::http::extract::{ApiJson, JsonBytes, PeerAddr, parse_json};
 use crate::http::{inflight, middleware};
 use crate::state::AppState;
 
 pub const BODY_LIMIT: usize = 1024 * 1024;
+/// The HTTP router's report also carries analytics events (about 250
+/// bytes each); a router with more than fit sends a second report.
+pub const HTTP_REPORT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle keep-alive connections close after this (hyper starts the header
@@ -237,8 +240,9 @@ async fn http_router_routes(
 async fn http_router_report(
     State(state): State<AppState>,
     HttpRouterCaller(_, _): HttpRouterCaller,
-    ApiJson(report): ApiJson<crate::compute::routes::HttpRouterReport>,
+    JsonBytes(body): JsonBytes,
 ) -> AppResult<StatusCode> {
+    let report: crate::compute::routes::HttpRouterReport<'_> = parse_json(&body)?;
     crate::compute::routes::record_report(&state, report).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -293,7 +297,10 @@ pub fn router(state: AppState) -> Router {
         .route("/agent/v1/router/routes", get(router_routes))
         .route("/agent/v1/router/report", post(router_report))
         .route("/agent/v1/http-router/routes", get(http_router_routes))
-        .route("/agent/v1/http-router/report", post(http_router_report))
+        .route(
+            "/agent/v1/http-router/report",
+            post(http_router_report).layer(DefaultBodyLimit::max(HTTP_REPORT_BODY_LIMIT)),
+        )
         .route("/agent/v1/logs/chunks", post(log_chunk))
         .route("/agent/v1/logs/tail", post(log_tail))
         .fallback(|| async { AppError::not_found().into_response() })
