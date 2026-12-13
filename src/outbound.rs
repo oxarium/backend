@@ -182,11 +182,19 @@ async fn target(allow: &[String], url: &url::Url) -> Result<(String, u16, bool, 
         _ => return Err(FetchError::Url("scheme")),
     };
     let port = url.port_or_known_default().ok_or(FetchError::Url("no port"))?;
-    let exempt = allowed(allow, &host, port);
-    if !https && !exempt {
+    if !https && !allowed(allow, &host, port) {
         return Err(FetchError::Url("only https"));
     }
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), port)))
+    let (addr, _) = resolve(allow, &host, port).await?;
+    Ok((host, port, https, addr))
+}
+
+/// The address to connect to for `host:port` and whether the operator
+/// exempted it: every address the name resolves to must be public unless
+/// exempt.
+async fn resolve(allow: &[String], host: &str, port: u16) -> Result<(SocketAddr, bool), FetchError> {
+    let exempt = allowed(allow, host, port);
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| FetchError::Timeout)?
         .map_err(io)?
@@ -197,7 +205,7 @@ async fn target(allow: &[String], url: &url::Url) -> Result<(String, u16, bool, 
         return Err(FetchError::Blocked);
     }
     let addr = addrs.into_iter().next().ok_or_else(|| io("the host has no address"))?;
-    Ok((host, port, https, addr))
+    Ok((addr, exempt))
 }
 
 /// Whether the control plane would call `url` now: scheme, no credentials,
