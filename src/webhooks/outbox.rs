@@ -1,0 +1,134 @@
+//! Moves events from a Workspace DB outbox into the control plane's queue
+//! (auth.md "Delivery": "written to `auth_private.outbox` in the same
+//! transaction as the change, moved to the control plane within seconds
+//! and deleted there").
+//!
+//! An outbox table has the columns `id uuid`, `type text`,
+//! `project_id uuid`, `payload jsonb`, `created_at timestamptz` (other
+//! columns are ignored). `payload` is
+//! `{ "data": {…}, "subject": "…"?, "environment_id": "…"? }`: without an
+//! environment the event goes to every environment of the project. Billing
+//! can use the same shape in its own schema.
+
+use serde_json::Value;
+use sqlx::{Connection, FromRow, PgConnection};
+use uuid::Uuid;
+
+use crate::error::AppResult;
+use crate::state::AppState;
+use crate::webhooks::{NewEvent, enqueue, is_event_type};
+
+/// Outbox tables this relay reads (a closed list: the name is put into SQL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxTable {
+    Auth,
+}
+
+impl OutboxTable {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Auth => "auth_private.outbox",
+        }
+    }
+}
+
+#[derive(FromRow)]
+struct Row {
+    id: Uuid,
+    #[sqlx(rename = "type")]
+    event_type: String,
+    project_id: Option<Uuid>,
+    payload: Value,
+}
+
+/// Rows moved per call.
+pub const BATCH: i64 = 200;
+
+/// Moves up to [`BATCH`] rows of `table` from the Workspace DB connection
+/// `ws` into the control plane, oldest first. The control-plane transaction
+/// commits before the rows are deleted; after a crash in between the rows
+/// are moved again, and because an event's id is derived from the outbox
+/// row and the environment ([`event_id_for`]) the second copy is dropped.
+/// Returns how many rows were moved.
+pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) -> AppResult<usize> {
+    let mut ws_tx = ws.begin().await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, type, project_id, payload FROM {} ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+        table.name()
+    )))
+    .bind(BATCH)
+    .fetch_all(&mut *ws_tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let projects: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
+    let mut cp = state.db.begin().await?;
+    // Every environment of the projects concerned, in one query.
+    let environments: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, project_id FROM environments WHERE project_id = ANY($1)")
+            .bind(&projects)
+            .fetch_all(&mut *cp)
+            .await?;
+    let empty = Value::Object(serde_json::Map::new());
+    for row in &rows {
+        let Some(project_id) = row.project_id else {
+            tracing::warn!(outbox_id = %row.id, "outbox row without a project dropped");
+            continue;
+        };
+        if !is_event_type(&row.event_type) {
+            tracing::warn!(outbox_id = %row.id, "outbox row with an invalid type dropped");
+            continue;
+        }
+        let data = row.payload.get("data").unwrap_or(&empty);
+        let subject = row.payload.get("subject").and_then(Value::as_str);
+        let only = row.payload.get("environment_id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+        for (environment_id, owner) in &environments {
+            if *owner != project_id || only.is_some_and(|e| e != *environment_id) {
+                continue;
+            }
+            let event = NewEvent {
+                id: Some(event_id_for(row.id, *environment_id)),
+                event_type: &row.event_type,
+                environment_id: *environment_id,
+                subject,
+                data,
+            };
+            enqueue(&mut cp, &event).await?;
+        }
+    }
+    cp.commit().await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE id = ANY($1)", table.name())))
+        .bind(&ids)
+        .execute(&mut *ws_tx)
+        .await?;
+    ws_tx.commit().await?;
+    Ok(rows.len())
+}
+
+/// The event id of an outbox row for one environment: the same on every
+/// relay of that row (SHA-256 of both ids, as a version-8 UUID).
+pub fn event_id_for(outbox_id: Uuid, environment_id: Uuid) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(outbox_id.as_bytes());
+    hasher.update(environment_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_ids_are_stable_per_row_and_environment() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(event_id_for(a, b), event_id_for(a, b));
+        assert_ne!(event_id_for(a, b), event_id_for(b, a));
+        assert_eq!(event_id_for(a, b).get_version_num(), 8);
+    }
+}

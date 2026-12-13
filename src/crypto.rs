@@ -249,6 +249,11 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         name: &'a str,
     },
+    /// A project's Ed25519 webhook signing key (PKCS#8).
+    WebhookSigningKey {
+        project_id: Uuid,
+        key_id: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -319,6 +324,12 @@ impl Aad<'_> {
                 out.extend_from_slice(workspace_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(name.as_bytes());
+            }
+            Self::WebhookSigningKey { project_id, key_id } => {
+                out.extend_from_slice(b"webhook-signing-key/v1/");
+                out.extend_from_slice(project_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(key_id.as_bytes());
             }
         }
         out

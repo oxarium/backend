@@ -31,6 +31,7 @@ pub mod state;
 pub mod telemetry;
 pub mod totp;
 pub mod validation;
+pub mod webhooks;
 
 use std::time::Duration;
 

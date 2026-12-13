@@ -119,6 +119,7 @@ pub async fn run_listener(state: AppState) {
             repo::fleet::SCHEDULER_CHANNEL,
             repo::databases::ROUTES_CHANNEL,
             repo::compute::HTTP_ROUTES_CHANNEL,
+            repo::webhooks::WEBHOOKS_CHANNEL,
         ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
@@ -136,6 +137,8 @@ pub async fn run_listener(state: AppState) {
                     Ok(Some(notification)) => {
                         if notification.channel() == repo::fleet::SCHEDULER_CHANNEL {
                             state.fleet.kick_scheduler();
+                        } else if notification.channel() == repo::webhooks::WEBHOOKS_CHANNEL {
+                            state.webhooks.kick();
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.databases.routes.publish(generation),

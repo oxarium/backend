@@ -30,5 +30,6 @@ pub mod settings;
 pub mod setup;
 pub mod tokens;
 pub mod variables;
+pub mod webhooks;
 pub mod workloads;
 pub mod workspaces;

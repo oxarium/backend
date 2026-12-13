@@ -86,6 +86,8 @@ pub struct AppInner {
     pub compute: crate::compute::Compute,
     /// End-user sign-in: caches of sign-in hosts, signing keys and clients.
     pub enduser: crate::enduser::EndUser,
+    /// The webhook delivery worker's wake-up and attempt slots.
+    pub webhooks: crate::webhooks::Webhooks,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -133,6 +135,7 @@ impl AppState {
             databases,
             compute: crate::compute::Compute::default(),
             enduser: crate::enduser::EndUser::default(),
+            webhooks: crate::webhooks::Webhooks::default(),
         })))
     }
 }

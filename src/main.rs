@@ -99,6 +99,9 @@ async fn run(config: Config) -> Result<(), String> {
     let maintenance = tokio::spawn(jobs::run(state.clone()));
     let mut background = fleet::spawn_background(&state);
     background.extend(oxarium_backend::db::spawn_background(&state));
+    // Webhook attempts are leased: an attempt cut off by shutdown is retried
+    // by another replica (or this one) after the lease.
+    background.push(oxarium_backend::webhooks::spawn_worker(&state));
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
