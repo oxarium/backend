@@ -33,6 +33,8 @@ pub struct Node {
     pub capacity: Capacity,
     pub allocated: Capacity,
     pub usage: Option<Value>,
+    /// Disk at 85 % (until under 80 %), blog #10.
+    pub disk_high: bool,
     pub advertise_address: Option<String>,
     pub overlay_address: String,
     pub instance_subnet: String,
@@ -97,6 +99,10 @@ pub struct PoolSummary {
     pub capacity: Capacity,
     pub allocated: Capacity,
     pub instances: i64,
+    /// Nodes at 80 % disk or more: no new database (blog #10).
+    pub disk_full_nodes: i64,
+    pub add_node: bool,
+    pub add_node_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]

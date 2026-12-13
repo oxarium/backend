@@ -343,6 +343,7 @@ struct NodeRow {
     agent_version: Option<String>,
     arch: Option<String>,
     usage: Option<Value>,
+    disk_high: bool,
     last_report_at: Option<OffsetDateTime>,
     joined_at: OffsetDateTime,
     instances_count: i64,
@@ -363,6 +364,7 @@ impl From<NodeRow> for Node {
             capacity: Capacity { cpu_millis: r.cpu_millis, memory_bytes: r.memory_bytes, disk_bytes: r.disk_bytes },
             allocated: Capacity { cpu_millis: r.allocated_cpu, memory_bytes: r.allocated_memory, disk_bytes: 0 },
             usage: r.usage,
+            disk_high: r.disk_high,
             advertise_address: Some(r.advertise_address),
             overlay_address: r.overlay_address,
             instance_subnet: r.instance_subnet,
@@ -379,7 +381,7 @@ macro_rules! node_select {
     () => {
         "SELECT n.id, n.hostname, n.pool, n.status, n.health, n.labels, n.cpu_millis, n.memory_bytes, n.disk_bytes, \
                 n.advertise_address, n.overlay_address, n.instance_subnet, n.agent_version, n.arch, n.usage, \
-                n.last_report_at, n.joined_at, \
+                n.disk_high, n.last_report_at, n.joined_at, \
                 COALESCE(a.count, 0) AS instances_count, COALESCE(a.cpu, 0) AS allocated_cpu, \
                 COALESCE(a.mem, 0) AS allocated_memory \
          FROM nodes n \
@@ -478,6 +480,20 @@ pub struct ReportOutcome {
     pub old_status: NodeStatus,
     pub old_health: NodeHealth,
     pub hostname: String,
+    /// `disk_high` before and after (blog #10).
+    pub disk_high: (bool, bool),
+}
+
+/// A node's disk use from its `usage` (blog #10): at it, no new database.
+pub const DISK_FULL: f64 = 0.80;
+/// `disk_high` from here (until under [`DISK_FULL`]).
+pub const DISK_HIGH: f64 = 0.85;
+
+/// The share of the node's volume path in use, when it reported one.
+pub fn disk_ratio(usage: &Value) -> Option<f64> {
+    let used = usage.get("disk_bytes_used")?.as_f64()?;
+    let total = used + usage.get("disk_bytes_available")?.as_f64()?;
+    (total > 0.0).then(|| used / total)
 }
 
 /// Records the heartbeat: the node becomes `healthy`, a `joining` node
@@ -487,25 +503,31 @@ pub async fn record_report(
     node_id: Uuid,
     r: &ReportUpdate<'_>,
 ) -> Result<Option<ReportOutcome>, sqlx::Error> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
         "UPDATE nodes SET last_report_at = now(), observed_generation = $2, agent_version = $3, usage = $4, \
                 wireguard = COALESCE($5, wireguard), health = 'healthy', \
-                status = CASE WHEN status = 'joining' THEN 'ready' ELSE status END \
+                status = CASE WHEN status = 'joining' THEN 'ready' ELSE status END, \
+                disk_high = CASE WHEN $6::float8 IS NULL THEN disk_high WHEN $6 >= $7 THEN true \
+                                 WHEN $6 < $8 THEN false ELSE disk_high END \
          WHERE id = $1 AND status <> 'removed' \
-         RETURNING old.status, old.health, hostname",
+         RETURNING old.status, old.health, hostname, old.disk_high, new.disk_high",
     )
     .bind(node_id)
     .bind(r.observed_generation)
     .bind(r.agent_version)
     .bind(r.usage)
     .bind(r.wireguard)
+    .bind(disk_ratio(r.usage))
+    .bind(DISK_HIGH)
+    .bind(DISK_FULL)
     .fetch_optional(conn)
     .await?;
-    Ok(row.and_then(|(status, health, hostname)| {
+    Ok(row.and_then(|(status, health, hostname, was_high, high)| {
         Some(ReportOutcome {
             old_status: NodeStatus::parse(&status)?,
             old_health: NodeHealth::parse(&health)?,
             hostname,
+            disk_high: (was_high, high),
         })
     }))
 }
@@ -886,6 +908,7 @@ struct PoolRow {
     allocated_cpu: i64,
     allocated_memory: i64,
     instances: i64,
+    disk_full_nodes: i64,
 }
 
 /// Per pool: nodes (not removed), capacity, placed resources, instances.
@@ -893,19 +916,36 @@ pub async fn pool_summaries(db: impl PgExecutor<'_>) -> Result<Vec<PoolSummary>,
     let rows: Vec<PoolRow> = sqlx::query_as(
         "SELECT n.pool, count(*) AS nodes, sum(n.cpu_millis)::bigint AS cpu, sum(n.memory_bytes)::bigint AS memory, \
                 sum(n.disk_bytes)::bigint AS disk, COALESCE(sum(a.cpu), 0)::bigint AS allocated_cpu, \
-                COALESCE(sum(a.mem), 0)::bigint AS allocated_memory, COALESCE(sum(a.count), 0)::bigint AS instances \
+                COALESCE(sum(a.mem), 0)::bigint AS allocated_memory, COALESCE(sum(a.count), 0)::bigint AS instances, \
+                count(*) FILTER (WHERE (usage->>'disk_bytes_used')::numeric / NULLIF((usage->>'disk_bytes_used')::numeric + (usage->>'disk_bytes_available')::numeric, 0) >= $1) AS disk_full_nodes \
          FROM nodes n \
          LEFT JOIN LATERAL (SELECT count(*) AS count, sum(i.cpu_millis) AS cpu, sum(i.memory_bytes) AS mem \
                             FROM instances i WHERE i.node_id = n.id) a ON true \
          WHERE n.status <> 'removed' GROUP BY n.pool ORDER BY n.pool",
     )
+    .bind(DISK_FULL)
     .fetch_all(db)
     .await?;
     Ok(rows
         .into_iter()
         .filter_map(|r| {
+            let pool = Pool::parse(&r.pool)?;
+            // New work may no longer fit (fleet-protocol.md "Add a node").
+            #[allow(clippy::cast_precision_loss)]
+            let memory_full =
+                r.memory > 0 && r.allocated_memory as f64 >= r.memory as f64 * pool.memory_overcommit() * DISK_FULL;
+            let reason = if r.nodes > 0 && r.disk_full_nodes >= r.nodes {
+                Some("disk")
+            } else if memory_full {
+                Some("memory")
+            } else {
+                None
+            };
             Some(PoolSummary {
-                pool: Pool::parse(&r.pool)?,
+                pool,
+                disk_full_nodes: r.disk_full_nodes,
+                add_node: reason.is_some(),
+                add_node_reason: reason,
                 nodes: r.nodes,
                 capacity: Capacity { cpu_millis: r.cpu, memory_bytes: r.memory, disk_bytes: r.disk },
                 allocated: Capacity { cpu_millis: r.allocated_cpu, memory_bytes: r.allocated_memory, disk_bytes: 0 },

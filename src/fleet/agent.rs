@@ -768,6 +768,18 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         )
         .await?;
     }
+    // Disk headroom (blog #10): once per crossing.
+    if outcome.disk_high.0 != outcome.disk_high.1 {
+        let action = if outcome.disk_high.1 { "node.disk_high" } else { "node.disk_ok" };
+        repo::audit::insert(
+            &mut *tx,
+            &audit
+                .event(None, action)
+                .resource(Resource::new("node", node_id, &outcome.hostname))
+                .meta(json!({ "disk_ratio": repo::fleet::disk_ratio(&usage) })),
+        )
+        .await?;
+    }
     if outcome.old_health == NodeHealth::Down {
         schedule = true;
         repo::audit::insert(
