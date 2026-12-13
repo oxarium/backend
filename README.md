@@ -1230,6 +1230,10 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 cargo audit && cargo deny check
 ```
 
+`tests/supabase_js.rs` drives the sign-in host's `/auth/v1` adapter with the real
+`@supabase/supabase-js` (pinned in `tests/supabase-js/package.json`) and needs Node ≥ 20 and,
+once, `npm ci --ignore-scripts` in `tests/supabase-js`.
+
 Integration tests (`tests/`) create a fresh database per test (`TEST_DATABASE_URL`, set by
 `scripts/test.sh` from `.env`), migrate it as the owner and run the app as the DML-only role
 `oxarium_test_runtime` (like production), and drive the real router in-process. Fleet tests also
