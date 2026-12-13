@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -30,6 +30,7 @@ const JWKS_CACHE: &str = "public, max-age=600";
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/.well-known/jwks.json", get(jwks))
+        .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(from_fn_with_state(state.clone(), resolve_tenant))
         .layer(CatchPanicLayer::custom(|_| AppError::internal("handler panicked").into_response()))
@@ -67,6 +68,42 @@ async fn jwks(State(state): State<AppState>, req: Request) -> Response {
     match key_set(&state, tenant.workspace_id).await {
         Ok(keys) => (StatusCode::OK, [(CACHE_CONTROL, HeaderValue::from_static(JWKS_CACHE))], axum::Json(keys.jwks()))
             .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /.well-known/oxarium-webhook-keys/<client_id>` (auth.md "Keys"): the
+/// project's webhook public keys, `{ keys: [{ key_id, public_key,
+/// created_at }] }`, cacheable for 10 minutes. A project of another
+/// workspace is `404`.
+async fn webhook_keys(State(state): State<AppState>, Path(client_id): Path<String>, req: Request) -> Response {
+    let Some(tenant) = req.extensions().get::<Arc<Tenant>>().cloned() else {
+        return AppError::not_found().into_response();
+    };
+    if client_id.len() != 10 || !client_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return AppError::not_found().into_response();
+    }
+    let listed = async {
+        let mut conn = state.db.acquire().await?;
+        Ok::<_, AppError>(crate::repo::webhooks::listed_keys_by_ref(&mut conn, tenant.workspace_id, &client_id).await?)
+    };
+    match listed.await {
+        Ok(Some(rows)) => {
+            let keys: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    let key = crate::webhooks::keys::PublicKey::of(row);
+                    serde_json::json!({ "key_id": key.key_id, "public_key": key.public_key, "created_at": key.created_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default() })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                [(CACHE_CONTROL, HeaderValue::from_static(JWKS_CACHE))],
+                axum::Json(serde_json::json!({ "keys": keys })),
+            )
+                .into_response()
+        }
+        Ok(None) => AppError::not_found().into_response(),
         Err(err) => err.into_response(),
     }
 }
