@@ -1,0 +1,265 @@
+//! The runtime API on the sign-in host (auth.md "Endpoints on the sign-in
+//! host", "Server API for project backends"):
+//!
+//! - for SDKs, with an access token: `GET /v1/me`, `PATCH /v1/me/attributes`
+//!   (attributes marked `writable_by: user` only);
+//! - for project backends, with the environment's secret key
+//!   (`Authorization: Bearer oxs_…`): `GET /v1/users/{id}`, `GET /v1/users`,
+//!   `PATCH /v1/users/{id}/attributes`, `POST /v1/sessions/verify`.
+//!
+//! A project only ever sees users who consented to it. Answers and errors
+//! are the control plane's: JSON and problem documents, `no-store`.
+
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use http::request::Parts;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::crypto::{looks_like_secret_key, sha256};
+use crate::enduser::attributes::{self, Writer};
+use crate::enduser::limits::address_key;
+use crate::enduser::token::access_token;
+use crate::enduser::users::{self, Filter};
+use crate::enduser::web::Ctx;
+use crate::enduser::{Tenant, clients, connect, relay};
+use crate::error::{AppError, AppResult};
+use crate::http::extract::ApiJson;
+use crate::repo;
+use crate::repo::enduser::SecretKeyOwner;
+use crate::state::AppState;
+use crate::validation::{Page, PageRequest, Validator};
+
+/// Largest JSON body of these calls (50 attributes of up to 8 KiB JSON
+/// would not fit; the definitions keep real writes far below).
+const BODY_MAX: usize = 64 * 1024;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/me", get(me))
+        .route("/v1/me/attributes", patch(patch_me))
+        .route("/v1/users", get(list_users))
+        .route("/v1/users/{user_id}", get(get_user))
+        .route("/v1/users/{user_id}/attributes", patch(patch_user))
+        .route("/v1/sessions/verify", post(verify_session))
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+}
+
+// ------------------------------------------------------------ secret keys
+
+/// The environment of the request's secret key, of this workspace. Keys
+/// are looked up by their SHA-256, so no comparison of the secret itself
+/// can leak timing; failures count against the address like `/token`
+/// failures (30 a minute, then `429` for a minute).
+pub struct ServerKey(pub Arc<SecretKeyOwner>);
+
+impl FromRequestParts<AppState> for ServerKey {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let tenant = parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(AppError::not_found)?;
+        let ip = address_key(crate::http::extract::client_ip(parts, state));
+        if state.enduser.limits.token_blocked(ip) {
+            return Err(AppError::rate_limited(60));
+        }
+        let key = crate::http::extract::bearer(&parts.headers)
+            .and_then(Result::ok)
+            .filter(|key| looks_like_secret_key(key));
+        let found = match key {
+            Some(key) => {
+                let hash = sha256(key.as_bytes());
+                match state.billing.secret_keys.get(&hash) {
+                    Some(cached) => cached,
+                    None => {
+                        let epoch = state.billing.secret_keys.epoch();
+                        let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
+                        state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
+                        found
+                    }
+                }
+            }
+            None => None,
+        };
+        match found.filter(|owner| owner.workspace_id == tenant.workspace_id) {
+            Some(owner) => Ok(ServerKey(owner)),
+            None => {
+                state.enduser.limits.token_failed(ip);
+                Err(AppError::unauthenticated())
+            }
+        }
+    }
+}
+
+fn user_id(raw: &str) -> AppResult<Uuid> {
+    Uuid::try_parse(raw).map_err(|_| AppError::not_found())
+}
+
+// ------------------------------------------------------------ access token
+
+/// The user and project of the request's access token, or `401`.
+async fn token_user(state: &AppState, ctx: &Ctx) -> AppResult<(crate::enduser::token::AccessToken, Uuid)> {
+    let token = access_token(state, ctx).await?.ok_or_else(AppError::unauthenticated)?;
+    let client = clients::find(state, ctx.tenant.workspace_id, &token.client_id)
+        .await?
+        .ok_or_else(AppError::unauthenticated)?;
+    Ok((token, client.row.project_id))
+}
+
+/// `GET /v1/me`: the user object; `401` once the token's session ended,
+/// the user was banned or withdrew consent (auth.md "Revocation").
+async fn me(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Value>> {
+    let (token, project_id) = token_user(&state, &ctx).await?;
+    let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+    users::me(&mut conn, token.user_id, token.session_id, project_id)
+        .await?
+        .map(Json)
+        .ok_or_else(AppError::unauthenticated)
+}
+
+/// `PATCH /v1/me/attributes` `{ attributes: { name: value | null } }`.
+async fn patch_me(State(state): State<AppState>, ctx: Ctx, ApiJson(body): ApiJson<Value>) -> AppResult<Json<Value>> {
+    let (token, project_id) = token_user(&state, &ctx).await?;
+    let requested = attributes::requested(&body, true)?;
+    let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+    // The session must still be live, as for `GET /v1/me`.
+    if users::me(&mut conn, token.user_id, token.session_id, project_id).await?.is_none() {
+        return Err(AppError::unauthenticated());
+    }
+    let writable = users::writable(&mut conn, token.user_id, requested, Some(project_id), true).await?;
+    let writes = attributes::check_all(requested, &writable.definitions, Writer::User)?;
+    let user = users::write_attributes(&mut conn, token.user_id, &writes, Some(project_id))
+        .await?
+        .ok_or_else(AppError::unauthenticated)?;
+    relay::relay_soon(&state, ctx.tenant.workspace_id);
+    Ok(Json(user))
+}
+
+// ------------------------------------------------------------ server API
+
+/// `GET /v1/users/{id}`: `404` for a user who has not consented.
+async fn get_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    ServerKey(key): ServerKey,
+    Path(raw): Path<String>,
+) -> AppResult<Json<Value>> {
+    let id = user_id(&raw)?;
+    let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+    users::of_project(&mut conn, id, key.project_id).await?.map(Json).ok_or_else(AppError::not_found)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListQuery {
+    email: Option<String>,
+    attribute: Option<String>,
+    value: Option<String>,
+    cursor: Option<String>,
+    limit: Option<String>,
+}
+
+/// `GET /v1/users?email=&attribute=&value=&cursor=&limit=` (AT-05).
+async fn list_users(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    ServerKey(key): ServerKey,
+    Query(q): Query<ListQuery>,
+) -> AppResult<Json<Page<Value>>> {
+    let mut v = Validator::new();
+    let page = PageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
+    let email = match q.email.as_deref() {
+        Some(raw) => match crate::enduser::web::email(raw) {
+            Some(email) => Some(email),
+            None => {
+                v.error("email", "invalid_format");
+                None
+            }
+        },
+        None => None,
+    };
+    let attribute = attribute_filter(&mut v, q.attribute, q.value);
+    v.finish()?;
+    let filter = Filter { email, attribute, before: page.before, limit: page.fetch_limit(), ..Filter::default() };
+    let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+    let rows = users::list_of_project(&mut conn, key.project_id, &filter).await?;
+    Ok(Json(Page::from_rows(rows, page, value_id)))
+}
+
+/// `attribute` and `value` come together (auth.md "Filtering").
+pub fn attribute_filter(v: &mut Validator, name: Option<String>, value: Option<String>) -> Option<(String, String)> {
+    match (name, value) {
+        (None, None) => None,
+        (Some(name), Some(value)) => {
+            let name_ok = name.len() <= 40
+                && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !name_ok {
+                v.error("attribute", "invalid_format");
+            }
+            if value.chars().count() > 200 {
+                v.error("value", "too_long");
+            }
+            Some((name, value))
+        }
+        (Some(_), None) => {
+            v.error("value", "required");
+            None
+        }
+        (None, Some(_)) => {
+            v.error("attribute", "required");
+            None
+        }
+    }
+}
+
+/// The id of a user object (the list's cursor).
+pub fn value_id(user: &Value) -> Uuid {
+    user.get("id").and_then(Value::as_str).and_then(|s| Uuid::try_parse(s).ok()).unwrap_or_default()
+}
+
+/// `PATCH /v1/users/{id}/attributes` `{ attributes: { name: value | null } }`.
+async fn patch_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    ServerKey(key): ServerKey,
+    Path(raw): Path<String>,
+    ApiJson(body): ApiJson<Value>,
+) -> AppResult<Json<Value>> {
+    let id = user_id(&raw)?;
+    let requested = attributes::requested(&body, true)?;
+    let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+    let writable = users::writable(&mut conn, id, requested, Some(key.project_id), true).await?;
+    if !writable.visible {
+        return Err(AppError::not_found());
+    }
+    let writes = attributes::check_all(requested, &writable.definitions, Writer::Backend)?;
+    let user =
+        users::write_attributes(&mut conn, id, &writes, Some(key.project_id)).await?.ok_or_else(AppError::not_found)?;
+    relay::relay_soon(&state, ctx.tenant.workspace_id);
+    Ok(Json(user))
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyRequest {
+    session_id: Option<String>,
+}
+
+/// `POST /v1/sessions/verify` `{ session_id }` (the `sid` claim):
+/// `{ active, user_id }`; `user_id` is null when not active.
+async fn verify_session(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    ServerKey(key): ServerKey,
+    ApiJson(req): ApiJson<VerifyRequest>,
+) -> AppResult<Json<Value>> {
+    let raw = req.session_id.ok_or_else(|| AppError::field("session_id", "required"))?;
+    let Ok(session_id) = Uuid::try_parse(&raw) else {
+        return Ok(Json(json!({ "active": false, "user_id": null })));
+    };
+    let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+    let user = users::session_user(&mut conn, session_id, key.project_id).await?;
+    Ok(Json(json!({ "active": user.is_some(), "user_id": user })))
+}

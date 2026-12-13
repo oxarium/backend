@@ -29,6 +29,8 @@ const PASSWORD: &str = "a long and unusual pass";
 struct Site {
     stack: Stack,
     client_id: String,
+    project: uuid::Uuid,
+    environment: uuid::Uuid,
 }
 
 #[derive(Debug)]
@@ -108,8 +110,7 @@ impl Site {
         r.assert(StatusCode::OK, "");
         let client_id = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
         stack.hook(environment, "https://hooks.example.test/oxarium").await;
-        let _ = project;
-        Self { stack, client_id }
+        Self { stack, client_id, project, environment }
     }
 
     async fn send(&self, browser: Option<&mut Browser>, req: http::request::Builder, body: Body) -> Page {
@@ -278,6 +279,71 @@ impl Site {
 
     async fn sessions(&self) -> i64 {
         self.stack.scalar("SELECT count(*) FROM auth_private.sessions").await
+    }
+
+    /// Signs `email` up in a new browser and consents to the project; the
+    /// browser and its tokens.
+    async fn signed_up(&self, addr: &str, email: &str) -> (Browser, Value) {
+        let mut b = Browser::new(addr);
+        let after = self.sign_up(&mut b, email).await;
+        let back = self.consent(&mut b, &after).await;
+        let tokens = self.exchange(&back.redirect_query()["code"], VERIFIER).await;
+        assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.text);
+        (b, tokens.json())
+    }
+
+    /// A new secret key of the project's production environment.
+    async fn secret_key(&self) -> String {
+        let r = self
+            .stack
+            .app
+            .post_empty(&format!("/v1/environments/{}/auth/secret-key/rotate", self.environment), &self.stack.owner.auth)
+            .await;
+        r.assert(StatusCode::OK, "");
+        r.body["secret_key"].as_str().unwrap().to_owned()
+    }
+
+    /// A JSON call on the sign-in host with a bearer token.
+    async fn api(&self, method: Method, path: &str, bearer: &str, body: Option<Value>) -> Page {
+        let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {bearer}"));
+        let body = match body {
+            Some(json) => {
+                req = req.header("content-type", "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        self.send(None, req, body).await
+    }
+
+    /// An attribute definition, as the definitions API would store it.
+    async fn define(&self, name: &str, kind: &str, project: Option<uuid::Uuid>, writable_by: &str, validation: Value) {
+        let mut admin = self.stack.admin().await;
+        sqlx::query(
+            "INSERT INTO auth.attributes (id, name, type, scope, project_id, writable_by, validation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(name)
+        .bind(kind)
+        .bind(if project.is_some() { "project" } else { "workspace" })
+        .bind(project)
+        .bind(writable_by)
+        .bind(validation)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+
+    /// Moves the auth outbox to the webhook queue; the types queued so far.
+    async fn events(&self) -> Vec<String> {
+        oxarium_backend::enduser::relay::relay_workspace(&self.stack.app.state, self.stack.owner.workspace_id)
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT type FROM webhook_events ORDER BY created_at, id")
+            .fetch_all(&self.stack.app.db)
+            .await
+            .unwrap()
     }
 
     /// Claims of a token, checked against the workspace's JWKS.
@@ -978,5 +1044,119 @@ async fn token_endpoint_checks_clients_and_csrf_protects_forms() {
     // prompt=none with a session but no consent: consent_required.
     let r = site.get(&mut h, &site.authorize_path("&prompt=none")).await;
     assert_eq!(r.redirect_query()["error"], "consent_required");
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn runtime_api_serves_me_and_the_server_api() {
+    let site = Site::open().await;
+    site.define("theme", "enum", None, "user", json!({ "options": ["light", "dark"] })).await;
+    site.define("plan", "string", None, "backend", json!({ "max_length": 10, "pattern": "[a-z]+" })).await;
+    site.define("score", "number", Some(site.project), "backend", json!({ "min": 0 })).await;
+    let (_, tokens) = site.signed_up("198.51.100.40:5000", "ira@example.test").await;
+    let access = tokens["access_token"].as_str().unwrap().to_owned();
+    let me = site.api(Method::GET, "/v1/me", &access, None).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text);
+    let user = me.json();
+    let id = user["id"].as_str().unwrap().to_owned();
+    for key in ["id", "email", "email_verified", "name", "picture", "status", "attributes", "created_at"] {
+        assert!(user.get(key).is_some(), "{key}: {user}");
+    }
+    assert_eq!(user["email"], "ira@example.test");
+    assert_eq!(user["attributes"], json!({}));
+    assert_eq!(me.headers["cache-control"], "no-store");
+
+    // The user writes what is writable by users, and nothing else.
+    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json()["attributes"], json!({ "theme": "dark" }));
+    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "plan": "pro" } }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(r.json()["errors"][0]["field"], "plan");
+    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "blue" } }))).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(r.json()["errors"][0]["field"], "theme");
+    let events = site.events().await;
+    assert_eq!(events.iter().filter(|t| *t == "user.updated").count(), 1, "{events:?}");
+    // Writing the same value again changes nothing and announces nothing.
+    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.events().await.iter().filter(|t| *t == "user.updated").count(), 1);
+    // A bad or missing token: 401 as a problem document.
+    let r = site.api(Method::GET, "/v1/me", "not-a-token", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json()["code"], "unauthenticated", "{}", r.text);
+
+    // The server API, with the secret key.
+    let key = site.secret_key().await;
+    let r = site.api(Method::GET, &format!("/v1/users/{id}"), &key, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json(), site.api(Method::GET, "/v1/me", &access, None).await.json(), "one user object");
+    let r = site
+        .api(
+            Method::PATCH,
+            &format!("/v1/users/{id}/attributes"),
+            &key,
+            Some(json!({ "attributes": { "plan": "pro", "score": 7 } })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json()["attributes"], json!({ "theme": "dark", "plan": "pro", "score": 7 }));
+    for bad in [json!({ "plan": "PRO" }), json!({ "score": -1 }), json!({ "nope": 1 }), json!({ "plan": "x".repeat(11) })] {
+        let r = site
+            .api(Method::PATCH, &format!("/v1/users/{id}/attributes"), &key, Some(json!({ "attributes": bad })))
+            .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", r.text);
+    }
+    let r = site
+        .api(Method::PATCH, &format!("/v1/users/{id}/attributes"), &key, Some(json!({ "attributes": { "plan": null } })))
+        .await;
+    assert_eq!(r.json()["attributes"], json!({ "theme": "dark", "score": 7 }), "cleared");
+
+    // Lists: only consenting users, filters, cursor.
+    let (_, _) = site.signed_up("198.51.100.41:5000", "joko@example.test").await;
+    let stranger = site.stack.user("kiki@example.test").await;
+    let r = site.api(Method::GET, "/v1/users?limit=1", &key, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let page = r.json();
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["email"], "joko@example.test", "newest first");
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = site.api(Method::GET, &format!("/v1/users?limit=1&cursor={cursor}"), &key, None).await.json();
+    assert_eq!(next["data"][0]["email"], "ira@example.test");
+    assert_eq!(next["next_cursor"], Value::Null);
+    let r = site.api(Method::GET, "/v1/users?email=IRA@example.test", &key, None).await.json();
+    assert_eq!(r["data"].as_array().unwrap().len(), 1);
+    let r = site.api(Method::GET, "/v1/users?attribute=score&value=7", &key, None).await.json();
+    assert_eq!(r["data"].as_array().unwrap().iter().map(|u| u["email"].clone()).collect::<Vec<_>>(), [json!("ira@example.test")]);
+    assert_eq!(site.api(Method::GET, "/v1/users?attribute=score", &key, None).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(site.api(Method::GET, "/v1/users?limit=101", &key, None).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(site.api(Method::GET, "/v1/users?email=kiki@example.test", &key, None).await.json()["data"], json!([]));
+    assert_eq!(site.api(Method::GET, &format!("/v1/users/{stranger}"), &key, None).await.status, StatusCode::NOT_FOUND);
+    let r = site
+        .api(Method::PATCH, &format!("/v1/users/{stranger}/attributes"), &key, Some(json!({ "attributes": { "plan": "x" } })))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    // Sessions: the `sid` of the access token.
+    let sid = site.claims(&access).await["sid"].as_str().unwrap().to_owned();
+    let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": sid }))).await;
+    assert_eq!(r.json(), json!({ "active": true, "user_id": id }), "{}", r.text);
+    let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": uuid::Uuid::now_v7() }))).await;
+    assert_eq!(r.json(), json!({ "active": false, "user_id": null }));
+
+    // A wrong key is 401; a key of another workspace's project is no key here.
+    let r = site.api(Method::GET, "/v1/users", "oxs_wrongwrongwrongwrongwrongwrongwrongwrongwr", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(site.api(Method::GET, "/v1/users", &access, None).await.status, StatusCode::UNAUTHORIZED);
+
+    // The session ends: /v1/me answers 401 at once, verify says inactive.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+    assert_eq!(site.api(Method::GET, "/v1/me", &access, None).await.status, StatusCode::UNAUTHORIZED);
+    let r = site.api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "light" } }))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": sid }))).await;
+    assert_eq!(r.json()["active"], false);
     site.stack.teardown().await;
 }

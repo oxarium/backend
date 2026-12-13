@@ -9,10 +9,14 @@
 //! - [`authorize`], [`signin`], [`token`]: the sign-in flows; [`pages`]
 //!   renders them, [`flow`] keeps their state in the browser, [`store`] is
 //!   their SQL in the Workspace DB, [`limits`] their brute-force limits.
+//! - [`api`]: the runtime API (`/v1/me`, the server API of project
+//!   backends); [`users`] is its SQL, shared with the control plane, and
+//!   [`attributes`] checks attribute writes.
 //! - [`relay`]: moves `auth_private.outbox` rows to the webhook queue.
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is configuration only in this slice.
 
+pub mod api;
 pub mod attributes;
 pub mod authorize;
 pub mod clients;
@@ -27,6 +31,7 @@ pub mod schema;
 pub mod signin;
 pub mod store;
 pub mod token;
+pub mod users;
 pub mod web;
 
 use std::sync::Arc;

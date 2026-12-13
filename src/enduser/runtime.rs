@@ -57,6 +57,8 @@ pub fn router(state: AppState) -> Router {
         .merge(pages)
         .layer(form_limit)
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
+        // `/v1/me` and the server API of project backends.
+        .merge(crate::enduser::api::routes())
         // Billing's server API, provider notifications and pay pages.
         .merge(crate::billing::runtime::routes())
         .route(
