@@ -186,12 +186,10 @@ impl TestApp {
         .expect("create runtime role");
         // A file copy of the migrated template: no migrations per test.
         let template = ensure_template(&mut conn, &admin).await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE {name} TEMPLATE {template} STRATEGY FILE_COPY"
-        )))
-        .execute(&mut conn)
-        .await
-        .expect("create test database");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} TEMPLATE {template} STRATEGY FILE_COPY")))
+            .execute(&mut conn)
+            .await
+            .expect("create test database");
         conn.close().await.ok();
 
         let mut env = base_env(&runtime_url(&admin, &name));
