@@ -16,8 +16,8 @@ pub struct PoolImage {
     pub since: OffsetDateTime,
 }
 
-/// Postgres instances and app instances (those of a deployment) on the
-/// pool's nodes that are not removed.
+/// Postgres instances and container instances (apps of a deployment and
+/// system workloads; not builds) on the pool's nodes that are not removed.
 pub async fn pool_images(conn: &mut PgConnection, pool: &str) -> Result<Vec<PoolImage>, sqlx::Error> {
     sqlx::query_as(
         "SELECT i.node_id, i.spec->>'image' AS image, \
@@ -26,7 +26,7 @@ pub async fn pool_images(conn: &mut PgConnection, pool: &str) -> Result<Vec<Pool
                 i.generation_since AS since \
          FROM instances i JOIN nodes n ON n.id = i.node_id \
          WHERE n.pool = $1 AND n.status <> 'removed' AND i.spec->>'image' IS NOT NULL \
-           AND (i.kind = 'postgres' OR (i.kind = 'container' AND i.spec->'service'->>'deployment_id' IS NOT NULL))",
+           AND i.kind IN ('postgres', 'container')",
     )
     .bind(pool)
     .fetch_all(conn)

@@ -41,8 +41,8 @@ fn prefetch_pools(pool: Pool) -> bool {
 
 /// The list for `node` of `pool`, most important first: on database pools
 /// the configured Postgres image then the others the pool runs; on
-/// `compute` the newest image of each app placed on other nodes, minus what
-/// the node runs itself.
+/// `compute` the newest image of each app or system workload placed on other
+/// nodes, minus what the node runs itself.
 pub fn entries(node: Uuid, pool: Pool, postgres_image: Option<&str>, images: &[PoolImage]) -> Vec<Prefetch> {
     let mut out: Vec<Prefetch> = Vec::new();
     let push = |out: &mut Vec<Prefetch>, image: &str, kind: &'static str, deployment_id: Option<Uuid>| {
