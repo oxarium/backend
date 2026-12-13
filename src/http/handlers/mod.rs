@@ -10,6 +10,7 @@ pub mod github;
 pub mod me;
 pub mod projects;
 pub mod system;
+pub mod webhooks;
 pub mod workspaces;
 
 use serde::Deserialize;

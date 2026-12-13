@@ -23,6 +23,7 @@ pub mod registry;
 pub mod settings;
 pub mod tokens;
 pub mod variables;
+pub mod webhooks;
 pub mod workspaces;
 
 use std::future::Future;

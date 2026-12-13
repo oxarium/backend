@@ -66,6 +66,7 @@ pub enum ErrorCode {
     AuthNotReady,
     AuthDisabled,
     IssuerInUse,
+    WebhookLimitReached,
     // Agent listener (fleet-protocol.md).
     JoinTokenInvalid,
     ClientCertificateRequired,
@@ -129,6 +130,7 @@ impl ErrorCode {
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
             Self::IssuerInUse => "issuer_in_use",
+            Self::WebhookLimitReached => "webhook_limit_reached",
             Self::JoinTokenInvalid => "join_token_invalid",
             Self::ClientCertificateRequired => "client_certificate_required",
             Self::CertificateExpired => "certificate_expired",

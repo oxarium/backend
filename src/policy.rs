@@ -98,6 +98,16 @@ pub enum Action {
     ProjectAuthWriteProduction,
     /// Rotate an environment's secret key: admins, humans only.
     AuthSecretKeyRotate,
+    /// Webhook endpoints, signing keys and the delivery log (auth.md "Permissions").
+    WebhookRead,
+    /// Create, change or delete an endpoint of a preview environment.
+    WebhookWrite,
+    /// The same on production: humans only.
+    WebhookWriteProduction,
+    /// Redeliver an event, send a test event.
+    WebhookDeliver,
+    /// Rotate a project's webhook signing key: humans only.
+    WebhookKeyRotate,
 }
 
 /// What API tokens may do for an action.
@@ -185,6 +195,11 @@ fn rule(action: Action) -> Rule {
         ProjectAuthWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
         ProjectAuthWriteProduction => r(Admin, TokenRule::Scope(Scope::AuthWrite), Project),
         AuthSecretKeyRotate => r(Admin, Denied, Project),
+        WebhookRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Project),
+        WebhookWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
+        WebhookWriteProduction => r(Admin, Denied, Project),
+        WebhookDeliver => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
+        WebhookKeyRotate => r(Admin, Denied, Project),
     }
 }
 
