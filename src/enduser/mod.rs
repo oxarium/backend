@@ -13,6 +13,7 @@
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is configuration only in this slice.
 
+pub mod attributes;
 pub mod authorize;
 pub mod clients;
 pub mod flow;
