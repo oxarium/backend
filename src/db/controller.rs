@@ -624,7 +624,11 @@ async fn handle_operations(conn: &mut PgConnection, state: &AppState, effects: &
         match op.kind.as_str() {
             "postgres.system_migration" if succeeded => {
                 if let (Some(db), Some(name)) = (op.database_id, op.params.get("name").and_then(Value::as_str)) {
-                    repo::databases::record_system_migration(&mut *tx, db, name).await?;
+                    // Every migration of the batch applied, the last one too.
+                    let sql = op.params.get("sql").and_then(Value::as_str).unwrap_or_default();
+                    for applied in batch_names(sql).into_iter().chain([name]) {
+                        repo::databases::record_system_migration(&mut *tx, db, applied).await?;
+                    }
                 }
             }
             "postgres.system_migration" => {
@@ -724,10 +728,12 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
         repo::databases::migration_candidates(&mut *conn, project_total, workspace_total, auth_total, BATCH).await?;
     let system = Actor::system();
     for c in &candidates {
-        let Some(next) = migrations::for_kind(c.kind, c.auth).find(|m| !c.applied.iter().any(|a| a == m.name)) else {
+        let pending: Vec<_> =
+            migrations::for_kind(c.kind, c.auth).filter(|m| !c.applied.iter().any(|a| a == m.name)).collect();
+        if pending.is_empty() {
             continue;
-        };
-        let verifier = if next.auth_only {
+        }
+        let verifier = if pending.iter().any(|m| m.auth_only) {
             repo::databases::credentials(&mut *conn, c.id)
                 .await?
                 .iter()
@@ -736,7 +742,8 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
         } else {
             None
         };
-        let Some(sql) = migrations::render(next, verifier.as_deref()) else { continue };
+        // All pending migrations in one operation (e2e B10).
+        let Some((name, sql)) = migration_batch(&pending, verifier.as_deref()) else { continue };
         let mut tx = conn.begin().await?;
         repo::fleet::lock_nodes(&mut tx, &[c.node_id]).await?;
         let queued = repo::databases::insert_operation(
@@ -745,7 +752,7 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
             Some(c.id),
             None,
             "postgres.system_migration",
-            &json!({ "instance_id": c.instance_id, "name": next.name, "sql": sql }),
+            &json!({ "instance_id": c.instance_id, "name": name, "sql": sql }),
             &system,
             600,
         )
@@ -756,6 +763,53 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
         tx.commit().await?;
     }
     Ok(candidates.len() as i64 == BATCH)
+}
+
+/// Starts every migration of a batch script (database.md "System migrations").
+const BATCH_MARKER: &str = "-- oxarium:system_migration ";
+/// The agent takes at most 512 KiB of SQL per operation.
+const BATCH_SQL_MAX: usize = 448 * 1024;
+
+/// The pending migrations, in order, as one script for one operation: its
+/// `name` is the last; the earlier ones are recorded inside the script, so
+/// the node's `_platform.system_migrations` lists all of them. Stops before
+/// a migration that cannot be rendered yet (no `platform` verifier) or that
+/// would make the script too large.
+fn migration_batch(pending: &[&migrations::SystemMigration], verifier: Option<&str>) -> Option<(&'static str, String)> {
+    let mut parts: Vec<(&'static str, String)> = Vec::new();
+    let mut bytes = 0;
+    for m in pending {
+        let Some(sql) = migrations::render(m, verifier) else { break };
+        if !parts.is_empty() && bytes + sql.len() > BATCH_SQL_MAX {
+            break;
+        }
+        bytes += sql.len() + 128;
+        parts.push((m.name, sql));
+    }
+    let (last, _) = *parts.last()?;
+    let mut script = String::with_capacity(bytes);
+    for (i, (name, sql)) in parts.iter().enumerate() {
+        script.push_str(BATCH_MARKER);
+        script.push_str(name);
+        script.push('\n');
+        script.push_str(sql);
+        script.push_str("\n;\n");
+        if i + 1 < parts.len() {
+            // Names are fixed identifiers (`[a-z0-9_]`).
+            script.push_str(&format!(
+                "INSERT INTO _platform.system_migrations (name) VALUES ('{name}') ON CONFLICT DO NOTHING;\n"
+            ));
+        }
+    }
+    Some((last, script))
+}
+
+/// Names of the migrations a batch script holds (known names only).
+fn batch_names(sql: &str) -> Vec<&'static str> {
+    sql.lines()
+        .filter_map(|l| l.strip_prefix(BATCH_MARKER))
+        .filter_map(|n| migrations::MIGRATIONS.iter().find(|m| m.name == n.trim()).map(|m| m.name))
+        .collect()
 }
 
 /// Whether data files written on `source` cannot go to `target` (both
@@ -772,6 +826,26 @@ pub fn serves(pool: Pool, tier: DatabaseTier) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_migrations_go_out_as_one_script() {
+        use crate::domain::DatabaseKind;
+        let all: Vec<_> = migrations::for_kind(DatabaseKind::Workspace, true).collect();
+        // Without the `platform` verifier the batch stops before the auth migrations.
+        let Some((last, sql)) = migration_batch(&all, None) else { panic!("no batch") };
+        assert_eq!(last, "0002_workspace_schemas");
+        assert_eq!(batch_names(&sql), ["0001_platform", "0002_workspace_schemas"]);
+        assert_eq!(sql.matches("INSERT INTO _platform.system_migrations").count(), 1, "the last is the agent's");
+        assert!(sql.contains("VALUES ('0001_platform') ON CONFLICT DO NOTHING"));
+        let verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
+        let Some((last, sql)) = migration_batch(&all[2..], Some(verifier)) else { panic!("no auth batch") };
+        assert_eq!(Some(last), all.last().map(|m| m.name));
+        assert_eq!(batch_names(&sql), all[2..].iter().map(|m| m.name).collect::<Vec<_>>());
+        assert!(sql.len() < 512 * 1024);
+        assert_eq!(migration_batch(&all[2..3], None), None, "nothing renderable");
+        // An operation of an older control plane carries no markers.
+        assert!(batch_names("CREATE SCHEMA x;\n-- oxarium:system_migration nope\n").is_empty());
+    }
 
     #[test]
     fn restores_stay_on_the_lineage_architecture() {

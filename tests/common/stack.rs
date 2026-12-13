@@ -207,14 +207,30 @@ impl Stack {
                 .collect();
             let Some(op) = ops.first() else { return names };
             let name = op["params"]["name"].as_str().unwrap().to_owned();
-            let sql = format!("BEGIN;\n{}\nCOMMIT;", rename(op["params"]["sql"].as_str().unwrap()));
+            let sql = rename(op["params"]["sql"].as_str().unwrap());
             let mut admin = PgConnection::connect(&self.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
-            // Twice: every script must be able to run again.
-            for _ in 0..2 {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-                    .execute(&mut admin)
-                    .await
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            // What the agent's bootstrap creates before any system migration
+            // (a batch records its earlier names there, database.md).
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oxr_{db_ref}_admin') THEN \
+                 CREATE ROLE oxr_{db_ref}_admin NOLOGIN; END IF; END $$; \
+                 CREATE SCHEMA IF NOT EXISTS _platform AUTHORIZATION oxr_{db_ref}_admin; \
+                 CREATE TABLE IF NOT EXISTS _platform.system_migrations (name text PRIMARY KEY, \
+                 applied_at timestamptz NOT NULL DEFAULT now())"
+            )))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+            // Twice: every script of the batch must be able to run again
+            // (each right after itself: the agent never runs an earlier one
+            // after a later one applied).
+            for part in batch_parts(&sql) {
+                for _ in 0..2 {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
+                        .execute(&mut admin)
+                        .await
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
             }
             admin.close().await.ok();
             self.db_node
@@ -329,4 +345,20 @@ impl Stack {
         }
         conn.close().await.ok();
     }
+}
+
+/// The scripts of a `postgres.system_migration` batch, in order: each starts
+/// at its `-- oxarium:system_migration <name>` line (database.md).
+pub fn batch_parts(sql: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for line in sql.lines() {
+        if line.starts_with("-- oxarium:system_migration ") || parts.is_empty() {
+            parts.push(String::new());
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push_str(line);
+            part.push('\n');
+        }
+    }
+    parts
 }

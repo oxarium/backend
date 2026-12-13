@@ -2905,7 +2905,8 @@ async fn count_as(conn: &mut PgConnection, role: &str, table: &str) -> Option<i6
 
 /// Runs the pending `postgres.system_migration` of the db node as the node
 /// agent would (twice: every script must be idempotent), reports success and
-/// returns the names in the order they were queued.
+/// returns the names in the order they were queued (one operation holds
+/// all pending ones, database.md "System migrations").
 async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
     let rename = |sql: &str| {
         let mut sql = sql
@@ -2934,14 +2935,32 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
         let Some(op) = ops.first() else { return names };
         assert_eq!(ops.len(), 1, "one at a time: {desired}");
         let name = op["params"]["name"].as_str().unwrap().to_owned();
-        let sql = format!("BEGIN;\n{}\nCOMMIT;", rename(op["params"]["sql"].as_str().unwrap()));
+        let sql = rename(op["params"]["sql"].as_str().unwrap());
         assert!(!sql.contains("{{"), "{name}: placeholders are rendered");
+        let batch: Vec<String> =
+            sql.lines().filter_map(|l| l.strip_prefix("-- oxarium:system_migration ")).map(str::to_owned).collect();
+        assert_eq!(batch.last(), Some(&name), "the operation is named after the last: {batch:?}");
         let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(db_ref))).await.unwrap();
-        for _ in 0..2 {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-                .execute(&mut admin)
-                .await
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // What the agent's bootstrap creates before any system migration.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oxr_{db_ref}_admin') THEN \
+             CREATE ROLE oxr_{db_ref}_admin NOLOGIN; END IF; END $$; \
+             CREATE SCHEMA IF NOT EXISTS _platform AUTHORIZATION oxr_{db_ref}_admin; \
+             CREATE TABLE IF NOT EXISTS _platform.system_migrations (name text PRIMARY KEY, \
+             applied_at timestamptz NOT NULL DEFAULT now())"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        // Each script twice, right after itself (the agent never reruns an
+        // earlier one after a later one applied).
+        for part in common::stack::batch_parts(&sql) {
+            for _ in 0..2 {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{part}\nCOMMIT;")))
+                    .execute(&mut admin)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
         }
         admin.close().await.ok();
         c.db_node
@@ -2952,7 +2971,7 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
             )
             .await
             .assert(200, "");
-        names.push(name);
+        names.extend(batch);
     }
     panic!("system migrations do not end: {names:?}");
 }
