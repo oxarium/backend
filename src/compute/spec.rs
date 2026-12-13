@@ -61,8 +61,10 @@ pub struct SpecInput<'a> {
     pub project_id: Uuid,
     pub deployment_id: Uuid,
     pub git_sha: Option<&'a str>,
-    /// The service's public URL, when it has one.
+    /// The environment's public URL (`OXARIUM_URL`), when it has one.
     pub url: Option<&'a str>,
+    /// The service's own public URL (`OXARIUM_SERVICE_URL`).
+    pub service_url: Option<&'a str>,
     pub config: &'a ServiceConfig,
     pub cpu_millis: i64,
     pub memory_bytes: i64,
@@ -89,6 +91,9 @@ pub fn build(i: &SpecInput<'_>) -> Value {
     }
     if let Some(url) = i.url {
         env.insert("OXARIUM_URL", url.to_owned());
+    }
+    if let Some(url) = i.service_url {
+        env.insert("OXARIUM_SERVICE_URL", url.to_owned());
     }
 
     let routed = i.kind.routed();
@@ -271,7 +276,8 @@ mod tests {
             project_id: Uuid::from_u128(4),
             deployment_id: Uuid::from_u128(5),
             git_sha: Some("0123456789abcdef0123456789abcdef01234567"),
-            url: Some("https://api-p4k9x2m7qa.apps.example.com"),
+            url: Some("https://web-p4k9x2m7qa.apps.example.com"),
+            service_url: Some("https://api-p4k9x2m7qa.apps.example.com"),
             config,
             cpu_millis: 250,
             memory_bytes: 256 << 20,
@@ -292,7 +298,8 @@ mod tests {
         assert_eq!(spec["env"]["PORT"], "8080");
         assert_eq!(spec["env"]["OXARIUM_SERVICE"], "api");
         assert_eq!(spec["env"]["OXARIUM_ENVIRONMENT_KIND"], "production");
-        assert_eq!(spec["env"]["OXARIUM_URL"], "https://api-p4k9x2m7qa.apps.example.com");
+        assert_eq!(spec["env"]["OXARIUM_URL"], "https://web-p4k9x2m7qa.apps.example.com");
+        assert_eq!(spec["env"]["OXARIUM_SERVICE_URL"], "https://api-p4k9x2m7qa.apps.example.com");
         assert_eq!(spec["resources"], json!({ "cpu_millis": 250, "memory_bytes": 268_435_456 }));
         assert_eq!(spec["ports"], json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]));
         assert_eq!(spec["health"]["http_path"], Value::Null);

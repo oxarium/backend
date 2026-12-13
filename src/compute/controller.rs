@@ -278,11 +278,38 @@ struct World {
     one_offs: Vec<AppInstanceRow>,
     /// Names of the routed services (`<name>.internal`).
     internal: Vec<String>,
+    /// Primary custom domain per service id.
+    primary: Vec<(Uuid, String)>,
 }
 
 impl World {
     fn runtime(&self, service_id: Uuid) -> Option<&RuntimeRow> {
         self.runtimes.iter().find(|r| r.service_id == service_id)
+    }
+
+    /// compute.md "Variables at run time": a public routed service's URL,
+    /// its primary custom domain else its default hostname.
+    fn service_url(&self, rt: &RuntimeRow, apps_domain: &str) -> Option<String> {
+        if !(rt.kind.routed() && rt.public) {
+            return None;
+        }
+        if let Some((_, hostname)) = self.primary.iter().find(|(id, _)| *id == rt.service_id) {
+            return Some(format!("https://{hostname}"));
+        }
+        let env = &self.env;
+        Some(format!(
+            "https://{}",
+            hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, apps_domain)
+        ))
+    }
+
+    /// `OXARIUM_URL`: the `web` service's URL, else the first public
+    /// service's (by name); `None` without a public service.
+    fn environment_url(&self, apps_domain: &str) -> Option<String> {
+        let public = |rt: &&RuntimeRow| rt.kind.routed() && rt.public;
+        let web = self.runtimes.iter().filter(public).find(|rt| rt.service_name == "web");
+        let first = || self.runtimes.iter().filter(public).min_by(|a, b| a.service_name.cmp(&b.service_name));
+        web.or_else(first).and_then(|rt| self.service_url(rt, apps_domain))
     }
 }
 
@@ -316,7 +343,8 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
     let instances = repo::compute::instances_of_environment(&mut *conn, id).await?;
     let one_offs = repo::compute::one_offs_of_environment(&mut *conn, id).await?;
     let internal = runtimes.iter().filter(|r| r.kind.routed()).map(|r| r.service_name.clone()).collect();
-    let world = World { env, runtimes, instances, one_offs, internal };
+    let primary = repo::domains::primary_domains(&mut *conn, id).await?;
+    let world = World { env, runtimes, instances, one_offs, internal, primary };
 
     let open = repo::compute::open_deployments(&mut *conn, id).await?;
     let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));
@@ -740,12 +768,9 @@ fn build_spec(
     } else {
         (i64::from(rt.cpu_millis), rt.memory_bytes)
     };
-    let url = (rt.kind.routed() && rt.public).then(|| {
-        let apps_domain = compute.apps_domain.as_deref().unwrap_or_default();
-        let host =
-            hostnames::hostname(&rt.service_name, &world.env.name, world.env.kind, &world.env.project_ref, apps_domain);
-        format!("https://{host}")
-    });
+    let apps_domain = compute.apps_domain.as_deref().unwrap_or_default();
+    let url = world.environment_url(apps_domain);
+    let service_url = world.service_url(rt, apps_domain);
     let value = spec::build(&SpecInput {
         instance_id,
         image,
@@ -760,6 +785,7 @@ fn build_spec(
         deployment_id,
         git_sha,
         url: url.as_deref(),
+        service_url: service_url.as_deref(),
         config,
         cpu_millis: cpu,
         memory_bytes: memory,

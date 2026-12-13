@@ -248,6 +248,22 @@ pub async fn route_hosts(
     .await
 }
 
+/// Each service's primary custom domain in an environment (compute.md
+/// "Variables at run time"): the oldest active one that does not redirect.
+pub async fn primary_domains(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (service_id) service_id, hostname FROM domains \
+          WHERE environment_id = $1 AND status = 'active' AND redirect_to IS NULL \
+          ORDER BY service_id, created_at, hostname",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Public addresses of the edge nodes (what an apex domain points at).
 pub async fn edge_addresses(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
