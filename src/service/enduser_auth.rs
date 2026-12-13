@@ -142,6 +142,12 @@ fn ensure_ready(state: &AppState) -> AppResult<()> {
 fn workspace_view(state: &AppState, slug: &str, row: &WorkspaceAuthRow) -> WorkspaceAuth {
     let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
     let own_sender = row.smtp_host.is_some();
+    // `none`: no mail can be sent, so sign-in cannot be turned on yet.
+    let source = match (own_sender, state.config.auth.mail.is_some()) {
+        (true, _) => "workspace",
+        (false, true) => "instance",
+        (false, false) => "none",
+    };
     WorkspaceAuth {
         workspace_id: row.workspace_id,
         enabled: row.enabled,
@@ -157,8 +163,12 @@ fn workspace_view(state: &AppState, slug: &str, row: &WorkspaceAuthRow) -> Works
         signup: row.signup.clone(),
         methods: Methods::of(row),
         sender: SenderView {
-            source: if own_sender { "workspace" } else { "instance" },
-            from: if own_sender { row.sender_from.clone() } else { state.config.auth.mail_from.clone() },
+            source,
+            from: match source {
+                "workspace" => row.sender_from.clone(),
+                "instance" => state.config.auth.mail_from.clone(),
+                _ => None,
+            },
             smtp_host: row.smtp_host.clone(),
             smtp_port: row.smtp_port,
             smtp_username: row.smtp_username.clone(),
@@ -283,8 +293,18 @@ fn apply_update(
             None => {}
         }
     }
+    let can_send = row.smtp_host.is_some() || state.config.auth.mail.is_some();
+    let methods = Methods::of(&row);
+    let before = Methods::of(current);
+    // Codes, sign-up with a password and recovery all need email. With
+    // `sender.source: none`, turning such a method on fails even while
+    // sign-in is off (auth.md "Failure mapping").
+    let turned_on = (methods.email_code && !before.email_code) || (methods.password && !before.password);
+    let mails = methods.email_code || methods.password;
+    if !can_send && (turned_on || (row.enabled && mails)) {
+        err("sender", "required");
+    }
     if row.enabled {
-        let methods = Methods::of(&row);
         if !methods.any() {
             err("methods", "required");
         }
@@ -292,11 +312,6 @@ fn apply_update(
             && (row.google_client_id.is_none() || (row.google_secret_sealed.is_none() && google_secret.is_none()))
         {
             err("google", "required");
-        }
-        let can_send = row.smtp_host.is_some() || state.config.auth.mail.is_some();
-        if (methods.email_code || methods.password) && !can_send {
-            // Codes, sign-up with a password and recovery all need email.
-            err("sender", "required");
         }
     }
     if !errors.is_empty() {

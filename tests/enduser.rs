@@ -120,13 +120,22 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.body["custom_domain"], Value::Null);
     assert_eq!(r.body["signup"], "open");
     assert_eq!(r.body["methods"], json!({ "google": false, "email_code": true, "password": false }));
-    assert_eq!(r.body["sender"]["source"], "instance");
+    // No instance sender and none of the workspace's: no mail can be sent.
+    assert_eq!(r.body["sender"]["source"], "none");
+    assert_eq!(r.body["sender"]["from"], Value::Null);
     assert_eq!(r.body["users"], json!({ "total": 0, "new_7d": 0, "active_7d": 0, "banned": 0 }));
 
     // Codes need a sender: the instance has none, the workspace gives none.
     let r = app.put(&auth_path(ws), &owner.auth, json!({ "enabled": true, "slug": "biome" })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert!(r.text.contains("\"sender\""), "{}", r.text);
+    // Turning a method that mails on fails as well, even with sign-in off.
+    let r = app.put(&auth_path(ws), &owner.auth, json!({ "methods": { "password": true } })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert!(r.text.contains("\"sender\""), "{}", r.text);
+    let r = app.put(&auth_path(ws), &owner.auth, json!({ "signup": "invite_only" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["sender"]["source"], "none", "what was on may stay on while sign-in is off");
 
     let secret = "google-secret-value-123";
     let smtp_password = "smtp-password-value-456";
@@ -240,19 +249,25 @@ async fn workspace_settings_enable_and_replace() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["sender"]["source"], "instance");
+    assert_eq!(r.body["sender"]["source"], "none", "Google alone needs no mail");
     assert_eq!(r.body["sender"]["from"], Value::Null);
     let r = app.get(&auth_path(ws), &owner.auth).await;
     assert_eq!(r.body["methods"], json!({ "google": true, "email_code": false, "password": false }));
 
-    // Turning sign-in off keeps the issuer's slug and answers `issuer: null`.
+    // PUT replaces: without `methods`, `email_code` would be on again, and
+    // nothing could mail its codes.
     let r = app.put(&auth_path(ws), &owner.auth, json!({ "enabled": false })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // Turning sign-in off keeps the issuer's slug and answers `issuer: null`.
+    let r = app
+        .put(&auth_path(ws), &owner.auth, json!({ "enabled": false, "methods": { "google": true, "email_code": false } }))
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["issuer"], Value::Null);
     assert_eq!(r.body["google"]["has_client_secret"], true);
 
     let actions = audit_actions(&app, &owner).await;
-    assert_eq!(actions.iter().filter(|a| *a == "auth.settings_updated").count(), 4, "{actions:?}");
+    assert_eq!(actions.iter().filter(|a| *a == "auth.settings_updated").count(), 5, "{actions:?}");
     let all = app.get(&format!("/v1/workspaces/{ws}/audit"), &owner.auth).await;
     assert!(!all.text.contains(secret) && !all.text.contains(smtp_password));
 }
