@@ -158,6 +158,9 @@ CREATE TABLE IF NOT EXISTS billing.payments (
     provider        text CHECK (provider IN ('manual', 'midtrans', 'xendit', 'stripe')),
     connection_id   uuid,
     provider_ref    text,
+    -- The provider's second id, where refunds name it instead of ours
+    -- (Xendit `py-…`, Stripe `pi_…`).
+    provider_payment_ref text,
     -- What the payer needs (QR string, account number, redirect), never a credential.
     instructions    jsonb,
     product_id      uuid NOT NULL,
@@ -201,6 +204,8 @@ CREATE INDEX IF NOT EXISTS payments_open_idx ON billing.payments (expires_at)
     WHERE status IN ('pending', 'awaiting_review');
 CREATE INDEX IF NOT EXISTS payments_provider_ref_idx ON billing.payments (connection_id, provider_ref)
     WHERE provider_ref IS NOT NULL;
+CREATE INDEX IF NOT EXISTS payments_provider_payment_ref_idx
+    ON billing.payments (connection_id, provider_payment_ref) WHERE provider_payment_ref IS NOT NULL;
 CREATE INDEX IF NOT EXISTS payments_email_idx ON billing.payments (project_id, customer_email text_pattern_ops)
     WHERE customer_email IS NOT NULL;
 CREATE INDEX IF NOT EXISTS payments_reference_search_idx ON billing.payments (project_id, reference text_pattern_ops);
@@ -324,7 +329,7 @@ CREATE TABLE IF NOT EXISTS billing.revenue_daily (
     paid_count      bigint NOT NULL DEFAULT 0,
     refunded_amount bigint NOT NULL DEFAULT 0,
     failed_count    bigint NOT NULL DEFAULT 0,
-    PRIMARY KEY (environment_id, day, currency)
+    PRIMARY KEY (environment_id, day, currency, mode)
 );
 CREATE INDEX IF NOT EXISTS revenue_daily_day_idx ON billing.revenue_daily (day);
 
