@@ -936,8 +936,8 @@ fn percentile(sorted: &[std::time::Duration], p: f64) -> std::time::Duration {
     sorted[((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len()) - 1]
 }
 
-/// Latency of payment creation and of ledger debits with 32 requests in
-/// flight (the brief's measurement). Not a test of correctness:
+/// Latency of payment creation and of ledger debits with up to 32 requests
+/// in flight, inside the per-project rate limits (the brief's measurement). Not a test of correctness:
 /// `cargo test --release --test billing measure -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement, run by hand"]
@@ -960,43 +960,47 @@ async fn measure_checkout_and_debit_latency() {
         app.send(req).await.assert(StatusCode::OK, "");
     }
 
-    let run = async |name: &str, total: usize, call: &dyn Fn(usize) -> (String, Value, String)| {
-        let started = std::time::Instant::now();
-        let mut times: Vec<std::time::Duration> = futures_util::stream::iter(0..total)
-            .map(|i| {
-                let (path, body, key) = call(i);
-                let shop = &shop;
-                async move {
-                    let at = std::time::Instant::now();
-                    let r = shop.api(Method::POST, &path, Some(body), Some(&key)).await;
-                    assert!(r.status.is_success(), "{}", r.text);
-                    at.elapsed()
-                }
-            })
-            .buffer_unordered(32)
-            .collect()
-            .await;
-        let wall = started.elapsed();
-        times.sort();
-        println!(
-            "{name}: n={total} in flight=32 p50={:?} p99={:?} max={:?} throughput={:.0}/s",
-            percentile(&times, 0.50),
-            percentile(&times, 0.99),
-            times[times.len() - 1],
-            total as f64 / wall.as_secs_f64()
-        );
-    };
-    run("payment creation (POST /v1/checkouts)", 1000, &|i| {
+    let run =
+        async |name: &str, total: usize, pace: std::time::Duration, call: &dyn Fn(usize) -> (String, Value, String)| {
+            let started = std::time::Instant::now();
+            let mut times: Vec<std::time::Duration> = futures_util::stream::iter(0..total)
+                .map(|i| {
+                    let (path, body, key) = call(i);
+                    let shop = &shop;
+                    async move {
+                        // Started no faster than the project's rate limit allows.
+                        tokio::time::sleep_until((started + pace * i as u32).into()).await;
+                        let at = std::time::Instant::now();
+                        let r = shop.api(Method::POST, &path, Some(body), Some(&key)).await;
+                        assert!(r.status.is_success(), "{}", r.text);
+                        at.elapsed()
+                    }
+                })
+                .buffer_unordered(32)
+                .collect()
+                .await;
+            let wall = started.elapsed();
+            times.sort();
+            println!(
+                "{name}: n={total}, at most 32 in flight, p50={:?} p99={:?} max={:?} throughput={:.0}/s",
+                percentile(&times, 0.50),
+                percentile(&times, 0.99),
+                times[times.len() - 1],
+                total as f64 / wall.as_secs_f64()
+            );
+        };
+    // 600 checkouts a minute and 100 ledger operations a second per project.
+    run("payment creation (POST /v1/checkouts)", 500, std::time::Duration::ZERO, &|i| {
         let body = json!({ "product": "ebook", "customer": { "email": format!("g{i}@example.com") } });
         ("/v1/checkouts".to_owned(), body, format!("order-{i:06}"))
     })
     .await;
-    run("ledger debit (POST /v1/ledgers/credits/debit)", 2000, &|i| {
+    run("ledger debit (POST /v1/ledgers/credits/debit)", 2000, std::time::Duration::from_millis(12), &|i| {
         let body = json!({ "user_id": users[i % users.len()], "amount": 1, "reason": "measure" });
         ("/v1/ledgers/credits/debit".to_owned(), body, format!("debit-{i:06}"))
     })
     .await;
-    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, 1000);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, 500);
     assert_eq!(shop.count("SELECT sum(balance)::bigint FROM ledger.accounts").await, 50 * 1_000_000 - 2000);
     shop.close().await;
 }
