@@ -14,6 +14,7 @@
 
 pub mod agent;
 pub mod http_router;
+pub mod providers;
 pub mod router;
 pub mod s3;
 pub mod stack;
