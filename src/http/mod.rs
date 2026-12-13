@@ -23,8 +23,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, analytics, approvals, auth, billing, compute, databases, enduser, imports, ledgers, me, projects, system,
-    users, webhooks, workspaces,
+    admin, analytics, approvals, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
+    system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -96,6 +96,10 @@ fn api_routes() -> Router<AppState> {
             get(workspaces::get).patch(workspaces::rename).delete(workspaces::delete),
         )
         .route("/v1/workspaces/{workspace_id}/summary", get(workspaces::summary))
+        .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
+        .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
+        .route("/v1/workspaces/{workspace_id}/invoices", get(platform::invoices))
+        .route("/v1/platform-invoices/{invoice_id}", get(platform::invoice))
         .route("/v1/workspaces/{workspace_id}/members", get(workspaces::list_members))
         .route(
             "/v1/workspaces/{workspace_id}/members/{account_id}",
@@ -163,7 +167,6 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/nodes/{node_id}/uncordon", post(admin::uncordon))
         .route("/v1/admin/nodes/{node_id}/drain", post(admin::drain))
         .route("/v1/admin/nodes/{node_id}/restore-elsewhere", post(databases::admin_restore_elsewhere))
-        .route("/v1/admin/databases/{database_id}/verify", post(databases::admin_verify))
         .route("/v1/admin/join-tokens", get(admin::list_join_tokens).post(admin::create_join_token))
         .route("/v1/admin/join-tokens/{join_token_id}", delete(admin::revoke_join_token))
         .route("/v1/admin/workloads", get(admin::list_workloads).post(admin::create_workload))
@@ -188,7 +191,6 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/databases/{database_id}/unarchive", post(databases::unarchive))
         .route("/v1/databases/{database_id}/credentials/rotate", post(databases::rotate))
         .route("/v1/databases/{database_id}/annotations", get(databases::annotations))
-        .route("/v1/databases/{database_id}/metrics", get(databases::metrics))
         .route("/v1/databases/{database_id}/extensions", get(databases::extensions))
         .route(
             "/v1/databases/{database_id}/extensions/{extension}",
@@ -263,6 +265,10 @@ fn api_routes() -> Router<AppState> {
             "/v1/projects/{project_id}/analytics/settings",
             get(analytics::settings).patch(analytics::update_settings),
         )
+        .route("/v1/admin/plans", get(platform::admin_plans))
+        .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
+        .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
+        .route("/v1/admin/platform-invoices/{invoice_id}/void", post(platform::admin_void))
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))

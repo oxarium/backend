@@ -1,0 +1,87 @@
+//! Platform billing (platform-billing.md): `/v1/workspaces/{id}/plan|usage|invoices`,
+//! `/v1/platform-invoices/{id}` and the operators' `/v1/admin/plans`,
+//! `/v1/admin/workspaces/{id}/plan`, `/v1/admin/platform-invoices/{id}/void`.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
+
+use crate::error::AppResult;
+use crate::http::extract::{ApiJson, Auth, Human, OperatorAuth};
+use crate::http::handlers::path_id;
+use crate::models::DataList;
+use crate::platform::service::{self, AdminPlanRequest, PlanRequest, PlanUpdate, UsageQuery, VoidRequest};
+use crate::state::AppState;
+
+pub async fn plan(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::workspace_plan(&state, &caller, path_id(&workspace_id)?).await?))
+}
+
+pub async fn change_plan(
+    State(state): State<AppState>,
+    human: Human,
+    Path(workspace_id): Path<String>,
+    ApiJson(req): ApiJson<PlanRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::change_plan(&state, &human.caller, path_id(&workspace_id)?, req).await?))
+}
+
+pub async fn usage(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<UsageQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::workspace_usage(&state, &caller, path_id(&workspace_id)?, query).await?))
+}
+
+pub async fn invoices(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: service::invoices(&state, &caller, path_id(&workspace_id)?).await? }))
+}
+
+pub async fn invoice(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(invoice_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::invoice(&state, &caller, path_id(&invoice_id)?).await?))
+}
+
+pub async fn admin_plans(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: service::admin_plans(&state).await? }))
+}
+
+pub async fn admin_update_plan(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(plan): Path<String>,
+    ApiJson(req): ApiJson<PlanUpdate>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_update_plan(&state, &op.caller, &plan, req).await?))
+}
+
+pub async fn admin_set_plan(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(workspace_id): Path<String>,
+    ApiJson(req): ApiJson<AdminPlanRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_set_plan(&state, &op.caller, path_id(&workspace_id)?, req).await?))
+}
+
+pub async fn admin_void(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(invoice_id): Path<String>,
+    ApiJson(req): ApiJson<VoidRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_void(&state, &op.caller, path_id(&invoice_id)?, req).await?))
+}
