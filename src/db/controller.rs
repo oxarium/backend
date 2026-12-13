@@ -138,13 +138,22 @@ async fn create_instance(
 struct Capacity {
     nodes: Vec<SchedNode>,
     used: HashMap<Uuid, (i64, i64)>,
+    arch: HashMap<Uuid, String>,
 }
 
 impl Capacity {
     async fn load(conn: &mut PgConnection) -> AppResult<Self> {
         let nodes = repo::workloads::load_sched_nodes(conn).await?;
         let used = repo::databases::node_usage(&mut *conn).await?.into_iter().map(|(n, c, m)| (n, (c, m))).collect();
-        Ok(Self { nodes, used })
+        let arch = repo::databases::node_arches(&mut *conn).await?.into_iter().collect();
+        Ok(Self { nodes, used, arch })
+    }
+
+    /// Nodes a database whose data files were written on `source` must not
+    /// be restored to: another CPU architecture can misread them (`char`
+    /// signedness in pg_trgm indexes). Empty when `source`'s is unknown.
+    fn other_arch(&self, source: Option<Uuid>) -> Vec<Uuid> {
+        other_arch(&self.arch, source)
     }
 
     fn node(&self, id: Uuid) -> Option<&SchedNode> {
@@ -171,6 +180,13 @@ impl Capacity {
         entry.1 += memory;
         Ok(node)
     }
+}
+
+fn other_arch(arch: &HashMap<Uuid, String>, source: Option<Uuid>) -> Vec<Uuid> {
+    let Some(want) = source.and_then(|s| arch.get(&s)) else { return Vec::new() };
+    let mut out: Vec<Uuid> = arch.iter().filter(|(_, a)| *a != want).map(|(id, _)| *id).collect();
+    out.sort_unstable();
+    out
 }
 
 fn current(inst: &DbInstanceRow) -> bool {
@@ -473,7 +489,8 @@ async fn restore_step(
     match target {
         None => {
             let init = spec::init_restore(row.id, restore_target);
-            if let Some(id) = place_new(conn, state, cap, row, None, &[], init, nodes).await? {
+            let exclude = cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id));
+            if let Some(id) = place_new(conn, state, cap, row, None, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
             }
         }
@@ -569,7 +586,8 @@ async fn move_step(
 
     match target {
         None => {
-            let exclude: Vec<Uuid> = serving.map(|s| s.node_id).into_iter().collect();
+            let mut exclude: Vec<Uuid> = serving.map(|s| s.node_id).into_iter().collect();
+            exclude.extend(cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id)));
             let init = spec::init_restore(row.id, json!("latest"));
             if let Some(id) = place_new(conn, state, cap, row, preferred, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
@@ -738,6 +756,12 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
     Ok(candidates.len() as i64 == BATCH)
 }
 
+/// Whether data files written on `source` cannot go to `target` (both
+/// architectures known and different).
+pub fn arch_mismatch(source: Option<&str>, target: Option<&str>) -> bool {
+    matches!((source, target), (Some(s), Some(t)) if s != t)
+}
+
 /// Pools whose nodes may run a database of `tier`.
 pub fn serves(pool: Pool, tier: DatabaseTier) -> bool {
     pool == tier.pool() || pool == Pool::System
@@ -746,6 +770,20 @@ pub fn serves(pool: Pool, tier: DatabaseTier) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_stay_on_the_lineage_architecture() {
+        let (x1, x2, a1, unknown) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(4));
+        let arch: HashMap<Uuid, String> =
+            [(x1, "x86_64"), (x2, "x86_64"), (a1, "aarch64")].into_iter().map(|(id, a)| (id, a.to_owned())).collect();
+        assert_eq!(other_arch(&arch, Some(x1)), vec![a1]);
+        assert_eq!(other_arch(&arch, Some(a1)), vec![x1, x2]);
+        assert!(other_arch(&arch, Some(unknown)).is_empty(), "unknown source architecture: no restriction");
+        assert!(other_arch(&arch, None).is_empty());
+        assert!(arch_mismatch(Some("x86_64"), Some("aarch64")));
+        assert!(!arch_mismatch(Some("x86_64"), Some("x86_64")));
+        assert!(!arch_mismatch(None, Some("aarch64")));
+    }
 
     #[test]
     fn pools_and_accounting() {

@@ -1781,6 +1781,20 @@ pub async fn admin_move(
         if !controller::serves(node.pool, row.tier) {
             return Err(AppError::field("node_id", "wrong_pool"));
         }
+        let source = match row.inst_node_id {
+            Some(id) => repo::fleet::get_node(&mut *tx, id).await?.and_then(|n| n.arch),
+            None => None,
+        };
+        if controller::arch_mismatch(source.as_deref(), node.arch.as_deref()) {
+            return Err(AppError::unprocessable(
+                ErrorCode::RestoreArchMismatch,
+                format!(
+                    "The database's data files were written on {}; they cannot be restored on a {} node.",
+                    source.as_deref().unwrap_or_default(),
+                    node.arch.as_deref().unwrap_or_default()
+                ),
+            ));
+        }
     }
     let params = json!({ "reason": "operator", "node_id": req.node_id, "force": req.force, "phase": "stopping" });
     repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
