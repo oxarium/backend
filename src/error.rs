@@ -203,10 +203,11 @@ pub struct Problem {
     pub detail: Option<String>,
     pub errors: Vec<FieldError>,
     /// `query_failed` only: the Postgres SQLSTATE and 1-based error position.
-    pub sqlstate: Option<String>,
-    pub position: Option<u32>,
-    /// `insufficient_balance` only: the balance the debit met.
-    pub balance: Option<i64>,
+    pub sqlstate: Option<Box<str>>,
+    /// `query_failed`: the error position; `insufficient_balance`: the
+    /// balance the debit met. One field: every `Result` in the application
+    /// carries this struct, and it must stay small.
+    pub number: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -237,8 +238,7 @@ impl Problem {
             detail: None,
             errors: Vec::new(),
             sqlstate: None,
-            position: None,
-            balance: None,
+            number: None,
         }
     }
 
@@ -252,8 +252,8 @@ impl Problem {
             errors: &self.errors,
             request_id,
             sqlstate: self.sqlstate.as_deref(),
-            position: self.position,
-            balance: self.balance,
+            position: self.number.filter(|_| self.code == ErrorCode::QueryFailed).and_then(|n| u32::try_from(n).ok()),
+            balance: self.number.filter(|_| self.code == ErrorCode::InsufficientBalance),
         };
         // Serialising plain strings and integers cannot fail; fall back to a
         // minimal body rather than panicking.
@@ -287,8 +287,7 @@ impl AppError {
                 detail: Some(detail.into()),
                 errors: Vec::new(),
                 sqlstate: None,
-                position: None,
-                balance: None,
+                number: None,
             },
             retry_after: None,
             pool_exhausted: false,
@@ -303,15 +302,7 @@ impl AppError {
 
     fn bare(status: StatusCode, code: ErrorCode) -> Self {
         Self {
-            problem: Problem {
-                status,
-                code,
-                detail: None,
-                errors: Vec::new(),
-                sqlstate: None,
-                position: None,
-                balance: None,
-            },
+            problem: Problem { status, code, detail: None, errors: Vec::new(), sqlstate: None, number: None },
             retry_after: None,
             pool_exhausted: false,
         }
@@ -440,8 +431,8 @@ impl AppError {
     /// `422 query_failed` with the Postgres error (message, SQLSTATE, position).
     pub fn query_failed(message: impl Into<String>, sqlstate: impl Into<String>, position: Option<u32>) -> Self {
         let mut err = Self::unprocessable(ErrorCode::QueryFailed, message);
-        err.problem.sqlstate = Some(sqlstate.into());
-        err.problem.position = position;
+        err.problem.sqlstate = Some(sqlstate.into().into_boxed_str());
+        err.problem.number = position.map(i64::from);
         err
     }
 
@@ -490,7 +481,7 @@ impl AppError {
     /// `409 insufficient_balance` with the balance the debit met.
     pub fn insufficient_balance(balance: i64) -> Self {
         let mut err = Self::conflict(ErrorCode::InsufficientBalance, "The balance is too low for this debit.");
-        err.problem.balance = Some(balance);
+        err.problem.number = Some(balance);
         err
     }
 
@@ -546,6 +537,10 @@ impl AppError {
 
     pub fn status(&self) -> StatusCode {
         self.problem.status
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.problem.detail.as_deref()
     }
 }
 
