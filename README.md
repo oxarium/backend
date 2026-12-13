@@ -74,7 +74,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `REQUEST_TIMEOUT_SECS` | `30` | per-request timeout (`503`) |
 | `DB_MAX_CONNECTIONS` | `10` | pool size (compose sets 20) |
 | `API_MAX_IN_FLIGHT` | `256` | `/v1/*` requests in progress at once; more are answered `503 overloaded` at once (see "Load shedding") |
-| `PASSWORD_HASH_CONCURRENCY` | `2` | concurrent Argon2id hashes (~19 MiB each) |
+| `PASSWORD_HASH_CONCURRENCY` | `1` | concurrent Argon2id hashes (~7 MiB each); 4 more may wait per slot, then `503` |
 | `DASHBOARD_DIR` | empty | serve a built SPA from this directory (index fallback) |
 | `LOG_FORMAT` | `json` | `json` or `pretty` |
 | `LOG_LEVEL` (or `RUST_LOG`) | `info` | `info`, `warn,oxarium_backend=debug`, ... |
@@ -1499,7 +1499,7 @@ port proxy. An earlier run on the same host measured 12 609 req/s and 1 509 req/
 log costs about 25 % on `/healthz` (13.9k vs 10.8k req/s in a side-by-side run). The
 authenticated endpoint is bound by Postgres CPU: each request runs two indexed queries
 (membership, project page); the session lookup itself is served from the 5 s cache. Argon2id
-(19 MiB per hash) dominates peak memory, not request load.
+(7 MiB per hash) dominates peak memory, not request load.
 
 ## Operations
 

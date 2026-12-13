@@ -1,27 +1,39 @@
-//! Argon2id password hashing (OWASP parameters m=19456 KiB, t=2, p=1).
+//! Argon2id password hashing with OWASP's low-memory parameters
+//! (m=7168 KiB, t=5, p=1). Hashes made with other parameters, such as the
+//! earlier m=19456 KiB, t=2, still verify and are flagged for rehash.
 //!
 //! Stored bcrypt hashes (`$2a$`, `$2b$`, `$2y$`, imported from Supabase,
 //! migration.md) are verified too and always flagged for rehash, so the
 //! first successful sign-in replaces them with Argon2id.
 //!
-//! Each hash needs ~19 MiB, so hashing runs on the blocking pool behind a
-//! small semaphore: concurrent logins queue instead of exhausting memory.
+//! Each hash needs ~7 MiB, so hashing runs on the blocking pool behind a
+//! small semaphore (`PASSWORD_HASH_CONCURRENCY`, default 1) with a short
+//! queue of `QUEUE_PER_PERMIT` waiters per permit. When the queue is full
+//! the request fails at once with `503 overloaded` and `Retry-After`, so a
+//! login burst can neither grow memory nor pile up unbounded waiters.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::crypto::random_array;
 use crate::error::{AppError, AppResult};
 
-const M_COST_KIB: u32 = 19_456;
-const T_COST: u32 = 2;
+const M_COST_KIB: u32 = 7_168;
+const T_COST: u32 = 5;
 const P_COST: u32 = 1;
+/// Requests allowed to wait for each hashing permit before new ones are
+/// refused.
+pub const QUEUE_PER_PERMIT: usize = 4;
 
 pub struct PasswordService {
     permits: Arc<Semaphore>,
+    /// Requests holding or waiting for a permit, capped at `limit`.
+    queued: Arc<AtomicUsize>,
+    limit: usize,
     params: Params,
     /// Hash of a random password, verified when the account does not exist so
     /// that unknown emails take as long as wrong passwords.
@@ -97,11 +109,29 @@ impl PasswordService {
         let dummy = tokio::task::spawn_blocking(move || hash_blocking(p, &random_password, &salt))
             .await
             .map_err(|e| AppError::internal(format_args!("argon2 task: {e}")))??;
-        Ok(Self { permits: Arc::new(Semaphore::new(concurrency)), params, dummy_hash: dummy.into() })
+        Ok(Self {
+            permits: Arc::new(Semaphore::new(concurrency)),
+            queued: Arc::new(AtomicUsize::new(0)),
+            limit: concurrency * (1 + QUEUE_PER_PERMIT),
+            params,
+            dummy_hash: dummy.into(),
+        })
+    }
+
+    /// Takes a place in the bounded queue, then waits for a permit. A full
+    /// queue answers `503 overloaded` without waiting.
+    async fn admit(&self) -> AppResult<Admitted> {
+        let ahead = self.queued.fetch_add(1, Ordering::AcqRel);
+        let slot = Slot(self.queued.clone());
+        if ahead >= self.limit {
+            return Err(AppError::overloaded());
+        }
+        let permit = self.permits.clone().acquire_owned().await.map_err(AppError::internal)?;
+        Ok(Admitted { _permit: permit, _slot: slot })
     }
 
     pub async fn hash(&self, password: String) -> AppResult<String> {
-        let permit = self.permits.clone().acquire_owned().await.map_err(AppError::internal)?;
+        let permit = self.admit().await?;
         let salt = random_array::<16>()?;
         let params = self.params.clone();
         tokio::task::spawn_blocking(move || {
@@ -115,7 +145,7 @@ impl PasswordService {
     /// Verifies `password` against `stored`; with `None` a dummy hash is
     /// verified and the result is always invalid.
     pub async fn verify(&self, password: String, stored: Option<String>) -> AppResult<Verification> {
-        let permit = self.permits.clone().acquire_owned().await.map_err(AppError::internal)?;
+        let permit = self.admit().await?;
         let params = self.params.clone();
         let dummy = self.dummy_hash.clone();
         tokio::task::spawn_blocking(move || {
@@ -131,6 +161,22 @@ impl PasswordService {
         .await
         .map_err(|e| AppError::internal(format_args!("argon2 task: {e}")))?
     }
+}
+
+/// A place in the queue, given back on drop (also when the request is
+/// cancelled while waiting).
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A permit and its queue place, held until the blocking hash finishes.
+struct Admitted {
+    _permit: OwnedSemaphorePermit,
+    _slot: Slot,
 }
 
 #[cfg(test)]
@@ -176,11 +222,44 @@ mod tests {
     async fn production_params_are_owasp() {
         let Ok(service) = PasswordService::new(1).await else { panic!("init") };
         let Ok(hash) = service.hash("pw-for-params".into()).await else { panic!("hash") };
-        assert!(hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{hash}");
+        assert!(hash.starts_with("$argon2id$v=19$m=7168,t=5,p=1$"), "{hash}");
         // A hash made with weaker parameters is flagged for upgrade.
         let Ok(weak) = PasswordService::with_params(1, 64, 1, 1).await else { panic!("init") };
         let Ok(old) = weak.hash("pw".into()).await else { panic!("hash") };
         let v = service.verify("pw".into(), Some(old)).await.ok();
         assert_eq!(v, Some(Verification { valid: true, needs_rehash: true }));
+    }
+
+    #[tokio::test]
+    async fn earlier_owasp_hashes_verify_and_are_upgraded() {
+        let Ok(service) = PasswordService::new(1).await else { panic!("init") };
+        let Ok(old) = PasswordService::with_params(1, 19_456, 2, 1).await else { panic!("init") };
+        let Ok(hash) = old.hash("pw".into()).await else { panic!("hash") };
+        let v = service.verify("pw".into(), Some(hash)).await.ok();
+        assert_eq!(v, Some(Verification { valid: true, needs_rehash: true }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_queue_is_refused_with_503() {
+        let Ok(service) = PasswordService::with_params(1, 64, 1, 1).await else { panic!("init") };
+        let service = Arc::new(service);
+        // Hold the permit and fill every queue place.
+        let Ok(held) = service.admit().await else { panic!("admit") };
+        let mut waiting = Vec::new();
+        for _ in 0..QUEUE_PER_PERMIT {
+            let s = service.clone();
+            waiting.push(tokio::spawn(async move { s.hash("pw".into()).await.is_ok() }));
+        }
+        while service.queued.load(Ordering::Acquire) < service.limit {
+            tokio::task::yield_now().await;
+        }
+        let Err(err) = service.hash("pw".into()).await else { panic!("a full queue must refuse") };
+        assert_eq!(err.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
+        for w in waiting {
+            assert!(w.await.unwrap_or(false), "queued requests finish once the permit is free");
+        }
+        assert_eq!(service.queued.load(Ordering::Acquire), 0);
+        assert!(service.hash("pw".into()).await.is_ok());
     }
 }
