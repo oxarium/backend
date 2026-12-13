@@ -87,6 +87,16 @@ pub fn init_restore(database_id: Uuid, target: Value) -> Value {
     json!({ "mode": "restore", "from_prefix": backup_prefix(database_id), "target": target })
 }
 
+/// A restore verification copy (iteration 8): restores the latest backup
+/// and never archives (fleet-protocol "Restore verification").
+pub fn init_verify(database_id: Uuid) -> Value {
+    json!({ "mode": "verify", "from_prefix": backup_prefix(database_id), "target": "latest" })
+}
+
+fn verifying(init: &Value) -> bool {
+    init.get("mode").and_then(Value::as_str) == Some("verify")
+}
+
 pub struct SpecInput<'a> {
     pub db: &'a DatabaseRow,
     pub credentials: &'a [CredentialRow],
@@ -134,13 +144,14 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         "image": db.image,
         "resources": { "cpu_millis": db.cpu_millis, "memory_bytes": db.memory_bytes },
         "volume": { "id": input.volume_id, "quota_bytes": db.quota_bytes },
-        "sleep_after_s": db.sleep_after_s,
+        // A verification copy is not reached by routers and never sleeps.
+        "sleep_after_s": if verifying(&input.init) { None } else { db.sleep_after_s },
         "settings": settings(db.tier, db.memory_bytes),
         "statement_timeout_ms": db.statement_timeout_ms,
         "roles": roles,
         "extensions": db.extensions,
         "workspace": workspace,
-        "ingress_from": input.ingress_from,
+        "ingress_from": if verifying(&input.init) { &[][..] } else { input.ingress_from },
         "backup": {
             "mode": backup_mode(db.tier),
             "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,

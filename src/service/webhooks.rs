@@ -24,7 +24,7 @@ use crate::webhooks::{self, MAX_PER_ENVIRONMENT, send};
 
 /// Event names an endpoint may subscribe to in this iteration (billing adds
 /// its own in iteration 6).
-pub const EVENTS: [&str; 22] = [
+pub const EVENTS: [&str; 23] = [
     "*",
     "user.created",
     "user.updated",
@@ -49,6 +49,7 @@ pub const EVENTS: [&str; 22] = [
     // Planned database work (database.md "Maintenance window and notice").
     "database.maintenance_imminent",
     "database.maintenance_done",
+    "database.backup_verification_failed",
 ];
 const EVENTS_MAX: usize = 32;
 

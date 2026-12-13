@@ -122,6 +122,16 @@ pub struct AnnotationQuery {
     pub range: Option<String>,
 }
 
+/// Metrics series (OB-01).
+pub async fn metrics(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+    Query(q): Query<AnnotationQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::metrics(&state, &caller, path_id(&database_id)?, q.range.as_deref()).await?))
+}
+
 /// Graph annotations (#34).
 pub async fn annotations(
     State(state): State<AppState>,
@@ -421,6 +431,16 @@ pub async fn admin_maintenance(
     ApiJson(req): ApiJson<MaintenanceRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::admin_maintenance(&state, &operator.caller, path_id(&database_id)?, req).await?))
+}
+
+/// Verify the latest backup now (iteration 8).
+pub async fn admin_verify(
+    State(state): State<AppState>,
+    operator: OperatorAuth,
+    Path(database_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let started = service::admin_verify(&state, &operator.caller, path_id(&database_id)?).await?;
+    Ok((StatusCode::ACCEPTED, Json(started)))
 }
 
 /// Restore every database of a lost node elsewhere (#43).

@@ -18,6 +18,7 @@ pub mod sqlscan;
 pub mod traffic;
 pub mod tunnel;
 pub mod user_migrations;
+pub mod verify;
 pub mod window;
 
 use std::collections::BTreeMap;
@@ -191,6 +192,16 @@ pub async fn maintenance(state: &AppState) {
     }
     if let Err(err) = repo::databases::purge_database_events(&state.db).await {
         tracing::warn!(error = ?err, "purging database events failed");
+    }
+    // Every 10 minutes (the job runs every minute): hours and retention (OB-01).
+    if time::OffsetDateTime::now_utc().minute().is_multiple_of(10) {
+        let rolled = async {
+            let mut conn = state.db.acquire().await?;
+            repo::databases::roll_up_metrics(&mut conn).await
+        };
+        if let Err(err) = rolled.await {
+            tracing::warn!(error = ?err, "rolling up database metrics failed");
+        }
     }
 }
 

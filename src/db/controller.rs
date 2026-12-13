@@ -97,7 +97,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
 
 /// Creates an instance (and its volume) on `node_id`, whose row the caller
 /// has locked.
-async fn create_instance(
+pub(super) async fn create_instance(
     conn: &mut PgConnection,
     state: &AppState,
     row: &DatabaseRow,
@@ -135,7 +135,7 @@ async fn create_instance(
 }
 
 /// Nodes and what is placed on them, kept current through one pass.
-struct Capacity {
+pub(super) struct Capacity {
     nodes: Vec<SchedNode>,
     used: HashMap<Uuid, (i64, i64)>,
     arch: HashMap<Uuid, String>,
@@ -155,7 +155,7 @@ impl Capacity {
     /// Nodes a database whose data files were written on `source` must not
     /// be restored to: another CPU architecture can misread them (`char`
     /// signedness in pg_trgm indexes). Empty when `source`'s is unknown.
-    fn other_arch(&self, source: Option<Uuid>) -> Vec<Uuid> {
+    pub(super) fn other_arch(&self, source: Option<Uuid>) -> Vec<Uuid> {
         other_arch(&self.arch, source)
     }
 
@@ -168,7 +168,12 @@ impl Capacity {
         self.node(id).is_none_or(|n| n.health == NodeHealth::Down || n.status == NodeStatus::Removed)
     }
 
-    fn place(&mut self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> Result<Uuid, &'static str> {
+    pub(super) fn place(
+        &mut self,
+        row: &DatabaseRow,
+        preferred: Option<Uuid>,
+        exclude: &[Uuid],
+    ) -> Result<Uuid, &'static str> {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let pool = row.tier.pool();
         let mut exclude = exclude.to_vec();
@@ -272,6 +277,7 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
         }
     }
 
+    more |= super::verify::run_pass(conn, state, &mut capacity, &mut effects).await?;
     effects.merge(sync_ingress(conn).await?);
     more |= collect_volumes(conn, &mut effects).await?;
     more |= queue_migrations(conn, &mut effects).await?;

@@ -265,6 +265,8 @@ pub struct BackupList {
     pub earliest_restore_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub latest_restore_at: Option<OffsetDateTime>,
+    /// The last restore verification (iteration 8).
+    pub verification: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]

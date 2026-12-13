@@ -332,12 +332,50 @@ pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> Ap
     authorize(&access, caller, &row, Need::Read)?;
     let items = repo::databases::backups(&state.db, row.id).await?;
     let (earliest, latest) = restore_window(&row);
+    let verification = repo::databases::latest_verification(&state.db, row.id).await?.map(|v| verification_view(&v));
     Ok(BackupList {
         data: items.into_iter().map(Into::into).collect(),
         mode: spec::backup_mode(row.tier),
         earliest_restore_at: earliest,
         latest_restore_at: latest,
+        verification,
     })
+}
+
+/// `BackupVerification` of the contract: the stored detail and its times.
+fn verification_view(v: &repo::databases::VerificationRow) -> Value {
+    let mut out = json!({
+        "result": v.result,
+        "started_at": v.started_at.format(&Rfc3339).unwrap_or_default(),
+        "finished_at": v.finished_at.and_then(|t| t.format(&Rfc3339).ok()),
+        "rows": [],
+    });
+    if let (Some(o), Some(detail)) = (out.as_object_mut(), v.detail.as_object()) {
+        for (k, value) in detail {
+            o.insert(k.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// Starts a restore verification now (operators, any tier; database.md
+/// "Restore verification").
+pub async fn admin_verify(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Value> {
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status == "deleting" {
+        return Err(AppError::not_found());
+    }
+    if row.status != "ready" || row.op.is_some() || row.instance_id.is_none() {
+        return Err(AppError::conflict(ErrorCode::DatabaseNotReady, "The database is not ready."));
+    }
+    let Some(v) = repo::databases::request_verification(&mut *tx, row.id).await? else {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "A verification is running."));
+    };
+    audit_db(&mut tx, &audit, &row, "database.backup_verification_requested", json!({})).await?;
+    Effects { kick: true, ..Effects::default() }.commit(state, tx).await?;
+    Ok(verification_view(&v))
 }
 
 /// Graph annotations (#34, insights.md "Database annotations"): what
@@ -348,17 +386,27 @@ pub async fn annotations(
     database_id: Uuid,
     range: Option<&str>,
 ) -> AppResult<Value> {
-    const LIMIT: usize = 500;
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
-    let span = match range.unwrap_or("24h") {
-        "1h" => time::Duration::HOUR,
-        "24h" => time::Duration::DAY,
-        "7d" => time::Duration::days(7),
-        "30d" => time::Duration::days(30),
-        _ => return Err(AppError::field("range", "invalid")),
-    };
+    let (span, _) = metrics_range(range)?;
     let since = OffsetDateTime::now_utc() - span;
+    Ok(json!({ "data": annotation_list(state, &row, since).await? }))
+}
+
+/// `range` → its length and the series' step in seconds (insights.md).
+fn metrics_range(range: Option<&str>) -> AppResult<(time::Duration, i64)> {
+    Ok(match range.unwrap_or("24h") {
+        "1h" => (time::Duration::HOUR, 60),
+        "24h" => (time::Duration::DAY, 600),
+        "7d" => (time::Duration::days(7), 3600),
+        "30d" => (time::Duration::days(30), 3600),
+        _ => return Err(AppError::field("range", "invalid")),
+    })
+}
+
+/// The annotations of a database since `since`, oldest first, at most 500.
+async fn annotation_list(state: &AppState, row: &DatabaseRow, since: OffsetDateTime) -> AppResult<Vec<Value>> {
+    const LIMIT: usize = 500;
     let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
     let mut push = |at: OffsetDateTime, kind: &str, summary: String, detail: Value| {
         let at_text = at.format(&Rfc3339).unwrap_or_default();
@@ -386,11 +434,101 @@ pub async fn annotations(
     }
     out.sort_by_key(|(at, _)| *at);
     let skip = out.len().saturating_sub(LIMIT);
-    Ok(json!({ "data": out.into_iter().skip(skip).map(|(_, v)| v).collect::<Vec<_>>() }))
+    Ok(out.into_iter().skip(skip).map(|(_, v)| v).collect())
+}
+
+/// `GET /v1/databases/{id}/metrics` (OB-01, insights.md "Databases, as
+/// built"): one value per bucket of `step_s` (`null` where nothing
+/// reported), the state spans and the annotations of the range.
+pub async fn metrics(state: &AppState, caller: &Caller, database_id: Uuid, range: Option<&str>) -> AppResult<Value> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    let (span, step) = metrics_range(range)?;
+    let points = span.whole_seconds() / step;
+    let now = OffsetDateTime::now_utc();
+    let last = now.unix_timestamp() - now.unix_timestamp().rem_euclid(step);
+    let first = last - (points - 1) * step;
+    let from = OffsetDateTime::from_unix_timestamp(first).map_err(AppError::internal)?;
+    let step_s = i32::try_from(step).unwrap_or(3600);
+    let buckets = repo::databases::metrics_buckets(&state.db, row.id, step_s, from, step == 3600).await?;
+    let n = usize::try_from(points).unwrap_or(0);
+    let mut series: [Vec<Value>; 7] = std::array::from_fn(|_| vec![Value::Null; n]);
+    for b in &buckets {
+        let Ok(i) = usize::try_from((b.bucket.unix_timestamp() - first) / step) else { continue };
+        if i >= n {
+            continue;
+        }
+        let cpu = match (b.cpu_sum, b.cpu_n) {
+            (Some(sum), Some(count)) if count > 0 => json!((sum / count as f64).round() as i64),
+            _ => Value::Null,
+        };
+        let values = [
+            cpu,
+            json!(b.memory_bytes),
+            json!(b.connections),
+            json!(b.transactions),
+            json!(b.wakes),
+            json!(b.wake_p95_ms),
+            json!(b.size_bytes),
+        ];
+        for (s, v) in series.iter_mut().zip(values) {
+            s[i] = v;
+        }
+    }
+    let at: Vec<String> = (0..points)
+        .filter_map(|k| OffsetDateTime::from_unix_timestamp(first + k * step).ok())
+        .map(|t| t.format(&Rfc3339).unwrap_or_default())
+        .collect();
+    let [cpu, memory, connections, transactions, wakes, wake_p95, size] = series;
+    Ok(json!({
+        "database_id": row.id,
+        "range": range.unwrap_or("24h"),
+        "step_s": step,
+        "at": at,
+        "cpu_millis": cpu,
+        "memory_bytes": memory,
+        "connections": connections,
+        "transactions": transactions,
+        "wakes": wakes,
+        "wake_p95_ms": wake_p95,
+        "size_bytes": size,
+        "states": state_spans(repo::databases::state_events(&state.db, row.id, from).await?, from),
+        "annotations": annotation_list(state, &row, from).await?,
+    }))
+}
+
+/// Spans of the contract's states from the serving instance's changes
+/// (the first one may start before `from`: it is cut there).
+fn state_spans(mut events: Vec<(OffsetDateTime, String)>, from: OffsetDateTime) -> Vec<Value> {
+    events.sort_by_key(|(at, _)| *at);
+    let shown = |s: &str| match s {
+        "running" => "running",
+        "sleeping" => "asleep",
+        "waking" => "waking",
+        "failed" => "failed",
+        "stopped" => "stopped",
+        _ => "starting",
+    };
+    let mut spans: Vec<Value> = Vec::new();
+    for (k, (at, s)) in events.iter().enumerate() {
+        let start = (*at).max(from);
+        let end = events.get(k + 1).map(|(next, _)| *next);
+        if end.is_some_and(|e| e <= from) {
+            continue;
+        }
+        spans.push(json!({
+            "from": start.format(&Rfc3339).unwrap_or_default(),
+            "to": end.and_then(|e| e.format(&Rfc3339).ok()),
+            "state": shown(s),
+        }));
+    }
+    spans
 }
 
 /// Audit actions that become annotations (#34).
-const ANNOTATED: [&str; 14] = [
+const ANNOTATED: [&str; 16] = [
+    "database.backup_verified",
+    "database.backup_verification_failed",
     "database.updated",
     "database.tier_changed",
     "database.extension_added",
@@ -436,6 +574,8 @@ fn annotation_of(action: &str, meta: &Value) -> Option<(&'static str, String)> {
             ),
         ),
         "database.archived" => ("archive", "Archived (unused)".to_owned()),
+        "database.backup_verified" => ("backup", "Backup restore verified".to_owned()),
+        "database.backup_verification_failed" => ("backup", "Backup restore verification failed".to_owned()),
         _ => return None,
     })
 }
