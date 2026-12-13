@@ -1416,6 +1416,74 @@ async fn postgres_oom_kills_become_events() {
         .assert(422, "validation_failed");
 }
 
+/// Deleting old backups failed (YouTube P0 #33): the agent reports it, the
+/// database's backup info shows it, and two failures in a row are one
+/// audit event per run of failures.
+#[tokio::test]
+async fn backup_retention_failures_are_reported_and_audited() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let path = format!("/v1/databases/{}", db["id"].as_str().unwrap());
+    let backup = |r: &Value| r["backup"].clone();
+    let set = |failures: i64, error: Option<&str>| {
+        let mut block = c.pg_block.lock().unwrap();
+        block["retention_failures"] = json!(failures);
+        block["retention_failed_at"] = if failures > 0 { json!("2026-12-13T05:00:00Z") } else { Value::Null };
+        block["retention_error"] = json!(error);
+    };
+
+    // An older agent reports nothing: no failure, nothing counted yet.
+    c.converge(&c.db_node).await;
+    let b = backup(&c.app.get(&path, auth).await.body);
+    assert_eq!(
+        (&b["retention_failed_at"], &b["retention_error"], &b["storage_bytes"]),
+        (&Value::Null, &Value::Null, &Value::Null),
+        "{b}"
+    );
+
+    // One failure is shown but not yet alarming.
+    set(1, Some("delete: AccessDenied"));
+    c.converge(&c.db_node).await;
+    let b = backup(&c.app.get(&path, auth).await.body);
+    assert_eq!(b["retention_failed_at"], "2026-12-13T05:00:00Z", "{b}");
+    assert_eq!(b["retention_error"], "delete: AccessDenied");
+    assert!(c.audit_actions("database.backup_retention_failing").await.is_empty());
+
+    // The second in a row: unhealthy and one event; a third adds none.
+    set(2, Some("delete: AccessDenied"));
+    c.converge(&c.db_node).await;
+    assert_eq!(backup(&c.app.get(&path, auth).await.body)["healthy"], false);
+    set(3, Some("delete: AccessDenied"));
+    c.converge(&c.db_node).await;
+    let events = c.audit_actions("database.backup_retention_failing").await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["metadata"]["failures"], 2);
+    assert_eq!(events[0]["metadata"]["error"], "delete: AccessDenied");
+
+    // A success clears it; the next run of failures is a new event.
+    set(0, None);
+    c.converge(&c.db_node).await;
+    let b = backup(&c.app.get(&path, auth).await.body);
+    assert_eq!((&b["retention_failed_at"], &b["retention_error"]), (&Value::Null, &Value::Null), "{b}");
+    set(2, Some("timeout"));
+    c.converge(&c.db_node).await;
+    assert_eq!(c.audit_actions("database.backup_retention_failing").await.len(), 2);
+
+    // An error longer than 200 characters is refused.
+    c.pg_block.lock().unwrap()["retention_error"] = json!("x".repeat(201));
+    let desired = c.db_node.desired(0, 0).await.body;
+    let mut reports = Vec::new();
+    for inst in desired["instances"].as_array().unwrap() {
+        reports.push(c.instance_report(inst, None).await);
+    }
+    c.db_node
+        .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
+        .await
+        .assert(422, "validation_failed");
+}
+
 #[tokio::test]
 async fn delete_releases_the_volume_and_prunes_backups_after_retention() {
     let c = Cluster::start().await;

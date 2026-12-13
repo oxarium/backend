@@ -768,6 +768,9 @@ impl AppReport {
     }
 }
 
+/// Characters of a retention error an agent may report.
+pub const RETENTION_ERROR_MAX: usize = 200;
+
 /// Fields of an instance report's `postgres` block the control plane reads.
 #[derive(Debug, Default, Deserialize)]
 pub struct PostgresReport {
@@ -795,6 +798,14 @@ pub struct PostgresReport {
     /// What ran at the last kill.
     #[serde(default)]
     pub last_oom: Option<OomReport>,
+    /// Consecutive failures of deleting backups past the retention (0 after
+    /// a success; #33). An older agent omits it.
+    #[serde(default)]
+    pub retention_failures: i64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub retention_failed_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub retention_error: Option<String>,
 }
 
 /// The agent's last `pg_stat_activity` snapshot before an OOM kill: ids and
@@ -820,6 +831,12 @@ pub struct OomActivity {
 pub const OOM_ACTIVITY_MAX: usize = 10;
 
 impl PostgresReport {
+    /// The retention fields are in range.
+    pub fn retention_is_valid(&self) -> bool {
+        self.retention_failures >= 0
+            && self.retention_error.as_ref().is_none_or(|e| e.chars().count() <= RETENTION_ERROR_MAX)
+    }
+
     pub fn oom_is_valid(&self) -> bool {
         self.oom_kills.is_none_or(|n| n >= 0)
             && self.last_oom.as_ref().is_none_or(|o| {

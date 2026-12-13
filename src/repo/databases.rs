@@ -60,6 +60,7 @@ pub struct DatabaseRow {
     // Backup catalogue.
     pub earliest_backup_at: Option<OffsetDateTime>,
     pub last_backup_at: Option<OffsetDateTime>,
+    pub backup_storage_bytes: Option<i64>,
     // Names.
     pub workspace_name: Option<String>,
     pub project_name: Option<String>,
@@ -80,7 +81,7 @@ macro_rules! database_select {
         "SELECT d.id, d.ref, d.kind, d.workspace_id, d.project_id, d.environment_id, d.tier, d.status, \
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
-                d.op_params, d.op_started_at, d.created_at, d.purge_after, \
+                d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -468,6 +469,53 @@ pub async fn instances_on_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result
 }
 
 /// Deleted databases whose backups are due for pruning.
+/// A database whose backup storage is due for its daily count (#33).
+#[derive(Debug, Clone, FromRow)]
+pub struct StorageDue {
+    pub id: Uuid,
+    #[sqlx(rename = "ref")]
+    pub db_ref: String,
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    /// The database's size at its serving instance's last report.
+    pub size_bytes: Option<i64>,
+    pub alerted: bool,
+}
+
+/// Ready databases not counted for a day, oldest count first.
+pub async fn backup_storage_due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<StorageDue>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.ref, d.workspace_id, d.project_id, (i.postgres->>'size_bytes')::bigint AS size_bytes, \
+                d.backup_storage_alerted AS alerted \
+         FROM databases d LEFT JOIN instances i ON i.id = d.instance_id \
+         WHERE d.status = 'ready' AND (d.backup_storage_at IS NULL OR d.backup_storage_at < now() - interval '1 day') \
+         ORDER BY d.backup_storage_at NULLS FIRST LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Records a count: `bytes` (`None`: too many objects to count), and
+/// whether the high-storage event stands raised.
+pub async fn set_backup_storage(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    bytes: Option<i64>,
+    alerted: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE databases SET backup_storage_bytes = COALESCE($2, backup_storage_bytes), \
+                backup_storage_at = now(), backup_storage_alerted = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(bytes)
+    .bind(alerted)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 pub async fn due_for_purge(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM databases WHERE status = 'deleting' AND purge_after <= now() ORDER BY purge_after LIMIT $1",
@@ -1181,31 +1229,44 @@ pub struct PostgresReport<'a> {
     pub postgres: &'a Value,
 }
 
-/// Stores each postgres instance's report block. Returns the instances
-/// whose `oom_kills` counter rose, with the counter before and after.
+/// What changed in a postgres report block that the control plane acts on.
+#[derive(Debug, Clone, Copy, FromRow)]
+pub struct ReportChange {
+    pub instance_id: Uuid,
+    pub oom_before: i64,
+    pub oom_after: i64,
+    pub retention_before: i64,
+    pub retention_after: i64,
+}
+
+/// Stores each postgres instance's report block. Returns, for every block
+/// that changed, the counters the control plane raises events on (OOM kills,
+/// consecutive retention failures) before and after.
 pub async fn record_postgres_reports(
     conn: &mut PgConnection,
     node_id: Uuid,
     reports: &[PostgresReport<'_>],
-) -> Result<Vec<(Uuid, i64, i64)>, sqlx::Error> {
+) -> Result<Vec<ReportChange>, sqlx::Error> {
     if reports.is_empty() {
         return Ok(Vec::new());
     }
     let ids: Vec<Uuid> = reports.iter().map(|r| r.instance_id).collect();
     let blocks: Vec<&Value> = reports.iter().map(|r| r.postgres).collect();
-    let changed: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+    sqlx::query_as(
         "UPDATE instances i SET postgres = r.postgres \
          FROM UNNEST($2::uuid[], $3::jsonb[]) AS r(id, postgres) \
          WHERE i.id = r.id AND i.node_id = $1 AND i.kind = 'postgres' AND i.postgres IS DISTINCT FROM r.postgres \
-         RETURNING new.id, COALESCE((old.postgres->>'oom_kills')::bigint, 0), \
-                   COALESCE((new.postgres->>'oom_kills')::bigint, 0)",
+         RETURNING new.id AS instance_id, \
+                   COALESCE((old.postgres->>'oom_kills')::bigint, 0) AS oom_before, \
+                   COALESCE((new.postgres->>'oom_kills')::bigint, 0) AS oom_after, \
+                   COALESCE((old.postgres->>'retention_failures')::bigint, 0) AS retention_before, \
+                   COALESCE((new.postgres->>'retention_failures')::bigint, 0) AS retention_after",
     )
     .bind(node_id)
     .bind(&ids)
     .bind(&blocks)
     .fetch_all(conn)
-    .await?;
-    Ok(changed.into_iter().filter(|(_, before, after)| after > before).collect())
+    .await
 }
 
 /// The database an instance serves: (id, workspace, project, ref).

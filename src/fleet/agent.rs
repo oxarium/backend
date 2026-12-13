@@ -661,6 +661,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
                     && parsed.backups.iter().all(|b| !b.name.is_empty() && b.name.len() <= BACKUP_NAME_MAX)
                     && unique_names(&parsed.backups)
                     && parsed.oom_is_valid()
+                    && parsed.retention_is_valid()
                     && serde_json::to_vec(&block).map(|b| b.len()).unwrap_or(usize::MAX) <= RESULT_MAX_BYTES =>
             {
                 postgres.push((inst.id, block, parsed));
@@ -816,9 +817,35 @@ async fn record_database_reports(
         .iter()
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
         .collect();
-    let oom_killed = repo::databases::record_postgres_reports(conn, node_id, &blocks).await?;
+    let changes = repo::databases::record_postgres_reports(conn, node_id, &blocks).await?;
+    // Deleting old backups failed twice in a row (#33): one audit event
+    // per run of failures, when the count reaches 2.
+    for change in changes.iter().filter(|c| c.retention_before < 2 && c.retention_after >= 2) {
+        let Some((database_id, workspace_id, project_id, db_ref)) =
+            repo::databases::served_by(&mut *conn, change.instance_id).await?
+        else {
+            continue;
+        };
+        let parsed = postgres.iter().find(|(id, _, _)| *id == change.instance_id).map(|(_, _, p)| p);
+        let audit = AuditCtx::system();
+        let mut event = audit
+            .event(workspace_id, "database.backup_retention_failing")
+            .resource(repo::audit::Resource::new("database", database_id, &db_ref))
+            .meta(json!({
+                "failures": change.retention_after,
+                "instance_id": change.instance_id,
+                "node_id": node_id,
+                "error": parsed.and_then(|p| p.retention_error.as_deref()),
+            }));
+        if let Some(project_id) = project_id {
+            event = event.project(project_id);
+        }
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
     // Postgres killed for memory (rare): one audit event per rise of the
     // instance's counter, with what ran then.
+    let oom_killed =
+        changes.iter().filter(|c| c.oom_after > c.oom_before).map(|c| (c.instance_id, c.oom_before, c.oom_after));
     for (instance_id, before, after) in oom_killed {
         let Some((database_id, workspace_id, project_id, db_ref)) =
             repo::databases::served_by(&mut *conn, instance_id).await?

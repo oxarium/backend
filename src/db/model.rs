@@ -31,6 +31,13 @@ pub struct BackupInfo {
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_backup_at: Option<OffsetDateTime>,
     pub healthy: bool,
+    /// The last failure to delete backups past the retention; `None` after
+    /// a success (#33).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub retention_failed_at: Option<OffsetDateTime>,
+    pub retention_error: Option<String>,
+    /// Bytes under the backup prefix at the last daily count.
+    pub storage_bytes: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,6 +92,12 @@ struct ReportedPostgres {
     archive_failing: bool,
     #[serde(default)]
     over_quota: bool,
+    #[serde(default)]
+    retention_failures: i64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    retention_failed_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    retention_error: Option<String>,
 }
 
 fn reported(row: &DatabaseRow) -> ReportedPostgres {
@@ -135,7 +148,9 @@ pub fn present(row: &DatabaseRow) -> Database {
     let (earliest, latest) = restore_window(row);
     let now = OffsetDateTime::now_utc();
     let recent = |t: Option<OffsetDateTime>| t.is_some_and(|t| t > now - time::Duration::hours(36));
-    let healthy = !pg.archive_failing && (recent(row.last_backup_at) || recent(Some(row.created_at)));
+    let healthy = !pg.archive_failing
+        && pg.retention_failures < 2
+        && (recent(row.last_backup_at) || recent(Some(row.created_at)));
     Database {
         id: row.id,
         db_ref: row.db_ref.clone(),
@@ -168,6 +183,9 @@ pub fn present(row: &DatabaseRow) -> Database {
             latest_restore_at: latest,
             last_backup_at: row.last_backup_at,
             healthy,
+            retention_failed_at: pg.retention_failed_at.filter(|_| pg.retention_failures > 0),
+            retention_error: pg.retention_error.clone().filter(|_| pg.retention_failures > 0),
+            storage_bytes: row.backup_storage_bytes,
         },
         created_at: row.created_at,
     }
