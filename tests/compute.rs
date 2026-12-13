@@ -4092,3 +4092,123 @@ async fn github_app_installations_links_and_webhooks() {
     assert!(!app.get("/v1/meta", &Auth::None).await.text.contains("\"github\""));
     let _ = (s3, builder);
 }
+
+const MOUNTED: &str = r#"
+[services.web]
+kind = "web"
+
+[services.api]
+kind = "api"
+public = false
+mount = { service = "web", path = "/api" }
+"#;
+
+#[tokio::test]
+async fn path_routes_sign_in_hosts_and_run_time_urls() {
+    const AUTH_DOMAIN: &str = "auth.example.test";
+    let key = common::agent::new_key();
+    let cert = rcgen::CertificateParams::new(vec![format!("*.{AUTH_DOMAIN}")]).unwrap().self_signed(&key).unwrap();
+    let dir = std::env::temp_dir().join(format!("oxarium-test-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert_file, key_file) = (dir.join("auth.crt"), dir.join("auth.key"));
+    std::fs::write(&cert_file, cert.pem()).unwrap();
+    std::fs::write(&key_file, key.serialize_pem()).unwrap();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("POSTGRES_IMAGE", "registry.example/postgres:18"),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.4.0"),
+            ("BACKUP_S3_ENDPOINT", "http://127.0.0.1:9"),
+            ("BACKUP_S3_BUCKET", "backups"),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key"),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789"),
+            ("AUTH_DOMAIN", AUTH_DOMAIN),
+            ("AUTH_UPSTREAMS", "10.90.0.7:8081,10.90.0.8:8081"),
+            ("AUTH_TLS_CERT_FILE", cert_file.to_str().unwrap()),
+            ("AUTH_TLS_KEY_FILE", key_file.to_str().unwrap()),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let sign_in = format!("biome.{AUTH_DOMAIN}");
+
+    // The auth runtime is a platform service; no sign-in host before it is enabled.
+    let before = c.router.snapshot().await;
+    let auth = before.0["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["platform"] == "auth")
+        .unwrap_or_else(|| panic!("no auth service: {before:?}"))
+        .clone();
+    assert!(auth.get("environment_id").is_none() && auth.get("internal_name").is_none(), "{auth}");
+    assert_eq!(
+        auth["upstreams"],
+        json!([
+            { "address": "10.90.0.7", "port": 8081, "state": "running", "wake_url": null },
+            { "address": "10.90.0.8", "port": 8081, "state": "running", "wake_url": null },
+        ])
+    );
+    assert!(before.host(&sign_in).is_none());
+    let auth_cert = before.0["certificates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["names"] == json!([format!("*.{AUTH_DOMAIN}")]))
+        .unwrap_or_else(|| panic!("no AUTH_DOMAIN certificate: {before:?}"))["id"]
+        .clone();
+
+    let r = app
+        .put(
+            &format!("/v1/workspaces/{}/auth", c.owner.workspace_id),
+            owner,
+            json!({ "enabled": true, "slug": "biome" }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    let enabled = c.router.snapshot().await;
+    assert!(enabled.generation() > before.generation());
+    let host = enabled.host(&sign_in).unwrap_or_else(|| panic!("no sign-in host: {enabled:?}"));
+    assert_eq!(host["service_id"], auth["id"]);
+    assert_eq!(host["certificate_id"], auth_cert);
+    assert!(host.get("paths").is_none(), "{host}");
+
+    // A mounted service: web serves /api from the api service.
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let web_host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    let created = c.deploy(owner, prod, json!({ "web": image("web", 1), "api": image("api", 1) }), Some(MOUNTED)).await;
+    created.assert(StatusCode::CREATED, "");
+    let d1 = uuid_at(&created.body, "/id");
+    for _ in 0..6 {
+        c.settle().await;
+        c.run(&c.node).await;
+    }
+    c.settle().await;
+    assert_eq!(c.deployment(d1).await["status"], "ready");
+    let routes = c.router.snapshot().await;
+    let api = routes.internal(prod, "api").unwrap_or_else(|| panic!("no api: {routes:?}"));
+    assert!(routes.0["hosts"].as_array().unwrap().iter().all(|h| h["service_id"] != api["id"]), "api is private");
+    let web = routes.host(&web_host).unwrap_or_else(|| panic!("no web host: {routes:?}"));
+    assert_eq!(web["paths"], json!([{ "prefix": "/api", "service_id": api["id"] }]));
+    let service = app.get(&format!("/v1/projects/{project}/services"), owner).await;
+    let api_config =
+        service.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "api").unwrap()["config"].clone();
+    assert_eq!(api_config["mount"], json!({ "service": "web", "path": "/api" }));
+
+    // Run-time URLs: the environment's (web's) everywhere, the service's own when public.
+    let desired = c.desired(&c.node).await;
+    let web_env = &of_service(&desired, "web")[0]["spec"]["env"];
+    assert_eq!(web_env["OXARIUM_URL"], format!("https://{web_host}"));
+    assert_eq!(web_env["OXARIUM_SERVICE_URL"], format!("https://{web_host}"));
+    let api_env = &of_service(&desired, "api")[0]["spec"]["env"];
+    assert_eq!(api_env["OXARIUM_URL"], format!("https://{web_host}"));
+    assert!(api_env.get("OXARIUM_SERVICE_URL").is_none(), "{api_env}");
+
+    // A mount on a private target is refused.
+    let bad = "[services.web]\nkind = \"web\"\npublic = false\n[services.api]\nkind = \"api\"\n\
+               mount = { service = \"web\", path = \"/api\" }\n";
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2), "api": image("api", 2) }), Some(bad)).await;
+    assert!(r.status.is_client_error() || r.body["status"] == "failed", "{}", r.text);
+    std::fs::remove_dir_all(&dir).ok();
+}
