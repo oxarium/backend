@@ -295,12 +295,13 @@ async fn concurrent_moves_lose_and_double_nothing() {
     assert_eq!(stack.scalar("SELECT count(*) FROM ledger.accounts WHERE balance = 500").await, 4);
 
     // Phase 2: each user has 500; 80 debits of 7 at once (71 fit), mixed
-    // with 20 credits of 3 that may let more through.
+    // with 20 credits of 2 that may let more through. 500 + 40 < 80 × 7, so
+    // some debit is refused whatever order the requests run in.
     let mut tasks = tokio::task::JoinSet::new();
     for (u, user) in users.iter().enumerate() {
         for i in 0..100 {
             let (router, peer, auth, user) = (app.router.clone(), app.peer, owner.auth.clone(), *user);
-            let body = if i % 5 == 0 { mv(user, "credit", 3) } else { mv(user, "debit", 7) };
+            let body = if i % 5 == 0 { mv(user, "credit", 2) } else { mv(user, "debit", 7) };
             tasks.spawn(async move {
                 let r = send(router, peer, &auth, ws, &format!("mixed-{u}-{i:04}"), body).await;
                 (u, r.status, r.code().to_owned(), r.body["direction"] == "debit", r.text)
@@ -336,13 +337,13 @@ async fn concurrent_moves_lose_and_double_nothing() {
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        // 500 + 20 × 3 − debits × 7, and never below zero at any point.
-        assert_eq!(balance, 560 - debits[u] * 7, "user {u}");
+        // 500 + 20 × 2 − debits × 7, and never below zero at any point.
+        assert_eq!(balance, 540 - debits[u] * 7, "user {u}");
         assert_eq!(balance, sum, "user {u}: balance is the sum of the entries");
         assert_eq!(entries, 50 + 20 + debits[u], "user {u}");
         // A debit is refused only when it does not fit; credits that land
         // after the last refusal may leave more than one debit's worth.
-        assert!(lowest >= 0 && (0..7 + 20 * 3).contains(&balance), "user {u}: balance {balance}, lowest {lowest}");
+        assert!(lowest >= 0 && (0..7 + 20 * 2).contains(&balance), "user {u}: balance {balance}, lowest {lowest}");
     }
     // The running balances form one chain per account: as multisets, the
     // balances seen before an entry are the balances left by the others,
