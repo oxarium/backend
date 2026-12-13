@@ -3510,3 +3510,55 @@ async fn full_disks_refuse_databases_and_ask_for_a_node() {
     let _ = created;
     c.drop_test_databases().await;
 }
+
+/// #37: traffic rules are validated (SQL deny entries become hashes) and
+/// reach the routers; the routers' counters are kept.
+#[tokio::test]
+async fn traffic_rules_reach_the_routers() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "busy").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    assert!(db["traffic"].is_null());
+    assert!(route(&c.sync_routes().await, &db_ref).get("traffic").is_none(), "absent without rules");
+
+    let bad = json!({ "traffic": { "classes": [{ "name": "x", "max_active": 1 }] } });
+    app.patch(&format!("/v1/databases/{id}"), auth, bad)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let rules = json!({ "traffic": {
+        "mode": "enforce",
+        "classes": [{ "name": "reports", "application_name": "metabase", "max_active": 2 }],
+        "default": { "max_active": 20 },
+        "deny": [{ "sql": "SELECT 1" }],
+    } });
+    let r = app.patch(&format!("/v1/databases/{id}"), auth, rules).await;
+    r.assert(StatusCode::OK, "");
+    // The router's own test vector for "SELECT 1".
+    assert_eq!(r.body["traffic"]["deny"], json!(["e004ebd5b5532a4b"]));
+    let routed = route(&c.sync_routes().await, &db_ref).clone();
+    assert_eq!(routed["traffic"]["mode"], "enforce");
+    assert_eq!(routed["traffic"]["classes"][0]["max_active"], 2);
+    assert_eq!(routed["traffic"]["deny"], json!(["e004ebd5b5532a4b"]));
+    let audited = c.audit_actions("database.updated").await;
+    assert!(audited.iter().any(|e| e["metadata"]["traffic"]["to"]["mode"] == "enforce"), "{audited:?}");
+
+    // The routers' counters.
+    let report = json!({ "router_version": "0.5.0", "databases": [{ "ref": db_ref, "clients": 1, "server_connections": 1,
+        "waiting": 0, "errors": 0, "traffic": { "rejected": 3, "warned": 0, "denied": 1 } }] });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    let kept: Option<Value> = sqlx::query_scalar("SELECT traffic FROM database_router_stats WHERE database_id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(json!({ "rejected": 3, "warned": 0, "denied": 1 })));
+
+    // null removes them.
+    app.patch(&format!("/v1/databases/{id}"), auth, json!({ "traffic": null })).await.assert(StatusCode::OK, "");
+    assert!(route(&c.sync_routes().await, &db_ref).get("traffic").is_none());
+    c.drop_test_databases().await;
+}

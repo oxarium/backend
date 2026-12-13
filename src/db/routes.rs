@@ -250,6 +250,9 @@ struct Route {
     pool: Pool,
     roles: BTreeMap<String, RoleKey>,
     logins: Vec<Login>,
+    /// Traffic-control rules (#37); absent without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic: Option<serde_json::Value>,
 }
 
 /// The response body, written one database at a time.
@@ -320,6 +323,7 @@ fn route_of(row: &repo::databases::RouteRow) -> Route {
         pool: Pool { size: spec::pool_size(tier), max_clients: spec::MAX_CLIENTS },
         roles: BTreeMap::new(),
         logins: Vec::with_capacity(4),
+        traffic: row.traffic.clone(),
     }
 }
 
@@ -562,6 +566,9 @@ pub async fn record_report(
                 transactions: d.transactions.as_ref().and_then(|t| t.stored()),
                 queue_wait: d.queue_wait.as_ref().and_then(|t| t.stored()),
                 bytes_to_client: i64::try_from(d.bytes_to_client).unwrap_or(i64::MAX),
+                traffic: d.traffic.as_ref().filter(|t| t.rejected + t.warned + t.denied > 0).map(|t| {
+                    serde_json::json!({ "rejected": small(t.rejected), "warned": small(t.warned), "denied": small(t.denied) })
+                }),
             }
         })
         .collect();

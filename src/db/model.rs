@@ -77,6 +77,8 @@ pub struct Database {
     pub maintenance_window: Option<super::window::Window>,
     /// Planned work not finished (#35).
     pub maintenance: Option<Value>,
+    /// Traffic-control rules, deny entries as hashes (#37).
+    pub traffic: Option<Value>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -221,6 +223,7 @@ pub fn present(row: &DatabaseRow) -> Database {
         archived_at: row.archived_at,
         maintenance_window: super::window::window_of(row),
         maintenance: super::window::shown(row),
+        traffic: row.traffic.clone(),
         created_at: row.created_at,
     }
 }
@@ -326,6 +329,9 @@ pub struct UpdateDatabaseRequest {
     /// `Some(None)`: cleared (#35).
     #[serde(default, deserialize_with = "double_option_value")]
     pub maintenance_window: Option<Option<Value>>,
+    /// `Some(None)`: removed (#37).
+    #[serde(default, deserialize_with = "double_option_value")]
+    pub traffic: Option<Option<Value>>,
 }
 
 /// An operator's planned work (#35).

@@ -925,6 +925,19 @@ pub struct RouterDatabaseReport {
     pub queue_wait: Option<LatencyReport>,
     #[serde(default)]
     pub bytes_to_client: u64,
+    /// #37: absent from older routers and when all are 0.
+    #[serde(default)]
+    pub traffic: Option<TrafficReport>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TrafficReport {
+    #[serde(default)]
+    pub rejected: u64,
+    #[serde(default)]
+    pub warned: u64,
+    #[serde(default)]
+    pub denied: u64,
 }
 
 /// `{count, p50_ms, p99_ms, p999_ms, max_ms}` (#42).

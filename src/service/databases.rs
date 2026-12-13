@@ -555,7 +555,7 @@ pub async fn update(
 ) -> AppResult<Database> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
-    if req.statement_timeout_ms.is_none() && req.maintenance_window.is_none() {
+    if req.statement_timeout_ms.is_none() && req.maintenance_window.is_none() && req.traffic.is_none() {
         return Ok(present(&row));
     }
     let ms = match req.statement_timeout_ms {
@@ -571,6 +571,12 @@ pub async fn update(
             let w = window::Window::parse(&v).ok_or_else(|| AppError::field("maintenance_window", "invalid"))?;
             Some(Some(serde_json::to_value(w).map_err(AppError::internal)?))
         }
+        Some(None) => Some(None),
+        None => None,
+    };
+    // Traffic control (#37): `deny` entries stored as hashes.
+    let traffic = match req.traffic {
+        Some(Some(v)) => Some(Some(crate::db::traffic::validate(&v)?)),
         Some(None) => Some(None),
         None => None,
     };
@@ -609,7 +615,16 @@ pub async fn update(
         let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
         window::rescheduled(&mut tx, &row).await?;
     }
-    Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
+    let mut routes_changed = false;
+    if let Some(t) = traffic
+        && t != row.traffic
+    {
+        repo::databases::set_traffic(&mut *tx, row.id, t.as_ref()).await?;
+        audit_db(&mut tx, &audit, &row, "database.updated", json!({ "traffic": { "from": row.traffic, "to": t } }))
+            .await?;
+        routes_changed = true;
+    }
+    Effects { bumped, routes_changed, ..Effects::default() }.commit(state, tx).await?;
     reload(state, row.id).await
 }
 
