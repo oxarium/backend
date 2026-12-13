@@ -165,3 +165,7 @@ CREATE TABLE billing_volume_daily (
     PRIMARY KEY (workspace_id, environment_id, day, currency, mode)
 );
 CREATE INDEX billing_volume_daily_day_idx ON billing_volume_daily (day);
+
+-- A payment's webhook deliveries are found by its reference, the subject
+-- of its events (payment detail in the dashboard).
+CREATE INDEX webhook_events_subject_idx ON webhook_events (project_id, subject) WHERE subject IS NOT NULL;
