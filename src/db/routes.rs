@@ -559,6 +559,9 @@ pub async fn record_report(
                 p95: pick(|w| w.p95_ms),
                 max: pick(|w| w.max_ms),
                 errors: small(d.errors),
+                transactions: d.transactions.as_ref().and_then(|t| t.stored()),
+                queue_wait: d.queue_wait.as_ref().and_then(|t| t.stored()),
+                bytes_to_client: i64::try_from(d.bytes_to_client).unwrap_or(i64::MAX),
             }
         })
         .collect();

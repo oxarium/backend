@@ -918,6 +918,42 @@ pub struct RouterDatabaseReport {
     pub wakes: Option<WakeReport>,
     #[serde(default)]
     pub errors: u64,
+    /// Iteration 7 (#42): absent from older routers.
+    #[serde(default)]
+    pub transactions: Option<LatencyReport>,
+    #[serde(default)]
+    pub queue_wait: Option<LatencyReport>,
+    #[serde(default)]
+    pub bytes_to_client: u64,
+}
+
+/// `{count, p50_ms, p99_ms, p999_ms, max_ms}` (#42).
+#[derive(Debug, Default, Deserialize)]
+pub struct LatencyReport {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub p50_ms: f64,
+    #[serde(default)]
+    pub p99_ms: f64,
+    #[serde(default)]
+    pub p999_ms: f64,
+    #[serde(default)]
+    pub max_ms: f64,
+}
+
+impl LatencyReport {
+    /// What is stored: finite, from 0 to a day, three decimals; `None`
+    /// without samples.
+    pub fn stored(&self) -> Option<serde_json::Value> {
+        let ms = |v: f64| if v.is_finite() { (v.clamp(0.0, 86_400_000.0) * 1000.0).round() / 1000.0 } else { 0.0 };
+        (self.count > 0).then(|| {
+            serde_json::json!({
+                "count": self.count.min(i64::MAX as u64), "p50_ms": ms(self.p50_ms), "p99_ms": ms(self.p99_ms),
+                "p999_ms": ms(self.p999_ms), "max_ms": ms(self.max_ms),
+            })
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

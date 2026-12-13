@@ -547,6 +547,28 @@ async fn create_to_ready_with_managed_variables_and_real_scram() {
                         "wakes": { "count": 1, "p50_ms": 300, "p95_ms": 400, "max_ms": 450 }, "errors": 0 }],
     });
     c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    // #42 additions are kept (sanitized); an older report leaves them empty.
+    let report = json!({
+        "router_version": "0.5.0",
+        "databases": [{ "ref": db_ref, "clients": 3, "server_connections": 1, "waiting": 0, "errors": 0,
+                        "wakes": { "count": 0, "p50_ms": 0, "p95_ms": 0, "max_ms": 0 },
+                        "transactions": { "count": 40, "p50_ms": 0.412, "p99_ms": 3.25, "p999_ms": 9.5, "max_ms": 1e300 },
+                        "queue_wait": { "count": 0, "p50_ms": 0, "p99_ms": 0, "p999_ms": 0, "max_ms": 0 },
+                        "bytes_to_client": 123_456 }],
+    });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    let (txns, queue, bytes): (Option<Value>, Option<Value>, i64) = sqlx::query_as(
+        "SELECT transactions, queue_wait, bytes_to_client FROM database_router_stats WHERE database_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let txns = txns.unwrap();
+    assert_eq!((txns["count"].as_i64(), txns["p99_ms"].as_f64()), (Some(40), Some(3.25)));
+    assert_eq!(txns["max_ms"].as_f64(), Some(86_400_000.0), "clamped");
+    assert!(queue.is_none(), "no samples, nothing stored");
+    assert_eq!(bytes, 123_456);
     let admin = c.admin_db(id).await;
     assert_eq!(admin["node_id"], node_id.to_string());
     assert_eq!(admin["project_name"], "shop");

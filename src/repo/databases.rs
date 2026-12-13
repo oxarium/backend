@@ -1010,6 +1010,10 @@ pub struct RouterStat<'a> {
     pub p95: Option<i32>,
     pub max: Option<i32>,
     pub errors: i32,
+    /// #42: `{count, p50_ms, p99_ms, p999_ms, max_ms}`.
+    pub transactions: Option<Value>,
+    pub queue_wait: Option<Value>,
+    pub bytes_to_client: i64,
 }
 
 pub async fn record_router_report(
@@ -1039,15 +1043,20 @@ pub async fn record_router_report(
     sqlx::query(
         "INSERT INTO database_router_stats (database_id, router_instance_id, reported_at, clients, \
                                             server_connections, waiting, wakes, wake_p50_ms, wake_p95_ms, \
-                                            wake_max_ms, errors) \
-         SELECT d.id, $1, now(), r.clients, r.server_connections, r.waiting, r.wakes, r.p50, r.p95, r.max, r.errors \
+                                            wake_max_ms, errors, transactions, queue_wait, bytes_to_client) \
+         SELECT d.id, $1, now(), r.clients, r.server_connections, r.waiting, r.wakes, r.p50, r.p95, r.max, r.errors, \
+                r.transactions, r.queue_wait, r.bytes_to_client \
          FROM UNNEST($2::text[], $3::int[], $4::int[], $5::int[], $6::int[], $7::int[], $8::int[], $9::int[], \
-                     $10::int[]) AS r(ref, clients, server_connections, waiting, wakes, p50, p95, max, errors) \
+                     $10::int[], $11::jsonb[], $12::jsonb[], $13::bigint[]) \
+              AS r(ref, clients, server_connections, waiting, wakes, p50, p95, max, errors, transactions, queue_wait, \
+                   bytes_to_client) \
          JOIN databases d ON d.ref = r.ref \
          ON CONFLICT (database_id, router_instance_id) DO UPDATE SET reported_at = now(), \
            clients = EXCLUDED.clients, server_connections = EXCLUDED.server_connections, \
            waiting = EXCLUDED.waiting, wakes = EXCLUDED.wakes, wake_p50_ms = EXCLUDED.wake_p50_ms, \
-           wake_p95_ms = EXCLUDED.wake_p95_ms, wake_max_ms = EXCLUDED.wake_max_ms, errors = EXCLUDED.errors",
+           wake_p95_ms = EXCLUDED.wake_p95_ms, wake_max_ms = EXCLUDED.wake_max_ms, errors = EXCLUDED.errors, \
+           transactions = EXCLUDED.transactions, queue_wait = EXCLUDED.queue_wait, \
+           bytes_to_client = EXCLUDED.bytes_to_client",
     )
     .bind(instance_id)
     .bind(&refs)
@@ -1059,6 +1068,9 @@ pub async fn record_router_report(
     .bind(opt(|s| s.p95))
     .bind(opt(|s| s.max))
     .bind(col(|s| s.errors))
+    .bind(stats.iter().map(|s| s.transactions.clone()).collect::<Vec<Option<Value>>>())
+    .bind(stats.iter().map(|s| s.queue_wait.clone()).collect::<Vec<Option<Value>>>())
+    .bind(stats.iter().map(|s| s.bytes_to_client).collect::<Vec<i64>>())
     .execute(conn)
     .await
     .map(|_| ())
