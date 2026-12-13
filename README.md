@@ -915,9 +915,8 @@ set and a `builder` node is ready (or `BUILD_ON_SYSTEM_NODE=true`); otherwise a 
 ## Unified Auth (iteration 5, slice 1: control plane)
 
 Implements part of `../contract-it5/auth.md`: end-user sign-in settings, signing keys and
-the Workspace DB schemas. **The sign-in flows themselves (`/authorize`, `/token`, pages,
-mail, limits) are not built yet**; they need the runtime to reach a Workspace DB as
-`platform`, which the DB router does not allow yet (below).
+the Workspace DB schemas. The sign-in flows are in "Sign-in flows" below; they reach the
+Workspace DB as `platform`, which needs DB routers that report version 0.4.0 or later.
 
 - `auth` is in `Meta.features` when `AUTH_DOMAIN` is set and databases and compute are
   available; otherwise every auth endpoint answers `409 auth_not_ready`.
@@ -1071,12 +1070,73 @@ signing_key_rotated|disabled` (URLs without their query).
 - **CLI / dashboard**: the three endpoints above (`oxa auth`), `auth:read` / `auth:write`
   token scopes.
 
+### Sign-in flows (iteration 5, slice 2: `src/enduser/`)
+
+On the sign-in host (`<slug>.<AUTH_DOMAIN>`, the auth runtime listener), against the
+Workspace DB as `platform` (`src/wsdb.rs`, ≤ 4 connections per workspace):
+
+- `GET /.well-known/openid-configuration` lists exactly the endpoints below (cacheable
+  10 min). `/token`, `/userinfo`, `/revoke`, discovery and the JWKS answer
+  `Access-Control-Allow-Origin: *` (they never read a cookie).
+- `GET /authorize`: authorization code + PKCE (`S256` only, a 43-character challenge),
+  `scope` must contain `openid`, `state`/`nonce` passed through, `prompt=none|login|consent`,
+  `max_age`, `login_hint`, `ui_locales`. The client and its `redirect_uri` are checked
+  first, by **exact** match against the registered and automatic URIs; until both are known
+  every error is a page, never a redirect. After that errors go back as `error=…&state=…&iss=…`.
+  A repeated parameter is refused. Without an SSO cookie no Workspace DB is touched.
+- Pages (`/signin`, `/signin/*`, `/consent`, `/logout`): server-rendered HTML, one stylesheet
+  (`/assets/signin.css`, `/assets/accent/<rrggbb>.css` with a contrast-checked text colour),
+  no script, English / Bahasa Indonesia, branded for the project, CSP of auth.md with
+  `frame-ancestors 'none'`. Every form post carries a CSRF token = MAC of the browser's
+  pre-session cookie (`__Host-oxa_pre`). The authorization request travels as a MAC'd
+  "flow" parameter (1 h), so nothing is stored before sign-in.
+- Methods: password (`/signin/password`; Argon2id behind the semaphore; unknown users cost the
+  same hashing work and get the same message), email code + magic link (`/signin/email`,
+  `/signin/code`, `/signin/link`: the link asks before it is used, works only in the browser
+  that asked, 6 digits stored as an HMAC, 10 min, 5 attempts), sign-up (a code first, then
+  `/signin/password/set`) and reset (a code, then a new password; ends every other session).
+  Passwords: 10–128 characters, not in a short built-in list of common ones, not containing
+  the email's local part.
+- Sessions: `__Host-oxa_sso` (`Secure; HttpOnly; SameSite=Lax; Path=/`), a 256-bit token whose
+  SHA-256 is the key of `auth_private.sessions`; 30 days sliding; a new token on every
+  sign-in. Consent (`auth.consents`) is asked once per project; the first one writes
+  `user.created` to `auth_private.outbox` in the same statement.
+- `GET /logout`: with a valid `id_token_hint` the session ends at once; otherwise a
+  confirmation form (a bare link signs no one out). `post_logout_redirect_uri` must be a
+  registered logout URI of the client (exact match).
+- `POST /token`: `client_secret_basic`, `client_secret_post` (the environment's `oxs_…` key)
+  or public clients. `authorization_code`: single use (a reused code revokes what it issued),
+  60 s, bound to client, redirect URI and challenge (constant-time). `refresh_token`
+  (`offline_access`): 256-bit, stored hashed, 30 days sliding, rotated on every use; the old
+  token used again within 30 s gets the same answer (sealed in
+  `refresh_tokens.reply_sealed`), after that the family and the SSO session are revoked.
+  ID and access tokens are ES256 JWTs of the workspace key (10 min; access token `sid`,
+  `scope`, `env`, `attrs` with the `attributes` scope). Failures answer no sooner than 250 ms.
+- `GET|POST /userinfo` (access token, checks the session), `POST /revoke` (RFC 7009, the
+  token's family).
+- Limits: page loads and posts 60/min per address, `/token` 600/min per client and 30
+  failures/min per address, sign-ups 10/h per address, 200 requests/s per workspace (in
+  memory); password failures 5 per user and 20 per address in 15 min (`auth_private.attempts`,
+  shared by replicas); code emails 1 per address per 60 s and 5 per hour (`auth_private.codes`);
+  mail on the instance's sender 100/min and 2 000/day per workspace. IPv6 counts per /64.
+- Mailer (`src/mailer/`): a minimal SMTP client (STARTTLS or implicit TLS, `AUTH PLAIN`
+  only over TLS), a bounded queue (1 000, codes ahead of notices), 4 sends at a time, two
+  retries. `MAIL_CAPTURE=on` keeps messages in memory instead (tests, development).
+- Outbox relay (`src/enduser/relay.rs`): right after a change, and a task per replica that
+  sweeps every workspace with sign-in enabled whose Workspace DB is awake (4 at a time,
+  exponential backoff per database, stops with the listeners); every tenth sweep deletes
+  expired codes, sessions and failure rows.
+- Workspace DB migration `auth_0003_sign_in` (additive): `refresh_tokens.reply_key_id`,
+  `reply_sealed`, and `GRANT pg_use_reserved_connections TO platform` (also in
+  `auth_0001_platform_role` for new databases; skipped with a NOTICE where the migration role
+  lacks superuser or ADMIN OPTION on it, or before Postgres 16). It only matters where the
+  node sets `reserved_connections` > 0.
+
 ### Not built yet (rest of iteration 5)
 
-Discovery, `/authorize`, `/token`, `/userinfo`, `/revoke`, `/logout`, sessions, consent,
-hosted pages, the mailer, sign-in limits (the runtime needs the router change above); the
-users/attributes API, the server API, Google sign-in, custom sign-in domains,
-user counters (`users` are zero until the runtime counts them).
+`/account`, the users/attributes API, the server API (`/v1/me`, `/v1/users`), Google sign-in,
+custom sign-in domains, the "new device" and "password changed" emails, the bundled list of
+10 000 common passwords, user counters (`users` are zero until the runtime counts them).
 
 ## Analytics (iteration 7, slice 1: web analytics)
 
