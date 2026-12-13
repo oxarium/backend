@@ -67,6 +67,13 @@ async fn count_now(app: &TestApp, environment: Uuid, events: &[Value]) {
     app.state.analytics.forget_project(project_of(app, environment).await);
 }
 
+/// The same with other caps than the defaults.
+async fn count_with(app: &TestApp, caps: &Caps, environment: Uuid, events: &[Value]) {
+    let chunk = chunk(app, environment, events).await;
+    let applied = count::apply(&app.db, caps, &[chunk]).await.unwrap();
+    app.state.analytics.forget_answers(&applied.projects);
+}
+
 async fn project_of(app: &TestApp, environment: Uuid) -> Uuid {
     sqlx::query_scalar("SELECT project_id FROM environments WHERE id = $1")
         .bind(environment)
@@ -314,9 +321,9 @@ async fn caps_keep_every_table_bounded() {
     // Keys over the cap of a dimension count as `(other)`, in one batch
     // and across batches.
     let first: Vec<Value> = (0..5).map(|i| json!({ "path": format!("/p{i}"), "visitor": visitor(100 + i) })).collect();
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &first).await]).await.unwrap();
+    count_with(&app, &caps, prod, &first).await;
     let second = [json!({ "path": "/p9", "visitor": visitor(100) }), json!({ "path": "/p0", "visitor": visitor(200) })];
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &second).await]).await.unwrap();
+    count_with(&app, &caps, prod, &second).await;
     let n = numbers(&app, &owner.auth, project, "").await;
     let pages = n["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 4, "three keys and (other): {n}");
@@ -326,10 +333,8 @@ async fn caps_keep_every_table_bounded() {
 
     // Event names over the project's cap are dropped and counted as dropped.
     let events: Vec<Value> = ["a", "b", "c", "a"].iter().map(|name| json!({ "name": name })).collect();
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &events).await]).await.unwrap();
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &[json!({ "name": "d" }), json!({ "name": "b" })]).await])
-        .await
-        .unwrap();
+    count_with(&app, &caps, prod, &events).await;
+    count_with(&app, &caps, prod, &[json!({ "name": "d" }), json!({ "name": "b" })]).await;
     let n = numbers(&app, &owner.auth, project, "").await;
     assert_eq!(n["events"], json!([{ "key": "a", "visitors": 0, "pageviews": 2 }, { "key": "b", "visitors": 0, "pageviews": 2 }]));
     let dropped: i64 = sqlx::query_scalar("SELECT sum(dropped)::bigint FROM analytics_days").fetch_one(&app.owner_db).await.unwrap();
@@ -338,13 +343,13 @@ async fn caps_keep_every_table_bounded() {
     // Past the exact cap one visitor in 16 is tracked and counts 16 times;
     // at the maximum nothing new is tracked. Page views stay exact.
     let crowd: Vec<Value> = (1000..1040).map(|i| json!({ "path": "/p0", "visitor": visitor(i) })).collect();
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &crowd).await]).await.unwrap();
+    count_with(&app, &caps, prod, &crowd).await;
     let rows: i32 = sqlx::query_scalar("SELECT seen_rows FROM analytics_days").fetch_one(&app.owner_db).await.unwrap();
     assert!(rows >= caps.seen_exact, "{rows}");
     let before = numbers(&app, &owner.auth, project, "").await;
     assert_eq!(before["estimated"], false);
     let sampled: Vec<Value> = (2000..2064).map(|i| json!({ "path": "/p0", "visitor": visitor(i) })).collect();
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &sampled).await]).await.unwrap();
+    count_with(&app, &caps, prod, &sampled).await;
     let after = numbers(&app, &owner.auth, project, "").await;
     assert_eq!(after["estimated"], true);
     // 2000..2064 holds four multiples of 16.
@@ -356,7 +361,7 @@ async fn caps_keep_every_table_bounded() {
 
     sqlx::query("UPDATE analytics_days SET seen_rows = $1").bind(caps.seen_max).execute(&app.owner_db).await.unwrap();
     let closed: Vec<Value> = (3000..3032).map(|i| json!({ "path": "/p0", "visitor": visitor(i) })).collect();
-    count::apply(&app.db, &caps, &[chunk(&app, prod, &closed).await]).await.unwrap();
+    count_with(&app, &caps, prod, &closed).await;
     let last = numbers(&app, &owner.auth, project, "").await;
     assert_eq!(last["totals"]["visitors"], after["totals"]["visitors"]);
     assert_eq!(last["totals"]["pageviews"].as_i64().unwrap() - after["totals"]["pageviews"].as_i64().unwrap(), 32);
@@ -387,6 +392,17 @@ async fn retention_deletes_what_is_old() {
     let n = numbers(&app, &owner.auth, project, "?range=24h").await;
     assert_eq!(n["previous"]["pageviews"], 7, "{n}");
     assert_eq!(n["totals"]["pageviews"], 1);
+    // An answer is reused until the project counts again (or 15 seconds).
+    sqlx::query("UPDATE analytics_hourly SET pageviews = pageviews + 100 WHERE environment_id = $1")
+        .bind(prod)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let cached = numbers(&app, &owner.auth, project, "?range=24h").await;
+    assert_eq!(cached["totals"]["pageviews"], 1, "served from the cache");
+    count_now(&app, prod, &[json!({ "path": "/", "visitor": visitor(1) })]).await;
+    let fresh = numbers(&app, &owner.auth, project, "?range=24h").await;
+    assert_eq!(fresh["totals"]["pageviews"], 102, "{fresh}");
     // The maintenance pass runs it (first pass, then every tenth).
     analytics::maintenance(&app.state).await;
 }
@@ -467,7 +483,8 @@ async fn router_report_snapshot_and_back_pressure() {
 
     let report = |n: u64| {
         json!([
-            { "id": shop_web, "requests": 3, "status_2xx": 3,
+            { "id": shop_web, "requests": 3, "status_2xx": 3, "latency_p50_ms": 4, "latency_p95_ms": 30,
+              "latency_p999_ms": 180 + n, "latency_max_ms": 420 + n, "bytes_to_client": 5000,
               "analytics": [
                 { "path": "/", "referrer": "google", "visitor": visitor(n) },
                 { "path": "/caf\u{e9} \"quoted\"", "visitor": visitor(n) },
@@ -506,6 +523,24 @@ async fn router_report_snapshot_and_back_pressure() {
     router.report(report(2)).await.assert(204, "");
     app.state.analytics.flushed().await;
     assert_eq!(requests().await, 9);
+    // The tail of the latency and the bytes sent to clients (PlanetScale
+    // notes, action 42): the last report's percentiles, the sum of bytes.
+    let tail: (Option<i32>, Option<i32>, i64) = sqlx::query_as(
+        "SELECT latency_p999_ms, latency_max_ms, bytes_to_client FROM http_service_stats WHERE runtime_id = $1",
+    )
+    .bind(shop_web)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(tail, (Some(182), Some(422), 10_000));
+    // A router that does not send them yet leaves them unset.
+    let old: (Option<i32>, i64) =
+        sqlx::query_as("SELECT latency_max_ms, bytes_to_client FROM http_service_stats WHERE runtime_id = $1")
+            .bind(blog_web)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(old, (None, 0));
 
     let n = numbers(&app, &owner.auth, shop, "").await;
     assert_eq!(n["receiving"], true);
@@ -614,4 +649,162 @@ async fn server_side_events() {
         .unwrap();
     let answer = oxarium_backend::enduser::runtime::router(app.state.clone()).oneshot(request).await.unwrap();
     assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+}
+
+/// A measurement, not a test:
+/// `cargo test --test analytics measure -- --ignored --nocapture`.
+/// Ingest: 100 000 events of 20 000 visitors over 500 paths (more than the
+/// cap), packed from report bodies and counted in batches of 5 000.
+/// Queries: every range against an environment whose rollups are full
+/// (300 keys in each listed dimension, 90 days and 48 hours).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measurement; run by hand"]
+async fn measure_ingest_and_queries() {
+    use std::time::Instant;
+    let (app, owner) = spawn().await;
+    let (project, prod) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    enable(&app, &owner.auth, project).await;
+    let target = analytics::target_of_environment(&app.state, prod).await.unwrap().unwrap();
+
+    // ---- ingest
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    let bodies: Vec<String> = (0..20)
+        .map(|_| {
+            let events: Vec<Value> = (0..5000)
+                .map(|_| {
+                    let v = visitor(next(20_000));
+                    match next(10) {
+                        0 => json!({ "name": format!("event_{}", next(20)), "visitor": v }),
+                        1 => json!({ "path": format!("/p/{}", next(500)), "visitor": v,
+                                     "referrer": format!("ref{}.example", next(40)),
+                                     "utm_source": "newsletter", "utm_campaign": format!("c{}", next(10)) }),
+                        _ => json!({ "path": format!("/p/{}", next(500)), "visitor": v }),
+                    }
+                })
+                .collect();
+            Value::Array(events).to_string()
+        })
+        .collect();
+    let bytes: usize = bodies.iter().map(String::len).sum();
+    let now = OffsetDateTime::now_utc();
+    let started = Instant::now();
+    let chunks: Vec<Chunk> = bodies
+        .iter()
+        .map(|body| {
+            let events: Vec<WireEvent<'_>> = serde_json::from_str(body).unwrap();
+            let mut chunk = Chunk::with_capacity(events.len());
+            let index = chunk.add_target(target.clone());
+            for event in &events {
+                chunk.push(index, event, now);
+            }
+            chunk
+        })
+        .collect();
+    let packed = started.elapsed();
+    let events: usize = chunks.iter().map(Chunk::len).sum();
+    let mut batches = Vec::new();
+    let started = Instant::now();
+    for chunk in &chunks {
+        let one = Instant::now();
+        count::apply(&app.db, &app.state.analytics.caps, std::slice::from_ref(chunk)).await.unwrap();
+        batches.push(one.elapsed());
+    }
+    let counted = started.elapsed();
+    batches.sort();
+    let rows: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM analytics_seen), (SELECT count(*) FROM analytics_daily), \
+                (SELECT count(*) FROM analytics_hourly)",
+    )
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    println!(
+        "ingest: {events} events ({} KiB of JSON); parse+pack {:.0} ms ({:.0} events/s); count {:.1} s \
+         ({:.0} events/s); batch of 5 000: median {:.0} ms, max {:.0} ms; rows: seen {}, daily {}, hourly {}",
+        bytes / 1024,
+        packed.as_secs_f64() * 1e3,
+        events as f64 / packed.as_secs_f64(),
+        counted.as_secs_f64(),
+        events as f64 / counted.as_secs_f64(),
+        batches[batches.len() / 2].as_secs_f64() * 1e3,
+        batches[batches.len() - 1].as_secs_f64() * 1e3,
+        rows.0,
+        rows.1,
+        rows.2,
+    );
+
+    // ---- queries on full rollups
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO analytics_daily (environment_id, day, dimension, key, pageviews, visits, visitors) \
+           SELECT '{prod}', current_date - d, dim, 'key-' || k, 50 + (k * 7 + d) % 400, 20 + k % 30, 10 + (k * 3 + d) % 90 \
+           FROM generate_series(1, 180) d, unnest(ARRAY[1, 2, 4, 5]) dim, generate_series(1, 300) k; \
+         INSERT INTO analytics_daily (environment_id, day, dimension, key, pageviews, visits, visitors) \
+           SELECT '{prod}', current_date - d, 0, '', 90000, 20000, 15000 FROM generate_series(1, 180) d; \
+         INSERT INTO analytics_hourly (environment_id, hour, dimension, key, pageviews, visits, visitors) \
+           SELECT '{prod}', date_trunc('hour', now()) - make_interval(hours => h), dim, 'key-' || k, 40, 9, 7 \
+           FROM generate_series(1, 47) h, unnest(ARRAY[1, 2, 4, 5]) dim, generate_series(1, 300) k; \
+         ANALYZE analytics_daily; ANALYZE analytics_hourly;"
+    )))
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    let rows: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM analytics_daily), (SELECT count(*) FROM analytics_hourly)")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    println!("queries: daily rows {}, hourly rows {}", rows.0, rows.1);
+    let percentile = |sorted: &[Duration], p: f64| sorted[((sorted.len() as f64 * p) as usize).min(sorted.len() - 1)];
+    for range in ["24h", "7d", "30d", "90d"] {
+        let path = format!("/v1/projects/{project}/analytics?range={range}");
+        let mut times = Vec::new();
+        for _ in 0..200 {
+            // Every request computes its answer (nothing from the cache).
+            app.state.analytics.forget_answers(&[project]);
+            let one = Instant::now();
+            let r = app.get(&path, &owner.auth).await;
+            times.push(one.elapsed());
+            assert_eq!(r.status, StatusCode::OK);
+        }
+        times.sort();
+        println!(
+            "GET analytics {range}: 200 sequential, not cached: p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+            percentile(&times, 0.50).as_secs_f64() * 1e3,
+            percentile(&times, 0.99).as_secs_f64() * 1e3,
+            times[times.len() - 1].as_secs_f64() * 1e3,
+        );
+    }
+    // Eight clients at once on the widest range, as a dashboard asks: the
+    // answer is computed once and reused.
+    app.state.analytics.forget_answers(&[project]);
+    let path = format!("/v1/projects/{project}/analytics?range=90d");
+    let started = Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let (app, auth, path) = (app.clone(), owner.auth.clone(), path.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut times = Vec::new();
+            for _ in 0..50 {
+                let one = Instant::now();
+                assert_eq!(app.get(&path, &auth).await.status, StatusCode::OK);
+                times.push(one.elapsed());
+            }
+            times
+        }));
+    }
+    let mut times = Vec::new();
+    for task in tasks {
+        times.extend(task.await.unwrap());
+    }
+    times.sort();
+    println!(
+        "GET analytics 90d: 8 clients x 50: {:.0} requests/s, p50 {:.1} ms, p99 {:.1} ms",
+        400.0 / started.elapsed().as_secs_f64(),
+        percentile(&times, 0.50).as_secs_f64() * 1e3,
+        percentile(&times, 0.99).as_secs_f64() * 1e3,
+    );
 }
