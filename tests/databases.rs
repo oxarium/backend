@@ -1161,7 +1161,11 @@ async fn restore_into_a_new_database_leaves_the_source_alone() {
         new["spec"]["init"],
         json!({ "mode": "restore", "from_prefix": format!("databases/{id}/"), "target": { "backup": "base_A" } })
     );
-    assert_eq!(new["spec"]["backup"]["storage"]["prefix"], format!("databases/{fork_id}/"), "it backs up under its own");
+    assert_eq!(
+        new["spec"]["backup"]["storage"]["prefix"],
+        format!("databases/{fork_id}/"),
+        "it backs up under its own"
+    );
     assert_eq!(new["spec"]["backup"]["encryption_key"], source["spec"]["backup"]["encryption_key"]);
     c.report_one(&c.db_node, uuid_at(new, "/id"), "running").await;
     c.pass().await;
