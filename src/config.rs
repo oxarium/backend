@@ -1032,6 +1032,9 @@ pub struct AuthConfig {
     /// The instance's sender; `None`: only workspaces with their own sender send mail.
     pub mail: Option<SmtpSettings>,
     pub mail_from: Option<String>,
+    /// `MAIL_CAPTURE=on` (development, tests): messages are recorded in
+    /// memory instead of sent.
+    pub mail_capture: bool,
     /// Where the HTTP routers reach the auth runtime (the platform service's
     /// upstreams): `AUTH_UPSTREAMS`, else the listener's address, with
     /// `127.0.0.1` for an unspecified one (routers on the same host).
@@ -1135,7 +1138,15 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
     if tls_cert_file.is_some() && domain.is_none() {
         errors.push("AUTH_TLS_CERT_FILE needs AUTH_DOMAIN".into());
     }
-    AuthConfig { domain, bind_addr, mail, mail_from, upstreams, tls_cert_file, tls_key_file }
+    let mail_capture = match get("MAIL_CAPTURE").as_deref() {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(_) => {
+            errors.push("MAIL_CAPTURE must be on or off".into());
+            false
+        }
+    };
+    AuthConfig { domain, bind_addr, mail, mail_from, mail_capture, upstreams, tls_cert_file, tls_key_file }
 }
 
 fn agent_url_host(url: &str) -> Option<String> {

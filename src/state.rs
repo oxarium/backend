@@ -94,6 +94,8 @@ pub struct AppInner {
     pub wsdb: crate::wsdb::WsDb,
     /// The analytics ingest queue and its caches.
     pub analytics: crate::analytics::Analytics,
+    /// Outgoing mail (sign-in codes, notices).
+    pub mailer: crate::mailer::Mailer,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -124,6 +126,7 @@ impl AppState {
         let fleet = Fleet::init(&config, &db, &keyring).await?;
         let databases = crate::db::Databases::init(&db, &keyring, &fleet.ca, fleet.provider.clone()).await?;
         let config_limits = (config.max_in_flight, config.fleet.max_in_flight);
+        let config_mail_capture = config.auth.mail_capture;
         let wsdb = crate::wsdb::WsDb::new(config.billing.workspace_db_pool, config.billing.workspace_db_connections);
         Ok(Self(Arc::new(AppInner {
             db,
@@ -146,6 +149,7 @@ impl AppState {
             billing: crate::billing::Billing::default(),
             wsdb,
             analytics: crate::analytics::Analytics::default(),
+            mailer: crate::mailer::Mailer::new(config_mail_capture),
         })))
     }
 }

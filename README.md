@@ -128,6 +128,7 @@ All variables are read once and validated at startup; every problem is reported 
 | `AUTH_TLS_CERT_FILE` / `AUTH_TLS_KEY_FILE` | empty | the operator's PEM certificate and key for `*.<AUTH_DOMAIN>` (set together); stored sealed like the `APPS_TLS_*` one and served for the sign-in hosts |
 | `MAIL_SMTP_URL` | empty | the instance's sender for sign-in emails: `smtp://[user:pass@]host[:587]` (STARTTLS required), `smtps://…[:465]` (implicit TLS), `smtp://host:port?tls=none` (a local catcher only) |
 | `MAIL_FROM` | empty | sender address of `MAIL_SMTP_URL` (`Name <address>`); required with it |
+| `MAIL_CAPTURE` | `off` | `on` (development, tests): messages are kept in memory instead of sent |
 
 `.env.example` documents the same set. `oxarium-backend healthcheck` probes `GET /healthz` on
 `BIND_ADDR` (used by the image's `HEALTHCHECK`, since the image has no shell).
