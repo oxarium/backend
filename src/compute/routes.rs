@@ -662,6 +662,12 @@ pub struct ServiceStats<'a> {
     pub bytes_out: u64,
     pub latency_p50_ms: Option<u64>,
     pub latency_p95_ms: Option<u64>,
+    /// The tail (routers from 0.5; older ones leave these out).
+    pub latency_p999_ms: Option<u64>,
+    pub latency_max_ms: Option<u64>,
+    /// Response bytes written to clients, headers included.
+    #[serde(default)]
+    pub bytes_to_client: u64,
     pub wakes: Option<WakeStats>,
     #[serde(default)]
     pub held: u64,
@@ -752,6 +758,9 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport<'_>) -> Ap
                 bytes_out: big(s.bytes_out),
                 latency_p50_ms: s.latency_p50_ms.filter(|_| s.requests > 0).map(small),
                 latency_p95_ms: s.latency_p95_ms.filter(|_| s.requests > 0).map(small),
+                latency_p999_ms: s.latency_p999_ms.filter(|_| s.requests > 0).map(small),
+                latency_max_ms: s.latency_max_ms.filter(|_| s.requests > 0).map(small),
+                bytes_to_client: big(s.bytes_to_client),
                 wakes: wakes.map_or(0, |w| big(w.count)),
                 wake_p50_ms: wakes.map(|w| small(w.p50_ms)),
                 wake_p95_ms: wakes.map(|w| small(w.p95_ms)),

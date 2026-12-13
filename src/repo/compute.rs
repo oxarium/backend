@@ -1580,6 +1580,9 @@ pub struct HttpStat {
     pub bytes_out: i64,
     pub latency_p50_ms: Option<i32>,
     pub latency_p95_ms: Option<i32>,
+    pub latency_p999_ms: Option<i32>,
+    pub latency_max_ms: Option<i32>,
+    pub bytes_to_client: i64,
     pub wakes: i64,
     pub wake_p50_ms: Option<i32>,
     pub wake_p95_ms: Option<i32>,
@@ -1598,13 +1601,15 @@ pub async fn record_http_report(db: impl PgExecutor<'_>, stats: &[HttpStat]) -> 
     sqlx::query(
         "INSERT INTO http_service_stats AS st (runtime_id, requests, status_2xx, status_3xx, status_4xx, status_5xx, \
                                                bytes_in, bytes_out, latency_p50_ms, latency_p95_ms, wakes, \
-                                               wake_p50_ms, wake_p95_ms, wake_max_ms, held, shed, last_request_at) \
+                                               wake_p50_ms, wake_p95_ms, wake_max_ms, held, shed, last_request_at, \
+                                               latency_p999_ms, latency_max_ms, bytes_to_client) \
          SELECT t.id, t.requests, t.s2, t.s3, t.s4, t.s5, t.bytes_in, t.bytes_out, t.p50, t.p95, t.wakes, t.w50, \
-                t.w95, t.wmax, t.held, t.shed, CASE WHEN t.requests > 0 THEN now() END \
+                t.w95, t.wmax, t.held, t.shed, CASE WHEN t.requests > 0 THEN now() END, t.p999, t.pmax, t.to_client \
          FROM UNNEST($1::uuid[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], \
                      $8::bigint[], $9::int[], $10::int[], $11::bigint[], $12::int[], $13::int[], $14::int[], \
-                     $15::bigint[], $16::bigint[]) \
-              AS t(id, requests, s2, s3, s4, s5, bytes_in, bytes_out, p50, p95, wakes, w50, w95, wmax, held, shed) \
+                     $15::bigint[], $16::bigint[], $17::int[], $18::int[], $19::bigint[]) \
+              AS t(id, requests, s2, s3, s4, s5, bytes_in, bytes_out, p50, p95, wakes, w50, w95, wmax, held, shed, \
+                   p999, pmax, to_client) \
          JOIN service_runtimes r ON r.id = t.id \
          ON CONFLICT (runtime_id) DO UPDATE SET \
            requests = st.requests + EXCLUDED.requests, status_2xx = st.status_2xx + EXCLUDED.status_2xx, \
@@ -1613,6 +1618,9 @@ pub async fn record_http_report(db: impl PgExecutor<'_>, stats: &[HttpStat]) -> 
            bytes_out = st.bytes_out + EXCLUDED.bytes_out, \
            latency_p50_ms = COALESCE(EXCLUDED.latency_p50_ms, st.latency_p50_ms), \
            latency_p95_ms = COALESCE(EXCLUDED.latency_p95_ms, st.latency_p95_ms), \
+           latency_p999_ms = COALESCE(EXCLUDED.latency_p999_ms, st.latency_p999_ms), \
+           latency_max_ms = COALESCE(EXCLUDED.latency_max_ms, st.latency_max_ms), \
+           bytes_to_client = st.bytes_to_client + EXCLUDED.bytes_to_client, \
            wakes = st.wakes + EXCLUDED.wakes, wake_p50_ms = COALESCE(EXCLUDED.wake_p50_ms, st.wake_p50_ms), \
            wake_p95_ms = COALESCE(EXCLUDED.wake_p95_ms, st.wake_p95_ms), \
            wake_max_ms = COALESCE(EXCLUDED.wake_max_ms, st.wake_max_ms), held = st.held + EXCLUDED.held, \
@@ -1635,6 +1643,9 @@ pub async fn record_http_report(db: impl PgExecutor<'_>, stats: &[HttpStat]) -> 
     .bind(opt(|s| s.wake_max_ms))
     .bind(col(|s| s.held))
     .bind(col(|s| s.shed))
+    .bind(opt(|s| s.latency_p999_ms))
+    .bind(opt(|s| s.latency_max_ms))
+    .bind(col(|s| s.bytes_to_client))
     .execute(db)
     .await
     .map(|_| ())
