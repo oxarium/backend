@@ -13,6 +13,7 @@ pub mod ledgers;
 pub mod me;
 pub mod projects;
 pub mod system;
+pub mod users;
 pub mod webhooks;
 pub mod workspaces;
 

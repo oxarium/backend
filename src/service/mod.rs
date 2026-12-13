@@ -25,6 +25,7 @@ pub mod projects;
 pub mod registry;
 pub mod settings;
 pub mod tokens;
+pub mod users;
 pub mod variables;
 pub mod webhooks;
 pub mod workspaces;

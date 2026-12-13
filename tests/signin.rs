@@ -1160,3 +1160,135 @@ async fn runtime_api_serves_me_and_the_server_api() {
     assert_eq!(r.json()["active"], false);
     site.stack.teardown().await;
 }
+
+#[tokio::test]
+async fn admins_list_ban_revoke_export_and_erase_users() {
+    let site = Site::open().await;
+    let app = &site.stack.app;
+    let owner = &site.stack.owner.auth;
+    let ws = site.stack.owner.workspace_id;
+    site.define("plan", "enum", None, "backend", json!({ "options": ["free", "pro"] })).await;
+    site.define("score", "number", Some(site.project), "backend", json!({})).await;
+    let (_, lia) = site.signed_up("198.51.100.50:5000", "lia@example.test").await;
+    let (_, _) = site.signed_up("198.51.100.51:5000", "made@example.test").await;
+    let loner = site.stack.user("nina@example.test").await;
+    let lia_id = site.claims(lia["access_token"].as_str().unwrap()).await["sub"].as_str().unwrap().to_owned();
+
+    // Lists: the workspace's users, a project's users, search, status, cursor.
+    let r = app.get(&format!("/v1/workspaces/{ws}/users?limit=2"), owner).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["data"].as_array().unwrap().len(), 2);
+    assert_eq!(r.body["data"][0]["email"], "nina@example.test", "newest first");
+    assert_eq!(r.body["data"][0]["joined_at"], Value::Null);
+    let cursor = r.body["next_cursor"].as_str().unwrap();
+    let r = app.get(&format!("/v1/workspaces/{ws}/users?limit=2&cursor={cursor}"), owner).await;
+    assert_eq!(r.body["data"][0]["email"], "lia@example.test");
+    assert_eq!(r.body["next_cursor"], Value::Null);
+    let lia_row = &r.body["data"][0];
+    assert_eq!(lia_row["methods"], json!(["email_code", "password"]), "{lia_row}");
+    assert_eq!(lia_row["projects"], 1);
+    let r = app.get(&format!("/v1/projects/{}/users", site.project), owner).await;
+    r.assert(StatusCode::OK, "");
+    let emails: Vec<&Value> = r.body["data"].as_array().unwrap().iter().map(|u| &u["email"]).collect();
+    assert_eq!(emails, [&json!("made@example.test"), &json!("lia@example.test")], "only who consented");
+    assert!(r.body["data"][0]["joined_at"].is_string());
+    let r = app.get(&format!("/v1/workspaces/{ws}/users?search=LI"), owner).await;
+    assert_eq!(r.body["data"].as_array().unwrap().len(), 1, "{}", r.text);
+    let r = app.get(&format!("/v1/workspaces/{ws}/users?search=%25"), owner).await;
+    assert_eq!(r.body["data"], json!([]), "LIKE characters are literal");
+    app.get(&format!("/v1/workspaces/{ws}/users?status=gone"), owner).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Admin attribute write, then the detail.
+    let r = app
+        .patch(
+            &format!("/v1/workspaces/{ws}/users/{lia_id}/attributes?project_id={}", site.project),
+            owner,
+            json!({ "plan": "pro", "score": 3 }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro", "score": 3 }));
+    let r = app.patch(&format!("/v1/workspaces/{ws}/users/{lia_id}/attributes"), owner, json!({ "score": 3 })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}"), owner).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["used_projects"][0]["name"], "ReIntrview");
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro" }), "workspace scope without project_id");
+    assert_eq!(r.body["sessions"], 1);
+    let r = app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}?project_id={}", site.project), owner).await;
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro", "score": 3 }));
+    app.get(&format!("/v1/workspaces/{ws}/users/{}", uuid::Uuid::now_v7()), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Ban: sessions and refresh tokens end at once, the project is told.
+    let r = app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/ban"), owner, json!({ "reason": "spam" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["status"], &r.body["banned_reason"]), (&json!("banned"), &json!("spam")));
+    assert_eq!(site.refresh(lia["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+    assert_eq!(site.api(Method::GET, "/v1/me", lia["access_token"].as_str().unwrap(), None).await.status, StatusCode::UNAUTHORIZED);
+    let r = app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/unban"), owner, json!({})).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "active");
+    let events = site.events().await;
+    for t in ["user.banned", "user.unbanned", "user.updated"] {
+        assert!(events.iter().any(|e| e == t), "{t}: {events:?}");
+    }
+    app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/ban"), owner, json!({ "reason": "" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Permissions: developers read, tokens need auth:* and never erase.
+    let dev = app.add_member(owner, ws, "dev@example.test", "developer").await;
+    app.get(&format!("/v1/workspaces/{ws}/users"), &dev.auth).await.assert(StatusCode::OK, "");
+    app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/ban"), &dev.auth, json!({ "reason": "x" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "forbidden");
+    let (_, reader) = app.create_token(owner, ws, &["projects:read"], None).await;
+    app.get(&format!("/v1/workspaces/{ws}/users"), &reader).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let (_, writer) = app.create_token(owner, ws, &["auth:read", "auth:write"], None).await;
+    app.get(&format!("/v1/workspaces/{ws}/users"), &writer).await.assert(StatusCode::OK, "");
+    app.post(&format!("/v1/workspaces/{ws}/users/{lia_id}/ban"), &writer, json!({ "reason": "x" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "forbidden");
+    app.post_empty(&format!("/v1/workspaces/{ws}/users/{lia_id}/sessions/revoke"), &writer).await.assert(StatusCode::NO_CONTENT, "");
+    app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}/export"), &writer).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    app.delete_json(&format!("/v1/workspaces/{ws}/users/{lia_id}"), &writer, json!({ "confirm_email": "lia@example.test" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(site.sessions().await, 1, "only made's session is left");
+
+    // Export, then erase with the email typed back.
+    let r = app.get(&format!("/v1/workspaces/{ws}/users/{lia_id}/export"), owner).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["user"]["email"], "lia@example.test");
+    assert_eq!(r.body["consents"].as_array().unwrap().len(), 1);
+    assert!(!r.text.contains("argon2"), "no hash in an export");
+    app.delete_json(&format!("/v1/workspaces/{ws}/users/{lia_id}"), owner, json!({ "confirm_email": "made@example.test" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.delete_json(&format!("/v1/workspaces/{ws}/users/{lia_id}"), owner, json!({ "confirm_email": "LIA@example.test" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users WHERE email = 'lia@example.test'").await, 0);
+    let events = site.events().await;
+    assert_eq!(events.iter().filter(|e| *e == "user.deleted").count(), 1, "{events:?}");
+    let body: String = sqlx::query_scalar("SELECT body FROM webhook_events WHERE type = 'user.deleted'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(!body.contains("lia@example.test"), "the id only: {body}");
+    let audit: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, metadata::text FROM audit_events WHERE workspace_id = $1 AND action LIKE 'user.%' ORDER BY id",
+    )
+    .bind(ws)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = audit.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["user.attributes_updated", "user.banned", "user.unbanned", "user.sessions_revoked", "user.exported", "user.deleted"]
+    );
+    assert!(audit.iter().all(|(_, m)| !m.contains("@example.test")), "no email in the audit log");
+    let _ = loner;
+    site.stack.teardown().await;
+}

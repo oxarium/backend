@@ -1,0 +1,95 @@
+//! End users in the control-plane API (auth.md "Control-plane API"): lists,
+//! detail, ban and unban, sign out everywhere, erase, export, attributes.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
+use http::StatusCode;
+use serde_json::Value;
+
+use crate::error::AppResult;
+use crate::http::extract::{ApiJson, Auth};
+use crate::http::handlers::path_id;
+use crate::service::users::{self as service, BanRequest, DetailQuery, EraseRequest, ListQuery};
+use crate::state::AppState;
+
+pub async fn list_workspace(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::list_workspace(&state, &caller, path_id(&workspace_id)?, q).await?))
+}
+
+pub async fn list_project(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::list_project(&state, &caller, path_id(&project_id)?, q).await?))
+}
+
+pub async fn detail(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+    Query(q): Query<DetailQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::detail(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, q).await?))
+}
+
+pub async fn erase(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<EraseRequest>,
+) -> AppResult<impl IntoResponse> {
+    service::erase(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn ban(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<BanRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::ban(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?))
+}
+
+pub async fn unban(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::unban(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?).await?))
+}
+
+pub async fn revoke_sessions(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    service::revoke_sessions(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn export(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::export(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?).await?))
+}
+
+pub async fn write_attributes(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((workspace_id, user_id)): Path<(String, String)>,
+    Query(q): Query<DetailQuery>,
+    ApiJson(body): ApiJson<Value>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::write_attributes(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, q, body).await?))
+}

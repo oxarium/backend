@@ -502,6 +502,22 @@ pub async fn set_project_counts(
     .map(|_| ())
 }
 
+/// Names of the workspace's projects among `ids` (a user's used projects).
+pub async fn project_names(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, name FROM projects WHERE workspace_id = $1 AND id = ANY($2)")
+        .bind(workspace_id)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
 // ------------------------------------------------------------------ the Workspace DB
 
 /// The workspace's Workspace DB: (ref, status, whether the system migration

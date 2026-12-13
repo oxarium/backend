@@ -23,8 +23,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, analytics, approvals, auth, billing, compute, databases, enduser, ledgers, me, projects, system, webhooks,
-    workspaces,
+    admin, analytics, approvals, auth, billing, compute, databases, enduser, ledgers, me, projects, system, users,
+    webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -199,6 +199,14 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/auth", get(enduser::get_workspace).put(enduser::put_workspace))
         .route("/v1/projects/{project_id}/auth", get(enduser::get_project).patch(enduser::patch_project))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
+        .route("/v1/projects/{project_id}/users", get(users::list_project))
+        .route("/v1/workspaces/{workspace_id}/users", get(users::list_workspace))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}", get(users::detail).delete(users::erase))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/ban", post(users::ban))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/unban", post(users::unban))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/sessions/revoke", post(users::revoke_sessions))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/export", get(users::export))
+        .route("/v1/workspaces/{workspace_id}/users/{user_id}/attributes", patch(users::write_attributes))
         .route("/v1/environments/{environment_id}/webhooks", get(webhooks::list).post(webhooks::create))
         .route("/v1/webhooks/{webhook_id}", patch(webhooks::update).delete(webhooks::delete))
         .route("/v1/webhooks/{webhook_id}/test", post(webhooks::test))

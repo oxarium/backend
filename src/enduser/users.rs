@@ -270,6 +270,170 @@ pub fn events_sql(event: &str, condition: &str, id_only: bool) -> String {
     )
 }
 
+// ------------------------------------------------------------ control plane
+
+/// A user as the control-plane API shows it (`EndUser` of `openapi.yaml`);
+/// `joined` is the SQL of `joined_at`.
+fn admin_object(joined: &str) -> String {
+    format!(
+        "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
+                            'picture_url', u.picture_url, 'status', u.status, 'banned_reason', u.banned_reason, \
+                            'methods', COALESCE((SELECT jsonb_agg(DISTINCT CASE i.provider WHEN 'email' THEN 'email_code' \
+                                                                  ELSE i.provider END) \
+                                                   FROM auth.identities i WHERE i.user_id = u.id), '[]'::jsonb), \
+                            'projects', (SELECT count(*) FROM auth.consents pc WHERE pc.user_id = u.id), \
+                            'joined_at', {joined}, 'created_at', u.created_at, 'last_seen_at', u.last_seen_at)"
+    )
+}
+
+/// Users of the workspace (`project` `None`) or of one project, newest
+/// first, with the control plane's filters.
+pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> DbResult<Vec<Value>> {
+    let mut params = params![project];
+    let sql = match project {
+        Some(_) => {
+            let filters = filter_sql(f, "c.user_id", &mut params);
+            params.push(Some(f.limit.to_string()));
+            format!(
+                "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+                  WHERE c.project_id = $1::uuid{filters} ORDER BY c.user_id DESC LIMIT ${}::bigint",
+                admin_object("c.granted_at"),
+                params.len()
+            )
+        }
+        None => {
+            let filters = filter_sql(f, "u.id", &mut params);
+            params.push(Some(f.limit.to_string()));
+            format!(
+                "SELECT {} FROM auth.users u WHERE $1::uuid IS NULL{filters} ORDER BY u.id DESC LIMIT ${}::bigint",
+                admin_object("NULL::timestamptz"),
+                params.len()
+            )
+        }
+    };
+    conn.query(&sql, params).await
+}
+
+/// A user with the projects they used (ids; the control plane adds the
+/// names), the attributes the workspace (and `project`) sees, and the
+/// number of open sessions.
+pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>) -> DbResult<Option<Value>> {
+    let sql = format!(
+        "SELECT {} || jsonb_build_object( \
+                'used_projects', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', c.project_id, \
+                                    'joined_at', c.granted_at, 'last_seen_at', c.last_seen_at) ORDER BY c.granted_at) \
+                                    FROM auth.consents c WHERE c.user_id = u.id), '[]'::jsonb), \
+                'attributes', {}, \
+                'sessions', (SELECT count(*) FROM auth_private.sessions s WHERE s.user_id = u.id AND s.expires_at > now())) \
+           FROM auth.users u WHERE u.id = $1",
+        admin_object("(SELECT c.granted_at FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2::uuid)"),
+        attributes_sql("u.id", "$2::uuid"),
+    );
+    conn.query_opt(&sql, params![user_id, project]).await
+}
+
+/// Bans (`Some(reason)`) or lifts a ban (`None`). A ban ends every session
+/// with its refresh tokens at once (auth.md "Revocation"); a change of
+/// status is announced (`user.banned`, `user.unbanned`). Returns the user
+/// (control-plane shape), `None` when there is no such user.
+pub async fn set_ban(conn: &mut Conn, user_id: Uuid, reason: Option<&str>) -> DbResult<Option<Value>> {
+    let (status, event) = if reason.is_some() { ("banned", "user.banned") } else { ("active", "user.unbanned") };
+    let update = format!(
+        "UPDATE auth.users SET status = '{status}', banned_reason = $2, \
+                updated_at = CASE WHEN status <> '{status}' THEN now() ELSE updated_at END WHERE id = $1"
+    );
+    let end_sessions = if reason.is_some() { "DELETE FROM auth_private.sessions WHERE user_id = $1" } else { "SELECT 1" };
+    let announce = events_sql(event, "c.user_id = $1 AND u.updated_at = now()", false);
+    let select = format!("SELECT {} FROM auth.users u WHERE u.id = $1", admin_object("NULL::timestamptz"));
+    let results = conn
+        .run(&[
+            statement(&update, params![user_id, reason]),
+            statement(end_sessions, if reason.is_some() { params![user_id] } else { Vec::new() }),
+            statement(&announce, params![user_id]),
+            statement(&select, params![user_id]),
+        ])
+        .await?;
+    Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Signs the user out everywhere: every SSO session, with its refresh
+/// tokens and unused authorization codes. Returns whether the user exists.
+pub async fn revoke_sessions(conn: &mut Conn, user_id: Uuid) -> DbResult<bool> {
+    let results = conn
+        .run(&[
+            statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
+            statement("SELECT jsonb_build_object('id', id) FROM auth.users WHERE id = $1", params![user_id]),
+        ])
+        .await?;
+    Ok(results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty()))
+}
+
+/// The email of a user (the erase confirmation compares it).
+pub async fn email_of(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<String>> {
+    let row: Option<Value> =
+        conn.query_opt("SELECT jsonb_build_object('email', email) FROM auth.users WHERE id = $1", params![user_id]).await?;
+    Ok(row.and_then(|r| r.get("email").and_then(Value::as_str).map(str::to_owned)))
+}
+
+/// Erases a user (AU-06, UU PDP): every row in `auth` and `auth_private`
+/// goes (foreign keys cascade from `auth.users`; codes are by email), and
+/// every project the user consented to gets `user.deleted` with the id
+/// only. Returns how many projects were told, `None` when there is no
+/// such user.
+pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<i64>> {
+    #[derive(serde::Deserialize)]
+    struct Told {
+        projects: i64,
+    }
+    let announce = events_sql("user.deleted", "c.user_id = $1", true);
+    let results = conn
+        .run(&[
+            statement(
+                "SELECT jsonb_build_object('projects', (SELECT count(*) FROM auth.consents WHERE user_id = $1)) \
+                  FROM auth.users WHERE id = $1",
+                params![user_id],
+            ),
+            statement(&announce, params![user_id]),
+            statement(
+                "DELETE FROM auth_private.codes WHERE email = (SELECT email FROM auth.users WHERE id = $1)",
+                params![user_id],
+            ),
+            statement("DELETE FROM auth.users WHERE id = $1", params![user_id]),
+        ])
+        .await?;
+    let told = results.first().map(rows::<Told>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(told.map(|t| t.projects))
+}
+
+/// Everything stored about a user, as JSON (UU PDP; the admin's export and
+/// the user's own are the same): profile, sign-in methods, attributes,
+/// consents, sessions. Never a hash, code or token.
+pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Value>> {
+    let sql = "SELECT jsonb_build_object( \
+           'user', jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
+                    'picture_url', u.picture_url, 'status', u.status, 'banned_reason', u.banned_reason, \
+                    'created_at', u.created_at, 'updated_at', u.updated_at, 'last_seen_at', u.last_seen_at), \
+           'identities', COALESCE((SELECT jsonb_agg(jsonb_build_object('provider', i.provider, 'subject', i.subject, \
+                                     'created_at', i.created_at) ORDER BY i.created_at) \
+                                     FROM auth.identities i WHERE i.user_id = u.id), '[]'::jsonb), \
+           'password', (SELECT jsonb_build_object('updated_at', p.updated_at) FROM auth_private.passwords p \
+                         WHERE p.user_id = u.id), \
+           'attributes', COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'scope', a.scope, \
+                                     'project_id', a.project_id, 'value', ua.value, 'updated_at', ua.updated_at) \
+                                     ORDER BY a.name) \
+                                     FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id \
+                                    WHERE ua.user_id = u.id), '[]'::jsonb), \
+           'consents', COALESCE((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id, 'scopes', c.scopes, \
+                                   'granted_at', c.granted_at, 'last_seen_at', c.last_seen_at) ORDER BY c.granted_at) \
+                                   FROM auth.consents c WHERE c.user_id = u.id), '[]'::jsonb), \
+           'sessions', COALESCE((SELECT jsonb_agg(jsonb_build_object('created_at', s.created_at, \
+                                   'last_seen_at', s.last_seen_at, 'expires_at', s.expires_at, 'ip', s.ip, \
+                                   'user_agent', s.user_agent, 'methods', s.amr) ORDER BY s.created_at) \
+                                   FROM auth_private.sessions s WHERE s.user_id = u.id), '[]'::jsonb)) \
+      FROM auth.users u WHERE u.id = $1";
+    conn.query_opt(sql, params![user_id]).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
