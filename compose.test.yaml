@@ -16,3 +16,9 @@ services:
     volumes: !override []
     tmpfs:
       - /var/lib/postgresql:size=2g
+    # tmpfs pages count against the container's memory: at least the tmpfs
+    # size + 512 MB, or a full suite gets the container OOM-killed.
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
