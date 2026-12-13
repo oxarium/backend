@@ -355,7 +355,8 @@ pub async fn extensions(state: &AppState, caller: &Caller, database_id: Uuid) ->
 
 /// Ready (or sleeping: routers wake it) with a serving instance.
 fn ensure_serving(row: &DatabaseRow) -> AppResult<()> {
-    if row.status == "ready" && row.instance_id.is_some() {
+    // An archive (#44) runs with the status still `ready`.
+    if row.status == "ready" && row.instance_id.is_some() && row.op.is_none() {
         Ok(())
     } else {
         Err(AppError::database_not_ready(format!("The database is {}.", row.status)))
@@ -772,6 +773,27 @@ pub async fn restore(
     let effects = restore_locked(&mut tx, &audit, row.id, &target, None).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(reload(state, row.id).await?))
+}
+
+/// Brings an archived database back (#44): its latest backup is restored
+/// on a node of the architecture that wrote it, through the move path
+/// (`reason: unarchive`). Nothing is lost, so no approval: developer+.
+pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Database> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Write)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    if row.status != "archived" || row.op.is_some() {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "The database is not archived."));
+    }
+    let params =
+        json!({ "reason": crate::db::controller::UNARCHIVE, "node_id": null, "force": true, "phase": "restoring" });
+    repo::databases::set_op(&mut *tx, row.id, "restoring", Some("move"), Some(&params)).await?;
+    audit_db(&mut tx, &audit, &row, "database.restore_requested", json!({ "unarchive": true })).await?;
+    repo::fleet::notify_scheduler(&mut tx).await?;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
+    reload(state, row.id).await
 }
 
 fn describe_target(target: &Value) -> String {

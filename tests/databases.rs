@@ -3146,3 +3146,133 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     }
     c.drop_test_databases().await;
 }
+
+/// YouTube #44: a free database nobody uses is warned, then archived (final
+/// backup, clean stop, instance removed), and comes back on request.
+#[tokio::test]
+async fn unused_free_databases_are_warned_archived_and_unarchived() {
+    use oxarium_backend::db::reap;
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+    let c = Cluster::start_with(|env| {
+        env.insert("MAIL_SMTP_URL".into(), "smtp://mail.example.test:1025?tls=none".into());
+        env.insert("MAIL_FROM".into(), "Oxarium <ops@example.test>".into());
+        env.insert("MAIL_CAPTURE".into(), "on".into());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    *c.pg_block.lock().unwrap() = json!({ "size_bytes": 8_000_000, "connections": 0 });
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "quiet").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let set = |sql: &'static str| {
+        let pool = app.db.clone();
+        async move { sqlx::query(sql).bind(id).execute(&pool).await.unwrap() }
+    };
+
+    // New: nothing yet.
+    reap::run(&app.state).await.unwrap();
+    assert!(c.get_db(id).await["reap_at"].is_null());
+
+    // 15 days without any client: a warning, by audit and email.
+    set("UPDATE databases SET activity_since = now() - interval '15 days' WHERE id = $1").await;
+    reap::run(&app.state).await.unwrap();
+    let warned = c.get_db(id).await;
+    let reap_at = OffsetDateTime::parse(warned["reap_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    let days = (reap_at - OffsetDateTime::now_utc()).whole_hours();
+    assert!((7 * 24 - 1..=7 * 24).contains(&days), "{warned}");
+    let events = c.audit_actions("database.reap_warning").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["metadata"]["reason"], "never_used");
+    let mail = app.state.mailer.captured();
+    let mail = mail.iter().find(|m| m.subject.contains(&db_ref)).expect("an email to the owner");
+    assert!(mail.text.contains("unarchive"), "{}", mail.text);
+    reap::run(&app.state).await.unwrap();
+    assert_eq!(c.audit_actions("database.reap_warning").await.len(), 1, "warned once");
+
+    // A client connects: the warning goes, and the time is kept.
+    *c.pg_block.lock().unwrap() = json!({ "size_bytes": 8_000_000, "connections": 1 });
+    c.converge(&c.db_node).await;
+    reap::run(&app.state).await.unwrap();
+    let used = c.get_db(id).await;
+    assert!(used["reap_at"].is_null(), "{used}");
+    assert!(!used["last_active_at"].is_null());
+    assert_eq!(c.audit_actions("database.reap_canceled").await.len(), 1);
+
+    // Idle for 61 days: warned again; at reap_at it is archived.
+    *c.pg_block.lock().unwrap() = json!({ "size_bytes": 8_000_000, "connections": 0 });
+    set("UPDATE databases SET last_client_at = now() - interval '61 days' WHERE id = $1").await;
+    reap::run(&app.state).await.unwrap();
+    assert_eq!(c.audit_actions("database.reap_warning").await[0]["metadata"]["reason"], "idle");
+    set("UPDATE databases SET reap_at = now() - interval '1 minute' WHERE id = $1").await;
+    reap::run(&app.state).await.unwrap();
+    let old = uuid_at(&c.admin_db(id).await, "/instance_id");
+    // A final backup first, on the serving node.
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let backup = desired["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["kind"] == "postgres.backup")
+        .unwrap_or_else(|| panic!("no final backup: {desired}"))
+        .clone();
+    assert_eq!(backup["params"]["instance_id"], old.to_string());
+    assert_eq!(c.get_db(id).await["status"], "ready", "clients still served while it backs up");
+    c.db_node
+        .report(
+            desired["generation"].as_i64().unwrap(),
+            json!([]),
+            json!([{ "id": backup["id"], "state": "succeeded", "result": { "backup": "base_000000010000000000000009" } }]),
+        )
+        .await
+        .assert(200, "");
+    // Then a clean stop, then the instance goes.
+    c.pass().await;
+    let desired = c.db_node.desired(0, 0).await.body;
+    let stopping = postgres_instances(&desired).into_iter().find(|i| i["id"] == old.to_string()).unwrap();
+    assert_eq!(stopping["desired_state"], "stopped");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let archived = c.get_db(id).await;
+    assert_eq!(archived["status"], "archived", "{archived}");
+    assert!(!archived["archived_at"].is_null() && archived["reap_at"].is_null(), "{archived}");
+    assert!(
+        postgres_instances(&c.db_node.desired(0, 0).await.body).iter().all(|i| i["spec"]["ref"] != db_ref.as_str())
+    );
+    let snapshot = c.sync_routes().await;
+    assert_eq!(route(&snapshot, &db_ref)["status"], "archived");
+    assert!(route(&snapshot, &db_ref)["upstream"].is_null());
+    assert_eq!(c.audit_actions("database.archived").await.len(), 1);
+    // Nothing else runs on an archived database; it is not warned again.
+    app.post_empty(&format!("/v1/databases/{id}/backups"), auth)
+        .await
+        .assert(StatusCode::CONFLICT, "database_not_ready");
+    reap::run(&app.state).await.unwrap();
+    assert_eq!(c.audit_actions("database.reap_warning").await.len(), 2);
+
+    // Unarchive: the latest backup comes back on a node.
+    let r = app.post_empty(&format!("/v1/databases/{id}/unarchive"), auth).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "restoring");
+    app.post_empty(&format!("/v1/databases/{id}/unarchive"), auth).await.assert(StatusCode::CONFLICT, "database_busy");
+    c.pass().await;
+    let placed = postgres_instances(&c.db_node.desired(0, 0).await.body)
+        .into_iter()
+        .find(|i| i["spec"]["ref"] == db_ref.as_str())
+        .expect("a restoring instance");
+    assert_eq!(placed["spec"]["init"]["target"], "latest");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let back = c.get_db(id).await;
+    assert_eq!(back["status"], "ready", "{back}");
+    assert!(back["archived_at"].is_null());
+    assert_eq!(c.audit_actions("database.unarchived").await.len(), 1);
+    // The activity clock starts over: not warned at once.
+    reap::run(&app.state).await.unwrap();
+    assert!(c.get_db(id).await["reap_at"].is_null());
+    c.drop_platform(&[db_ref.as_str()]).await;
+    c.drop_test_databases().await;
+}

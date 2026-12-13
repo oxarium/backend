@@ -145,6 +145,15 @@ pub async fn restore(
     Ok(held(service::restore(&state, &caller, path_id(&database_id)?, req).await?, StatusCode::OK))
 }
 
+/// An archived database comes back from its latest backup (#44).
+pub async fn unarchive(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::unarchive(&state, &caller, path_id(&database_id)?).await?))
+}
+
 pub async fn rotate(
     State(state): State<AppState>,
     Auth(caller): Auth,
