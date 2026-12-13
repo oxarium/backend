@@ -943,6 +943,19 @@ pub async fn node_arches(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, String)>,
     sqlx::query_as("SELECT id, arch FROM nodes WHERE arch IS NOT NULL").fetch_all(db).await
 }
 
+/// Nodes whose reported disk is at [`crate::repo::fleet::DISK_FULL`] or
+/// more: no new database there (blog #10).
+pub async fn disk_full_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM nodes WHERE status <> 'removed' \
+            AND (usage->>'disk_bytes_used')::numeric \
+                >= $1 * NULLIF((usage->>'disk_bytes_used')::numeric + (usage->>'disk_bytes_available')::numeric, 0)",
+    )
+    .bind(crate::repo::fleet::DISK_FULL)
+    .fetch_all(db)
+    .await
+}
+
 /// Nodes with postgres instances.
 pub async fn postgres_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT DISTINCT node_id FROM instances WHERE kind = 'postgres' ORDER BY node_id")

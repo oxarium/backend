@@ -139,6 +139,8 @@ struct Capacity {
     nodes: Vec<SchedNode>,
     used: HashMap<Uuid, (i64, i64)>,
     arch: HashMap<Uuid, String>,
+    /// Disk at 80 % or more: no new database (blog #10).
+    disk_full: Vec<Uuid>,
 }
 
 impl Capacity {
@@ -146,7 +148,8 @@ impl Capacity {
         let nodes = repo::workloads::load_sched_nodes(conn).await?;
         let used = repo::databases::node_usage(&mut *conn).await?.into_iter().map(|(n, c, m)| (n, (c, m))).collect();
         let arch = repo::databases::node_arches(&mut *conn).await?.into_iter().collect();
-        Ok(Self { nodes, used, arch })
+        let disk_full = repo::databases::disk_full_nodes(&mut *conn).await?;
+        Ok(Self { nodes, used, arch, disk_full })
     }
 
     /// Nodes a database whose data files were written on `source` must not
@@ -168,12 +171,14 @@ impl Capacity {
     fn place(&mut self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> Result<Uuid, &'static str> {
         let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
         let pool = row.tier.pool();
+        let mut exclude = exclude.to_vec();
+        exclude.extend(&self.disk_full);
         let node = match preferred {
             Some(id) => {
                 let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == id).cloned().collect();
-                place_database(&only, &self.used, pool, cpu, memory, exclude)?
+                place_database(&only, &self.used, pool, cpu, memory, &exclude)?
             }
-            None => place_database(&self.nodes, &self.used, pool, cpu, memory, exclude)?,
+            None => place_database(&self.nodes, &self.used, pool, cpu, memory, &exclude)?,
         };
         let entry = self.used.entry(node).or_insert((0, 0));
         entry.0 += cpu;

@@ -3418,3 +3418,73 @@ async fn planned_maintenance_waits_for_the_window_with_notice() {
     c.drop_platform(&[db_ref.as_str()]).await;
     c.drop_test_databases().await;
 }
+
+/// A report with the node's disk `used` % full.
+async fn report_disk(node: &SimAgent, used: i64) {
+    let mut body = SimAgent::report_body(0, json!([]), json!([]));
+    body["usage"]["disk_bytes_used"] = json!(used);
+    body["usage"]["disk_bytes_available"] = json!(100 - used);
+    node.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+}
+
+/// Blog #10: no database placement on a node at 80 % disk; the node alert
+/// at 85 % (until under 80 %); the pool asks for a node when all are full.
+#[tokio::test]
+async fn full_disks_refuse_databases_and_ask_for_a_node() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let second = c.node("db-free", "db-2").await;
+    let audits = |action: &'static str| {
+        let pool = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = $1")
+                .bind(action)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let pool = || async {
+        let overview = app.get("/v1/admin/overview", auth).await;
+        overview.assert(StatusCode::OK, "");
+        overview.body["pools"].as_array().unwrap().iter().find(|p| p["pool"] == "db-free").unwrap().clone()
+    };
+
+    // Node 1 at 90 %: alerted once, and new databases go to node 2.
+    report_disk(&c.db_node, 90).await;
+    report_disk(&c.db_node, 90).await;
+    assert_eq!(audits("node.disk_high").await, 1);
+    let node1 = c.db_node.node_id.unwrap();
+    let node = app.get(&format!("/v1/admin/nodes/{node1}"), auth).await;
+    assert_eq!(node.body["disk_high"], true, "{}", node.body);
+    let free = pool().await;
+    assert_eq!((free["disk_full_nodes"].as_i64(), free["add_node"].as_bool()), (Some(1), Some(false)), "{free}");
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "roomy").await;
+    let created = c.create_db(auth, prod).await;
+    c.pass().await;
+    let on_second = postgres_instances(&second.desired(0, 0).await.body);
+    assert_eq!(on_second.len(), 1, "placed on the node with room");
+    assert!(postgres_instances(&c.db_node.desired(0, 0).await.body).is_empty());
+
+    // Both full: the next one waits, and the pool asks for a node.
+    report_disk(&second, 82).await;
+    assert_eq!(audits("node.disk_high").await, 1, "82 % is not the alert");
+    let free = pool().await;
+    assert_eq!(free["add_node"], true, "{free}");
+    assert_eq!(free["add_node_reason"], "disk");
+    let (_, prod2) = app.create_project(auth, c.owner.workspace_id, "cramped").await;
+    let waiting = c.create_db(auth, prod2).await;
+    c.pass().await;
+    let db = c.get_db(uuid_at(&waiting, "/id")).await;
+    assert_eq!(db["status_message"], "unschedulable", "{db}");
+
+    // Under 80 %: the alert clears and placement resumes.
+    report_disk(&c.db_node, 79).await;
+    assert_eq!(audits("node.disk_ok").await, 1);
+    assert_eq!(pool().await["add_node"], false);
+    c.pass().await;
+    assert_eq!(postgres_instances(&c.db_node.desired(0, 0).await.body).len(), 1);
+    let _ = created;
+    c.drop_test_databases().await;
+}
