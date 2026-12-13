@@ -199,7 +199,7 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     // overwritten by the next create.
     let mut conn = connect(state, workspace_id).await?;
     let mut tx = state.db.begin().await?;
-    repo::workspaces::lock(&mut *tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
     if repo::ledgers::count(&mut *tx, workspace_id).await? >= MAX_PER_WORKSPACE {
         return Err(AppError::conflict(ErrorCode::Conflict, "A workspace can have at most 20 ledgers."));
     }
