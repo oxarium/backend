@@ -74,6 +74,8 @@ pub fn router(state: AppState) -> Router {
         .merge(pages)
         .layer(form_limit)
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
+        // GoTrue's calls of supabase-js, under `/auth/v1`.
+        .merge(crate::enduser::gotrue::routes())
         // `/v1/me` and the server API of project backends.
         .merge(crate::enduser::api::routes())
         // Billing's server API, provider notifications and pay pages.

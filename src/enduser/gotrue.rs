@@ -1,0 +1,856 @@
+//! `supabase-js` compatibility (auth.md "`supabase-js` compatibility"): the
+//! part of GoTrue's API that `@supabase/supabase-js` v2 calls for email +
+//! password, magic links and email codes, refresh, `getUser` and `signOut`,
+//! under `/auth/v1` on the sign-in host.
+//!
+//! An adapter, not a second auth system: passwords go through
+//! [`signin::check_password`], codes and links through [`signin::mail_code`]
+//! and the codes table, tokens through an authorization code redeemed by
+//! [`token::redeem`] / [`token::issue`] and refreshed by [`token::refresh`].
+//! Every sign-in opens a session row like a browser's. No call reads a
+//! cookie except the magic link's confirmation form.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{RawQuery, Request, State};
+use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use data_encoding::HEXLOWER;
+use http::header::{CACHE_CONTROL, RETRY_AFTER};
+use http::{HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::crypto::sha256;
+use crate::domain::EnvironmentKind;
+use crate::enduser::clients::Client;
+use crate::enduser::flow::{new_token, token_hash};
+use crate::enduser::mail::Purpose;
+use crate::enduser::pages::{Page, T, html_to, origin_of};
+use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
+use crate::enduser::store::{self, Granted, NewGrant, NewSession, User};
+use crate::enduser::token::{self, Caller};
+use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
+use crate::enduser::{connect, key_set};
+use crate::error::AppError;
+use crate::params;
+use crate::service::enduser_auth::Methods;
+use crate::state::AppState;
+use crate::wsdb::{Conn, statement};
+
+/// Every token of the adapter carries these scopes.
+const SCOPE: &str = "openid email profile offline_access attributes";
+/// The GoTrue API version whose error shape (`code`) supabase-js reads.
+const API_VERSION: &str = "2024-01-01";
+/// Largest JSON body.
+const BODY_MAX: usize = 16 * 1024;
+/// `flow` of the codes this adapter stores (never matched by the pages).
+const FLOW_PREFIX: &str = "gotrue|";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/auth/v1/token", post(token_grant))
+        .route("/auth/v1/otp", post(otp))
+        .route("/auth/v1/verify", get(link_page).post(verify_otp))
+        .route("/auth/v1/verify/link", post(link))
+        .route("/auth/v1/user", get(user))
+        .route("/auth/v1/logout", post(logout))
+        .route("/auth/v1/.well-known/jwks.json", get(jwks))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
+        .layer(from_fn(cors))
+}
+
+// ------------------------------------------------------------------ answers
+
+/// A GoTrue error: `{ code, error_code, msg }`.
+#[derive(Debug)]
+struct Error {
+    status: StatusCode,
+    code: &'static str,
+    msg: &'static str,
+}
+
+impl Error {
+    const fn new(status: StatusCode, code: &'static str, msg: &'static str) -> Self {
+        Self { status, code, msg }
+    }
+
+    const fn invalid_credentials() -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_credentials", "Invalid login credentials")
+    }
+
+    const fn otp_expired() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "otp_expired", "Token has expired or is invalid")
+    }
+
+    const fn validation(msg: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "validation_failed", msg)
+    }
+
+    const fn bad_jwt() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "bad_jwt", "invalid JWT")
+    }
+
+    const fn session_not_found() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "session_not_found", "Session from session_id claim in JWT does not exist")
+    }
+
+    const fn rate_limited() -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "over_request_rate_limit", "Request rate limit reached")
+    }
+
+    const fn unavailable() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", "Try again in a moment")
+    }
+}
+
+impl From<AppError> for Error {
+    fn from(err: AppError) -> Self {
+        match err.status() {
+            StatusCode::TOO_MANY_REQUESTS => Self::rate_limited(),
+            StatusCode::SERVICE_UNAVAILABLE => Self::unavailable(),
+            _ => {
+                tracing::error!(error = %err, "supabase-js adapter failed");
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "unexpected_failure", "Unexpected failure")
+            }
+        }
+    }
+}
+
+impl From<crate::wsdb::DbError> for Error {
+    fn from(err: crate::wsdb::DbError) -> Self {
+        AppError::from(err).into()
+    }
+}
+
+impl From<token::OAuthError> for Error {
+    fn from(err: token::OAuthError) -> Self {
+        match err.parts() {
+            (_, "slow_down") => Self::rate_limited(),
+            (StatusCode::SERVICE_UNAVAILABLE, _) => Self::unavailable(),
+            _ => Self::new(StatusCode::BAD_REQUEST, "refresh_token_not_found", "Invalid Refresh Token"),
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let body = json!({ "code": self.code, "error_code": self.code, "msg": self.msg });
+        let mut response = answer(self.status, &body);
+        match self.status {
+            StatusCode::TOO_MANY_REQUESTS => {
+                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("60"));
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("2"));
+            }
+            _ => {}
+        }
+        response
+    }
+}
+
+/// A JSON answer that the envelope leaves as it is, never cached.
+fn answer(status: StatusCode, body: &Value) -> Response {
+    let mut response = (status, axum::Json(body)).into_response();
+    response.extensions_mut().insert(crate::http::middleware::ProtocolError);
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
+    response
+}
+
+fn reply(result: Result<Value, Error>) -> Response {
+    match result {
+        Ok(body) => answer(StatusCode::OK, &body),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Any origin may call (no cookie is read); supabase-js sends its key and
+/// version headers, and reads the version header of errors.
+async fn cors(req: Request, next: Next) -> Response {
+    use http::header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    };
+    let preflight = req.method() == http::Method::OPTIONS;
+    let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-supabase-api-version"));
+    if preflight {
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("apikey, authorization, content-type, x-client-info, x-supabase-api-version"),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    }
+    response
+}
+
+// ------------------------------------------------------------------ requests
+
+/// The project of the `apikey` header (its client id).
+async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
+    let key = ctx.headers.get("apikey").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let client = web::client_of(state, ctx, key).await?.ok_or(Error::new(
+        StatusCode::UNAUTHORIZED,
+        "invalid_api_key",
+        "Invalid API key",
+    ))?;
+    state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, key.to_owned()))?;
+    Ok(client)
+}
+
+fn methods(ctx: &Ctx, client: &Client) -> Methods {
+    client.methods(Methods::of(&ctx.tenant.settings))
+}
+
+fn body<B: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<B, Error> {
+    serde_json::from_slice(raw).map_err(|_| Error::validation("The request body is not valid"))
+}
+
+fn query(raw: Option<&str>) -> HashMap<String, String> {
+    pairs(raw.unwrap_or("").as_bytes()).unwrap_or_default()
+}
+
+/// The environment of the request's `Origin`, when it is one of the
+/// project's hostnames; production otherwise.
+fn origin_env(ctx: &Ctx, client: &Client) -> EnvironmentKind {
+    let Some(origin) = ctx.headers.get(http::header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return EnvironmentKind::Production;
+    };
+    client
+        .automatic
+        .redirect
+        .iter()
+        .find(|a| origin_of(&a.uri).as_deref() == Some(origin))
+        .map_or(EnvironmentKind::Production, |a| a.env)
+}
+
+/// Where a magic link ends: `redirect_to` when it is one of the project's
+/// redirect URIs; without one, the first registered URI, else the
+/// production `/auth/callback`.
+fn redirect_of(client: &Client, asked: Option<&str>) -> Result<(String, EnvironmentKind), Error> {
+    if let Some(uri) = asked.filter(|u| !u.is_empty()) {
+        let env = client
+            .redirect_env(uri)
+            .ok_or(Error::validation("redirect_to is not one of the project's redirect URIs"))?;
+        return Ok((uri.to_owned(), env));
+    }
+    if let Some(uri) = client.row.redirect_uris.first() {
+        return Ok((uri.clone(), EnvironmentKind::Production));
+    }
+    client
+        .automatic
+        .redirect
+        .iter()
+        .find(|a| a.env == EnvironmentKind::Production)
+        .map(|a| (a.uri.clone(), a.env))
+        .ok_or(Error::validation("The project has no redirect URI"))
+}
+
+// ------------------------------------------------------------------ sessions
+
+/// GoTrue's user object (auth.md "`supabase-js` compatibility").
+async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid>) -> Result<Option<Value>, Error> {
+    let sql = "SELECT jsonb_build_object('id', u.id, 'aud', 'authenticated', 'role', 'authenticated', \
+                 'email', u.email, 'phone', '', \
+                 'email_confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
+                 'confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
+                 'last_sign_in_at', u.last_seen_at, \
+                 'app_metadata', jsonb_build_object('provider', 'email', 'providers', \
+                    COALESCE((SELECT jsonb_agg(DISTINCT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END) \
+                                FROM auth.identities i WHERE i.user_id = u.id), '[\"email\"]'::jsonb)), \
+                 'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)), \
+                 'identities', '[]'::jsonb, 'created_at', u.created_at, 'updated_at', u.updated_at, \
+                 'is_anonymous', false) \
+               FROM auth.users u \
+              WHERE u.id = $1 AND u.status = 'active' \
+                AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM auth_private.sessions s \
+                                                  WHERE s.id = $2 AND s.user_id = u.id AND s.expires_at > now()))";
+    Ok(conn.query_opt::<Value>(sql, params![user_id, session_id]).await?)
+}
+
+/// The OIDC answer of [`token`] as a GoTrue session.
+async fn session_of(conn: &mut Conn, mut tokens: Value, user_id: Uuid) -> Result<Value, Error> {
+    let user = gotrue_user(conn, user_id, None).await?.ok_or(Error::session_not_found())?;
+    let expires_in = tokens["expires_in"].as_i64().unwrap_or(token::TOKEN_TTL_S);
+    if let Some(map) = tokens.as_object_mut() {
+        map.remove("id_token");
+        map.remove("scope");
+    }
+    tokens["token_type"] = json!("bearer");
+    tokens["expires_at"] = json!(OffsetDateTime::now_utc().unix_timestamp() + expires_in);
+    tokens["user"] = user;
+    Ok(tokens)
+}
+
+/// A sign-in of `user` through the adapter: a session (never handed out as
+/// a cookie), the user's consent to the project, and an authorization code
+/// for its tokens, which is returned.
+#[allow(clippy::too_many_arguments)]
+async fn open(
+    ctx: &Ctx,
+    conn: &mut Conn,
+    client: &Client,
+    user: &User,
+    amr: &str,
+    env: EnvironmentKind,
+    redirect_uri: &str,
+    code_challenge: &str,
+) -> Result<String, Error> {
+    let session_id = Uuid::now_v7();
+    store::create_session(
+        conn,
+        &NewSession {
+            id: session_id,
+            user_id: user.id,
+            token_hash: &token_hash(&new_token()?),
+            amr,
+            ip: ctx.raw_ip.map(|ip| ip.to_string()),
+            user_agent: ctx.user_agent(),
+            replaces: None,
+        },
+    )
+    .await?;
+    // The user typed their credentials into the app itself: that is the
+    // consent (the first one announces the user to the project).
+    store::consent(conn, user.id, client.row.project_id, SCOPE).await?;
+    let code = new_token()?;
+    store::create_grant(
+        conn,
+        &NewGrant {
+            code_hash: &token_hash(&code),
+            family_id: Uuid::now_v7(),
+            client_id: client.id(),
+            project_id: client.row.project_id,
+            redirect_uri,
+            code_challenge,
+            user_id: user.id,
+            session_id,
+            scope: SCOPE,
+            nonce: None,
+            env: env.as_str(),
+        },
+    )
+    .await?;
+    Ok(code)
+}
+
+/// Signs `user` in and answers with a GoTrue session.
+async fn signed_in(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    client: &Client,
+    user: &User,
+    amr: &str,
+    env: EnvironmentKind,
+) -> Result<Value, Error> {
+    let code = open(ctx, conn, client, user, amr, env, "", "").await?;
+    let granted: Granted = store::redeem_grant(conn, &token_hash(&code)).await?.ok_or(Error::session_not_found())?;
+    let tokens = token::issue(state, ctx, conn, &granted, false).await?;
+    session_of(conn, tokens, user.id).await
+}
+
+fn caller(client: Arc<Client>) -> Caller {
+    Caller { client, confidential: false }
+}
+
+// ------------------------------------------------------------------ /token
+
+#[derive(Deserialize)]
+struct TokenBody {
+    email: Option<String>,
+    password: Option<String>,
+    refresh_token: Option<String>,
+    auth_code: Option<String>,
+    code_verifier: Option<String>,
+}
+
+/// `POST /auth/v1/token?grant_type=password|refresh_token|pkce`.
+async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
+    if state.enduser.limits.token_blocked(ctx.ip) {
+        return Error::rate_limited().into_response();
+    }
+    let grant = query(raw.as_deref()).remove("grant_type").unwrap_or_default();
+    let result = async {
+        let client = client(&state, &ctx).await?;
+        let b: TokenBody = body(&raw_body)?;
+        match grant.as_str() {
+            "password" => password(&state, &ctx, &client, b).await,
+            "refresh_token" => {
+                let presented = b.refresh_token.unwrap_or_default();
+                let refreshed = token::refresh(&state, &ctx, &caller(client), &presented).await;
+                let (tokens, user_id) = refreshed.inspect_err(|err| {
+                    if err.parts().0 == StatusCode::BAD_REQUEST {
+                        state.enduser.limits.token_failed(ctx.ip);
+                    }
+                })?;
+                let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+                session_of(&mut conn, tokens, user_id).await
+            }
+            "pkce" => {
+                let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
+                let redeemed = token::redeem(&state, &ctx, &caller(client), &code, None, &verifier).await;
+                let (tokens, user_id) = redeemed.map_err(|err| match Error::from(err) {
+                    e if e.code == "refresh_token_not_found" => {
+                        state.enduser.limits.token_failed(ctx.ip);
+                        Error::new(StatusCode::BAD_REQUEST, "flow_state_not_found", "Invalid flow state")
+                    }
+                    e => e,
+                })?;
+                let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+                session_of(&mut conn, tokens, user_id).await
+            }
+            _ => Err(Error::validation("Unsupported grant_type")),
+        }
+    };
+    reply(result.await)
+}
+
+async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) -> Result<Value, Error> {
+    if !methods(ctx, client).password {
+        return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
+    }
+    let password = b.password.unwrap_or_default();
+    let email = b.email.as_deref().and_then(web::email).ok_or(Error::invalid_credentials())?;
+    if password.is_empty() || password.len() > signin::PASSWORD_MAX * 4 {
+        return Err(Error::invalid_credentials());
+    }
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    match signin::check_password(state, ctx, &mut conn, &email, password).await? {
+        PasswordOutcome::Valid(user) => {
+            let env = origin_env(ctx, client);
+            signed_in(state, ctx, &mut conn, client, &user, "pwd", env).await
+        }
+        PasswordOutcome::Wrong => Err(Error::invalid_credentials()),
+        PasswordOutcome::TooMany => Err(Error::rate_limited()),
+        PasswordOutcome::Inactive => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
+    }
+}
+
+// ------------------------------------------------------------------ magic links and codes
+
+/// What a code of the adapter continues (stored in the code's `flow`).
+#[derive(Serialize, Deserialize)]
+struct LinkFlow {
+    /// Client id.
+    c: String,
+    /// Redirect URI.
+    r: String,
+    /// Environment of the redirect.
+    e: String,
+    /// PKCE challenge (S256), or none for an implicit link.
+    #[serde(default)]
+    ch: Option<String>,
+    /// The user may be created.
+    n: bool,
+}
+
+impl LinkFlow {
+    fn encode(&self) -> String {
+        format!("{FLOW_PREFIX}{}", serde_json::to_string(self).unwrap_or_default())
+    }
+
+    fn decode(stored: &str) -> Option<Self> {
+        serde_json::from_str(stored.strip_prefix(FLOW_PREFIX)?).ok()
+    }
+
+    fn env(&self) -> EnvironmentKind {
+        EnvironmentKind::parse(&self.e).unwrap_or(EnvironmentKind::Production)
+    }
+}
+
+#[derive(Deserialize)]
+struct OtpBody {
+    email: Option<String>,
+    #[serde(default = "yes")]
+    create_user: bool,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+/// A PKCE challenge as supabase-js sends it: S256, base64url of 32 bytes.
+fn challenge_of(b: &OtpBody) -> Result<Option<String>, Error> {
+    match (b.code_challenge.as_deref(), b.code_challenge_method.as_deref()) {
+        (None | Some(""), _) => Ok(None),
+        (Some(c), Some(m)) if m.eq_ignore_ascii_case("s256") => {
+            let ok = c.len() == 43 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if ok { Ok(Some(c.to_owned())) } else { Err(Error::validation("code_challenge is not valid")) }
+        }
+        _ => Err(Error::validation("code_challenge_method must be s256")),
+    }
+}
+
+/// `POST /auth/v1/otp?redirect_to=`: mails a code and a magic link; `{}`
+/// whether or not one was sent.
+async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
+    let result = async {
+        let client = client(&state, &ctx).await?;
+        if !methods(&ctx, &client).email_code {
+            return Err(Error::new(StatusCode::BAD_REQUEST, "otp_disabled", "Signups not allowed for otp"));
+        }
+        let b: OtpBody = body(&raw_body)?;
+        let email = b.email.as_deref().and_then(web::email).ok_or(Error::validation("Unable to validate email"))?;
+        let q = query(raw.as_deref());
+        let (redirect, env) = redirect_of(&client, q.get("redirect_to").map(String::as_str))?;
+        let flow = LinkFlow {
+            c: client.id().to_owned(),
+            r: redirect,
+            e: env.as_str().to_owned(),
+            ch: challenge_of(&b)?,
+            n: b.create_user && ctx.tenant.settings.signup == "open",
+        };
+        let lang = ctx.lang(None);
+        let request = CodeRequest {
+            code_id: Uuid::now_v7(),
+            email: &email,
+            purpose: Purpose::SignIn,
+            flow: &flow.encode(),
+            // Not bound to a browser (auth.md); no browser hash matches it.
+            browser_hash: &token_hash(&new_token()?),
+            allow_new: flow.n,
+            lang,
+            app: &client.branding.app_name,
+            link_path: "/auth/v1/verify",
+        };
+        match signin::mail_code(&state, &ctx, &request).await {
+            Ok(_) => Ok(json!({})),
+            Err(CodeError::Mail) => Err(Error::unavailable()),
+            Err(CodeError::App(err)) => Err(err.into()),
+        }
+    };
+    reply(result.await)
+}
+
+/// A live code of the adapter, with one attempt counted: by id (links) or
+/// the newest of an address (codes).
+#[derive(Deserialize)]
+struct LiveCode {
+    id: Uuid,
+    email: String,
+    code_hash: String,
+    link_hash: String,
+    flow: String,
+}
+
+async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Result<Option<LiveCode>, Error> {
+    // One parameter only: Postgres cannot type a parameter a query leaves unused.
+    let (target, param) = match id {
+        Some(id) => (
+            "SELECT id FROM auth_private.codes WHERE id = $1::uuid AND flow LIKE 'gotrue|%' \
+               AND consumed_at IS NULL AND expires_at > now()",
+            params![id],
+        ),
+        None => (
+            "SELECT id FROM auth_private.codes WHERE email = $1::text AND flow LIKE 'gotrue|%' \
+               AND consumed_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
+            params![email],
+        ),
+    };
+    let sql = format!(
+        "UPDATE auth_private.codes SET attempts = attempts + 1 \
+          WHERE id = ({target}) AND attempts < {} \
+         RETURNING jsonb_build_object('id', id, 'email', email, 'code_hash', encode(code_hash, 'hex'), \
+                                      'link_hash', encode(link_hash, 'hex'), 'flow', flow)",
+        crate::enduser::limits::CODE_ATTEMPTS
+    );
+    Ok(conn.query_opt::<LiveCode>(&sql, param).await?)
+}
+
+/// After a valid link or code: the user (created when allowed), active.
+async fn verified_user(conn: &mut Conn, code: &LiveCode, flow: &LinkFlow) -> Result<User, Error> {
+    if !store::consume_code(conn, code.id).await? {
+        return Err(Error::otp_expired());
+    }
+    match store::user_by_verified_email(conn, &code.email, flow.n, "email").await? {
+        Some(user) if user.active() => Ok(user),
+        Some(_) => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
+        None => Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "signup_disabled", "Signups not allowed")),
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifyBody {
+    email: Option<String>,
+    token: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+/// `POST /auth/v1/verify` `{ email, token, type }`: the 6-digit code.
+async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
+    let result = async {
+        let client = client(&state, &ctx).await?;
+        let b: VerifyBody = body(&raw_body)?;
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink")) {
+            return Err(Error::validation("Only email codes are supported"));
+        }
+        let email = b.email.as_deref().and_then(web::email).ok_or(Error::otp_expired())?;
+        let code = b.token.as_deref().map(str::trim).unwrap_or("");
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::otp_expired());
+        }
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        let live = attempt(&mut conn, None, Some(&email)).await?.ok_or(Error::otp_expired())?;
+        let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
+        let flow = LinkFlow::decode(&live.flow).filter(|f| f.c == client.id()).ok_or(Error::otp_expired())?;
+        if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
+            return Err(Error::otp_expired());
+        }
+        let user = verified_user(&mut conn, &live, &flow).await?;
+        signed_in(&state, &ctx, &mut conn, &client, &user, "otp", flow.env()).await
+    };
+    reply(result.await)
+}
+
+/// `GET /auth/v1/verify?token=…`: asks before using the link, so a mail
+/// scanner that follows links does not burn it.
+async fn link_page(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let q = query(raw.as_deref());
+    let Some(link_token) = q.get("token").filter(|t| signin::parse_link(t).is_some()) else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadCode);
+    };
+    let (pre, cookie) = match ctx.pre_session() {
+        Ok(found) => found,
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    // The form's POST ends in a redirect to the app: its origin goes into
+    // `form-action` (read only: the link is not used here).
+    let mut targets = Vec::new();
+    if let Some((code_id, _)) = signin::parse_link(link_token)
+        && let Ok(mut conn) = connect(&state, ctx.tenant.workspace_id).await
+        && let Ok(Some(stored)) = store::code_flow(&mut conn, code_id).await
+        && let Some(origin) = LinkFlow::decode(&stored).and_then(|f| origin_of(&f.r))
+    {
+        targets.push(origin);
+    }
+    let mut page = Page::new(lang);
+    let title = page.t(T::LinkTitle);
+    let ask = page.t(T::LinkAsk);
+    page.h1(title).p(ask);
+    page.form("/auth/v1/verify/link", &ctx.macs.csrf(&pre), &[("token", link_token)]);
+    page.button(page.t(T::Continue), None, false);
+    page.end_form();
+    web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(None)), &targets), &[cookie])
+}
+
+/// `POST /auth/v1/verify/link`: uses the link and sends the browser to the
+/// app, with `?code=` (PKCE) or the tokens in the fragment (implicit).
+async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let Some(form) = web::form(&ctx.headers, &raw_body) else {
+        return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
+    };
+    if !crate::enduser::authorize::csrf_ok(&ctx, &form) {
+        return message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::Expired);
+    }
+    let bad = |status| message_page(&ctx, None, lang, status, T::BadCode);
+    let Some((code_id, secret)) = form.get("token").and_then(|t| signin::parse_link(t)) else {
+        return bad(StatusCode::UNAUTHORIZED);
+    };
+    let result = async {
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        let live = attempt(&mut conn, Some(code_id), None).await?.ok_or(Error::otp_expired())?;
+        let expected = HEXLOWER.encode(&sha256(&secret));
+        if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
+            return Err(Error::otp_expired());
+        }
+        let flow = LinkFlow::decode(&live.flow).ok_or(Error::otp_expired())?;
+        let client = web::client_of(&state, &ctx, &flow.c).await?.ok_or(Error::otp_expired())?;
+        // The project may have dropped the URI since the mail was sent.
+        if client.redirect_env(&flow.r).is_none() {
+            return Err(Error::otp_expired());
+        }
+        let user = verified_user(&mut conn, &live, &flow).await?;
+        let location = match &flow.ch {
+            Some(challenge) => {
+                let code = open(&ctx, &mut conn, &client, &user, "otp", flow.env(), &flow.r, challenge).await?;
+                web::redirect_with(&flow.r, &[("code", &code)])
+            }
+            None => {
+                let session = signed_in(&state, &ctx, &mut conn, &client, &user, "otp", flow.env()).await?;
+                implicit_location(&flow.r, &session)
+            }
+        };
+        location.ok_or(Error::otp_expired())
+    };
+    match result.await {
+        Ok(location) => web::see_other(&location, &[]),
+        Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE || err.status.is_server_error() => {
+            failure_page(&ctx, lang, AppError::overloaded())
+        }
+        Err(err) if err.code == "user_banned" || err.code == "signup_disabled" => {
+            message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::CannotSignIn)
+        }
+        Err(_) => bad(StatusCode::UNAUTHORIZED),
+    }
+}
+
+/// `redirect_to#access_token=…` as GoTrue's implicit links answer.
+fn implicit_location(redirect: &str, session: &Value) -> Option<String> {
+    let mut url = url::Url::parse(redirect).ok()?;
+    let text = |name: &str| match &session[name] {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("access_token", &text("access_token"))
+        .append_pair("expires_at", &text("expires_at"))
+        .append_pair("expires_in", &text("expires_in"))
+        .append_pair("refresh_token", &text("refresh_token"))
+        .append_pair("token_type", "bearer")
+        .append_pair("type", "magiclink")
+        .finish();
+    url.set_fragment(Some(&fragment));
+    Some(url.into())
+}
+
+// ------------------------------------------------------------------ /user, /logout, keys
+
+/// The access token of the request, of the `apikey`'s project.
+async fn bearer(state: &AppState, ctx: &Ctx) -> Result<(Arc<Client>, token::AccessToken), Error> {
+    let client = client(state, ctx).await?;
+    let token = token::access_token(state, ctx).await?.ok_or(Error::bad_jwt())?;
+    if token.client_id != client.id() {
+        return Err(Error::bad_jwt());
+    }
+    Ok((client, token))
+}
+
+/// `GET /auth/v1/user`: the user, while the token's session lasts.
+async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
+    let result = async {
+        let (_, token) = bearer(&state, &ctx).await?;
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        gotrue_user(&mut conn, token.user_id, Some(token.session_id)).await?.ok_or(Error::session_not_found())
+    };
+    reply(result.await)
+}
+
+/// `POST /auth/v1/logout?scope=local|global|others`, inside the project:
+/// `local` ends the token's session; `global` revokes the user's refresh
+/// tokens of this project and ends the sessions that held them and no other
+/// project's; `others` the same except the token's session.
+async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
+    let result = async {
+        let (client, token) = bearer(&state, &ctx).await?;
+        let scope = query(raw.as_deref()).remove("scope").unwrap_or_else(|| "global".to_owned());
+        let (user, project, sid) = (token.user_id, client.row.project_id, token.session_id);
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        let wide = "WITH mine AS (DELETE FROM auth_private.refresh_tokens \
+                                   WHERE user_id = $1::uuid AND project_id = $2::uuid AND ($4::boolean OR session_id <> $3::uuid) \
+                                   RETURNING session_id) \
+                    DELETE FROM auth_private.sessions s \
+                     WHERE s.user_id = $1 AND (s.id IN (SELECT session_id FROM mine) OR ($4::boolean AND s.id = $3::uuid)) \
+                       AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                        WHERE t.session_id = s.id AND t.project_id <> $2)";
+        match scope.as_str() {
+            "local" => {
+                conn.execute("DELETE FROM auth_private.sessions WHERE id = $1 AND user_id = $2", params![sid, user])
+                    .await?;
+            }
+            "global" | "others" => {
+                let everywhere = scope == "global";
+                conn.run(&[statement(wide, params![user, project, sid, everywhere])]).await?;
+            }
+            _ => return Err(Error::validation("scope must be local, global or others")),
+        }
+        Ok(())
+    };
+    match result.await {
+        Ok(()) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response.headers_mut().insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
+            response
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /auth/v1/.well-known/jwks.json`: the workspace's public keys.
+async fn jwks(State(state): State<AppState>, ctx: Ctx) -> Response {
+    match key_set(&state, ctx.tenant.workspace_id).await {
+        Ok(keys) => {
+            let mut response = (StatusCode::OK, axum::Json(keys.jwks())).into_response();
+            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=600"));
+            response
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_flows_round_trip_and_stay_apart_from_the_pages() {
+        let flow = LinkFlow {
+            c: "abcdefghij".into(),
+            r: "https://app.example.test/auth/callback".into(),
+            e: "preview".into(),
+            ch: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
+            n: true,
+        };
+        let stored = flow.encode();
+        assert!(stored.starts_with(FLOW_PREFIX));
+        let back = LinkFlow::decode(&stored).expect("decodes");
+        assert_eq!(back.env(), EnvironmentKind::Preview);
+        assert_eq!(back.ch.as_deref(), flow.ch.as_deref());
+        // A page code's flow is `<intent>|<sealed flow>`.
+        assert!(LinkFlow::decode("signin|abc").is_none());
+    }
+
+    #[test]
+    fn challenges_are_s256_only() {
+        let with = |c: Option<&str>, m: Option<&str>| OtpBody {
+            email: None,
+            create_user: true,
+            code_challenge: c.map(str::to_owned),
+            code_challenge_method: m.map(str::to_owned),
+        };
+        let good = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(challenge_of(&with(None, None)).ok().flatten(), None);
+        assert_eq!(challenge_of(&with(Some(good), Some("s256"))).ok().flatten().as_deref(), Some(good));
+        assert!(challenge_of(&with(Some(good), Some("plain"))).is_err());
+        assert!(challenge_of(&with(Some("short"), Some("S256"))).is_err());
+    }
+
+    #[test]
+    fn implicit_links_put_the_tokens_in_the_fragment() {
+        let session = json!({ "access_token": "a.b.c", "expires_at": 1700000600, "expires_in": 600,
+                              "refresh_token": "r-1", "token_type": "bearer" });
+        let location = implicit_location("https://app.example.test/auth/callback?x=1", &session).expect("url");
+        let url = url::Url::parse(&location).expect("parses");
+        assert_eq!(url.query(), Some("x=1"));
+        let fragment: HashMap<String, String> =
+            url::form_urlencoded::parse(url.fragment().unwrap_or("").as_bytes()).into_owned().collect();
+        assert_eq!(fragment["access_token"], "a.b.c");
+        assert_eq!(fragment["expires_in"], "600");
+        assert_eq!(fragment["type"], "magiclink");
+    }
+}

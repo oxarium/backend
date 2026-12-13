@@ -27,6 +27,7 @@ pub mod clients;
 pub mod device;
 pub mod flow;
 pub mod google;
+pub mod gotrue;
 pub mod keys;
 pub mod limits;
 pub mod mail;
