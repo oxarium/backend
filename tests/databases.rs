@@ -2011,7 +2011,15 @@ impl Apps<'_> {
             if done(&d) {
                 return d;
             }
-            assert!(started.elapsed() < Duration::from_secs(30), "deployment stuck: {d}");
+            if started.elapsed() >= Duration::from_secs(30) {
+                let job: (Option<String>, Option<String>, Option<Value>, String) =
+                    sqlx::query_as("SELECT job, job_state, job_error, status FROM deployments WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&self.c.app.db)
+                        .await
+                        .unwrap();
+                panic!("deployment stuck: job {job:?} {d}");
+            }
             self.run(exit).await;
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
@@ -2117,6 +2125,9 @@ async fn deployments_plan_and_run_migrations_and_the_release_command() {
     assert_eq!(held["migrations"]["applied_count"], 1);
     assert_eq!(held["migrations"]["destructive"], true);
     assert_eq!(held["migrations"]["pending"][1]["findings"][0]["kind"], "drop");
+    // d1 serves: the drop runs only after the switch (#27).
+    assert_eq!(held["migrations"]["after_switch"], json!(["0003_drop.sql"]));
+    assert_eq!(held["migrations"]["after_switch_state"], Value::Null);
     assert_eq!(held["release_command"], Value::Null);
     let approval = app.get(&format!("/v1/approvals/{}", uuid_at(&held, "/approval_id")), owner).await;
     approval.assert(StatusCode::OK, "");
@@ -2128,13 +2139,17 @@ async fn deployments_plan_and_run_migrations_and_the_release_command() {
     app.post_empty(&format!("/v1/approvals/{}/approve", uuid_at(&held, "/approval_id")), owner)
         .await
         .assert(StatusCode::OK, "");
-    let d = apps.finish(d2, None).await;
+    let d = apps.until(d2, None, |d| d["migrations"]["after_switch_state"] == "done").await;
     assert_eq!(d["status"], "ready", "{d}");
     assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 2);
     assert_eq!(
         c.scalar(&db_ref, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'items'").await,
         1
     );
+    let audited = c.audit_actions("deployment.migrations_applied").await;
+    let after: Vec<&Value> = audited.iter().filter(|e| e["metadata"]["after_switch"] == true).collect();
+    assert_eq!(after.len(), 1, "{audited:?}");
+    assert_eq!(after[0]["metadata"]["applied"], json!(["0003_drop.sql"]));
 
     // 3. A failing migration fails the deployment with file, line and
     // SQLSTATE; earlier files stay applied; the old version keeps serving.
@@ -2210,6 +2225,22 @@ async fn deployments_plan_and_run_migrations_and_the_release_command() {
     let d = apps.finish(d7, None).await;
     assert_eq!(d["status_message"], "approval_rejected");
     assert_eq!(c.scalar(&db_ref, "SELECT count(*) FROM pg_tables WHERE tablename = 'extra'").await, 0);
+
+    // A contract file that fails after the switch leaves the release
+    // serving; the failure is recorded and audited (#27).
+    let gone = ("0007_gone.sql", "ALTER TABLE missing_table DROP COLUMN x;");
+    let d9 = apps.deploy(owner, prod, 9, PLAIN, &[init, notes, drop, more, gone]).await;
+    let held = apps.finish(d9, None).await;
+    assert_eq!(held["migrations"]["after_switch"], json!(["0007_gone.sql"]), "{held}");
+    app.post_empty(&format!("/v1/approvals/{}/approve", uuid_at(&held, "/approval_id")), owner)
+        .await
+        .assert(StatusCode::OK, "");
+    let d = apps.until(d9, None, |d| d["migrations"]["after_switch_state"] == "failed").await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert!(d["migrations"]["after_switch_error"].as_str().unwrap().contains("0007_gone.sql:1"), "{d}");
+    assert_eq!(apps.web_image(prod).await, image("web", 9));
+    let audited = c.audit_actions("deployment.migrations_applied").await;
+    assert!(audited.iter().any(|e| e["metadata"]["after_switch"] == true && e["metadata"]["failed"] == true));
 
     // A release command must name a service the deployment releases.
     let source = json!({
