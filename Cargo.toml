@@ -80,6 +80,9 @@ governor = { version = "0.10.4", default-features = false, features = ["std"] }
 # `no_thp`: without it mimalloc asks for transparent huge pages and the idle
 # heap is resident in 2 MiB steps (as in ../http-router).
 mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
+# Listening sockets passed by systemd (socket activation): the self-host
+# installer restarts the backend without refusing connections.
+listenfd = "1.0.2"
 
 [dev-dependencies]
 # WebSocket client for the tunnel tests (the version axum's `ws` uses).

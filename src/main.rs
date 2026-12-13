@@ -72,10 +72,8 @@ async fn run(config: Config) -> Result<(), String> {
     let bind_addr = config.bind_addr;
     let agent_addr = config.fleet.bind_addr;
     let state = AppState::new(config, db, passwords).await.map_err(|e| format!("startup: {e}"))?;
-    let listener =
-        tokio::net::TcpListener::bind(bind_addr).await.map_err(|e| format!("cannot bind {bind_addr}: {e}"))?;
-    let agent_listener =
-        tokio::net::TcpListener::bind(agent_addr).await.map_err(|e| format!("cannot bind {agent_addr}: {e}"))?;
+    let listener = server::listener("api", bind_addr).await?;
+    let agent_listener = server::listener("agent", agent_addr).await?;
     tracing::info!(addr = %bind_addr, version = env!("CARGO_PKG_VERSION"), "listening");
     tracing::info!(
         addr = %agent_addr,
@@ -120,7 +118,7 @@ async fn run(config: Config) -> Result<(), String> {
     // The auth runtime (sign-in hosts), when end-user sign-in is usable.
     let auth_runtime = if state.config.auth_enabled() {
         let addr = state.config.auth.bind_addr;
-        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"))?;
+        let listener = server::listener("auth", addr).await?;
         tracing::info!(addr = %addr, domain = ?state.config.auth.domain, "auth runtime listening");
         let app = oxarium_backend::enduser::runtime::router(state.clone());
         Some(tokio::spawn(server::serve(listener, app, stopped(stop_rx.clone()))))

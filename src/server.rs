@@ -1,9 +1,11 @@
 //! Connection handling: HTTP/1.1 only, with header read timeout and header
 //! size/count limits, the peer address recorded per request, WebSocket
 //! upgrades (the database tunnel), and graceful shutdown (stop accepting,
-//! drain in-flight requests for up to 30 s).
+//! drain in-flight requests for up to 30 s), and listening sockets passed by
+//! systemd (socket activation).
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::Router;
@@ -42,6 +44,27 @@ pub fn raise_open_files_limit() -> Option<u64> {
 /// The open-files soft limit (`None`: unlimited).
 pub fn open_files_limit() -> Option<u64> {
     rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}
+
+/// A listening socket: the one systemd passed under `name` (`api`, `agent`,
+/// `auth`; socket activation with `LISTEN_FDNAMES`), else a new one bound to
+/// `addr`. With socket activation the sockets outlive the process, so a
+/// restart (the self-host installer's upgrade) queues new connections in the
+/// kernel while the old process drains, instead of refusing them.
+pub async fn listener(name: &str, addr: SocketAddr) -> Result<tokio::net::TcpListener, String> {
+    let passed = std::env::var("LISTEN_FDNAMES").ok().and_then(|names| names.split(':').position(|n| n == name));
+    if let Some(index) = passed {
+        let socket = listenfd::ListenFd::from_env()
+            .take_tcp_listener(index)
+            .map_err(|e| format!("socket {name} from systemd: {e}"))?;
+        if let Some(socket) = socket {
+            socket.set_nonblocking(true).map_err(|e| format!("socket {name} from systemd: {e}"))?;
+            let socket = tokio::net::TcpListener::from_std(socket).map_err(|e| format!("socket {name}: {e}"))?;
+            tracing::info!(socket = name, addr = ?socket.local_addr().ok(), "listening on a socket from systemd");
+            return Ok(socket);
+        }
+    }
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"))
 }
 
 pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
