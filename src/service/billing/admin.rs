@@ -133,7 +133,7 @@ pub struct PaymentDetail {
     pub review: Option<Review>,
     pub events: Vec<Event>,
     /// Filled by the webhook outbox once it delivers billing events.
-    pub deliveries: Vec<Value>,
+    pub deliveries: Vec<crate::service::webhooks::Delivery>,
 }
 
 /// The payment `payment_id` of the project, or `404`.
@@ -164,6 +164,12 @@ pub async fn payment(
     };
     let receipt_url =
         if row.receipt_number.is_some() { Some(checkout::receipt_url(state, &slug, row.id).await?) } else { None };
+    // The relay names a payment's events by its reference.
+    let deliveries = repo::webhooks::deliveries_of_subject(&state.db, row.project_id, &row.reference, "payment.", 50)
+        .await?
+        .into_iter()
+        .map(crate::service::webhooks::Delivery::of)
+        .collect();
     Ok(PaymentDetail {
         payment: Payment::from(&row),
         metadata: row.metadata,
@@ -171,7 +177,7 @@ pub async fn payment(
         receipt_url,
         review: row.review,
         events,
-        deliveries: Vec::new(),
+        deliveries,
     })
 }
 

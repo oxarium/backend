@@ -496,6 +496,12 @@ async fn xendit_virtual_account_tops_up_a_ledger() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["data"]["payment"]["reference"], reference.as_str(), "{body}");
     assert_eq!(body["data"]["payment"]["amount"], 50_000);
+    // The payment's detail lists the deliveries of its own events.
+    let r = app.get(&format!("/v1/projects/{}/payments/{id}", shop.project), &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    let deliveries = r.body["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 3, "{}", r.text);
+    assert!(deliveries.iter().all(|d| d["event"].as_str().unwrap().starts_with("payment.")), "{}", r.text);
     assert_eq!(
         shop.count("SELECT (SELECT COALESCE(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) FROM ledger.entries)::bigint").await,
         -120

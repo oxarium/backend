@@ -121,7 +121,7 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    fn of(row: DeliveryRow) -> Self {
+    pub(crate) fn of(row: DeliveryRow) -> Self {
         Self {
             id: row.id,
             webhook_id: row.endpoint_id,
