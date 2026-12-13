@@ -96,3 +96,11 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Dev builds: line tables for our code (panics and backtraces keep file:line),
+# no debug info for dependencies. Cuts link time, disk writes and target/ size.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
