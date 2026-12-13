@@ -1479,6 +1479,8 @@ pub struct RouteRow {
     pub project_id: Uuid,
     /// The project collects analytics.
     pub analytics: bool,
+    /// Page views the project does not count (insights.md "Settings").
+    pub excluded_paths: Vec<String>,
     pub name: String,
     pub tier: String,
     pub public: bool,
@@ -1511,7 +1513,7 @@ pub struct RouteRow {
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
         "SELECT r.id AS runtime_id, r.environment_id, r.project_id, COALESCE(a.enabled, false) AS analytics, \
-                s.name, r.tier, r.public, r.route_status, \
+                COALESCE(a.excluded_paths, '{}') AS excluded_paths, s.name, r.tier, r.public, r.route_status, \
                 (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL) AS suspended, \
                 (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
                 e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \

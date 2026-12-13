@@ -314,7 +314,7 @@ pub async fn update_settings(
         return Err(AppError::not_found());
     }
     let current = repo::analytics::settings(&mut *tx, project.id).await?;
-    let mut excluded_paths = req.excluded_paths.unwrap_or(current.excluded_paths);
+    let mut excluded_paths = req.excluded_paths.unwrap_or_else(|| current.excluded_paths.clone());
     excluded_paths.sort_unstable();
     excluded_paths.dedup();
     let next = SettingsRow {
@@ -340,8 +340,9 @@ pub async fn update_settings(
     .await?;
     tx.commit().await?;
     state.analytics.forget_project(project.id);
-    if next.enabled != current.enabled {
-        // Routers learn which services collect from the routes snapshot.
+    if next.enabled != current.enabled || (next.enabled && next.excluded_paths != current.excluded_paths) {
+        // Routers learn which services collect, and what they leave out,
+        // from the routes snapshot.
         crate::compute::routes::changed(state).await;
     }
     Ok(Settings::of(project.id, next))

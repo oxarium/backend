@@ -494,6 +494,23 @@ async fn router_report_snapshot_and_back_pressure() {
     assert!(service(&after.0, blog_web).get("analytics").is_none());
     assert_eq!(after.0["analytics"]["salt"], salt, "one salt per day");
 
+    // Excluded paths reach the routers too, so they drop those page views
+    // before batching; the snapshot changes when only they change.
+    let r = app
+        .patch(
+            &format!("/v1/projects/{shop}/analytics/settings"),
+            &owner.auth,
+            json!({ "excluded_paths": ["/admin*", "/health"] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let excluded = router.snapshot().await;
+    assert!(excluded.generation() > after.generation(), "a change of excluded paths reaches the routers");
+    assert_eq!(
+        service(&excluded.0, shop_web)["analytics"],
+        json!({ "project_id": shop, "excluded_paths": ["/admin*", "/health"] })
+    );
+
     let report = |n: u64| {
         json!([
             { "id": shop_web, "requests": 3, "status_2xx": 3, "latency_p50_ms": 4, "latency_p95_ms": 30,

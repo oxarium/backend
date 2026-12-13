@@ -219,6 +219,10 @@ struct Service {
 struct ServiceAnalytics {
     /// Goes into the visitor hash with the snapshot's salt.
     project_id: Uuid,
+    /// Page views the router drops before batching: an exact path, or a
+    /// prefix when the rule ends in `*` (fleet-protocol.md).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_paths: Vec<String>,
 }
 
 /// How an instance appears among a service's upstreams (`None`: not at all).
@@ -352,7 +356,9 @@ fn start(row: &RouteRow) -> Current {
                 max_body_bytes: MAX_BODY_BYTES,
                 response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
             },
-            analytics: row.analytics.then_some(ServiceAnalytics { project_id: row.project_id }),
+            analytics: row
+                .analytics
+                .then(|| ServiceAnalytics { project_id: row.project_id, excluded_paths: row.excluded_paths.clone() }),
             upstreams: Vec::new(),
         },
         serving: 0,
