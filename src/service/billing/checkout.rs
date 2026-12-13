@@ -600,7 +600,8 @@ async fn apply(
     Ok(())
 }
 
-/// Asks the provider about `payment` and applies the answer.
+/// Asks the provider about `payment` and applies the answer; what the
+/// provider said (`None`: nothing to ask).
 pub async fn sync(
     state: &AppState,
     workspace_id: Uuid,
@@ -608,11 +609,11 @@ pub async fn sync(
     connection: &ConnectionRow,
     payment: &PaymentRow,
     source: &str,
-) -> AppResult<()> {
+) -> AppResult<Option<RemoteStatus>> {
     let kind = ProviderKind::parse(&connection.provider);
     let (Some(adapter), Some(provider_ref)) = (kind.and_then(provider::provider), payment.provider_ref.as_deref())
     else {
-        return Ok(());
+        return Ok(None);
     };
     let credentials = connections::credentials(state, connection)?;
     let ctx = Ctx { state, mode: payment.mode, credentials: &credentials };
@@ -626,7 +627,7 @@ pub async fn sync(
     apply(state, workspace_id, slug, payment, &remote, source).await?;
     let mut conn = connect(state, workspace_id).await?;
     payments::checked(&mut conn, payment.id, remote.payment_ref.as_deref()).await?;
-    Ok(())
+    Ok(Some(remote.status))
 }
 
 /// What a notification did (the HTTP answer is `200` for all but
@@ -678,10 +679,15 @@ pub async fn notify(
         return Ok(Notified::Ignored("replay"));
     }
     drop(conn);
-    sync(state, tenant.workspace_id, &tenant.slug, &connection, &payment, "notification").await?;
-    // Stored after it was applied: a failed attempt is retried by the provider.
-    let mut conn = connect(state, tenant.workspace_id).await?;
-    payments::remember_event(&mut conn, connection.id, &notification.event_key, Some(payment.id)).await?;
+    let said = sync(state, tenant.workspace_id, &tenant.slug, &connection, &payment, "notification").await?;
+    // Stored after it was applied (a failed attempt is retried by the
+    // provider), and only once the provider's own answer is final: a
+    // notification that runs ahead of the provider, or lies, must not make
+    // the true one that follows look like a replay.
+    if said.is_some_and(|status| status != RemoteStatus::Pending) {
+        let mut conn = connect(state, tenant.workspace_id).await?;
+        payments::remember_event(&mut conn, connection.id, &notification.event_key, Some(payment.id)).await?;
+    }
     Ok(Notified::Applied)
 }
 
