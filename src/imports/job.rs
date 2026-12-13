@@ -153,14 +153,26 @@ async fn import(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), 
             let mut src = source::connect(state, &source).await?;
             let cat = catalog::read(&mut src).await?;
             if !restored {
-                // What will be restored is visible while the job waits.
-                report.database = Some(restore::describe(&cat, &[]));
-                save(state, row, lease, &report).await?;
                 let db = repo::databases::for_environment(&state.db, env_id)
                     .await?
                     .ok_or_else(|| JobError::new("database_not_ready", "The preview environment has no database."))?;
-                let restored = restore_into(state, row, lease, &mut src, &cat, db.id, false).await?;
-                report.database = Some(restored);
+                let previous = report.database.take().filter(|d| d.committing);
+                let committed = previous.is_some() && committed_before(state, lease, db.id, &cat).await?;
+                if let (true, Some(mut done)) = (committed, previous) {
+                    // The worker before stopped after its commit, before
+                    // recording it: the tables are its restore.
+                    done.committing = false;
+                    done.restored = true;
+                    report.database = Some(done);
+                } else {
+                    // What will be restored is visible while the job waits.
+                    report.database = Some(restore::describe(&cat, &[]));
+                    save(state, row, lease, &report).await?;
+                    let staged = restore_into(state, row, lease, &mut src, &cat, db.id, false).await?;
+                    report.database = Some(staged.committing());
+                    save(state, row, lease, &report).await?;
+                    report.database = Some(staged.commit(lease).await?);
+                }
                 save(state, row, lease, &report).await?;
             }
             if report.auth.is_none() {
@@ -231,9 +243,48 @@ async fn wait_ready(state: &AppState, lease: &Lease, database_id: Uuid) -> Resul
     }
 }
 
+type Target = crate::db::pgwire::PgConn<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+/// A restore that ran in its transaction and waits for the commit. The
+/// caller stores [`Staged::committing`] first: the commit and the stored
+/// report are in two databases, so a job taken over in between must be able
+/// to tell its own committed restore from tables of someone else.
+struct Staged {
+    dst: Target,
+    report: DatabaseReport,
+}
+
+impl Staged {
+    /// The report as stored just before the commit.
+    fn committing(&self) -> DatabaseReport {
+        DatabaseReport { committing: true, ..self.report.clone() }
+    }
+
+    async fn commit(mut self, lease: &Lease) -> Result<DatabaseReport, JobError> {
+        lease.check()?;
+        restore::commit(&mut self.dst).await?;
+        self.dst.close().await;
+        Ok(DatabaseReport { restored: true, committing: false, ..self.report })
+    }
+}
+
+/// Whether the target has tables in the schemas `cat` restores: after a
+/// stored `committing`, the commit went through (the database had none
+/// before: a fresh preview, or a production checked by `target_not_empty`).
+async fn committed_before(state: &AppState, lease: &Lease, database_id: Uuid, cat: &Catalog) -> Result<bool, JobError> {
+    let db = wait_ready(state, lease, database_id).await?;
+    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
+        .await
+        .map_err(|_| JobError::new("database_not_ready", "The target database could not be reached."))?;
+    let found = restore::existing_tables(&mut dst, &restore::restored_schemas(cat)).await?;
+    dst.close().await;
+    Ok(found > 0)
+}
+
 /// Requests the allowed extensions, waits for the database and for them,
-/// and restores `cat` into it in one transaction. `cutover`: refuse a
-/// database that already has tables in an imported schema.
+/// and restores `cat` into it in one transaction, left open for the caller
+/// to commit. `cutover`: refuse a database that already has tables in an
+/// imported schema.
 async fn restore_into(
     state: &AppState,
     row: &ImportRow,
@@ -242,7 +293,7 @@ async fn restore_into(
     cat: &Catalog,
     database_id: Uuid,
     cutover: bool,
-) -> Result<DatabaseReport, JobError> {
+) -> Result<Staged, JobError> {
     let wanted: Vec<Extension> = cat.extensions.iter().filter_map(|e| Extension::parse(&e.name)).collect();
     request_extensions(state, row, database_id, &wanted).await?;
     let db = wait_ready(state, lease, database_id).await?;
@@ -267,12 +318,8 @@ async fn restore_into(
     restore::begin(&mut dst).await?;
     let mut restorer = Restorer::new(src, &mut dst, restore::describe(cat, &installed));
     restorer.run(cat).await?;
-    let mut done = restorer.report;
-    lease.check()?;
-    restore::commit(&mut dst).await?;
-    dst.close().await;
-    done.restored = true;
-    Ok(done)
+    let report = restorer.report;
+    Ok(Staged { dst, report })
 }
 
 fn check(name: &str, status: &str, detail: String) -> Check {
@@ -354,19 +401,41 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
         .await?
         .ok_or_else(|| JobError::internal("production environment vanished"))?;
     crate::service::imports::cutover_started(state, row).await?;
-    if row.has("supabase") && (cut.database.is_none() || cut.users.is_none()) {
+    let committing = |step: &Option<Value>| step.as_ref().is_some_and(|s| s.get("committing").is_some());
+    if row.has("supabase") && (cut.database.is_none() || committing(&cut.database) || cut.users.is_none()) {
         let source = open_source(state, row)?;
         let mut src = source::connect(state, &source).await?;
         let cat = catalog::read(&mut src).await?;
-        if cut.database.is_none() {
+        if cut.database.is_none() || committing(&cut.database) {
             let database_id = ensure_database(state, row, &prod).await?;
-            let done = restore_into(state, row, lease, &mut src, &cat, database_id, true).await?;
-            cut.database = Some(json!({
-                "database_id": database_id,
-                "tables": done.tables.iter().filter(|t| t.status == "imported").count(),
-                "rows": done.tables.iter().filter_map(|t| t.rows_written).sum::<u64>(),
-                "failed": done.failed.len() + done.tables.iter().filter(|t| t.status != "imported").count(),
-            }));
+            let previous = cut.database.take().filter(|d| d.get("committing").is_some());
+            let committed = previous.is_some() && committed_before(state, lease, database_id, &cat).await?;
+            if let (true, Some(mut done)) = (committed, previous) {
+                // Committed by the worker before, which stopped before
+                // recording it.
+                if let Some(map) = done.as_object_mut() {
+                    map.remove("committing");
+                }
+                cut.database = Some(done);
+            } else {
+                let staged = restore_into(state, row, lease, &mut src, &cat, database_id, true).await?;
+                let done = &staged.report;
+                let mut summary = json!({
+                    "database_id": database_id,
+                    "tables": done.tables.iter().filter(|t| t.status == "imported").count(),
+                    "rows": done.tables.iter().filter_map(|t| t.rows_written).sum::<u64>(),
+                    "failed": done.failed.len() + done.tables.iter().filter(|t| t.status != "imported").count(),
+                });
+                summary["committing"] = json!(true);
+                cut.database = Some(summary.clone());
+                report.cutover = Some(cut.clone());
+                save(state, row, lease, &report).await?;
+                staged.commit(lease).await?;
+                if let Some(map) = summary.as_object_mut() {
+                    map.remove("committing");
+                }
+                cut.database = Some(summary);
+            }
             report.cutover = Some(cut.clone());
             save(state, row, lease, &report).await?;
         }
@@ -508,7 +577,16 @@ async fn add_domains(
     // Plain domains first, so a redirect finds its target.
     let mut order: Vec<&mut DomainReport> = vercel.domains.iter_mut().filter(|d| d.status == "staged").collect();
     order.sort_by_key(|d| d.redirect.is_some());
+    // Already on production: added by an attempt that stopped before it
+    // recorded the step (or by hand). Not added twice, not reported taken.
+    let present: Vec<String> =
+        repo::domains::of_environment(&mut *tx, prod.id).await?.into_iter().map(|d| d.hostname).collect();
     for domain in order {
+        if present.iter().any(|h| h.eq_ignore_ascii_case(&domain.name)) {
+            domain.status = "added".to_owned();
+            added.push(domain.name.clone());
+            continue;
+        }
         let Some(service_id) = service_id else {
             domain.status = "invalid".to_owned();
             continue;

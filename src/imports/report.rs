@@ -60,6 +60,11 @@ pub struct DatabaseReport {
     /// The restore committed (a job taken over skips it).
     #[serde(default)]
     pub restored: bool,
+    /// Stored just before the commit: a job taken over that finds the
+    /// tables knows the commit went through and keeps these counts instead
+    /// of restoring twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub committing: bool,
 }
 
 impl DatabaseReport {
