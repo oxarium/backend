@@ -72,6 +72,50 @@ pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) 
     Ok(rows.len())
 }
 
+#[derive(serde::Deserialize)]
+struct JsonRow {
+    id: Uuid,
+    #[serde(rename = "type")]
+    event_type: String,
+    project_id: Option<Uuid>,
+    payload: Value,
+}
+
+/// [`relay`] over a Workspace DB connection of [`crate::wsdb`] (the way the
+/// control plane reaches a Workspace DB in production: as `platform`
+/// through a DB router). Same rules: the control-plane commit comes first,
+/// then the rows are deleted.
+pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: OutboxTable) -> AppResult<usize> {
+    ws.begin().await?;
+    let rows: Vec<JsonRow> = ws
+        .query(
+            &format!(
+                "SELECT jsonb_build_object('id', o.id, 'type', o.type, 'project_id', o.project_id, 'payload', o.payload) \
+                   FROM {} o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
+                table.name()
+            ),
+            crate::params![BATCH],
+        )
+        .await?;
+    if rows.is_empty() {
+        ws.rollback().await?;
+        return Ok(0);
+    }
+    let rows: Vec<Row> = rows
+        .into_iter()
+        .map(|r| Row { id: r.id, event_type: r.event_type, project_id: r.project_id, payload: r.payload })
+        .collect();
+    enqueue_rows(state, &rows).await?;
+    let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+    ws.execute(
+        &format!("DELETE FROM {} WHERE id = ANY(string_to_array($1, ',')::uuid[])", table.name()),
+        crate::params![ids.join(",")],
+    )
+    .await?;
+    ws.commit().await?;
+    Ok(rows.len())
+}
+
 /// Queues the events of outbox rows in one control-plane transaction.
 async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
     let projects: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
