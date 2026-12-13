@@ -1,0 +1,977 @@
+//! Billing (iteration 6, `contract-it6/billing.md`): checkout to receipt
+//! through the three providers' simulators and by manual transfer,
+//! notifications (signatures, replays), refunds, subscriptions,
+//! entitlements, reconciliation and the summaries. No real provider is
+//! ever called: `BILLING_*_URL` point at `common::providers`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use axum::body::Body;
+use common::providers::{self, Hook, Providers};
+use common::stack::{HOST, Stack};
+use common::{Auth, Resp};
+use http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct Shop {
+    stack: Stack,
+    providers: Providers,
+    project: Uuid,
+    environment: Uuid,
+    key: String,
+}
+
+impl Shop {
+    async fn open() -> Self {
+        let providers = Providers::start().await;
+        let env = providers.env();
+        let stack = Stack::start_with(|vars| {
+            for (k, v) in env {
+                vars.insert(k.to_owned(), v);
+            }
+        })
+        .await;
+        let (project, environment) =
+            stack.app.create_project(&stack.owner.auth, stack.owner.workspace_id, "Acme Shop").await;
+        let r = stack
+            .app
+            .post_empty(&format!("/v1/environments/{environment}/auth/secret-key/rotate"), &stack.owner.auth)
+            .await;
+        r.assert(StatusCode::OK, "");
+        let key = r.body["secret_key"].as_str().unwrap().to_owned();
+        Self { stack, providers, project, environment, key }
+    }
+
+    /// A request to the workspace host (the auth runtime's listener).
+    async fn send(&self, req: Request<Body>) -> Resp {
+        let router = oxarium_backend::enduser::runtime::router(self.stack.app.state.clone());
+        let response = router.oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Resp { status, headers, body, text }
+    }
+
+    fn request(&self, method: Method, path: &str, key: Option<&str>) -> http::request::Builder {
+        let mut req = Request::builder().method(method).uri(path).header("host", HOST);
+        if let Some(key) = key {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        req
+    }
+
+    /// The server API, as the project's backend calls it.
+    async fn api(&self, method: Method, path: &str, body: Option<Value>, idempotency: Option<&str>) -> Resp {
+        let mut req = self.request(method, path, Some(&self.key));
+        if let Some(key) = idempotency {
+            req = req.header("idempotency-key", key);
+        }
+        let body = match body {
+            Some(value) => {
+                req = req.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        self.send(req.body(body).unwrap()).await
+    }
+
+    async fn page(&self, path: &str) -> Resp {
+        self.send(self.request(Method::GET, path, None).body(Body::empty()).unwrap()).await
+    }
+
+    async fn form(&self, path: &str, body: &str) -> Resp {
+        let req = self.request(Method::POST, path, None).header("content-type", "application/x-www-form-urlencoded");
+        self.send(req.body(Body::from(body.to_owned())).unwrap()).await
+    }
+
+    async fn hook(&self, connection: &str, hook: &Hook) -> Resp {
+        let mut req = self.request(Method::POST, &format!("/webhooks/{connection}"), None);
+        for (name, value) in &hook.headers {
+            req = req.header(*name, value);
+        }
+        self.send(req.body(Body::from(hook.body.clone())).unwrap()).await
+    }
+
+    /// Connects a provider for the project; the connection's id.
+    async fn connect(&self, provider: &str, mode: &str, body: Value) -> String {
+        let path = format!("/v1/projects/{}/billing/connections/{provider}/{mode}", self.project);
+        let r = self.stack.app.put(&path, &self.stack.owner.auth, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn product(&self, body: Value) -> Value {
+        let r =
+            self.stack.app.post(&format!("/v1/projects/{}/products", self.project), &self.stack.owner.auth, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        r.body
+    }
+
+    /// A checkout; the response body and the path of its page.
+    async fn checkout(&self, body: Value, key: &str) -> (Value, String) {
+        let r = self.api(Method::POST, "/v1/checkouts", Some(body), Some(key)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let url = r.body["checkout_url"].as_str().unwrap();
+        let prefix = format!("https://{HOST}");
+        assert!(url.starts_with(&prefix), "{url}");
+        let path = url[prefix.len()..].to_owned();
+        (r.body, path)
+    }
+
+    async fn payment(&self, id: &str) -> Value {
+        let r = self.api(Method::GET, &format!("/v1/payments/{id}"), None, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        self.stack.scalar(sql).await
+    }
+
+    async fn exec(&self, sql: &str) {
+        use sqlx::Connection;
+        let mut admin = self.stack.admin().await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+    }
+
+    /// Enables test payments in the production environment.
+    async fn allow_test(&self) {
+        let path = format!("/v1/projects/{}/billing/settings", self.project);
+        let r = self.stack.app.patch(&path, &self.stack.owner.auth, json!({ "allow_test_in_production": true })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+
+    async fn close(self) {
+        self.stack.teardown().await;
+    }
+}
+
+fn midtrans() -> Value {
+    json!({ "methods": ["qris", "virtual_account", "ewallet"], "credentials": { "server_key": providers::MIDTRANS_KEY } })
+}
+
+#[tokio::test]
+async fn midtrans_qris_from_checkout_to_refund() {
+    let shop = Shop::open().await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    let alice = shop.stack.user("alice@example.com").await;
+    shop.product(json!({ "key": "pro", "name": "Pro <plan>", "kind": "one_time", "amount": 150_000,
+                         "entitlement": "pro", "access_days": 30 }))
+        .await;
+    let body = json!({ "product": "pro", "user_id": alice, "success_url": "https://shop.example.com/thanks",
+                       "metadata": { "order": 7 } });
+
+    // No key, a wrong key, another host: nothing.
+    let r = shop.send(shop.request(Method::POST, "/v1/checkouts", None).body(Body::empty()).unwrap()).await;
+    r.assert(StatusCode::UNAUTHORIZED, "");
+    let wrong = format!("{}x", &shop.key[..shop.key.len() - 1]);
+    let req = shop.request(Method::GET, "/v1/payments", Some(&wrong)).body(Body::empty()).unwrap();
+    shop.send(req).await.assert(StatusCode::UNAUTHORIZED, "");
+
+    // Production takes live payments only, until the project allows test ones.
+    let connection = shop.connect("midtrans", "test", midtrans()).await;
+    shop.api(Method::POST, "/v1/checkouts", Some(body.clone()), Some("order-0007"))
+        .await
+        .assert(StatusCode::CONFLICT, "no_payment_connection");
+    shop.allow_test().await;
+
+    shop.api(Method::POST, "/v1/checkouts", Some(json!({ "product": "nope", "user_id": alice })), Some("order-0000"))
+        .await
+        .assert(StatusCode::NOT_FOUND, "");
+    shop.api(
+        Method::POST,
+        "/v1/checkouts",
+        Some(json!({ "product": "pro", "user_id": alice, "amount": 5 })),
+        Some("order-0000"),
+    )
+    .await
+    .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    shop.api(
+        Method::POST,
+        "/v1/checkouts",
+        Some(json!({ "product": "pro", "user_id": Uuid::now_v7() })),
+        Some("order-0000"),
+    )
+    .await
+    .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+
+    let (created, path) = shop.checkout(body.clone(), "order-0007").await;
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+    assert_eq!(created["payment"]["status"], "pending");
+    assert_eq!(created["payment"]["mode"], "test");
+    assert_eq!(created["payment"]["amount"], 150_000);
+    assert!(reference.ends_with("-000001"), "{reference}");
+    // The same key and request: the same payment. Another request: refused.
+    let again = shop.api(Method::POST, "/v1/checkouts", Some(body.clone()), Some("order-0007")).await;
+    assert_eq!(
+        (again.status, &again.body["payment"]["id"]),
+        (StatusCode::OK, &created["payment"]["id"]),
+        "{}",
+        again.text
+    );
+    let mut other = body.clone();
+    other["metadata"] = json!({ "order": 8 });
+    shop.api(Method::POST, "/v1/checkouts", Some(other), Some("order-0007"))
+        .await
+        .assert(StatusCode::CONFLICT, "idempotency_key_reused");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, 1);
+
+    // The page: escaped text, a strict policy, the methods of the connection.
+    let page = shop.page(&path).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.text.contains("Pro &lt;plan&gt;") && !page.text.contains("<plan>"), "{}", page.text);
+    assert!(page.text.contains("Rp 150.000") && page.text.contains("Pay with QRIS"), "{}", page.text);
+    let csp = page.headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.starts_with("default-src 'none'; style-src 'sha256-") && !csp.contains("unsafe"), "{csp}");
+    assert!(!page.text.contains("<script"));
+    let missing = shop.page("/pay/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(missing.text.contains("This link is not valid"), "{}", missing.text);
+    assert_eq!(shop.form(&format!("{path}/method"), "method=card").await.status, StatusCode::CONFLICT);
+
+    // The provider refuses once: shown on the page, and the choice is open again.
+    shop.providers.fail_next(1);
+    let refused = shop.form(&format!("{path}/method"), "method=qris").await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert!(refused.text.contains("role=\"alert\"") && refused.text.contains("Pay with QRIS"), "{}", refused.text);
+
+    let chosen = shop.form(&format!("{path}/method"), "method=qris").await;
+    assert_eq!(chosen.status, StatusCode::SEE_OTHER, "{}", chosen.text);
+    assert_eq!(chosen.headers["location"], path.as_str());
+    let page = shop.page(&path).await;
+    assert!(page.text.contains("<svg") && page.text.contains("Scan to pay"), "{}", page.text);
+    assert_eq!(page.headers["refresh"], "5");
+    // A second choice changes nothing.
+    shop.form(&format!("{path}/method"), "method=virtual_account&channel=bca").await;
+    let payment = shop.payment(&id).await;
+    assert_eq!((&payment["method"], &payment["provider"]), (&json!("qris"), &json!("midtrans")), "{payment}");
+    assert_eq!(shop.providers.txn(&reference).amount, 150_000);
+    assert_eq!(shop.providers.count("POST /v2/charge"), 2);
+
+    // A notification that says "paid" before the payer paid: the provider's
+    // own answer decides, and it says pending.
+    let mut forged = shop.providers.pay(&reference);
+    shop.providers.expire(&reference);
+    let forged_body: Value = serde_json::from_str(&forged.body).unwrap();
+    assert_eq!(forged_body["transaction_status"], "settlement");
+    shop.providers.inner.lock().unwrap().txns.iter_mut().for_each(|t| t.status = "pending");
+    shop.hook(&connection, &forged).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&id).await["status"], "pending");
+    // A bad signature is answered 200 and does nothing (not even a lookup).
+    let lookups = shop.providers.count("GET /v2/");
+    forged.body = forged.body.replace("\"signature_key\":\"", "\"signature_key\":\"0");
+    shop.hook(&connection, &forged).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.providers.count("GET /v2/"), lookups);
+    shop.hook(&Uuid::now_v7().to_string(), &forged).await.assert(StatusCode::OK, "");
+
+    // Paid: once, however often the provider says so.
+    let paid = shop.providers.pay(&reference);
+    for _ in 0..3 {
+        shop.hook(&connection, &paid).await.assert(StatusCode::OK, "");
+    }
+    let payment = shop.payment(&id).await;
+    assert_eq!(payment["status"], "paid", "{payment}");
+    let receipt = payment["receipt_number"].as_str().unwrap().to_owned();
+    assert!(receipt.contains("/000001"), "{receipt}");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.receipts").await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'payment.paid'").await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'receipt'").await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements").await, 1);
+    let r = shop.api(Method::GET, &format!("/v1/users/{alice}/entitlements"), None, None).await;
+    assert_eq!(r.body["data"][0]["entitlement"], "pro", "{}", r.text);
+    assert_eq!(r.body["data"][0]["source"], "payment");
+    assert!(r.body["data"][0]["expires_at"].is_string());
+    let page = shop.page(&path).await;
+    assert!(page.text.contains("Payment received") && page.text.contains("https://shop.example.com/thanks"));
+    assert!(page.headers.get("refresh").is_none());
+    let status = shop.page(&format!("{path}/status")).await;
+    assert_eq!(status.body, json!({ "status": "paid", "redirect": "https://shop.example.com/thanks" }));
+
+    // The dashboard: list, detail with the timeline, the receipt, numbers.
+    let base = format!("/v1/projects/{}", shop.project);
+    let list = app.get(&format!("{base}/payments?status=paid&search={}", &reference[..4]), &owner.auth).await;
+    assert_eq!(list.body["data"].as_array().unwrap().len(), 1, "{}", list.text);
+    let detail = app.get(&format!("{base}/payments/{id}"), &owner.auth).await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    assert_eq!(detail.body["metadata"], json!({ "order": 7 }));
+    assert_eq!(detail.body["checkout_url"], Value::Null);
+    let statuses: Vec<&str> =
+        detail.body["events"].as_array().unwrap().iter().filter_map(|e| e["status"].as_str()).collect();
+    assert_eq!((statuses.first(), statuses.last()), (Some(&"pending"), Some(&"paid")), "{statuses:?}");
+    let receipt_url = detail.body["receipt_url"].as_str().unwrap();
+    let page = shop.page(&receipt_url[format!("https://{HOST}").len()..]).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.text.contains(&receipt) && page.text.contains("Rp 150.000") && page.text.contains("alice"),
+        "{}",
+        page.text
+    );
+    // A checkout token does not open a receipt.
+    assert_eq!(shop.page(&path.replace("/pay/", "/receipts/")).await.status, StatusCode::NOT_FOUND);
+    let summary = app.get(&format!("{base}/billing?environment_id={}", shop.environment), &owner.auth).await;
+    assert_eq!(summary.status, StatusCode::OK, "{}", summary.text);
+    assert_eq!(summary.body["mode"], "test");
+    assert_eq!(summary.body["revenue"], json!({ "today": 150_000, "last_30d": 150_000, "previous_30d": 0 }));
+    assert_eq!(summary.body["payments"]["paid_30d"], 1);
+    assert_eq!(summary.body["daily"].as_array().unwrap().len(), 30);
+    assert_eq!(summary.body["daily"][29], 150_000);
+    assert_eq!(summary.body["connections"][0]["provider"], "midtrans");
+    assert!(!summary.text.contains(providers::MIDTRANS_KEY));
+
+    // A partial refund at the provider: a credit note, access stays.
+    let refund = shop.providers.refund(&reference, 50_000);
+    shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
+    shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
+    let payment = shop.payment(&id).await;
+    assert_eq!((&payment["status"], &payment["refunded_amount"]), (&json!("partially_refunded"), &json!(50_000)));
+    assert_eq!(shop.count("SELECT count(*) FROM billing.refunds").await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements WHERE revoked_at IS NULL").await, 1);
+    // The rest: refunded, and the access it bought ends.
+    let refund = shop.providers.refund(&reference, 100_000);
+    shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
+    let payment = shop.payment(&id).await;
+    assert_eq!((&payment["status"], &payment["refunded_amount"]), (&json!("refunded"), &json!(150_000)));
+    assert_eq!(shop.count("SELECT count(*) FROM billing.receipts WHERE kind = 'credit_note'").await, 2);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'payment.refunded'").await, 2);
+    let r = shop.api(Method::GET, &format!("/v1/users/{alice}/entitlements"), None, None).await;
+    assert_eq!(r.body["data"], json!([]));
+    let summary = app.get(&format!("{base}/billing"), &owner.auth).await;
+    assert_eq!(summary.body["revenue"]["today"], 0, "{}", summary.text);
+    let workspace = app.get(&format!("/v1/workspaces/{}/billing", owner.workspace_id), &owner.auth).await;
+    assert_eq!(workspace.status, StatusCode::OK, "{}", workspace.text);
+    // Test payments are not the workspace's revenue.
+    assert_eq!(workspace.body["by_currency"], json!([]));
+    assert_eq!(workspace.body["by_project"][0]["name"], "Acme Shop");
+    shop.close().await;
+}
+
+#[tokio::test]
+async fn xendit_virtual_account_tops_up_a_ledger() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let bob = shop.stack.user("bob@example.com").await;
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, json!({ "name": "credits", "unit": "credit" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    shop.product(json!({ "key": "credits", "name": "Credits", "kind": "top_up",
+                         "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
+        .await;
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+
+    // A top-up needs a user and an amount in range.
+    shop.api(
+        Method::POST,
+        "/v1/checkouts",
+        Some(json!({ "product": "credits", "customer": { "email": "g@example.com" }, "amount": 50_000 })),
+        Some("topup-0000"),
+    )
+    .await
+    .assert(StatusCode::UNPROCESSABLE_ENTITY, "user_required");
+    for bad in [json!(9_999), json!(1_000_001), Value::Null] {
+        shop.api(
+            Method::POST,
+            "/v1/checkouts",
+            Some(json!({ "product": "credits", "user_id": bob, "amount": bad })),
+            Some("topup-0000"),
+        )
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    }
+    let (created, path) =
+        shop.checkout(json!({ "product": "credits", "user_id": bob, "amount": 50_000 }), "topup-0001").await;
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+    let page = shop.page(&path).await;
+    assert!(page.text.contains("<option value=\"bca\">BCA</option>"), "{}", page.text);
+    assert_eq!(
+        shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await.status,
+        StatusCode::SEE_OTHER
+    );
+    let page = shop.page(&path).await;
+    assert!(page.text.contains("Transfer to this virtual account") && page.text.contains("BNI"), "{}", page.text);
+
+    // The callback token is checked; the same notification many times at
+    // once credits the balance once.
+    let paid = shop.providers.pay(&reference);
+    let mut wrong = Hook { headers: paid.headers.clone(), body: paid.body.clone() };
+    wrong.headers[1].1 = "not-the-token".to_owned();
+    shop.hook(&connection, &wrong).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&id).await["status"], "pending");
+    let sends = (0..6).map(|_| shop.hook(&connection, &paid));
+    for r in futures_util::future::join_all(sends).await {
+        r.assert(StatusCode::OK, "");
+    }
+    assert_eq!(shop.payment(&id).await["status"], "paid");
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.entries").await, 1);
+    assert_eq!(shop.count("SELECT balance FROM ledger.accounts").await, 500);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.receipts").await, 1);
+    let balances = shop.api(Method::GET, &format!("/v1/users/{bob}/balances"), None, None).await;
+    assert_eq!(balances.body["data"][0]["balance"], 500, "{}", balances.text);
+
+    // The project's backend spends: idempotent, never below zero.
+    let debit = json!({ "user_id": bob, "amount": 120, "reason": "render" });
+    let first = shop.api(Method::POST, "/v1/ledgers/credits/debit", Some(debit.clone()), Some("job-000001")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(first.body["balance_after"], 380);
+    let again = shop.api(Method::POST, "/v1/ledgers/credits/debit", Some(debit.clone()), Some("job-000001")).await;
+    assert_eq!((again.body["id"].clone(), again.body["balance_after"].clone()), (first.body["id"].clone(), json!(380)));
+    shop.api(Method::POST, "/v1/ledgers/credits/debit", Some(debit.clone()), None)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    let r = shop
+        .api(
+            Method::POST,
+            "/v1/ledgers/credits/debit",
+            Some(json!({ "user_id": bob, "amount": 381, "reason": "x" })),
+            Some("job-000002"),
+        )
+        .await;
+    r.assert(StatusCode::CONFLICT, "insufficient_balance");
+    assert_eq!(r.body["balance"], 380, "{}", r.text);
+    // Only payments and admins add value to a workspace ledger.
+    shop.api(
+        Method::POST,
+        "/v1/ledgers/credits/credit",
+        Some(json!({ "user_id": bob, "amount": 5, "reason": "x" })),
+        Some("job-000003"),
+    )
+    .await
+    .assert(StatusCode::FORBIDDEN, "");
+    shop.api(Method::POST, "/v1/ledgers/nope/debit", Some(debit), Some("job-000004"))
+        .await
+        .assert(StatusCode::NOT_FOUND, "");
+    let entries = shop.api(Method::GET, &format!("/v1/ledgers/credits/entries?user_id={bob}"), None, None).await;
+    assert_eq!(entries.body["data"].as_array().unwrap().len(), 2, "{}", entries.text);
+
+    // Half is refunded at the provider: half of the credit is taken back.
+    let refund = shop.providers.refund(&reference, 25_000);
+    shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
+    shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&id).await["status"], "partially_refunded");
+    assert_eq!(shop.count("SELECT balance FROM ledger.accounts").await, 130);
+    // The rest: the balance goes below zero rather than keeping refunded credit.
+    let refund = shop.providers.refund(&reference, 25_000);
+    shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&id).await["status"], "refunded");
+    assert_eq!(shop.count("SELECT balance FROM ledger.accounts").await, -120);
+    assert_eq!(
+        shop.count("SELECT (SELECT COALESCE(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) FROM ledger.entries)::bigint").await,
+        -120
+    );
+    shop.close().await;
+}
+
+#[tokio::test]
+async fn stripe_subscription_renews_reminds_and_ends() {
+    let shop = Shop::open().await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.allow_test().await;
+    let carol = shop.stack.user("carol@example.com").await;
+    let product = shop
+        .product(json!({ "key": "team", "name": "Team", "kind": "subscription", "amount": 99_000,
+                         "interval": "month", "entitlement": "team", "grace_days": 3 }))
+        .await;
+    // The webhook endpoint is registered through Stripe's API.
+    let connection = shop
+        .connect("stripe", "test", json!({ "methods": ["card"], "credentials": { "api_key": providers::STRIPE_KEY } }))
+        .await;
+    assert_eq!(shop.providers.inner.lock().unwrap().stripe_endpoints.len(), 1);
+    shop.api(
+        Method::POST,
+        "/v1/checkouts",
+        Some(json!({ "product": "team", "customer": { "email": "g@example.com" } })),
+        Some("sub-00000"),
+    )
+    .await
+    .assert(StatusCode::UNPROCESSABLE_ENTITY, "user_required");
+
+    let pay = async |key: &str| -> String {
+        let (created, path) = shop.checkout(json!({ "product": "team", "user_id": carol }), key).await;
+        let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+        assert_eq!(shop.form(&format!("{path}/method"), "method=card").await.status, StatusCode::SEE_OTHER);
+        let page = shop.page(&path).await;
+        assert!(page.text.contains("Continue to pay"), "{}", page.text);
+        // Stripe counts rupiah in hundredths: the adapter converts.
+        assert_eq!(shop.providers.txn(&reference).amount, 9_900_000);
+        let paid = shop.providers.pay(&reference);
+        shop.hook(&connection, &paid).await.assert(StatusCode::OK, "");
+        assert_eq!(shop.payment(created["payment"]["id"].as_str().unwrap()).await["status"], "paid");
+        reference
+    };
+    pay("sub-00001").await;
+    let subs = shop.api(Method::GET, &format!("/v1/users/{carol}/subscriptions"), None, None).await;
+    let sub = &subs.body["data"][0];
+    assert_eq!(
+        (&sub["status"], &sub["renewals"], &sub["amount"]),
+        (&json!("active"), &json!(0), &json!(99_000)),
+        "{}",
+        subs.text
+    );
+    assert_eq!(sub["customer_email"], "carol@example.com");
+    assert_eq!(sub["product_id"], product["id"]);
+    let sub_id = sub["id"].as_str().unwrap().to_owned();
+    let days =
+        "SELECT round(extract(epoch FROM current_period_end - now()) / 86400)::bigint FROM billing.subscriptions";
+    let first = shop.count(days).await;
+    assert!((28..=31).contains(&first), "{first}");
+
+    // An old or wrongly signed Stripe event does nothing.
+    let stale = providers::stripe_hook(
+        providers::STRIPE_SECRET,
+        time::OffsetDateTime::now_utc().unix_timestamp() - 600,
+        "{}".to_owned(),
+    );
+    shop.hook(&connection, &stale).await.assert(StatusCode::OK, "");
+
+    // Paying again extends the same subscription from its end.
+    pay("sub-00002").await;
+    assert_eq!(shop.count("SELECT count(*) FROM billing.subscriptions").await, 1);
+    assert_eq!(shop.count("SELECT renewals::bigint FROM billing.subscriptions").await, 1);
+    let second = shop.count(days).await;
+    assert!((57..=62).contains(&second), "{second}");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'subscription.renewed'").await, 1);
+    let r = shop.api(Method::GET, &format!("/v1/users/{carol}/entitlements"), None, None).await;
+    assert_eq!(
+        (&r.body["data"][0]["entitlement"], &r.body["data"][0]["source"]),
+        (&json!("team"), &json!("subscription")),
+        "{}",
+        r.text
+    );
+
+    // Reminders seven days and one day before the end, each once.
+    let state = &app.state;
+    let ws = owner.workspace_id;
+    shop.exec("UPDATE billing.subscriptions SET current_period_end = now() + interval '6 days'").await;
+    for _ in 0..2 {
+        oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
+    }
+    assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'renewal_reminder'").await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'subscription.ending'").await, 1);
+    shop.exec("UPDATE billing.subscriptions SET current_period_end = now() + interval '20 hours'").await;
+    for _ in 0..2 {
+        oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
+    }
+    assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'renewal_reminder'").await, 2);
+    let list = app.get(&format!("/v1/projects/{}/subscriptions?status=ending", shop.project), &owner.auth).await;
+    assert_eq!(list.body["data"].as_array().unwrap().len(), 1, "{}", list.text);
+    assert!(list.body["data"][0]["reminder_sent_at"].is_string());
+
+    // Past the end, access lasts through the grace period, then ends.
+    shop.exec(
+        "UPDATE billing.subscriptions SET current_period_end = now() - interval '2 days'; \
+               UPDATE billing.entitlements SET expires_at = now() + interval '1 day'",
+    )
+    .await;
+    oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
+    assert_eq!(shop.count("SELECT count(*) FROM billing.subscriptions WHERE status = 'ending'").await, 1);
+    shop.exec(
+        "UPDATE billing.subscriptions SET current_period_end = now() - interval '4 days'; \
+               UPDATE billing.entitlements SET expires_at = now() - interval '1 day'",
+    )
+    .await;
+    oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
+    assert_eq!(shop.count("SELECT count(*) FROM billing.subscriptions WHERE status = 'expired'").await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'subscription.expired'").await, 1);
+    let r = shop.api(Method::GET, &format!("/v1/users/{carol}/entitlements"), None, None).await;
+    assert_eq!(r.body["data"], json!([]));
+    let cancel = format!("/v1/projects/{}/subscriptions/{sub_id}/cancel", shop.project);
+    app.post_empty(&cancel, &owner.auth).await.assert(StatusCode::CONFLICT, "");
+
+    // Paying after the end starts a new period from now; then cancel.
+    pay("sub-00003").await;
+    let third = shop.count(days).await;
+    assert!((28..=31).contains(&third), "{third}");
+    let canceled = app.post_empty(&cancel, &owner.auth).await;
+    assert_eq!(canceled.status, StatusCode::OK, "{}", canceled.text);
+    assert_eq!(canceled.body["status"], "canceled");
+    assert!(canceled.body["canceled_at"].is_string());
+    // Access stays until the paid period ends.
+    let r = shop.api(Method::GET, &format!("/v1/users/{carol}/entitlements"), None, None).await;
+    assert_eq!(r.body["data"][0]["entitlement"], "team", "{}", r.text);
+    app.post_empty(&format!("/v1/projects/{}/subscriptions/{}/cancel", shop.project, Uuid::now_v7()), &owner.auth)
+        .await
+        .assert(StatusCode::NOT_FOUND, "");
+    shop.close().await;
+}
+
+fn multipart(name: &str, content_type: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "----oxariumtestboundary";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"proof\"; filename=\"{name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+#[tokio::test]
+async fn manual_transfer_is_reviewed_by_an_admin() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    let dave = shop.stack.user("dave@example.com").await;
+    shop.product(
+        json!({ "key": "course", "name": "Course", "kind": "one_time", "amount": 250_000, "entitlement": "course" }),
+    )
+    .await;
+    // A manual connection is live: the seller's own bank account.
+    shop.connect(
+        "manual",
+        "live",
+        json!({ "methods": ["manual_transfer"],
+        "bank": { "name": "BCA", "account_number": "1234567890", "account_holder": "PT Acme" } }),
+    )
+    .await;
+    let upload = async |path: &str, content_type: &str, bytes: &[u8]| -> Resp {
+        let (form_type, body) = multipart("proof.png", content_type, bytes);
+        let req = shop.request(Method::POST, &format!("{path}/proof"), None).header("content-type", form_type);
+        shop.send(req.body(Body::from(body)).unwrap()).await
+    };
+    let png = b"\x89PNG\r\n\x1a\n-not-really-a-picture-";
+    let base = format!("/v1/projects/{}", shop.project);
+    let developer = app.add_member(&owner.auth, ws, "dev@example.com", "developer").await;
+    let viewer = app.add_member(&owner.auth, ws, "viewer@example.com", "viewer").await;
+    let (_, token) = app.create_token(&owner.auth, ws, &["billing:read", "billing:write"], None).await;
+
+    let start = async |key: &str| -> (String, String, i64) {
+        let (created, path) = shop.checkout(json!({ "product": "course", "user_id": dave }), key).await;
+        assert_eq!(created["payment"]["mode"], "live");
+        assert_eq!(shop.form(&format!("{path}/method"), "method=manual_transfer").await.status, StatusCode::SEE_OTHER);
+        let id = created["payment"]["id"].as_str().unwrap().to_owned();
+        let code = shop.payment(&id).await["unique_code"].as_i64().unwrap();
+        assert!((1..=999).contains(&code));
+        (id, path, code)
+    };
+    let (id, path, code) = start("order-0001").await;
+    let page = shop.page(&path).await;
+    let total = 250_000 + code;
+    let shown = format!("{}.{:03}", total / 1000, total % 1000);
+    assert!(
+        page.text.contains(&shown) && page.text.contains("1234567890") && page.text.contains("PT Acme"),
+        "{shown} {}",
+        page.text
+    );
+
+    // Only real JPEG, PNG or PDF content is taken, whatever the form claims.
+    let refused = upload(&path, "image/png", b"<html><script>alert(1)</script>").await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert!(refused.text.contains("Upload a JPEG, PNG or PDF file."), "{}", refused.text);
+    assert_eq!(shop.payment(&id).await["status"], "pending");
+    let big = [png.as_slice(), &vec![0u8; 5 * 1024 * 1024]].concat();
+    assert_ne!(upload(&path, "image/png", &big).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(upload(&path, "text/html", png).await.status, StatusCode::SEE_OTHER);
+    let payment = shop.payment(&id).await;
+    assert_eq!((&payment["status"], &payment["has_proof"]), (&json!("awaiting_review"), &json!(true)), "{payment}");
+    let page = shop.page(&path).await;
+    assert!(page.text.contains("Waiting for confirmation"), "{}", page.text);
+    let stored: Vec<String> =
+        shop.stack.s3.objects.lock().unwrap().iter().filter(|k| k.contains("/proofs/")).cloned().collect();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert!(stored[0].contains(&format!("billing/{ws}/proofs/{id}/")) && stored[0].ends_with(".png"), "{stored:?}");
+
+    // The proof is streamed by the API to those who may see payments.
+    let proof = app.get(&format!("{base}/payments/{id}/proof"), &owner.auth).await;
+    assert_eq!(proof.status, StatusCode::OK, "{}", proof.text);
+    assert_eq!(proof.headers["content-type"], "image/png");
+    assert_eq!(proof.headers["content-disposition"], "attachment");
+    assert_eq!(proof.headers["x-content-type-options"], "nosniff");
+    assert_eq!(proof.headers["cache-control"], "private, no-store");
+    assert_eq!(proof.headers["content-security-policy"], "sandbox");
+    assert!(proof.text.contains("PNG"));
+    app.get(&format!("{base}/payments/{id}/proof"), &viewer.auth).await.assert(StatusCode::FORBIDDEN, "");
+    app.get(&format!("{base}/payments"), &viewer.auth).await.assert(StatusCode::FORBIDDEN, "");
+    assert_eq!(app.get(&format!("{base}/billing"), &viewer.auth).await.status, StatusCode::OK);
+    assert_eq!(app.get(&format!("{base}/payments/{id}"), &developer.auth).await.status, StatusCode::OK);
+    assert_eq!(app.get(&format!("{base}/payments/{id}"), &token).await.status, StatusCode::OK);
+
+    // Review: admins only, never tokens; once.
+    let review = format!("{base}/payments/{id}/review");
+    app.post(&review, &developer.auth, json!({ "decision": "approve" })).await.assert(StatusCode::FORBIDDEN, "");
+    app.post(&review, &token, json!({ "decision": "approve" })).await.assert(StatusCode::FORBIDDEN, "");
+    app.post(&review, &owner.auth, json!({ "decision": "maybe" })).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    let approved =
+        app.post(&review, &owner.auth, json!({ "decision": "approve", "note": "seen in the statement" })).await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    assert_eq!(approved.body["status"], "paid");
+    app.post(&review, &owner.auth, json!({ "decision": "approve" })).await.assert(StatusCode::CONFLICT, "conflict");
+    let detail = app.get(&format!("{base}/payments/{id}"), &owner.auth).await;
+    assert_eq!(detail.body["review"]["decision"], "approve", "{}", detail.text);
+    assert_eq!(detail.body["review"]["note"], "seen in the statement");
+    assert!(detail.body["review"]["by"].is_string());
+    let r = shop.api(Method::GET, &format!("/v1/users/{dave}/entitlements"), None, None).await;
+    assert_eq!(r.body["data"][0]["expires_at"], Value::Null, "{}", r.text);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'receipt'").await, 1);
+    let workspace = app.get(&format!("/v1/workspaces/{ws}/billing"), &owner.auth).await;
+    assert_eq!(workspace.body["by_currency"][0]["revenue"]["today"], 250_000, "{}", workspace.text);
+
+    // A refund made outside the platform is recorded once per key.
+    let mark = async |key: Option<&str>, auth: &Auth, body: Value| -> Resp {
+        let mut req = common::build(Method::POST, &format!("{base}/payments/{id}/mark-refunded"), auth, Some(body));
+        if let Some(key) = key {
+            req.headers_mut().insert("idempotency-key", key.parse().unwrap());
+        }
+        app.send(req).await
+    };
+    let body = json!({ "amount": 100_000, "reason": "goodwill" });
+    mark(None, &owner.auth, body.clone()).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    mark(Some("refund-0001"), &developer.auth, body.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    mark(Some("refund-0001"), &owner.auth, json!({ "amount": 250_001, "reason": "x" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    let done = mark(Some("refund-0001"), &owner.auth, body.clone()).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+    assert_eq!((&done.body["status"], &done.body["refunded_amount"]), (&json!("partially_refunded"), &json!(100_000)));
+    let again = mark(Some("refund-0001"), &owner.auth, body.clone()).await;
+    assert_eq!(again.body["refunded_amount"], 100_000, "{}", again.text);
+    mark(Some("refund-0001"), &owner.auth, json!({ "amount": 5, "reason": "x" }))
+        .await
+        .assert(StatusCode::CONFLICT, "idempotency_key_reused");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.refunds").await, 1);
+    mark(Some("refund-0002"), &owner.auth, json!({ "amount": 150_001, "reason": "x" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    let done = mark(Some("refund-0002"), &owner.auth, json!({ "amount": 150_000, "reason": "rest" })).await;
+    assert_eq!(done.body["status"], "refunded", "{}", done.text);
+    let r = shop.api(Method::GET, &format!("/v1/users/{dave}/entitlements"), None, None).await;
+    assert_eq!(r.body["data"], json!([]));
+
+    // A rejected transfer fails; one that nobody reviews expires.
+    let (second, path, _) = start("order-0002").await;
+    assert_eq!(upload(&path, "application/pdf", b"%PDF-1.7 proof").await.status, StatusCode::SEE_OTHER);
+    let rejected =
+        app.post(&format!("{base}/payments/{second}/review"), &owner.auth, json!({ "decision": "reject" })).await;
+    assert_eq!(rejected.body["status"], "failed", "{}", rejected.text);
+    let (third, path, _) = start("order-0003").await;
+    assert_eq!(upload(&path, "image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]).await.status, StatusCode::SEE_OTHER);
+    shop.exec("UPDATE billing.payments SET expires_at = now() - interval '1 minute' WHERE status = 'awaiting_review'")
+        .await;
+    oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
+    assert_eq!(shop.payment(&third).await["status"], "expired");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'payment.expired'").await, 1);
+
+    // Entitlements by hand: admins, with a reason.
+    let path = format!("{base}/users/{dave}/entitlements");
+    app.post(&path, &developer.auth, json!({ "entitlement": "beta", "action": "grant", "reason": "tester" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.post(&path, &token, json!({ "entitlement": "beta", "action": "grant", "reason": "tester" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    app.post(&path, &owner.auth, json!({ "entitlement": "beta", "action": "grant" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    let granted =
+        app.post(&path, &owner.auth, json!({ "entitlement": "beta", "action": "grant", "reason": "tester" })).await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.text);
+    assert_eq!(
+        granted.body["data"],
+        json!([{ "entitlement": "beta", "expires_at": null, "source": "manual", "source_id": null }])
+    );
+    assert_eq!(app.get(&path, &developer.auth).await.body["data"].as_array().unwrap().len(), 1);
+    let revoked =
+        app.post(&path, &owner.auth, json!({ "entitlement": "beta", "action": "revoke", "reason": "done" })).await;
+    assert_eq!(revoked.body["data"], json!([]), "{}", revoked.text);
+    app.post(
+        &format!("{base}/users/{}/entitlements", Uuid::now_v7()),
+        &owner.auth,
+        json!({ "entitlement": "beta", "action": "grant", "reason": "x" }),
+    )
+    .await
+    .assert(StatusCode::NOT_FOUND, "");
+    shop.close().await;
+}
+
+#[tokio::test]
+async fn reconciliation_finds_what_notifications_missed() {
+    let shop = Shop::open().await;
+    let (app, ws) = (&shop.stack.app, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let erin = shop.stack.user("erin@example.com").await;
+    shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
+    shop.connect("midtrans", "test", midtrans()).await;
+    let start = async |key: &str, method: &str| -> (String, String) {
+        let (created, path) = shop.checkout(json!({ "product": "ebook", "user_id": erin }), key).await;
+        if !method.is_empty() {
+            assert_eq!(shop.form(&format!("{path}/method"), method).await.status, StatusCode::SEE_OTHER);
+        }
+        (
+            created["payment"]["id"].as_str().unwrap().to_owned(),
+            created["payment"]["reference"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (paid, paid_ref) = start("order-0001", "method=qris").await;
+    let (failed, failed_ref) = start("order-0002", "method=virtual_account&channel=bca").await;
+    let (waiting, _) = start("order-0003", "method=ewallet&channel=gopay").await;
+    let (lapsed, _) = start("order-0004", "").await;
+    let (wrong, wrong_ref) = start("order-0005", "method=qris").await;
+    // A guest pays too (one-time products only).
+    let (guest, _) = shop
+        .checkout(
+            json!({ "product": "ebook", "customer": { "email": "Guest@Example.com", "name": "Guest" } }),
+            "order-0006",
+        )
+        .await;
+    assert_eq!(guest["payment"]["customer_email"], "guest@example.com");
+
+    // The notifications never arrive.
+    shop.providers.pay(&paid_ref);
+    shop.providers.fail(&failed_ref);
+    shop.providers.pay(&wrong_ref);
+    shop.providers
+        .inner
+        .lock()
+        .unwrap()
+        .txns
+        .iter_mut()
+        .filter(|t| t.reference == wrong_ref)
+        .for_each(|t| t.amount = 1);
+    shop.exec(&format!("UPDATE billing.payments SET expires_at = now() - interval '1 minute' WHERE id = '{lapsed}'"))
+        .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM billing_workspaces WHERE open_until > now()")
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        1
+    );
+    oxarium_backend::billing::jobs::reconcile(&app.state).await.unwrap();
+    assert_eq!(shop.payment(&paid).await["status"], "paid");
+    assert_eq!(shop.payment(&failed).await["status"], "failed");
+    assert_eq!(shop.payment(&waiting).await["status"], "pending");
+    assert_eq!(shop.payment(&lapsed).await["status"], "expired");
+    // The provider reports another amount than ours: never marked paid.
+    assert_eq!(shop.payment(&wrong).await["status"], "pending");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.receipts").await, 1);
+    // Claimed for five minutes: a second pass right away asks nobody.
+    let lookups = shop.providers.count("GET /v2/");
+    oxarium_backend::billing::jobs::reconcile(&app.state).await.unwrap();
+    assert_eq!(shop.providers.count("GET /v2/"), lookups);
+
+    // A payment that is paid after it expired here is still taken.
+    shop.exec(&format!(
+        "UPDATE billing.payments SET expires_at = now() - interval '1 minute', checked_at = NULL WHERE id = '{waiting}'"
+    ))
+    .await;
+    oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
+    assert_eq!(shop.payment(&waiting).await["status"], "expired");
+
+    // The provider is down: its payments wait, nothing breaks.
+    shop.exec("UPDATE billing.payments SET checked_at = NULL").await;
+    shop.providers.fail_next(10);
+    oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
+    assert_eq!(shop.payment(&wrong).await["status"], "pending");
+    shop.providers.fail_next(0);
+
+    // Metering copies the day's volume to the control plane, idempotently.
+    for _ in 0..2 {
+        sqlx::query("UPDATE billing_workspaces SET metered_at = NULL").execute(&app.owner_db).await.unwrap();
+        oxarium_backend::billing::jobs::meter(&app.state).await.unwrap();
+    }
+    let (amount, count): (i64, i64) = sqlx::query_as(
+        "SELECT sum(paid_amount)::bigint, sum(paid_count)::bigint FROM billing_volume_daily WHERE mode = 'test'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!((amount, count), (40_000, 1));
+
+    // At most ten open payments per user and project.
+    for n in 0..8 {
+        shop.checkout(json!({ "product": "ebook", "user_id": erin }), &format!("more-{n:05}")).await;
+    }
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments WHERE status = 'pending' AND user_id IS NOT NULL AND expires_at > now()").await, 9);
+    shop.checkout(json!({ "product": "ebook", "user_id": erin }), "more-00008").await;
+    shop.api(Method::POST, "/v1/checkouts", Some(json!({ "product": "ebook", "user_id": erin })), Some("more-00009"))
+        .await
+        .assert(StatusCode::CONFLICT, "conflict");
+
+    // The nightly check: entries and balances agree.
+    oxarium_backend::billing::jobs::integrity(&app.state).await.unwrap();
+    shop.close().await;
+}
+
+fn percentile(sorted: &[std::time::Duration], p: f64) -> std::time::Duration {
+    sorted[((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len()) - 1]
+}
+
+/// Latency of payment creation and of ledger debits with 32 requests in
+/// flight (the brief's measurement). Not a test of correctness:
+/// `cargo test --release --test billing measure -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, run by hand"]
+async fn measure_checkout_and_debit_latency() {
+    use futures_util::StreamExt;
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, json!({ "name": "credits", "unit": "credit" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    let users = shop.stack.users(50).await;
+    for (i, user) in users.iter().enumerate() {
+        let path = format!("/v1/workspaces/{ws}/ledgers/credits/adjust");
+        let body = json!({ "user_id": user, "direction": "credit", "amount": 1_000_000, "reason": "seed" });
+        let mut req = common::build(Method::POST, &path, &owner.auth, Some(body));
+        req.headers_mut().insert("idempotency-key", format!("seed-{i:05}").parse().unwrap());
+        app.send(req).await.assert(StatusCode::OK, "");
+    }
+
+    let run = async |name: &str, total: usize, call: &dyn Fn(usize) -> (String, Value, String)| {
+        let started = std::time::Instant::now();
+        let mut times: Vec<std::time::Duration> = futures_util::stream::iter(0..total)
+            .map(|i| {
+                let (path, body, key) = call(i);
+                let shop = &shop;
+                async move {
+                    let at = std::time::Instant::now();
+                    let r = shop.api(Method::POST, &path, Some(body), Some(&key)).await;
+                    assert!(r.status.is_success(), "{}", r.text);
+                    at.elapsed()
+                }
+            })
+            .buffer_unordered(32)
+            .collect()
+            .await;
+        let wall = started.elapsed();
+        times.sort();
+        println!(
+            "{name}: n={total} in flight=32 p50={:?} p99={:?} max={:?} throughput={:.0}/s",
+            percentile(&times, 0.50),
+            percentile(&times, 0.99),
+            times[times.len() - 1],
+            total as f64 / wall.as_secs_f64()
+        );
+    };
+    run("payment creation (POST /v1/checkouts)", 1000, &|i| {
+        let body = json!({ "product": "ebook", "customer": { "email": format!("g{i}@example.com") } });
+        ("/v1/checkouts".to_owned(), body, format!("order-{i:06}"))
+    })
+    .await;
+    run("ledger debit (POST /v1/ledgers/credits/debit)", 2000, &|i| {
+        let body = json!({ "user_id": users[i % users.len()], "amount": 1, "reason": "measure" });
+        ("/v1/ledgers/credits/debit".to_owned(), body, format!("debit-{i:06}"))
+    })
+    .await;
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, 1000);
+    assert_eq!(shop.count("SELECT sum(balance)::bigint FROM ledger.accounts").await, 50 * 1_000_000 - 2000);
+    shop.close().await;
+}
