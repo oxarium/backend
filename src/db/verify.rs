@@ -108,7 +108,14 @@ async fn step(
         }
     };
     repo::fleet::lock_nodes(conn, &[node]).await?;
-    let instance = create_instance(conn, state, &row, node, spec::init_verify(row.id)).await?;
+    let instance = create_instance(
+        conn,
+        state,
+        &row,
+        node,
+        spec::init_verify(spec::key_prefix(state.config.databases.backup.as_ref()), row.id),
+    )
+    .await?;
     repo::databases::set_verification_placed(&mut *conn, v.id, instance, node).await?;
     fx.bumped = repo::fleet::bump_generations(conn, &[node], false).await?;
     busy.push(node);

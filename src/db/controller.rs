@@ -545,7 +545,8 @@ async fn restore_step(
         None => {
             // A restore into a new database reads the source's backups.
             let from = params.get("from").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(row.id);
-            let init = spec::init_restore(from, restore_target);
+            let init =
+                spec::init_restore(spec::key_prefix(state.config.databases.backup.as_ref()), from, restore_target);
             let exclude = cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id));
             if let Some(id) = place_new(conn, state, cap, row, None, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
@@ -661,7 +662,8 @@ async fn move_step(
             if let Some(arch) = row.archived_arch.as_deref() {
                 exclude.extend(cap.arch.iter().filter(|(_, a)| a.as_str() != arch).map(|(id, _)| *id));
             }
-            let init = spec::init_restore(row.id, json!("latest"));
+            let init =
+                spec::init_restore(spec::key_prefix(state.config.databases.backup.as_ref()), row.id, json!("latest"));
             if let Some(id) = place_new(conn, state, cap, row, preferred, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
             }

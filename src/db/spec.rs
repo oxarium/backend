@@ -72,8 +72,20 @@ pub fn settings(tier: DatabaseTier, memory_bytes: i64) -> Value {
     }
 }
 
+/// A database's backups, as the control plane's S3 client names them
+/// (it adds `BACKUP_S3_PREFIX`).
 pub fn backup_prefix(database_id: Uuid) -> String {
     format!("databases/{database_id}/")
+}
+
+/// `BACKUP_S3_PREFIX` of the installation ("" without storage).
+pub fn key_prefix(storage: Option<&BackupStorage>) -> &str {
+    storage.map_or("", |s| s.prefix.as_str())
+}
+
+/// The same prefix in the bucket, as agents (WAL-G) use it.
+pub fn node_prefix(key_prefix: &str, database_id: Uuid) -> String {
+    format!("{key_prefix}{}", backup_prefix(database_id))
 }
 
 /// `init` of a fresh database.
@@ -83,14 +95,14 @@ pub fn init_new() -> Value {
 
 /// `init` restoring this database's own backups (`target`: `"latest"`,
 /// `{"time"}` or `{"backup"}`).
-pub fn init_restore(database_id: Uuid, target: Value) -> Value {
-    json!({ "mode": "restore", "from_prefix": backup_prefix(database_id), "target": target })
+pub fn init_restore(key_prefix: &str, database_id: Uuid, target: Value) -> Value {
+    json!({ "mode": "restore", "from_prefix": node_prefix(key_prefix, database_id), "target": target })
 }
 
 /// A restore verification copy (iteration 8): restores the latest backup
 /// and never archives (fleet-protocol "Restore verification").
-pub fn init_verify(database_id: Uuid) -> Value {
-    json!({ "mode": "verify", "from_prefix": backup_prefix(database_id), "target": "latest" })
+pub fn init_verify(key_prefix: &str, database_id: Uuid) -> Value {
+    json!({ "mode": "verify", "from_prefix": node_prefix(key_prefix, database_id), "target": "latest" })
 }
 
 fn verifying(init: &Value) -> bool {
@@ -132,7 +144,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
             "endpoint": s.endpoint,
             "region": s.region,
             "bucket": s.bucket,
-            "prefix": backup_prefix(db.id),
+            "prefix": node_prefix(&s.prefix, db.id),
             "access_key_id": s.access_key_id,
             "force_path_style": s.force_path_style,
         })

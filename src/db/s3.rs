@@ -45,6 +45,8 @@ pub struct S3Client {
     bucket: Bucket,
     credentials: Credentials,
     tls: TlsConnector,
+    /// `BACKUP_S3_PREFIX`: callers name keys without it.
+    prefix: String,
 }
 
 impl S3Client {
@@ -62,13 +64,20 @@ impl S3Client {
             bucket,
             credentials: Credentials::new(storage.access_key_id.clone(), storage.secret_access_key.clone()),
             tls: TlsConnector::from(Arc::new(config)),
+            prefix: storage.prefix.clone(),
         })
+    }
+
+    /// The bucket key of `key` (under `BACKUP_S3_PREFIX`).
+    fn full(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
     }
 
     /// A URL that accepts one `PUT` of exactly `length` bytes to `key`
     /// (the signed `content-length` caps the upload).
     pub fn presign_put(&self, key: &str, length: Option<u64>, valid: Duration) -> url::Url {
-        let mut action = self.bucket.put_object(Some(&self.credentials), key);
+        let key = self.full(key);
+        let mut action = self.bucket.put_object(Some(&self.credentials), &key);
         if let Some(length) = length {
             action.headers_mut().insert("content-length", length.to_string());
         }
@@ -77,12 +86,12 @@ impl S3Client {
 
     /// A URL that reads `key`.
     pub fn presign_get(&self, key: &str, valid: Duration) -> url::Url {
-        self.bucket.get_object(Some(&self.credentials), key).sign(valid)
+        self.bucket.get_object(Some(&self.credentials), &self.full(key)).sign(valid)
     }
 
     /// The object's bytes (`None`: no such object).
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>, S3Error> {
-        let url = self.bucket.get_object(Some(&self.credentials), key).sign(SIGN_FOR);
+        let url = self.bucket.get_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
         let (status, _, body) = self.send_raw(hyper::Method::GET, &url, Payload::None).await?;
         match status {
             hyper::StatusCode::NOT_FOUND => Ok(None),
@@ -93,7 +102,7 @@ impl S3Client {
 
     /// The object's size (`None`: no such object).
     pub async fn size(&self, key: &str) -> Result<Option<u64>, S3Error> {
-        let url = self.bucket.head_object(Some(&self.credentials), key).sign(SIGN_FOR);
+        let url = self.bucket.head_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
         let (status, headers, _) = self.send_raw(hyper::Method::HEAD, &url, Payload::None).await?;
         match status {
             hyper::StatusCode::NOT_FOUND => Ok(None),
@@ -109,7 +118,7 @@ impl S3Client {
     }
 
     pub async fn put(&self, key: &str, bytes: Bytes) -> Result<(), S3Error> {
-        let url = self.bucket.put_object(Some(&self.credentials), key).sign(SIGN_FOR);
+        let url = self.bucket.put_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
         let (status, _, _) = self.send_raw(hyper::Method::PUT, &url, Payload::Raw(bytes)).await?;
         if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
     }
@@ -117,7 +126,7 @@ impl S3Client {
     /// Deletes the given objects (missing ones count as deleted).
     pub async fn delete_keys(&self, keys: &[String]) -> Result<(), S3Error> {
         for batch in keys.chunks(DELETE_BATCH) {
-            let ids: Vec<ObjectIdentifier> = batch.iter().map(|k| ObjectIdentifier::new(k.clone())).collect();
+            let ids: Vec<ObjectIdentifier> = batch.iter().map(|k| ObjectIdentifier::new(self.full(k))).collect();
             let mut action = self.bucket.delete_objects(Some(&self.credentials), ids.iter());
             action.set_quiet(true);
             let url = action.sign(SIGN_FOR);
@@ -139,6 +148,7 @@ impl S3Client {
     /// Bytes of every object under `prefix` (pages of 1 000 keys; at most
     /// `max_pages` pages, `None` when there are more).
     pub async fn prefix_bytes(&self, prefix: &str, max_pages: usize) -> Result<Option<u64>, S3Error> {
+        let prefix = &self.full(prefix);
         let mut total = 0u64;
         let mut token: Option<String> = None;
         for _ in 0..max_pages {
@@ -165,6 +175,7 @@ impl S3Client {
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, S3Error> {
+        let prefix = &self.full(prefix);
         let mut deleted = 0;
         loop {
             // Always list from the start: deleted keys are gone.
@@ -304,6 +315,7 @@ mod tests {
             access_key_id: "key".into(),
             secret_access_key: "secret".into(),
             force_path_style: true,
+            prefix: String::new(),
         };
         let provider = crate::fleet::tls::provider();
         let client = S3Client::new(&storage, provider).expect("client");
@@ -313,6 +325,12 @@ mod tests {
         let text = url.as_str();
         assert!(text.starts_with("http://127.0.0.1:9000/oxarium-backups/?"), "{text}");
         assert!(text.contains("list-type=2") && text.contains("prefix=databases%2Fx%2F"), "{text}");
+        let shared =
+            S3Client::new(&BackupStorage { prefix: "dev/claude4/".into(), ..storage }, crate::fleet::tls::provider())
+                .expect("client");
+        let get = shared.presign_get("databases/x/base", SIGN_FOR);
+        assert!(get.path().ends_with("/oxarium-backups/dev/claude4/databases/x/base"), "{get}");
+        assert_eq!(shared.full("logs/a"), "dev/claude4/logs/a", "every key under BACKUP_S3_PREFIX");
         assert!(text.contains("X-Amz-Signature="), "{text}");
     }
 }

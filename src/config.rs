@@ -66,6 +66,10 @@ pub struct BackupStorage {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub force_path_style: bool,
+    /// Prepended to every key the installation writes (`BACKUP_S3_PREFIX`,
+    /// e.g. `dev/claude4/`; empty by default): several installations or
+    /// test sessions can share one bucket. Ends with `/` when set.
+    pub prefix: String,
 }
 
 impl fmt::Debug for BackupStorage {
@@ -730,6 +734,19 @@ fn is_image_ref(image: &str) -> bool {
     !image.is_empty() && image.len() <= 512 && !image.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// `BACKUP_S3_PREFIX` without its outer slashes: empty, or at most 200
+/// characters of segments of `[A-Za-z0-9._-]` (no empty, `.` or `..` one).
+fn is_key_prefix(p: &str) -> bool {
+    p.is_empty()
+        || (p.len() <= 200
+            && p.split('/').all(|seg| {
+                !seg.is_empty()
+                    && seg != "."
+                    && seg != ".."
+                    && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            }))
+}
+
 fn is_bucket_name(name: &str) -> bool {
     (3..=63).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
@@ -766,6 +783,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     let any = endpoint.is_some() || bucket.is_some() || access_key_id.is_some() || secret_access_key.is_some();
     let force_path_style = parse_bool(get("BACKUP_S3_FORCE_PATH_STYLE"), true, "BACKUP_S3_FORCE_PATH_STYLE", errors);
     let region = s3("BACKUP_S3_REGION").unwrap_or_else(|| "us-east-1".to_owned());
+    let key_prefix = s3("BACKUP_S3_PREFIX").map(|p| p.trim_matches('/').to_owned()).unwrap_or_default();
     let backup = if any {
         let mut ok = true;
         match endpoint.as_deref() {
@@ -794,6 +812,10 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
             errors.push("BACKUP_S3_REGION must be a region name such as us-east-1".into());
             ok = false;
         }
+        if !is_key_prefix(&key_prefix) {
+            errors.push("BACKUP_S3_PREFIX must be path segments of [A-Za-z0-9._-] such as dev/claude4/".into());
+            ok = false;
+        }
         ok.then(|| BackupStorage {
             endpoint: endpoint.unwrap_or_default().trim_end_matches('/').to_owned(),
             region,
@@ -801,6 +823,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
             access_key_id: access_key_id.unwrap_or_default(),
             secret_access_key: secret_access_key.unwrap_or_default(),
             force_path_style,
+            prefix: if key_prefix.is_empty() { String::new() } else { format!("{key_prefix}/") },
         })
     } else {
         None
@@ -1385,6 +1408,16 @@ pub fn healthcheck_target() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_prefixes() {
+        for ok in ["", "dev", "dev/claude4", "a.b_c-1/x"] {
+            assert!(is_key_prefix(ok), "{ok}");
+        }
+        for bad in ["dev//x", "../x", "dev/./x", "dev x", "dév", &"a".repeat(201)] {
+            assert!(!is_key_prefix(bad), "{bad}");
+        }
+    }
     use std::collections::HashMap;
 
     fn config(vars: &[(&str, &str)]) -> Result<Config, ConfigError> {
