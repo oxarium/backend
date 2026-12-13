@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::db::console;
 use crate::db::pgwire::PgError;
-use crate::db::sqlscan::{self, Finding};
+use crate::db::sqlscan::{self, Finding, Warning};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::state::AppState;
 
@@ -121,6 +121,10 @@ pub struct PlannedMigration {
     pub destructive: bool,
     pub transactional: bool,
     pub findings: Vec<Finding>,
+    /// Statements that may block a live table (warnings, not approvals).
+    /// Plans stored before they existed have none.
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +160,8 @@ impl Changed {
 /// Which of `files` (in name order) are pending against what is recorded.
 pub fn plan(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<MigrationPlan, Changed> {
     let mut pending = Vec::new();
+    // Tables made by an earlier pending file are new and empty.
+    let mut created = std::collections::HashSet::new();
     for file in files {
         let sha256 = file.sha256();
         match applied.iter().find(|a| a.name == file.name) {
@@ -170,6 +176,7 @@ pub fn plan(database_id: Uuid, files: &[File], applied: &[Applied]) -> Result<Mi
                     destructive: !findings.is_empty(),
                     transactional: sqlscan::transactional(&file.sql),
                     findings,
+                    warnings: sqlscan::warnings(&file.sql, &mut created),
                 });
             }
         }
@@ -464,6 +471,27 @@ mod tests {
         changed.sha256 = String::new();
         assert_eq!(ok(plan(id, &files, &[changed])).pending.len(), 2);
     }
+
+    #[test]
+    fn lock_hazards_are_warnings_and_new_tables_are_exempt() {
+        let id = Uuid::now_v7();
+        let files = [
+            file("0001_t.sql", "CREATE TABLE t (id int);\nCREATE INDEX t_id ON t (id);"),
+            file("0002_idx.sql", "CREATE INDEX t_id2 ON t (id);\nCREATE INDEX o_id ON orders (id);"),
+        ];
+        let all = plan(id, &files, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(all.pending[0].warnings.is_empty(), "the table is new");
+        let warned: Vec<(u32, &str)> = all.pending[1].warnings.iter().map(|w| (w.line, w.statement.as_str())).collect();
+        assert_eq!(warned, [(2, "CREATE INDEX o_id ON orders (id)")], "t is new in this plan; orders is not");
+        assert!(!all.destructive, "warnings never make a plan destructive");
+        // A plan stored before warnings existed still reads.
+        let old: PlannedMigration = serde_json::from_value(serde_json::json!({
+            "name": "a.sql", "sha256": "x", "destructive": false, "transactional": true, "findings": []
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(old.warnings.is_empty());
+    }
+
 
     #[test]
     fn request_files_are_validated_and_sorted() {

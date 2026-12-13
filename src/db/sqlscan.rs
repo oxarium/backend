@@ -1,10 +1,13 @@
 //! A small SQL scanner for platform migrations (compute.md "Migrations
-//! (DB-04)"): splits a file into statements and finds the destructive ones.
+//! (DB-04)"): splits a file into statements and finds the destructive ones,
+//! and the ones that hold a lock long enough to stall a live app (warnings).
 //!
 //! It tokenises only as far as needed: comments, string literals (plain,
 //! `E''`, dollar-quoted) and quoted identifiers are skipped, so a keyword
 //! inside any of them is never mistaken for a statement. Code inside a
 //! dollar-quoted body (`DO $$ … $$`, functions) is therefore not inspected.
+
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +44,70 @@ pub struct Finding {
     pub kind: FindingKind,
     /// Start of the statement.
     pub statement: String,
+}
+
+/// A statement that may block reads or writes of a live table for longer
+/// than a moment (warnings, never approvals; #28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HazardKind {
+    /// `CREATE INDEX`, `REINDEX`, `ADD PRIMARY KEY` / `UNIQUE` without
+    /// `CONCURRENTLY` on an existing table.
+    IndexWithoutConcurrently,
+    /// `ADD CONSTRAINT … FOREIGN KEY` / `CHECK` without `NOT VALID`.
+    ConstraintWithoutNotValid,
+    /// `ALTER COLUMN … SET NOT NULL`.
+    SetNotNull,
+    /// `ADD COLUMN` with a volatile default, a serial, an identity or a
+    /// stored generated column: the table is rewritten.
+    VolatileDefault,
+    /// `VACUUM FULL`, `CLUSTER`.
+    TableRewrite,
+    /// `LOCK TABLE`.
+    LockTable,
+}
+
+impl HazardKind {
+    /// The online form to use instead.
+    pub fn suggestion(self) -> &'static str {
+        match self {
+            Self::IndexWithoutConcurrently => {
+                "Build the index with CREATE INDEX CONCURRENTLY (REINDEX ... CONCURRENTLY) in its own file \
+                 whose first line is `-- oxarium: no-transaction`; for a primary key or unique constraint, \
+                 build the unique index that way and then ADD CONSTRAINT ... USING INDEX."
+            }
+            Self::ConstraintWithoutNotValid => {
+                "Add the constraint with NOT VALID, then run ALTER TABLE ... VALIDATE CONSTRAINT separately: \
+                 the validating scan then does not block writes."
+            }
+            Self::SetNotNull => {
+                "Add CHECK (column IS NOT NULL) NOT VALID, VALIDATE CONSTRAINT it, then SET NOT NULL (Postgres \
+                 uses the valid check and skips the scan) and drop the check."
+            }
+            Self::VolatileDefault => {
+                "Add the column without that default, set the default with ALTER COLUMN ... SET DEFAULT, and \
+                 fill existing rows in batches: otherwise the whole table is rewritten under an exclusive lock."
+            }
+            Self::TableRewrite => {
+                "VACUUM FULL and CLUSTER rewrite the table under an exclusive lock; use plain VACUUM, or run \
+                 the rewrite in a maintenance window outside a deployment."
+            }
+            Self::LockTable => {
+                "An explicit LOCK TABLE blocks the table until the migration ends: drop it, or keep the file \
+                 short and set a lock_timeout."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Warning {
+    pub line: u32,
+    pub kind: HazardKind,
+    /// Start of the statement.
+    pub statement: String,
+    /// The online form to use instead.
+    pub suggestion: String,
 }
 
 /// `true` unless the file opts out with [`NO_TRANSACTION`] on its first line.
@@ -262,6 +329,96 @@ impl Statement {
     }
 }
 
+impl Statement {
+    /// The table a `CREATE TABLE` makes (its last name word), if this is one.
+    fn created_table(&self) -> Option<String> {
+        let top: Vec<&str> = self.top().collect();
+        let rest = match top.as_slice() {
+            ["CREATE", "TABLE", rest @ ..] => rest,
+            ["CREATE", "UNLOGGED" | "TEMP" | "TEMPORARY", "TABLE", rest @ ..] => rest,
+            _ => return None,
+        };
+        let rest = rest.strip_prefix(&["IF", "NOT", "EXISTS"]).unwrap_or(rest);
+        last_name(rest, &["AS", "PARTITION", "INHERITS", "WITH", "TABLESPACE", "USING", "OF"])
+    }
+
+    /// What may block the table, if anything. `created`: tables made earlier
+    /// in the same plan, which are empty and not in use yet.
+    pub fn hazard(&self, created: &HashSet<String>) -> Option<HazardKind> {
+        let top: Vec<&str> = self.top().collect();
+        let all: Vec<&str> = self.words.iter().map(|(w, _)| w.as_str()).collect();
+        let existing = |name: Option<String>| name.is_none_or(|n| !created.contains(&n));
+        match top.as_slice() {
+            ["CREATE", "UNIQUE", "INDEX", rest @ ..] | ["CREATE", "INDEX", rest @ ..] => {
+                let on = rest.iter().position(|w| *w == "ON")?;
+                let table = rest[on + 1..].strip_prefix(&["ONLY"]).unwrap_or(&rest[on + 1..]);
+                (!rest[..on].contains(&"CONCURRENTLY") && existing(last_name(table, &["USING", "INCLUDE", "WHERE"])))
+                    .then_some(HazardKind::IndexWithoutConcurrently)
+            }
+            ["REINDEX", ..] => (!all.contains(&"CONCURRENTLY")).then_some(HazardKind::IndexWithoutConcurrently),
+            ["VACUUM", ..] if all.contains(&"FULL") => Some(HazardKind::TableRewrite),
+            ["CLUSTER", ..] => Some(HazardKind::TableRewrite),
+            ["LOCK", ..] => Some(HazardKind::LockTable),
+            ["ALTER", "TABLE", rest @ ..] => {
+                let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
+                let rest = rest.strip_prefix(&["ONLY"]).unwrap_or(rest);
+                if !existing(last_name(rest, ACTIONS)) {
+                    return None;
+                }
+                rest.split(|w| *w == ",").find_map(|action| {
+                    let at = action.iter().position(|w| ACTIONS.contains(w))?;
+                    alter_hazard(&action[at..])
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Words that start an `ALTER TABLE` action.
+const ACTIONS: &[&str] =
+    &["ADD", "ALTER", "DROP", "RENAME", "SET", "VALIDATE", "ATTACH", "DETACH", "ENABLE", "DISABLE"];
+
+/// Functions whose default differs per row: `ADD COLUMN` then rewrites.
+const VOLATILE: &[&str] =
+    &["RANDOM", "GEN_RANDOM_UUID", "UUIDV4", "UUIDV7", "UUID_GENERATE_V4", "CLOCK_TIMESTAMP", "TIMEOFDAY", "NEXTVAL"];
+
+fn alter_hazard(action: &[&str]) -> Option<HazardKind> {
+    let has = |w: &str| action.contains(&w);
+    let pair = |a: &str, b: &str| action.windows(2).any(|p| p == [a, b]);
+    match action {
+        ["ALTER", ..] if action.windows(3).any(|p| p == ["SET", "NOT", "NULL"]) => Some(HazardKind::SetNotNull),
+        ["ADD", rest @ ..] => {
+            let rest = match rest {
+                ["CONSTRAINT", _name, tail @ ..] => tail,
+                _ => rest,
+            };
+            match rest {
+                ["FOREIGN" | "CHECK", ..] if !pair("NOT", "VALID") => Some(HazardKind::ConstraintWithoutNotValid),
+                ["PRIMARY" | "UNIQUE", ..] if !pair("USING", "INDEX") => Some(HazardKind::IndexWithoutConcurrently),
+                ["FOREIGN" | "CHECK" | "PRIMARY" | "UNIQUE" | "EXCLUDE", ..] => None,
+                _ => {
+                    let volatile = action.windows(2).any(|p| p[0] == "DEFAULT" && VOLATILE.contains(&p[1]))
+                        || action.iter().any(|w| matches!(*w, "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" | "IDENTITY"))
+                        || (has("GENERATED") && has("STORED"));
+                    volatile.then_some(HazardKind::VolatileDefault)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The last word of a (possibly schema-qualified) name at the start of
+/// `words`, up to the first of `stop`. `None` for a quoted identifier.
+fn last_name(words: &[&str], stop: &[&str]) -> Option<String> {
+    let end = words.iter().position(|w| stop.contains(w) || *w == ",").unwrap_or(words.len());
+    match words[..end.min(2)].last() {
+        Some(&"\"") | None => None,
+        Some(w) => Some((*w).to_owned()),
+    }
+}
+
 /// `DROP <what>` of a table, schema, type, index (or what holds data like
 /// them).
 fn drops(what: &str, next: Option<&str>) -> bool {
@@ -290,6 +447,27 @@ fn alter_table(rest: &[&str]) -> Option<FindingKind> {
         }
     }
     found
+}
+
+/// The statements of a file that may block a live table, in order.
+/// `created` carries the tables made earlier in the same plan (and gains
+/// this file's).
+pub fn warnings(sql: &str, created: &mut HashSet<String>) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for statement in statements(sql) {
+        if let Some(kind) = statement.hazard(created) {
+            out.push(Warning {
+                line: statement.line,
+                kind,
+                statement: statement.excerpt(),
+                suggestion: kind.suggestion().to_owned(),
+            });
+        }
+        if let Some(table) = statement.created_table() {
+            created.insert(table);
+        }
+    }
+    out
 }
 
 /// The destructive statements of a file, in order.
@@ -389,6 +567,73 @@ mod tests {
         assert_eq!(kinds("ALTER TABLE t ALTER COLUMN a DROP DEFAULT"), []);
         assert_eq!(kinds("ALTER TABLE t ALTER COLUMN a DROP NOT NULL"), []);
         assert_eq!(kinds("ALTER TABLE t DROP a"), [(1, FindingKind::Drop)]);
+    }
+
+    fn hazards(sql: &str) -> Vec<(u32, HazardKind)> {
+        warnings(sql, &mut HashSet::new()).into_iter().map(|w| (w.line, w.kind)).collect()
+    }
+
+    #[test]
+    fn lock_hazards_are_warned_about() {
+        let sql = "CREATE INDEX orders_user_idx ON orders (user_id);\n\
+                   create unique index if not exists i2 on only public.orders using btree (a) where a > 0;\n\
+                   REINDEX TABLE orders;\n\
+                   ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id);\n\
+                   ALTER TABLE orders ADD CHECK (total >= 0);\n\
+                   ALTER TABLE orders ALTER COLUMN total SET NOT NULL;\n\
+                   ALTER TABLE orders ADD COLUMN token uuid DEFAULT gen_random_uuid();\n\
+                   ALTER TABLE orders ADD COLUMN n bigserial;\n\
+                   ALTER TABLE orders ADD COLUMN t numeric GENERATED ALWAYS AS (total * 2) STORED;\n\
+                   ALTER TABLE orders ADD PRIMARY KEY (id);\n\
+                   VACUUM (FULL, ANALYZE) orders;\n\
+                   CLUSTER orders USING orders_pkey;\n\
+                   LOCK TABLE orders IN ACCESS EXCLUSIVE MODE;\n";
+        use HazardKind::*;
+        assert_eq!(
+            hazards(sql),
+            [
+                (1, IndexWithoutConcurrently),
+                (2, IndexWithoutConcurrently),
+                (3, IndexWithoutConcurrently),
+                (4, ConstraintWithoutNotValid),
+                (5, ConstraintWithoutNotValid),
+                (6, SetNotNull),
+                (7, VolatileDefault),
+                (8, VolatileDefault),
+                (9, VolatileDefault),
+                (10, IndexWithoutConcurrently),
+                (11, TableRewrite),
+                (12, TableRewrite),
+                (13, LockTable),
+            ]
+        );
+        let all = warnings(sql, &mut HashSet::new());
+        assert!(all[0].suggestion.contains("CONCURRENTLY") && all[0].statement.starts_with("CREATE INDEX"));
+        // Not one is destructive: these are warnings, never approvals.
+        assert_eq!(kinds(sql), []);
+    }
+
+    #[test]
+    fn online_forms_and_new_tables_are_not_warned_about() {
+        let sql = "-- oxarium: no-transaction\n\
+                   CREATE INDEX CONCURRENTLY i ON orders (a);\n\
+                   REINDEX (CONCURRENTLY) INDEX i;\n\
+                   ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (u) REFERENCES users (id) NOT VALID;\n\
+                   ALTER TABLE orders VALIDATE CONSTRAINT fk;\n\
+                   ALTER TABLE orders ADD COLUMN created_at timestamptz DEFAULT now();\n\
+                   ALTER TABLE orders ADD COLUMN note text DEFAULT 'x', ALTER COLUMN a DROP NOT NULL;\n\
+                   ALTER TABLE orders ADD CONSTRAINT u UNIQUE USING INDEX i;\n\
+                   VACUUM ANALYZE orders;\n\
+                   CREATE TABLE IF NOT EXISTS app.items (id bigserial PRIMARY KEY, n int);\n\
+                   CREATE INDEX items_n ON items (n);\n\
+                   ALTER TABLE app.items ADD COLUMN k uuid DEFAULT gen_random_uuid(), ALTER n SET NOT NULL;\n\
+                   SELECT 'LOCK TABLE x';\n";
+        assert_eq!(hazards(sql), []);
+        // A table made by an earlier file of the same plan is new too.
+        let mut created = HashSet::new();
+        assert_eq!(warnings("CREATE TABLE t (a int);", &mut created), []);
+        assert_eq!(warnings("CREATE INDEX t_a ON t (a);", &mut created), []);
+        assert_eq!(warnings("CREATE INDEX u_a ON \"u\" (a);", &mut created).len(), 1);
     }
 
     #[test]
