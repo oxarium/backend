@@ -33,9 +33,6 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     if config.ledger_enabled() {
         features.push("ledger");
     }
-    if config.platform.enabled {
-        features.push("platform_billing");
-    }
     features
 }
 

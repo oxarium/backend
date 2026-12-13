@@ -29,7 +29,6 @@ pub async fn run_once(state: &AppState) {
     crate::billing::jobs::maintenance(state).await;
     crate::analytics::maintenance(state).await;
     crate::imports::maintenance(state).await;
-    crate::platform::maintenance(state).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();

@@ -25,10 +25,6 @@ pub enum Action {
     WorkspaceRename,
     WorkspaceDelete,
     WorkspaceSummaryRead,
-    /// The platform's plan and usage of the workspace (platform-billing.md).
-    PlanRead,
-    PlanChange,
-    PlatformInvoicesRead,
     MembersRead,
     /// Change roles / remove members below owner; read and manage invitations.
     MembersManage,
@@ -210,9 +206,6 @@ fn rule(action: Action) -> Rule {
         WorkspaceRename => r(Owner, Denied, Workspace),
         WorkspaceDelete => r(Owner, Denied, Workspace),
         WorkspaceSummaryRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Workspace),
-        PlanRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Workspace),
-        PlanChange => r(Owner, Denied, Workspace),
-        PlatformInvoicesRead => r(Admin, Denied, Workspace),
         MembersRead => r(Viewer, TokenRule::Scope(Scope::MembersRead), Workspace),
         MembersManage => r(Admin, Denied, Workspace),
         OwnersManage => r(Owner, Denied, Workspace),

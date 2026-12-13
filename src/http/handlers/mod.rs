@@ -12,7 +12,6 @@ pub mod github;
 pub mod imports;
 pub mod ledgers;
 pub mod me;
-pub mod platform;
 pub mod projects;
 pub mod system;
 pub mod users;

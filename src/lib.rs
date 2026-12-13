@@ -25,7 +25,6 @@ pub mod models;
 pub mod netutil;
 pub mod outbound;
 pub mod password;
-pub mod platform;
 pub mod policy;
 pub mod principal;
 pub mod ratelimit;
