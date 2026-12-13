@@ -69,6 +69,10 @@ pub struct DatabaseRow {
     pub reap_at: Option<OffsetDateTime>,
     pub archived_at: Option<OffsetDateTime>,
     pub archived_arch: Option<String>,
+    /// `{"weekday", "hour"}` (#35).
+    pub maintenance_window: Option<Value>,
+    /// Planned work not finished (#35, [`crate::db::window`]).
+    pub maintenance: Option<Value>,
     // Names.
     pub workspace_name: Option<String>,
     pub project_name: Option<String>,
@@ -90,7 +94,7 @@ macro_rules! database_select {
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
-                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, \
+                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -1728,6 +1732,56 @@ pub async fn workspace_owner_emails(db: impl PgExecutor<'_>, workspace_id: Uuid)
           WHERE m.workspace_id = $1 AND m.role = 'owner' ORDER BY a.email LIMIT 20",
     )
     .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Sets or clears a database's maintenance window (#35).
+pub async fn set_maintenance_window(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    window: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET maintenance_window = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(window)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Sets or clears a database's planned work (#35).
+pub async fn set_maintenance(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    maintenance: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET maintenance = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(maintenance)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The image an image update moves a database to (#35).
+pub async fn set_image(db: impl PgExecutor<'_>, id: Uuid, image: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET image = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(image)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Databases with planned work not started yet (#35).
+pub async fn maintenance_pending(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM databases \
+          WHERE maintenance IS NOT NULL AND NOT coalesce((maintenance->>'started')::boolean, false) \
+          ORDER BY id LIMIT $1",
+    )
+    .bind(limit)
     .fetch_all(db)
     .await
 }

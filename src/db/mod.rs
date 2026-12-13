@@ -17,6 +17,7 @@ pub mod spec;
 pub mod sqlscan;
 pub mod tunnel;
 pub mod user_migrations;
+pub mod window;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -183,6 +184,9 @@ pub async fn maintenance(state: &AppState) {
     }
     if let Err(err) = reap::run(state).await {
         tracing::warn!(error = ?err, "archiving unused databases failed");
+    }
+    if let Err(err) = window::run(state).await {
+        tracing::warn!(error = ?err, "planned database maintenance failed");
     }
 }
 
