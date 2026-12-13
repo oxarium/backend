@@ -62,6 +62,18 @@ pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) 
     if rows.is_empty() {
         return Ok(0);
     }
+    enqueue_rows(state, &rows).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE id = ANY($1)", table.name())))
+        .bind(&ids)
+        .execute(&mut *ws_tx)
+        .await?;
+    ws_tx.commit().await?;
+    Ok(rows.len())
+}
+
+/// Queues the events of outbox rows in one control-plane transaction.
+async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
     let projects: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
     let mut cp = state.db.begin().await?;
     // Every environment of the projects concerned, in one query.
@@ -71,7 +83,7 @@ pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) 
             .fetch_all(&mut *cp)
             .await?;
     let empty = Value::Object(serde_json::Map::new());
-    for row in &rows {
+    for row in rows {
         let Some(project_id) = row.project_id else {
             tracing::warn!(outbox_id = %row.id, "outbox row without a project dropped");
             continue;
@@ -98,13 +110,7 @@ pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) 
         }
     }
     cp.commit().await?;
-    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE id = ANY($1)", table.name())))
-        .bind(&ids)
-        .execute(&mut *ws_tx)
-        .await?;
-    ws_tx.commit().await?;
-    Ok(rows.len())
+    Ok(())
 }
 
 /// The event id of an outbox row for one environment: the same on every
