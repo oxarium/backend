@@ -189,6 +189,9 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = window::run(state).await {
         tracing::warn!(error = ?err, "planned database maintenance failed");
     }
+    if let Err(err) = repo::databases::purge_database_events(&state.db).await {
+        tracing::warn!(error = ?err, "purging database events failed");
+    }
 }
 
 /// Databases whose backup storage is counted per maintenance pass.

@@ -744,7 +744,10 @@ pub async fn record_instance_reports(
                       AND (state <> old_state OR state_generation IS DISTINCT FROM old_generation \
                            OR healthy IS DISTINCT FROM old_healthy OR address IS DISTINCT FROM old_address)), \
               q AS (INSERT INTO compute_attention (environment_id) SELECT environment_id FROM a \
-                    ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)) \
+                    ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)), \
+              w AS (INSERT INTO database_events (database_id, kind) \
+                    SELECT d.id, 'wake' FROM u JOIN databases d ON d.instance_id = u.id \
+                    WHERE u.kind = 'postgres' AND u.old_state = 'sleeping' AND u.state = 'running') \
          SELECT EXISTS (SELECT 1 FROM u JOIN instances prev ON prev.replaced_by = u.id \
                         WHERE u.state = 'running' AND u.state_generation = u.generation), \
                 EXISTS (SELECT 1 FROM u WHERE u.kind = 'postgres' AND (u.state <> u.old_state \

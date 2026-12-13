@@ -1564,7 +1564,9 @@ pub async fn attention(db: impl PgExecutor<'_>, after: Option<Uuid>, limit: i64)
              OR (d.status = 'provisioning' AND i.state_generation = i.generation) \
              OR (d.status = 'ready' AND i.state = 'failed' AND i.state_generation = i.generation) \
              OR (d.status = 'failed' AND i.state IN ('running', 'sleeping') AND i.state_generation = i.generation \
-                 AND (d.status_message IS NULL OR d.status_message = 'node_down'))) \
+                 AND (d.status_message IS NULL OR d.status_message = 'node_down')) \
+             OR (d.maintenance->>'reason' = 'node_lost' \
+                 AND NOT coalesce((d.maintenance->>'started')::boolean, false))) \
          ORDER BY d.id LIMIT $2",
     )
     .bind(after)
@@ -1826,4 +1828,103 @@ pub async fn set_traffic(db: impl PgExecutor<'_>, id: Uuid, traffic: Option<&Val
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Audit events of a database that annotate its graphs (#34), oldest first.
+pub async fn annotation_events(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    workspace_id: Option<Uuid>,
+    actions: &[&str],
+    since: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<(OffsetDateTime, String, Value)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT occurred_at, action, metadata FROM ( \
+           SELECT occurred_at, action, metadata, id FROM audit_events \
+            WHERE workspace_id IS NOT DISTINCT FROM $2 AND resource_type = 'database' AND resource_id = $1 \
+              AND action = ANY($3) AND occurred_at >= $4 \
+            ORDER BY id DESC LIMIT $5) e ORDER BY id",
+    )
+    .bind(database_id.to_string())
+    .bind(workspace_id)
+    .bind(actions)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Wakes of a database since `since` (#34), oldest first.
+pub async fn wake_events(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    since: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<OffsetDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT at FROM (SELECT at FROM database_events WHERE database_id = $1 AND kind = 'wake' AND at >= $2 \
+                         ORDER BY at DESC LIMIT $3) e ORDER BY at",
+    )
+    .bind(database_id)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Drops database events older than 30 days (#34).
+pub async fn purge_database_events(db: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM database_events WHERE at < now() - interval '30 days'")
+        .execute(db)
+        .await
+        .map(|r| r.rows_affected())
+}
+
+/// The next database a node-loss restore takes (#43): paid first, then
+/// free, each oldest first.
+pub async fn node_lost_next(db: impl PgExecutor<'_>) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM databases \
+          WHERE maintenance->>'reason' = 'node_lost' AND NOT coalesce((maintenance->>'started')::boolean, false) \
+            AND status <> 'deleting' \
+          ORDER BY (tier = 'paid') DESC, created_at, id LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// Nodes a node-loss restore is running on (one at a time per node, #43).
+pub async fn node_lost_targets(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT i.node_id FROM databases d JOIN instances i ON i.id = d.target_instance_id \
+          WHERE d.op = 'move' AND d.op_params->>'reason' = 'node_lost'",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// Node-loss restores started and not yet placed (#43).
+pub async fn node_lost_unplaced(db: impl PgExecutor<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM databases \
+          WHERE op = 'move' AND op_params->>'reason' = 'node_lost' AND target_instance_id IS NULL",
+    )
+    .fetch_one(db)
+    .await
+}
+
+/// Databases on `node_id` a node-loss restore takes, in restore order.
+pub async fn on_node_for_restore(
+    db: impl PgExecutor<'_>,
+    node_id: Uuid,
+) -> Result<Vec<(Uuid, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.ref, d.tier FROM databases d JOIN instances i ON i.id = d.instance_id \
+          WHERE i.node_id = $1 AND d.status NOT IN ('deleting', 'archived') AND d.op IS NULL \
+          ORDER BY (d.tier = 'paid') DESC, d.created_at, d.id",
+    )
+    .bind(node_id)
+    .fetch_all(db)
+    .await
 }
