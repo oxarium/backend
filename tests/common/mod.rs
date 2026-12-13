@@ -79,6 +79,72 @@ fn runtime_url(admin: &str, db: &str) -> String {
     format!("{scheme}://{RUNTIME_ROLE}:{RUNTIME_PASSWORD}@{host}/{db}")
 }
 
+/// The template's name for the current migration set: adding or editing a
+/// migration changes it, so a stale template is never copied.
+fn template_name() -> String {
+    // FNV-1a over every migration's version and checksum.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for m in oxarium_backend::MIGRATOR.iter() {
+        for byte in m.version.to_le_bytes().iter().chain(m.checksum.iter()) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("oxarium_test_template_{hash:016x}")
+}
+
+async fn is_template(conn: &mut PgConnection, name: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1 AND datistemplate)")
+        .bind(name)
+        .fetch_one(conn)
+        .await
+        .expect("look up the test template")
+}
+
+/// Returns the migrated template database, building it on first use. Test
+/// threads and test binaries share it; an advisory lock lets one build it.
+/// It is built under another name and renamed when complete, so a crashed
+/// build is never copied. Older templates are dropped.
+async fn ensure_template(conn: &mut PgConnection, admin: &str) -> String {
+    let name = template_name();
+    if is_template(conn, &name).await {
+        return name;
+    }
+    let exec = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+    sqlx::query("SELECT pg_advisory_lock(746_182_701)").execute(&mut *conn).await.expect("template lock");
+    if !is_template(conn, &name).await {
+        let building = format!("{name}_build");
+        exec(format!("DROP DATABASE IF EXISTS {building} WITH (FORCE)")).execute(&mut *conn).await.unwrap();
+        exec(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&mut *conn).await.unwrap();
+        exec(format!("CREATE DATABASE {building}")).execute(&mut *conn).await.expect("create template");
+        let owner = PgPool::connect(&database_url(admin, &building)).await.expect("template pool");
+        oxarium_backend::MIGRATOR.run(&owner).await.expect("migrate the template");
+        sqlx::query("SELECT oxarium_grant_runtime($1::name)")
+            .bind(RUNTIME_ROLE)
+            .execute(&owner)
+            .await
+            .expect("grant the runtime role on the template");
+        owner.close().await;
+        exec(format!("ALTER DATABASE {building} RENAME TO {name}")).execute(&mut *conn).await.unwrap();
+        exec(format!("ALTER DATABASE {name} IS_TEMPLATE true")).execute(&mut *conn).await.unwrap();
+        let old: Vec<String> = sqlx::query_scalar(
+            "SELECT datname::text FROM pg_database WHERE datname LIKE 'oxarium\\_test\\_template\\_%' AND datname <> $1",
+        )
+        .bind(&name)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        for db in old {
+            exec(format!("ALTER DATABASE {db} IS_TEMPLATE false; DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+                .execute(&mut *conn)
+                .await
+                .ok();
+        }
+    }
+    sqlx::query("SELECT pg_advisory_unlock(746_182_701)").execute(&mut *conn).await.expect("template unlock");
+    name
+}
+
 pub fn base_env(database_url: &str) -> HashMap<String, String> {
     let key = data_encoding::BASE64.encode(&[7u8; 32]);
     HashMap::from([
@@ -108,10 +174,6 @@ impl TestApp {
         let admin = admin_url();
         let name = format!("oxarium_test_{}", Uuid::now_v7().simple());
         let mut conn = PgConnection::connect(&admin).await.expect("connect TEST_DATABASE_URL");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut conn)
-            .await
-            .expect("create test database");
         // Shared by every test database; created once (concurrently safe).
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DO $$ BEGIN CREATE ROLE {RUNTIME_ROLE} LOGIN PASSWORD '{RUNTIME_PASSWORD}' NOSUPERUSER NOCREATEDB \
@@ -120,6 +182,14 @@ impl TestApp {
         .execute(&mut conn)
         .await
         .expect("create runtime role");
+        // A file copy of the migrated template: no migrations per test.
+        let template = ensure_template(&mut conn, &admin).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE {template} STRATEGY FILE_COPY"
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("create test database");
         conn.close().await.ok();
 
         let mut env = base_env(&runtime_url(&admin, &name));
