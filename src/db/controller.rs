@@ -469,10 +469,31 @@ async fn plain_step(
             // Recovers by itself from a node outage or an instance failure,
             // not from a failed restore (someone has to look).
             let recoverable = matches!(row.status_message.as_deref(), None | Some("node_down"));
+            let lost = window::planned(row).filter(|p| p.reason == NODE_LOST && !p.started);
             if recoverable && !cap.is_down(inst.node_id) && running(inst) {
                 repo::databases::set_status(&mut *conn, row.id, "ready", None).await?;
                 audit(conn, row, "database.ready", json!({ "recovered": true })).await?;
+                if lost.is_some() {
+                    // Back by itself: its queued restore is dropped.
+                    repo::databases::set_maintenance(&mut *conn, row.id, None).await?;
+                }
                 *routes = true;
+            } else if let Some(mut p) = lost
+                && cap.is_down(inst.node_id)
+                && node_lost_turn(conn, cap, row).await?
+            {
+                window::move_started(conn, row, &mut p).await?;
+                let params = json!({ "reason": NODE_LOST, "node_id": null, "force": true, "phase": "restoring" });
+                repo::databases::set_op(&mut *conn, row.id, "moving", Some("move"), Some(&params)).await?;
+                audit(
+                    conn,
+                    row,
+                    "database.move_started",
+                    json!({ "reason": NODE_LOST, "from": inst.node_id, "force": true }),
+                )
+                .await?;
+                *routes = true;
+                return Ok(true);
             }
         }
         _ => {}
@@ -626,6 +647,10 @@ async fn move_step(
         None => {
             let mut exclude: Vec<Uuid> = serving.map(|s| s.node_id).into_iter().collect();
             exclude.extend(cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id)));
+            // After a node loss: one restore at a time per target node (#43).
+            if reason == NODE_LOST {
+                exclude.extend(repo::databases::node_lost_targets(&mut *conn).await?);
+            }
             // An archived database comes back on the architecture that wrote it.
             if let Some(arch) = row.archived_arch.as_deref() {
                 exclude.extend(cap.arch.iter().filter(|(_, a)| a.as_str() != arch).map(|(id, _)| *id));
@@ -659,6 +684,26 @@ async fn move_step(
         Some(_) => {}
     }
     Ok(())
+}
+
+/// The `reason` of the moves a node loss queues (#43).
+pub const NODE_LOST: &str = "node_lost";
+
+/// Whether `row` is next in the node-loss restore order and a target node
+/// is free (one restore at a time per target node, #43).
+async fn node_lost_turn(conn: &mut PgConnection, cap: &Capacity, row: &DatabaseRow) -> AppResult<bool> {
+    if repo::databases::node_lost_next(&mut *conn).await? != Some(row.id) {
+        return Ok(false);
+    }
+    let busy = repo::databases::node_lost_targets(&mut *conn).await?;
+    let unplaced = repo::databases::node_lost_unplaced(&mut *conn).await?;
+    let free = cap
+        .nodes
+        .iter()
+        .filter(|n| serves(n.pool, row.tier) && !cap.is_down(n.id) && n.status != NodeStatus::Draining)
+        .filter(|n| !busy.contains(&n.id))
+        .count();
+    Ok(i64::try_from(free).unwrap_or(i64::MAX) > unplaced)
 }
 
 /// The `reason` of the move that brings an archived database back (#44).

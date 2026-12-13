@@ -117,6 +117,21 @@ pub async fn backups(
     Ok(Json(service::backups(&state, &caller, path_id(&database_id)?).await?))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct AnnotationQuery {
+    pub range: Option<String>,
+}
+
+/// Graph annotations (#34).
+pub async fn annotations(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+    Query(q): Query<AnnotationQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::annotations(&state, &caller, path_id(&database_id)?, q.range.as_deref()).await?))
+}
+
 pub async fn backup_now(
     State(state): State<AppState>,
     Auth(caller): Auth,
@@ -406,6 +421,15 @@ pub async fn admin_maintenance(
     ApiJson(req): ApiJson<MaintenanceRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::admin_maintenance(&state, &operator.caller, path_id(&database_id)?, req).await?))
+}
+
+/// Restore every database of a lost node elsewhere (#43).
+pub async fn admin_restore_elsewhere(
+    State(state): State<AppState>,
+    operator: OperatorAuth,
+    Path(node_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_restore_elsewhere(&state, &operator.caller, path_id(&node_id)?).await?))
 }
 
 pub async fn admin_cancel_maintenance(

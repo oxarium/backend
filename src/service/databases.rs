@@ -340,6 +340,106 @@ pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> Ap
     })
 }
 
+/// Graph annotations (#34, insights.md "Database annotations"): what
+/// changed the database's behaviour in `range`, oldest first, at most 500.
+pub async fn annotations(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    range: Option<&str>,
+) -> AppResult<Value> {
+    const LIMIT: usize = 500;
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Read)?;
+    let span = match range.unwrap_or("24h") {
+        "1h" => time::Duration::HOUR,
+        "24h" => time::Duration::DAY,
+        "7d" => time::Duration::days(7),
+        "30d" => time::Duration::days(30),
+        _ => return Err(AppError::field("range", "invalid")),
+    };
+    let since = OffsetDateTime::now_utc() - span;
+    let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
+    let mut push = |at: OffsetDateTime, kind: &str, summary: String, detail: Value| {
+        let at_text = at.format(&Rfc3339).unwrap_or_default();
+        out.push((at, json!({ "at": at_text, "kind": kind, "summary": summary, "detail": detail })));
+    };
+    let events = repo::databases::annotation_events(
+        &state.db,
+        row.id,
+        row.workspace_id,
+        &ANNOTATED,
+        since,
+        i64::try_from(LIMIT).unwrap_or(500),
+    )
+    .await?;
+    for (at, action, meta) in events {
+        let Some((kind, summary)) = annotation_of(&action, &meta) else { continue };
+        push(at, kind, summary, meta);
+    }
+    for at in repo::databases::wake_events(&state.db, row.id, since, 500).await? {
+        push(at, "wake", "Woke up".to_owned(), json!({}));
+    }
+    for b in repo::databases::backups(&state.db, row.id).await?.into_iter().filter(|b| b.finished_at >= since) {
+        let summary = format!("Backup {}", b.name);
+        push(b.finished_at, "backup", summary, json!({ "name": b.name, "size_bytes": b.size_bytes }));
+    }
+    out.sort_by_key(|(at, _)| *at);
+    let skip = out.len().saturating_sub(LIMIT);
+    Ok(json!({ "data": out.into_iter().skip(skip).map(|(_, v)| v).collect::<Vec<_>>() }))
+}
+
+/// Audit actions that become annotations (#34).
+const ANNOTATED: [&str; 14] = [
+    "database.updated",
+    "database.tier_changed",
+    "database.extension_added",
+    "database.extension_removed",
+    "database.maintenance_done",
+    "database.crash_loop",
+    "database.oom_killed",
+    "database.moved",
+    "database.restored",
+    "database.unarchived",
+    "database.migrations_applied",
+    "database.failed",
+    "database.archived",
+    "database.settings_updated",
+];
+
+/// An audit event's annotation kind and one-line summary.
+fn annotation_of(action: &str, meta: &Value) -> Option<(&'static str, String)> {
+    let s = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    Some(match action {
+        "database.updated" | "database.settings_updated" => {
+            let names: Vec<&str> = meta.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+            ("settings", format!("Settings changed: {}", names.join(", ")))
+        }
+        "database.tier_changed" => ("settings", "Tier changed".to_owned()),
+        "database.extension_added" => ("settings", format!("Extension {} added", s("extension"))),
+        "database.extension_removed" => ("settings", format!("Extension {} removed", s("extension"))),
+        "database.maintenance_done" => {
+            let what = if s("kind") == "image_update" { "Image update" } else { "Restart" };
+            ("restart", format!("{what} ({})", s("result")))
+        }
+        "database.crash_loop" => ("restart", "Restarting after crashes".to_owned()),
+        "database.oom_killed" => ("oom", "Out of memory: Postgres was killed".to_owned()),
+        "database.moved" => ("move", "Moved to another server".to_owned()),
+        "database.restored" => ("restore", "Restored".to_owned()),
+        "database.unarchived" => ("restore", "Unarchived from its last backup".to_owned()),
+        "database.migrations_applied" => ("migration", "Migrations applied".to_owned()),
+        "database.failed" => (
+            "failure",
+            format!(
+                "Failed{}",
+                Some(s("status_message")).filter(|m| !m.is_empty()).map(|m| format!(": {m}")).unwrap_or_default()
+            ),
+        ),
+        "database.archived" => ("archive", "Archived (unused)".to_owned()),
+        _ => return None,
+    })
+}
+
 pub async fn extensions(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Vec<ExtensionView>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
@@ -2031,6 +2131,34 @@ pub async fn admin_maintenance(
     }
     effects.commit(state, tx).await?;
     admin_get(state, database_id).await
+}
+
+/// After a node loss (#43, database.md "Restore order"): queues a forced
+/// move of every database on the node, restored paid first, one at a time
+/// per target node by the controller.
+pub async fn admin_restore_elsewhere(state: &AppState, caller: &Caller, node_id: Uuid) -> AppResult<Value> {
+    use crate::domain::{NodeHealth, NodeStatus};
+    let node = repo::fleet::get_node(&state.db, node_id).await?.ok_or_else(AppError::not_found)?;
+    if node.health != NodeHealth::Down && node.status != NodeStatus::Removed {
+        return Err(AppError::conflict(
+            ErrorCode::DatabaseBusy,
+            "The node is not down: drain it instead (its databases move with a clean stop).",
+        ));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let mut queued = Vec::new();
+    for (id, db_ref, tier) in repo::databases::on_node_for_restore(&mut *tx, node_id).await? {
+        let Some(row) = repo::databases::lock_one(&mut tx, id).await? else { continue };
+        if row.op.is_some() || window::planned(&row).is_some_and(|p| p.started) {
+            continue;
+        }
+        window::schedule(&mut tx, &row, window::Kind::Move, controller::NODE_LOST, true, &audit).await?;
+        queued.push(json!({ "database_id": id, "ref": db_ref, "tier": tier }));
+    }
+    repo::fleet::notify_scheduler(&mut tx).await?;
+    Effects { kick: true, ..Effects::default() }.commit(state, tx).await?;
+    Ok(json!({ "data": queued }))
 }
 
 /// Cancels planned work that has not started (#35).
