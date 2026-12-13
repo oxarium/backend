@@ -88,6 +88,8 @@ pub struct AppInner {
     pub enduser: crate::enduser::EndUser,
     /// The webhook delivery worker's wake-up and attempt slots.
     pub webhooks: crate::webhooks::Webhooks,
+    /// The analytics ingest queue and its caches.
+    pub analytics: crate::analytics::Analytics,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -136,6 +138,7 @@ impl AppState {
             compute: crate::compute::Compute::default(),
             enduser: crate::enduser::EndUser::default(),
             webhooks: crate::webhooks::Webhooks::default(),
+            analytics: crate::analytics::Analytics::default(),
         })))
     }
 }
