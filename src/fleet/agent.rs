@@ -841,6 +841,15 @@ async fn record_database_reports(
         })
         .collect();
     repo::databases::record_client_activity(conn, node_id, &activity).await?;
+    // Metrics of the serving instances (OB-01): negative numbers are not.
+    let positive = |v: Option<i64>| v.filter(|v| *v >= 0);
+    let samples: Vec<_> = postgres
+        .iter()
+        .map(|(id, _, p)| {
+            (*id, positive(p.cpu_millis), positive(p.memory_bytes), positive(p.connections), positive(p.size_bytes))
+        })
+        .collect();
+    repo::databases::record_agent_metrics(conn, node_id, &samples).await?;
     // Deleting old backups failed twice in a row (#33): one audit event
     // per run of failures, when the count reaches 2.
     for change in changes.iter().filter(|c| c.retention_before < 2 && c.retention_after >= 2) {

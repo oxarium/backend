@@ -572,8 +572,21 @@ pub async fn record_report(
             }
         })
         .collect();
+    // Counted since the router's last report: into the minute (OB-01).
+    let counts: Vec<(&str, i64, i64, Option<i64>)> = report
+        .databases
+        .iter()
+        .filter(|d| d.db_ref.len() == 14)
+        .map(|d| {
+            let transactions = d.transactions.as_ref().map_or(0, |t| i64::try_from(t.count).unwrap_or(i64::MAX));
+            let wakes = d.wakes.as_ref().map_or(0, |w| i64::from(small(w.count)));
+            let p95 = d.wakes.as_ref().filter(|w| w.count > 0).map(|w| i64::from(small(w.p95_ms)));
+            (d.db_ref.as_str(), transactions, wakes, p95)
+        })
+        .collect();
     let mut tx = state.db.begin().await?;
     repo::databases::record_router_report(&mut tx, instance_id, node_id, &report.router_version, &stats).await?;
+    repo::databases::record_router_metrics(&mut tx, &counts).await?;
     tx.commit().await?;
     refresh_platform_gate(state).await
 }

@@ -780,6 +780,11 @@ pub const RETENTION_ERROR_MAX: usize = 200;
 /// Fields of an instance report's `postgres` block the control plane reads.
 #[derive(Debug, Default, Deserialize)]
 pub struct PostgresReport {
+    /// CPU (millicores) and memory of a running server (OB-01).
+    #[serde(default)]
+    pub cpu_millis: Option<i64>,
+    #[serde(default)]
+    pub memory_bytes: Option<i64>,
     #[serde(default)]
     pub size_bytes: Option<i64>,
     #[serde(default)]

@@ -1928,3 +1928,309 @@ pub async fn on_node_for_restore(
     .fetch_all(db)
     .await
 }
+
+// ------------------------------------------------------- restore verification
+
+/// An unfinished restore verification with its copy's state (iteration 8).
+#[derive(Debug, FromRow)]
+pub struct OpenVerification {
+    pub id: Uuid,
+    pub database_id: Uuid,
+    pub instance_id: Option<Uuid>,
+    pub node_id: Option<Uuid>,
+    pub started_at: OffsetDateTime,
+    /// The copy is gone (removed elsewhere, its node removed).
+    pub instance_gone: bool,
+    /// The copy reported its current generation as `failed`.
+    pub instance_failed: bool,
+    pub instance_message: Option<String>,
+    /// The agent's `verification` block.
+    pub block: Option<Value>,
+}
+
+pub async fn open_verifications(conn: &mut PgConnection) -> Result<Vec<OpenVerification>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT v.id, v.database_id, v.instance_id, v.node_id, v.started_at, \
+                (v.instance_id IS NOT NULL AND i.id IS NULL) AS instance_gone, \
+                coalesce(i.state = 'failed' AND i.state_generation = i.generation, false) AS instance_failed, \
+                i.message AS instance_message, i.postgres->'verification' AS block \
+           FROM database_verifications v LEFT JOIN instances i ON i.id = v.instance_id \
+          WHERE v.result = 'running' ORDER BY v.started_at, v.id",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+/// Queues the scheduled verifications that are due (paid, ready, a backup a
+/// day old, none in the last `every_days`); returns how many.
+pub async fn queue_due_verifications(conn: &mut PgConnection, every_days: i32, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO database_verifications (database_id, reason) \
+         SELECT d.id, 'scheduled' FROM databases d \
+          WHERE d.tier = 'paid' AND d.status = 'ready' AND d.op IS NULL AND d.instance_id IS NOT NULL \
+            AND (SELECT min(b.finished_at) FROM database_backups b WHERE b.database_id = d.id) \
+                <= now() - interval '1 day' \
+            AND NOT EXISTS (SELECT 1 FROM database_verifications v WHERE v.database_id = d.id \
+                             AND (v.result = 'running' OR v.started_at > now() - make_interval(days => $1))) \
+          ORDER BY (SELECT max(v.started_at) FROM database_verifications v WHERE v.database_id = d.id) \
+                   NULLS FIRST, d.id \
+          LIMIT $2 \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(every_days)
+    .bind(limit)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// An operator's verification; `None` when one is already running.
+pub async fn request_verification(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+) -> Result<Option<VerificationRow>, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO database_verifications (database_id, reason) VALUES ($1, 'operator') ON CONFLICT DO NOTHING \
+         RETURNING result, started_at, finished_at, detail",
+    )
+    .bind(database_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn set_verification_placed(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    instance_id: Uuid,
+    node_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE database_verifications SET instance_id = $2, node_id = $3 WHERE id = $1")
+        .bind(id)
+        .bind(instance_id)
+        .bind(node_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Ends a verification and keeps the database's last 20.
+pub async fn finish_verification(
+    conn: &mut PgConnection,
+    id: Uuid,
+    database_id: Uuid,
+    result: &str,
+    detail: &Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE database_verifications SET result = $2, detail = $3, finished_at = now() \
+          WHERE id = $1 AND result = 'running'",
+    )
+    .bind(id)
+    .bind(result)
+    .bind(detail)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM database_verifications WHERE database_id = $1 AND result <> 'running' AND id NOT IN \
+           (SELECT id FROM database_verifications WHERE database_id = $1 ORDER BY started_at DESC, id DESC LIMIT 20)",
+    )
+    .bind(database_id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[derive(Debug, FromRow)]
+pub struct VerificationRow {
+    pub result: String,
+    pub started_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+    pub detail: Value,
+}
+
+pub async fn latest_verification(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+) -> Result<Option<VerificationRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT result, started_at, finished_at, detail FROM database_verifications WHERE database_id = $1 \
+          ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(database_id)
+    .fetch_optional(db)
+    .await
+}
+
+// ------------------------------------------------------------------ metrics
+
+/// One agent sample: `(instance_id, cpu_millis, memory_bytes, connections, size_bytes)`.
+pub type AgentSample = (Uuid, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+/// Agent samples of serving instances, into their database's minute (OB-01).
+pub async fn record_agent_metrics(
+    conn: &mut PgConnection,
+    node_id: Uuid,
+    samples: &[AgentSample],
+) -> Result<(), sqlx::Error> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = samples.iter().map(|s| s.0).collect();
+    let cpu: Vec<Option<i64>> = samples.iter().map(|s| s.1).collect();
+    let memory: Vec<Option<i64>> = samples.iter().map(|s| s.2).collect();
+    let connections: Vec<Option<i64>> = samples.iter().map(|s| s.3).collect();
+    let size: Vec<Option<i64>> = samples.iter().map(|s| s.4).collect();
+    sqlx::query(
+        "INSERT INTO database_metrics AS m (database_id, step_s, bucket, cpu_sum, cpu_n, memory_bytes, connections, \
+                                            size_bytes) \
+         SELECT d.id, 60, date_trunc('minute', now()), coalesce(s.cpu, 0), (s.cpu IS NOT NULL)::int, s.memory, \
+                s.connections, s.size \
+           FROM unnest($2::uuid[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[]) \
+                AS s(instance_id, cpu, memory, connections, size) \
+           JOIN instances i ON i.id = s.instance_id AND i.node_id = $1 \
+           JOIN databases d ON d.instance_id = i.id \
+         ON CONFLICT (database_id, step_s, bucket) DO UPDATE SET \
+                cpu_sum = m.cpu_sum + EXCLUDED.cpu_sum, cpu_n = m.cpu_n + EXCLUDED.cpu_n, \
+                memory_bytes = greatest(m.memory_bytes, EXCLUDED.memory_bytes), \
+                connections = greatest(m.connections, EXCLUDED.connections), \
+                size_bytes = greatest(m.size_bytes, EXCLUDED.size_bytes)",
+    )
+    .bind(node_id)
+    .bind(&ids)
+    .bind(&cpu)
+    .bind(&memory)
+    .bind(&connections)
+    .bind(&size)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A DB router's counts since its last report, into each database's minute
+/// (OB-01): `(db_ref, transactions, wakes, wake_p95_ms)`.
+pub async fn record_router_metrics(
+    conn: &mut PgConnection,
+    counts: &[(&str, i64, i64, Option<i64>)],
+) -> Result<(), sqlx::Error> {
+    let counts: Vec<_> = counts.iter().filter(|c| c.1 > 0 || c.2 > 0).collect();
+    if counts.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&str> = counts.iter().map(|c| c.0).collect();
+    let transactions: Vec<i64> = counts.iter().map(|c| c.1).collect();
+    let wakes: Vec<i64> = counts.iter().map(|c| c.2).collect();
+    let p95: Vec<Option<i64>> = counts.iter().map(|c| c.3).collect();
+    sqlx::query(
+        "INSERT INTO database_metrics AS m (database_id, step_s, bucket, transactions, wakes, wake_p95_ms) \
+         SELECT d.id, 60, date_trunc('minute', now()), s.transactions, s.wakes, s.p95 \
+           FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[]) AS s(ref, transactions, wakes, p95) \
+           JOIN databases d ON d.ref = s.ref \
+         ON CONFLICT (database_id, step_s, bucket) DO UPDATE SET \
+                transactions = m.transactions + EXCLUDED.transactions, wakes = m.wakes + EXCLUDED.wakes, \
+                wake_p95_ms = greatest(m.wake_p95_ms, EXCLUDED.wake_p95_ms)",
+    )
+    .bind(&refs)
+    .bind(&transactions)
+    .bind(&wakes)
+    .bind(&p95)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Rolls the finished minutes of the last 3 hours up into hours (idempotent)
+/// and deletes rows past their retention (60 s: a day, 3600 s: 30 days).
+pub async fn roll_up_metrics(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO database_metrics AS m (database_id, step_s, bucket, cpu_sum, cpu_n, memory_bytes, connections, \
+                                            size_bytes, transactions, wakes, wake_p95_ms) \
+         SELECT database_id, 3600, date_trunc('hour', bucket), sum(cpu_sum), sum(cpu_n), max(memory_bytes), \
+                max(connections), max(size_bytes), sum(transactions), sum(wakes), max(wake_p95_ms) \
+           FROM database_metrics \
+          WHERE step_s = 60 AND bucket >= date_trunc('hour', now()) - interval '3 hours' \
+            AND bucket < date_trunc('hour', now()) \
+          GROUP BY database_id, date_trunc('hour', bucket) \
+         ON CONFLICT (database_id, step_s, bucket) DO UPDATE SET \
+                cpu_sum = EXCLUDED.cpu_sum, cpu_n = EXCLUDED.cpu_n, memory_bytes = EXCLUDED.memory_bytes, \
+                connections = EXCLUDED.connections, size_bytes = EXCLUDED.size_bytes, \
+                transactions = EXCLUDED.transactions, wakes = EXCLUDED.wakes, wake_p95_ms = EXCLUDED.wake_p95_ms",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM database_metrics WHERE (step_s = 60 AND bucket < now() - interval '1 day') \
+            OR (step_s = 3600 AND bucket < now() - interval '30 days')",
+    )
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// One aggregated bucket of a database's series.
+#[derive(Debug, FromRow)]
+pub struct MetricsBucket {
+    pub bucket: OffsetDateTime,
+    pub cpu_sum: Option<f64>,
+    pub cpu_n: Option<i64>,
+    pub memory_bytes: Option<i64>,
+    pub connections: Option<i64>,
+    pub size_bytes: Option<i64>,
+    pub transactions: Option<i64>,
+    pub wakes: Option<i64>,
+    pub wake_p95_ms: Option<i64>,
+}
+
+/// A database's buckets of `step_s` from `from` on. With `use_hours`, hour
+/// rows serve the hours already rolled up and minutes the rest.
+pub async fn metrics_buckets(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    step_s: i32,
+    from: OffsetDateTime,
+    use_hours: bool,
+) -> Result<Vec<MetricsBucket>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH cut AS (SELECT CASE WHEN $4 THEN coalesce(max(bucket) + interval '1 hour', $3) ELSE $3 END AS c \
+                        FROM database_metrics WHERE database_id = $1 AND step_s = 3600 AND bucket >= $3), \
+              src AS (SELECT bucket AS b, cpu_sum, cpu_n, memory_bytes, connections, size_bytes, transactions, \
+                             wakes, wake_p95_ms \
+                        FROM database_metrics, cut \
+                       WHERE $4 AND database_id = $1 AND step_s = 3600 AND bucket >= $3 AND bucket < cut.c \
+                      UNION ALL \
+                      SELECT date_bin(make_interval(secs => $2), bucket, TIMESTAMPTZ 'epoch'), cpu_sum, cpu_n, \
+                             memory_bytes, connections, size_bytes, transactions, wakes, wake_p95_ms \
+                        FROM database_metrics, cut \
+                       WHERE database_id = $1 AND step_s = 60 AND bucket >= greatest(cut.c, $3)) \
+         SELECT b AS bucket, sum(cpu_sum) AS cpu_sum, sum(cpu_n)::bigint AS cpu_n, max(memory_bytes) AS memory_bytes, \
+                max(connections) AS connections, max(size_bytes) AS size_bytes, \
+                sum(transactions)::bigint AS transactions, sum(wakes)::bigint AS wakes, \
+                max(wake_p95_ms) AS wake_p95_ms \
+           FROM src GROUP BY b ORDER BY b",
+    )
+    .bind(database_id)
+    .bind(step_s)
+    .bind(from)
+    .bind(use_hours)
+    .fetch_all(db)
+    .await
+}
+
+/// State changes of a database since `since`, with the last one before it
+/// first (where the first span starts), oldest first.
+pub async fn state_events(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    since: OffsetDateTime,
+) -> Result<Vec<(OffsetDateTime, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "(SELECT at, detail->>'state' FROM database_events WHERE database_id = $1 AND kind = 'state' AND at < $2 \
+           ORDER BY at DESC LIMIT 1) \
+         UNION ALL \
+         (SELECT at, detail->>'state' FROM database_events WHERE database_id = $1 AND kind = 'state' AND at >= $2 \
+           ORDER BY at LIMIT 2000)",
+    )
+    .bind(database_id)
+    .bind(since)
+    .fetch_all(db)
+    .await
+}
