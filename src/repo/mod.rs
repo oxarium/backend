@@ -6,6 +6,7 @@
 //! meant to be called inside the caller's transaction.
 
 pub mod accounts;
+pub mod analytics;
 pub mod approvals;
 pub mod audit;
 pub mod builds;
