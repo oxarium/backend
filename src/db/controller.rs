@@ -17,7 +17,7 @@ use sqlx::{Acquire, PgConnection};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::db::{migrations, spec};
+use crate::db::{migrations, spec, window};
 use crate::domain::{Actor, DatabaseTier, NodeHealth, NodeStatus, Pool};
 use crate::error::{AppError, AppResult};
 use crate::fleet::scheduler::{SchedNode, place_database};
@@ -320,6 +320,9 @@ async fn reconcile(
         Some("archive") => {
             archive_step(conn, cap, &row, serving, &mut nodes, &mut routes).await?;
         }
+        Some("maintenance") => {
+            maintenance_step(conn, state, cap, &row, serving, &mut nodes).await?;
+        }
         _ => {
             if plain_step(conn, state, cap, &row, serving, &mut nodes, &mut routes).await? {
                 // A drain started a move: take its first step now.
@@ -429,10 +432,27 @@ async fn plain_step(
                 repo::databases::set_status(&mut *conn, row.id, "failed", None).await?;
                 audit(conn, row, "database.failed", json!({ "detail": inst.message })).await?;
                 *routes = true;
-            } else if cap.node(inst.node_id).is_some_and(|n| n.status == NodeStatus::Draining)
-                && repo::databases::moving_from(&mut *conn, inst.node_id).await? == 0
-            {
-                // Drains move one database at a time per node.
+            } else if cap.node(inst.node_id).is_some_and(|n| n.status == NodeStatus::Draining) {
+                // A drain's move is planned work (#35): scheduled first, in the
+                // database's window. Drains move one database at a time per node.
+                let mut p = match window::planned(row) {
+                    Some(p) if p.kind == window::Kind::Move => p,
+                    other => {
+                        // Work not started gives way to the move.
+                        if other.is_none_or(|p| !p.started) {
+                            window::schedule(conn, row, window::Kind::Move, "drain", false, &AuditCtx::system())
+                                .await?;
+                        }
+                        return Ok(false);
+                    }
+                };
+                if p.started
+                    || !window::may_start(&p, OffsetDateTime::now_utc())
+                    || repo::databases::moving_from(&mut *conn, inst.node_id).await? != 0
+                {
+                    return Ok(false);
+                }
+                window::move_started(conn, row, &mut p).await?;
                 let params = json!({ "reason": "drain", "node_id": null, "force": false, "phase": "stopping" });
                 repo::databases::set_op(&mut *conn, row.id, "moving", Some("move"), Some(&params)).await?;
                 audit(conn, row, "database.move_started", json!({ "reason": "drain", "from": inst.node_id })).await?;
@@ -718,6 +738,75 @@ async fn archive_step(
     audit(conn, row, "database.archived", json!({ "node_id": s.node_id, "last_client_at": row.last_client_at }))
         .await?;
     *routes = true;
+    Ok(())
+}
+
+/// Planned work in the window (#35): a restart (a clean stop, then a
+/// start) or an image update (the agent recreates the container on the new
+/// image). The status stays `ready`; the end is
+/// `database.maintenance_done`.
+async fn maintenance_step(
+    conn: &mut PgConnection,
+    state: &AppState,
+    cap: &Capacity,
+    row: &DatabaseRow,
+    serving: Option<&DbInstanceRow>,
+    nodes: &mut BTreeSet<Uuid>,
+) -> AppResult<()> {
+    let mut params = row.op_params.clone().unwrap_or_else(|| json!({}));
+    let kind = if params.get("kind").and_then(Value::as_str) == Some("image_update") {
+        window::Kind::ImageUpdate
+    } else {
+        window::Kind::Restart
+    };
+    let phase = params.get("phase").and_then(Value::as_str).unwrap_or("stopping").to_owned();
+    let failure = match serving {
+        _ if timed_out(row) => Some("timed out"),
+        None => Some("no instance"),
+        Some(s) if cap.is_down(s.node_id) => Some("the node is down"),
+        Some(s) if failed(s) => Some("the instance failed"),
+        _ => None,
+    };
+    if let Some(why) = failure {
+        if kind == window::Kind::ImageUpdate
+            && let Some(from) = params.get("from").and_then(Value::as_str)
+        {
+            // Back to the image it ran.
+            repo::databases::set_image(&mut *conn, row.id, from).await?;
+            nodes.extend(respec(conn, state, row.id).await?.into_iter().map(|(n, _)| n));
+        }
+        if let Some(s) = serving.filter(|s| !cap.is_down(s.node_id) && s.desired_state == "stopped") {
+            repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+            if repo::databases::set_desired_state(conn, s.id, "running").await? {
+                nodes.insert(s.node_id);
+            }
+        }
+        finish_op(conn, row.id, "ready", None).await?;
+        return window::done(conn, row, kind, false, Some(why)).await;
+    }
+    let Some(s) = serving else { return Ok(()) };
+    let finished = match (kind, phase.as_str()) {
+        (window::Kind::Restart, "stopping") => {
+            repo::fleet::lock_nodes(conn, &[s.node_id]).await?;
+            if s.desired_state != "stopped" {
+                if repo::databases::set_desired_state(conn, s.id, "stopped").await? {
+                    nodes.insert(s.node_id);
+                }
+            } else if stopped(s) {
+                if repo::databases::set_desired_state(conn, s.id, "running").await? {
+                    nodes.insert(s.node_id);
+                }
+                params["phase"] = json!("starting");
+                repo::databases::set_op_params(&mut *conn, row.id, &params).await?;
+            }
+            false
+        }
+        _ => running(s) && s.desired_state == "running",
+    };
+    if finished {
+        finish_op(conn, row.id, "ready", None).await?;
+        window::done(conn, row, kind, true, None).await?;
+    }
     Ok(())
 }
 
