@@ -51,6 +51,8 @@ pub struct FleetConfig {
     /// Agent requests in flight (`AGENT_MAX_IN_FLIGHT`); more are answered
     /// `503 overloaded`. Waiting long-polls do not count.
     pub max_in_flight: usize,
+    /// Pool autoscaler (`AUTOSCALE_*`, iteration 8).
+    pub autoscale: crate::fleet::autoscale::AutoscaleConfig,
 }
 
 /// S3-compatible backup storage (`BACKUP_S3_*`): one bucket per installation,
@@ -684,6 +686,7 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
     let max_connections =
         parse_num(get("AGENT_MAX_CONNECTIONS"), 10_000, 16..=1_000_000, "AGENT_MAX_CONNECTIONS", errors);
     let max_in_flight = parse_num(get("AGENT_MAX_IN_FLIGHT"), 128, 1..=100_000, "AGENT_MAX_IN_FLIGHT", errors);
+    let autoscale = crate::fleet::autoscale::parse_config(get, errors);
 
     FleetConfig {
         bind_addr,
@@ -694,6 +697,7 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         join_rate_per_minute,
         max_connections,
         max_in_flight,
+        autoscale,
     }
 }
 

@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod analytics;
 pub mod approvals;
 pub mod audit;
+pub mod autoscale;
 pub mod billing;
 pub mod builds;
 pub mod compute;

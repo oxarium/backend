@@ -3,6 +3,7 @@
 //! `contract/fleet-protocol.md`).
 
 pub mod agent;
+pub mod autoscale;
 pub mod health;
 pub mod hub;
 pub mod ipam;
