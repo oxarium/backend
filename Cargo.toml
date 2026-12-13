@@ -77,7 +77,9 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 uuid = { version = "1.29.3", default-features = false, features = ["v7", "std", "serde"] }
 time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing", "serde"] }
 governor = { version = "0.10.4", default-features = false, features = ["std"] }
-mimalloc = { version = "0.1.52", default-features = false }
+# `no_thp`: without it mimalloc asks for transparent huge pages and the idle
+# heap is resident in 2 MiB steps (as in ../http-router).
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 
 [dev-dependencies]
 # WebSocket client for the tunnel tests (the version axum's `ws` uses).
