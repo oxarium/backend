@@ -29,6 +29,8 @@ pub struct WorkspaceAuthRow {
     pub users_new_7d: i64,
     pub users_active_7d: i64,
     pub users_banned: i64,
+    /// Mail users who sign in from a new browser (auth.md "Email").
+    pub notify_new_device: bool,
 }
 
 impl WorkspaceAuthRow {
@@ -54,6 +56,7 @@ impl WorkspaceAuthRow {
             users_new_7d: 0,
             users_active_7d: 0,
             users_banned: 0,
+            notify_new_device: false,
         }
     }
 }
@@ -61,7 +64,7 @@ impl WorkspaceAuthRow {
 const WORKSPACE_AUTH_COLUMNS: &str = "workspace_id, enabled, signup, method_google, method_email_code, \
     method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, smtp_host, \
     smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
-    users_active_7d, users_banned";
+    users_active_7d, users_banned, notify_new_device";
 
 pub async fn settings(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<WorkspaceAuthRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -77,8 +80,8 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
     sqlx::query(
         "INSERT INTO workspace_auth (workspace_id, enabled, signup, method_google, method_email_code, \
                 method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, \
-                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                smtp_host, smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, notify_new_device) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
          ON CONFLICT (workspace_id) DO UPDATE SET \
            enabled = EXCLUDED.enabled, signup = EXCLUDED.signup, method_google = EXCLUDED.method_google, \
            method_email_code = EXCLUDED.method_email_code, method_password = EXCLUDED.method_password, \
@@ -86,7 +89,8 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
            google_secret_sealed = EXCLUDED.google_secret_sealed, sender_from = EXCLUDED.sender_from, \
            smtp_host = EXCLUDED.smtp_host, smtp_port = EXCLUDED.smtp_port, smtp_username = EXCLUDED.smtp_username, \
            smtp_password_key_id = EXCLUDED.smtp_password_key_id, \
-           smtp_password_sealed = EXCLUDED.smtp_password_sealed, updated_at = now()",
+           smtp_password_sealed = EXCLUDED.smtp_password_sealed, \
+           notify_new_device = EXCLUDED.notify_new_device, updated_at = now()",
     )
     .bind(row.workspace_id)
     .bind(row.enabled)
@@ -103,6 +107,7 @@ pub async fn put_settings(db: impl PgExecutor<'_>, row: &WorkspaceAuthRow) -> Re
     .bind(&row.smtp_username)
     .bind(&row.smtp_password_key_id)
     .bind(&row.smtp_password_sealed)
+    .bind(row.notify_new_device)
     .execute(db)
     .await
     .map(|_| ())

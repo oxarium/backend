@@ -97,6 +97,9 @@ pub struct WorkspaceAuth {
     pub methods: Methods,
     pub google: GoogleView,
     pub sender: SenderView,
+    /// Not in `openapi.yaml`'s `WorkspaceAuth` yet (auth.md "Email" names
+    /// the setting): mail users who sign in from a new browser.
+    pub notify_new_device: bool,
     pub users: UserCounts,
 }
 
@@ -133,6 +136,7 @@ pub struct WorkspaceAuthUpdate {
     pub methods: Option<MethodsUpdate>,
     pub google: Option<GoogleUpdate>,
     pub sender: Option<SenderUpdate>,
+    pub notify_new_device: Option<bool>,
 }
 
 fn ensure_ready(state: &AppState) -> AppResult<()> {
@@ -174,6 +178,7 @@ fn workspace_view(state: &AppState, slug: &str, row: &WorkspaceAuthRow) -> Works
             smtp_username: row.smtp_username.clone(),
             has_smtp_password: row.smtp_password_sealed.is_some(),
         },
+        notify_new_device: row.notify_new_device,
         users: UserCounts {
             total: row.users_total,
             new_7d: row.users_new_7d,
@@ -229,6 +234,7 @@ fn apply_update(
     row.google_secret_sealed.clone_from(&current.google_secret_sealed);
 
     row.enabled = req.enabled.unwrap_or(false);
+    row.notify_new_device = req.notify_new_device.unwrap_or(false);
     if req.custom_domain.is_some() {
         // The domain flow of a sign-in host is not built yet.
         err("custom_domain", "not_supported");
