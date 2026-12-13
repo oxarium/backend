@@ -2653,7 +2653,12 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
 
     assert_eq!(
         run_system_migrations(&c, &db_ref).await,
-        ["auth_0001_platform_role", oxarium_backend::enduser::schema::LATEST]
+        [
+            "auth_0001_platform_role",
+            oxarium_backend::enduser::schema::LATEST,
+            "billing_0001_ledger",
+            oxarium_backend::billing::schema::LATEST
+        ]
     );
     assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
 

@@ -505,6 +505,28 @@ pub async fn list_deliveries(
     .await
 }
 
+/// Deliveries of a project's events with this subject whose type starts
+/// with `area` (`payment.`), newest first: what a payment's detail shows.
+pub async fn deliveries_of_subject(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    subject: &str,
+    area: &str,
+    limit: i64,
+) -> Result<Vec<DeliveryRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DELIVERY_COLUMNS} FROM webhook_events e JOIN webhook_deliveries d ON d.event_id = e.id \
+         WHERE e.project_id = $1 AND e.subject = $2 AND starts_with(e.type, $3) \
+         ORDER BY d.created_at DESC, d.id DESC LIMIT $4"
+    )))
+    .bind(project_id)
+    .bind(subject)
+    .bind(area)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
 /// Drops events (and with them their deliveries) older than `days`, and
 /// signing keys an hour after they retired.
 pub async fn purge(db: &sqlx::PgPool, days: i32) -> Result<u64, sqlx::Error> {

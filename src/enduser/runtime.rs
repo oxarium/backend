@@ -31,6 +31,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/.well-known/jwks.json", get(jwks))
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
+        // Billing's server API, provider notifications and pay pages.
+        .merge(crate::billing::runtime::routes())
         .route(
             "/v1/events",
             axum::routing::post(track_event)

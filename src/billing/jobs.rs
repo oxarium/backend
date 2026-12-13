@@ -1,0 +1,366 @@
+//! Billing's timers (billing.md "Sizing"), run from [`crate::jobs`] once a
+//! minute: reconciliation of open payments every five minutes, subscription
+//! reminders and expiry every ten, the ledger integrity check and the
+//! platform's volume metering every hour for workspaces with activity.
+//!
+//! Every pass claims its workspaces with one `UPDATE … RETURNING`, so two
+//! replicas do not do the same work, and visits a bounded number of them.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::billing::model::PaymentStatus;
+use crate::billing::payments::{self, Cause, PaymentRow};
+use crate::billing::{access, connect, ledger};
+use crate::error::AppResult;
+use crate::params;
+use crate::repo;
+use crate::repo::audit::Resource;
+use crate::service::AuditCtx;
+use crate::service::billing::checkout;
+use crate::state::AppState;
+
+/// Workspaces one pass visits.
+const WORKSPACES: i64 = 20;
+/// Provider lookups per connection and pass (billing.md "Reconciliation").
+const LOOKUPS: i64 = 50;
+
+/// Once a minute.
+pub async fn maintenance(state: &AppState) {
+    state.billing.prune();
+    if !state.config.billing_enabled() {
+        return;
+    }
+    let tick = state.billing.tick();
+    match repo::billing::active_workspaces(&state.db, 500).await {
+        Ok(workspaces) => {
+            for workspace_id in workspaces {
+                if let Err(err) = relay_outbox(state, workspace_id).await {
+                    tracing::warn!(workspace = %workspace_id, error = %err, "billing outbox relay failed");
+                }
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "billing outbox relay failed"),
+    }
+    if let Err(err) = reconcile(state).await {
+        tracing::warn!(error = %err, "payment reconciliation failed");
+    }
+    if tick.is_multiple_of(10)
+        && let Err(err) = subscriptions(state).await
+    {
+        tracing::warn!(error = %err, "subscription timer failed");
+    }
+    if let Err(err) = meter(state).await {
+        tracing::warn!(error = %err, "volume metering failed");
+    }
+    if state.config.billing.ledger
+        && let Err(err) = integrity(state).await
+    {
+        tracing::warn!(error = %err, "ledger integrity check failed");
+    }
+}
+
+#[derive(Deserialize)]
+struct OutboxRow {
+    id: Uuid,
+    #[serde(rename = "type")]
+    event_type: String,
+    project_id: Option<Uuid>,
+    environment_id: Option<Uuid>,
+    payload: serde_json::Value,
+}
+
+/// How long a change waits for others before its relay runs.
+const RELAY_DELAY: Duration = Duration::from_millis(500);
+
+/// Events one relay moves.
+const RELAY_BATCH: usize = 200;
+
+/// Moves the workspace's billing events (`billing.outbox`, written in the
+/// transaction of each change) into the webhook queue and deletes them.
+/// A payment's or subscription's event goes to the endpoints of its
+/// environment; an entry of a workspace ledger to every environment of the
+/// workspace. The queue's commit comes first: after a crash in between the
+/// rows are moved again, and the event id derived from the row and the
+/// environment makes the second copy a no-op. Returns how many rows moved.
+pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
+    let mut conn = connect(state, workspace_id).await?;
+    conn.begin().await?;
+    let rows: Vec<OutboxRow> = conn
+        .query(
+            "SELECT jsonb_build_object('id', o.id, 'type', o.type, 'project_id', o.project_id, \
+                                       'environment_id', o.environment_id, 'payload', o.payload) \
+               FROM billing.outbox o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
+            params![RELAY_BATCH as i64],
+        )
+        .await?;
+    if rows.is_empty() {
+        conn.rollback().await?;
+        return Ok(0);
+    }
+    let mut queue = state.db.begin().await?;
+    let environments = if rows.iter().any(|row| row.environment_id.is_none()) {
+        repo::billing::workspace_environments(&mut *queue, workspace_id).await?
+    } else {
+        Vec::new()
+    };
+    for row in &rows {
+        if !crate::webhooks::is_event_type(&row.event_type) {
+            tracing::warn!(outbox_id = %row.id, "billing outbox row with an invalid type dropped");
+            continue;
+        }
+        let subject = row.payload.pointer("/payment/reference").and_then(serde_json::Value::as_str);
+        let origin = row
+            .payload
+            .get("origin_project_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| Uuid::try_parse(id).ok());
+        let targets: Vec<Uuid> = match row.environment_id {
+            Some(environment_id) => vec![environment_id],
+            None => environments
+                .iter()
+                .filter(|(_, project_id)| row.project_id.is_none_or(|own| own == *project_id))
+                // Not to the project that made the entry itself.
+                .filter(|(_, project_id)| origin != Some(*project_id))
+                .map(|(environment_id, _)| *environment_id)
+                .collect(),
+        };
+        for environment_id in targets {
+            let event = crate::webhooks::NewEvent {
+                id: Some(crate::webhooks::outbox::event_id_for(row.id, environment_id)),
+                event_type: &row.event_type,
+                environment_id,
+                subject,
+                data: &row.payload,
+            };
+            crate::webhooks::enqueue(&mut queue, &event).await?;
+        }
+    }
+    queue.commit().await?;
+    let ids: Vec<String> = rows.iter().map(|row| row.id.to_string()).collect();
+    conn.execute("DELETE FROM billing.outbox WHERE id = ANY(string_to_array($1, ',')::uuid[])", params![ids.join(",")])
+        .await?;
+    conn.commit().await?;
+    Ok(rows.len())
+}
+
+/// Relays the workspace's events now, without making the caller wait:
+/// called after a change, so that a webhook leaves within a second. The
+/// minute pass picks up whatever this misses.
+pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
+    if !state.billing.relay_claim(workspace_id) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // One relay for what a busy second writes, not one per change.
+        tokio::time::sleep(RELAY_DELAY).await;
+        state.billing.relay_release(workspace_id);
+        loop {
+            match relay_outbox(&state, workspace_id).await {
+                Ok(RELAY_BATCH) => {}
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::debug!(workspace = %workspace_id, error = %err, "billing outbox relay failed; the timer retries");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Open payments: those past their time expire; the provider is asked
+/// about the rest, oldest check first.
+pub async fn reconcile(state: &AppState) -> AppResult<()> {
+    for workspace_id in repo::billing::claim_reconciliation(&state.db, WORKSPACES).await? {
+        if let Err(err) = reconcile_workspace(state, workspace_id).await {
+            tracing::warn!(workspace = %workspace_id, error = %err, "reconciliation of a workspace failed");
+        }
+    }
+    Ok(())
+}
+
+pub async fn reconcile_workspace(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    let Some(workspace) = repo::workspaces::get(&state.db, workspace_id).await? else { return Ok(()) };
+    let mut conn = connect(state, workspace_id).await?;
+    // Nothing to ask anyone about: no method chosen, or a manual transfer.
+    let lapsed: Vec<PaymentRow> = conn
+        .query(
+            "SELECT to_jsonb(p) FROM billing.payments p \
+              WHERE p.status IN ('pending', 'awaiting_review') AND p.expires_at <= now() \
+                AND p.provider_ref IS NULL \
+              ORDER BY p.expires_at LIMIT 200",
+            Vec::new(),
+        )
+        .await?;
+    for payment in &lapsed {
+        let mut cause = Cause::new("reconciliation");
+        cause.detail = Some(if payment.status == PaymentStatus::AwaitingReview {
+            "not reviewed in time"
+        } else {
+            "not paid in time"
+        });
+        payments::close(&mut conn, payment.id, PaymentStatus::Expired, &cause).await?;
+    }
+    let open: Vec<PaymentRow> = conn
+        .query(
+            "SELECT to_jsonb(p) FROM ( \
+                 SELECT p.*, row_number() OVER (PARTITION BY p.connection_id \
+                                                ORDER BY p.checked_at NULLS FIRST, p.id) AS n \
+                   FROM billing.payments p \
+                  WHERE p.status = 'pending' AND p.provider_ref IS NOT NULL \
+                    AND (p.checked_at IS NULL OR p.checked_at < now() - interval '4 minutes')) p \
+              WHERE p.n <= $1::bigint",
+            params![LOOKUPS],
+        )
+        .await?;
+    conn.execute("DELETE FROM billing.provider_events WHERE received_at < now() - interval '30 days'", Vec::new())
+        .await?;
+    drop(conn);
+    let mut connections = std::collections::HashMap::new();
+    for payment in &open {
+        let Some(connection_id) = payment.connection_id else { continue };
+        let connection = match connections.get(&connection_id) {
+            Some(known) => known,
+            None => {
+                let found = repo::billing::connection(&state.db, connection_id).await?;
+                connections.entry(connection_id).or_insert(found)
+            }
+        };
+        let Some(connection) = connection else { continue };
+        let Ok(_permit) = state.billing.provider_calls.acquire().await else { return Ok(()) };
+        if let Err(err) =
+            checkout::sync(state, workspace_id, &workspace.slug, connection, payment, "reconciliation").await
+        {
+            // One provider being down must not stop the others' payments.
+            tracing::debug!(payment = %payment.id, error = %err, "provider lookup failed");
+        }
+    }
+    Ok(())
+}
+
+/// Renewal reminders (seven days and one day before the end) and expiry
+/// after the grace period.
+pub async fn subscriptions(state: &AppState) -> AppResult<()> {
+    for workspace_id in repo::billing::subscription_workspaces(&state.db, 500).await? {
+        if let Err(err) = subscriptions_of(state, workspace_id).await {
+            tracing::warn!(workspace = %workspace_id, error = %err, "subscription timer failed for a workspace");
+        }
+    }
+    Ok(())
+}
+
+pub async fn subscriptions_of(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    let mut conn = connect(state, workspace_id).await?;
+    let due = access::due_reminders(&mut conn, 200).await?;
+    let mut names = std::collections::HashMap::new();
+    for row in &due {
+        let name = match names.get(&row.product_id) {
+            Some(known) => known,
+            None => {
+                let name = repo::billing::product(&state.db, row.product_id).await?.map(|p| p.name);
+                names.entry(row.product_id).or_insert(name.unwrap_or_else(|| row.entitlement.clone()))
+            }
+        };
+        let end = row.current_period_end.to_offset(time::UtcOffset::UTC).date();
+        let subject = format!("Your {name} subscription ends on {end}");
+        let body = format!(
+            "Your {name} subscription is paid until {end}.\n\n\
+             Renew it where you bought it to keep your access; if you do nothing, it ends then.\n"
+        );
+        access::remind(&mut conn, row, &subject, &body).await?;
+    }
+    let ended = access::expire_due(&mut conn).await?;
+    if ended > 0 {
+        tracing::info!(workspace = %workspace_id, count = ended, "subscriptions expired");
+    }
+    Ok(())
+}
+
+/// The check of billing.md "Integrity check", for workspaces with entries
+/// since their last check: per ledger, entries and balances agree.
+pub async fn integrity(state: &AppState) -> AppResult<()> {
+    for workspace_id in repo::billing::claim_integrity(&state.db, WORKSPACES).await? {
+        let failed = {
+            let mut conn = match connect(state, workspace_id).await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(workspace = %workspace_id, error = %err, "integrity check could not connect");
+                    continue;
+                }
+            };
+            ledger::integrity_failures(&mut conn).await?
+        };
+        let newly = repo::ledgers::record_integrity(&state.db, workspace_id, &failed).await?;
+        for name in &newly {
+            tracing::error!(workspace = %workspace_id, ledger = %name, "ledger integrity check failed");
+            repo::audit::insert(
+                &state.db,
+                &AuditCtx::system()
+                    .event(Some(workspace_id), "ledger.integrity_failed")
+                    .resource(Resource::new("ledger", workspace_id, name))
+                    .meta(json!({ "ledger": name })),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Volume {
+    project_id: Uuid,
+    environment_id: Uuid,
+    day: String,
+    mode: String,
+    currency: String,
+    paid_amount: i64,
+    paid_count: i64,
+    refunded_amount: i64,
+}
+
+/// Decision 14: copies the last days of every active workspace's daily
+/// volume to the control plane (a day's row is replaced, so a second run
+/// changes nothing).
+pub async fn meter(state: &AppState) -> AppResult<()> {
+    for workspace_id in repo::billing::claim_metering(&state.db, WORKSPACES).await? {
+        let rows: Vec<Volume> = {
+            let mut conn = match connect(state, workspace_id).await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(workspace = %workspace_id, error = %err, "metering could not connect");
+                    continue;
+                }
+            };
+            conn.query(
+                "SELECT jsonb_build_object('project_id', d.project_id, 'environment_id', d.environment_id, \
+                        'day', d.day, 'mode', d.mode, 'currency', d.currency, 'paid_amount', d.paid_amount, \
+                        'paid_count', d.paid_count, 'refunded_amount', d.refunded_amount) \
+                   FROM billing.revenue_daily d WHERE d.day >= (now() AT TIME ZONE 'UTC')::date - 3",
+                Vec::new(),
+            )
+            .await?
+        };
+        for row in &rows {
+            repo::billing::put_volume(
+                &state.db,
+                &repo::billing::VolumeRow {
+                    workspace_id,
+                    project_id: row.project_id,
+                    environment_id: row.environment_id,
+                    day: &row.day,
+                    mode: &row.mode,
+                    currency: &row.currency,
+                    paid_amount: row.paid_amount,
+                    paid_count: row.paid_count,
+                    refunded_amount: row.refunded_amount,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
