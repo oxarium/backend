@@ -23,7 +23,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, analytics, approvals, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
+    admin, analytics, approvals, attributes, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
     system, users, webhooks, workspaces,
 };
 
@@ -219,6 +219,9 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/sessions/revoke", post(users::revoke_sessions))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/export", get(users::export))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/attributes", patch(users::write_attributes))
+        .route("/v1/workspaces/{workspace_id}/attributes", get(attributes::list_workspace).post(attributes::define_workspace))
+        .route("/v1/projects/{project_id}/attributes", get(attributes::list_project).post(attributes::define_project))
+        .route("/v1/attributes/{attribute_id}", patch(attributes::update).delete(attributes::delete))
         .route("/v1/environments/{environment_id}/webhooks", get(webhooks::list).post(webhooks::create))
         .route("/v1/webhooks/{webhook_id}", patch(webhooks::update).delete(webhooks::delete))
         .route("/v1/webhooks/{webhook_id}/test", post(webhooks::test))
