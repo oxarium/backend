@@ -8,6 +8,7 @@
 pub mod accounts;
 pub mod approvals;
 pub mod audit;
+pub mod billing;
 pub mod builds;
 pub mod compute;
 pub mod databases;
@@ -17,6 +18,7 @@ pub mod environments;
 pub mod fleet;
 pub mod github;
 pub mod invitations;
+pub mod ledgers;
 pub mod logs;
 pub mod members;
 pub mod mfa;

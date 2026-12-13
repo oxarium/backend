@@ -25,6 +25,12 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     if config.auth_enabled() {
         features.push("auth");
     }
+    if config.billing_enabled() {
+        features.push("billing");
+    }
+    if config.ledger_enabled() {
+        features.push("ledger");
+    }
     features
 }
 

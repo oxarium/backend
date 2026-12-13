@@ -4,6 +4,7 @@
 //! `service` (business rules, transactions, audit) → `repo` (SQL only).
 //! Authorization decisions live in `policy`; errors in `error`.
 
+pub mod billing;
 pub mod cache;
 pub mod coalesce;
 pub mod compute;
@@ -32,6 +33,7 @@ pub mod telemetry;
 pub mod totp;
 pub mod validation;
 pub mod webhooks;
+pub mod wsdb;
 
 use std::time::Duration;
 

@@ -88,6 +88,10 @@ pub struct AppInner {
     pub enduser: crate::enduser::EndUser,
     /// The webhook delivery worker's wake-up and attempt slots.
     pub webhooks: crate::webhooks::Webhooks,
+    /// Ledger and Billing: what this replica caches.
+    pub billing: crate::billing::Billing,
+    /// `platform` connections to Workspace DBs (billing, ledger).
+    pub wsdb: crate::wsdb::WsDb,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
@@ -118,6 +122,7 @@ impl AppState {
         let fleet = Fleet::init(&config, &db, &keyring).await?;
         let databases = crate::db::Databases::init(&db, &keyring, &fleet.ca, fleet.provider.clone()).await?;
         let config_limits = (config.max_in_flight, config.fleet.max_in_flight);
+        let wsdb = crate::wsdb::WsDb::new(config.billing.workspace_db_pool, config.billing.workspace_db_connections);
         Ok(Self(Arc::new(AppInner {
             db,
             csrf_origins: config.csrf_origins(),
@@ -136,6 +141,8 @@ impl AppState {
             compute: crate::compute::Compute::default(),
             enduser: crate::enduser::EndUser::default(),
             webhooks: crate::webhooks::Webhooks::default(),
+            billing: crate::billing::Billing::default(),
+            wsdb,
         })))
     }
 }
