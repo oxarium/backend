@@ -1476,6 +1476,9 @@ pub async fn http_routes_generation(db: impl PgExecutor<'_>) -> Result<i64, sqlx
 pub struct RouteRow {
     pub runtime_id: Uuid,
     pub environment_id: Uuid,
+    pub project_id: Uuid,
+    /// The project collects analytics.
+    pub analytics: bool,
     pub name: String,
     pub tier: String,
     pub public: bool,
@@ -1507,7 +1510,8 @@ pub struct RouteRow {
 /// addressable instances.
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
-        "SELECT r.id AS runtime_id, r.environment_id, s.name, r.tier, r.public, r.route_status, \
+        "SELECT r.id AS runtime_id, r.environment_id, r.project_id, COALESCE(a.enabled, false) AS analytics, \
+                s.name, r.tier, r.public, r.route_status, \
                 (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL) AS suspended, \
                 (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
                 e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
@@ -1517,6 +1521,7 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 r.config->'mount'->>'service' AS mount_service, r.config->'mount'->>'path' AS mount_path \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          JOIN environments e ON e.id = r.environment_id JOIN projects p ON p.id = r.project_id \
+         LEFT JOIN analytics_settings a ON a.project_id = r.project_id \
          LEFT JOIN instances i ON i.environment_id = r.environment_id AND i.service_id = r.service_id \
               AND i.address IS NOT NULL AND NOT i.one_off \
          LEFT JOIN nodes n ON n.id = i.node_id \
