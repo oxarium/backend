@@ -28,10 +28,10 @@ pub fn rate_to_micros(rate: f64) -> Option<i64> {
 }
 
 /// What paying `amount` credits at `rate_micros`, rounded down; `None` when
-/// it is nothing or does not fit.
+/// it is nothing or more than one ledger entry may move.
 pub fn credit_for(amount: i64, rate_micros: i64) -> Option<i64> {
     let credit = i128::from(amount) * i128::from(rate_micros) / i128::from(RATE_SCALE);
-    i64::try_from(credit).ok().filter(|c| *c >= 1)
+    i64::try_from(credit).ok().filter(|c| crate::billing::model::is_money(*c))
 }
 
 #[derive(Debug, Serialize)]
