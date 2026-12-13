@@ -43,6 +43,16 @@ use crate::config::Config;
 /// Schema migrations, embedded at compile time and applied at startup.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// The migrator used at startup. It tolerates migrations applied by a newer
+/// release (rolling back one version must not need downtime: migrations are
+/// expand-only, so an older binary works on the newer schema); plain
+/// `MIGRATOR` refuses to start on them.
+fn startup_migrator() -> sqlx::migrate::Migrator {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator
+}
+
 /// Opens the connection pool, retrying for up to `wait` while the database
 /// comes up.
 pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Error> {
@@ -82,7 +92,7 @@ pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> R
     match config.migration_database_url.as_deref() {
         Some(url) => {
             let owner = connect_url(url, 2, wait).await.map_err(|e| format!("migration database: {e}"))?;
-            MIGRATOR.run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
+            startup_migrator().run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
             let (owner_role,): (String,) =
                 sqlx::query_as("SELECT current_user::text").fetch_one(&owner).await.map_err(|e| e.to_string())?;
             let (runtime_role,): (String,) =
@@ -107,7 +117,7 @@ pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> R
                 "MIGRATION_DATABASE_URL is not set: the API runs migrations and serves with the same database \
                  role (schema-owner rights, audit log mutable by that role); set a separate runtime role in production"
             );
-            MIGRATOR.run(db).await.map_err(|e| format!("migrations: {e}"))?;
+            startup_migrator().run(db).await.map_err(|e| format!("migrations: {e}"))?;
         }
     }
     let (superuser,): (bool,) = sqlx::query_as("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")

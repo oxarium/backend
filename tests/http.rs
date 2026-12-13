@@ -301,3 +301,20 @@ async fn overload_is_shed_with_503_overloaded_instead_of_queueing() {
     drop(held);
     app.get("/v1/admin/nodes", &owner.auth).await.assert(StatusCode::OK, "");
 }
+
+/// Rolling back one release: the older binary starts on a schema a newer
+/// one already migrated (migrations are expand-only).
+#[tokio::test]
+async fn startup_accepts_migrations_of_a_newer_release() {
+    let app = TestApp::spawn().await;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (99999999, 'from a newer release', true, '\\x00', 1)",
+    )
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    let mut config = app.state.config.clone();
+    config.migration_database_url = None;
+    oxarium_backend::prepare_database(&config, &app.owner_db, std::time::Duration::from_secs(5)).await.unwrap();
+}
