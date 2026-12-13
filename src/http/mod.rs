@@ -22,7 +22,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use handlers::{admin, approvals, auth, compute, databases, enduser, me, projects, system, webhooks, workspaces};
+use handlers::{admin, analytics, approvals, auth, compute, databases, enduser, me, projects, system, webhooks, workspaces};
 
 /// Default request body limit.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -190,6 +190,11 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/webhooks/{webhook_id}/deliveries", get(webhooks::deliveries))
         .route("/v1/webhook-deliveries/{delivery_id}/redeliver", post(webhooks::redeliver))
         .route("/v1/projects/{project_id}/webhook-signing-key/rotate", post(webhooks::rotate_key))
+        .route("/v1/projects/{project_id}/analytics", get(analytics::get).delete(analytics::erase))
+        .route(
+            "/v1/projects/{project_id}/analytics/settings",
+            get(analytics::settings).patch(analytics::update_settings),
+        )
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))

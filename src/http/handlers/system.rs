@@ -21,6 +21,8 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     }
     if config.compute.enabled() {
         features.push("compute");
+        // Analytics collects through the HTTP router.
+        features.push("analytics");
     }
     if config.auth_enabled() {
         features.push("auth");

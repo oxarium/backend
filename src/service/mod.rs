@@ -3,6 +3,7 @@
 //! writes the matching audit event inside that same transaction.
 
 pub mod admin;
+pub mod analytics;
 pub mod approvals;
 pub mod audit;
 pub mod auth;
