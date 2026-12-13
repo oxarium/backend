@@ -69,6 +69,7 @@ impl Role {
                 Scope::DatabasesRead,
                 Scope::DeploymentsRead,
                 Scope::AuthRead,
+                Scope::BillingRead,
             ]),
             Role::Developer => ScopeSet::from_iter([
                 Scope::ProjectsRead,
@@ -83,6 +84,8 @@ impl Role {
                 Scope::LogsRead,
                 Scope::AuthRead,
                 Scope::AuthWrite,
+                Scope::BillingRead,
+                Scope::BillingWrite,
             ]),
             Role::Admin | Role::Owner => ScopeSet::all(),
         }
@@ -163,6 +166,8 @@ text_enum!(
         LogsRead => "logs:read",
         AuthRead => "auth:read",
         AuthWrite => "auth:write",
+        BillingRead => "billing:read",
+        BillingWrite => "billing:write",
     }
 );
 
@@ -183,6 +188,8 @@ impl Scope {
             Scope::LogsRead => 1 << 11,
             Scope::AuthRead => 1 << 12,
             Scope::AuthWrite => 1 << 13,
+            Scope::BillingRead => 1 << 14,
+            Scope::BillingWrite => 1 << 15,
         }
     }
 }
