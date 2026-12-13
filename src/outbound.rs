@@ -224,6 +224,13 @@ pub async fn connect(state: &AppState, host: &str, port: u16) -> Result<(TcpStre
     Ok((tcp, exempt))
 }
 
+/// The address to connect to for `host:port` when every address the name
+/// resolves to is public; no operator exemption applies (a workspace's own
+/// SMTP server, mailer/smtp.rs).
+pub async fn resolve_public(host: &str, port: u16) -> Result<SocketAddr, FetchError> {
+    resolve(&[], host.trim_start_matches('[').trim_end_matches(']'), port).await.map(|(addr, _)| addr)
+}
+
 /// Whether [`connect`] would reach `host:port` now; `Ok(exempt)`.
 pub async fn check_host(state: &AppState, host: &str, port: u16) -> Result<bool, FetchError> {
     let host = host.trim_start_matches('[').trim_end_matches(']');

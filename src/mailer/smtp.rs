@@ -215,7 +215,20 @@ pub async fn send(settings: &SmtpSettings, from: &str, to: &str, message: &[u8])
     if !safe_address(from) || !safe_address(to) {
         return Err(SmtpError::Permanent("invalid address".into()));
     }
-    let tcp = Session::step(TcpStream::connect((settings.host.as_str(), settings.port))).await?;
+    let tcp = if settings.public_only {
+        // Connect to the address that was checked, so a second lookup
+        // cannot swap in a private one.
+        let addr = match crate::outbound::resolve_public(&settings.host, settings.port).await {
+            Ok(addr) => addr,
+            Err(crate::outbound::FetchError::Blocked) => {
+                return Err(SmtpError::Permanent("the SMTP host resolves to a non-public address".into()));
+            }
+            Err(err) => return Err(SmtpError::Io(err.to_string())),
+        };
+        Session::step(TcpStream::connect(addr)).await?
+    } else {
+        Session::step(TcpStream::connect((settings.host.as_str(), settings.port))).await?
+    };
     tcp.set_nodelay(true).ok();
     let io: Box<dyn Io> = Box::new(tcp);
     let io = if settings.tls == SmtpTls::Implicit { wrap(io, &settings.host).await? } else { io };
@@ -310,7 +323,20 @@ mod tests {
     }
 
     fn local(port: u16, tls: SmtpTls) -> SmtpSettings {
-        SmtpSettings { host: "127.0.0.1".into(), port, tls, username: None, password: None }
+        SmtpSettings { host: "127.0.0.1".into(), port, tls, username: None, password: None, public_only: false }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_server_on_a_private_address_is_refused() {
+        // A server is listening, but a workspace's host must be public:
+        // `localhost` resolves to loopback, so nothing is connected.
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else { panic!("bind") };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let settings = SmtpSettings { host: "localhost".into(), public_only: true, ..local(port, SmtpTls::None) };
+        let sent = send(&settings, "a@example.test", "b@example.test", b"Subject: x\r\n\r\nx\r\n").await;
+        assert!(matches!(&sent, Err(SmtpError::Permanent(m)) if m.contains("non-public")), "{sent:?}");
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "no connection was made");
     }
 
     #[tokio::test]

@@ -1025,6 +1025,10 @@ pub struct SmtpSettings {
     pub tls: SmtpTls,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// A workspace's own server, named by a user: every address the host
+    /// resolves to must be public (outbound.rs rule). The instance's relay,
+    /// set by the operator, may be private (a local relay or catcher).
+    pub public_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1045,6 +1049,7 @@ impl fmt::Debug for SmtpSettings {
             .field("tls", &self.tls)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("public_only", &self.public_only)
             .finish()
     }
 }
@@ -1088,7 +1093,7 @@ pub fn parse_mail_url(raw: &str) -> Option<SmtpSettings> {
         None => None,
     };
     let port = parsed.port().unwrap_or(if tls == SmtpTls::Implicit { 465 } else { 587 });
-    Some(SmtpSettings { host, port, tls, username, password })
+    Some(SmtpSettings { host, port, tls, username, password, public_only: false })
 }
 
 /// End-user sign-in (auth.md). On when `AUTH_DOMAIN` is set and databases

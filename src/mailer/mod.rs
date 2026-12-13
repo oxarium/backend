@@ -244,6 +244,7 @@ mod tests {
                 tls: SmtpTls::None,
                 username: None,
                 password: None,
+                public_only: false,
             },
             from: "Biome Masuk <login@biome.test>".into(),
             to: "ana@example.test".into(),

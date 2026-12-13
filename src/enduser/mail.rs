@@ -40,6 +40,7 @@ pub fn sender(state: &AppState, tenant: &Tenant) -> Option<Sender> {
             tls: if port == 465 { SmtpTls::Implicit } else { SmtpTls::StartTls },
             username: s.smtp_username.clone(),
             password,
+            public_only: true,
         };
         return Some(Sender { smtp, from: from.clone(), instance: false });
     }
@@ -156,7 +157,14 @@ mod tests {
     #[test]
     fn code_mails_carry_code_and_link_escaped() {
         let sender = Sender {
-            smtp: SmtpSettings { host: "h".into(), port: 25, tls: SmtpTls::None, username: None, password: None },
+            smtp: SmtpSettings {
+                host: "h".into(),
+                port: 25,
+                tls: SmtpTls::None,
+                username: None,
+                password: None,
+                public_only: false,
+            },
             from: "Biome <login@biome.test>".into(),
             instance: true,
         };
