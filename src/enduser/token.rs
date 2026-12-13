@@ -475,30 +475,49 @@ fn unauthorized() -> Response {
     response
 }
 
+/// What a valid access token carries (an ID token is not accepted).
+pub struct AccessToken {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub client_id: String,
+    pub scope: String,
+}
+
+/// The access token of `Authorization: Bearer …`, when it is signed by the
+/// workspace, of its issuer and not expired; `Ok(None)` otherwise. Whether
+/// its session still lasts is the caller's question.
+pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessToken>, AppError> {
+    let Some(Ok(token)) = crate::http::extract::bearer(&ctx.headers) else { return Ok(None) };
+    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let Some(claims) = keys.verify(token) else { return Ok(None) };
+    // An access token has `scope` and `sid`; an ID token has no `scope`.
+    let text = |name: &str| claims.get(name).and_then(Value::as_str);
+    let (Some(sub), Some(sid), Some(scope), Some(aud)) = (text("sub"), text("sid"), text("scope"), text("aud")) else {
+        return Ok(None);
+    };
+    if !claims_valid(&claims, &ctx.tenant.issuer, None, OffsetDateTime::now_utc(), true) {
+        return Ok(None);
+    }
+    let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };
+    Ok(Some(AccessToken { user_id, session_id, client_id: aud.to_owned(), scope: scope.to_owned() }))
+}
+
 /// `GET|POST /userinfo` with `Authorization: Bearer <access token>`: the
 /// standard claims of its scopes, while its session lasts.
 pub async fn userinfo(State(state): State<AppState>, ctx: Ctx) -> Response {
-    let Some(Ok(token)) = crate::http::extract::bearer(&ctx.headers) else { return unauthorized() };
-    let keys = match key_set(&state, ctx.tenant.workspace_id).await {
-        Ok(keys) => keys,
+    let token = match access_token(&state, &ctx).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return unauthorized(),
         Err(err) => return OAuthError::from(err).into_response(),
     };
-    let Some(claims) = keys.verify(token) else { return unauthorized() };
-    // An access token has `scope` and `sid`; an ID token is not accepted.
-    let text = |name: &str| claims.get(name).and_then(Value::as_str);
-    let (Some(sub), Some(sid), Some(scope)) = (text("sub"), text("sid"), text("scope")) else { return unauthorized() };
-    if !claims_valid(&claims, &ctx.tenant.issuer, None, OffsetDateTime::now_utc(), true) {
-        return unauthorized();
-    }
-    let (Ok(sub), Ok(sid)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return unauthorized() };
     let user = async {
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        Ok::<_, AppError>(store::userinfo(&mut conn, sub, sid).await?)
+        Ok::<_, AppError>(store::userinfo(&mut conn, token.user_id, token.session_id).await?)
     };
     match user.await {
         Ok(Some(user)) => {
             let mut answer = json!({ "sub": user.id });
-            claims_into(&mut answer, &user, scope);
+            claims_into(&mut answer, &user, &token.scope);
             let mut response = (StatusCode::OK, Json(answer)).into_response();
             no_store(response.headers_mut());
             response
