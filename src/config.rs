@@ -1017,6 +1017,13 @@ pub struct AuthConfig {
     /// The instance's sender; `None`: only workspaces with their own sender send mail.
     pub mail: Option<SmtpSettings>,
     pub mail_from: Option<String>,
+    /// Where the HTTP routers reach the auth runtime (the platform service's
+    /// upstreams): `AUTH_UPSTREAMS`, else the listener's address, with
+    /// `127.0.0.1` for an unspecified one (routers on the same host).
+    pub upstreams: Vec<SocketAddr>,
+    /// The operator's wildcard certificate for `*.<AUTH_DOMAIN>`.
+    pub tls_cert_file: Option<String>,
+    pub tls_key_file: Option<String>,
 }
 
 impl AuthConfig {
@@ -1088,7 +1095,32 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
     if mail.is_some() && mail_from.is_none() {
         errors.push("MAIL_FROM is required with MAIL_SMTP_URL".into());
     }
-    AuthConfig { domain, bind_addr, mail, mail_from }
+    let upstreams = match get("AUTH_UPSTREAMS") {
+        Some(raw) => {
+            let parsed: Option<Vec<SocketAddr>> =
+                raw.split(',').map(str::trim).filter(|a| !a.is_empty()).map(|a| a.parse().ok()).collect();
+            match parsed {
+                Some(list) if !list.is_empty() && list.len() <= 16 && list.iter().all(|a| !a.ip().is_unspecified()) => {
+                    list
+                }
+                _ => {
+                    errors.push("AUTH_UPSTREAMS must be a list of up to 16 addresses such as 10.90.0.1:8081".into());
+                    Vec::new()
+                }
+            }
+        }
+        None if bind_addr.ip().is_unspecified() => vec![SocketAddr::from(([127, 0, 0, 1], bind_addr.port()))],
+        None => vec![bind_addr],
+    };
+    let tls_cert_file = get("AUTH_TLS_CERT_FILE");
+    let tls_key_file = get("AUTH_TLS_KEY_FILE");
+    if tls_cert_file.is_some() != tls_key_file.is_some() {
+        errors.push("AUTH_TLS_CERT_FILE and AUTH_TLS_KEY_FILE must be set together".into());
+    }
+    if tls_cert_file.is_some() && domain.is_none() {
+        errors.push("AUTH_TLS_CERT_FILE needs AUTH_DOMAIN".into());
+    }
+    AuthConfig { domain, bind_addr, mail, mail_from, upstreams, tls_cert_file, tls_key_file }
 }
 
 fn agent_url_host(url: &str) -> Option<String> {
