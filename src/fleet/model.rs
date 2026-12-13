@@ -787,6 +787,46 @@ pub struct PostgresReport {
     pub over_quota: bool,
     #[serde(default)]
     pub backups: Vec<BackupReport>,
+    /// How often the kernel's OOM killer hit the instance's cgroup since the
+    /// instance was created (`memory.events`, `oom_kill`). A rise becomes a
+    /// `database.oom_killed` event.
+    #[serde(default)]
+    pub oom_kills: Option<i64>,
+    /// What ran at the last kill.
+    #[serde(default)]
+    pub last_oom: Option<OomReport>,
+}
+
+/// The agent's last `pg_stat_activity` snapshot before an OOM kill: ids and
+/// durations only, never query text.
+#[derive(Debug, Default, Deserialize)]
+pub struct OomReport {
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub at: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub activity: Vec<OomActivity>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct OomActivity {
+    pub queryid: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub usename: String,
+}
+
+/// Entries of `last_oom.activity` the control plane takes.
+pub const OOM_ACTIVITY_MAX: usize = 10;
+
+impl PostgresReport {
+    pub fn oom_is_valid(&self) -> bool {
+        self.oom_kills.is_none_or(|n| n >= 0)
+            && self.last_oom.as_ref().is_none_or(|o| {
+                o.activity.len() <= OOM_ACTIVITY_MAX
+                    && o.activity.iter().all(|a| a.usename.len() <= 63 && a.duration_ms >= 0)
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]

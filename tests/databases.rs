@@ -1351,6 +1351,69 @@ async fn move_drain_node_down_force_and_tier_change() {
 
 // ====================================================================== delete
 
+/// The kernel's OOM killer hit Postgres (PlanetScale notes, action 31): the
+/// agent reports its cgroup's `oom_kill` count; a rise is an audit event
+/// with what ran then (ids and durations, never query text).
+#[tokio::test]
+async fn postgres_oom_kills_become_events() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let (project_id, prod) = c.app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    // An agent that reports no counter, or zero, raises nothing.
+    c.pg_block.lock().unwrap()["oom_kills"] = json!(0);
+    c.converge(&c.db_node).await;
+    assert!(c.audit_actions("database.oom_killed").await.is_empty());
+
+    {
+        let mut block = c.pg_block.lock().unwrap();
+        block["oom_kills"] = json!(2);
+        block["last_oom"] = json!({
+            "at": "2026-12-13T05:00:00Z",
+            "activity": [{ "queryid": -4_611_686_018_427_387_904_i64, "duration_ms": 61_000, "usename": "app" },
+                         { "queryid": null, "duration_ms": 12, "usename": "migration", "query": "never stored" }]
+        });
+    }
+    c.converge(&c.db_node).await;
+    let events = c.audit_actions("database.oom_killed").await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event["actor"]["type"], "system", "{event}");
+    assert_eq!(event["resource"]["id"], db["id"]);
+    assert_eq!(event["project_id"], project_id.to_string());
+    let meta = &event["metadata"];
+    assert_eq!((meta["kills"].as_i64(), meta["total"].as_i64()), (Some(2), Some(2)), "{meta}");
+    assert_eq!(meta["at"], "2026-12-13T05:00:00Z");
+    assert_eq!(
+        meta["activity"],
+        json!([{ "queryid": -4_611_686_018_427_387_904_i64, "duration_ms": 61_000, "usename": "app" },
+               { "queryid": null, "duration_ms": 12, "usename": "migration" }])
+    );
+    assert!(!event.to_string().contains("never stored"));
+
+    // The same count again is no event; one more kill is one more event.
+    c.converge(&c.db_node).await;
+    assert_eq!(c.audit_actions("database.oom_killed").await.len(), 1);
+    c.pg_block.lock().unwrap()["oom_kills"] = json!(3);
+    c.converge(&c.db_node).await;
+    let events = c.audit_actions("database.oom_killed").await;
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().any(|e| e["metadata"]["kills"] == 1 && e["metadata"]["total"] == 3), "{events:?}");
+
+    // More activity than the control plane takes is refused.
+    let entry = json!({ "queryid": 1, "duration_ms": 1, "usename": "app" });
+    c.pg_block.lock().unwrap()["last_oom"]["activity"] = json!(vec![entry; 11]);
+    let desired = c.db_node.desired(0, 0).await.body;
+    let mut reports = Vec::new();
+    for inst in desired["instances"].as_array().unwrap() {
+        reports.push(c.instance_report(inst, None).await);
+    }
+    c.db_node
+        .report(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]))
+        .await
+        .assert(422, "validation_failed");
+}
+
 #[tokio::test]
 async fn delete_releases_the_volume_and_prunes_backups_after_retention() {
     let c = Cluster::start().await;
