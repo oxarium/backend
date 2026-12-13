@@ -1,0 +1,530 @@
+//! Plans, usage and invoices for people and operators (platform-billing.md "API"), and the
+//! monthly invoice run.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::usage::{self, PlanRow, WorkspaceUsage};
+use super::{BillingMonth, LOCK};
+use crate::config::Config;
+use crate::error::{AppError, AppResult, ErrorCode};
+use crate::policy::{Action, workspace_access};
+use crate::principal::Caller;
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
+use crate::state::AppState;
+
+/// People may choose these; `enterprise` is set by operators.
+const SELF_SERVE: &[&str] = &["free", "pro", "team"];
+const RANK: &[&str] = &["free", "pro", "team", "enterprise"];
+
+fn rank(plan: &str) -> usize {
+    RANK.iter().position(|p| *p == plan).unwrap_or(0)
+}
+
+#[derive(Debug, Serialize)]
+pub struct DatabaseLimits {
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub quota_bytes: i64,
+    pub sleep_after_s: Option<i32>,
+    pub backup: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ComputeLimits {
+    pub max_cpu_millis: i32,
+    pub max_memory_bytes: i64,
+    pub max_replicas: i32,
+    pub sleep_after_s: Option<i32>,
+    pub max_concurrent_requests: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TierLimits {
+    pub database: DatabaseLimits,
+    pub compute: ComputeLimits,
+}
+
+/// The configured limits of a tier: the plan's limits are these, not a copy.
+pub fn tier_limits(config: &Config, tier: &str) -> TierLimits {
+    let paid = tier == "paid";
+    let db = if paid { &config.databases.paid } else { &config.databases.free };
+    let app = if paid { &config.compute.paid } else { &config.compute.free };
+    TierLimits {
+        database: DatabaseLimits {
+            cpu_millis: db.cpu_millis,
+            memory_bytes: db.memory_bytes,
+            quota_bytes: db.quota_bytes,
+            sleep_after_s: db.sleep_after_s,
+            backup: if paid { "pitr" } else { "daily" },
+        },
+        compute: ComputeLimits {
+            max_cpu_millis: app.max_cpu_millis,
+            max_memory_bytes: app.max_memory_bytes,
+            max_replicas: app.max_replicas,
+            sleep_after_s: app.sleep_after_s,
+            max_concurrent_requests: (!paid).then_some(crate::compute::routes::FREE_MAX_REQUESTS),
+        },
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Pending {
+    pub plan: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspacePlan {
+    pub workspace_id: Uuid,
+    pub enabled: bool,
+    pub plan: PlanRow,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+    pub limits: TierLimits,
+    pub pending: Option<Pending>,
+    /// The plans an owner may choose, with prices (none when platform billing is off).
+    pub choices: Vec<PlanRow>,
+}
+
+async fn plan_view(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) -> AppResult<WorkspacePlan> {
+    let enabled = state.config.platform.enabled;
+    let periods = usage::periods(&state.db, workspace_id).await?;
+    let current_name = usage::plan_at(&periods, now);
+    let current = periods.iter().find(|p| p.starts_at <= now && p.ends_at.is_none_or(|end| end > now));
+    let since = match current {
+        Some(period) => period.starts_at,
+        None => sqlx::query_scalar("SELECT created_at FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(AppError::not_found)?,
+    };
+    let all = if enabled { usage::plans(&state.db).await? } else { Vec::new() };
+    let plan = all.iter().find(|p| p.plan == current_name).cloned().unwrap_or_else(PlanRow::self_host);
+    let choices = all.into_iter().filter(|p| SELF_SERVE.contains(&p.plan.as_str())).collect();
+    let pending = if enabled {
+        periods.iter().find(|p| p.starts_at > now).map(|p| Pending { plan: p.plan.clone(), at: p.starts_at })
+    } else {
+        None
+    };
+    Ok(WorkspacePlan {
+        workspace_id,
+        enabled,
+        limits: tier_limits(&state.config, &plan.tier),
+        plan,
+        since,
+        pending,
+        choices,
+    })
+}
+
+pub async fn workspace_plan(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<WorkspacePlan> {
+    workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlanRead)?;
+    plan_view(state, workspace_id, OffsetDateTime::now_utc()).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRequest {
+    pub plan: Option<String>,
+}
+
+/// Ends what runs after `at` and starts `plan` there (no end).
+async fn start_plan_at(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    plan: &str,
+    at: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM workspace_plans WHERE workspace_id = $1 AND starts_at >= $2")
+        .bind(workspace_id)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE workspace_plans SET ends_at = $2 WHERE workspace_id = $1 AND (ends_at IS NULL OR ends_at > $2)",
+    )
+    .bind(workspace_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("INSERT INTO workspace_plans (workspace_id, plan, starts_at) VALUES ($1, $2, $3)")
+        .bind(workspace_id)
+        .bind(plan)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Drops a pending change: the current plan runs on.
+async fn withdraw_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    let dropped = sqlx::query("DELETE FROM workspace_plans WHERE workspace_id = $1 AND starts_at > $2")
+        .bind(workspace_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    sqlx::query(
+        "UPDATE workspace_plans SET ends_at = NULL WHERE workspace_id = $1 AND starts_at <= $2 AND ends_at > $2",
+    )
+    .bind(workspace_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(dropped > 0)
+}
+
+async fn lock_workspace(tx: &mut Transaction<'_, Postgres>, workspace_id: Uuid) -> AppResult<String> {
+    sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1 FOR UPDATE")
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(AppError::not_found)
+}
+
+/// The owner changes the plan: an upgrade at once, a downgrade at the start of next month;
+/// choosing the current plan withdraws a pending change.
+pub async fn change_plan(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    req: PlanRequest,
+) -> AppResult<WorkspacePlan> {
+    workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlanChange)?;
+    if !state.config.platform.enabled {
+        return Err(AppError::not_supported("platform billing"));
+    }
+    let wanted =
+        req.plan.as_deref().filter(|p| SELF_SERVE.contains(p)).ok_or_else(|| AppError::field("plan", "invalid"))?;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let name = lock_workspace(&mut tx, workspace_id).await?;
+    let periods = usage::periods(&state.db, workspace_id).await?;
+    let current = usage::plan_at(&periods, now).to_owned();
+    if current == "enterprise" {
+        return Err(AppError::new(
+            http::StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "An enterprise plan is changed by the platform's operators.",
+        ));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let event = if wanted == current {
+        if !withdraw_pending(&mut tx, workspace_id, now).await? {
+            tx.commit().await?;
+            return plan_view(state, workspace_id, now).await;
+        }
+        audit
+            .event(Some(workspace_id), "workspace.plan_change_scheduled")
+            .meta(json!({ "plan": current, "withdrawn": true }))
+    } else if rank(wanted) > rank(&current) {
+        start_plan_at(&mut tx, workspace_id, wanted, now).await?;
+        audit.event(Some(workspace_id), "workspace.plan_changed").meta(json!({ "from": current, "to": wanted }))
+    } else {
+        let at = BillingMonth::containing(now).next().starts_at();
+        start_plan_at(&mut tx, workspace_id, wanted, at).await?;
+        audit
+            .event(Some(workspace_id), "workspace.plan_change_scheduled")
+            .meta(json!({ "from": current, "to": wanted, "at": at.unix_timestamp() }))
+    };
+    repo::audit::insert(&mut *tx, &event.resource(Resource::new("workspace", workspace_id, &name))).await?;
+    tx.commit().await?;
+    plan_view(state, workspace_id, now).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UsageQuery {
+    pub month: Option<String>,
+}
+
+pub async fn workspace_usage(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    query: UsageQuery,
+) -> AppResult<WorkspaceUsage> {
+    workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlanRead)?;
+    let now = OffsetDateTime::now_utc();
+    let month = match query.month.as_deref() {
+        None => BillingMonth::containing(now),
+        Some(text) => BillingMonth::parse(text)
+            .filter(|m| *m <= BillingMonth::containing(now))
+            .ok_or_else(|| AppError::field("month", "invalid_format"))?,
+    };
+    Ok(usage::month(&state.db, workspace_id, month, state.config.platform.enabled, now).await?)
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Invoice {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub number: String,
+    pub month: String,
+    pub status: String,
+    pub total_idr: i64,
+    pub lines: Value,
+    #[serde(with = "time::serde::rfc3339")]
+    pub issued_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub paid_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub voided_at: Option<OffsetDateTime>,
+    pub void_reason: Option<String>,
+}
+
+const INVOICE_COLUMNS: &str =
+    "id, workspace_id, number, month, status, total_idr, lines, issued_at, paid_at, voided_at, void_reason";
+
+pub async fn invoices(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Vec<Invoice>> {
+    workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlatformInvoicesRead)?;
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE workspace_id = $1 ORDER BY month DESC"
+    )))
+    .bind(workspace_id)
+    .fetch_all(&state.db)
+    .await?)
+}
+
+async fn invoice_row(db: &PgPool, id: Uuid) -> AppResult<Invoice> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(AppError::not_found)
+}
+
+pub async fn invoice(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Invoice> {
+    let row = invoice_row(&state.db, id).await?;
+    // Not a member, or not admin+: as if it did not exist.
+    let access =
+        workspace_access(&state.db, &caller.principal, row.workspace_id).await.map_err(|_| AppError::not_found())?;
+    access.require(Action::PlatformInvoicesRead).map_err(|_| AppError::not_found())?;
+    Ok(row)
+}
+
+// ------------------------------------------------------------------ operators
+
+pub async fn admin_plans(state: &AppState) -> AppResult<Vec<PlanRow>> {
+    Ok(usage::plans(&state.db).await?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanUpdate {
+    pub price_idr: i64,
+    pub price_per: String,
+    pub included: serde_json::Map<String, Value>,
+    pub unit_prices: serde_json::Map<String, Value>,
+    pub fee_rate: f64,
+}
+
+fn valid_amounts(map: &serde_json::Map<String, Value>, field: &str) -> AppResult<()> {
+    let known = |meter: &str| usage::METERS.iter().any(|(name, _)| *name == meter);
+    for (meter, value) in map {
+        if !known(meter) || !value.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0) {
+            return Err(AppError::field(format!("{field}.{meter}"), "invalid"));
+        }
+    }
+    Ok(())
+}
+
+pub async fn admin_update_plan(state: &AppState, caller: &Caller, plan: &str, req: PlanUpdate) -> AppResult<PlanRow> {
+    if !RANK.contains(&plan) {
+        return Err(AppError::not_found());
+    }
+    if req.price_idr < 0 {
+        return Err(AppError::field("price_idr", "invalid"));
+    }
+    if req.price_per != "workspace" && req.price_per != "project" {
+        return Err(AppError::field("price_per", "invalid"));
+    }
+    if !(0.0..=0.1).contains(&req.fee_rate) {
+        return Err(AppError::field("fee_rate", "invalid"));
+    }
+    valid_amounts(&req.included, "included")?;
+    valid_amounts(&req.unit_prices, "unit_prices")?;
+    let mut tx = state.db.begin().await?;
+    let row: PlanRow = sqlx::query_as(
+        "UPDATE platform_plans SET price_idr = $2, price_per = $3, included = $4, unit_prices = $5, \
+                fee_rate = $6, updated_at = now() WHERE plan = $1 \
+         RETURNING plan, tier, price_idr, price_per, included, unit_prices, fee_rate::float8 AS fee_rate",
+    )
+    .bind(plan)
+    .bind(req.price_idr)
+    .bind(&req.price_per)
+    .bind(Value::Object(req.included.clone()))
+    .bind(Value::Object(req.unit_prices.clone()))
+    .bind(req.fee_rate)
+    .fetch_one(&mut *tx)
+    .await?;
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit.event(None, "platform.plan_updated").meta(json!({ "plan": plan, "to": &row })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPlanRequest {
+    pub plan: Option<String>,
+}
+
+pub async fn admin_set_plan(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    req: AdminPlanRequest,
+) -> AppResult<WorkspacePlan> {
+    if !state.config.platform.enabled {
+        return Err(AppError::not_supported("platform billing"));
+    }
+    let wanted = req.plan.as_deref().filter(|p| RANK.contains(p)).ok_or_else(|| AppError::field("plan", "invalid"))?;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let name = lock_workspace(&mut tx, workspace_id).await?;
+    let from = usage::plan_at(&usage::periods(&state.db, workspace_id).await?, now).to_owned();
+    start_plan_at(&mut tx, workspace_id, wanted, now).await?;
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(workspace_id), "workspace.plan_changed")
+            .resource(Resource::new("workspace", workspace_id, &name))
+            .meta(json!({ "from": from, "to": wanted, "by_operator": true })),
+    )
+    .await?;
+    tx.commit().await?;
+    plan_view(state, workspace_id, now).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoidRequest {
+    pub reason: Option<String>,
+}
+
+pub async fn admin_void(state: &AppState, caller: &Caller, id: Uuid, req: VoidRequest) -> AppResult<Invoice> {
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && r.chars().count() <= 200)
+        .ok_or_else(|| AppError::field("reason", "required"))?;
+    let mut tx = state.db.begin().await?;
+    let row: Option<Invoice> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE platform_invoices SET status = 'void', voided_at = now(), void_reason = $2 \
+         WHERE id = $1 AND status = 'open' RETURNING {INVOICE_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(reason)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        invoice_row(&state.db, id).await?;
+        return Err(AppError::conflict(ErrorCode::Conflict, "Only an open invoice can be voided."));
+    };
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(row.workspace_id), "platform.invoice_voided")
+            .resource(Resource::new("platform_invoice", row.id, &row.number))
+            .meta(json!({ "reason": reason, "total_idr": row.total_idr })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+// ------------------------------------------------------------------ monthly run
+
+/// On the first minutes of a month (WIB), one invoice per workspace for the month that ended
+/// (none for Rp0). The first run after platform billing is turned on only remembers the month:
+/// nothing is billed for the time before.
+pub async fn invoice_due(state: &AppState, now: OffsetDateTime) -> Result<usize, sqlx::Error> {
+    let target = BillingMonth::containing(now).previous();
+    let done: Option<String> =
+        sqlx::query_scalar("SELECT invoiced_month FROM platform_meter_state").fetch_one(&state.db).await?;
+    if done.as_deref().and_then(BillingMonth::parse).is_some_and(|m| m >= target) {
+        return Ok(0);
+    }
+    let mut tx = state.db.begin().await?;
+    let locked: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)").bind(LOCK).fetch_one(&mut *tx).await?;
+    if !locked {
+        return Ok(0);
+    }
+    let done: Option<String> =
+        sqlx::query_scalar("SELECT invoiced_month FROM platform_meter_state FOR UPDATE").fetch_one(&mut *tx).await?;
+    let mut issued = 0;
+    if let Some(done) = done.as_deref().and_then(BillingMonth::parse) {
+        if done >= target {
+            return Ok(0);
+        }
+        let workspaces: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id, name FROM workspaces ORDER BY created_at").fetch_all(&mut *tx).await?;
+        let audit = AuditCtx::system();
+        for (workspace_id, name) in workspaces {
+            let month = usage::month(&state.db, workspace_id, target, true, now).await?;
+            if month.total_idr == 0 {
+                continue;
+            }
+            issued += 1;
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM platform_invoices WHERE month = $1")
+                .bind(target.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+            let number = format!("OXA-{target}-{:06}", count + 1);
+            let id = Uuid::now_v7();
+            let inserted = sqlx::query(
+                "INSERT INTO platform_invoices (id, workspace_id, workspace_name, number, month, total_idr, lines) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (workspace_id, month) DO NOTHING",
+            )
+            .bind(id)
+            .bind(workspace_id)
+            .bind(&name)
+            .bind(&number)
+            .bind(target.to_string())
+            .bind(month.total_idr)
+            .bind(serde_json::to_value(&month.lines).unwrap_or(Value::Array(Vec::new())))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if inserted == 0 {
+                continue;
+            }
+            repo::audit::insert(
+                &mut *tx,
+                &audit
+                    .event(Some(workspace_id), "platform.invoice_issued")
+                    .resource(Resource::new("platform_invoice", id, &number))
+                    .meta(json!({ "month": target.to_string(), "total_idr": month.total_idr })),
+            )
+            .await?;
+        }
+    }
+    sqlx::query("UPDATE platform_meter_state SET invoiced_month = $1")
+        .bind(target.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if issued > 0 {
+        tracing::info!(month = %target, issued, "platform invoices issued");
+    }
+    Ok(issued)
+}

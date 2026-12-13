@@ -1,0 +1,150 @@
+//! Platform billing (contract platform-billing.md, PRD WS-05): Oxarium bills its own
+//! workspaces. A plan is the resource tier it allows plus a price, included usage and overage
+//! prices; usage is sampled every hour into daily rows in Postgres (nothing is held in
+//! memory); on the 1st (WIB) each workspace gets one invoice for the month that ended.
+//!
+//! With `PLATFORM_BILLING=off` (the default) usage is still metered and shown, every workspace
+//! is on `self_host`, and no invoices are made.
+
+pub mod meter;
+pub mod service;
+pub mod usage;
+
+use time::{Date, Month, OffsetDateTime, UtcOffset};
+
+use crate::state::AppState;
+
+/// `PLATFORM_BILLING`.
+#[derive(Clone, Debug, Default)]
+pub struct PlatformConfig {
+    pub enabled: bool,
+}
+
+pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> PlatformConfig {
+    let enabled = match get("PLATFORM_BILLING").map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(_) => {
+            errors.push("PLATFORM_BILLING must be on or off".into());
+            false
+        }
+    };
+    PlatformConfig { enabled }
+}
+
+/// Days and months of platform billing are in WIB (UTC+7, no daylight saving).
+pub const WIB: UtcOffset = match UtcOffset::from_hms(7, 0, 0) {
+    Ok(offset) => offset,
+    Err(_) => panic!("UTC+7 is a valid offset"),
+};
+
+/// One replica samples and invoices at a time (`pg_try_advisory_xact_lock`).
+pub const LOCK: i64 = 0x706c_6174_0001;
+
+/// The nil UUID stands for "the workspace itself" in `platform_usage.project_id`.
+pub const WORKSPACE_LEVEL: uuid::Uuid = uuid::Uuid::nil();
+
+/// A calendar month in WIB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BillingMonth {
+    pub year: i32,
+    pub month: Month,
+}
+
+impl BillingMonth {
+    pub fn containing(at: OffsetDateTime) -> Self {
+        let local = at.to_offset(WIB);
+        Self { year: local.year(), month: local.month() }
+    }
+
+    /// `YYYY-MM`, months 01–12.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (year, month) = text.split_once('-')?;
+        if year.len() != 4 || month.len() != 2 {
+            return None;
+        }
+        let year: i32 = year.parse().ok()?;
+        let month = Month::try_from(month.parse::<u8>().ok()?).ok()?;
+        Some(Self { year, month })
+    }
+
+    pub fn first_day(self) -> Date {
+        Date::from_calendar_date(self.year, self.month, 1).unwrap_or(Date::MIN)
+    }
+
+    pub fn last_day(self) -> Date {
+        self.next().first_day().previous_day().unwrap_or(Date::MIN)
+    }
+
+    pub fn days(self) -> u8 {
+        self.month.length(self.year)
+    }
+
+    pub fn next(self) -> Self {
+        match self.month {
+            Month::December => Self { year: self.year + 1, month: Month::January },
+            month => Self { year: self.year, month: month.next() },
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        match self.month {
+            Month::January => Self { year: self.year - 1, month: Month::December },
+            month => Self { year: self.year, month: month.previous() },
+        }
+    }
+
+    /// Midnight WIB of the month's first day.
+    pub fn starts_at(self) -> OffsetDateTime {
+        self.first_day().midnight().assume_offset(WIB)
+    }
+}
+
+impl std::fmt::Display for BillingMonth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}", self.year, u8::from(self.month))
+    }
+}
+
+/// Every minute from the maintenance loop: the hourly sample, the 400-day purge and, on the
+/// 1st, the month's invoices. Errors are logged; the next minute tries again.
+pub async fn maintenance(state: &AppState) {
+    match meter::sample(&state.db, OffsetDateTime::now_utc()).await {
+        Ok(Some(hours)) => tracing::debug!(hours, "platform usage sampled"),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(error = %err, "platform usage sample failed"),
+    }
+    if state.config.platform.enabled
+        && let Err(err) = service::invoice_due(state, OffsetDateTime::now_utc()).await
+    {
+        tracing::warn!(error = %err, "platform invoices failed");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn utc(year: i32, month: Month, day: u8, hour: u8) -> OffsetDateTime {
+        Date::from_calendar_date(year, month, day).unwrap().with_hms(hour, 0, 0).unwrap().assume_utc()
+    }
+
+    #[test]
+    fn months_in_wib() {
+        let m = BillingMonth::parse("2026-12").unwrap();
+        assert_eq!(m.to_string(), "2026-12");
+        assert_eq!(m.days(), 31);
+        assert_eq!(m.next().to_string(), "2027-01");
+        assert_eq!(m.previous().to_string(), "2026-11");
+        assert_eq!(m.last_day(), Date::from_calendar_date(2026, Month::December, 31).unwrap());
+        assert_eq!(BillingMonth::parse("2026-02").unwrap().days(), 28);
+        for bad in ["2026-13", "2026-00", "26-01", "2026-1", "2026/01", ""] {
+            assert!(BillingMonth::parse(bad).is_none(), "{bad}");
+        }
+        // 31 Dec 18:00 UTC is already 1 Jan in Jakarta.
+        let late = utc(2026, Month::December, 31, 18);
+        assert_eq!(BillingMonth::containing(late).to_string(), "2027-01");
+        assert_eq!(BillingMonth::parse("2027-01").unwrap().starts_at(), utc(2026, Month::December, 31, 17));
+    }
+}
