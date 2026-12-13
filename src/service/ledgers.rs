@@ -622,6 +622,7 @@ pub async fn adjust(
         )
         .await?;
         billing::touch_entries(state, workspace_id).await;
+        billing::jobs::relay_soon(state, workspace_id);
     }
     Ok(Entry::from_row(row, replayed, true))
 }

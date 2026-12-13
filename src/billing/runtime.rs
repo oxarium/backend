@@ -284,6 +284,9 @@ async fn ledger_move(
     let replayed = outcome.replayed();
     if !replayed {
         crate::billing::touch_entries(&state, tenant.workspace_id).await;
+        if def.project_id.is_none() {
+            crate::billing::jobs::relay_soon(&state, tenant.workspace_id);
+        }
     }
     Ok(Json(Entry::from_row(outcome.into_row(), replayed, false)))
 }

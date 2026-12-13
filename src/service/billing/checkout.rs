@@ -508,6 +508,9 @@ pub async fn settle(
     let mut conn = connect(state, workspace_id).await?;
     let paid = payments::settle(&mut conn, payment.id, cause, Some(&Mail { subject: &subject, body: &body })).await?;
     drop(conn);
+    if paid.is_some() {
+        crate::billing::jobs::relay_soon(state, workspace_id);
+    }
     if paid.as_ref().is_some_and(|p| p.kind == ProductKind::Subscription) {
         crate::billing::touch_subscriptions(state, workspace_id).await;
     }
@@ -539,6 +542,9 @@ pub async fn refund(
     let mail = Mail { subject: &subject, body: &body };
     let done = payments::refund(&mut conn, payment.id, total, cause, request_key, Some(&mail)).await?;
     drop(conn);
+    if done.is_some() {
+        crate::billing::jobs::relay_soon(state, workspace_id);
+    }
     if done.as_ref().is_some_and(|r| r.clawed_back > 0) {
         crate::billing::touch_entries(state, workspace_id).await;
     }
