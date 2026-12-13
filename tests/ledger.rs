@@ -32,8 +32,14 @@ async fn define(stack: &Stack, body: Value) -> Resp {
 
 #[tokio::test]
 async fn definitions_adjustments_and_reads() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with(|env| {
+        env.insert("OUTBOUND_ALLOW_HOSTS".to_owned(), "127.0.0.1:9".to_owned());
+    })
+    .await;
     let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
+    // An endpoint that wants every event: adjustments reach its queue.
+    let (_, environment) = app.create_project(&owner.auth, ws, "Listener").await;
+    stack.hook(environment, "http://127.0.0.1:9/hook").await;
     let base = format!("/v1/workspaces/{ws}/ledgers");
 
     let r = app.get("/v1/meta", &Auth::None).await;
@@ -173,7 +179,7 @@ async fn definitions_adjustments_and_reads() {
     for action in ["ledger.created", "ledger.updated", "ledger.adjusted", "ledger.deleted"] {
         assert!(actions.contains(action), "{action}: {actions:?}");
     }
-    assert_eq!(stack.scalar("SELECT count(*) FROM billing.outbox WHERE type LIKE 'ledger.%'").await, 5);
+    assert_eq!(stack.events("ledger.%").await, 5);
     stack.teardown().await;
 }
 
@@ -330,11 +336,13 @@ async fn concurrent_moves_lose_and_double_nothing() {
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        // 500 + 20 × 3 − debits × 7, never below zero, and as many debits as fit.
+        // 500 + 20 × 3 − debits × 7, and never below zero at any point.
         assert_eq!(balance, 560 - debits[u] * 7, "user {u}");
         assert_eq!(balance, sum, "user {u}: balance is the sum of the entries");
         assert_eq!(entries, 50 + 20 + debits[u], "user {u}");
-        assert!(lowest >= 0 && (0..7).contains(&balance), "user {u}: balance {balance}, lowest {lowest}");
+        // A debit is refused only when it does not fit; credits that land
+        // after the last refusal may leave more than one debit's worth.
+        assert!(lowest >= 0 && (0..7 + 20 * 3).contains(&balance), "user {u}: balance {balance}, lowest {lowest}");
     }
     // The running balances form one chain per account: as multisets, the
     // balances seen before an entry are the balances left by the others,

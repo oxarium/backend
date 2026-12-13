@@ -43,6 +43,7 @@ impl Shop {
             .await;
         r.assert(StatusCode::OK, "");
         let key = r.body["secret_key"].as_str().unwrap().to_owned();
+        stack.hook(environment, &format!("{}/hook", providers.url)).await;
         Self { stack, providers, project, environment, key }
     }
 
@@ -283,7 +284,7 @@ async fn midtrans_qris_from_checkout_to_refund() {
     let receipt = payment["receipt_number"].as_str().unwrap().to_owned();
     assert!(receipt.contains("/000001"), "{receipt}");
     assert_eq!(shop.count("SELECT count(*) FROM billing.receipts").await, 1);
-    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'payment.paid'").await, 1);
+    assert_eq!(shop.stack.events("payment.paid").await, 1);
     assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'receipt'").await, 1);
     assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements").await, 1);
     let r = shop.api(Method::GET, &format!("/v1/users/{alice}/entitlements"), None, None).await;
@@ -341,7 +342,7 @@ async fn midtrans_qris_from_checkout_to_refund() {
     let payment = shop.payment(&id).await;
     assert_eq!((&payment["status"], &payment["refunded_amount"]), (&json!("refunded"), &json!(150_000)));
     assert_eq!(shop.count("SELECT count(*) FROM billing.receipts WHERE kind = 'credit_note'").await, 2);
-    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'payment.refunded'").await, 2);
+    assert_eq!(shop.stack.events("payment.refunded").await, 2);
     let r = shop.api(Method::GET, &format!("/v1/users/{alice}/entitlements"), None, None).await;
     assert_eq!(r.body["data"], json!([]));
     let summary = app.get(&format!("{base}/billing"), &owner.auth).await;
@@ -471,6 +472,30 @@ async fn xendit_virtual_account_tops_up_a_ledger() {
     shop.hook(&connection, &refund).await.assert(StatusCode::OK, "");
     assert_eq!(shop.payment(&id).await["status"], "refunded");
     assert_eq!(shop.count("SELECT balance FROM ledger.accounts").await, -120);
+
+    // The events reach the webhook queue of the environment's endpoints,
+    // once each, and leave the Workspace DB.
+    shop.stack.events("%").await;
+    assert_eq!(oxarium_backend::billing::jobs::relay_outbox(&app.state, ws).await.unwrap(), 0);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox").await, 0);
+    let queued: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT type, count(*) FROM webhook_events WHERE environment_id = $1 GROUP BY type ORDER BY type",
+    )
+    .bind(shop.environment)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    let of = |name: &str| queued.iter().find(|(t, _)| t == name).map_or(0, |(_, n)| *n);
+    assert_eq!((of("payment.paid"), of("payment.refunded")), (1, 2), "{queued:?}");
+    // The top-up and the claw-backs, but not the project's own debit.
+    assert_eq!((of("ledger.credited"), of("ledger.debited")), (1, 2), "{queued:?}");
+    let body: String = sqlx::query_scalar("SELECT body FROM webhook_events WHERE type = 'payment.paid'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["data"]["payment"]["reference"], reference.as_str(), "{body}");
+    assert_eq!(body["data"]["payment"]["amount"], 50_000);
     assert_eq!(
         shop.count("SELECT (SELECT COALESCE(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) FROM ledger.entries)::bigint").await,
         -120
@@ -546,7 +571,7 @@ async fn stripe_subscription_renews_reminds_and_ends() {
     assert_eq!(shop.count("SELECT renewals::bigint FROM billing.subscriptions").await, 1);
     let second = shop.count(days).await;
     assert!((57..=62).contains(&second), "{second}");
-    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'subscription.renewed'").await, 1);
+    assert_eq!(shop.stack.events("subscription.renewed").await, 1);
     let r = shop.api(Method::GET, &format!("/v1/users/{carol}/entitlements"), None, None).await;
     assert_eq!(
         (&r.body["data"][0]["entitlement"], &r.body["data"][0]["source"]),
@@ -563,7 +588,7 @@ async fn stripe_subscription_renews_reminds_and_ends() {
         oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
     }
     assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'renewal_reminder'").await, 1);
-    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'subscription.ending'").await, 1);
+    assert_eq!(shop.stack.events("subscription.ending").await, 1);
     shop.exec("UPDATE billing.subscriptions SET current_period_end = now() + interval '20 hours'").await;
     for _ in 0..2 {
         oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
@@ -588,7 +613,7 @@ async fn stripe_subscription_renews_reminds_and_ends() {
     .await;
     oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
     assert_eq!(shop.count("SELECT count(*) FROM billing.subscriptions WHERE status = 'expired'").await, 1);
-    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'subscription.expired'").await, 1);
+    assert_eq!(shop.stack.events("subscription.expired").await, 1);
     let r = shop.api(Method::GET, &format!("/v1/users/{carol}/entitlements"), None, None).await;
     assert_eq!(r.body["data"], json!([]));
     let cancel = format!("/v1/projects/{}/subscriptions/{sub_id}/cancel", shop.project);
@@ -764,7 +789,7 @@ async fn manual_transfer_is_reviewed_by_an_admin() {
         .await;
     oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
     assert_eq!(shop.payment(&third).await["status"], "expired");
-    assert_eq!(shop.count("SELECT count(*) FROM billing.outbox WHERE type = 'payment.expired'").await, 1);
+    assert_eq!(shop.stack.events("payment.expired").await, 1);
 
     // Entitlements by hand: admins, with a reason.
     let path = format!("{base}/users/{dave}/entitlements");
