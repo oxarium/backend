@@ -17,7 +17,7 @@ use hyper::body::Bytes;
 use hyper::header::{HOST, HeaderMap, USER_AGENT};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::state::AppState;
@@ -206,6 +206,51 @@ async fn resolve(allow: &[String], host: &str, port: u16) -> Result<(SocketAddr,
     }
     let addr = addrs.into_iter().next().ok_or_else(|| io("the host has no address"))?;
     Ok((addr, exempt))
+}
+
+/// A TCP connection to `host:port` that a user named for a protocol other
+/// than HTTP (a Postgres database to import from, migration.md), under the
+/// address rule of [`fetch`]; the connection goes to the checked address.
+/// Returns the stream and whether the operator exempted `host[:port]`
+/// (`OUTBOUND_ALLOW_HOSTS`): only then may a caller go without TLS.
+pub async fn connect(state: &AppState, host: &str, port: u16) -> Result<(TcpStream, bool), FetchError> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let (addr, exempt) = resolve(&state.config.outbound_allow, host, port).await?;
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| FetchError::Timeout)?
+        .map_err(io)?;
+    let _ = tcp.set_nodelay(true);
+    Ok((tcp, exempt))
+}
+
+/// Whether [`connect`] would reach `host:port` now; `Ok(exempt)`.
+pub async fn check_host(state: &AppState, host: &str, port: u16) -> Result<bool, FetchError> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    resolve(&state.config.outbound_allow, host, port).await.map(|(_, exempt)| exempt)
+}
+
+/// Whether `host[:port]` is exempted by the operator (no lookup).
+pub fn exempt(state: &AppState, host: &str, port: u16) -> bool {
+    allowed(&state.config.outbound_allow, host.trim_start_matches('[').trim_end_matches(']'), port)
+}
+
+/// A TLS connector trusting the web PKI plus `extra` CA certificates (a
+/// provider's own CA that the user supplied).
+pub fn tls_with_roots(extra: Vec<CertificateDer<'static>>) -> Result<TlsConnector, FetchError> {
+    if extra.is_empty() {
+        return tls();
+    }
+    let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    for cert in extra {
+        roots.add(cert).map_err(|_| FetchError::Url("certificate"))?;
+    }
+    let config = ClientConfig::builder_with_provider(crate::fleet::tls::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(io)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 /// Whether the control plane would call `url` now: scheme, no credentials,
