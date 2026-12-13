@@ -64,6 +64,9 @@ pub enum ErrorCode {
     TierLimitExceeded,
     MigrationChanged,
     MigrationLockTimeout,
+    // Imports (migration.md).
+    ImportInProgress,
+    ImportNotReady,
     // Unified Auth (auth.md "Failure mapping").
     AuthNotReady,
     AuthDisabled,
@@ -118,6 +121,8 @@ impl ErrorCode {
             Self::VariableManaged => "variable_managed",
             Self::DatabaseExists => "database_exists",
             Self::DatabaseBusy => "database_busy",
+            Self::ImportInProgress => "import_in_progress",
+            Self::ImportNotReady => "import_not_ready",
             Self::DatabaseNotReady => "database_not_ready",
             Self::QueryFailed => "query_failed",
             Self::ExtensionNotAllowed => "extension_not_allowed",

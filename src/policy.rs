@@ -155,6 +155,12 @@ pub enum Action {
     AnalyticsSettingsWrite,
     /// Erase a project's analytics counts: humans only.
     AnalyticsErase,
+    /// List and read a project's imports (migration.md "Permissions").
+    ImportRead,
+    /// Start or cancel an import, ask for its cutover (always held for
+    /// approval). Tokens also need `variables:write` and `projects:write`,
+    /// checked by the service.
+    ImportWrite,
 }
 
 /// What API tokens may do for an action.
@@ -270,6 +276,8 @@ fn rule(action: Action) -> Rule {
         AnalyticsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
         AnalyticsSettingsWrite => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
         AnalyticsErase => r(Admin, Denied, Project),
+        ImportRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Project),
+        ImportWrite => r(Developer, TokenRule::Scope(Scope::DatabasesWrite), Project),
     }
 }
 

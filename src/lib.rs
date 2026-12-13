@@ -18,6 +18,7 @@ pub mod enduser;
 pub mod error;
 pub mod fleet;
 pub mod http;
+pub mod imports;
 pub mod jobs;
 pub mod mailer;
 pub mod models;

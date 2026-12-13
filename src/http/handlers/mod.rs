@@ -9,6 +9,7 @@ pub mod compute;
 pub mod databases;
 pub mod enduser;
 pub mod github;
+pub mod imports;
 pub mod ledgers;
 pub mod me;
 pub mod projects;

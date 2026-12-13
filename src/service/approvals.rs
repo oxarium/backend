@@ -144,6 +144,7 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
             effects = done;
             result
         }
+        ApprovalAction::MigrationCutover => crate::service::imports::apply_approved(&mut tx, &locked).await?,
         action if action.is_compute() => {
             let (result, done) =
                 crate::service::compute::apply_approved(&mut tx, state, &audit, &locked, &requester).await?;
@@ -176,6 +177,9 @@ pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> Ap
     )
     .await?;
     effects.commit(state, tx).await?;
+    if locked.action == ApprovalAction::MigrationCutover {
+        state.imports.kick();
+    }
     repo::approvals::get(&state.db, approval_id).await?.ok_or_else(AppError::not_found)
 }
 
@@ -189,6 +193,9 @@ pub async fn reject(state: &AppState, caller: &Caller, approval_id: Uuid, req: R
     let audit = AuditCtx::from_caller(caller);
     let (mut tx, locked) = lock_pending(state, approval_id).await?;
     repo::approvals::decide(&mut *tx, approval_id, ApprovalStatus::Rejected, &audit.actor, note.as_deref()).await?;
+    if locked.action == ApprovalAction::MigrationCutover {
+        crate::service::imports::on_rejected(&mut tx, &locked).await?;
+    }
     repo::audit::insert(
         &mut *tx,
         &audit

@@ -23,8 +23,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, analytics, approvals, auth, billing, compute, databases, enduser, ledgers, me, projects, system, users,
-    webhooks, workspaces,
+    admin, analytics, approvals, auth, billing, compute, databases, enduser, imports, ledgers, me, projects, system,
+    users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -118,6 +118,9 @@ fn api_routes() -> Router<AppState> {
             get(projects::list_environments).post(projects::create_environment),
         )
         .route("/v1/environments/{environment_id}", delete(projects::delete_environment))
+        .route("/v1/imports/{import_id}", get(imports::get))
+        .route("/v1/imports/{import_id}/cancel", post(imports::cancel))
+        .route("/v1/imports/{import_id}/cutover", post(imports::cutover))
         .route("/v1/environments/{environment_id}/variables", get(projects::list_variables))
         .route(
             "/v1/environments/{environment_id}/variables/{key}",
@@ -322,6 +325,8 @@ fn long_routes() -> Router<AppState> {
             post(databases::query).layer(DefaultBodyLimit::max(QUERY_BODY_LIMIT)),
         )
         .route("/v1/databases/{database_id}/tunnel", get(databases::tunnel))
+        // Starting an import reads Vercel (up to five calls of 10 s each).
+        .route("/v1/projects/{project_id}/imports", get(imports::list).post(imports::create))
         // Log search reads object storage within its own 5 s budget.
         .route("/v1/environments/{environment_id}/logs", get(compute::environment_logs))
         .route("/v1/environments/{environment_id}/logs/stream", get(compute::stream_logs))

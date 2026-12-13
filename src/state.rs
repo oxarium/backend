@@ -88,6 +88,8 @@ pub struct AppInner {
     pub enduser: crate::enduser::EndUser,
     /// The webhook delivery worker's wake-up and attempt slots.
     pub webhooks: crate::webhooks::Webhooks,
+    /// The import worker's wake-up (migration.md).
+    pub imports: Arc<crate::imports::Imports>,
     /// Ledger and Billing: what this replica caches.
     pub billing: crate::billing::Billing,
     /// `platform` connections to Workspace DBs (billing, ledger).
@@ -146,6 +148,7 @@ impl AppState {
             compute: crate::compute::Compute::default(),
             enduser: crate::enduser::EndUser::default(),
             webhooks: crate::webhooks::Webhooks::default(),
+            imports: Arc::default(),
             billing: crate::billing::Billing::default(),
             wsdb,
             analytics: crate::analytics::Analytics::default(),

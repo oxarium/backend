@@ -102,6 +102,9 @@ async fn run(config: Config) -> Result<(), String> {
     // Webhook attempts are leased: an attempt cut off by shutdown is retried
     // by another replica (or this one) after the lease.
     background.push(oxarium_backend::webhooks::spawn_worker(&state));
+    // Imports are leased the same way: a job cut off here is taken over
+    // after its lease and run again (migration.md).
+    background.push(oxarium_backend::imports::spawn_worker(&state));
     let analytics = oxarium_backend::analytics::spawn_worker(&state);
     background.extend(oxarium_backend::mailer::spawn_worker(&state));
     // One signal stops both listeners; each drains its own connections

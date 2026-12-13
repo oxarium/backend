@@ -18,6 +18,7 @@ pub mod enduser;
 pub mod environments;
 pub mod fleet;
 pub mod github;
+pub mod imports;
 pub mod invitations;
 pub mod ledgers;
 pub mod logs;

@@ -51,6 +51,8 @@ pub struct RateLimits {
     pub invitation_ip: Limiter<IpAddr>,
     /// Password change, TOTP enable/disable per account.
     pub sensitive_account: Limiter<Uuid>,
+    /// Imports started per workspace (migration.md: 10 an hour).
+    pub import_workspace: Limiter<Uuid>,
 }
 
 impl RateLimits {
@@ -62,6 +64,7 @@ impl RateLimits {
             setup_ip: Limiter::new(10, Duration::from_secs(6)),
             invitation_ip: Limiter::new(30, Duration::from_secs(2)),
             sensitive_account: Limiter::new(5, Duration::from_secs(30)),
+            import_workspace: Limiter::new(10, Duration::from_secs(360)),
         }
     }
 
@@ -73,6 +76,7 @@ impl RateLimits {
         self.setup_ip.prune();
         self.invitation_ip.prune();
         self.sensitive_account.prune();
+        self.import_workspace.prune();
     }
 }
 
