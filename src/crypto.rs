@@ -263,6 +263,15 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         token_id: Uuid,
     },
+    /// An import's Supabase connection (JSON), kept until the import ends.
+    ImportSource {
+        import_id: Uuid,
+    },
+    /// A Vercel production value staged by an import for its cutover.
+    ImportVariable {
+        import_id: Uuid,
+        key: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -349,6 +358,16 @@ impl Aad<'_> {
                 out.extend_from_slice(workspace_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(token_id.as_bytes());
+            }
+            Self::ImportSource { import_id } => {
+                out.extend_from_slice(b"import-source/v1/");
+                out.extend_from_slice(import_id.as_bytes());
+            }
+            Self::ImportVariable { import_id, key } => {
+                out.extend_from_slice(b"import-variable/v1/");
+                out.extend_from_slice(import_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(key.as_bytes());
             }
         }
         out
