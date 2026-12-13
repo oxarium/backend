@@ -1431,8 +1431,15 @@ an integer of the currency's minor unit.
   `billing_volume_daily`.
 - **Events and email.** `payment.*`, `subscription.*` and `ledger.*` events are written to
   `billing.outbox`, emails (receipts, credit notes, renewal reminders) to
-  `billing.mail_queue`, both in the transaction of the change. Delivering them is the work of
-  the auth runtime's outbox and mailer; this branch does not send them.
+  `billing.mail_queue`, both in the transaction of the change. `billing::jobs::relay_outbox`
+  moves the events into the webhook queue (`webhooks::enqueue`) and deletes them: within a
+  second of a change on the replica that made it (one relay per workspace for a busy second),
+  and once a minute for every workspace with recent activity. An event of a payment or
+  subscription goes to the endpoints of its environment, a workspace-ledger entry to every
+  environment of the workspace except the project that made it. The event id is derived from
+  the outbox row and the environment, so a relay repeated after a crash stores nothing twice.
+  A payment's detail lists the deliveries of its events (found by the payment reference, the
+  events' subject). Emails are only queued: this branch has no sender for `billing.mail_queue`.
 - **Overload.** A write that carries an `Idempotency-Key` is answered `503` with
   `Retry-After` when no pool connection was free in time, never `500`; sending it again with
   the same key is safe.
