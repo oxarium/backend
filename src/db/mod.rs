@@ -177,6 +177,67 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = purge_deleted(state).await {
         tracing::warn!(error = ?err, "database purge failed");
     }
+    if let Err(err) = count_backup_storage(state).await {
+        tracing::warn!(error = ?err, "counting backup storage failed");
+    }
+}
+
+/// Databases whose backup storage is counted per maintenance pass.
+const STORAGE_BATCH: i64 = 10;
+/// Listing pages (1 000 objects each) one count may read.
+const STORAGE_PAGES: usize = 200;
+/// The expected backup storage: this many times the database's size...
+const STORAGE_FACTOR: i64 = 3;
+/// ...plus a week of WAL at this rate (a first estimate, to tune; #33).
+const WAL_PER_DAY_BYTES: i64 = 64 << 20;
+
+/// Whether `bytes` of backups is more than a database of `size` should need.
+pub fn backup_storage_high(bytes: i64, size: i64) -> bool {
+    bytes > STORAGE_FACTOR.saturating_mul(size.max(0)).saturating_add(7 * WAL_PER_DAY_BYTES)
+}
+
+/// Counts the bytes under each ready database's backup prefix once a day
+/// and audits `database.backup_storage_high` when they first exceed what
+/// the database should need (#33): a retention that stopped working shows
+/// here before the bucket bill does.
+async fn count_backup_storage(state: &AppState) -> AppResult<()> {
+    let Some(storage) = state.config.databases.backup.as_ref() else { return Ok(()) };
+    let due = repo::databases::backup_storage_due(&state.db, STORAGE_BATCH).await?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let client = s3::S3Client::new(storage, state.fleet.provider.clone()).map_err(AppError::internal)?;
+    for db in due {
+        let bytes = match client.prefix_bytes(&spec::backup_prefix(db.id), STORAGE_PAGES).await {
+            Ok(bytes) => bytes.map(|b| i64::try_from(b).unwrap_or(i64::MAX)),
+            Err(err) => {
+                tracing::warn!(database_id = %db.id, error = %err, "counting backup storage failed; retrying tomorrow");
+                repo::databases::set_backup_storage(&state.db, db.id, None, db.alerted).await?;
+                continue;
+            }
+        };
+        // Too many objects to count is itself too much.
+        let high = bytes.is_none_or(|b| backup_storage_high(b, db.size_bytes.unwrap_or(0)));
+        let mut tx = state.db.begin().await?;
+        repo::databases::set_backup_storage(&mut *tx, db.id, bytes, high).await?;
+        if high && !db.alerted {
+            let audit = crate::service::AuditCtx::system();
+            let mut event = audit
+                .event(db.workspace_id, "database.backup_storage_high")
+                .resource(repo::audit::Resource::new("database", db.id, &db.db_ref))
+                .meta(serde_json::json!({
+                    "bytes": bytes,
+                    "size_bytes": db.size_bytes,
+                    "threshold_bytes": STORAGE_FACTOR.saturating_mul(db.size_bytes.unwrap_or(0)) + 7 * WAL_PER_DAY_BYTES,
+                }));
+            if let Some(project_id) = db.project_id {
+                event = event.project(project_id);
+            }
+            repo::audit::insert(&mut *tx, &event).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 async fn expire_sessions(state: &AppState) -> AppResult<()> {
@@ -225,4 +286,21 @@ async fn purge_deleted(state: &AppState) -> AppResult<()> {
 /// scheduler loop).
 pub fn spawn_background(state: &AppState) -> Vec<JoinHandle<()>> {
     vec![tokio::spawn(control::run_rotation(state.clone()))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_storage_is_high_above_three_sizes_and_a_week_of_wal() {
+        let mib = 1 << 20;
+        // 100 MiB database: 300 MiB + 7 × 64 MiB = 748 MiB.
+        assert!(!backup_storage_high(748 * mib, 100 * mib));
+        assert!(backup_storage_high(748 * mib + 1, 100 * mib));
+        // An unknown or empty size still allows a week of WAL.
+        assert!(!backup_storage_high(448 * mib, 0));
+        assert!(backup_storage_high(449 * mib, -1));
+        assert!(!backup_storage_high(i64::MAX, i64::MAX), "no overflow");
+    }
 }

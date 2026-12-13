@@ -136,6 +136,34 @@ impl S3Client {
     }
 
     /// Deletes every object under `prefix`; returns how many were deleted.
+    /// Bytes of every object under `prefix` (pages of 1 000 keys; at most
+    /// `max_pages` pages, `None` when there are more).
+    pub async fn prefix_bytes(&self, prefix: &str, max_pages: usize) -> Result<Option<u64>, S3Error> {
+        let mut total = 0u64;
+        let mut token: Option<String> = None;
+        for _ in 0..max_pages {
+            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+            list.with_prefix(prefix);
+            list.with_max_keys(DELETE_BATCH);
+            if let Some(token) = &token {
+                list.with_continuation_token(token.clone());
+            }
+            let url = list.sign(SIGN_FOR);
+            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
+            if !status.is_success() {
+                return Err(err(format_args!("list {prefix}: HTTP {status}")));
+            }
+            let text = std::str::from_utf8(&body).map_err(err)?;
+            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
+            total += listing.contents.iter().filter(|o| o.key.starts_with(prefix)).filter_map(|o| o.size).sum::<u64>();
+            match listing.next_continuation_token {
+                Some(next) => token = Some(next),
+                None => return Ok(Some(total)),
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, S3Error> {
         let mut deleted = 0;
         loop {
