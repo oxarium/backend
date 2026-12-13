@@ -110,3 +110,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Argon2id is unusably slow unoptimised (one 7 MiB hash took over 2.5 s), so
+# debug tests and the int stack timed out on login bursts.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
