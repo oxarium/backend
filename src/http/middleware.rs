@@ -97,10 +97,11 @@ fn render_problem(mut response: Response, request_id: &str) -> Response {
     let problem = match response.extensions_mut().remove::<Problem>() {
         Some(problem) => problem,
         None if response.status().is_client_error() || response.status().is_server_error() => {
-            let already = response
-                .headers()
-                .get(CONTENT_TYPE)
-                .is_some_and(|v| v.as_bytes().starts_with(b"application/problem+json"));
+            // A problem already, or a page made for a person (the checkout
+            // page shows a refusal as HTML with its status).
+            let already = response.headers().get(CONTENT_TYPE).is_some_and(|v| {
+                v.as_bytes().starts_with(b"application/problem+json") || v.as_bytes().starts_with(b"text/html")
+            });
             if already {
                 return response;
             }
