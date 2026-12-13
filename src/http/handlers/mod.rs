@@ -7,6 +7,7 @@ pub mod compute;
 pub mod databases;
 pub mod enduser;
 pub mod github;
+pub mod ledgers;
 pub mod me;
 pub mod projects;
 pub mod system;
