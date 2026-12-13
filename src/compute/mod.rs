@@ -167,6 +167,30 @@ pub async fn ensure_router_workload(state: &AppState) -> AppResult<()> {
 }
 
 /// A certificate chain and its key as the operator supplied them.
+/// Which operator certificate: the apps one (`APPS_TLS_*`) or the sign-in
+/// hosts' one (`AUTH_TLS_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorOrigin {
+    Apps,
+    Auth,
+}
+
+impl OperatorOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apps => "operator",
+            Self::Auth => "operator_auth",
+        }
+    }
+
+    fn vars(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Apps => ("APPS_TLS_CERT_FILE", "APPS_TLS_KEY_FILE"),
+            Self::Auth => ("AUTH_TLS_CERT_FILE", "AUTH_TLS_KEY_FILE"),
+        }
+    }
+}
+
 pub struct OperatorCertificate {
     pub names: Vec<String>,
     pub chain_pem: String,
@@ -181,17 +205,27 @@ pub fn parse_operator_certificate(
     key_pem: &str,
     provider: &rustls::crypto::CryptoProvider,
 ) -> Result<OperatorCertificate, String> {
+    parse_certificate_files(chain_pem, key_pem, provider, OperatorOrigin::Apps)
+}
+
+fn parse_certificate_files(
+    chain_pem: &str,
+    key_pem: &str,
+    provider: &rustls::crypto::CryptoProvider,
+    origin: OperatorOrigin,
+) -> Result<OperatorCertificate, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let (cert_var, key_var) = origin.vars();
 
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("APPS_TLS_CERT_FILE is not a PEM certificate chain: {e}"))?;
-    let Some(leaf) = chain.first() else { return Err("APPS_TLS_CERT_FILE holds no certificate".to_owned()) };
+        .map_err(|e| format!("{cert_var} is not a PEM certificate chain: {e}"))?;
+    let Some(leaf) = chain.first() else { return Err(format!("{cert_var} holds no certificate")) };
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-        .map_err(|e| format!("APPS_TLS_KEY_FILE is not a PEM private key: {e}"))?;
+        .map_err(|e| format!("{key_var} is not a PEM private key: {e}"))?;
     let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref())
-        .map_err(|e| format!("APPS_TLS_CERT_FILE: the first certificate does not parse: {e}"))?;
+        .map_err(|e| format!("{cert_var}: the first certificate does not parse: {e}"))?;
     let mut names = Vec::new();
     if let Ok(Some(san)) = parsed.subject_alternative_name() {
         for name in &san.value.general_names {
@@ -201,23 +235,25 @@ pub fn parse_operator_certificate(
         }
     }
     if names.is_empty() {
-        return Err("APPS_TLS_CERT_FILE: the certificate has no DNS names".to_owned());
+        return Err(format!("{cert_var}: the certificate has no DNS names"));
     }
     names.truncate(100);
     let not_after = parsed.validity().not_after.to_datetime();
-    let signing_key = provider
-        .key_provider
-        .load_private_key(key)
-        .map_err(|e| format!("APPS_TLS_KEY_FILE: unsupported private key: {e}"))?;
+    let signing_key =
+        provider.key_provider.load_private_key(key).map_err(|e| format!("{key_var}: unsupported private key: {e}"))?;
     let certified = rustls::sign::CertifiedKey::new(chain.clone(), signing_key);
-    certified.keys_match().map_err(|e| format!("APPS_TLS_KEY_FILE does not belong to APPS_TLS_CERT_FILE: {e}"))?;
+    certified.keys_match().map_err(|e| format!("{key_var} does not belong to {cert_var}: {e}"))?;
     Ok(OperatorCertificate { names, chain_pem: chain_pem.to_owned(), key_pem: key_pem.to_owned(), not_after })
 }
 
 /// Stores the operator's certificate (sealed key) so every replica and
 /// router serves the same one. Replaces a stored one whose chain differs.
 pub async fn store_operator_certificate(state: &AppState, cert: &OperatorCertificate) -> AppResult<Uuid> {
-    let existing = repo::compute::operator_certificate(&state.db).await?;
+    store_certificate(state, cert, OperatorOrigin::Apps).await
+}
+
+async fn store_certificate(state: &AppState, cert: &OperatorCertificate, origin: OperatorOrigin) -> AppResult<Uuid> {
+    let existing = repo::compute::operator_certificate(&state.db, origin.as_str()).await?;
     if let Some(row) = &existing
         && row.chain_pem == cert.chain_pem
     {
@@ -233,6 +269,7 @@ pub async fn store_operator_certificate(state: &AppState, cert: &OperatorCertifi
         repo::compute::update_certificate(&state.db, id, &cert.names, &cert.chain_pem, &sealed, cert.not_after).await?;
     } else if !repo::compute::insert_operator_certificate(
         &state.db,
+        origin.as_str(),
         id,
         &cert.names,
         &cert.chain_pem,
@@ -242,7 +279,7 @@ pub async fn store_operator_certificate(state: &AppState, cert: &OperatorCertifi
     .await?
     {
         // Another replica stored it between the read and the insert.
-        return repo::compute::operator_certificate(&state.db)
+        return repo::compute::operator_certificate(&state.db, origin.as_str())
             .await?
             .map(|row| row.id)
             .ok_or_else(|| AppError::internal("operator certificate vanished"));
@@ -252,7 +289,9 @@ pub async fn store_operator_certificate(state: &AppState, cert: &OperatorCertifi
         &crate::service::AuditCtx::system()
             .event(None, "certificate.stored")
             .resource(repo::audit::Resource::new("certificate", id, cert.names.first().map_or("", String::as_str)))
-            .meta(serde_json::json!({ "origin": "operator", "names": cert.names, "replaced": existing.is_some() })),
+            .meta(
+                serde_json::json!({ "origin": origin.as_str(), "names": cert.names, "replaced": existing.is_some() }),
+            ),
     )
     .await?;
     routes::changed(state).await;
@@ -263,22 +302,39 @@ pub async fn store_operator_certificate(state: &AppState, cert: &OperatorCertifi
 /// certificate. An error is fatal (the operator asked for this certificate).
 pub async fn load_operator_certificate(state: &AppState) -> Result<(), String> {
     let compute = &state.config.compute;
-    let (Some(cert_file), Some(key_file)) = (compute.tls_cert_file.as_deref(), compute.tls_key_file.as_deref()) else {
-        return Ok(());
-    };
-    let chain = std::fs::read_to_string(cert_file).map_err(|e| format!("APPS_TLS_CERT_FILE {cert_file}: {e}"))?;
-    let key = std::fs::read_to_string(key_file).map_err(|e| format!("APPS_TLS_KEY_FILE: {e}"))?;
-    let cert = parse_operator_certificate(&chain, &key, &state.fleet.provider)?;
-    if let Some(domain) = compute.apps_domain.as_deref()
+    let files = compute.tls_cert_file.as_deref().zip(compute.tls_key_file.as_deref());
+    load_certificate(state, files, compute.apps_domain.as_deref(), OperatorOrigin::Apps).await
+}
+
+/// Startup: the same for the sign-in hosts (`AUTH_TLS_CERT_FILE` /
+/// `AUTH_TLS_KEY_FILE`, covering `*.AUTH_DOMAIN`).
+pub async fn load_auth_certificate(state: &AppState) -> Result<(), String> {
+    let auth = &state.config.auth;
+    let files = auth.tls_cert_file.as_deref().zip(auth.tls_key_file.as_deref());
+    load_certificate(state, files, auth.domain.as_deref(), OperatorOrigin::Auth).await
+}
+
+async fn load_certificate(
+    state: &AppState,
+    files: Option<(&str, &str)>,
+    domain: Option<&str>,
+    origin: OperatorOrigin,
+) -> Result<(), String> {
+    let Some((cert_file, key_file)) = files else { return Ok(()) };
+    let (cert_var, key_var) = origin.vars();
+    let chain = std::fs::read_to_string(cert_file).map_err(|e| format!("{cert_var} {cert_file}: {e}"))?;
+    let key = std::fs::read_to_string(key_file).map_err(|e| format!("{key_var}: {e}"))?;
+    let cert = parse_certificate_files(&chain, &key, &state.fleet.provider, origin)?;
+    if let Some(domain) = domain
         && !hostnames::covered_by(&cert.names, &format!("x.{domain}"))
     {
-        tracing::warn!(names = ?cert.names, "the operator certificate does not cover *.APPS_DOMAIN");
+        tracing::warn!(names = ?cert.names, origin = origin.as_str(), "the operator certificate does not cover its domain's subdomains");
     }
     if cert.not_after < OffsetDateTime::now_utc() + time::Duration::days(30) {
-        tracing::warn!(not_after = %cert.not_after, "the operator certificate expires within 30 days");
+        tracing::warn!(not_after = %cert.not_after, origin = origin.as_str(), "the operator certificate expires within 30 days");
     }
-    let id = store_operator_certificate(state, &cert).await.map_err(|e| format!("storing the certificate: {e:?}"))?;
-    tracing::info!(certificate_id = %id, names = ?cert.names, "operator certificate ready");
+    let id = store_certificate(state, &cert, origin).await.map_err(|e| format!("storing the certificate: {e:?}"))?;
+    tracing::info!(certificate_id = %id, names = ?cert.names, origin = origin.as_str(), "operator certificate ready");
     Ok(())
 }
 
@@ -290,6 +346,9 @@ pub async fn startup(state: &AppState) -> Result<(), String> {
     }
     ensure_router_workload(state).await.map_err(|e| format!("http-router workload: {e:?}"))?;
     load_operator_certificate(state).await?;
+    if state.config.auth_enabled() {
+        load_auth_certificate(state).await?;
+    }
     resync(state).await;
     Ok(())
 }

@@ -1380,11 +1380,17 @@ pub async fn certificates(db: impl PgExecutor<'_>) -> Result<Vec<CertificateRow>
     .await
 }
 
-pub async fn operator_certificate(db: impl PgExecutor<'_>) -> Result<Option<CertificateRow>, sqlx::Error> {
+/// The operator's certificate of `origin` (`operator`: APPS_DOMAIN,
+/// `operator_auth`: AUTH_DOMAIN).
+pub async fn operator_certificate(
+    db: impl PgExecutor<'_>,
+    origin: &str,
+) -> Result<Option<CertificateRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, origin, names, chain_pem, key_key_id, key_sealed, not_after FROM certificates \
-         WHERE origin = 'operator'",
+         WHERE origin = $1",
     )
+    .bind(origin)
     .fetch_optional(db)
     .await
 }
@@ -1393,6 +1399,7 @@ pub async fn operator_certificate(db: impl PgExecutor<'_>) -> Result<Option<Cert
 /// `false` when another replica stored one first.
 pub async fn insert_operator_certificate(
     db: impl PgExecutor<'_>,
+    origin: &str,
     id: Uuid,
     names: &[String],
     chain_pem: &str,
@@ -1401,7 +1408,7 @@ pub async fn insert_operator_certificate(
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO certificates (id, origin, names, chain_pem, key_key_id, key_sealed, not_after) \
-         VALUES ($1, 'operator', $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+         VALUES ($1, $7, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(names)
@@ -1409,6 +1416,7 @@ pub async fn insert_operator_certificate(
     .bind(&key.key_id)
     .bind(&key.blob)
     .bind(not_after)
+    .bind(origin)
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
