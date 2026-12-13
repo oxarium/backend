@@ -23,8 +23,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, approvals, auth, billing, compute, databases, enduser, ledgers, me, projects, system, webhooks,
-    workspaces,
+    admin, approvals, auth, billing, compute, databases, enduser, ledgers, me, projects, system, webhooks, workspaces,
 };
 
 /// Default request body limit.
