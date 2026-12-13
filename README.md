@@ -1401,3 +1401,47 @@ One GitHub App per instance, registered by an operator through GitHub's manifest
 `deploys` (deploy settings and previews), `registries`, `builds` (a builder exists),
 `github` (the instance app is registered). Endpoints of `domains`, `logs`, `deploys` and
 `registries` answer `501 not_supported` when their part is off.
+
+## Billing and ledger (iteration 6)
+
+Implements `../contract-it6/billing.md`: payments of the end users of hosted apps (products,
+checkout, provider notifications, subscriptions, entitlements, receipts, refunds) and ledgers
+(balances with idempotent credit and debit). The platform never holds money; every amount is
+an integer of the currency's minor unit.
+
+- **Where it runs.** Control-plane endpoints under `/v1/…/billing`, `/products`, `/payments`,
+  `/subscriptions`, `/ledgers` (API listener). The server API for project backends
+  (`/v1/checkouts`, `/v1/payments`, `/v1/users/{id}/…`, `/v1/ledgers/{name}/…`, authenticated
+  with the environment's secret key), provider notifications (`/webhooks/{connection_id}`)
+  and the payer's pages (`/pay/{token}`, `/receipts/{token}`) are routes of the auth runtime
+  (`AUTH_BIND_ADDR`), on the workspace host.
+- **Where it is stored.** Configuration (connections with sealed credentials, products and
+  price versions, settings, ledger definitions) in the control-plane database
+  (`migrations/0030_billing.sql`). Payments, subscriptions, entitlements, receipts, ledger
+  accounts and entries in the workspace's Workspace DB (schemas `billing` and `ledger`,
+  `src/billing/schema.rs`), reached as role `platform` through the DB router.
+- **Switches.** Billing is offered when end-user sign-in is (`AUTH_DOMAIN`); balances only
+  with `LEDGER=on` (off by default). See `.env.example`.
+- **Providers.** Midtrans, Xendit and Stripe behind one trait (`src/billing/provider`). A
+  notification only names a transaction; the status always comes from a lookup at the
+  provider. `BILLING_*_URL` replace a provider's base URL for `test` connections only.
+- **Timers** (`src/billing/jobs.rs`, once a minute from the maintenance task): reconciliation
+  of open payments (every 5 minutes per workspace, 50 lookups per connection), subscription
+  reminders and expiry, the ledger integrity check, and volume metering into
+  `billing_volume_daily`.
+- **Events and email.** `payment.*`, `subscription.*` and `ledger.*` events are written to
+  `billing.outbox`, emails (receipts, credit notes, renewal reminders) to
+  `billing.mail_queue`, both in the transaction of the change. Delivering them is the work of
+  the auth runtime's outbox and mailer; this branch does not send them.
+- **Overload.** A write that carries an `Idempotency-Key` is answered `503` with
+  `Retry-After` when no pool connection was free in time, never `500`; sending it again with
+  the same key is safe.
+
+Tests (need `TEST_DATABASE_URL`; no provider is ever called, `tests/common/providers.rs`
+simulates the three):
+
+```sh
+cargo test -j1 --lib billing
+cargo test -j1 --test ledger
+cargo test -j1 --test billing -- --test-threads=1
+```
