@@ -419,7 +419,7 @@ async fn create_to_ready_with_managed_variables_and_real_scram() {
     assert_eq!(spec["ref"], db_ref.as_str());
     assert_eq!(spec["image"], POSTGRES_IMAGE);
     assert_eq!(spec["init"]["mode"], "new");
-    assert_eq!(spec["settings"]["max_connections"], 20);
+    assert_eq!(spec["settings"]["max_connections"], 15);
     assert_eq!(spec["backup"]["storage"]["bucket"], BUCKET);
     assert_eq!(spec["backup"]["storage"]["prefix"], format!("databases/{id}/"));
     assert_eq!(spec["backup"]["storage"]["secret_access_key"], "test-secret-key-0123456789");
@@ -1338,7 +1338,9 @@ async fn move_drain_node_down_force_and_tier_change() {
     let target = postgres_instances(&paid.desired(0, 0).await.body);
     assert_eq!(target.len(), 1);
     assert_eq!(target[0]["spec"]["backup"]["mode"], "pitr");
-    assert_eq!(target[0]["spec"]["settings"]["max_connections"], 60);
+    // Paid: about one backend per 32 MiB of the memory limit on top of 10, at most 60.
+    let mib = target[0]["spec"]["resources"]["memory_bytes"].as_i64().unwrap().max(256 << 20) >> 20;
+    assert_eq!(target[0]["spec"]["settings"]["max_connections"], (10 + mib / 32).min(60));
     assert_eq!(target[0]["spec"]["sleep_after_s"], Value::Null);
     c.converge(&paid).await;
     c.pass().await;
