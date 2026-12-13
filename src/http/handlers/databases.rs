@@ -13,8 +13,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::db::model::{
-    AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MoveDatabaseRequest, PutAccessRequest,
-    QueryRequest, RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest,
+    AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MaintenanceRequest, MoveDatabaseRequest,
+    PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest,
 };
 use crate::db::{control, tunnel};
 use crate::error::{AppError, AppResult};
@@ -396,6 +396,24 @@ pub async fn admin_update(
     ApiJson(req): ApiJson<AdminUpdateDatabaseRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::admin_update(&state, &operator.caller, path_id(&database_id)?, req).await?))
+}
+
+/// Planned work in the database's window (#35).
+pub async fn admin_maintenance(
+    State(state): State<AppState>,
+    operator: OperatorAuth,
+    Path(database_id): Path<String>,
+    ApiJson(req): ApiJson<MaintenanceRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_maintenance(&state, &operator.caller, path_id(&database_id)?, req).await?))
+}
+
+pub async fn admin_cancel_maintenance(
+    State(state): State<AppState>,
+    operator: OperatorAuth,
+    Path(database_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_cancel_maintenance(&state, &operator.caller, path_id(&database_id)?).await?))
 }
 
 pub async fn admin_move(

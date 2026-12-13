@@ -278,6 +278,19 @@ impl Cluster {
         db
     }
 
+    /// Planned work (#35) due now instead of at its window.
+    async fn maintenance_due(&self, id: Uuid) {
+        sqlx::query(
+            "UPDATE databases SET maintenance = jsonb_set(maintenance, '{starts_at}', \
+               to_jsonb(to_char(now() AT TIME ZONE 'UTC' - interval '1 minute', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))) \
+             WHERE id = $1 AND maintenance IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&self.app.db)
+        .await
+        .unwrap();
+    }
+
     async fn get_db(&self, id: Uuid) -> Value {
         let r = self.app.get(&format!("/v1/databases/{id}"), &self.owner.auth).await;
         r.assert(StatusCode::OK, "");
@@ -1376,6 +1389,12 @@ async fn move_drain_node_down_force_and_tier_change() {
     // Drain node 2 → db1 back to node 1 (one at a time; only one there).
     // Draining node 1 later moves db2 → node 2.
     app.post_empty(&format!("/v1/admin/nodes/{node1}/drain"), auth).await.ok();
+    c.pass().await; // a drain's move is planned work: scheduled first (#35)
+    let planned = c.get_db(id2).await;
+    assert_eq!(planned["status"], "ready", "{planned}");
+    assert_eq!(planned["maintenance"]["kind"], "move");
+    assert_eq!(planned["maintenance"]["reason"], "drain");
+    c.maintenance_due(id2).await;
     c.pass().await; // starts the move and asks for a clean stop at once
     let draining = c.admin_db(id2).await;
     assert_eq!(draining["status"], "moving", "{draining}");
@@ -3273,6 +3292,129 @@ async fn unused_free_databases_are_warned_archived_and_unarchived() {
     // The activity clock starts over: not warned at once.
     reap::run(&app.state).await.unwrap();
     assert!(c.get_db(id).await["reap_at"].is_null());
+    c.drop_platform(&[db_ref.as_str()]).await;
+    c.drop_test_databases().await;
+}
+
+/// YouTube #35: planned work waits for the database's window, with notice;
+/// urgent work starts at once.
+#[tokio::test]
+async fn planned_maintenance_waits_for_the_window_with_notice() {
+    use oxarium_backend::db::window;
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "upkeep").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    assert!(db["maintenance_window"].is_null() && db["maintenance"].is_null(), "{db}");
+
+    // The window: validated, then shown.
+    for bad in [json!({ "hour": 3 }), json!({ "weekday": "monday", "hour": 3 }), json!({ "weekday": null, "hour": 24 })]
+    {
+        let r = app.patch(&format!("/v1/databases/{id}"), auth, json!({ "maintenance_window": bad })).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    let hour = (OffsetDateTime::now_utc().hour() + 3) % 24;
+    let r = app
+        .patch(&format!("/v1/databases/{id}"), auth, json!({ "maintenance_window": { "weekday": null, "hour": hour } }))
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["maintenance_window"], json!({ "weekday": null, "hour": hour }));
+
+    // An operator's restart waits for the window.
+    let path = format!("/v1/admin/databases/{id}/maintenance");
+    app.post(&path, auth, json!({ "kind": "reboot" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.post(&path, auth, json!({ "kind": "restart" })).await;
+    r.assert(StatusCode::OK, "");
+    let planned = &r.body["maintenance"];
+    assert_eq!(planned["kind"], "restart");
+    assert_eq!(planned["started"], false);
+    let starts = OffsetDateTime::parse(planned["starts_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    assert_eq!((starts.hour(), starts.minute()), (hour, 0), "{planned}");
+    app.post(&path, auth, json!({ "kind": "restart" })).await.assert(StatusCode::CONFLICT, "database_busy");
+    window::run(&app.state).await.unwrap();
+    assert!(c.audit_actions("database.maintenance_imminent").await.is_empty(), "no notice hours ahead");
+    assert_eq!(c.get_db(id).await["maintenance"]["started"], false);
+
+    // Due: the notice, then a clean stop and a start.
+    c.maintenance_due(id).await;
+    window::run(&app.state).await.unwrap();
+    let imminent = c.audit_actions("database.maintenance_imminent").await;
+    assert_eq!(imminent.len(), 1);
+    assert_eq!(imminent[0]["metadata"]["kind"], "restart");
+    let started = c.get_db(id).await;
+    assert_eq!(started["maintenance"]["started"], true, "{started}");
+    assert_eq!(started["status"], "ready");
+    app.post_empty(&format!("/v1/databases/{id}/backups"), auth).await.assert(StatusCode::CONFLICT, "");
+    c.pass().await;
+    let inst = postgres_instances(&c.db_node.desired(0, 0).await.body)
+        .into_iter()
+        .find(|i| i["spec"]["ref"] == db_ref.as_str())
+        .unwrap();
+    assert_eq!(inst["desired_state"], "stopped");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let inst = postgres_instances(&c.db_node.desired(0, 0).await.body)
+        .into_iter()
+        .find(|i| i["spec"]["ref"] == db_ref.as_str())
+        .unwrap();
+    assert_eq!(inst["desired_state"], "running");
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let after = c.get_db(id).await;
+    assert!(after["maintenance"].is_null(), "{after}");
+    let done = c.audit_actions("database.maintenance_done").await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["metadata"]["result"], "succeeded");
+
+    // Without a window: the notice at once, the work 10 minutes later; an
+    // operator may cancel it before.
+    app.patch(&format!("/v1/databases/{id}"), auth, json!({ "maintenance_window": null }))
+        .await
+        .assert(StatusCode::OK, "");
+    let r = app.post(&path, auth, json!({ "kind": "restart" })).await;
+    r.assert(StatusCode::OK, "");
+    let starts = OffsetDateTime::parse(r.body["maintenance"]["starts_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    let ahead = (starts - OffsetDateTime::now_utc()).whole_minutes();
+    assert!((9..=10).contains(&ahead), "{ahead}");
+    assert_eq!(c.audit_actions("database.maintenance_imminent").await.len(), 2);
+    app.delete(&path, auth).await.assert(StatusCode::OK, "");
+    app.delete(&path, auth).await.assert(StatusCode::CONFLICT, "database_busy");
+    assert_eq!(c.audit_actions("database.maintenance_canceled").await.len(), 1);
+
+    // Urgent: at once, with a reason; an image update recreates the container.
+    sqlx::query("UPDATE databases SET image = 'registry.example/postgres:old' WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.post(&path, auth, json!({ "kind": "image_update", "urgent": true }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.post(&path, auth, json!({ "kind": "image_update", "urgent": true, "reason": "CVE fix" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["maintenance"]["started"], true, "{}", r.body);
+    assert_eq!(c.audit_actions("database.maintenance_urgent").await[0]["metadata"]["reason"], "CVE fix");
+    c.pass().await;
+    let inst = postgres_instances(&c.db_node.desired(0, 0).await.body)
+        .into_iter()
+        .find(|i| i["spec"]["ref"] == db_ref.as_str())
+        .unwrap();
+    assert_eq!(inst["spec"]["image"], POSTGRES_IMAGE);
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert!(c.get_db(id).await["maintenance"].is_null());
+    let done = c.audit_actions("database.maintenance_done").await;
+    assert_eq!((done.len(), &done[0]["metadata"]["kind"]), (2, &json!("image_update")));
+    app.post(&path, auth, json!({ "kind": "image_update" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     c.drop_platform(&[db_ref.as_str()]).await;
     c.drop_test_databases().await;
 }

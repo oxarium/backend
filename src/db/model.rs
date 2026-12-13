@@ -73,6 +73,10 @@ pub struct Database {
     pub reap_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub archived_at: Option<OffsetDateTime>,
+    /// UTC hour (and weekday) for planned work (#35).
+    pub maintenance_window: Option<super::window::Window>,
+    /// Planned work not finished (#35).
+    pub maintenance: Option<Value>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -215,6 +219,8 @@ pub fn present(row: &DatabaseRow) -> Database {
         restart_at: pg.restart_at.filter(|_| crash_loop),
         reap_at: row.reap_at,
         archived_at: row.archived_at,
+        maintenance_window: super::window::window_of(row),
+        maintenance: super::window::shown(row),
         created_at: row.created_at,
     }
 }
@@ -317,6 +323,24 @@ pub struct WorkspaceDatabaseAccess {
 #[derive(Debug, Default, Deserialize)]
 pub struct UpdateDatabaseRequest {
     pub statement_timeout_ms: Option<i64>,
+    /// `Some(None)`: cleared (#35).
+    #[serde(default, deserialize_with = "double_option_value")]
+    pub maintenance_window: Option<Option<Value>>,
+}
+
+/// An operator's planned work (#35).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub urgent: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn double_option_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Value>>, D::Error> {
+    Option::<Value>::deserialize(d).map(|v| Some(v.filter(|v| !v.is_null())))
 }
 
 #[derive(Debug, Default, Deserialize)]

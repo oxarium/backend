@@ -259,6 +259,10 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
+        .route(
+            "/v1/admin/databases/{database_id}/maintenance",
+            post(databases::admin_maintenance).delete(databases::admin_cancel_maintenance),
+        )
         // compute and deploy (iteration 4, slice 1)
         .route("/v1/projects/{project_id}/summary", get(compute::project_summary))
         .route("/v1/projects/{project_id}/services", get(compute::list_services).post(compute::create_service))

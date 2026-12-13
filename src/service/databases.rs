@@ -20,13 +20,13 @@ use crate::db::controller::{self, Effects};
 use crate::db::model::{
     AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, AppliedMigration, BackupList,
     CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
-    MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest, RestoreNewRequest,
-    RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, present, present_admin,
-    restore_window,
+    MaintenanceRequest, MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest,
+    RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess,
+    present, present_admin, restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
-use crate::db::spec;
 use crate::db::user_migrations::{self, MigrationPlan};
+use crate::db::{spec, window};
 use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
 use crate::error::{AppError, AppResult, ErrorCode, check_violation, unique_violation};
 use crate::models::Approval;
@@ -555,27 +555,60 @@ pub async fn update(
 ) -> AppResult<Database> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
-    let Some(ms) = req.statement_timeout_ms else { return Ok(present(&row)) };
-    if !(1000..=600_000).contains(&ms) {
-        return Err(AppError::field("statement_timeout_ms", "out_of_range"));
+    if req.statement_timeout_ms.is_none() && req.maintenance_window.is_none() {
+        return Ok(present(&row));
     }
-    let ms = i32::try_from(ms).unwrap_or(30_000);
+    let ms = match req.statement_timeout_ms {
+        Some(ms) if !(1000..=600_000).contains(&ms) => {
+            return Err(AppError::field("statement_timeout_ms", "out_of_range"));
+        }
+        Some(ms) => Some(i32::try_from(ms).unwrap_or(30_000)),
+        None => None,
+    };
+    // A window (#35): `{"weekday": "mon".."sun" | null, "hour": 0..23}`.
+    let window = match req.maintenance_window {
+        Some(Some(v)) => {
+            let w = window::Window::parse(&v).ok_or_else(|| AppError::field("maintenance_window", "invalid"))?;
+            Some(Some(serde_json::to_value(w).map_err(AppError::internal)?))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
     if row.status == "deleting" {
         return Err(AppError::not_found());
     }
-    repo::databases::set_statement_timeout(&mut *tx, row.id, ms).await?;
-    let bumped = controller::respec(&mut tx, state, row.id).await?;
-    audit_db(
-        &mut tx,
-        &audit,
-        &row,
-        "database.updated",
-        json!({ "statement_timeout_ms": { "from": row.statement_timeout_ms, "to": ms } }),
-    )
-    .await?;
+    let mut bumped = Vec::new();
+    if let Some(ms) = ms {
+        repo::databases::set_statement_timeout(&mut *tx, row.id, ms).await?;
+        bumped = controller::respec(&mut tx, state, row.id).await?;
+        audit_db(
+            &mut tx,
+            &audit,
+            &row,
+            "database.updated",
+            json!({ "statement_timeout_ms": { "from": row.statement_timeout_ms, "to": ms } }),
+        )
+        .await?;
+    }
+    if let Some(w) = window
+        && w != row.maintenance_window
+    {
+        repo::databases::set_maintenance_window(&mut *tx, row.id, w.as_ref()).await?;
+        audit_db(
+            &mut tx,
+            &audit,
+            &row,
+            "database.updated",
+            json!({ "maintenance_window": { "from": row.maintenance_window, "to": w } }),
+        )
+        .await?;
+        // Work not started moves to the new window.
+        let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+        window::rescheduled(&mut tx, &row).await?;
+    }
     Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
     reload(state, row.id).await
 }
@@ -1942,6 +1975,70 @@ pub async fn admin_update(
     admin_get(state, row.id).await
 }
 
+/// Schedules an operator's image update or restart in the database's window
+/// (#35); urgent work starts at once.
+pub async fn admin_maintenance(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: MaintenanceRequest,
+) -> AppResult<AdminDatabase> {
+    let kind = match req.kind.as_str() {
+        "image_update" => window::Kind::ImageUpdate,
+        "restart" => window::Kind::Restart,
+        _ => return Err(AppError::field("kind", "invalid")),
+    };
+    let reason = req.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > 200) {
+        return Err(AppError::field("reason", "too_long"));
+    }
+    if req.urgent && reason.is_none() {
+        return Err(AppError::field("reason", "required"));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, database_id).await?.ok_or_else(AppError::not_found)?;
+    if row.status != "ready" || row.instance_id.is_none() {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "Only a ready database takes planned work."));
+    }
+    if row.maintenance.is_some() {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "Maintenance is already scheduled."));
+    }
+    if kind == window::Kind::ImageUpdate && state.config.databases.postgres_image.as_deref() == Some(row.image.as_str())
+    {
+        return Err(AppError::field("kind", "image_current"));
+    }
+    let mut p = window::schedule(&mut tx, &row, kind, reason.unwrap_or("operator"), req.urgent, &audit).await?;
+    let mut effects = Effects::default();
+    if req.urgent && row.op.is_none() {
+        let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+        effects = window::start(&mut tx, state, &row, &mut p).await?;
+    }
+    effects.commit(state, tx).await?;
+    admin_get(state, database_id).await
+}
+
+/// Cancels planned work that has not started (#35).
+pub async fn admin_cancel_maintenance(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+) -> AppResult<AdminDatabase> {
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, database_id).await?.ok_or_else(AppError::not_found)?;
+    let Some(p) = window::planned(&row) else {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "No maintenance is scheduled."));
+    };
+    if p.started {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "The maintenance has started."));
+    }
+    repo::databases::set_maintenance(&mut *tx, row.id, None).await?;
+    audit_db(&mut tx, &audit, &row, "database.maintenance_canceled", json!({ "kind": p.kind.as_str() })).await?;
+    tx.commit().await?;
+    admin_get(state, database_id).await
+}
+
 pub async fn admin_move(
     state: &AppState,
     caller: &Caller,
@@ -1981,6 +2078,10 @@ pub async fn admin_move(
     }
     let params = json!({ "reason": "operator", "node_id": req.node_id, "force": req.force, "phase": "stopping" });
     repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
+    // An operator's move replaces a drain's planned one (#35).
+    if window::planned(&row).is_some_and(|p| p.kind == window::Kind::Move && !p.started) {
+        repo::databases::set_maintenance(&mut *tx, row.id, None).await?;
+    }
     audit_db(&mut tx, &audit, &row, "database.move_started", json!({ "node_id": req.node_id, "force": req.force }))
         .await?;
     repo::fleet::notify_scheduler(&mut tx).await?;
