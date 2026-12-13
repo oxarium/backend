@@ -1512,3 +1512,80 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
     assert!(meta.contains("\"actor\": \"user\"") && !meta.contains("@"), "{meta}");
     site.stack.teardown().await;
 }
+
+#[tokio::test]
+async fn new_browsers_and_password_changes_are_mailed() {
+    let site = Site::open().await;
+    let ws = site.stack.owner.workspace_id;
+    let notices = |to: &str, subject: &str| {
+        site.stack.app.state.mailer.captured().into_iter().filter(|m| m.to == to && m.subject.contains(subject)).count()
+    };
+    let (mut b, _) = site.signed_up("198.51.100.70:5000", "eko@example.test").await;
+    assert!(b.cookies.contains_key("__Host-oxa_dev"), "the device cookie is set");
+
+    // Off by default: a new browser is recorded, nobody is mailed.
+    site.password_session("198.51.100.71:5000", "eko@example.test", PASSWORD).await;
+    assert_eq!(notices("eko@example.test", "New sign-in"), 0);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.devices").await, 2);
+
+    let r = site
+        .stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({ "enabled": true, "slug": "biome", "methods": { "email_code": true, "password": true }, "notify_new_device": true }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["notify_new_device"], true);
+
+    // The first sign-in of a user never mails; a new browser does, once.
+    let (_, _) = site.signed_up("198.51.100.72:5000", "nina@example.test").await;
+    assert_eq!(notices("nina@example.test", "New sign-in"), 0);
+    let mut other = site.password_session("198.51.100.73:5000", "eko@example.test", PASSWORD).await;
+    assert_eq!(notices("eko@example.test", "New sign-in"), 1);
+    let mail =
+        site.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.subject.contains("New sign-in")).unwrap();
+    assert!(
+        mail.text.contains("198.51.100.0/24") && mail.text.contains("https://biome.auth.example.test/account"),
+        "{}",
+        mail.text
+    );
+    assert!(!mail.text.contains("198.51.100.73"), "the address is shortened");
+    // The same browser again: known.
+    let device = other.cookies["__Host-oxa_dev"].clone();
+    let mut again = Browser::new("198.51.100.74:5000");
+    again.cookies.insert("__Host-oxa_dev".into(), device);
+    let page = site.start(&mut again).await;
+    let r = site
+        .post_form(
+            Some(&mut again),
+            "/signin/password",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &page.field("flow")),
+                ("email", "eko@example.test"),
+                ("password", PASSWORD),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(notices("eko@example.test", "New sign-in"), 1);
+    other.cookies.clear();
+
+    // Changing the password on the account page mails the user.
+    let page = site.get(&mut b, "/account").await;
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/account/password",
+            &[("csrf", &page.field("csrf")), ("password", "a different long pass")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(notices("eko@example.test", "password"), 1);
+    site.stack.teardown().await;
+}

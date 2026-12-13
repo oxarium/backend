@@ -28,6 +28,7 @@ pub mod flow;
 pub mod keys;
 pub mod limits;
 pub mod mail;
+pub mod notices;
 pub mod pages;
 pub mod relay;
 pub mod runtime;

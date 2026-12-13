@@ -30,6 +30,11 @@ use crate::state::AppState;
 
 pub const PRE_COOKIE: &str = "__Host-oxa_pre";
 pub const SSO_COOKIE: &str = "__Host-oxa_sso";
+/// The browser's device cookie (auth.md "Email": "new device"); opaque,
+/// stored hashed per user.
+pub const DEVICE_COOKIE: &str = "__Host-oxa_dev";
+/// Browsers cap a cookie's life at 400 days.
+pub const DEVICE_MAX_AGE: i64 = 400 * 86_400;
 /// A flow older than this starts over at the app.
 pub const FLOW_TTL_S: i64 = 3600;
 /// Between a verified code and the new password.
@@ -222,6 +227,10 @@ pub fn pre_cookie(value: &str) -> Option<HeaderValue> {
 
 pub fn sso_cookie(value: &str) -> Option<HeaderValue> {
     cookie(SSO_COOKIE, value, SSO_MAX_AGE)
+}
+
+pub fn device_cookie(value: &str) -> Option<HeaderValue> {
+    cookie(DEVICE_COOKIE, value, DEVICE_MAX_AGE)
 }
 
 pub fn clear_sso_cookie() -> Option<HeaderValue> {

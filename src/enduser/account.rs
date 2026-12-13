@@ -837,7 +837,10 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         ])
         .await;
     match result {
-        Ok(_) => back("password"),
+        Ok(_) => {
+            crate::enduser::notices::password_changed(&state, &ctx.tenant, me.lang, &email);
+            back("password")
+        }
         Err(err) => failure_page(&ctx, me.lang, err.into()),
     }
 }

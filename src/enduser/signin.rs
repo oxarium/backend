@@ -308,8 +308,17 @@ async fn post(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Post, Response
     Ok(Post { form, c, pre })
 }
 
-/// Opens an SSO session for `user_id` in this browser and continues the flow.
-async fn signed_in(state: &AppState, ctx: &Ctx, conn: &mut Conn, c: &Context, user_id: Uuid, amr: &str) -> Response {
+/// Opens an SSO session for `user` in this browser and continues the flow;
+/// a browser new to the user may get the new-device notice.
+async fn signed_in(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    c: &Context,
+    user: &store::User,
+    amr: &str,
+) -> Response {
+    let user_id = user.id;
     let opened = async {
         let token = flow::new_token()?;
         let replaced = ctx.sso_token().map(|t| token_hash(&t));
@@ -330,7 +339,8 @@ async fn signed_in(state: &AppState, ctx: &Ctx, conn: &mut Conn, c: &Context, us
     };
     match opened.await {
         Ok(token) => {
-            let cookies = [flow::sso_cookie(&token)];
+            let device = crate::enduser::notices::device_seen(state, ctx, conn, user_id, &user.email, c.lang).await;
+            let cookies = [flow::sso_cookie(&token), device];
             continue_flow(state, ctx, conn, c.flow.as_ref(), &token, &cookies).await
         }
         Err(err) => failure_page(ctx, c.lang, err),
@@ -393,7 +403,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     {
         tracing::warn!(error = %err, "password rehash failed");
     }
-    signed_in(&state, &ctx, &mut conn, &c, user.id, "pwd").await
+    signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
 }
 
 /// The code page after a code request (the same whether or not a code
@@ -555,7 +565,7 @@ async fn code_verified(state: &AppState, ctx: &Ctx, pre: &str, row: store::CodeR
                 Err(err) => return failure_page(ctx, c.lang, err),
             };
             match store::user_by_verified_email(&mut conn, &row.email, c.signup_open(ctx), "email").await {
-                Ok(Some(user)) if user.active() => signed_in(state, ctx, &mut conn, &c, user.id, amr).await,
+                Ok(Some(user)) if user.active() => signed_in(state, ctx, &mut conn, &c, &user, amr).await,
                 Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
                 Err(err) => failure_page(ctx, c.lang, err.into()),
             }
@@ -740,7 +750,10 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     if let Err(err) = store::set_password(&mut conn, user.id, &hash, &ticket.email).await {
         return failure_page(&ctx, c.lang, err.into());
     }
-    signed_in(&state, &ctx, &mut conn, &c, user.id, "pwd").await
+    if ticket.intent == "reset" {
+        crate::enduser::notices::password_changed(&state, &ctx.tenant, c.lang, &user.email);
+    }
+    signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
 }
 
 #[cfg(test)]
