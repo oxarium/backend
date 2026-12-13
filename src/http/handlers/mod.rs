@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod approvals;
 pub mod auth;
+pub mod billing;
 pub mod compute;
 pub mod databases;
 pub mod enduser;

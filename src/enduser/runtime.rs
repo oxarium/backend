@@ -31,6 +31,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/.well-known/jwks.json", get(jwks))
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
+        // Billing's server API, provider notifications and pay pages.
+        .merge(crate::billing::runtime::routes())
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(from_fn_with_state(state.clone(), resolve_tenant))
         .layer(CatchPanicLayer::custom(|_| AppError::internal("handler panicked").into_response()))
