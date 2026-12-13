@@ -963,12 +963,91 @@ mail, limits) are not built yet**; they need the runtime to reach a Workspace DB
   twice without error. Deviation: `auth.users.email` is lower-case `text` with a unique
   index, not `citext` (the extension belongs to the tenant).
 
+### Webhooks (`src/webhooks/`, reused by billing)
+
+auth.md "Webhooks" and the `webhooks` tag of `openapi.yaml`. The module knows nothing about
+users: a caller hands over an event type, a `data` JSON and the environment.
+
+**Interface for other modules (billing in iteration 6):**
+
+```rust
+use oxarium_backend::webhooks::{self, NewEvent};
+
+// Inside the transaction that makes the change (control-plane database):
+let queued: Option<Uuid> = webhooks::enqueue(&mut tx, &NewEvent {
+    id: None,                         // Some(stable id) when the same event may be handed over twice
+    event_type: "payment.succeeded",  // `<area>.<what>`, lower case, ≤ 64 bytes
+    environment_id,                   // whose endpoints receive it
+    subject: Some("INV-2026-0042"),   // shown in delivery lists (≤ 320 chars), never sent
+    data: &json!({ … }),              // the body's `data`
+}).await?;
+tx.commit().await?;                   // NOTIFY wakes the worker of every replica
+```
+
+- `enqueue` runs two indexed statements and never touches the network: the event row and one
+  delivery per enabled endpoint of the environment subscribed to the type or `*` (nothing is
+  stored when none is). It returns the event id (`X-Event-Id` = `evt_<32 hex>`).
+- **From a Workspace DB:** write a row into an outbox table in the same transaction as the
+  change (`id uuid, type text, project_id uuid, payload jsonb, created_at timestamptz`;
+  `payload = { "data": …, "subject"?: …, "environment_id"?: … }`, without an environment the
+  event goes to every environment of the project), then call
+  `webhooks::outbox::relay(&state, &mut workspace_db_conn, OutboxTable::…)`: up to 200 rows
+  are enqueued in one control-plane transaction and deleted afterwards. The event id is
+  derived from the outbox row and the environment, so a relay repeated after a crash
+  between the two commits stores nothing twice. Billing adds its table to `OutboxTable`.
+- Endpoint subscriptions accept the names in `service::webhooks::EVENTS`; billing adds its
+  own there.
+- The body is `{ id, type, created_at, workspace_id, project_id, environment, data }`
+  (`environment` = the environment's kind, `production`/`preview`), at most 64 KiB, stored
+  once and sent byte for byte on every attempt.
+
+**Delivery.** One worker per replica (`webhooks::spawn_worker`), woken by the `NOTIFY` of
+`enqueue` and by finished attempts, otherwise asleep until the next due retry (≤ 30 s). It
+claims due deliveries with `FOR UPDATE SKIP LOCKED` and a 60 s lease (a crashed or stopped
+replica's attempt is retried by anyone after the lease), at most 32 attempts in flight per
+replica. Headers: `X-Event-Id`, `X-Timestamp` (Unix seconds of this attempt),
+`X-Signature` (base64 Ed25519 over `<X-Timestamp>.<raw body>`), `X-Signature-Key`.
+`2xx` within 10 s is success; otherwise retries after 10 s, 1 min, 5 min, 30 min, 2 h, 6 h,
+12 h, 24 h, then `failed`. An endpoint with nothing but failures for 3 days is disabled
+(`disabled_reason: failing`, audit `webhook.disabled`, its queued deliveries `failed`);
+turning it on again clears that. Events and deliveries are purged after 30 days.
+
+**URLs.** `https` only, checked at create/update and on every attempt: every address the
+name resolves to must be public (no private, loopback, link-local, CGNAT, …;
+`422 validation_failed` `url`/`private_address`), the connection goes to the address that
+was checked, redirects are not followed (a `3xx` is a failure). `http://<service>.internal`
+is sent to an HTTP router's `internal` listener (overlay address, port 80).
+`OUTBOUND_ALLOW_HOSTS` exempts hosts (tests, an operator's own network).
+
+**Keys.** One Ed25519 key per project (`ring`), PKCS#8 sealed with `ENCRYPTION_KEY`
+(AAD = project + key id), `key_id` = `whk_` + 16 hex of SHA-256(public key); created with
+the project's first endpoint. Rotation lists the previous key for 24 h (maintenance deletes
+it an hour later). The sign-in host serves
+`GET /.well-known/oxarium-webhook-keys/<client_id>` = `{ keys: [{ key_id, public_key,
+created_at }] }` (`Cache-Control: public, max-age=600`).
+
+**API.** `GET/POST /v1/environments/{id}/webhooks` (≤ 5 per environment,
+`409 webhook_limit_reached`; the list carries `limits.webhooks_per_environment` and the
+project's `signing_keys`), `PATCH/DELETE /v1/webhooks/{id}`, `POST /v1/webhooks/{id}/test`
+(sent at once, not retried, answers the attempt), `GET /v1/webhooks/{id}/deliveries`
+(`status`, `event`, cursor; 30 days), `POST /v1/webhook-deliveries/{id}/redeliver` (`202`, same
+`X-Event-Id`; `409 conflict` while the endpoint is disabled),
+`POST /v1/projects/{id}/webhook-signing-key/rotate`. Permissions (auth.md): reading
+endpoints and deliveries developer+ / `auth:read`; endpoints of production admin+ (humans
+only), of previews developer+ / `auth:write`; redeliver and test developer+ / `auth:write`;
+key rotation admin+ (humans only). Audit `webhook.created|updated|deleted|redelivered|
+signing_key_rotated|disabled` (URLs without their query).
+
 ### What other repos must change for Unified Auth
 
-- **DB router** (`router`): accept `{"mode":"trusted","ref":…,"role":"platform"}` on the
-  `control` listener, logging in upstream with the `platform` entry of `roles` in the routes
-  snapshot (it is there now, with `client_key`/`server_key`); never accept `platform` on the
-  `pg` listener or in `relay` mode (it has no entry in `logins`).
+- **DB router** (`router`): done on its `iteration-5` branch, but its `Cargo.toml` still says
+  `0.3.0`, the same as iteration 4. **It must report `router_version` `0.4.0` or later**: the
+  control plane sends `roles.platform` only once every DB router (each instance of the
+  `db-router` workload on a node that is not removed) has reported such a version
+  (`fleet_state.routes_platform`, re-evaluated after each report and changed together with
+  the routes generation). A router that has not reported yet, or reports an older version
+  (a new instance, a rollback), gets the same generation without the entry. Until the
+  version is bumped the auth runtime cannot reach a Workspace DB, by design.
 - **Node agent** (`node`): role convergence must leave the role `platform` alone (it is not
   in the instance spec's `roles`; the system migration creates it and sets its verifier);
   `pg_hba` should admit `platform` only from the routers' addresses. Workspace DB instances
@@ -985,7 +1064,7 @@ mail, limits) are not built yet**; they need the runtime to reach a Workspace DB
 
 Discovery, `/authorize`, `/token`, `/userinfo`, `/revoke`, `/logout`, sessions, consent,
 hosted pages, the mailer, sign-in limits (the runtime needs the router change above); the
-users/attributes API, webhooks, the server API, Google sign-in, custom sign-in domains,
+users/attributes API, the server API, Google sign-in, custom sign-in domains,
 user counters (`users` are zero until the runtime counts them).
 
 ## Tests
