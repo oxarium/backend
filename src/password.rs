@@ -1,5 +1,9 @@
 //! Argon2id password hashing (OWASP parameters m=19456 KiB, t=2, p=1).
 //!
+//! Stored bcrypt hashes (`$2a$`, `$2b$`, `$2y$`, imported from Supabase,
+//! migration.md) are verified too and always flagged for rehash, so the
+//! first successful sign-in replaces them with Argon2id.
+//!
 //! Each hash needs ~19 MiB, so hashing runs on the blocking pool behind a
 //! small semaphore: concurrent logins queue instead of exhausting memory.
 
@@ -41,7 +45,29 @@ fn hash_blocking(params: Params, password: &[u8], salt: &[u8; 16]) -> AppResult<
         .map_err(|e| AppError::internal(format_args!("argon2 hash: {e}")))
 }
 
+/// Bcrypt costs accepted from imports: 2^4–2^14 rounds. A higher cost
+/// would let one stored hash pin a hashing thread for minutes.
+pub const BCRYPT_COSTS: std::ops::RangeInclusive<u32> = 4..=14;
+
+/// Whether `hash` is a bcrypt hash this service verifies (format and cost).
+pub fn is_bcrypt(hash: &str) -> bool {
+    let bytes = hash.as_bytes();
+    bytes.len() == 60
+        && matches!(&bytes[..4], b"$2a$" | b"$2b$" | b"$2y$")
+        && bytes[6] == b'$'
+        && std::str::from_utf8(&bytes[4..6]).ok().and_then(|c| c.parse::<u32>().ok()).is_some_and(|c| BCRYPT_COSTS.contains(&c))
+        && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'/')
+}
+
 fn verify_blocking(params: Params, password: &[u8], stored: &str) -> AppResult<Verification> {
+    if stored.starts_with("$2") {
+        if !is_bcrypt(stored) {
+            return Err(AppError::internal("stored bcrypt hash out of range"));
+        }
+        // Constant-time comparison inside `bcrypt::verify` (subtle).
+        let valid = bcrypt::verify(password, stored).unwrap_or(false);
+        return Ok(Verification { valid, needs_rehash: valid });
+    }
     let parsed = PasswordHash::new(stored).map_err(|e| AppError::internal(format_args!("stored hash: {e}")))?;
     let valid = hasher(params.clone()).verify_password(password, &parsed).is_ok();
     let needs_rehash = valid && !matches_params(&parsed, &params);
@@ -122,6 +148,28 @@ mod tests {
         assert_eq!(bad.map(|v| v.valid), Some(false));
         let missing = service.verify("x".into(), None).await.ok();
         assert_eq!(missing.map(|v| v.valid), Some(false));
+    }
+
+    #[tokio::test]
+    async fn bcrypt_hashes_verify_and_need_a_rehash() {
+        let Ok(service) = PasswordService::with_params(1, 64, 1, 1).await else { panic!("init") };
+        // `$2a$` as Supabase (GoTrue) writes them, and the `$2b$`/`$2y$` spellings.
+        let Ok(hash) = bcrypt::hash("old supabase password", 4) else { panic!("bcrypt") };
+        assert!(hash.starts_with("$2b$04$"), "{hash}");
+        for prefix in ["$2a$", "$2b$", "$2y$"] {
+            let stored = format!("{prefix}{}", &hash[4..]);
+            assert!(is_bcrypt(&stored));
+            let ok = service.verify("old supabase password".into(), Some(stored.clone())).await.ok();
+            assert_eq!(ok, Some(Verification { valid: true, needs_rehash: true }), "{prefix}");
+            let bad = service.verify("wrong".into(), Some(stored)).await.ok();
+            assert_eq!(bad, Some(Verification { valid: false, needs_rehash: false }));
+        }
+        // Costs outside 4–14 and malformed hashes are refused before hashing.
+        let slow = format!("$2a$15${}", &hash[7..]);
+        assert!(!is_bcrypt(&slow));
+        assert!(service.verify("x".into(), Some(slow)).await.is_err());
+        assert!(!is_bcrypt("$2a$10$short"));
+        assert!(!is_bcrypt(&format!("$2x${}", &hash[4..])));
     }
 
     #[tokio::test]
