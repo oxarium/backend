@@ -107,6 +107,43 @@ async fn is_template(conn: &mut PgConnection, name: &str) -> bool {
 /// threads and test binaries share it; an advisory lock lets one build it.
 /// It is built under another name and renamed when complete, so a crashed
 /// build is never copied. Older templates are dropped.
+/// When this test process made its first test database (ms since the epoch).
+static PROCESS_START_MS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+});
+static SWEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Once per test process: drops the test databases of earlier processes
+/// (their names carry a v7 UUID, so their creation time). Test binaries run
+/// one after another and few drop their databases, so without this a full
+/// suite fills the test Postgres' 2 GB tmpfs (~16 MB each) and every test
+/// after that point fails to create or connect (order claude4-06). A plain
+/// DROP leaves a database that still has sessions alone.
+async fn sweep_earlier_databases(conn: &mut PgConnection) {
+    let start = *PROCESS_START_MS;
+    if SWEPT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT datname::text FROM pg_database WHERE datname LIKE 'oxarium\\_test\\_%' \
+           AND datname NOT LIKE 'oxarium\\_test\\_template\\_%' AND NOT datistemplate",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap_or_default();
+    for name in names {
+        let Some(id) = name.strip_prefix("oxarium_test_").and_then(|s| Uuid::try_parse(s).ok()) else { continue };
+        let Some(ts) = id.get_timestamp().map(|t| t.to_unix()) else { continue };
+        let created_ms = ts.0.saturating_mul(1000) + u64::from(ts.1 / 1_000_000);
+        if created_ms + 1000 < start {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name}")))
+                .execute(&mut *conn)
+                .await
+                .ok();
+        }
+    }
+}
+
 async fn ensure_template(conn: &mut PgConnection, admin: &str) -> String {
     let name = template_name();
     if is_template(conn, &name).await {
@@ -184,6 +221,7 @@ impl TestApp {
         .execute(&mut conn)
         .await
         .expect("create runtime role");
+        sweep_earlier_databases(&mut conn).await;
         // A file copy of the migrated template: no migrations per test.
         let template = ensure_template(&mut conn, &admin).await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} TEMPLATE {template} STRATEGY FILE_COPY")))
