@@ -3659,3 +3659,187 @@ async fn a_lost_node_is_restored_elsewhere_one_at_a_time() {
     assert!(c.audit_actions("database.moved").await.iter().any(|e| e["metadata"]["reason"] == "node_lost"));
     c.drop_test_databases().await;
 }
+
+/// Iteration 8: paid databases' latest backup is restored into a throwaway
+/// copy on another node, checked by the agent, recorded, and removed.
+#[tokio::test]
+async fn paid_backups_are_verified_by_a_throwaway_restore() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "verified").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    // Paid, on the paid pool.
+    let paid = c.node("db-paid", "paid-1").await;
+    app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&paid).await;
+    c.pass().await;
+    assert_eq!(c.admin_db(id).await["node_id"], paid.node_id.unwrap().to_string());
+    let spare = c.node("db-paid", "paid-2").await;
+    let copies = |desired: &Value| -> Vec<Value> {
+        postgres_instances(desired).into_iter().filter(|i| i["spec"]["init"]["mode"] == "verify").collect()
+    };
+
+    // Not due without a backup a day old.
+    c.pass().await;
+    assert!(copies(&spare.desired(0, 0).await.body).is_empty());
+    sqlx::query(
+        "INSERT INTO database_backups (database_id, name, started_at, finished_at, size_bytes) \
+         VALUES ($1, 'base_000000010000000000000002', now() - interval '2 days', now() - interval '2 days', 8192)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    c.pass().await;
+    let placed = copies(&spare.desired(0, 0).await.body);
+    assert_eq!(placed.len(), 1, "a scheduled copy on the other paid node");
+    let copy = &placed[0];
+    assert_eq!(copy["spec"]["init"]["target"], "latest");
+    assert_eq!(copy["spec"]["sleep_after_s"], Value::Null);
+    assert_eq!(copy["spec"]["ingress_from"], json!([]));
+    assert!(copies(&paid.desired(0, 0).await.body).is_empty());
+    let backups = format!("/v1/databases/{id}/backups");
+    assert_eq!(app.get(&backups, auth).await.body["verification"]["result"], "running");
+    let verify = format!("/v1/admin/databases/{id}/verify");
+    app.post(&verify, auth, json!({})).await.assert(StatusCode::CONFLICT, "database_busy");
+
+    // The agent reports its checks: passed; the copy goes.
+    let report_copy = |copy: Value, verification: Value| {
+        let spare = &spare;
+        let c = &c;
+        async move {
+            let mut report = c.instance_report(&copy, Some("running")).await;
+            report["postgres"]["verification"] = verification;
+            let generation = spare.desired(0, 0).await.body["generation"].as_i64().unwrap();
+            spare.report(generation, json!([report]), json!([])).await.assert(200, "");
+        }
+    };
+    let passed = json!({ "result": "passed", "at": "2026-12-13T10:00:00Z", "restore_ms": 1200, "check_ms": 30,
+                         "size_bytes": 8_000_000, "tables": 3, "checksum_failures": 0,
+                         "rows": [{ "table": "public.orders", "rows": 42 }], "error": null });
+    report_copy(copy.clone(), passed).await;
+    c.pass().await;
+    assert!(copies(&spare.desired(0, 0).await.body).is_empty(), "the copy is removed");
+    let v = app.get(&backups, auth).await.body["verification"].clone();
+    assert_eq!(v["result"], "passed", "{v}");
+    assert_eq!(v["rows"][0]["rows"], 42);
+    assert_eq!(v["restore_ms"], 1200);
+    assert!(v["finished_at"].is_string());
+    assert_eq!(c.audit_actions("database.backup_verified").await.len(), 1);
+
+    // An operator's verification that fails: audited (and a webhook event).
+    let r = app.post(&verify, auth, json!({})).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(r.body["result"], "running");
+    c.pass().await;
+    let copy = copies(&spare.desired(0, 0).await.body).pop().expect("placed again");
+    let failed = json!({ "result": "failed", "at": "2026-12-13T11:00:00Z", "restore_ms": 900, "check_ms": 5,
+                         "size_bytes": null, "tables": null, "checksum_failures": 2, "rows": [],
+                         "error": "2 data pages failed their checksum" });
+    report_copy(copy, failed).await;
+    c.pass().await;
+    let v = app.get(&backups, auth).await.body["verification"].clone();
+    assert_eq!((v["result"].as_str(), v["checksum_failures"].as_i64()), (Some("failed"), Some(2)), "{v}");
+    let events = c.audit_actions("database.backup_verification_failed").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["metadata"]["error"], "2 data pages failed their checksum");
+
+    // An agent without verification refuses the spec: skipped, no failure event.
+    app.post(&verify, auth, json!({})).await.assert(StatusCode::ACCEPTED, "");
+    c.pass().await;
+    let copy = copies(&spare.desired(0, 0).await.body).pop().expect("placed again");
+    let mut report = c.instance_report(&copy, Some("failed")).await;
+    report["message"] = json!("invalid spec: init.mode must be new or restore");
+    let generation = spare.desired(0, 0).await.body["generation"].as_i64().unwrap();
+    spare.report(generation, json!([report]), json!([])).await.assert(200, "");
+    c.pass().await;
+    assert_eq!(app.get(&backups, auth).await.body["verification"]["result"], "skipped");
+    assert_eq!(c.audit_actions("database.backup_verification_failed").await.len(), 1);
+    assert!(copies(&spare.desired(0, 0).await.body).is_empty());
+    c.drop_test_databases().await;
+}
+
+/// OB-01: the agent's and the router's numbers become per-minute series,
+/// served with states and annotations; hours roll up from the minutes.
+#[tokio::test]
+async fn database_metrics_from_agent_and_router_reports() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "graphs").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let path = format!("/v1/databases/{id}/metrics");
+    app.get(&format!("{path}?range=2h"), auth).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Two agent samples in this minute: CPU is their mean, memory the max.
+    let inst = uuid_at(&c.admin_db(id).await, "/instance_id");
+    for (cpu, memory) in [(100, 50_000_000), (300, 70_000_000)] {
+        *c.pg_block.lock().unwrap() = json!({ "size_bytes": 9_000_000, "connections": 2, "cpu_millis": cpu,
+                                              "memory_bytes": memory, "backups": [] });
+        c.report_one(&c.db_node, inst, "running").await;
+    }
+    // Two router reports: transactions and wakes add up.
+    for count in [40, 2] {
+        let report = json!({
+            "router_version": "0.5.0",
+            "databases": [{ "ref": db_ref, "clients": 1, "server_connections": 1, "waiting": 0, "errors": 0,
+                            "wakes": { "count": 1, "p50_ms": 300, "p95_ms": 400 + count, "max_ms": 500 },
+                            "transactions": { "count": count, "p50_ms": 1, "p99_ms": 2, "p999_ms": 3, "max_ms": 4 },
+                            "bytes_to_client": 10 }],
+        });
+        c.sim.call("POST", "/agent/v1/router/report", Some(&report)).await.assert(204, "");
+    }
+
+    let r = app.get(&format!("{path}?range=1h"), auth).await;
+    r.assert(StatusCode::OK, "");
+    let m = &r.body;
+    assert_eq!(m["step_s"], 60);
+    assert_eq!(m["at"].as_array().unwrap().len(), 60);
+    let last = |k: &str| m[k].as_array().unwrap().last().cloned().unwrap();
+    assert_eq!(last("cpu_millis"), 200, "{m}");
+    assert_eq!(last("memory_bytes"), 70_000_000);
+    assert_eq!(last("connections"), 2);
+    assert_eq!(last("size_bytes"), 9_000_000);
+    assert_eq!(last("transactions"), 42);
+    assert_eq!(last("wakes"), 2);
+    assert_eq!(last("wake_p95_ms"), 440);
+    assert_eq!(m["cpu_millis"][0], Value::Null, "nothing reported an hour ago");
+    assert!(m["states"].is_array() && m["annotations"].is_array());
+
+    // A sleep and a wake: state spans.
+    c.report_one(&c.db_node, inst, "sleeping").await;
+    c.report_one(&c.db_node, inst, "running").await;
+    let states = app.get(&format!("{path}?range=1h"), auth).await.body["states"].clone();
+    let names: Vec<&str> = states.as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap()).collect();
+    assert_eq!(names[names.len() - 2..], ["asleep", "running"], "{states}");
+    assert_eq!(states.as_array().unwrap().last().unwrap()["to"], Value::Null);
+
+    // Hours: an old minute rolled up; 30d reads it, and this hour's minutes.
+    sqlx::query(
+        "INSERT INTO database_metrics (database_id, step_s, bucket, cpu_sum, cpu_n, transactions) \
+         VALUES ($1, 60, date_trunc('hour', now()) - interval '2 hours' + interval '5 minutes', 50, 1, 7)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    oxarium_backend::repo::databases::roll_up_metrics(&mut conn).await.unwrap();
+    drop(conn);
+    let m = app.get(&format!("{path}?range=30d"), auth).await.body;
+    assert_eq!(m["step_s"], 3600);
+    let n = m["at"].as_array().unwrap().len();
+    assert_eq!(n, 720);
+    assert_eq!(m["transactions"][n - 3], 7, "the rolled-up hour");
+    assert_eq!(m["transactions"][n - 1], 42, "this hour, from the minutes");
+    let m = app.get(&format!("{path}?range=24h"), auth).await.body;
+    assert_eq!(m["at"].as_array().unwrap().len(), 144);
+    c.drop_test_databases().await;
+}
