@@ -98,6 +98,16 @@ pub enum Action {
     ProjectAuthWriteProduction,
     /// Rotate an environment's secret key: admins, humans only.
     AuthSecretKeyRotate,
+    /// List and read a project's end users (auth.md "Permissions": personal data).
+    EndUserRead,
+    /// The same for the whole workspace: the user list and one user's detail.
+    WorkspaceEndUserRead,
+    /// Set end users' attribute values.
+    EndUserAttributesWrite,
+    /// Ban, unban, sign out everywhere (admin+; a token's ban waits for approval).
+    EndUserModerate,
+    /// Erase or export an end user: admins, humans only.
+    EndUserErase,
     /// Webhook endpoints, signing keys and the delivery log (auth.md "Permissions").
     WebhookRead,
     /// Create, change or delete an endpoint of a preview environment.
@@ -232,6 +242,11 @@ fn rule(action: Action) -> Rule {
         ProjectAuthWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
         ProjectAuthWriteProduction => r(Admin, TokenRule::Scope(Scope::AuthWrite), Project),
         AuthSecretKeyRotate => r(Admin, Denied, Project),
+        EndUserRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Project),
+        WorkspaceEndUserRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Workspace),
+        EndUserAttributesWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Workspace),
+        EndUserModerate => r(Admin, TokenRule::Scope(Scope::AuthWrite), Workspace),
+        EndUserErase => r(Admin, Denied, Workspace),
         WebhookRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Project),
         WebhookWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
         WebhookWriteProduction => r(Admin, Denied, Project),
@@ -402,6 +417,25 @@ mod tests {
         for a in [WorkspaceRename, WorkspaceDelete, OwnersManage] {
             assert!(!ok(&viewer, a) && !ok(&dev, a) && !ok(&admin, a) && ok(&owner, a), "{a:?}");
         }
+    }
+
+    #[test]
+    fn end_users_are_personal_data() {
+        let ws = Uuid::now_v7();
+        let viewer = Access::for_account(ws, Uuid::now_v7(), Role::Viewer);
+        let dev = Access::for_account(ws, Uuid::now_v7(), Role::Developer);
+        let admin = Access::for_account(ws, Uuid::now_v7(), Role::Admin);
+        for a in [EndUserRead, WorkspaceEndUserRead, EndUserAttributesWrite] {
+            assert!(!ok(&viewer, a) && ok(&dev, a) && ok(&admin, a), "{a:?}");
+        }
+        for a in [EndUserModerate, EndUserErase] {
+            assert!(!ok(&dev, a) && ok(&admin, a), "{a:?}");
+        }
+        let token = Access::for_token(ws, ScopeSet::all(), Role::Owner, None);
+        assert!(ok(&token, EndUserRead) && ok(&token, EndUserModerate));
+        assert!(!ok(&token, EndUserErase), "erase and export: humans only");
+        let pinned = Access::for_token(ws, ScopeSet::all(), Role::Owner, Some(Uuid::now_v7()));
+        assert!(!ok(&pinned, WorkspaceEndUserRead), "a project token never lists the workspace");
     }
 
     #[test]
