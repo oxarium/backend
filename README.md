@@ -72,9 +72,9 @@ All variables are read once and validated at startup; every problem is reported 
 | `SETUP_TOKEN` | generated + logged once | first-run setup secret (16–128 chars) |
 | `TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-For` is honoured; also sent to HTTP routers (`trusted_proxies` of the routes snapshot) |
 | `REQUEST_TIMEOUT_SECS` | `30` | per-request timeout (`503`) |
-| `DB_MAX_CONNECTIONS` | `10` | pool size (compose sets 20) |
+| `DB_MAX_CONNECTIONS` | `5` | pool size; idle connections close after 60 s (one stays). Raise it for busy installs |
 | `API_MAX_IN_FLIGHT` | `256` | `/v1/*` requests in progress at once; more are answered `503 overloaded` at once (see "Load shedding") |
-| `PASSWORD_HASH_CONCURRENCY` | `1` | concurrent Argon2id hashes (~7 MiB each); 4 more may wait per slot, then `503` |
+| `PASSWORD_HASH_CONCURRENCY` | `1` | concurrent Argon2id hashes (~7 MiB each); 16 more may wait per slot, then `503` |
 | `DASHBOARD_DIR` | empty | serve a built SPA from this directory (index fallback) |
 | `LOG_FORMAT` | `json` | `json` or `pretty` |
 | `LOG_LEVEL` (or `RUST_LOG`) | `info` | `info`, `warn,oxarium_backend=debug`, ... |

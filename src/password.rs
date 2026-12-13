@@ -27,7 +27,7 @@ const T_COST: u32 = 5;
 const P_COST: u32 = 1;
 /// Requests allowed to wait for each hashing permit before new ones are
 /// refused.
-pub const QUEUE_PER_PERMIT: usize = 4;
+pub const QUEUE_PER_PERMIT: usize = 16;
 
 pub struct PasswordService {
     permits: Arc<Semaphore>,

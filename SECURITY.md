@@ -153,5 +153,5 @@ allow-list.
 - `ENCRYPTION_KEY` comes from the environment; a KMS/HSM-backed keyring is a follow-up. Key
   rotation is supported (`ENCRYPTION_PREVIOUS_KEYS`) but re-encryption of old rows is not automated.
 - Argon2 uses ~7 MiB per concurrent hash (`PASSWORD_HASH_CONCURRENCY`, default 1), which is the
-  dominant term of peak memory during login bursts. At most 4 requests per slot wait; more get
+  dominant term of peak memory during login bursts. At most 16 requests per slot wait; more get
   `503 overloaded` with `Retry-After`.

@@ -309,6 +309,8 @@ pub struct Config {
     pub compute: ComputeConfig,
     pub auth: AuthConfig,
     pub billing: crate::billing::config::BillingConfig,
+    /// `PLATFORM_BILLING` (platform-billing.md).
+    pub platform: crate::platform::PlatformConfig,
 }
 
 impl fmt::Debug for Config {
@@ -340,6 +342,7 @@ impl fmt::Debug for Config {
             .field("compute", &self.compute)
             .field("auth", &self.auth)
             .field("billing", &self.billing)
+            .field("platform", &self.platform)
             .finish()
     }
 }
@@ -549,6 +552,7 @@ impl Config {
         let compute = parse_compute(&get, &mut errors);
         let auth = parse_auth(&get, &mut errors);
         let billing = crate::billing::config::parse(&get, &mut errors);
+        let platform = crate::platform::parse_config(&get, &mut errors);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
             errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
         }
@@ -585,6 +589,7 @@ impl Config {
             compute,
             auth,
             billing,
+            platform,
         })
     }
 

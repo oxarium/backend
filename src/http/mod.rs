@@ -23,8 +23,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, analytics, approvals, auth, billing, compute, databases, enduser, imports, ledgers, me, projects, system,
-    users, webhooks, workspaces,
+    admin, analytics, approvals, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
+    system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -96,6 +96,10 @@ fn api_routes() -> Router<AppState> {
             get(workspaces::get).patch(workspaces::rename).delete(workspaces::delete),
         )
         .route("/v1/workspaces/{workspace_id}/summary", get(workspaces::summary))
+        .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
+        .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
+        .route("/v1/workspaces/{workspace_id}/invoices", get(platform::invoices))
+        .route("/v1/platform-invoices/{invoice_id}", get(platform::invoice))
         .route("/v1/workspaces/{workspace_id}/members", get(workspaces::list_members))
         .route(
             "/v1/workspaces/{workspace_id}/members/{account_id}",
@@ -261,6 +265,10 @@ fn api_routes() -> Router<AppState> {
             "/v1/projects/{project_id}/analytics/settings",
             get(analytics::settings).patch(analytics::update_settings),
         )
+        .route("/v1/admin/plans", get(platform::admin_plans))
+        .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
+        .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
+        .route("/v1/admin/platform-invoices/{invoice_id}/void", post(platform::admin_void))
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
         .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
