@@ -485,6 +485,7 @@ pub async fn metrics(state: &AppState, caller: &Caller, database_id: Uuid, range
         "range": range.unwrap_or("24h"),
         "step_s": step,
         "at": at,
+        "limits": { "cpu_millis": row.cpu_millis, "memory_bytes": row.memory_bytes, "quota_bytes": row.quota_bytes },
         "cpu_millis": cpu,
         "memory_bytes": memory,
         "connections": connections,

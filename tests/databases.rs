@@ -3811,6 +3811,8 @@ async fn database_metrics_from_agent_and_router_reports() {
     assert_eq!(last("wakes"), 2);
     assert_eq!(last("wake_p95_ms"), 440);
     assert_eq!(m["cpu_millis"][0], Value::Null, "nothing reported an hour ago");
+    assert_eq!(m["limits"]["quota_bytes"], db["quota_bytes"], "the ceilings the graphs draw: {m}");
+    assert!(m["limits"]["cpu_millis"].as_i64().unwrap() > 0 && m["limits"]["memory_bytes"].as_i64().unwrap() > 0);
     assert!(m["states"].is_array() && m["annotations"].is_array());
 
     // A sleep and a wake: state spans.
