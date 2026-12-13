@@ -254,6 +254,10 @@ pub enum Aad<'a> {
         project_id: Uuid,
         key_id: &'a str,
     },
+    /// A payment connection's provider credentials (one JSON object).
+    BillingCredentials {
+        connection_id: Uuid,
+    },
 }
 
 impl Aad<'_> {
@@ -330,6 +334,10 @@ impl Aad<'_> {
                 out.extend_from_slice(project_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(key_id.as_bytes());
+            }
+            Self::BillingCredentials { connection_id } => {
+                out.extend_from_slice(b"billing-credentials/v1/");
+                out.extend_from_slice(connection_id.as_bytes());
             }
         }
         out
