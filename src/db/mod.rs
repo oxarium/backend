@@ -15,6 +15,7 @@ pub mod s3;
 pub mod scram;
 pub mod spec;
 pub mod sqlscan;
+pub mod traffic;
 pub mod tunnel;
 pub mod user_migrations;
 pub mod window;

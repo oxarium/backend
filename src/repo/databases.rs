@@ -73,6 +73,8 @@ pub struct DatabaseRow {
     pub maintenance_window: Option<Value>,
     /// Planned work not finished (#35, [`crate::db::window`]).
     pub maintenance: Option<Value>,
+    /// Traffic-control rules (#37, [`crate::db::traffic`]).
+    pub traffic: Option<Value>,
     // Names.
     pub workspace_name: Option<String>,
     pub project_name: Option<String>,
@@ -94,7 +96,7 @@ macro_rules! database_select {
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
-                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, \
+                d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, d.traffic, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -864,12 +866,14 @@ pub struct RouteRow {
     pub salt: Option<Vec<u8>>,
     pub stored_key: Option<Vec<u8>>,
     pub server_key: Option<Vec<u8>>,
+    pub traffic: Option<Value>,
 }
 
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
         "SELECT d.id, d.ref, d.status, d.tier, d.instance_id, i.node_id, i.address, n.overlay_address, \
-                c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key \
+                c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key, \
+                d.traffic \
          FROM databases d LEFT JOIN instances i ON i.id = d.instance_id LEFT JOIN nodes n ON n.id = i.node_id \
          LEFT JOIN database_credentials c ON c.database_id = d.id \
          WHERE d.status <> 'deleting' ORDER BY d.id, c.role",
@@ -1014,6 +1018,8 @@ pub struct RouterStat<'a> {
     pub transactions: Option<Value>,
     pub queue_wait: Option<Value>,
     pub bytes_to_client: i64,
+    /// #37: `{rejected, warned, denied}`.
+    pub traffic: Option<Value>,
 }
 
 pub async fn record_router_report(
@@ -1043,20 +1049,20 @@ pub async fn record_router_report(
     sqlx::query(
         "INSERT INTO database_router_stats (database_id, router_instance_id, reported_at, clients, \
                                             server_connections, waiting, wakes, wake_p50_ms, wake_p95_ms, \
-                                            wake_max_ms, errors, transactions, queue_wait, bytes_to_client) \
+                                            wake_max_ms, errors, transactions, queue_wait, bytes_to_client, traffic) \
          SELECT d.id, $1, now(), r.clients, r.server_connections, r.waiting, r.wakes, r.p50, r.p95, r.max, r.errors, \
-                r.transactions, r.queue_wait, r.bytes_to_client \
+                r.transactions, r.queue_wait, r.bytes_to_client, r.traffic \
          FROM UNNEST($2::text[], $3::int[], $4::int[], $5::int[], $6::int[], $7::int[], $8::int[], $9::int[], \
-                     $10::int[], $11::jsonb[], $12::jsonb[], $13::bigint[]) \
+                     $10::int[], $11::jsonb[], $12::jsonb[], $13::bigint[], $14::jsonb[]) \
               AS r(ref, clients, server_connections, waiting, wakes, p50, p95, max, errors, transactions, queue_wait, \
-                   bytes_to_client) \
+                   bytes_to_client, traffic) \
          JOIN databases d ON d.ref = r.ref \
          ON CONFLICT (database_id, router_instance_id) DO UPDATE SET reported_at = now(), \
            clients = EXCLUDED.clients, server_connections = EXCLUDED.server_connections, \
            waiting = EXCLUDED.waiting, wakes = EXCLUDED.wakes, wake_p50_ms = EXCLUDED.wake_p50_ms, \
            wake_p95_ms = EXCLUDED.wake_p95_ms, wake_max_ms = EXCLUDED.wake_max_ms, errors = EXCLUDED.errors, \
            transactions = EXCLUDED.transactions, queue_wait = EXCLUDED.queue_wait, \
-           bytes_to_client = EXCLUDED.bytes_to_client",
+           bytes_to_client = EXCLUDED.bytes_to_client, traffic = EXCLUDED.traffic",
     )
     .bind(instance_id)
     .bind(&refs)
@@ -1071,6 +1077,7 @@ pub async fn record_router_report(
     .bind(stats.iter().map(|s| s.transactions.clone()).collect::<Vec<Option<Value>>>())
     .bind(stats.iter().map(|s| s.queue_wait.clone()).collect::<Vec<Option<Value>>>())
     .bind(stats.iter().map(|s| s.bytes_to_client).collect::<Vec<i64>>())
+    .bind(stats.iter().map(|s| s.traffic.clone()).collect::<Vec<Option<Value>>>())
     .execute(conn)
     .await
     .map(|_| ())
@@ -1809,4 +1816,14 @@ pub async fn maintenance_pending(db: impl PgExecutor<'_>, limit: i64) -> Result<
     .bind(limit)
     .fetch_all(db)
     .await
+}
+
+/// Sets or clears a database's traffic-control rules (#37).
+pub async fn set_traffic(db: impl PgExecutor<'_>, id: Uuid, traffic: Option<&Value>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET traffic = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(traffic)
+        .execute(db)
+        .await?;
+    Ok(())
 }
