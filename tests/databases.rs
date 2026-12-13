@@ -3562,3 +3562,100 @@ async fn traffic_rules_reach_the_routers() {
     assert!(route(&c.sync_routes().await, &db_ref).get("traffic").is_none());
     c.drop_test_databases().await;
 }
+
+/// #34: graph annotations from the audit log, wakes and backups.
+#[tokio::test]
+async fn annotations_mark_settings_wakes_and_backups() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "marked").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let path = format!("/v1/databases/{id}/annotations");
+    app.get(&format!("{path}?range=2d"), auth).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // A settings change, with old and new values.
+    app.patch(&format!("/v1/databases/{id}"), auth, json!({ "statement_timeout_ms": 45_000 }))
+        .await
+        .assert(StatusCode::OK, "");
+    // A wake: the agent reports the instance asleep, then running.
+    let inst = uuid_at(&c.admin_db(id).await, "/instance_id");
+    c.report_one(&c.db_node, inst, "sleeping").await;
+    c.report_one(&c.db_node, inst, "running").await;
+    // A finished backup.
+    sqlx::query(
+        "INSERT INTO database_backups (database_id, name, started_at, finished_at, size_bytes) \
+         VALUES ($1, 'base_000000010000000000000003', now() - interval '2 minutes', now() - interval '1 minute', 4096)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let r = app.get(&format!("{path}?range=1h"), auth).await;
+    r.assert(StatusCode::OK, "");
+    let data = r.body["data"].as_array().unwrap().clone();
+    let of = |kind: &str| data.iter().filter(|a| a["kind"] == kind).cloned().collect::<Vec<_>>();
+    let settings = of("settings");
+    assert_eq!(settings.len(), 1, "{data:?}");
+    assert_eq!(settings[0]["detail"]["statement_timeout_ms"]["to"], 45_000);
+    assert!(settings[0]["summary"].as_str().unwrap().contains("statement_timeout_ms"));
+    assert_eq!(of("wake").len(), 1, "{data:?}");
+    assert_eq!(of("backup")[0]["detail"]["size_bytes"], 4096);
+    let times: Vec<&str> = data.iter().map(|a| a["at"].as_str().unwrap()).collect();
+    let mut sorted = times.clone();
+    sorted.sort_unstable();
+    assert_eq!(times, sorted, "oldest first");
+    c.drop_test_databases().await;
+}
+
+/// #43: after a node loss, the operator restores its databases elsewhere in
+/// order, one restore at a time per target node.
+#[tokio::test]
+async fn a_lost_node_is_restored_elsewhere_one_at_a_time() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod1) = app.create_project(auth, c.owner.workspace_id, "lost-1").await;
+    let (_, prod2) = app.create_project(auth, c.owner.workspace_id, "lost-2").await;
+    let id1 = uuid_at(&c.ready_db(auth, prod1).await, "/id");
+    let id2 = uuid_at(&c.ready_db(auth, prod2).await, "/id");
+    let lost = c.db_node.node_id.unwrap();
+    let path = format!("/v1/admin/nodes/{lost}/restore-elsewhere");
+    app.post(&path, auth, json!({})).await.assert(StatusCode::CONFLICT, "database_busy");
+
+    sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(lost)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    health::run_once(&app.state).await.unwrap();
+    c.pass().await;
+    assert_eq!(c.get_db(id1).await["status_message"], "node_down");
+
+    let spare = c.node("db-free", "db-spare").await;
+    let r = app.post(&path, auth, json!({})).await;
+    r.assert(StatusCode::OK, "");
+    let order: Vec<Uuid> = r.body["data"].as_array().unwrap().iter().map(|d| uuid_at(d, "/database_id")).collect();
+    assert_eq!(order, vec![id1, id2], "oldest first within a tier");
+
+    // One target node: one restore at a time.
+    c.pass().await;
+    assert_eq!(postgres_instances(&spare.desired(0, 0).await.body).len(), 1, "one restore per target node");
+    assert_eq!(c.get_db(id1).await["status"], "moving");
+    assert_eq!(c.get_db(id2).await["status"], "failed");
+    c.converge(&spare).await;
+    c.pass().await;
+    assert_eq!(c.admin_db(id1).await["node_id"], spare.node_id.unwrap().to_string());
+    // The first is done: the second starts.
+    c.pass().await;
+    assert_eq!(c.get_db(id2).await["status"], "moving");
+    c.converge(&spare).await;
+    c.pass().await;
+    let second = c.admin_db(id2).await;
+    assert_eq!(second["status"], "ready", "{second}");
+    assert_eq!(second["node_id"], spare.node_id.unwrap().to_string());
+    assert!(c.audit_actions("database.moved").await.iter().any(|e| e["metadata"]["reason"] == "node_lost"));
+    c.drop_test_databases().await;
+}
