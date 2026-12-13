@@ -200,17 +200,24 @@ async fn target(allow: &[String], url: &url::Url) -> Result<(String, u16, bool, 
     Ok((host, port, https, addr))
 }
 
+/// Whether the control plane would call `url` now: scheme, no credentials,
+/// and every address the name resolves to is public (or exempt).
+pub async fn check(state: &AppState, url: &str) -> Result<(), FetchError> {
+    let url: url::Url = url.parse().map_err(|_| FetchError::Url("not a URL"))?;
+    target(&state.config.outbound_allow, &url).await.map(|_| ())
+}
+
 /// Sends `request`. Redirects are returned, not followed.
 pub async fn fetch(state: &AppState, request: Request<'_>) -> Result<Response, FetchError> {
     let timeout = request.timeout;
     tokio::time::timeout(timeout, send(&state.config.outbound_allow, request)).await.map_err(|_| FetchError::Timeout)?
 }
 
-async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchError> {
-    let url: url::Url = request.url.parse().map_err(|_| FetchError::Url("not a URL"))?;
-    let (host, port, https, addr) = target(allow, &url).await?;
-    let default_port = if https { 443 } else { 80 };
-    let authority = if port == default_port { host.clone() } else { format!("{host}:{port}") };
+fn outgoing(
+    request: Request<'_>,
+    url: &url::Url,
+    authority: String,
+) -> Result<(hyper::Request<Full<Bytes>>, usize), FetchError> {
     let path = &url[url::Position::BeforePath..];
     let mut builder = hyper::Request::builder()
         .method(request.method)
@@ -221,7 +228,15 @@ async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchE
     for (name, value) in &request.headers {
         builder = builder.header(*name, value);
     }
-    let outgoing = builder.body(Full::new(request.body.unwrap_or_default())).map_err(io)?;
+    Ok((builder.body(Full::new(request.body.unwrap_or_default())).map_err(io)?, request.max_bytes))
+}
+
+async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchError> {
+    let url: url::Url = request.url.parse().map_err(|_| FetchError::Url("not a URL"))?;
+    let (host, port, https, addr) = target(allow, &url).await?;
+    let default_port = if https { 443 } else { 80 };
+    let authority = if port == default_port { host.clone() } else { format!("{host}:{port}") };
+    let (outgoing, max_bytes) = outgoing(request, &url, authority)?;
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| FetchError::Timeout)?
@@ -230,10 +245,36 @@ async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchE
     if https {
         let name = ServerName::try_from(host).map_err(io)?;
         let stream = tls()?.connect(name, tcp).await.map_err(io)?;
-        exchange(stream, outgoing, request.max_bytes).await
+        exchange(stream, outgoing, max_bytes).await
     } else {
-        exchange(tcp, outgoing, request.max_bytes).await
+        exchange(tcp, outgoing, max_bytes).await
     }
+}
+
+/// Sends a plain-HTTP `request` to `addr`, an address the control plane
+/// chose itself (an HTTP router's `internal` listener), with `Host` taken
+/// from the URL. No name is resolved; redirects are returned.
+pub async fn fetch_at(addr: SocketAddr, request: Request<'_>) -> Result<Response, FetchError> {
+    let timeout = request.timeout;
+    let call = async {
+        let url: url::Url = request.url.parse().map_err(|_| FetchError::Url("not a URL"))?;
+        if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+            return Err(FetchError::Url("scheme"));
+        }
+        let host = url.host_str().ok_or(FetchError::Url("no host"))?.to_owned();
+        let authority = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        };
+        let (outgoing, max_bytes) = outgoing(request, &url, authority)?;
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| FetchError::Timeout)?
+            .map_err(io)?;
+        let _ = tcp.set_nodelay(true);
+        exchange(tcp, outgoing, max_bytes).await
+    };
+    tokio::time::timeout(timeout, call).await.map_err(|_| FetchError::Timeout)?
 }
 
 async fn exchange<S>(stream: S, request: hyper::Request<Full<Bytes>>, max_bytes: usize) -> Result<Response, FetchError>
