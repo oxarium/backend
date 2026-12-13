@@ -108,6 +108,38 @@ pub enum Action {
     WebhookDeliver,
     /// Rotate a project's webhook signing key: humans only.
     WebhookKeyRotate,
+    /// Billing summaries, connections (never credentials), products, ledger
+    /// definitions (billing.md "Permissions").
+    BillingRead,
+    /// Payments, subscriptions, entitlements, balances, entries: personal data.
+    BillingDataRead,
+    /// The workspace's summary, default connections and ledger definitions.
+    WorkspaceBillingRead,
+    /// Balances and entries of the workspace's ledgers (personal data).
+    WorkspaceBillingDataRead,
+    /// Configure a payment connection of a project (admin+; a token's request
+    /// waits for approval).
+    BillingConnectionWrite,
+    /// The same for the workspace's default connections.
+    WorkspaceConnectionWrite,
+    /// Remove a connection: humans only.
+    BillingConnectionDelete,
+    WorkspaceConnectionDelete,
+    /// Create or change a product on a project without live payments.
+    ProductWrite,
+    /// The same once the project has live payments (admin+).
+    ProductWriteLive,
+    /// Delete or archive a product: humans only.
+    ProductDelete,
+    /// Review a manual transfer, mark refunded, cancel a subscription,
+    /// billing settings: admins, humans only.
+    BillingAdmin,
+    /// Grant or revoke an entitlement by hand.
+    EntitlementWrite,
+    /// Define, change or delete a ledger: admins, humans only.
+    LedgerAdmin,
+    /// Credit or debit by hand.
+    LedgerAdjust,
 }
 
 /// What API tokens may do for an action.
@@ -200,6 +232,21 @@ fn rule(action: Action) -> Rule {
         WebhookWriteProduction => r(Admin, Denied, Project),
         WebhookDeliver => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
         WebhookKeyRotate => r(Admin, Denied, Project),
+        BillingRead => r(Viewer, TokenRule::Scope(Scope::BillingRead), Project),
+        BillingDataRead => r(Developer, TokenRule::Scope(Scope::BillingRead), Project),
+        WorkspaceBillingRead => r(Viewer, TokenRule::Scope(Scope::BillingRead), Workspace),
+        WorkspaceBillingDataRead => r(Developer, TokenRule::Scope(Scope::BillingRead), Workspace),
+        BillingConnectionWrite => r(Admin, TokenRule::Scope(Scope::BillingWrite), Project),
+        WorkspaceConnectionWrite => r(Admin, TokenRule::Scope(Scope::BillingWrite), Workspace),
+        BillingConnectionDelete => r(Admin, Denied, Project),
+        WorkspaceConnectionDelete => r(Admin, Denied, Workspace),
+        ProductWrite => r(Developer, TokenRule::Scope(Scope::BillingWrite), Project),
+        ProductWriteLive => r(Admin, TokenRule::Scope(Scope::BillingWrite), Project),
+        ProductDelete => r(Admin, Denied, Project),
+        BillingAdmin => r(Admin, Denied, Project),
+        EntitlementWrite => r(Admin, TokenRule::Scope(Scope::BillingWrite), Project),
+        LedgerAdmin => r(Admin, Denied, Workspace),
+        LedgerAdjust => r(Admin, TokenRule::Scope(Scope::BillingWrite), Workspace),
     }
 }
 
