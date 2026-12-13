@@ -234,6 +234,10 @@ impl Stack {
     /// fake router (the `platform` key is in it).
     pub async fn sync_routes(&self) -> Value {
         let mut conn = Conn::open(self.router_addr, &self.router_connector).await.unwrap();
+        // A router that understands `roles.platform` (the snapshot carries
+        // the key only once every DB router reported such a version).
+        let report = serde_json::json!({ "router_version": "0.4.0", "databases": [] });
+        conn.send("POST", "/agent/v1/router/report", Some(&report)).await.unwrap().assert(204, "");
         let r = conn.send("GET", "/agent/v1/router/routes?since=0&wait=0", None).await.unwrap();
         r.assert(200, "");
         self.router.set_routes(r.body.clone());
@@ -275,6 +279,31 @@ impl Stack {
         .unwrap();
         admin.close().await.ok();
         ids
+    }
+
+    /// Subscribes an endpoint of `environment` to every event, so that
+    /// billing's events stay visible in the webhook queue.
+    pub async fn hook(&self, environment: Uuid, url: &str) {
+        let body = json!({ "url": url, "events": ["*"] });
+        let r = self.app.post(&format!("/v1/environments/{environment}/webhooks"), &self.owner.auth, body).await;
+        r.assert(StatusCode::CREATED, "");
+    }
+
+    /// How many events whose type is `LIKE pattern` reached the webhook
+    /// queue, once the workspace's billing outbox is empty.
+    pub async fn events(&self, pattern: &str) -> i64 {
+        for _ in 0..100 {
+            oxarium_backend::billing::jobs::relay_outbox(&self.app.state, self.owner.workspace_id).await.unwrap();
+            if self.scalar("SELECT count(*) FROM billing.outbox").await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        sqlx::query_scalar("SELECT count(*) FROM webhook_events WHERE type LIKE $1")
+            .bind(pattern)
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap()
     }
 
     /// One value from the Workspace DB, as superuser.
