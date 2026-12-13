@@ -24,7 +24,7 @@ use crate::webhooks::{self, MAX_PER_ENVIRONMENT, send};
 
 /// Event names an endpoint may subscribe to in this iteration (billing adds
 /// its own in iteration 6).
-pub const EVENTS: [&str; 18] = [
+pub const EVENTS: [&str; 20] = [
     "*",
     "user.created",
     "user.updated",
@@ -33,6 +33,8 @@ pub const EVENTS: [&str; 18] = [
     "user.unbanned",
     "user.disconnected",
     // Billing and ledgers (billing.md "Events").
+    "payment.pending",
+    "payment.awaiting_review",
     "payment.paid",
     "payment.failed",
     "payment.expired",

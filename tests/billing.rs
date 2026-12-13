@@ -500,7 +500,8 @@ async fn xendit_virtual_account_tops_up_a_ledger() {
     let r = app.get(&format!("/v1/projects/{}/payments/{id}", shop.project), &owner.auth).await;
     r.assert(StatusCode::OK, "");
     let deliveries = r.body["deliveries"].as_array().unwrap();
-    assert_eq!(deliveries.len(), 3, "{}", r.text);
+    // payment.pending, payment.paid and two payment.refunded.
+    assert_eq!(deliveries.len(), 4, "{}", r.text);
     assert!(deliveries.iter().all(|d| d["event"].as_str().unwrap().starts_with("payment.")), "{}", r.text);
     assert_eq!(
         shop.count("SELECT (SELECT COALESCE(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) FROM ledger.entries)::bigint").await,
@@ -710,6 +711,9 @@ async fn manual_transfer_is_reviewed_by_an_admin() {
     assert_eq!(upload(&path, "text/html", png).await.status, StatusCode::SEE_OTHER);
     let payment = shop.payment(&id).await;
     assert_eq!((&payment["status"], &payment["has_proof"]), (&json!("awaiting_review"), &json!(true)), "{payment}");
+    // The seller hears of the payment and of the transfer to review (e2e B7).
+    assert_eq!(shop.stack.events("payment.pending").await, 1);
+    assert_eq!(shop.stack.events("payment.awaiting_review").await, 1);
     let page = shop.page(&path).await;
     assert!(page.text.contains("Waiting for confirmation"), "{}", page.text);
     let stored: Vec<String> =

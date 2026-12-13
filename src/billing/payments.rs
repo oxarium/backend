@@ -223,7 +223,8 @@ pub struct NewPayment<'a> {
 /// $13 grants, $14 user, $15 email, $16 name, $17 metadata, $18 success,
 /// $19 cancel, $20 idempotency key, $21 hash, $22 event id, $23 most open
 /// payments of the user.
-const CREATE_SQL: &str = "\
+const CREATE_SQL: &str = concat!(
+    "\
 WITH existing AS ( \
     SELECT to_jsonb(e) AS j FROM billing.payments e \
      WHERE e.project_id = $2::uuid AND e.idempotency_key = $20 \
@@ -253,9 +254,17 @@ WITH existing AS ( \
 ), ev AS ( \
     INSERT INTO billing.payment_events (id, payment_id, source, status) \
     SELECT $22::uuid, p.id, 'checkout', 'pending' FROM p \
+), ob AS ( \
+    INSERT INTO billing.outbox (id, type, project_id, environment_id, user_id, payload) \
+    SELECT $24::uuid, 'payment.pending', p.project_id, p.environment_id, p.user_id, \
+           jsonb_build_object('payment', \
+",
+    payment_json!(),
+    ") FROM p \
 ) \
 SELECT jsonb_build_object('created', (SELECT to_jsonb(p) FROM p), 'existing', (SELECT j FROM existing), \
-                          'user', (SELECT ok FROM known), 'room', (SELECT ok FROM room))";
+                          'user', (SELECT ok FROM known), 'room', (SELECT ok FROM room))"
+);
 
 #[derive(Deserialize)]
 struct Created {
@@ -298,7 +307,8 @@ pub async fn create(conn: &mut Conn, new: &NewPayment<'_>) -> AppResult<(Payment
                     new.idempotency_key,
                     new.request_hash,
                     Uuid::now_v7(),
-                    new.max_open
+                    new.max_open,
+                    Uuid::now_v7()
                 ],
             )
             .await;
@@ -532,7 +542,8 @@ pub async fn add_proof(conn: &mut Conn, id: Uuid, proof: &Proof) -> AppResult<Op
     let proof = serde_json::to_string(proof).map_err(AppError::internal)?;
     Ok(conn
         .query_opt(
-            "WITH p AS ( \
+            concat!(
+                "WITH p AS ( \
                  UPDATE billing.payments SET proofs = proofs || $2::jsonb, status = 'awaiting_review', \
                         expires_at = now() + interval '72 hours', updated_at = now() \
                   WHERE id = $1::uuid AND method = 'manual_transfer' AND status IN ('pending', 'awaiting_review') \
@@ -541,8 +552,15 @@ pub async fn add_proof(conn: &mut Conn, id: Uuid, proof: &Proof) -> AppResult<Op
              ), ev AS ( \
                  INSERT INTO billing.payment_events (id, payment_id, source, status, detail) \
                  SELECT $3::uuid, p.id, 'checkout', 'awaiting_review', 'proof of transfer uploaded' FROM p \
-             ) SELECT to_jsonb(p) FROM p",
-            params![id, proof, Uuid::now_v7()],
+             ), ob AS ( \
+                 INSERT INTO billing.outbox (id, type, project_id, environment_id, user_id, payload) \
+                 SELECT $4::uuid, 'payment.awaiting_review', p.project_id, p.environment_id, p.user_id, \
+                        jsonb_build_object('payment', ",
+                payment_json!(),
+                ") FROM p WHERE jsonb_array_length(p.proofs) = 1 \
+             ) SELECT to_jsonb(p) FROM p"
+            ),
+            params![id, proof, Uuid::now_v7(), Uuid::now_v7()],
         )
         .await?)
 }
