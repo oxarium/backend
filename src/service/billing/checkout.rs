@@ -1,0 +1,756 @@
+//! Checkout (BL-04, BL-05, BL-07): a project backend creates a payment,
+//! the payer chooses a method on our page, the provider notifies, and the
+//! provider's own answer decides. Reconciliation is the same lookup on a
+//! timer.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::billing::links::{self, Purpose};
+use crate::billing::model::{Method, Mode, PaymentStatus, ProductKind, ProviderKind, is_money};
+use crate::billing::payments::{self, Cause, Grants, Mail, NewPayment, Payment, PaymentRow};
+use crate::billing::provider::{
+    self, Ctx, Instructions, NewTransaction, NotificationError, ProviderError, RemoteState, RemoteStatus, Target,
+};
+use crate::billing::{connect, ensure_ready};
+use crate::crypto::sha256;
+use crate::enduser::{self, Tenant};
+use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::repo;
+use crate::repo::billing::{ConnectionRow, ProductRow};
+use crate::repo::enduser::SecretKeyOwner;
+use crate::service::billing::products::credit_for;
+use crate::service::billing::{connections, settings};
+use crate::state::AppState;
+
+/// Open payments a user may have in one project (billing.md "Limits").
+pub const MAX_OPEN_PER_USER: i64 = 10;
+const METADATA_MAX: usize = 2048;
+const URL_MAX: usize = 2000;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Customer {
+    pub email: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CheckoutRequest {
+    pub product: Option<String>,
+    pub user_id: Option<String>,
+    pub customer: Option<Customer>,
+    pub amount: Option<i64>,
+    pub success_url: Option<String>,
+    pub cancel_url: Option<String>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Checkout {
+    pub checkout_url: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    pub payment: Payment,
+}
+
+/// The mode a checkout of this environment uses: previews always `test`;
+/// production `live`, or `test` when the project allows it and has no
+/// live connection. `None`: no connection in effect.
+pub fn mode_for(environment_kind: &str, allow_test_in_production: bool, rows: &[ConnectionRow]) -> Option<Mode> {
+    let has = |mode: Mode| rows.iter().any(|row| row.mode == mode.as_str());
+    if environment_kind == "production" {
+        if has(Mode::Live) {
+            Some(Mode::Live)
+        } else {
+            (allow_test_in_production && has(Mode::Test)).then_some(Mode::Test)
+        }
+    } else {
+        has(Mode::Test).then_some(Mode::Test)
+    }
+}
+
+/// An absolute `https` URL (or `http` to localhost, for development).
+fn return_url(field: &str, raw: Option<String>, errors: &mut Vec<FieldError>) -> Option<String> {
+    let raw = raw.filter(|r| !r.is_empty())?;
+    let ok = raw.len() <= URL_MAX
+        && raw.parse::<url::Url>().is_ok_and(|url| {
+            let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+            (url.scheme() == "https" || (url.scheme() == "http" && local))
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+    if !ok {
+        errors.push(FieldError::new(field, "invalid_format"));
+    }
+    Some(raw)
+}
+
+fn is_email(value: &str) -> bool {
+    let Some((local, domain)) = value.rsplit_once('@') else { return false };
+    value.len() <= 254
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && value.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+/// The amount and the grants of a payment of `product`.
+fn price(product: &ProductRow, asked: Option<i64>, errors: &mut Vec<FieldError>) -> (i64, Grants) {
+    let mut grants = Grants {
+        entitlement: product.entitlement.clone(),
+        access_days: product.access_days,
+        interval: product.interval.as_deref().and_then(crate::billing::model::Interval::parse),
+        grace_days: product.grace_days,
+        ledger: product.ledger.clone(),
+        credit: product.credit,
+    };
+    let amount = match (product.amount, product.rate_micros) {
+        (Some(fixed), _) => {
+            if asked.is_some_and(|a| a != fixed) {
+                errors.push(FieldError::new("amount", "not_allowed"));
+            }
+            fixed
+        }
+        (None, Some(rate)) => {
+            let range =
+                product.min_amount.unwrap_or(1)..=product.max_amount.unwrap_or(crate::billing::model::MONEY_MAX);
+            match asked {
+                None => {
+                    errors.push(FieldError::new("amount", "required"));
+                    0
+                }
+                Some(amount) if !is_money(amount) || !range.contains(&amount) => {
+                    errors.push(FieldError::new("amount", "out_of_range"));
+                    0
+                }
+                Some(amount) => {
+                    grants.credit = credit_for(amount, rate);
+                    if grants.credit.is_none() {
+                        errors.push(FieldError::new("amount", "out_of_range"));
+                    }
+                    amount
+                }
+            }
+        }
+        (None, None) => 0,
+    };
+    (amount, grants)
+}
+
+pub async fn checkout_url(state: &AppState, slug: &str, payment_id: Uuid) -> AppResult<String> {
+    let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
+    let token = links::token(&links::key(state).await?, Purpose::Checkout, payment_id)?;
+    Ok(format!("{issuer}/pay/{token}"))
+}
+
+pub async fn receipt_url(state: &AppState, slug: &str, payment_id: Uuid) -> AppResult<String> {
+    let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
+    let token = links::token(&links::key(state).await?, Purpose::Receipt, payment_id)?;
+    Ok(format!("{issuer}/receipts/{token}"))
+}
+
+/// `POST /v1/checkouts` (server API). The bool: answered from an earlier
+/// request with the same `Idempotency-Key`.
+pub async fn create(
+    state: &AppState,
+    tenant: &Tenant,
+    owner: &SecretKeyOwner,
+    key: Option<&str>,
+    req: CheckoutRequest,
+) -> AppResult<(Checkout, bool)> {
+    ensure_ready(state)?;
+    state.billing.checkout_rate.check(&owner.project_id)?;
+    let key = key.map(|k| crate::service::ledgers::idempotency_key(Some(k))).transpose()?;
+    let mut errors = Vec::new();
+    let product_key = req.product.unwrap_or_default();
+    if product_key.is_empty() {
+        errors.push(FieldError::new("product", "required"));
+    }
+    let user_id = match req.user_id.as_deref() {
+        None => None,
+        Some(raw) => {
+            let parsed = Uuid::try_parse(raw).ok();
+            if parsed.is_none() {
+                errors.push(FieldError::new("user_id", "invalid_format"));
+            }
+            parsed
+        }
+    };
+    let (email, name) = match req.customer {
+        Some(customer) => {
+            let email = customer.email.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+            if email.as_deref().is_some_and(|e| !is_email(e)) {
+                errors.push(FieldError::new("customer.email", "invalid_format"));
+            }
+            let name = customer.name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+            if name.as_deref().is_some_and(|n| n.chars().count() > 200 || n.chars().any(char::is_control)) {
+                errors.push(FieldError::new("customer.name", "invalid_format"));
+            }
+            (email, name)
+        }
+        None => (None, None),
+    };
+    if user_id.is_none() && email.is_none() && req.user_id.is_none() {
+        errors.push(FieldError::new("user_id", "required"));
+    }
+    let success_url = return_url("success_url", req.success_url, &mut errors);
+    let cancel_url = return_url("cancel_url", req.cancel_url, &mut errors);
+    let metadata = req.metadata.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    if !metadata.is_object() || metadata.to_string().len() > METADATA_MAX {
+        errors.push(FieldError::new("metadata", "too_long"));
+    }
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+    let product = repo::billing::product_by_key(&state.db, owner.project_id, &product_key)
+        .await?
+        .filter(|p| p.active)
+        .ok_or_else(|| AppError::not_found().with_detail("No active product with this key."))?;
+    let kind = ProductKind::parse(&product.kind).ok_or_else(|| AppError::internal("unknown product kind"))?;
+    if user_id.is_none() && kind != ProductKind::OneTime {
+        return Err(AppError::user_required());
+    }
+    let (amount, grants) = price(&product, req.amount, &mut errors);
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+    let project = repo::projects::get(&state.db, owner.project_id).await?.ok_or_else(AppError::not_found)?;
+    let config = settings::ensure(state, &project).await?;
+    let rows = connections::in_effect(state, owner.workspace_id, owner.project_id).await?;
+    let mode = mode_for(&owner.environment_kind, config.allow_test_in_production, &rows)
+        .ok_or_else(AppError::no_payment_connection)?;
+
+    let hash_text = format!(
+        "{}\n{}\n{}\n{}\n{amount}\n{}\n{}\n{metadata}",
+        owner.environment_id,
+        product.id,
+        user_id.map(|u| u.to_string()).unwrap_or_default(),
+        email.as_deref().unwrap_or(""),
+        success_url.as_deref().unwrap_or(""),
+        cancel_url.as_deref().unwrap_or(""),
+    );
+    let request_hash = data_encoding::HEXLOWER.encode(&sha256(hash_text.as_bytes()));
+    let mut conn = connect(state, owner.workspace_id).await?;
+    let (row, replayed) = payments::create(
+        &mut conn,
+        &NewPayment {
+            project_id: owner.project_id,
+            environment_id: owner.environment_id,
+            reference_prefix: &config.reference_prefix,
+            mode,
+            amount,
+            currency: &config.currency,
+            product_id: product.id,
+            product_key: &product.key,
+            product_name: &product.name,
+            kind,
+            price_version: product.price_version,
+            grants: &grants,
+            user_id,
+            customer_email: email.as_deref(),
+            customer_name: name.as_deref(),
+            metadata: &metadata,
+            success_url: success_url.as_deref(),
+            cancel_url: cancel_url.as_deref(),
+            idempotency_key: key,
+            request_hash: &request_hash,
+            max_open: MAX_OPEN_PER_USER,
+        },
+    )
+    .await?;
+    drop(conn);
+    if !replayed {
+        if !config.locked {
+            repo::billing::lock_settings(&state.db, owner.project_id).await?;
+        }
+        crate::billing::touch_open(state, owner.workspace_id).await;
+    }
+    Ok((
+        Checkout {
+            checkout_url: checkout_url(state, &tenant.slug, row.id).await?,
+            expires_at: row.expires_at,
+            payment: Payment::from(&row),
+        },
+        replayed,
+    ))
+}
+
+// ------------------------------------------------------------------- page
+
+/// A method the payer can choose, with the banks or wallets it offers.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MethodOption {
+    pub method: Method,
+    pub channels: Vec<&'static str>,
+}
+
+/// What the checkout page shows.
+pub struct Page {
+    pub payment: PaymentRow,
+    /// While no method is chosen: what the connections in effect serve.
+    pub options: Vec<MethodOption>,
+    pub project_name: String,
+    pub token: String,
+}
+
+fn channels(provider: &str, method: Method) -> Vec<&'static str> {
+    match (provider, method) {
+        ("midtrans", Method::VirtualAccount) => provider::midtrans::BANKS.to_vec(),
+        ("xendit", Method::VirtualAccount) => provider::xendit::BANKS.to_vec(),
+        ("midtrans", Method::Ewallet) => vec!["gopay"],
+        ("xendit", Method::Ewallet) => provider::xendit::WALLETS.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn options(rows: &[ConnectionRow], mode: Mode) -> Vec<MethodOption> {
+    Method::ALL
+        .iter()
+        .filter_map(|method| {
+            connections::serving(rows, mode, *method)
+                .map(|row| MethodOption { method: *method, channels: channels(&row.provider, *method) })
+        })
+        .collect()
+}
+
+/// The payment a checkout token names on this workspace host.
+pub async fn payment_of(state: &AppState, tenant: &Tenant, purpose: Purpose, token: &str) -> AppResult<PaymentRow> {
+    ensure_ready(state)?;
+    let id = links::open(&links::key(state).await?, purpose, token).ok_or_else(AppError::not_found)?;
+    let mut conn = connect(state, tenant.workspace_id).await?;
+    payments::get(&mut conn, id).await?.ok_or_else(AppError::not_found)
+}
+
+pub async fn page(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<Page> {
+    let payment = payment_of(state, tenant, Purpose::Checkout, token).await?;
+    let project = repo::projects::get(&state.db, payment.project_id).await?.ok_or_else(AppError::not_found)?;
+    let options = if payment.status == PaymentStatus::Pending && payment.method.is_none() {
+        let rows = connections::in_effect(state, tenant.workspace_id, payment.project_id).await?;
+        options(&rows, payment.mode)
+    } else {
+        Vec::new()
+    };
+    Ok(Page { payment, options, project_name: project.name, token: token.to_owned() })
+}
+
+/// What the page's poll answers.
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub status: PaymentStatus,
+    /// Where the page goes once paid.
+    pub redirect: Option<String>,
+}
+
+pub async fn status(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<Status> {
+    let payment = payment_of(state, tenant, Purpose::Checkout, token).await?;
+    let redirect = match payment.status {
+        PaymentStatus::Paid => payment.success_url,
+        _ => None,
+    };
+    Ok(Status { status: payment.status, redirect })
+}
+
+/// Distinct random unique codes to try (1–999).
+fn unique_codes(count: usize) -> AppResult<Vec<i32>> {
+    let mut codes = Vec::with_capacity(count);
+    for _ in 0..count * 4 {
+        let bytes = crate::crypto::random_array::<2>()?;
+        let code = i32::from(u16::from_be_bytes(bytes) % 999) + 1;
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+        if codes.len() == count {
+            break;
+        }
+    }
+    Ok(codes)
+}
+
+/// The payer chose `method` (and a bank or wallet). Opens the provider
+/// transaction, or gives a manual transfer its unique code. The first
+/// choice stands: a second request answers the payment as it is.
+///
+/// `Err` with `ErrorCode::Conflict` carries the provider's refusal, to
+/// show on the page.
+pub async fn choose(
+    state: &AppState,
+    tenant: &Tenant,
+    token: &str,
+    method: Method,
+    channel: Option<&str>,
+) -> AppResult<PaymentRow> {
+    let payment = payment_of(state, tenant, Purpose::Checkout, token).await?;
+    if payment.status != PaymentStatus::Pending || payment.method.is_some() {
+        return Ok(payment);
+    }
+    let rows = connections::in_effect(state, tenant.workspace_id, payment.project_id).await?;
+    let connection =
+        connections::serving(&rows, payment.mode, method).ok_or_else(AppError::no_payment_connection)?.clone();
+    let kind =
+        ProviderKind::parse(&connection.provider).ok_or_else(|| AppError::internal("unknown payment provider"))?;
+    let claimed = {
+        let mut conn = connect(state, tenant.workspace_id).await?;
+        match payments::claim_method(&mut conn, payment.id, method, kind, connection.id).await? {
+            Some(row) => row,
+            // Chosen by another request, or expired meanwhile.
+            None => return payments::get(&mut conn, payment.id).await?.ok_or_else(AppError::not_found),
+        }
+    };
+    let Some(adapter) = provider::provider(kind) else {
+        let instructions = Instructions {
+            bank: connection.bank_name.clone(),
+            account_number: connection.bank_account_number.clone(),
+            account_holder: connection.bank_account_holder.clone(),
+            ..Default::default()
+        };
+        let mut conn = connect(state, tenant.workspace_id).await?;
+        return match payments::set_unique_code(&mut conn, claimed.id, &instructions, &unique_codes(12)?).await? {
+            Some(row) => Ok(row),
+            None => {
+                payments::release_method(&mut conn, claimed.id).await?;
+                Err(AppError::conflict(
+                    ErrorCode::Conflict,
+                    "Too many transfers of this amount are waiting; try again in a moment.",
+                ))
+            }
+        };
+    };
+    // The provider is called without holding a database connection.
+    let credentials = connections::credentials(state, &connection)?;
+    let ctx = Ctx { state, mode: claimed.mode, credentials: &credentials };
+    let back = checkout_url(state, &tenant.slug, claimed.id).await?;
+    let now = OffsetDateTime::now_utc();
+    let opened = adapter
+        .create(
+            &ctx,
+            &NewTransaction {
+                reference: &claimed.reference,
+                amount: claimed.amount,
+                currency: &claimed.currency,
+                method,
+                channel,
+                description: &claimed.product_name,
+                expires_at: claimed.expires_at,
+                return_url: &back,
+                now,
+            },
+        )
+        .await;
+    let mut conn = connect(state, tenant.workspace_id).await?;
+    match opened {
+        Ok(transaction) => {
+            match payments::set_transaction(&mut conn, claimed.id, &transaction.provider_ref, &transaction.instructions)
+                .await?
+            {
+                Some(row) => Ok(row),
+                None => payments::get(&mut conn, claimed.id).await?.ok_or_else(AppError::not_found),
+            }
+        }
+        Err(err) => {
+            payments::release_method(&mut conn, claimed.id).await?;
+            let line = format!("{}: {}", connection.provider, err.message());
+            payments::note(&mut conn, claimed.id, "checkout", "pending", &line).await?;
+            drop(conn);
+            Err(provider_failure(state, &connection, err).await)
+        }
+    }
+}
+
+/// Records what a failed provider call says about the connection and
+/// turns it into the answer for the caller.
+async fn provider_failure(state: &AppState, connection: &ConnectionRow, err: ProviderError) -> AppError {
+    match err {
+        ProviderError::Auth(message) => {
+            if let Err(db) =
+                repo::billing::set_connection_status(&state.db, connection.id, "error", Some(&message)).await
+            {
+                tracing::warn!(error = %db, "could not record the connection's status");
+            }
+            AppError::conflict(ErrorCode::Conflict, "The payment provider refused the seller's credentials.")
+        }
+        ProviderError::Rejected(message) => {
+            AppError::conflict(ErrorCode::Conflict, format!("The payment provider refused: {message}"))
+        }
+        ProviderError::Unavailable(message) => {
+            tracing::warn!(connection = %connection.id, provider = %connection.provider, %message, "provider call failed");
+            AppError::database_unavailable().with_detail("The payment provider did not answer; try again.")
+        }
+    }
+}
+
+// --------------------------------------------------------- provider truth
+
+fn receipt_mail(payment: &PaymentRow, project_name: &str, link: &str) -> (String, String) {
+    let subject = format!("Receipt for {} ({})", payment.product_name, payment.reference);
+    let body = format!(
+        "Thank you. Your payment to {project_name} was received.\n\n\
+         Item: {}\nAmount: {} {}\nReference: {}\n\nYour receipt: {link}\n",
+        payment.product_name, payment.currency, payment.amount, payment.reference
+    );
+    (subject, body)
+}
+
+/// Marks `payment` paid with everything that follows (receipt email
+/// included). `None`: it was paid already.
+pub async fn settle(
+    state: &AppState,
+    workspace_id: Uuid,
+    slug: &str,
+    payment: &PaymentRow,
+    cause: &Cause<'_>,
+) -> AppResult<Option<PaymentRow>> {
+    let project_name = repo::projects::get(&state.db, payment.project_id).await?.map(|p| p.name).unwrap_or_default();
+    let link = receipt_url(state, slug, payment.id).await?;
+    let (subject, body) = receipt_mail(payment, &project_name, &link);
+    let mut conn = connect(state, workspace_id).await?;
+    let paid = payments::settle(&mut conn, payment.id, cause, Some(&Mail { subject: &subject, body: &body })).await?;
+    drop(conn);
+    if paid.as_ref().is_some_and(|p| p.kind == ProductKind::Subscription) {
+        crate::billing::touch_subscriptions(state, workspace_id).await;
+    }
+    if paid.as_ref().is_some_and(|p| p.kind == ProductKind::TopUp) {
+        crate::billing::touch_entries(state, workspace_id).await;
+    }
+    Ok(paid)
+}
+
+/// Records a refund up to `total` with its credit-note email.
+pub async fn refund(
+    state: &AppState,
+    workspace_id: Uuid,
+    slug: &str,
+    payment: &PaymentRow,
+    total: i64,
+    cause: &Cause<'_>,
+    request_key: Option<&str>,
+) -> AppResult<Option<payments::Refunded>> {
+    let link = receipt_url(state, slug, payment.id).await?;
+    let subject = format!("Refund for {} ({})", payment.product_name, payment.reference);
+    let body = format!(
+        "A refund was recorded for your payment {}.\n\nRefunded in total: {} {}\n\nReceipt and credit note: {link}\n",
+        payment.reference,
+        payment.currency,
+        total.min(payment.amount)
+    );
+    let mut conn = connect(state, workspace_id).await?;
+    let mail = Mail { subject: &subject, body: &body };
+    let done = payments::refund(&mut conn, payment.id, total, cause, request_key, Some(&mail)).await?;
+    drop(conn);
+    if done.as_ref().is_some_and(|r| r.clawed_back > 0) {
+        crate::billing::touch_entries(state, workspace_id).await;
+    }
+    Ok(done)
+}
+
+/// Applies what the provider says about `payment` (the only way a provider
+/// payment changes status).
+async fn apply(
+    state: &AppState,
+    workspace_id: Uuid,
+    slug: &str,
+    payment: &PaymentRow,
+    remote: &RemoteState,
+    source: &str,
+) -> AppResult<()> {
+    let mut cause = Cause::new(source);
+    cause.payment_ref = remote.payment_ref.as_deref();
+    let was_paid =
+        matches!(payment.status, PaymentStatus::Paid | PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded);
+    match remote.status {
+        RemoteStatus::Paid => {
+            let mut current = payment.clone();
+            if !was_paid {
+                // The provider's amount must be ours: a transaction for
+                // another amount under our reference is not this payment.
+                if remote.amount.is_some_and(|amount| amount != payment.amount) {
+                    let line = format!(
+                        "the provider reports {} paid, the payment is {}: not marked paid",
+                        remote.amount.unwrap_or(0),
+                        payment.amount
+                    );
+                    tracing::error!(payment = %payment.id, "{line}");
+                    let mut conn = connect(state, workspace_id).await?;
+                    payments::note(&mut conn, payment.id, source, payment.status.as_str(), &line).await?;
+                    return Ok(());
+                }
+                if let Some(paid) = settle(state, workspace_id, slug, payment, &cause).await? {
+                    current = paid;
+                }
+            }
+            if remote.refunded > current.refunded_amount {
+                refund(state, workspace_id, slug, &current, remote.refunded, &cause, None).await?;
+            }
+        }
+        RemoteStatus::Failed | RemoteStatus::Expired if payment.status.is_open() => {
+            let status =
+                if remote.status == RemoteStatus::Failed { PaymentStatus::Failed } else { PaymentStatus::Expired };
+            let mut conn = connect(state, workspace_id).await?;
+            payments::close(&mut conn, payment.id, status, &cause).await?;
+        }
+        RemoteStatus::Pending if payment.status.is_open() && payment.expires_at <= OffsetDateTime::now_utc() => {
+            let mut conn = connect(state, workspace_id).await?;
+            cause.detail = Some("not paid in time");
+            payments::close(&mut conn, payment.id, PaymentStatus::Expired, &cause).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Asks the provider about `payment` and applies the answer.
+pub async fn sync(
+    state: &AppState,
+    workspace_id: Uuid,
+    slug: &str,
+    connection: &ConnectionRow,
+    payment: &PaymentRow,
+    source: &str,
+) -> AppResult<()> {
+    let kind = ProviderKind::parse(&connection.provider);
+    let (Some(adapter), Some(provider_ref)) = (kind.and_then(provider::provider), payment.provider_ref.as_deref())
+    else {
+        return Ok(());
+    };
+    let credentials = connections::credentials(state, connection)?;
+    let ctx = Ctx { state, mode: payment.mode, credentials: &credentials };
+    let remote = match adapter.lookup(&ctx, &payment.reference, provider_ref).await {
+        Ok(remote) => remote,
+        Err(err) => return Err(provider_failure(state, connection, err).await),
+    };
+    if connection.status != "connected" {
+        repo::billing::set_connection_status(&state.db, connection.id, "connected", None).await?;
+    }
+    apply(state, workspace_id, slug, payment, &remote, source).await?;
+    let mut conn = connect(state, workspace_id).await?;
+    payments::checked(&mut conn, payment.id, remote.payment_ref.as_deref()).await?;
+    Ok(())
+}
+
+/// What a notification did (the HTTP answer is `200` for all but
+/// `Unavailable`, so a provider retries only what can succeed later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notified {
+    Applied,
+    /// Bad signature, unknown connection or reference, a replay.
+    Ignored(&'static str),
+}
+
+/// `POST /webhooks/{connection_id}`: checks the signature, finds the
+/// payment, and looks its status up at the provider.
+pub async fn notify(
+    state: &AppState,
+    tenant: &Tenant,
+    connection_id: Uuid,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) -> AppResult<Notified> {
+    ensure_ready(state)?;
+    state.billing.notify_rate.check(&connection_id)?;
+    let connection = match repo::billing::connection(&state.db, connection_id).await? {
+        Some(row) if row.workspace_id == tenant.workspace_id && row.enabled => row,
+        _ => return Ok(Notified::Ignored("unknown connection")),
+    };
+    let Some(adapter) = ProviderKind::parse(&connection.provider).and_then(provider::provider) else {
+        return Ok(Notified::Ignored("no notifications for this provider"));
+    };
+    let credentials = connections::credentials(state, &connection)?;
+    let notification = match adapter.verify(&credentials, headers, body, OffsetDateTime::now_utc()) {
+        Ok(notification) => notification,
+        Err(NotificationError::Unverified) => return Ok(Notified::Ignored("signature")),
+        Err(NotificationError::Malformed) => return Ok(Notified::Ignored("malformed")),
+    };
+    let mut conn = connect(state, tenant.workspace_id).await?;
+    let payment = match &notification.target {
+        Target::Reference(reference) => payments::by_reference(&mut conn, reference).await?,
+        Target::ProviderRef(provider_ref) => payments::by_provider_ref(&mut conn, connection.id, provider_ref).await?,
+        Target::PaymentRef(payment_ref) => payments::by_payment_ref(&mut conn, connection.id, payment_ref).await?,
+        Target::None => None,
+    };
+    // Ours, and opened through this connection (its key signed the notice).
+    let Some(payment) = payment.filter(|p| p.connection_id == Some(connection.id)) else {
+        payments::remember_event(&mut conn, connection.id, &notification.event_key, None).await?;
+        return Ok(Notified::Ignored("unknown reference"));
+    };
+    if payments::seen_event(&mut conn, connection.id, &notification.event_key).await? {
+        return Ok(Notified::Ignored("replay"));
+    }
+    drop(conn);
+    sync(state, tenant.workspace_id, &tenant.slug, &connection, &payment, "notification").await?;
+    // Stored after it was applied: a failed attempt is retried by the provider.
+    let mut conn = connect(state, tenant.workspace_id).await?;
+    payments::remember_event(&mut conn, connection.id, &notification.event_key, Some(payment.id)).await?;
+    Ok(Notified::Applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(mode: &str) -> ConnectionRow {
+        ConnectionRow {
+            id: Uuid::nil(),
+            workspace_id: Uuid::nil(),
+            project_id: None,
+            provider: "midtrans".to_owned(),
+            mode: mode.to_owned(),
+            methods: vec!["qris".to_owned(), "virtual_account".to_owned()],
+            enabled: true,
+            status: "connected".to_owned(),
+            status_message: None,
+            bank_name: None,
+            bank_account_number: None,
+            bank_account_holder: None,
+            credentials_key_id: None,
+            credentials_sealed: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn the_environment_decides_the_mode() {
+        let (test, live) = ([connection("test")], [connection("live")]);
+        let both = [connection("test"), connection("live")];
+        assert_eq!(mode_for("production", false, &both), Some(Mode::Live));
+        assert_eq!(mode_for("production", false, &test), None);
+        assert_eq!(mode_for("production", true, &test), Some(Mode::Test));
+        assert_eq!(mode_for("production", true, &both), Some(Mode::Live));
+        assert_eq!(mode_for("preview", false, &both), Some(Mode::Test));
+        assert_eq!(mode_for("preview", true, &live), None);
+        assert_eq!(mode_for("production", true, &[]), None);
+    }
+
+    #[test]
+    fn options_follow_the_connections() {
+        let rows = [connection("test")];
+        let found = options(&rows, Mode::Test);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[1],
+            MethodOption { method: Method::VirtualAccount, channels: vec!["bca", "bni", "bri", "permata"] }
+        );
+        assert!(options(&rows, Mode::Live).is_empty());
+    }
+
+    #[test]
+    fn urls_emails_and_codes() {
+        let mut errors = Vec::new();
+        assert!(return_url("u", Some("https://app.example.com/done?x=1".into()), &mut errors).is_some());
+        assert!(return_url("u", Some("http://localhost:3000/done".into()), &mut errors).is_some());
+        assert!(return_url("u", None, &mut errors).is_none());
+        assert!(errors.is_empty());
+        for bad in ["http://app.example.com/", "javascript:alert(1)", "https://u:p@example.com/", "/relative"] {
+            return_url("u", Some(bad.into()), &mut errors);
+        }
+        assert_eq!(errors.len(), 4);
+        assert!(
+            is_email("a@example.com") && !is_email("a@b") && !is_email("@example.com") && !is_email("a b@example.com")
+        );
+        let codes = unique_codes(12).unwrap_or_default();
+        assert_eq!(codes.len(), 12);
+        assert!(codes.iter().all(|c| (1..=999).contains(c)));
+    }
+}
