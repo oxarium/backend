@@ -111,7 +111,9 @@ async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<
         let attempt = PgPoolOptions::new()
             .max_connections(max_connections)
             .min_connections(1)
-            .acquire_timeout(Duration::from_secs(5))
+            // Waits out a control-database restart (self-host.md): sqlx keeps
+            // reconnecting with backoff until then.
+            .acquire_timeout(Duration::from_secs(15))
             // Each idle server process holds ~5-12 MB of caches: an idle
             // pool shrinks back to one within a minute (1 GB servers). Under
             // light periodic work `shrink_idle` does it (see there).
