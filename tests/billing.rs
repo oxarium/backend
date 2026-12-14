@@ -33,6 +33,7 @@ impl Shop {
             for (k, v) in env {
                 vars.insert(k.to_owned(), v);
             }
+            vars.insert("MAIL_CAPTURE".to_owned(), "on".to_owned());
         })
         .await;
         let (project, environment) =
@@ -288,6 +289,24 @@ async fn midtrans_qris_from_checkout_to_refund() {
     assert_eq!(shop.count("SELECT count(*) FROM billing.receipts").await, 1);
     assert_eq!(shop.stack.events("payment.paid").await, 1);
     assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'receipt'").await, 1);
+    // The receipt email leaves (the relay after the change sends it), once.
+    let ws = shop.stack.owner.workspace_id;
+    let state = &shop.stack.app.state;
+    let mut sent = 0;
+    for _ in 0..50 {
+        sent =
+            shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'receipt' AND sent_at IS NOT NULL").await;
+        if sent == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(sent, 1, "the receipt email was sent");
+    assert_eq!(oxarium_backend::billing::jobs::send_mail(state, ws).await.unwrap(), 0, "and only once");
+    let mails: Vec<_> = state.mailer.captured().into_iter().filter(|m| m.to == "alice@example.com").collect();
+    assert_eq!(mails.len(), 1, "{:?}", mails.iter().map(|m| &m.subject).collect::<Vec<_>>());
+    assert!(mails[0].text.contains(&reference), "{}", mails[0].text);
+    assert!(mails[0].text.contains("/receipts/"), "{}", mails[0].text);
     assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements").await, 1);
     let r = shop.api(Method::GET, &format!("/v1/users/{alice}/entitlements"), None, None).await;
     assert_eq!(r.body["data"][0]["entitlement"], "pro", "{}", r.text);
@@ -603,6 +622,21 @@ async fn stripe_subscription_renews_reminds_and_ends() {
         oxarium_backend::billing::jobs::subscriptions_of(state, ws).await.unwrap();
     }
     assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'renewal_reminder'").await, 2);
+    assert_eq!(
+        shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'renewal_reminder' AND sent_at IS NULL").await,
+        0,
+        "the reminders were sent"
+    );
+    // Mail that could not leave for 3 days is dropped, not sent late.
+    shop.exec(
+        "INSERT INTO billing.mail_queue (id, project_id, kind, recipient, subject, body_text) \
+         SELECT gen_random_uuid(), project_id, 'receipt', 'late@example.com', 'late', 'late' FROM billing.subscriptions LIMIT 1; \
+         UPDATE billing.mail_queue SET created_at = now() - interval '4 days' WHERE recipient = 'late@example.com'",
+    )
+    .await;
+    oxarium_backend::billing::jobs::send_mail(state, ws).await.unwrap();
+    assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE recipient = 'late@example.com'").await, 0);
+    assert!(!state.mailer.captured().iter().any(|m| m.to == "late@example.com"));
     let list = app.get(&format!("/v1/projects/{}/subscriptions?status=ending", shop.project), &owner.auth).await;
     assert_eq!(list.body["data"].as_array().unwrap().len(), 1, "{}", list.text);
     assert!(list.body["data"][0]["reminder_sent_at"].is_string());
