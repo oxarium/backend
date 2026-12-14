@@ -213,6 +213,57 @@ async fn an_idle_queue_is_not_due() {
     assert_eq!(next().await.unwrap(), None, "the claim never takes a disabled endpoint's retry");
 }
 
+/// Order 31 W1: one endpoint never holds the queue. A claim gives an
+/// endpoint at most 4 attempts in flight on this replica, and redeliver and
+/// test are limited per endpoint.
+#[tokio::test]
+async fn one_endpoint_cannot_hold_the_queue() {
+    let web = FakeWeb::start().await;
+    web.on(|_| Answer::empty(204));
+    let app = spawn(&web).await;
+    let (owner, _, prod, _) = setup(&app).await;
+    let auth = &owner.auth;
+    let slow = app.post(&hooks(prod), auth, json!({ "url": web.url("/slow"), "events": ["user.banned"] })).await;
+    let slow = slow.id_at("/id");
+    let fast = app.post(&hooks(prod), auth, json!({ "url": web.url("/fast"), "events": ["user.created"] })).await;
+    let fast = fast.id_at("/id");
+    for _ in 0..10 {
+        enqueue(&app, "user.banned", prod, json!({})).await.unwrap();
+    }
+    enqueue(&app, "user.created", prod, json!({})).await.unwrap();
+    let claim = async |in_flight: &[(Uuid, i32)]| -> (usize, usize) {
+        let mut tx = app.db.begin().await.unwrap();
+        let rows = oxarium_backend::repo::webhooks::claim_due(&mut tx, 32, 60, 4, in_flight).await.unwrap();
+        tx.commit().await.unwrap();
+        due_now(&app).await;
+        let of = |id: Uuid| rows.iter().filter(|r| r.endpoint_id == id).count();
+        (of(slow), of(fast))
+    };
+    assert_eq!(claim(&[]).await, (4, 1), "4 of the slow endpoint's 10, and the other endpoint's");
+    assert_eq!(claim(&[(slow, 3)]).await, (1, 1), "3 running here: one more");
+    assert_eq!(claim(&[(slow, 4)]).await, (0, 1), "4 running here: none, the other endpoint still goes");
+
+    // Redeliver and test share a limit per endpoint: 10, then 429.
+    let delivery: Uuid = sqlx::query_scalar("SELECT id FROM webhook_deliveries WHERE endpoint_id = $1 LIMIT 1")
+        .bind(slow)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    for i in 0..10 {
+        let r = app.post_empty(&format!("/v1/webhook-deliveries/{delivery}/redeliver"), auth).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{i}: {}", r.text);
+    }
+    let r = app.post_empty(&format!("/v1/webhook-deliveries/{delivery}/redeliver"), auth).await;
+    r.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(r.headers.contains_key("retry-after"));
+    app.post_empty(&format!("/v1/webhooks/{slow}/test"), auth)
+        .await
+        .assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    // Another endpoint has its own allowance.
+    let r = app.post_empty(&format!("/v1/webhooks/{fast}/test"), auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
 #[tokio::test]
 async fn events_are_signed_retried_disabled_and_redelivered() {
     let web = FakeWeb::start().await;
