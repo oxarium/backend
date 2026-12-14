@@ -979,10 +979,23 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         errors.push("DNS_RESOLVER_URL must be an http(s) URL of a DNS-over-HTTPS JSON endpoint".into());
     }
     let acme_directory_url = text("ACME_DIRECTORY_URL");
-    if let Some(url) = &acme_directory_url
-        && !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some())
-    {
-        errors.push("ACME_DIRECTORY_URL must be the http(s) URL of an ACME directory".into());
+    if let Some(url) = &acme_directory_url {
+        // Plain http only to a listed stand-in: the outbound client refuses it elsewhere.
+        let allow: Vec<String> = text("OUTBOUND_ALLOW_HOSTS")
+            .map(|raw| raw.split(',').map(|e| e.trim().to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let ok = url::Url::parse(url).is_ok_and(|u| match (u.scheme(), u.host_str(), u.port_or_known_default()) {
+            ("https", Some(_), _) => true,
+            ("http", Some(host), Some(port)) => crate::outbound::allowed(&allow, host, port),
+            _ => false,
+        });
+        if !ok {
+            errors.push(
+                "ACME_DIRECTORY_URL must be the https URL of an ACME directory (http only for a host in \
+                 OUTBOUND_ALLOW_HOSTS)"
+                    .into(),
+            );
+        }
     }
     let acme_contact_email = text("ACME_CONTACT_EMAIL");
     if acme_contact_email.as_deref().is_some_and(|e| {
@@ -1508,6 +1521,22 @@ mod tests {
     }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn the_acme_directory_is_https_unless_its_host_is_allowed() {
+        let acme_error = |vars: &[(&str, &str)]| {
+            let mut all = vec![("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+            all.extend_from_slice(vars);
+            config(&all).err().is_some_and(|e| e.0.iter().any(|m| m.contains("ACME_DIRECTORY_URL")))
+        };
+        assert!(!acme_error(&[("ACME_DIRECTORY_URL", "https://acme-v02.api.letsencrypt.org/directory")]));
+        assert!(acme_error(&[("ACME_DIRECTORY_URL", "http://ca.example/dir")]));
+        assert!(!acme_error(&[
+            ("ACME_DIRECTORY_URL", "http://pebble:14000/dir"),
+            ("OUTBOUND_ALLOW_HOSTS", "pebble:14000")
+        ]));
+        assert!(acme_error(&[("ACME_DIRECTORY_URL", "ftp://ca.example/dir")]));
+    }
 
     #[test]
     fn requires_database_url_and_key() {
