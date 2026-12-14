@@ -71,6 +71,8 @@ pub struct RateLimits {
     /// workspace and per account (insights.md "Alerts").
     pub alert_message_workspace: Limiter<Uuid>,
     pub alert_message_account: Limiter<Uuid>,
+    /// Redeliver and test sends per webhook endpoint (auth.md "Fairness").
+    pub webhook_send_endpoint: Limiter<Uuid>,
 }
 
 impl RateLimits {
@@ -85,6 +87,7 @@ impl RateLimits {
             import_workspace: Limiter::new(10, Duration::from_secs(360)),
             alert_message_workspace: Limiter::new(20, Duration::from_secs(180)),
             alert_message_account: Limiter::new(30, Duration::from_secs(120)),
+            webhook_send_endpoint: Limiter::new(10, Duration::from_secs(6)),
         }
     }
 
@@ -98,6 +101,7 @@ impl RateLimits {
         self.sensitive_account.prune();
         self.import_workspace.prune();
         self.alert_message_workspace.prune();
+        self.webhook_send_endpoint.prune();
         self.alert_message_account.prune();
     }
 }

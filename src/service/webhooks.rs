@@ -387,6 +387,7 @@ pub async fn redeliver(state: &AppState, caller: &Caller, delivery_id: Uuid) -> 
     let original = repo::webhooks::get_delivery(&state.db, delivery_id).await?.ok_or_else(AppError::not_found)?;
     let (row, env, access) = endpoint_access(state, caller, original.endpoint_id).await?;
     access.require_in_project(Action::WebhookDeliver, env.project_id)?;
+    state.limits.webhook_send_endpoint.check(&row.id)?;
     if !row.enabled {
         return Err(AppError::conflict(ErrorCode::Conflict, "The webhook endpoint is disabled."));
     }
@@ -414,6 +415,7 @@ pub async fn redeliver(state: &AppState, caller: &Caller, delivery_id: Uuid) -> 
 pub async fn test(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Delivery> {
     let (row, env, access) = endpoint_access(state, caller, id).await?;
     access.require_in_project(Action::WebhookDeliver, env.project_id)?;
+    state.limits.webhook_send_endpoint.check(&row.id)?;
     let mut tx = state.db.begin().await?;
     let delivery = webhooks::queue_test(&mut tx, row.id, env.id).await?;
     tx.commit().await?;
