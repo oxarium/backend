@@ -39,6 +39,8 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vercel: Option<VercelReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biome: Option<super::biome::BiomeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<CutoverReport>,
@@ -204,4 +206,14 @@ pub struct CutoverReport {
     pub variables: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domains: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biome_users: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consents: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlements: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Value>,
 }

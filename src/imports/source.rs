@@ -40,6 +40,12 @@ pub struct Sealed {
     pub database_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_certificate: Option<String>,
+    /// Biome: the Aplikasi's prefix and the ledger (not secret; kept with
+    /// the source because the cutover needs them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biome_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biome_ledger: Option<String>,
 }
 
 /// A parsed connection string. Deliberately no `Debug`: the password must

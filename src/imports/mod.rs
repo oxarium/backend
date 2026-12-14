@@ -1,4 +1,4 @@
-//! Imports from Supabase and Vercel (migration.md, MG-02–MG-04).
+//! Imports from Biome, Supabase and Vercel (migration.md, MG-01–MG-04).
 //!
 //! The API ([`crate::service::imports`]) creates an import and its preview
 //! environment and reads Vercel while the token is in the request; a worker
@@ -9,6 +9,7 @@
 //! replica and run again (the restore is one transaction, the other steps
 //! are idempotent).
 
+pub mod biome;
 pub mod catalog;
 pub mod job;
 pub mod report;
