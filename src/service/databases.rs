@@ -222,8 +222,8 @@ async fn hold(state: &AppState, audit: &AuditCtx, h: Hold<'_>) -> AppResult<Appr
         &NewApproval {
             id: Uuid::now_v7(),
             workspace_id: h.workspace_id,
-            project_id: h.project_id,
-            environment_id: h.environment_id,
+            project_id: Some(h.project_id),
+            environment_id: Some(h.environment_id),
             action: h.action,
             key: None,
             replaces_existing: false,
@@ -238,6 +238,7 @@ async fn hold(state: &AppState, audit: &AuditCtx, h: Hold<'_>) -> AppResult<Appr
                 fingerprint: h.fingerprint,
             }),
             compute: None,
+            billing: None,
         },
     )
     .await?;
@@ -1775,7 +1776,7 @@ pub async fn apply_approved(
     let effects = match locked.action {
         ApprovalAction::DatabaseCreate => {
             ensure_enabled(state)?;
-            let env = repo::environments::get_ref(&mut *conn, locked.environment_id)
+            let env = repo::environments::get_ref(&mut *conn, locked.environment()?)
                 .await?
                 .ok_or_else(AppError::not_found)?;
             if repo::databases::live_count(&mut *conn, None, None, Some(env.id)).await? > 0 {

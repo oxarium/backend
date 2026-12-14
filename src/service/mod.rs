@@ -134,6 +134,12 @@ impl<'a> NewEvent<'a> {
         self
     }
 
+    /// The project when there is one (workspace-level approvals have none).
+    pub fn maybe_project(mut self, project_id: Option<Uuid>) -> Self {
+        self.project_id = project_id;
+        self
+    }
+
     pub fn meta(mut self, metadata: Value) -> Self {
         self.metadata = metadata;
         self

@@ -1307,7 +1307,7 @@ pub async fn apply_approved(conn: &mut PgConnection, locked: &repo::approvals::L
         None,
     )
     .await?;
-    let effects = Effects { attention: vec![locked.environment_id], ..Effects::default() };
+    let effects = Effects { attention: vec![locked.environment()?], ..Effects::default() };
     Ok((json!({ "applied": applied, "deployment_id": deployment_id }), effects))
 }
 

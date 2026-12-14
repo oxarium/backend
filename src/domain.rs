@@ -283,11 +283,26 @@ text_enum!(
         ServiceUpdate => "service.update",
         ServiceRemove => "service.remove",
         ServiceRun => "service.run",
+        BillingConnection => "billing.connection",
+        BillingProduct => "billing.product",
+        BillingEntitlement => "billing.entitlement",
+        LedgerAdjust => "ledger.adjust",
         MigrationCutover => "migration.cutover",
     }
 );
 
 impl ApprovalAction {
+    /// A token's money writes (billing.md "Approvals of a token's money writes").
+    pub fn is_money(self) -> bool {
+        matches!(
+            self,
+            ApprovalAction::LedgerAdjust
+                | ApprovalAction::BillingConnection
+                | ApprovalAction::BillingProduct
+                | ApprovalAction::BillingEntitlement
+        )
+    }
+
     /// Approving these runs nothing: the requester retries with `X-Approval-Id`.
     pub fn is_retry_gated(self) -> bool {
         matches!(

@@ -744,8 +744,8 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
         &repo::approvals::NewApproval {
             id: Uuid::now_v7(),
             workspace_id: d.workspace_id,
-            project_id: d.project_id,
-            environment_id: d.environment_id,
+            project_id: Some(d.project_id),
+            environment_id: Some(d.environment_id),
             action: ApprovalAction::DeploymentRelease,
             key: None,
             replaces_existing: false,
@@ -759,6 +759,7 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
                 detail: detail.chars().take(300).collect(),
                 params: json!({ "deployment_id": d.id }),
             }),
+            billing: None,
         },
     )
     .await?;

@@ -205,11 +205,12 @@ pub struct ApiTokenCreated {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ApprovalResource {
-    pub project_id: Uuid,
-    pub project_name: String,
-    pub environment_id: Uuid,
-    pub environment_name: String,
-    pub environment_kind: EnvironmentKind,
+    /// `None` only for a workspace-level `ledger.adjust` or `billing.connection`.
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
+    pub environment_id: Option<Uuid>,
+    pub environment_name: Option<String>,
+    pub environment_kind: Option<EnvironmentKind>,
     /// `variable.*` only.
     pub key: Option<String>,
     pub replaces_existing: bool,

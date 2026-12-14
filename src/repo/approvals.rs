@@ -16,12 +16,11 @@ pub const TTL_DAYS: i32 = 7;
 struct ApprovalRow {
     id: Uuid,
     workspace_id: Uuid,
-    project_id: Uuid,
-    project_name: String,
-    environment_id: Uuid,
-    environment_name: String,
-    #[sqlx(try_from = "String")]
-    environment_kind: EnvironmentKind,
+    project_id: Option<Uuid>,
+    project_name: Option<String>,
+    environment_id: Option<Uuid>,
+    environment_name: Option<String>,
+    environment_kind: Option<String>,
     #[sqlx(try_from = "String")]
     action: ApprovalAction,
     key: Option<String>,
@@ -62,7 +61,7 @@ impl From<ApprovalRow> for Approval {
                 project_name: r.project_name,
                 environment_id: r.environment_id,
                 environment_name: r.environment_name,
-                environment_kind: r.environment_kind,
+                environment_kind: r.environment_kind.as_deref().and_then(EnvironmentKind::parse),
                 key: r.key,
                 replaces_existing: r.replaces_existing,
                 database_id: r.database_id,
@@ -85,8 +84,9 @@ impl From<ApprovalRow> for Approval {
 pub struct NewApproval<'a> {
     pub id: Uuid,
     pub workspace_id: Uuid,
-    pub project_id: Uuid,
-    pub environment_id: Uuid,
+    /// `None` only for a workspace-level `ledger.adjust` or `billing.connection`.
+    pub project_id: Option<Uuid>,
+    pub environment_id: Option<Uuid>,
     pub action: ApprovalAction,
     /// `variable.*` only.
     pub key: Option<&'a str>,
@@ -99,6 +99,17 @@ pub struct NewApproval<'a> {
     pub database: Option<DatabaseTarget<'a>>,
     /// `deployment.*` and `service.*` only.
     pub compute: Option<ComputeTarget>,
+    /// `billing.*` and `ledger.adjust` only.
+    pub billing: Option<BillingTarget>,
+}
+
+/// What a money write held for approval is about (billing.md "Approvals of a
+/// token's money writes"). Credentials go in [`NewApproval::value`], sealed.
+pub struct BillingTarget {
+    /// Shown to approvers (≤ 300 characters); never a credential.
+    pub detail: String,
+    /// The request to run on approval, without credentials.
+    pub params: Value,
 }
 
 /// What a `deployment.release` or `service.*` approval is about.
@@ -148,8 +159,20 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
     .bind(a.reason)
     .bind(a.database.as_ref().map(|d| d.id))
     .bind(a.database.as_ref().map(|d| d.db_ref))
-    .bind(a.database.as_ref().map(|d| d.detail.as_str()).or(a.compute.as_ref().map(|c| c.detail.as_str())))
-    .bind(a.database.as_ref().map(|d| &d.params).or(a.compute.as_ref().map(|c| &c.params)))
+    .bind(
+        a.database
+            .as_ref()
+            .map(|d| d.detail.as_str())
+            .or(a.compute.as_ref().map(|c| c.detail.as_str()))
+            .or(a.billing.as_ref().map(|b| b.detail.as_str())),
+    )
+    .bind(
+        a.database
+            .as_ref()
+            .map(|d| &d.params)
+            .or(a.compute.as_ref().map(|c| &c.params))
+            .or(a.billing.as_ref().map(|b| &b.params)),
+    )
     .bind(a.database.as_ref().and_then(|d| d.fingerprint.map(|f| f.to_vec())))
     .bind(a.compute.as_ref().and_then(|c| c.deployment_id))
     .bind(a.compute.as_ref().and_then(|c| c.service_id))
@@ -167,7 +190,7 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Approval>, 
                 a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
-         FROM approvals a JOIN projects p ON p.id = a.project_id JOIN environments e ON e.id = a.environment_id \
+         FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
          WHERE a.id = $1",
     )
     .bind(id)
@@ -190,7 +213,7 @@ pub async fn list(
                 a.deployment_id, a.service_id, a.detail, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END AS status, \
                 a.requested_by_type, a.requested_by_id, a.requested_by_name, a.requested_at, a.expires_at, \
                 a.decided_by_type, a.decided_by_id, a.decided_by_name, a.decided_at, a.note, a.reason \
-         FROM approvals a JOIN projects p ON p.id = a.project_id JOIN environments e ON e.id = a.environment_id \
+         FROM approvals a LEFT JOIN projects p ON p.id = a.project_id LEFT JOIN environments e ON e.id = a.environment_id \
          WHERE a.workspace_id = $1 \
            AND ($2::uuid IS NULL OR a.project_id = $2) \
            AND ($3::uuid IS NULL OR a.id < $3) \
@@ -214,8 +237,8 @@ pub async fn list(
 pub struct Locked {
     pub id: Uuid,
     pub workspace_id: Uuid,
-    pub project_id: Uuid,
-    pub environment_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub environment_id: Option<Uuid>,
     #[sqlx(try_from = "String")]
     pub action: ApprovalAction,
     pub key: Option<String>,
@@ -235,6 +258,16 @@ pub struct Locked {
 }
 
 impl Locked {
+    /// The project of an approval that must have one (all but workspace money writes).
+    pub fn project(&self) -> Result<Uuid, crate::error::AppError> {
+        self.project_id.ok_or_else(|| crate::error::AppError::internal("approval without a project"))
+    }
+
+    /// The environment of an approval that must have one.
+    pub fn environment(&self) -> Result<Uuid, crate::error::AppError> {
+        self.environment_id.ok_or_else(|| crate::error::AppError::internal("approval without an environment"))
+    }
+
     /// Name shown in audit events about the approval.
     pub fn subject(&self) -> &str {
         self.key.as_deref().unwrap_or(self.action.as_str())
@@ -300,6 +333,29 @@ pub async fn expire_due(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<u
     .execute(db)
     .await?;
     Ok(done.rows_affected())
+}
+
+/// A pending money write of the same requester with the same dedupe value
+/// (a ledger move's `Idempotency-Key`): a repeated request finds it.
+pub async fn pending_with_dedupe(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    action: ApprovalAction,
+    requested_by_id: Uuid,
+    dedupe: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM approvals \
+          WHERE workspace_id = $1 AND action = $2 AND requested_by_id = $3 AND status = 'pending' \
+            AND expires_at > now() AND params->>'dedupe' = $4 \
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(action.as_str())
+    .bind(requested_by_id)
+    .bind(dedupe)
+    .fetch_optional(db)
+    .await
 }
 
 /// Consumes an approved retry-gated approval (`X-Approval-Id`): single use,

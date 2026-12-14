@@ -628,8 +628,8 @@ async fn hold(
         &repo::approvals::NewApproval {
             id: Uuid::now_v7(),
             workspace_id: env.workspace_id,
-            project_id: env.project_id,
-            environment_id: env.id,
+            project_id: Some(env.project_id),
+            environment_id: Some(env.id),
             action,
             key: None,
             replaces_existing: false,
@@ -643,6 +643,7 @@ async fn hold(
                 detail: detail.chars().take(300).collect(),
                 params,
             }),
+            billing: None,
         },
     )
     .await?;
@@ -1017,7 +1018,7 @@ pub async fn apply_approved(
     requester: &Actor,
 ) -> AppResult<(Value, Effects)> {
     let service_id = locked.service_id.ok_or_else(|| AppError::internal("service approval without a service"))?;
-    let Some(env) = repo::compute::lock_environment(conn, locked.environment_id).await? else {
+    let Some(env) = repo::compute::lock_environment(conn, locked.environment()?).await? else {
         return Ok((json!({ "applied": false }), Effects::default()));
     };
     let extra = json!({ "approval_id": locked.id, "requested_by": requester });

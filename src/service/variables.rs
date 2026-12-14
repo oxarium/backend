@@ -82,8 +82,8 @@ pub async fn set(
             NewApproval {
                 id: approval_id,
                 workspace_id: env.workspace_id,
-                project_id: env.project_id,
-                environment_id: env.id,
+                project_id: Some(env.project_id),
+                environment_id: Some(env.id),
                 action: ApprovalAction::VariableSet,
                 key: Some(key),
                 replaces_existing,
@@ -92,6 +92,7 @@ pub async fn set(
                 reason: audit.reason.as_deref(),
                 database: None,
                 compute: None,
+                billing: None,
             },
         )
         .await?;
@@ -136,8 +137,8 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
             NewApproval {
                 id: Uuid::now_v7(),
                 workspace_id: env.workspace_id,
-                project_id: env.project_id,
-                environment_id: env.id,
+                project_id: Some(env.project_id),
+                environment_id: Some(env.id),
                 action: ApprovalAction::VariableDelete,
                 key: Some(key),
                 replaces_existing: true,
@@ -146,6 +147,7 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid, key
                 reason: audit.reason.as_deref(),
                 database: None,
                 compute: None,
+                billing: None,
             },
         )
         .await?;

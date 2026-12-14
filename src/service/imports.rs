@@ -739,8 +739,8 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
         &repo::approvals::NewApproval {
             id: Uuid::now_v7(),
             workspace_id: row.workspace_id,
-            project_id: row.project_id,
-            environment_id: prod.id,
+            project_id: Some(row.project_id),
+            environment_id: Some(prod.id),
             action: ApprovalAction::MigrationCutover,
             key: None,
             replaces_existing: false,
@@ -754,6 +754,7 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
                 detail: cutover_detail(&report),
                 params: json!({ "import_id": row.id }),
             }),
+            billing: None,
         },
     )
     .await?;
