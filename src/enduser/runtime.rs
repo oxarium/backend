@@ -79,7 +79,7 @@ pub fn router(state: AppState) -> Router {
         // `/v1/me` and the server API of project backends.
         .merge(crate::enduser::api::routes())
         // Billing's server API, provider notifications and pay pages.
-        .merge(crate::billing::runtime::routes())
+        .merge(crate::billing::runtime::routes(&state))
         .route(
             "/v1/events",
             axum::routing::post(track_event)

@@ -104,6 +104,11 @@ pub struct Billing {
     /// Notifications per workspace before the connection is known: bounds
     /// the lookups made for made-up connection ids (200 a second).
     pub notify_workspace_rate: Limiter<Uuid>,
+    /// Pay and receipt pages per client address: 120, then 2 a second.
+    pub page_rate: Limiter<std::net::IpAddr>,
+    /// QR images per payment token (each a provider fetch): 10, then one
+    /// per 30 s.
+    pub qr_rate: Limiter<String>,
     ledger_slots: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
     /// Provider calls of the timers in flight (at most 8).
     pub provider_calls: Arc<Semaphore>,
@@ -128,6 +133,8 @@ impl Default for Billing {
             ledger_rate: Limiter::new(100, Duration::from_millis(10)),
             notify_rate: Limiter::new(100, Duration::from_millis(10)),
             notify_workspace_rate: Limiter::new(200, Duration::from_millis(5)),
+            page_rate: Limiter::new(120, Duration::from_millis(500)),
+            qr_rate: Limiter::new(10, Duration::from_secs(30)),
             ledger_slots: Mutex::new(HashMap::new()),
             provider_calls: Arc::new(Semaphore::new(8)),
             ticks: std::sync::atomic::AtomicU64::new(0),
@@ -160,6 +167,8 @@ impl Billing {
         self.ledger_rate.prune();
         self.notify_rate.prune();
         self.notify_workspace_rate.prune();
+        self.page_rate.prune();
+        self.qr_rate.prune();
         self.ledger_slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

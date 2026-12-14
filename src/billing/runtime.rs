@@ -43,7 +43,7 @@ const PROOF_BODY_MAX: usize = PROOF_MAX + 16 * 1024;
 /// Provider notifications (billing.md "Limits").
 const NOTIFICATION_MAX: usize = 256 * 1024;
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/checkouts", post(create_checkout))
         .route("/v1/payments", get(list_payments))
@@ -62,6 +62,25 @@ pub fn routes() -> Router<AppState> {
         .route("/pay/{token}/proof", post(pay_proof).layer(DefaultBodyLimit::max(PROOF_BODY_MAX)))
         .route("/receipts/{token}", get(receipt_page))
         .layer(axum::middleware::from_fn(crate::http::inflight::shed_pool_timeouts))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), page_limit))
+}
+
+/// The pay and receipt pages, per client address (billing.md "Limits").
+async fn page_limit(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if !path.starts_with("/pay/") && !path.starts_with("/receipts/") {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let address = crate::enduser::limits::address_key(crate::http::extract::client_ip(&parts, &state));
+    if let Err(err) = state.billing.page_rate.check(&address) {
+        return err.into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, body)).await
 }
 
 type Host = Extension<Arc<Tenant>>;
@@ -496,6 +515,8 @@ async fn pay_status(
 /// QR string).
 async fn pay_qr(State(state): State<AppState>, Extension(tenant): Host, Path(token): Path<String>) -> Response {
     let found: AppResult<Response> = async {
+        // Each answer is a fetch from the provider: bounded per payment.
+        state.billing.qr_rate.check(&token)?;
         let page = checkout::page(&state, &tenant, &token).await?;
         let url = page
             .payment
