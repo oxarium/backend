@@ -76,6 +76,9 @@ pub async fn change_role(
     )
     .await?;
     tx.commit().await?;
+    // Again after the commit: a lookup between the change and the commit
+    // read the old role.
+    crate::policy::forget_roles();
     // Tokens made by this member are capped by their (new) role.
     state.tokens.remove_where(|t| t.workspace_id == workspace_id && t.creator_id == account_id);
     state.forget_account_sessions(account_id);
@@ -112,6 +115,7 @@ pub async fn remove(state: &AppState, caller: &Caller, workspace_id: Uuid, accou
     )
     .await?;
     tx.commit().await?;
+    crate::policy::forget_roles();
     state.tokens.remove_where(|t| t.workspace_id == workspace_id && t.creator_id == account_id);
     Ok(())
 }

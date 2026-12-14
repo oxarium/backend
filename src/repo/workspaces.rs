@@ -97,6 +97,7 @@ pub async fn rename(db: impl PgExecutor<'_>, id: Uuid, name: &str) -> Result<Opt
 }
 
 pub async fn delete(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    crate::policy::forget_roles();
     sqlx::query("DELETE FROM workspaces WHERE id = $1").bind(id).execute(db).await.map(|_| ())
 }
 

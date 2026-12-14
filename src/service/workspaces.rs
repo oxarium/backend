@@ -124,6 +124,7 @@ pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "workspace"))?;
     effects.commit(state, tx).await?;
+    crate::policy::forget_roles();
     state.tokens.remove_where(|t| t.workspace_id == workspace_id);
     Ok(())
 }

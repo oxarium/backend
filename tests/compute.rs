@@ -3903,6 +3903,8 @@ async fn github_app_installations_links_and_webhooks() {
         .execute(&app.owner_db)
         .await
         .unwrap();
+    // Changed behind the API's back: roles are cached for a few seconds.
+    oxarium_backend::policy::forget_roles();
     link(&outsider.auth, 77, &stale).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "github_state_invalid");
 
     let repositories = app.get(&format!("{installations}/77/repositories?q=SHOP"), &admin).await;

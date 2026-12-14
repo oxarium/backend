@@ -84,6 +84,7 @@ pub async fn update_role(
     account_id: Uuid,
     role: Role,
 ) -> Result<(), sqlx::Error> {
+    crate::policy::forget_roles();
     sqlx::query("UPDATE memberships SET role = $3 WHERE workspace_id = $1 AND account_id = $2")
         .bind(workspace_id)
         .bind(account_id)
@@ -94,6 +95,7 @@ pub async fn update_role(
 }
 
 pub async fn delete(db: impl PgExecutor<'_>, workspace_id: Uuid, account_id: Uuid) -> Result<(), sqlx::Error> {
+    crate::policy::forget_roles();
     sqlx::query("DELETE FROM memberships WHERE workspace_id = $1 AND account_id = $2")
         .bind(workspace_id)
         .bind(account_id)

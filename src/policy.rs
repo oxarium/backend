@@ -11,6 +11,8 @@
 //! the existence of foreign resources is not revealed. Only when the resource
 //! is visible does an insufficient role or missing scope yield `403 forbidden`.
 
+use std::sync::LazyLock;
+
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -392,7 +394,7 @@ impl Access {
 pub async fn workspace_access(db: &PgPool, principal: &Principal, workspace_id: Uuid) -> AppResult<Access> {
     match principal {
         Principal::Account(account) => {
-            let role = repo::members::role_of(db, workspace_id, account.account_id).await?;
+            let role = role_of(db, workspace_id, account.account_id).await?;
             role.map(|role| Access::for_account(workspace_id, account.account_id, role)).ok_or_else(AppError::not_found)
         }
         Principal::Token(token) => {
@@ -403,6 +405,33 @@ pub async fn workspace_access(db: &PgPool, principal: &Principal, workspace_id: 
             }
         }
     }
+}
+
+/// Members' roles by (workspace, account), cached like sessions and tokens
+/// ([`crate::state::AUTH_CACHE_TTL`], `cache.rs`): every authorized request
+/// needs one, and reads should not wait on the pool for it. Only roles are
+/// cached, not their absence; every change of a membership forgets them all
+/// ([`forget_roles`]), so a change is seen at once on this replica and
+/// within the TTL on others.
+static ROLES: LazyLock<crate::cache::TtlCache<(Uuid, Uuid), Role>> =
+    LazyLock::new(|| crate::cache::TtlCache::new(crate::state::AUTH_CACHE_TTL, 10_000));
+
+async fn role_of(db: &PgPool, workspace_id: Uuid, account_id: Uuid) -> AppResult<Option<Role>> {
+    let key = (workspace_id, account_id);
+    if let Some(role) = ROLES.get(&key) {
+        return Ok(Some(role));
+    }
+    let epoch = ROLES.epoch();
+    let role = repo::members::role_of(db, workspace_id, account_id).await?;
+    if let Some(role) = role {
+        ROLES.insert_if_epoch(epoch, key, role);
+    }
+    Ok(role)
+}
+
+/// Drops the cached roles (a membership changed or went).
+pub fn forget_roles() {
+    ROLES.remove_where(|_| true);
 }
 
 #[cfg(test)]
