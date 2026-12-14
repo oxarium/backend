@@ -77,6 +77,23 @@ pub fn new_db_login() -> AppResult<String> {
     Ok(format!("s_{}", random_string(8, CROCKFORD)?))
 }
 
+/// HMAC-SHA256 of `label` under `key`: a subkey that reveals nothing of `key`.
+#[allow(clippy::expect_used, reason = "HMAC accepts keys of any length")]
+pub fn derive(key: &[u8], label: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(label);
+    mac.finalize().into_bytes().into()
+}
+
+/// `X-Oxarium-Source` for a request of the control plane to `environment_id`
+/// on a router's internal listener: `<environment_id>;<unix_seconds>;<signature>`.
+pub fn internal_source(key: &[u8; 32], environment_id: Uuid, unix_seconds: i64) -> String {
+    let message = format!("{environment_id};{unix_seconds}");
+    let signature = derive(key, message.as_bytes());
+    format!("{message};{}", BASE64URL_NOPAD.encode(&signature))
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -377,6 +394,8 @@ impl Aad<'_> {
 pub struct Keyring {
     current_id: String,
     ciphers: HashMap<String, XChaCha20Poly1305>,
+    /// HMAC key of `X-Oxarium-Source` (compute.md "The HTTP router").
+    internal_source_key: [u8; 32],
 }
 
 impl Keyring {
@@ -385,7 +404,17 @@ impl Keyring {
         for material in previous.iter().chain(std::iter::once(current)) {
             ciphers.insert(material.id.clone(), XChaCha20Poly1305::new(&material.key.into()));
         }
-        Self { current_id: current.id.clone(), ciphers }
+        Self {
+            current_id: current.id.clone(),
+            ciphers,
+            internal_source_key: derive(&current.key, b"http-router-internal-source/v1"),
+        }
+    }
+
+    /// The key the HTTP routers verify `X-Oxarium-Source` with: derived from
+    /// the current encryption key, so every replica has the same one.
+    pub fn internal_source_key(&self) -> &[u8; 32] {
+        &self.internal_source_key
     }
 
     pub fn seal(&self, plaintext: &[u8], aad: Aad<'_>) -> AppResult<Sealed> {
@@ -423,6 +452,18 @@ impl Keyring {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn internal_source_is_signed_over_environment_and_time() {
+        let key = derive(b"master", b"http-router-internal-source/v1");
+        assert_ne!(key, derive(b"master", b"other-label"));
+        let env = Uuid::from_u128(7);
+        let header = internal_source(&key, env, 1_765_000_000);
+        let parts: Vec<&str> = header.split(';').collect();
+        assert_eq!((parts[0], parts[1]), (env.to_string().as_str(), "1765000000"));
+        let expected = derive(&key, format!("{env};1765000000").as_bytes());
+        assert_eq!(BASE64URL_NOPAD.decode(parts[2].as_bytes()).unwrap(), expected);
+    }
+
     use super::*;
 
     fn keyring() -> Keyring {

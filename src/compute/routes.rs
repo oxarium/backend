@@ -406,6 +406,9 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     // The day's salt of visitor hashes (insights.md "Event").
     body.extend_from_slice(b",\"analytics\":");
     serde_json::to_writer(&mut body, &salt).map_err(AppError::internal)?;
+    // Verifies the control plane's `X-Oxarium-Source` (webhooks to `*.internal`).
+    let key = data_encoding::BASE64.encode(state.keyring.internal_source_key());
+    write!(body, ",\"control_plane\":{{\"key\":\"{key}\"}}").map_err(AppError::internal)?;
     body.extend_from_slice(b",\"certificates\":[");
     for (i, row) in certificates.iter().enumerate() {
         if i > 0 {

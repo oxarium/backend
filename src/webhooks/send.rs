@@ -159,7 +159,12 @@ pub async fn deliver(state: &AppState, row: &AttemptRow) -> Sent {
     let result = match (exempt, classify(&row.url)) {
         (true, _) | (false, Ok(Target::Public)) => outbound::fetch(state, request).await,
         (false, Ok(Target::Internal)) => match internal_router(state, row.event_id.as_u128()).await {
-            Some(addr) => outbound::fetch_at(addr, request).await,
+            Some(addr) => {
+                // The router knows instances by address; the control plane names the environment.
+                let source =
+                    crate::crypto::internal_source(state.keyring.internal_source_key(), row.environment_id, timestamp);
+                outbound::fetch_at(addr, request.header("x-oxarium-source", source)).await
+            }
             None => return fail("no_router", started),
         },
         (false, Err(_)) => return fail("invalid_url", started),
