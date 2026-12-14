@@ -386,6 +386,8 @@ pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema>
             schemas: schemas
                 .into_iter()
                 .map(|(name, tables)| SchemaEntry { locked: LOCKED_SCHEMAS.contains(&name.as_str()), name, tables })
+                // A platform schema with nothing the viewer may read is not offered.
+                .filter(|s| !(s.locked && s.tables.is_empty()))
                 .collect(),
         })
     };

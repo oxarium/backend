@@ -3032,7 +3032,38 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     assert_eq!(c.get_db(id).await["status"], "ready");
 
     // Without end-user sign-in only the iteration-3 schemas.
-    assert_eq!(run_system_migrations(&c, &db_ref).await, ["0001_platform", "0002_workspace_schemas"]);
+    assert_eq!(
+        run_system_migrations(&c, &db_ref).await,
+        ["0001_platform", "0002_workspace_schemas", "0003_workspace_users_view_read"]
+    );
+    // The table viewer lists what it can read: `auth` with only its users
+    // view, nothing of the other locked schemas; opening and querying the
+    // view works, writing to `auth` stays refused.
+    let auth = &c.owner.auth;
+    c.sync_routes().await;
+    let schema = app.get(&format!("/v1/databases/{id}/schema"), auth).await;
+    schema.assert(StatusCode::OK, "");
+    let schemas = schema.body["schemas"].as_array().unwrap();
+    let listed = |name: &str| schemas.iter().find(|s| s["name"] == name);
+    let auth_schema = listed("auth").expect("auth is listed");
+    assert_eq!(auth_schema["locked"], true);
+    let tables: Vec<&str> = auth_schema["tables"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tables, ["users_view"]);
+    for hidden in ["billing", "ledger", "auth_private"] {
+        assert!(listed(hidden).is_none(), "{hidden} is not readable, so not listed");
+    }
+    let r = c
+        .query(auth, id, json!({ "sql": "SELECT id, email FROM auth.users_view LIMIT 10", "read_only": true }))
+        .await;
+    r.assert(StatusCode::OK, "");
+    let r = c
+        .query(
+            auth,
+            id,
+            json!({ "sql": "CREATE TABLE auth.intruder (id int)", "read_only": false }),
+        )
+        .await;
+    assert!(r.text.contains("42501"), "writing to auth stays denied: {}", r.text);
 
     // Sign-in turned on (what `PUT /v1/workspaces/{id}/auth` stores): the
     // `platform` credential and the auth migrations, in order.
