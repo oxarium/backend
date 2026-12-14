@@ -86,6 +86,9 @@ pub struct Mailer {
     capture: bool,
     captured: Mutex<VecDeque<Captured>>,
     dir: Option<PathBuf>,
+    /// `MAIL_DIR` files not yet written: bounded like the queue, so a flood
+    /// is refused instead of piling up blocking writes.
+    pending_files: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Mailer {
@@ -100,6 +103,7 @@ impl Mailer {
             capture,
             captured: Mutex::new(VecDeque::new()),
             dir,
+            pending_files: Arc::default(),
         }
     }
 
@@ -120,9 +124,18 @@ impl Mailer {
             return Ok(());
         }
         if let Some(dir) = &self.dir {
+            use std::sync::atomic::Ordering::AcqRel;
+            let pending = self.pending_files.clone();
+            if pending.fetch_add(1, AcqRel) >= QUEUE {
+                pending.fetch_sub(1, AcqRel);
+                return Err(QueueError::Full);
+            }
             let dir = dir.clone();
             // A small file, off the request's thread; a failure is logged like a failed send.
-            tokio::task::spawn_blocking(move || write_file(&dir, &mail));
+            tokio::task::spawn_blocking(move || {
+                write_file(&dir, &mail);
+                pending.fetch_sub(1, AcqRel);
+            });
             return Ok(());
         }
         let lane = match priority {
@@ -313,6 +326,16 @@ mod tests {
             header_text("Masuk ke Biomé"),
             format!("=?UTF-8?B?{}?=", BASE64.encode("Masuk ke Biomé".as_bytes()))
         );
+    }
+
+    #[tokio::test]
+    async fn mail_dir_writes_are_bounded_like_the_queue() {
+        let dir = std::env::temp_dir().join(format!("oxarium-mail-bound-{}", Uuid::now_v7().simple()));
+        let mailer = Mailer::new(false, Some(dir.clone()));
+        mailer.pending_files.store(QUEUE, std::sync::atomic::Ordering::Release);
+        assert_eq!(mailer.send(mail(), Priority::Code), Err(QueueError::Full));
+        assert_eq!(mailer.pending_files.load(std::sync::atomic::Ordering::Acquire), QUEUE);
+        assert!(!dir.exists(), "nothing was written");
     }
 
     #[tokio::test]
