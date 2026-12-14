@@ -765,7 +765,11 @@ async fn sender_domain_records_are_checked() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    records.lock().unwrap().insert("biome.example".to_owned(), vec!["v=spf1 -all", "v=spf1 mx -all"]);
+    // Seven SPF records (and one `v=spf10`, not SPF): invalid, and at most 5 returned (S2, S3).
+    records.lock().unwrap().insert(
+        "biome.example".to_owned(),
+        vec!["v=spf1 -all", "v=spf1 mx -all", "v=spf1 a", "v=spf1 b", "v=spf1 c", "v=spf1 d", "v=spf1 e", "v=spf10 x"],
+    );
     records
         .lock()
         .unwrap()
@@ -774,6 +778,8 @@ async fn sender_domain_records_are_checked() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["domain"], "biome.example");
     assert_eq!(r.body["spf"]["status"], "invalid");
+    assert_eq!(r.body["spf"]["records"].as_array().unwrap().len(), 5);
+    assert!(!r.text.contains("spf10"), "{}", r.text);
     assert_eq!(r.body["dmarc"]["status"], "ok");
     assert_eq!(r.body["dmarc"]["policy"], "reject");
 
@@ -782,4 +788,24 @@ async fn sender_domain_records_are_checked() {
     let r = app.get(&path, &owner.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!((&r.body["spf"]["status"], &r.body["dmarc"]["status"]), (&json!("unknown"), &json!("unknown")));
+
+    // Another workspace's member cannot ask (S4).
+    let r = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Other" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let other_ws = r.id_at("/id");
+    let outsider = app.add_member(&owner.auth, other_ws, "dns-outsider@example.test", "admin").await;
+    let r = app.get(&path, &outsider.auth).await;
+    r.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Per workspace: 10 checks (4 used above), then 429 with Retry-After (S1).
+    let mut limited = false;
+    for _ in 0..8 {
+        let r = app.get(&path, &owner.auth).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            assert!(r.headers.contains_key("retry-after"));
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "the check is limited per workspace");
 }
