@@ -48,6 +48,8 @@ impl NewEvent<'_> {
 }
 
 pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sqlx::Error> {
+    // From here on the request's transaction may commit a change.
+    crate::http::inflight::note_change_recorded();
     sqlx::query(
         "INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, ip, metadata) \
@@ -78,6 +80,7 @@ pub async fn insert_for_account(
     account_id: Uuid,
     e: &NewEvent<'_>,
 ) -> Result<(), sqlx::Error> {
+    crate::http::inflight::note_change_recorded();
     sqlx::query(
         "INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, ip, metadata) \

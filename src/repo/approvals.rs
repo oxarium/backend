@@ -280,6 +280,7 @@ pub async fn decide(
 /// Persists expiry of due pending approvals (all, or just `only`), clears
 /// their sealed values and writes `approval.expired` audit events, atomically.
 pub async fn expire_due(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<u64, sqlx::Error> {
+    crate::http::inflight::note_change_recorded();
     let done = sqlx::query(
         "WITH expired AS ( \
            UPDATE approvals SET status = 'expired', value_key_id = NULL, value_sealed = NULL, decided_at = expires_at \

@@ -10,14 +10,16 @@
 //! (`/v1/` on the API, `/agent/v1/` on the agent listener): probes and the
 //! dashboard's static files are served regardless.
 //!
-//! A safe request (`GET`, `HEAD`) that found no pool connection within the
-//! acquire timeout is answered `503 overloaded` too; on the API an unsafe one
-//! stays `500` (it may have committed before a later read timed out, and the
-//! contract lets clients retry `503`s). Agents treat every `5xx` alike
-//! (fleet-protocol.md: backoff, `Retry-After` as the floor), so the agent
-//! listener answers all of them `503 overloaded`.
+//! A request that found no pool connection within the acquire timeout is
+//! answered `503 overloaded` too, unless it had already recorded a change:
+//! every control-plane mutation writes its audit event in its own
+//! transaction ([`note_change_recorded`]), so a request without one has
+//! committed nothing and is safe to send again. One that had (a pool timeout
+//! after its commit) stays `500`: the contract lets clients retry `503`s.
+//! Agents treat every `5xx` alike (fleet-protocol.md: backoff, `Retry-After`
+//! as the floor), so the agent listener answers all of them `503 overloaded`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -128,14 +130,34 @@ pub fn is_keyed(headers: &http::HeaderMap) -> bool {
     headers.contains_key("idempotency-key")
 }
 
+tokio::task_local! {
+    /// Set once the current request has written an audit event (see the
+    /// module docs).
+    static CHANGE_RECORDED: Arc<AtomicBool>;
+}
+
+/// Marks the current request as having recorded a change (its transaction
+/// may commit): a pool timeout after this stays `500`. Called by the audit
+/// log for every event it writes; a no-op outside a request.
+pub fn note_change_recorded() {
+    let _ = CHANGE_RECORDED.try_with(|recorded| recorded.store(true, Ordering::Relaxed));
+}
+
+/// Runs a request and reports whether it recorded a change.
+async fn run_tracked(req: Request, next: Next) -> (Response, bool) {
+    let recorded = Arc::new(AtomicBool::new(false));
+    let response = CHANGE_RECORDED.scope(recorded.clone(), next.run(req)).await;
+    (response, recorded.load(Ordering::Relaxed))
+}
+
 /// For listeners without an in-flight limit (the workspace hosts): a pool
 /// timeout of a request that is safe to send again is `503 overloaded`
 /// with `Retry-After`, never a bare `500`.
 pub async fn shed_pool_timeouts(req: Request, next: Next) -> Response {
     // Providers send a notification again after any `5xx`.
     let retryable = req.method().is_safe() || is_keyed(req.headers()) || req.uri().path().starts_with("/webhooks/");
-    let response = next.run(req).await;
-    if retryable && response.extensions().get::<PoolExhausted>().is_some() {
+    let (response, recorded) = run_tracked(req, next).await;
+    if (retryable || !recorded) && response.extensions().get::<PoolExhausted>().is_some() {
         return AppError::overloaded().into_response();
     }
     response
@@ -153,12 +175,48 @@ pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next
     let retryable = req.method().is_safe() || limiter.retryable_writes || is_keyed(req.headers());
     let slot = Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter };
     req.extensions_mut().insert(slot.clone());
-    let response = next.run(req).await;
+    let (response, recorded) = run_tracked(req, next).await;
     slot.release();
-    if retryable && response.extensions().get::<PoolExhausted>().is_some() {
+    if (retryable || !recorded) && response.extensions().get::<PoolExhausted>().is_some() {
         return AppError::overloaded().into_response();
     }
     response
+}
+
+/// Background passes deferred in a row at most, before one runs anyway.
+const MAX_DEFERRALS: u32 = 3;
+
+/// Background passes give way to requests: a pass that finds every pool
+/// connection taken is deferred to its next turn ([`MAX_DEFERRALS`] times in
+/// a row at most, so the fleet's work is late, never stopped).
+#[derive(Default)]
+pub struct PassGate {
+    deferred: AtomicU32,
+}
+
+impl PassGate {
+    /// Whether to skip this pass (counted with the shed requests).
+    pub fn defer(&self, db: &sqlx::PgPool, pass: &'static str) -> bool {
+        let saturated = db.size() >= db.options().get_max_connections() && db.num_idle() == 0;
+        if saturated && self.deferred.load(Ordering::Relaxed) < MAX_DEFERRALS {
+            self.deferred.fetch_add(1, Ordering::Relaxed);
+            note_shed(pass);
+            return true;
+        }
+        self.deferred.store(0, Ordering::Relaxed);
+        false
+    }
+}
+
+/// A background pass that failed for want of a pool connection: counted with
+/// the shed requests (one summary line at most every [`LOG_EVERY`]) instead
+/// of logged as a failure; the pass runs again on its next turn.
+pub fn starved(err: &AppError, pass: &'static str) -> bool {
+    if err.is_pool_timeout() {
+        note_shed(pass);
+        return true;
+    }
+    false
 }
 
 static SHED: AtomicU64 = AtomicU64::new(0);
@@ -185,7 +243,7 @@ mod tests {
     use axum::body::Body;
     use axum::extract::Extension;
     use axum::middleware::from_fn_with_state;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use http::StatusCode;
     use tokio::sync::Notify;
     use tower::ServiceExt;
@@ -221,6 +279,13 @@ mod tests {
                 "/starved",
                 get(|| async { AppError::from(sqlx::Error::PoolTimedOut) })
                     .post(|| async { AppError::from(sqlx::Error::PoolTimedOut) }),
+            )
+            .route(
+                "/starved-after-commit",
+                post(|| async {
+                    note_change_recorded();
+                    AppError::from(sqlx::Error::PoolTimedOut)
+                }),
             )
             .layer(from_fn_with_state(limiter, limit))
     }
@@ -319,19 +384,27 @@ mod tests {
 
     #[tokio::test]
     async fn pool_timeouts_are_shed_where_a_retry_is_safe() {
-        async fn status(limiter: InFlight, method: &str) -> StatusCode {
+        async fn status(limiter: InFlight, method: &str, path: &str) -> StatusCode {
             let app = app(limiter, Arc::new(Notify::new()));
-            let Ok(request) = http::Request::builder().method(method).uri("/starved").body(Body::empty()) else {
+            let Ok(request) = http::Request::builder().method(method).uri(path).body(Body::empty()) else {
                 panic!("request")
             };
             let Ok(response) = app.oneshot(request).await;
             response.status()
         }
-        // API: a write may have committed before it was starved.
-        assert_eq!(status(InFlight::new("api", "/", 4), "GET").await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(status(InFlight::new("api", "/", 4), "POST").await, StatusCode::INTERNAL_SERVER_ERROR);
+        let api = || InFlight::new("api", "/", 4);
+        assert_eq!(status(api(), "GET", "/starved").await, StatusCode::SERVICE_UNAVAILABLE);
+        // A write that recorded nothing committed nothing: safe to retry.
+        assert_eq!(status(api(), "POST", "/starved").await, StatusCode::SERVICE_UNAVAILABLE);
+        // One that had recorded its change may have committed.
+        assert_eq!(status(api(), "POST", "/starved-after-commit").await, StatusCode::INTERNAL_SERVER_ERROR);
         // Agents retry every 5xx alike.
         let agent = || InFlight::new("agent", "/", 4).with_retryable_writes();
-        assert_eq!(status(agent(), "POST").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(agent(), "POST", "/starved-after-commit").await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn recording_a_change_outside_a_request_is_a_no_op() {
+        note_change_recorded();
     }
 }

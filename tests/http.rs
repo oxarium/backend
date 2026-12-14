@@ -291,12 +291,13 @@ async fn overload_is_shed_with_503_overloaded_instead_of_queueing() {
     stuck.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
     assert!(retry_after(&stuck) >= 2);
     assert_eq!(app.state.api_in_flight.in_flight(), 0);
-    // An unsafe request may have committed before a later read timed out:
-    // it stays a (not retryable) 500.
+    // A write that got no connection recorded nothing, so it committed
+    // nothing: retryable 503 too. (One that had recorded its change stays
+    // 500: unit test in http::inflight.)
     let id = uuid::Uuid::now_v7();
-    app.post_empty(&format!("/v1/admin/nodes/{id}/cordon"), &owner.auth)
-        .await
-        .assert(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    let write = app.post_empty(&format!("/v1/admin/nodes/{id}/cordon"), &owner.auth).await;
+    write.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    assert!(retry_after(&write) >= 2);
 
     drop(held);
     app.get("/v1/admin/nodes", &owner.auth).await.assert(StatusCode::OK, "");

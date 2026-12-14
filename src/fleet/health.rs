@@ -89,10 +89,16 @@ pub async fn run(state: AppState) {
     let _ = STARTED.set(Instant::now());
     let mut ticker = tokio::time::interval(INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let gate = crate::http::inflight::PassGate::default();
     loop {
         ticker.tick().await;
-        if let Err(err) = run_once(&state).await {
-            tracing::warn!(error = %err, "node health sweep failed");
+        if gate.defer(&state.db, "node health sweep deferred") {
+            continue;
+        }
+        match run_once(&state).await {
+            Err(err) if crate::http::inflight::starved(&err, "node health sweep") => {}
+            Err(err) => tracing::warn!(error = %err, "node health sweep failed"),
+            Ok(_) => {}
         }
     }
 }

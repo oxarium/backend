@@ -42,8 +42,12 @@ pub async fn run_once(state: &AppState) {
 pub async fn run(state: AppState) {
     let mut ticker = tokio::time::interval(INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let gate = crate::http::inflight::PassGate::default();
     loop {
         ticker.tick().await;
+        if gate.defer(&state.db, "maintenance deferred") {
+            continue;
+        }
         run_once(&state).await;
     }
 }

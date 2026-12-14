@@ -546,6 +546,11 @@ impl AppError {
         self.problem.code
     }
 
+    /// No control-plane pool connection came within the acquire timeout.
+    pub fn is_pool_timeout(&self) -> bool {
+        self.pool_exhausted
+    }
+
     pub fn status(&self) -> StatusCode {
         self.problem.status
     }

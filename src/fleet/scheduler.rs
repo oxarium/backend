@@ -564,6 +564,7 @@ pub async fn run(state: AppState) {
     state.fleet.owe_peers();
     // The deployment controller's next timer (a health deadline, a drain).
     let mut compute_timer: Option<Duration> = None;
+    let gate = crate::http::inflight::PassGate::default();
     loop {
         tokio::select! {
             () = state.fleet.scheduler_kick.notified() => {}
@@ -571,12 +572,18 @@ pub async fn run(state: AppState) {
         }
         // Coalesce bursts of kicks.
         tokio::time::sleep(Duration::from_millis(20)).await;
+        if gate.defer(&state.db, "scheduler pass deferred") {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            state.fleet.kick_scheduler();
+            continue;
+        }
         let propagate = last_peers.elapsed() >= PEERS_DEBOUNCE;
         // Databases first: their placements count in the container pass.
         if state.config.databases.enabled() {
             match crate::db::controller::run_pass(&state).await {
                 Ok(true) => state.fleet.kick_scheduler(),
                 Ok(false) => {}
+                Err(err) if crate::http::inflight::starved(&err, "database controller pass") => {}
                 Err(err) => tracing::warn!(error = ?err, "database controller pass failed"),
             }
         }
@@ -600,7 +607,9 @@ pub async fn run(state: AppState) {
                 }
             }
             Err(err) => {
-                tracing::warn!(error = %err, "scheduler pass failed");
+                if !crate::http::inflight::starved(&err, "scheduler pass") {
+                    tracing::warn!(error = %err, "scheduler pass failed");
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -614,7 +623,9 @@ pub async fn run(state: AppState) {
                     compute_timer = pass.next;
                 }
                 Err(err) => {
-                    tracing::warn!(error = ?err, "deployment controller pass failed");
+                    if !crate::http::inflight::starved(&err, "deployment controller pass") {
+                        tracing::warn!(error = ?err, "deployment controller pass failed");
+                    }
                     compute_timer = None;
                 }
             }
