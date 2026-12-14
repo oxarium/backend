@@ -212,3 +212,148 @@ pub async fn has_billing(db: impl PgExecutor<'_>, workspace_id: Uuid, project_id
     .fetch_one(db)
     .await
 }
+
+/// Writes the workspace's own user windows (`(window_h, new, active)`).
+pub async fn put_workspace(
+    conn: &mut PgConnection,
+    workspace_id: Uuid,
+    rows: &[(i32, i64, i64)],
+) -> Result<(), sqlx::Error> {
+    let hours: Vec<i32> = rows.iter().map(|r| r.0).collect();
+    let new: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    let active: Vec<i64> = rows.iter().map(|r| r.2).collect();
+    sqlx::query(
+        "INSERT INTO workspace_user_numbers (workspace_id, window_h, new_users, active_users, counted_at) \
+         SELECT $1, t.h, t.new, t.active, now() FROM unnest($2::int[], $3::bigint[], $4::bigint[]) AS t(h, new, active) \
+         ON CONFLICT (workspace_id, window_h) DO UPDATE SET new_users = EXCLUDED.new_users, \
+           active_users = EXCLUDED.active_users, counted_at = EXCLUDED.counted_at",
+    )
+    .bind(workspace_id)
+    .bind(&hours)
+    .bind(&new)
+    .bind(&active)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
+}
+
+/// The workspace's users for the summary: total, and new and active in the
+/// window; `None` while sign-in is off or before the first count.
+#[derive(Debug, FromRow)]
+pub struct WorkspaceUsers {
+    pub total: i64,
+    pub new_users: i64,
+    pub active_users: i64,
+}
+
+pub async fn workspace_users(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    window_h: i32,
+) -> Result<Option<WorkspaceUsers>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.users_total AS total, n.new_users, n.active_users FROM workspace_auth a \
+           JOIN workspace_user_numbers n ON n.workspace_id = a.workspace_id AND n.window_h = $2 \
+          WHERE a.workspace_id = $1 AND a.enabled",
+    )
+    .bind(workspace_id)
+    .bind(window_h)
+    .fetch_optional(db)
+    .await
+}
+
+/// Revenue per currency (paid minus refunded, live mode) over the last `days`
+/// UTC days and the `days` before, largest first.
+#[derive(Debug, FromRow)]
+pub struct CurrencyRevenue {
+    pub currency: String,
+    pub amount: i64,
+    pub previous: i64,
+}
+
+pub async fn workspace_revenue(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    days: i32,
+) -> Result<Vec<CurrencyRevenue>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH t AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today) \
+         SELECT v.currency, \
+                COALESCE(sum(v.paid_amount - v.refunded_amount) FILTER (WHERE v.day > t.today - $2), 0)::bigint AS amount, \
+                COALESCE(sum(v.paid_amount - v.refunded_amount) FILTER (WHERE v.day <= t.today - $2), 0)::bigint AS previous \
+           FROM billing_volume_daily v CROSS JOIN t \
+          WHERE v.workspace_id = $1 AND v.mode = 'live' AND v.day > t.today - 2 * $2 \
+          GROUP BY v.currency ORDER BY amount DESC, v.currency",
+    )
+    .bind(workspace_id)
+    .bind(days)
+    .fetch_all(db)
+    .await
+}
+
+/// When the workspace's billing volume was last copied (`as_of`).
+pub async fn metered_at(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    sqlx::query_scalar("SELECT metered_at FROM billing_workspaces WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn firing_alerts(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM alerts WHERE workspace_id = $1 AND status = 'firing'")
+        .bind(workspace_id)
+        .fetch_one(db)
+        .await
+}
+
+/// One project of the summary: users with a consent (as last counted), its
+/// largest currency's revenue, the production environment's traffic over the
+/// last `days` UTC days, and its firing alerts.
+#[derive(Debug, FromRow)]
+pub struct ProjectLine {
+    pub project_id: Uuid,
+    pub name: String,
+    pub users: Option<i64>,
+    pub revenue: Option<i64>,
+    pub currency: Option<String>,
+    pub visitors: i64,
+    pub pageviews: i64,
+    pub firing_alerts: i64,
+}
+
+pub async fn project_lines(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    days: i32,
+) -> Result<Vec<ProjectLine>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH t AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today), \
+         prod AS (SELECT DISTINCT ON (e.project_id) e.project_id, e.id FROM environments e \
+                    JOIN projects p ON p.id = e.project_id \
+                   WHERE p.workspace_id = $1 AND e.kind = 'production' ORDER BY e.project_id, e.id), \
+         traffic AS (SELECT prod.project_id, sum(a.visitors)::bigint AS visitors, sum(a.pageviews)::bigint AS pageviews \
+                       FROM prod JOIN analytics_daily a ON a.environment_id = prod.id AND a.dimension = 0 AND a.key = '' \
+                       CROSS JOIN t WHERE a.day > t.today - $2 GROUP BY prod.project_id), \
+         rev AS (SELECT DISTINCT ON (v.project_id) v.project_id, v.currency, \
+                        sum(v.paid_amount - v.refunded_amount)::bigint AS amount \
+                   FROM billing_volume_daily v CROSS JOIN t \
+                  WHERE v.workspace_id = $1 AND v.mode = 'live' AND v.day > t.today - $2 \
+                  GROUP BY v.project_id, v.currency ORDER BY v.project_id, amount DESC, v.currency), \
+         firing AS (SELECT project_id, count(*) AS n FROM alerts \
+                     WHERE workspace_id = $1 AND status = 'firing' AND project_id IS NOT NULL GROUP BY project_id) \
+         SELECT p.id AS project_id, p.name, pa.users_total AS users, rev.amount AS revenue, rev.currency, \
+                COALESCE(traffic.visitors, 0) AS visitors, COALESCE(traffic.pageviews, 0) AS pageviews, \
+                COALESCE(firing.n, 0) AS firing_alerts \
+           FROM projects p \
+           LEFT JOIN project_auth pa ON pa.project_id = p.id \
+           LEFT JOIN rev ON rev.project_id = p.id \
+           LEFT JOIN traffic ON traffic.project_id = p.id \
+           LEFT JOIN firing ON firing.project_id = p.id \
+          WHERE p.workspace_id = $1 ORDER BY p.name, p.id",
+    )
+    .bind(workspace_id)
+    .bind(days)
+    .fetch_all(db)
+    .await
+}

@@ -22,6 +22,13 @@ const WORKSPACE_SQL: &str = "SELECT jsonb_build_object('total', count(*), \
     'new_7d', count(*) FILTER (WHERE created_at > now() - interval '7 days'), \
     'active_7d', count(*) FILTER (WHERE last_seen_at > now() - interval '7 days')) FROM auth.users";
 
+/// The workspace's own users per window (one user of several projects once).
+const WORKSPACE_WINDOWS_SQL: &str = "WITH w(h) AS (VALUES (24), (168), (720), (2160)) \
+    SELECT jsonb_build_object('h', w.h, \
+      'new', count(u.id) FILTER (WHERE u.created_at > now() - make_interval(hours => w.h)), \
+      'active', count(u.id) FILTER (WHERE u.last_seen_at > now() - make_interval(hours => w.h))) \
+    FROM w LEFT JOIN auth.users u ON true GROUP BY w.h";
+
 /// Per project and window: a project's users are those with a consent to it.
 const PROJECTS_SQL: &str = "WITH w(h) AS (VALUES (24), (168), (720), (2160)) \
     SELECT jsonb_build_object('project_id', c.project_id, 'h', w.h, 'total', count(*), \
@@ -50,6 +57,13 @@ struct WorkspaceRow {
     banned: i64,
     new_7d: i64,
     active_7d: i64,
+}
+
+#[derive(Deserialize)]
+struct WindowRow {
+    h: i32,
+    new: i64,
+    active: i64,
 }
 
 #[derive(Deserialize)]
@@ -98,25 +112,27 @@ pub async fn count(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
     else {
         return Ok(());
     };
-    let (workspace, projects, payers) = {
+    let (workspace, projects, payers, windows) = {
         let mut conn = state.wsdb.acquire(state, &db_ref).await?;
         let results = conn
             .run(&[
                 statement(WORKSPACE_SQL, Vec::new()),
                 statement(PROJECTS_SQL, Vec::new()),
                 statement(HAS_PAYMENTS_SQL, Vec::new()),
+                statement(WORKSPACE_WINDOWS_SQL, Vec::new()),
             ])
             .await?;
-        let [workspace, projects, has_payments] = results.as_slice() else {
+        let [workspace, projects, has_payments, windows] = results.as_slice() else {
             return Err(AppError::internal("the Workspace DB answered the wrong number of statements"));
         };
         let workspace: WorkspaceRow =
             wsdb::rows(workspace)?.into_iter().next().ok_or_else(|| AppError::internal("no auth.users count"))?;
         let projects: Vec<ProjectRow> = wsdb::rows(projects)?;
+        let windows: Vec<WindowRow> = wsdb::rows(windows)?;
         let has_payments = wsdb::rows::<bool>(has_payments)?.first().copied().unwrap_or(false);
         let payers: Option<Vec<PayerRow>> =
             if has_payments { Some(conn.query(PAYERS_SQL, Vec::new()).await?) } else { None };
-        (workspace, projects, payers)
+        (workspace, projects, payers, windows)
     };
 
     let projects: Vec<ProjectWindow> = projects
@@ -144,6 +160,8 @@ pub async fn count(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
     )
     .await?;
     repo::numbers::put_projects(&mut tx, workspace_id, &WINDOWS_H, &projects).await?;
+    let windows: Vec<(i32, i64, i64)> = windows.into_iter().map(|w| (w.h, w.new, w.active)).collect();
+    repo::numbers::put_workspace(&mut tx, workspace_id, &windows).await?;
     if let Some(payers) = payers {
         let payers: Vec<PayerWindow> = payers
             .into_iter()
