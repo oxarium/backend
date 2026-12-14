@@ -455,12 +455,27 @@ async fn pay_method(
     match checkout::choose(&state, &tenant, &token, method, field("channel").filter(|c| !c.is_empty())).await {
         // Back to the page (a reload must not post again).
         Ok(_) => see_other(&token),
-        Err(err)
-            if matches!(
-                err.code(),
-                ErrorCode::Conflict | ErrorCode::NoPaymentConnection | ErrorCode::DatabaseUnavailable
-            ) =>
-        {
+        // Temporary (the Workspace DB did not answer, or the provider's
+        // transaction is still being stored): the page says so with `503`
+        // and `Retry-After`, never as a refusal, so browsers retry.
+        Err(err) if err.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            let retry = err.retry_after().unwrap_or(2);
+            let message =
+                format!("{} This page reloads in a moment.", err.detail().unwrap_or("The payment service is busy."));
+            let mut response =
+                render(&state, &tenant, &token, Some(&message)).await.unwrap_or_else(|_| err.into_response());
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            let headers = response.headers_mut();
+            if let Ok(value) = HeaderValue::from_str(&retry.to_string()) {
+                headers.insert(http::header::RETRY_AFTER, value);
+            }
+            // Back to the page (a GET), which shows the transaction once stored.
+            if let Ok(value) = HeaderValue::from_str(&format!("{retry}; url=/pay/{token}")) {
+                headers.insert(REFRESH, value);
+            }
+            response
+        }
+        Err(err) if matches!(err.code(), ErrorCode::Conflict | ErrorCode::NoPaymentConnection) => {
             let message = err.detail().unwrap_or("This method is not available right now.").to_owned();
             render(&state, &tenant, &token, Some(&message)).await.unwrap_or_else(page_error)
         }

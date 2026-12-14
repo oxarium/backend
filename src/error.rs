@@ -574,6 +574,11 @@ impl AppError {
         self.pool_exhausted
     }
 
+    /// Seconds of the `Retry-After` header, if the answer has one.
+    pub fn retry_after(&self) -> Option<u64> {
+        self.retry_after
+    }
+
     pub fn status(&self) -> StatusCode {
         self.problem.status
     }
