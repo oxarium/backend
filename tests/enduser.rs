@@ -176,6 +176,25 @@ async fn workspace_settings_enable_and_replace() {
         (ready.body["state"].as_str(), ready.body["state_reason"].as_str()),
         (Some("preparing"), Some("unschedulable"))
     );
+    // The project carries the workspace's readiness, and everything that
+    // needs the Workspace DB answers the same 409 with Retry-After meanwhile.
+    let p = app.get(&format!("/v1/projects/{project}/auth"), &owner.auth).await;
+    assert_eq!(
+        (p.body["state"].as_str(), p.body["state_reason"].as_str()),
+        (Some("preparing"), Some("unschedulable")),
+        "{}",
+        p.text
+    );
+    for path in [
+        format!("/v1/workspaces/{ws}/users"),
+        format!("/v1/projects/{project}/users"),
+        format!("/v1/workspaces/{ws}/attributes"),
+        format!("/v1/projects/{project}/billing"),
+    ] {
+        let w = app.get(&path, &owner.auth).await;
+        w.assert(StatusCode::CONFLICT, "database_not_ready");
+        assert_eq!(w.headers.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"), "{path}");
+    }
     assert_eq!(r.body["sender"]["source"], "workspace");
     assert_eq!(r.body["sender"]["has_smtp_password"], true);
     let workspace = app.get(&format!("/v1/workspaces/{ws}"), &owner.auth).await;
