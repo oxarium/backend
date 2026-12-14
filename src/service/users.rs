@@ -86,7 +86,12 @@ fn filter(q: ListQuery) -> AppResult<(Filter, PageRequest)> {
 }
 
 /// `GET /v1/workspaces/{id}/users`.
-pub async fn list_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid, q: ListQuery) -> AppResult<Page<Value>> {
+pub async fn list_workspace(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    q: ListQuery,
+) -> AppResult<Page<Value>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceEndUserRead)?;
     let (f, page) = filter(q)?;
@@ -302,7 +307,14 @@ pub async fn write_attributes(
     drop(conn);
     relay::relay_soon(state, workspace_id);
     let names: Vec<&String> = requested.keys().collect();
-    audit(state, caller, workspace_id, "user.attributes_updated", user_id, json!({ "attributes": names, "project_id": project }))
-        .await?;
+    audit(
+        state,
+        caller,
+        workspace_id,
+        "user.attributes_updated",
+        user_id,
+        json!({ "attributes": names, "project_id": project }),
+    )
+    .await?;
     with_project_names(state, workspace_id, detail).await
 }

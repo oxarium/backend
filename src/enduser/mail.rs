@@ -140,10 +140,7 @@ pub fn plain_mail(sender: &Sender, to: &str, subject: String, paragraphs: &[&str
             && let Some(code) = code
         {
             text.push_str(&format!("    {code}\n\n"));
-            html.push_str(&format!(
-                "<p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>",
-                esc(code)
-            ));
+            html.push_str(&format!("<p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>", esc(code)));
         }
     }
     html.push_str("</body></html>");

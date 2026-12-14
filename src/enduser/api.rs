@@ -66,9 +66,8 @@ impl FromRequestParts<AppState> for ServerKey {
         if state.enduser.limits.token_blocked(ip) {
             return Err(AppError::rate_limited(60));
         }
-        let key = crate::http::extract::bearer(&parts.headers)
-            .and_then(Result::ok)
-            .filter(|key| looks_like_secret_key(key));
+        let key =
+            crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
         let found = match key {
             Some(key) => {
                 let hash = sha256(key.as_bytes());
@@ -103,9 +102,8 @@ fn user_id(raw: &str) -> AppResult<Uuid> {
 /// The user and project of the request's access token, or `401`.
 async fn token_user(state: &AppState, ctx: &Ctx) -> AppResult<(crate::enduser::token::AccessToken, Uuid)> {
     let token = access_token(state, ctx).await?.ok_or_else(AppError::unauthenticated)?;
-    let client = clients::find(state, ctx.tenant.workspace_id, &token.client_id)
-        .await?
-        .ok_or_else(AppError::unauthenticated)?;
+    let client =
+        clients::find(state, ctx.tenant.workspace_id, &token.client_id).await?.ok_or_else(AppError::unauthenticated)?;
     Ok((token, client.row.project_id))
 }
 

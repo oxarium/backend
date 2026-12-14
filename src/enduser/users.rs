@@ -342,7 +342,8 @@ pub async fn set_ban(conn: &mut Conn, user_id: Uuid, reason: Option<&str>) -> Db
         "UPDATE auth.users SET status = '{status}', banned_reason = $2, \
                 updated_at = CASE WHEN status <> '{status}' THEN now() ELSE updated_at END WHERE id = $1"
     );
-    let end_sessions = if reason.is_some() { "DELETE FROM auth_private.sessions WHERE user_id = $1" } else { "SELECT 1" };
+    let end_sessions =
+        if reason.is_some() { "DELETE FROM auth_private.sessions WHERE user_id = $1" } else { "SELECT 1" };
     let announce = events_sql(event, "c.user_id = $1 AND u.updated_at = now()", false);
     let select = format!("SELECT {} FROM auth.users u WHERE u.id = $1", admin_object("NULL::timestamptz"));
     let results = conn
@@ -370,8 +371,9 @@ pub async fn revoke_sessions(conn: &mut Conn, user_id: Uuid) -> DbResult<bool> {
 
 /// The email of a user (the erase confirmation compares it).
 pub async fn email_of(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<String>> {
-    let row: Option<Value> =
-        conn.query_opt("SELECT jsonb_build_object('email', email) FROM auth.users WHERE id = $1", params![user_id]).await?;
+    let row: Option<Value> = conn
+        .query_opt("SELECT jsonb_build_object('email', email) FROM auth.users WHERE id = $1", params![user_id])
+        .await?;
     Ok(row.and_then(|r| r.get("email").and_then(Value::as_str).map(str::to_owned)))
 }
 

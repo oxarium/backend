@@ -97,7 +97,9 @@ pub fn check_all(
             continue;
         }
         match check(def, value) {
-            Ok(()) => writes.push(Write { attribute_id: def.id, project_id: def.project_id, value: Some(value.clone()) }),
+            Ok(()) => {
+                writes.push(Write { attribute_id: def.id, project_id: def.project_id, value: Some(value.clone()) })
+            }
             Err(code) => errors.push(FieldError::new(name, code)),
         }
     }
@@ -161,7 +163,8 @@ fn is_date(s: &str) -> bool {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;
     }
-    let num = |r: std::ops::Range<usize>| s.get(r).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse::<i32>().ok();
+    let num =
+        |r: std::ops::Range<usize>| s.get(r).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse::<i32>().ok();
     let (Some(y), Some(m), Some(d)) = (num(0..4), num(5..7), num(8..10)) else { return false };
     let Ok(month) = time::Month::try_from(u8::try_from(m).unwrap_or(0)) else { return false };
     time::Date::from_calendar_date(y, month, u8::try_from(d).unwrap_or(0)).is_ok()
@@ -221,7 +224,10 @@ mod tests {
         let plan = def("enum", json!({ "options": ["free"] }));
         let defs = vec![theme, plan];
         let ok = json!({ "theme": "dark" });
-        assert_eq!(check_all(ok.as_object().unwrap_or(&Map::new()), &defs, Writer::User).map(|w| w.len()).ok(), Some(1));
+        assert_eq!(
+            check_all(ok.as_object().unwrap_or(&Map::new()), &defs, Writer::User).map(|w| w.len()).ok(),
+            Some(1)
+        );
         let denied = json!({ "plan": "free", "nope": 1 });
         let err = check_all(denied.as_object().unwrap_or(&Map::new()), &defs, Writer::User).err();
         assert_eq!(err.map(|e| e.status().as_u16()), Some(422));
