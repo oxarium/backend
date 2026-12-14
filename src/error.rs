@@ -462,6 +462,18 @@ impl AppError {
         Self::conflict(ErrorCode::DatabaseNotReady, detail)
     }
 
+    /// The wait for a workspace's Workspace DB on the management API (auth.md
+    /// "One answer for the wait"): `409 database_not_ready` with
+    /// `Retry-After: 5` while it is being prepared, without it once it failed.
+    pub fn workspace_db_not_ready(failed: bool) -> Self {
+        if failed {
+            return Self::database_not_ready("The workspace database failed; see its status on Workspace DB.");
+        }
+        let mut err = Self::database_not_ready("The workspace database is being prepared; retry shortly.");
+        err.retry_after = Some(5);
+        err
+    }
+
     /// End-user sign-in is not configured on this instance (`AUTH_DOMAIN`,
     /// databases and compute).
     pub fn auth_not_ready() -> Self {

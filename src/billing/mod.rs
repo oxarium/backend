@@ -50,7 +50,7 @@ pub fn ensure_ledger(state: &AppState) -> AppResult<()> {
 }
 
 /// The ref of the workspace's Workspace DB once the billing schema is in it:
-/// `409 auth_disabled` without end-user sign-in, `409 billing_not_ready`
+/// `409 auth_disabled` without end-user sign-in, `409 database_not_ready`
 /// while the database or its migrations are not there yet.
 pub async fn workspace_db_ref(state: &AppState, workspace_id: Uuid) -> AppResult<String> {
     if let Some(cached) = state.billing.refs.get(&workspace_id) {
@@ -66,7 +66,8 @@ pub async fn workspace_db_ref(state: &AppState, workspace_id: Uuid) -> AppResult
             state.billing.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
             Ok(db_ref)
         }
-        _ => Err(AppError::billing_not_ready()),
+        Some((_, status, _)) => Err(AppError::workspace_db_not_ready(status == "failed")),
+        None => Err(AppError::workspace_db_not_ready(false)),
     }
 }
 
