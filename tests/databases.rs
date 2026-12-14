@@ -432,7 +432,7 @@ async fn create_to_ready_with_managed_variables_and_real_scram() {
     assert_eq!(spec["ref"], db_ref.as_str());
     assert_eq!(spec["image"], POSTGRES_IMAGE);
     assert_eq!(spec["init"]["mode"], "new");
-    assert_eq!(spec["settings"]["max_connections"], 15);
+    assert_eq!(spec["settings"]["max_connections"], 17);
     assert_eq!(spec["backup"]["storage"]["bucket"], BUCKET);
     assert_eq!(spec["backup"]["storage"]["prefix"], format!("databases/{id}/"));
     assert_eq!(spec["backup"]["storage"]["secret_access_key"], "test-secret-key-0123456789");
@@ -483,6 +483,7 @@ async fn create_to_ready_with_managed_variables_and_real_scram() {
     assert_eq!(r["upstream"]["address"], "127.0.0.1");
     assert_eq!(r["upstream"]["port"], 5432);
     assert_eq!(r["pool"]["size"], 5);
+    assert_eq!(r["pool"]["platform"], 4, "the platform share of a free database");
     assert_eq!(r["roles"]["app"]["client_key"].as_str().unwrap().len(), 44);
     assert!(snapshot["scram_mock_secret"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(c.audit_actions("database.ready").await.len() == 1);

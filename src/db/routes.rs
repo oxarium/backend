@@ -213,6 +213,7 @@ struct Upstream {
 struct Pool {
     size: u32,
     max_clients: u32,
+    platform: u32,
 }
 
 #[derive(Serialize)]
@@ -320,7 +321,11 @@ fn route_of(row: &repo::databases::RouteRow) -> Route {
         database_id: row.id,
         status: row.status.clone(),
         upstream,
-        pool: Pool { size: spec::pool_size(tier), max_clients: spec::MAX_CLIENTS },
+        pool: Pool {
+            size: spec::pool_size(tier),
+            max_clients: spec::MAX_CLIENTS,
+            platform: spec::platform_share(tier),
+        },
         roles: BTreeMap::new(),
         logins: Vec::with_capacity(4),
         traffic: row.traffic.clone(),

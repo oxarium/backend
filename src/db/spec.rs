@@ -42,6 +42,16 @@ pub fn pool_size(tier: DatabaseTier) -> u32 {
     }
 }
 
+/// Connections of the `platform` role (sign-in and billing in a Workspace
+/// DB) per router and database, outside [`pool_size`] (database.md "The DB
+/// router").
+pub fn platform_share(tier: DatabaseTier) -> u32 {
+    match tier {
+        DatabaseTier::Free => 4,
+        DatabaseTier::Paid => 6,
+    }
+}
+
 /// Postgres settings of a tier (database.md "Tiers"). The node adds the
 /// platform tuning shared by both tiers; paid databases scale with their
 /// memory limit `M`. Changes reach existing databases with a reload; the
@@ -50,9 +60,9 @@ pub fn pool_size(tier: DatabaseTier) -> u32 {
 pub fn settings(tier: DatabaseTier, memory_bytes: i64) -> Value {
     const MIB: i64 = 1024 * 1024;
     match tier {
-        // 15: router pool 5, session and console logins, and the 3 reserved
-        // platform slots, with one to spare.
-        DatabaseTier::Free => json!({ "shared_buffers": "32MB", "max_connections": 15, "work_mem": "2MB" }),
+        // 17: router pool 5, the platform share 4, session and console
+        // logins, and the 3 reserved slots (2 superuser, 1 platform).
+        DatabaseTier::Free => json!({ "shared_buffers": "32MB", "max_connections": 17, "work_mem": "2MB" }),
         DatabaseTier::Paid => {
             let m = memory_bytes.max(256 * MIB) / MIB;
             json!({
@@ -216,7 +226,7 @@ mod tests {
 
     #[test]
     fn tier_settings() {
-        assert_eq!(settings(DatabaseTier::Free, 256 << 20)["max_connections"], 15);
+        assert_eq!(settings(DatabaseTier::Free, 256 << 20)["max_connections"], 17);
         let paid = settings(DatabaseTier::Paid, 1 << 30);
         assert_eq!(paid["shared_buffers"], "256MB");
         assert_eq!(paid["effective_cache_size"], "614MB");
