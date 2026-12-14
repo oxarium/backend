@@ -347,6 +347,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `PATCH /v1/projects/{project_id}/auth`: Change branding, the methods turned off, redirect URIs
 - `GET /v1/workspaces/{workspace_id}/auth`: End-user sign-in settings of the workspace
 - `PUT /v1/workspaces/{workspace_id}/auth`: Enable or change end-user sign-in (admin; human-only)
+- `GET /v1/workspaces/{workspace_id}/auth/sender/dns`: SPF and DMARC records of the sender's domain (EM-02)
 
 ### environments
 
