@@ -18,6 +18,15 @@ export TEST_DATABASE_URL="postgres://oxarium:${POSTGRES_PASSWORD}@127.0.0.1:${OX
 if [[ -n "${COMPOSE_PROJECT_NAME:-}" && "$COMPOSE_PROJECT_NAME" != oxarium ]]; then
   export COMPOSE_FILE=compose.yaml:compose.test.yaml
   docker compose up -d --wait postgres >/dev/null 2>&1
+  # Pebble for tests/acme.rs; without it that test is skipped.
+  if docker compose up -d pebble >/dev/null 2>&1; then
+    acme_port=$(docker compose port pebble 14000 | cut -d: -f2)
+    management_port=$(docker compose port pebble 15000 | cut -d: -f2)
+    export TEST_ACME_CA_FILE="$PWD/target/pebble.minica.pem"
+    docker compose cp pebble:/test/certs/pebble.minica.pem "$TEST_ACME_CA_FILE" >/dev/null 2>&1
+    export TEST_ACME_DIRECTORY_URL="https://localhost:${acme_port}/dir"
+    export TEST_ACME_MANAGEMENT_URL="https://localhost:${management_port}"
+  fi
 fi
 
 docker compose exec -T postgres psql -U oxarium -d postgres -Atc \
