@@ -14,8 +14,10 @@ use crate::principal::Caller;
 use crate::repo::billing::{MAX_PRODUCTS, PRODUCT_KEY_CONSTRAINT, PriceRow, ProductRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
+use crate::service::billing::approvals::{self, Held};
 use crate::service::billing::settings;
 use crate::service::projects::project_access;
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 
 /// Ledger units per currency unit are kept in millionths.
@@ -169,31 +171,44 @@ fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Opti
     Option::<T>::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TopUpInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_amount: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_amount: Option<i64>,
 }
 
 /// `NewProduct` and `ProductUpdate` (`key` and `kind` only when creating).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ProductInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none", default, deserialize_with = "nullable")]
     pub description: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none", default, deserialize_with = "nullable")]
     pub entitlement: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none", default, deserialize_with = "nullable")]
     pub access_days: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub grace_days: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_up: Option<TopUpInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
 }
 
@@ -346,22 +361,35 @@ fn apply(row: &mut ProductRow, input: ProductInput, creating: bool, errors: &mut
 }
 
 /// Who may write: developers until the project has payments, admins after
-/// (billing.md "Permissions"); tokens are held for approval.
-fn authorize_write(caller: &Caller, access: &crate::policy::Access, project_id: Uuid, locked: bool) -> AppResult<()> {
-    access.require_in_project(if locked { Action::ProductWriteLive } else { Action::ProductWrite }, project_id)?;
-    if caller.principal.is_token() {
-        // Held for approval (`billing.product`): see the report's deviations.
-        return Err(AppError::forbidden());
-    }
-    Ok(())
+/// (billing.md "Permissions"). A token's write is checked the same way,
+/// then held for approval (`billing.product`).
+fn authorize_write(access: &crate::policy::Access, project_id: Uuid, locked: bool) -> AppResult<()> {
+    access.require_in_project(if locked { Action::ProductWriteLive } else { Action::ProductWrite }, project_id)
 }
 
-pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, input: ProductInput) -> AppResult<Product> {
+/// What approvers read about a product write.
+fn describe(row: &ProductRow, currency: &str, verb: &str) -> String {
+    let price = match (row.amount, row.interval.as_deref()) {
+        (Some(amount), Some(interval)) => format!(", {amount} {currency}/{interval}"),
+        (Some(amount), None) => format!(", {amount} {currency}"),
+        _ => String::new(),
+    };
+    let access = row.entitlement.as_deref().map(|e| format!(", gives {e}")).unwrap_or_default();
+    format!("{verb} {} ({}{price}{access})", row.key, row.kind)
+}
+
+pub async fn create(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    input: ProductInput,
+) -> AppResult<Outcome<Product>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::ProductWrite, project.id)?;
     ensure_ready(state)?;
     let settings = settings::ensure(state, &project).await?;
-    authorize_write(caller, &access, project.id, settings.locked)?;
+    authorize_write(&access, project.id, settings.locked)?;
+    let request = caller.principal.is_token().then(|| input.clone());
     let mut errors = Vec::new();
     let key = input.key.clone().unwrap_or_default();
     if !is_key(&key) {
@@ -403,6 +431,13 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, input: 
             return Err(AppError::field("top_up.ledger", "not_found"));
         }
     }
+    if let Some(input) = request {
+        let detail = describe(&row, &settings.currency, "create");
+        let held = Held::ProductCreate { project_id: project.id, input };
+        let approval =
+            approvals::hold(state, caller, project.workspace_id, Some(project.id), held, detail, None).await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
+    }
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
     if repo::billing::count_products(&mut *tx, project.id).await? >= MAX_PRODUCTS {
@@ -427,16 +462,22 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, input: 
     )
     .await?;
     tx.commit().await?;
-    Ok(view(saved, &settings.currency, None))
+    Ok(Outcome::Applied(view(saved, &settings.currency, None)))
 }
 
-pub async fn update(state: &AppState, caller: &Caller, product_id: Uuid, input: ProductInput) -> AppResult<Product> {
+pub async fn update(
+    state: &AppState,
+    caller: &Caller,
+    product_id: Uuid,
+    input: ProductInput,
+) -> AppResult<Outcome<Product>> {
     let found = repo::billing::product(&state.db, product_id).await?.ok_or_else(AppError::not_found)?;
     let (project, access) = project_access(state, caller, found.project_id).await?;
     access.require_in_project(Action::ProductWrite, project.id)?;
     ensure_ready(state)?;
     let settings = settings::ensure(state, &project).await?;
-    authorize_write(caller, &access, project.id, settings.locked)?;
+    authorize_write(&access, project.id, settings.locked)?;
+    let request = caller.principal.is_token().then(|| input.clone());
     let mut tx = state.db.begin().await?;
     let mut row = repo::billing::lock_product(&mut *tx, product_id)
         .await?
@@ -447,6 +488,15 @@ pub async fn update(state: &AppState, caller: &Caller, product_id: Uuid, input: 
     if !errors.is_empty() {
         errors.dedup_by(|a, b| a.field == b.field && a.code == b.code);
         return Err(AppError::validation(errors));
+    }
+    if let Some(input) = request {
+        drop(tx);
+        let verb = if row.active { "change" } else { "archive" };
+        let detail = describe(&row, &settings.currency, verb);
+        let held = Held::ProductUpdate { product_id, input };
+        let approval =
+            approvals::hold(state, caller, project.workspace_id, Some(project.id), held, detail, None).await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
     }
     if repriced {
         row.price_version += 1;
@@ -470,7 +520,7 @@ pub async fn update(state: &AppState, caller: &Caller, product_id: Uuid, input: 
     .await?;
     tx.commit().await?;
     let prices = repo::billing::prices(&state.db, saved.id).await?;
-    Ok(view(saved, &settings.currency, Some(prices)))
+    Ok(Outcome::Applied(view(saved, &settings.currency, Some(prices))))
 }
 
 /// Deletes the product, or archives it when a payment names it.

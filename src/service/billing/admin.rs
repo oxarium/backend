@@ -25,9 +25,11 @@ use crate::repo;
 use crate::repo::audit::Resource;
 use crate::repo::projects::ProjectRow;
 use crate::service::AuditCtx;
+use crate::service::billing::approvals::{self, Held};
 use crate::service::billing::connections::{self, Connection};
 use crate::service::billing::{checkout, settings};
 use crate::service::projects::project_access;
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest, Validator};
 
@@ -522,12 +524,17 @@ pub async fn entitlements(
     Ok(access::entitlements(&mut conn, environment_id, user_id).await?)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct EntitlementChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub entitlement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<String>,
 }
 
@@ -538,14 +545,11 @@ pub async fn change_entitlement(
     project_id: Uuid,
     user_id: Uuid,
     req: EntitlementChange,
-) -> AppResult<Vec<Entitlement>> {
+) -> AppResult<Outcome<Vec<Entitlement>>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::EntitlementWrite, project.id)?;
-    if caller.principal.is_token() {
-        // Held for approval (`billing.entitlement`): see the report's deviations.
-        return Err(AppError::forbidden());
-    }
     ensure_ready(state)?;
+    let request = caller.principal.is_token().then(|| req.clone());
     let mut v = Validator::new();
     let name = req.entitlement.unwrap_or_default();
     if name.is_empty() {
@@ -589,6 +593,18 @@ pub async fn change_entitlement(
     v.finish()?;
     let (environment_id, _) = environment(state, &project, req.environment_id.as_deref()).await?;
     let mut conn = connect(state, project.workspace_id).await?;
+    if let Some(change) = request {
+        if !access::user_exists(&mut conn, user_id).await? {
+            return Err(AppError::not_found());
+        }
+        drop(conn);
+        let until = expires_at.map(|at| format!(" until {at}")).unwrap_or_default();
+        let detail = format!("{} {name} for user {user_id}{until}: {reason}", if grant { "grant" } else { "revoke" });
+        let held = Held::Entitlement { project_id: project.id, user_id, change };
+        let approval =
+            approvals::hold(state, caller, project.workspace_id, Some(project.id), held, detail, None).await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
+    }
     if grant {
         if !access::grant(&mut conn, project.id, environment_id, user_id, &name, expires_at, &reason).await? {
             return Err(AppError::not_found());
@@ -614,7 +630,7 @@ pub async fn change_entitlement(
             .meta(json!({ "entitlement": name, "environment_id": environment_id, "reason": reason })),
     )
     .await?;
-    Ok(now_has)
+    Ok(Outcome::Applied(now_has))
 }
 
 // -------------------------------------------------------------- summaries

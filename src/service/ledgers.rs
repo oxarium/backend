@@ -18,6 +18,8 @@ use crate::principal::{Caller, Principal};
 use crate::repo::ledgers::{LedgerRow, MAX_PER_WORKSPACE, NAME_CONSTRAINT, NewLedger};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
+use crate::service::billing::approvals::{self as held, Held};
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 use crate::validation::{Page, PageRequest};
 
@@ -498,12 +500,17 @@ pub fn idempotency_key(raw: Option<&str>) -> AppResult<&str> {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct MoveRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
 }
 
@@ -569,7 +576,8 @@ pub fn validate_move(req: MoveRequest, direction: Option<Direction>, reason_requ
     }
 }
 
-/// `POST …/adjust` (LG-04): a credit or debit by a workspace admin.
+/// `POST …/adjust` (LG-04): a credit or debit by a workspace admin; a
+/// token's request is held for approval (`ledger.adjust`).
 pub async fn adjust(
     state: &AppState,
     caller: &Caller,
@@ -577,17 +585,27 @@ pub async fn adjust(
     name: &str,
     key: Option<&str>,
     req: MoveRequest,
-) -> AppResult<Entry> {
+) -> AppResult<Outcome<Entry>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::LedgerAdjust)?;
     ensure_ledger(state)?;
     let key = idempotency_key(key)?;
+    let request = req.clone();
     let moved = validate_move(req, None, true)?;
-    let Principal::Account(account) = &caller.principal else {
-        // Held for approval (`ledger.adjust`): not in this slice.
-        return Err(AppError::forbidden());
-    };
     let def = definition(state, workspace_id, name).await?;
+    let Principal::Account(account) = &caller.principal else {
+        let detail = format!(
+            "{} {} {} to user {}: {}",
+            moved.direction.as_str(),
+            moved.amount,
+            def.unit,
+            moved.user_id,
+            moved.reason
+        );
+        let held = Held::LedgerAdjust { ledger: def.name.clone(), idempotency_key: key.to_owned(), request };
+        let approval = held::hold(state, caller, workspace_id, def.project_id, held, detail, None).await?;
+        return Ok(Outcome::HeldForApproval(Box::new(approval)));
+    };
     let origin = Origin::Admin(account.name.clone());
     let mut conn = connect(state, workspace_id).await?;
     let outcome = ledger::post(
@@ -624,7 +642,7 @@ pub async fn adjust(
         billing::touch_entries(state, workspace_id).await;
         billing::jobs::relay_soon(state, workspace_id);
     }
-    Ok(Entry::from_row(row, replayed, true))
+    Ok(Outcome::Applied(Entry::from_row(row, replayed, true)))
 }
 
 #[cfg(test)]

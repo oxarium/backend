@@ -13,6 +13,7 @@ use crate::http::handlers::path_id;
 use crate::service::ledgers::{
     self as service, BalancesQuery, EntriesQuery, LedgerUpdate, MoveRequest, NewLedgerRequest,
 };
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 
 /// The request's `Idempotency-Key`, if it is a header value at all.
@@ -83,7 +84,10 @@ pub async fn adjust(
     ApiJson(req): ApiJson<MoveRequest>,
 ) -> AppResult<impl IntoResponse> {
     let key = idempotency_key(&headers);
-    Ok(Json(service::adjust(&state, &caller, path_id(&workspace_id)?, &ledger, key, req).await?))
+    Ok(match service::adjust(&state, &caller, path_id(&workspace_id)?, &ledger, key, req).await? {
+        Outcome::Applied(entry) => Json(entry).into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    })
 }
 
 pub async fn user_balances(

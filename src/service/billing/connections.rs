@@ -20,7 +20,9 @@ use crate::principal::Caller;
 use crate::repo::billing::{ConnectionRow, ConnectionWrite};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
+use crate::service::billing::approvals::{self, Held};
 use crate::service::projects::project_access;
+use crate::service::variables::Outcome;
 use crate::state::AppState;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,18 +154,26 @@ pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid) -
     })
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ConnectionInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub methods: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bank: Option<BankInput>,
+    /// Never serialized: a held request keeps its credentials sealed apart.
+    #[serde(skip_serializing)]
     pub credentials: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct BankInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account_holder: Option<String>,
 }
 
@@ -242,12 +252,11 @@ pub async fn put(
     provider: &str,
     mode: &str,
     input: ConnectionInput,
-) -> AppResult<Connection> {
+) -> AppResult<Outcome<Connection>> {
     let (workspace_id, project_id) = authorize(state, caller, scope, false).await?;
     let (kind, mode) = parse_path(provider, mode)?;
     if caller.principal.is_token() {
-        // Held for approval (`billing.connection`): see the report's deviations.
-        return Err(AppError::forbidden());
+        return hold_put(state, caller, workspace_id, project_id, kind, mode, input).await;
     }
     let slug = slug(state, workspace_id).await?;
     let existing =
@@ -387,7 +396,48 @@ pub async fn put(
     }
     repo::audit::insert(&mut *tx, &event).await?;
     tx.commit().await?;
-    Ok(view(state, &slug, row))
+    Ok(Outcome::Applied(view(state, &slug, row)))
+}
+
+/// A token's connection change, held for approval (`billing.connection`). The
+/// credential names are checked now; the credentials themselves are sealed to
+/// the approval and checked with the provider when it is approved.
+async fn hold_put(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    kind: ProviderKind,
+    mode: Mode,
+    mut input: ConnectionInput,
+) -> AppResult<Outcome<Connection>> {
+    let names = credential_names(kind);
+    let credentials = input.credentials.take();
+    if let Some(given) = &credentials {
+        for (name, value) in given {
+            if !names.contains(&name.as_str()) {
+                return Err(AppError::field("credentials", "invalid_value"));
+            }
+            if value.is_empty() || value.len() > 500 || value.chars().any(char::is_control) {
+                return Err(AppError::field("credentials", "invalid_format"));
+            }
+        }
+    }
+    if input.bank.is_some() && kind != ProviderKind::Manual {
+        return Err(AppError::field("bank", "not_allowed"));
+    }
+    let scope = if project_id.is_some() { "project" } else { "workspace" };
+    let detail = format!(
+        "{} ({}), {scope}: {}",
+        kind.as_str(),
+        mode.as_str(),
+        if credentials.is_some() { "new credentials" } else { "credentials kept" }
+    );
+    let secret = credentials.map(|c| serde_json::to_vec(&c)).transpose().map_err(AppError::internal)?;
+    let held =
+        Held::Connection { project_id, provider: kind.as_str().to_owned(), mode: mode.as_str().to_owned(), input };
+    let approval = approvals::hold(state, caller, workspace_id, project_id, held, detail, secret).await?;
+    Ok(Outcome::HeldForApproval(Box::new(approval)))
 }
 
 fn check_failed(err: ProviderError) -> AppError {

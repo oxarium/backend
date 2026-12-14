@@ -18,7 +18,16 @@ use crate::service::billing::admin::{
 use crate::service::billing::connections::{self, ConnectionInput, Scope};
 use crate::service::billing::products::{self, ListQuery, ProductInput};
 use crate::service::billing::settings::{self, SettingsUpdate};
+use crate::service::variables::Outcome;
 use crate::state::AppState;
+
+/// Applied (`status`), or held for a human (`202` with the approval).
+fn held<T: serde::Serialize>(outcome: Outcome<T>, status: StatusCode) -> Response {
+    match outcome {
+        Outcome::Applied(value) => (status, Json(value)).into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    }
+}
 
 pub async fn workspace_connections(
     State(state): State<AppState>,
@@ -35,7 +44,7 @@ pub async fn put_workspace_connection(
     ApiJson(input): ApiJson<ConnectionInput>,
 ) -> AppResult<impl IntoResponse> {
     let scope = Scope::Workspace(path_id(&workspace_id)?);
-    Ok(Json(connections::put(&state, &caller, scope, &provider, &mode, input).await?))
+    Ok(held(connections::put(&state, &caller, scope, &provider, &mode, input).await?, StatusCode::OK))
 }
 
 pub async fn delete_workspace_connection(
@@ -62,7 +71,7 @@ pub async fn put_project_connection(
     ApiJson(input): ApiJson<ConnectionInput>,
 ) -> AppResult<impl IntoResponse> {
     let scope = Scope::Project(path_id(&project_id)?);
-    Ok(Json(connections::put(&state, &caller, scope, &provider, &mode, input).await?))
+    Ok(held(connections::put(&state, &caller, scope, &provider, &mode, input).await?, StatusCode::OK))
 }
 
 pub async fn delete_project_connection(
@@ -107,8 +116,7 @@ pub async fn create_product(
     Path(project_id): Path<String>,
     ApiJson(input): ApiJson<ProductInput>,
 ) -> AppResult<impl IntoResponse> {
-    let product = products::create(&state, &caller, path_id(&project_id)?, input).await?;
-    Ok((StatusCode::CREATED, Json(product)))
+    Ok(held(products::create(&state, &caller, path_id(&project_id)?, input).await?, StatusCode::CREATED))
 }
 
 pub async fn product(
@@ -125,7 +133,7 @@ pub async fn update_product(
     Path(product_id): Path<String>,
     ApiJson(input): ApiJson<ProductInput>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(products::update(&state, &caller, path_id(&product_id)?, input).await?))
+    Ok(held(products::update(&state, &caller, path_id(&product_id)?, input).await?, StatusCode::OK))
 }
 
 pub async fn delete_product(
@@ -255,6 +263,8 @@ pub async fn change_entitlement(
     Path((project_id, user_id)): Path<(String, String)>,
     ApiJson(req): ApiJson<EntitlementChange>,
 ) -> AppResult<impl IntoResponse> {
-    let data = admin::change_entitlement(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await?;
-    Ok(Json(json!({ "data": data })))
+    Ok(match admin::change_entitlement(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await? {
+        Outcome::Applied(data) => Json(json!({ "data": data })).into_response(),
+        Outcome::HeldForApproval(approval) => (StatusCode::ACCEPTED, Json(approval)).into_response(),
+    })
 }
