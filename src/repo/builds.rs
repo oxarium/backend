@@ -267,10 +267,11 @@ pub async fn set_deployment_queued(db: impl PgExecutor<'_>, deployment_id: Uuid)
         .map(|r| r.rows_affected() == 1)
 }
 
-/// `true` while the deployment's build has not produced images.
+/// `true` while the deployment's build has not produced images. A build
+/// that reported `done` has, while its instance still exports the cache.
 pub async fn pending(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM builds WHERE deployment_id = $1 AND state IN ('awaiting_upload', 'queued', 'building'))",
+        "SELECT EXISTS (SELECT 1 FROM builds WHERE deployment_id = $1            AND (state IN ('awaiting_upload', 'queued')                 OR (state = 'building' AND (report->>'phase' IS DISTINCT FROM 'done' OR report->>'failure' IS NOT NULL))))",
     )
     .bind(deployment_id)
     .fetch_one(db)

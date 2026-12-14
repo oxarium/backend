@@ -233,7 +233,23 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     }
     let Some(b) = repo::builds::lock(&mut tx, deployment_id).await? else { return Ok(()) };
     let now = OffsetDateTime::now_utc();
+    let limit = time::Duration::seconds(i64::try_from(state.config.compute.build_timeout.as_secs()).unwrap_or(900));
+    let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
     let mut bumped = Vec::new();
+    // The images are taken and the deployment went on (fleet-protocol.md
+    // "`done` comes before the cache export"): the instance exports the
+    // layer cache and is removed when it stops, or at the build timeout.
+    if b.state == "building" && b.status != "building" && reported_done(b.report.as_ref()) {
+        if !(stopped || b.started_at.is_some_and(|at| now - at > limit + REPORT_GRACE)) {
+            return Ok(());
+        }
+        bumped = remove_instance(&mut tx, &b).await?;
+        let state_now = if b.status == "failed" { "failed" } else { "succeeded" };
+        repo::builds::finish(&mut *tx, deployment_id, state_now).await?;
+        tx.commit().await?;
+        state.fleet.hub.publish_all(&bumped);
+        return Ok(());
+    }
     // Canceled, superseded or failed meanwhile: the build goes with it.
     if !matches!(b.status.as_str(), "queued" | "building") {
         bumped = remove_instance(&mut tx, &b).await?;
@@ -286,9 +302,6 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
         }
         "building" => {
             let report = b.report.clone().unwrap_or(Value::Null);
-            let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
-            let limit =
-                time::Duration::seconds(i64::try_from(state.config.compute.build_timeout.as_secs()).unwrap_or(900));
             let failure = report.get("failure").and_then(Value::as_str);
             let detail: String =
                 report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
@@ -296,9 +309,10 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                 let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
                 bumped = remove_instance(&mut tx, &b).await?;
                 fail(&mut tx, &b, message, &detail).await?;
-            } else if stopped && report.get("phase").and_then(Value::as_str) == Some("done") {
+            } else if reported_done(Some(&report)) {
                 // The images exist: the deployment takes them (in its own
-                // transaction; object storage is read without locks held).
+                // transaction; object storage is read without locks held),
+                // also while the builder still exports the layer cache.
                 drop(tx);
                 return finish(state, b).await;
             } else if stopped {
@@ -316,6 +330,13 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     tx.commit().await?;
     state.fleet.hub.publish_all(&bumped);
     Ok(())
+}
+
+/// The builder reported its images pushed and its artefact uploaded.
+fn reported_done(report: Option<&Value>) -> bool {
+    report.is_some_and(|r| {
+        r.get("phase").and_then(Value::as_str) == Some("done") && r.get("failure").is_none_or(Value::is_null)
+    })
 }
 
 fn built_services(report: &Value) -> Result<Vec<BuiltService>, String> {
@@ -457,13 +478,20 @@ async fn finish(state: &AppState, b: BuildRow) -> AppResult<()> {
         return Ok(());
     }
     let Some(b) = repo::builds::lock(&mut tx, b.deployment_id).await? else { return Ok(()) };
-    let bumped = remove_instance(&mut tx, &b).await?;
+    let stopped = matches!(b.instance_state.as_deref(), Some("stopped" | "failed"));
+    let mut bumped = Vec::new();
     match failed {
-        Some((message, detail)) => fail(&mut tx, &b, message, &detail).await?,
-        None => {
+        Some((message, detail)) => {
+            bumped = remove_instance(&mut tx, &b).await?;
+            fail(&mut tx, &b, message, &detail).await?;
+        }
+        None if stopped => {
+            bumped = remove_instance(&mut tx, &b).await?;
             let state_now = if b.status == "failed" { "failed" } else { "succeeded" };
             repo::builds::finish(&mut *tx, b.deployment_id, state_now).await?;
         }
+        // Still exporting the layer cache: [`step`] removes it when it stops.
+        None => {}
     }
     tx.commit().await?;
     state.fleet.hub.publish_all(&bumped);

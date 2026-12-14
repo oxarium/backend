@@ -3584,15 +3584,20 @@ async fn uploads_are_built_and_released() {
     s3.bodies.lock().unwrap().insert(artifacts_key.clone(), artifacts);
     s3.put(&artifacts_key);
     let digest = format!("sha256:{}", "5e".repeat(32));
-    report(
-        "stopped",
-        json!({ "phase": "done", "failure": null, "services": [
-            { "name": "web", "state": "succeeded", "builder": "node", "runtime": "container", "digest": digest,
-              "image_bytes": 81234567, "start": "node server.js", "duration_ms": 84211 }
-        ]}),
-    )
-    .await;
+    let done = json!({ "phase": "done", "failure": null, "services": [
+        { "name": "web", "state": "succeeded", "builder": "node", "runtime": "container", "digest": digest,
+          "image_bytes": 81234567, "start": "node server.js", "duration_ms": 84211 }
+    ]});
+    // `done` comes before the cache export: the deployment takes the images
+    // while the instance still runs, and the instance stays until it stops.
+    report("running", done.clone()).await;
     builds().await;
+    assert_eq!(c.deployment(id).await["status"], "queued", "the images are taken");
+    builds().await;
+    assert_eq!(instances(&builder.desired(0, 0).await.body).len(), 1, "the cache export goes on");
+    report("stopped", done).await;
+    builds().await;
+    assert!(instances(&builder.desired(0, 0).await.body).is_empty(), "the build instance is gone");
     let d = c.finish(id).await;
     assert_eq!(d["status"], "ready", "{d}");
     let built = &d["builds"][0];
