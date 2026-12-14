@@ -23,6 +23,7 @@
 
 pub mod count;
 pub mod event;
+pub mod numbers;
 pub mod salt;
 pub mod track;
 
@@ -344,6 +345,7 @@ pub async fn maintenance(state: &AppState) {
     state.analytics.keys.purge_expired();
     state.analytics.answers.purge_expired();
     salt::rotate(state).await;
+    numbers::maintenance(state).await;
     if !state.analytics.passes.fetch_add(1, Ordering::Relaxed).is_multiple_of(PURGE_EVERY) {
         return;
     }
