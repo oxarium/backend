@@ -25,6 +25,7 @@ pub mod keys;
 pub mod outbox;
 pub mod send;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +54,9 @@ pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const LEASE_S: i64 = 60;
 /// Attempts in flight per replica (bounded memory and sockets).
 const CONCURRENCY: usize = 32;
+/// Attempts one endpoint may have in flight on a replica (auth.md
+/// "Fairness"): a slow endpoint holds at most this many of the slots.
+const PER_ENDPOINT: usize = 4;
 /// The worker re-reads the queue at least this often.
 const IDLE_WAKE: Duration = Duration::from_secs(30);
 /// Longest event type (`user.created`, `payment.succeeded`).
@@ -64,11 +68,13 @@ pub const BODY_MAX: usize = 64 * 1024;
 pub struct Webhooks {
     kick: Notify,
     permits: Arc<Semaphore>,
+    /// Attempts running on this replica, per endpoint.
+    in_flight: Arc<std::sync::Mutex<HashMap<Uuid, usize>>>,
 }
 
 impl Default for Webhooks {
     fn default() -> Self {
-        Self { kick: Notify::new(), permits: Arc::new(Semaphore::new(CONCURRENCY)) }
+        Self { kick: Notify::new(), permits: Arc::new(Semaphore::new(CONCURRENCY)), in_flight: Arc::default() }
     }
 }
 
@@ -239,7 +245,13 @@ pub async fn run_due(state: &AppState) -> AppResult<usize> {
     }
     let mut conn = state.db.acquire().await?;
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let claimed = repo::webhooks::claim_due(&mut tx, i64::try_from(free).unwrap_or(1), LEASE_S).await?;
+    let running: Vec<(Uuid, i32)> = {
+        let in_flight = state.webhooks.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        in_flight.iter().map(|(id, n)| (*id, i32::try_from(*n).unwrap_or(i32::MAX))).collect()
+    };
+    let per_endpoint = i32::try_from(PER_ENDPOINT).unwrap_or(4);
+    let claimed =
+        repo::webhooks::claim_due(&mut tx, i64::try_from(free).unwrap_or(1), LEASE_S, per_endpoint, &running).await?;
     tx.commit().await?;
     drop(conn);
     let count = claimed.len();
@@ -248,16 +260,43 @@ pub async fn run_due(state: &AppState) -> AppResult<usize> {
             break; // the lease brings it back
         };
         let state = state.clone();
+        let running = Running::start(&state.webhooks.in_flight, row.endpoint_id);
         tokio::spawn(async move {
             let id = row.id;
             if let Err(err) = attempt(&state, row, true).await {
                 tracing::warn!(delivery_id = %id, error = %err, "webhook attempt not recorded; retried after the lease");
             }
+            drop(running);
             drop(permit);
             state.webhooks.kick();
         });
     }
     Ok(count)
+}
+
+/// Counts one attempt of an endpoint as in flight until dropped.
+struct Running {
+    map: Arc<std::sync::Mutex<HashMap<Uuid, usize>>>,
+    endpoint: Uuid,
+}
+
+impl Running {
+    fn start(map: &Arc<std::sync::Mutex<HashMap<Uuid, usize>>>, endpoint: Uuid) -> Self {
+        *map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(endpoint).or_default() += 1;
+        Self { map: map.clone(), endpoint }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.endpoint) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.endpoint);
+            }
+        }
+    }
 }
 
 /// The delivery worker: event-driven (enqueue NOTIFY, finished attempts),

@@ -330,12 +330,31 @@ pub struct AttemptRow {
 /// Claims up to `limit` due deliveries of enabled endpoints: their due time
 /// becomes `lease` from now, so another replica (or this one after a crash)
 /// retries them only when the attempt did not finish.
-pub async fn claim_due(conn: &mut PgConnection, limit: i64, lease_s: i64) -> Result<Vec<AttemptRow>, sqlx::Error> {
+///
+/// Fair between endpoints (auth.md "Fairness"): an endpoint gets at most
+/// `per_endpoint` attempts in flight on this replica, counting
+/// `in_flight` (endpoint, attempts running here); its other due deliveries
+/// wait while every other endpoint's are claimed, oldest first.
+pub async fn claim_due(
+    conn: &mut PgConnection,
+    limit: i64,
+    lease_s: i64,
+    per_endpoint: i32,
+    in_flight: &[(Uuid, i32)],
+) -> Result<Vec<AttemptRow>, sqlx::Error> {
+    let (busy, running): (Vec<Uuid>, Vec<i32>) = in_flight.iter().copied().unzip();
     sqlx::query_as(
-        "WITH due AS ( \
-           SELECT d.id FROM webhook_deliveries d JOIN webhook_endpoints w ON w.id = d.endpoint_id \
-           WHERE d.status = 'retrying' AND d.next_attempt_at <= now() AND w.enabled \
-           ORDER BY d.next_attempt_at LIMIT $1 FOR UPDATE OF d SKIP LOCKED), \
+        "WITH busy AS (SELECT * FROM unnest($3::uuid[], $4::int[]) AS b(endpoint_id, running)), \
+         ranked AS ( \
+           SELECT d.id, d.next_attempt_at, coalesce(b.running, 0) AS running, \
+                  row_number() OVER (PARTITION BY d.endpoint_id ORDER BY d.next_attempt_at, d.id) AS n \
+           FROM webhook_deliveries d JOIN webhook_endpoints w ON w.id = d.endpoint_id \
+           LEFT JOIN busy b ON b.endpoint_id = d.endpoint_id \
+           WHERE d.status = 'retrying' AND d.next_attempt_at <= now() AND w.enabled), \
+         due AS ( \
+           SELECT d.id FROM webhook_deliveries d JOIN ranked r ON r.id = d.id \
+           WHERE r.n <= $5 - r.running \
+           ORDER BY r.next_attempt_at LIMIT $1 FOR UPDATE OF d SKIP LOCKED), \
          claimed AS ( \
            UPDATE webhook_deliveries d SET next_attempt_at = now() + make_interval(secs => $2) \
            FROM due WHERE d.id = due.id RETURNING d.id, d.endpoint_id, d.event_id, d.attempts) \
@@ -344,6 +363,9 @@ pub async fn claim_due(conn: &mut PgConnection, limit: i64, lease_s: i64) -> Res
     )
     .bind(limit)
     .bind(lease_s as f64)
+    .bind(busy)
+    .bind(running)
+    .bind(per_endpoint)
     .fetch_all(conn)
     .await
 }
