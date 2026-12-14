@@ -59,8 +59,6 @@ impl NewEvent<'_> {
 }
 
 pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sqlx::Error> {
-    // From here on the request's transaction may commit a change.
-    crate::http::inflight::note_change_recorded();
     // Events that may fire or resolve an alert (OB-02): evaluate soon.
     if matches!(
         e.action,
@@ -73,7 +71,7 @@ pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sql
     ) {
         crate::alerts::poke();
     }
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, ip, metadata) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -90,8 +88,19 @@ pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sql
     .bind(e.ip)
     .bind(e.metadata_with_reason().as_ref())
     .execute(db)
-    .await
-    .map(|_| ())
+    .await;
+    noted(result)
+}
+
+/// Marks the request as one that may commit a change (a pool timeout after
+/// it then stays `500`, http::inflight), unless the statement never reached
+/// the database: a pool timeout here sent nothing, so the request recorded
+/// nothing and is safe to send again (`503 overloaded`).
+pub(crate) fn noted<T>(result: Result<T, sqlx::Error>) -> Result<(), sqlx::Error> {
+    if !matches!(result, Err(sqlx::Error::PoolTimedOut)) {
+        crate::http::inflight::note_change_recorded();
+    }
+    result.map(|_| ())
 }
 
 /// Account-level events (login, MFA, password) are written once into every
@@ -103,8 +112,7 @@ pub async fn insert_for_account(
     account_id: Uuid,
     e: &NewEvent<'_>,
 ) -> Result<(), sqlx::Error> {
-    crate::http::inflight::note_change_recorded();
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO audit_events (workspace_id, actor_type, actor_id, actor_name, action, resource_type, \
                                    resource_id, resource_name, project_id, ip, metadata) \
          SELECT t.workspace_id, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10 \
@@ -123,8 +131,8 @@ pub async fn insert_for_account(
     .bind(e.ip)
     .bind(e.metadata_with_reason().as_ref())
     .execute(db)
-    .await
-    .map(|_| ())
+    .await;
+    noted(result)
 }
 
 #[derive(FromRow)]

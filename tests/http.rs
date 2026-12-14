@@ -319,3 +319,67 @@ async fn startup_accepts_migrations_of_a_newer_release() {
     config.migration_database_url = None;
     oxarium_backend::prepare_database(&config, &app.owner_db, std::time::Duration::from_secs(5)).await.unwrap();
 }
+
+/// A write whose audit event never reached the database (the pool timed out
+/// on the audit insert itself) recorded nothing: retryable `503 overloaded`,
+/// not `500` (claude2's demo run: 174 such 500s on console queries). One whose
+/// audit event was written stays `500` when a later step times out: it may
+/// have committed.
+#[tokio::test]
+async fn a_write_is_500_only_once_its_audit_event_reached_the_database() {
+    use oxarium_backend::error::AppError;
+    use oxarium_backend::repo::audit;
+    use oxarium_backend::service::AuditCtx;
+    use tower::ServiceExt;
+
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DB_MAX_CONNECTIONS".into(), "1".into());
+    })
+    .await;
+    let (s1, s2) = (app.state.clone(), app.state.clone());
+    let router = axum::Router::new()
+        .route(
+            "/audit-first",
+            axum::routing::post(move || async move {
+                let ctx = AuditCtx::system();
+                audit::insert(&s1.db, &ctx.event(None, "test.audit_first")).await?;
+                Ok::<_, AppError>(StatusCode::NO_CONTENT)
+            }),
+        )
+        .route(
+            "/audit-then-starved",
+            axum::routing::post(move || async move {
+                let ctx = AuditCtx::system();
+                let mut conn = s2.db.acquire().await?;
+                audit::insert(&mut *conn, &ctx.event(None, "test.audit_then_starved")).await?;
+                // The pool's only connection is still ours: the next step starves.
+                let _second = s2.db.acquire().await?;
+                Ok::<_, AppError>(StatusCode::NO_CONTENT)
+            }),
+        )
+        .layer(axum::middleware::from_fn(oxarium_backend::http::inflight::shed_pool_timeouts));
+    let post = |path: &'static str| {
+        let router = router.clone();
+        async move { router.oneshot(Request::post(path).body(Body::empty()).unwrap()).await.unwrap() }
+    };
+    let written = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action LIKE 'test.audit_%'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+
+    // Postgres "stalls": the pool's only connection is busy.
+    let held = app.db.acquire().await.unwrap();
+    let r = post("/audit-first").await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((2..=6).contains(&retry), "{retry}");
+    drop(held);
+    assert_eq!(written().await, 0, "nothing was written: the retry is safe");
+
+    let r = post("/audit-then-starved").await;
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR, "the audit event was written: may have committed");
+    assert!(r.headers().get("retry-after").is_none());
+    assert_eq!(written().await, 1);
+}

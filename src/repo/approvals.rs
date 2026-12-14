@@ -313,7 +313,6 @@ pub async fn decide(
 /// Persists expiry of due pending approvals (all, or just `only`), clears
 /// their sealed values and writes `approval.expired` audit events, atomically.
 pub async fn expire_due(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<u64, sqlx::Error> {
-    crate::http::inflight::note_change_recorded();
     let done = sqlx::query(
         "WITH expired AS ( \
            UPDATE approvals SET status = 'expired', value_key_id = NULL, value_sealed = NULL, decided_at = expires_at \
@@ -331,8 +330,12 @@ pub async fn expire_due(db: impl PgExecutor<'_>, only: Option<Uuid>) -> Result<u
     )
     .bind(only)
     .execute(db)
-    .await?;
-    Ok(done.rows_affected())
+    .await;
+    // Recorded unless it never reached the database (repo::audit::noted).
+    if !matches!(done, Err(sqlx::Error::PoolTimedOut)) {
+        crate::http::inflight::note_change_recorded();
+    }
+    Ok(done?.rows_affected())
 }
 
 /// A pending money write of the same requester with the same dedupe value
