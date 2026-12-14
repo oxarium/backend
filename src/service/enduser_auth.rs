@@ -235,6 +235,86 @@ pub async fn get_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid
     Ok(workspace_view(state, &workspace.slug, &row, ready))
 }
 
+/// The sender domain's records (auth.md "Sender domain check").
+#[derive(Debug, Serialize)]
+pub struct SenderDns {
+    pub domain: Option<String>,
+    pub spf: Option<DnsCheck>,
+    pub dmarc: Option<DnsCheck>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DnsCheck {
+    pub name: String,
+    pub status: &'static str,
+    pub records: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+}
+
+/// The domain of `Name <user@domain>` or `user@domain`, lower-case.
+fn mail_domain(from: &str) -> Option<String> {
+    let address = match (from.rfind('<'), from.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &from[open + 1..close],
+        _ => from,
+    };
+    let domain = address.trim().rsplit_once('@')?.1.trim_end_matches('.').to_ascii_lowercase();
+    is_domain_name(&domain).then_some(domain)
+}
+
+/// The TXT records at `name` that start with `tag` (case ignored), judged.
+fn judge(name: String, found: Result<Vec<String>, String>, tag: &str) -> DnsCheck {
+    let records: Vec<String> = match found {
+        Ok(all) => all
+            .into_iter()
+            .filter(|r| r.trim_start().get(..tag.len()).is_some_and(|head| head.eq_ignore_ascii_case(tag)))
+            .collect(),
+        Err(reason) => {
+            tracing::debug!(%name, %reason, "sender TXT lookup failed");
+            return DnsCheck { name, status: "unknown", records: Vec::new(), policy: None };
+        }
+    };
+    let status = match records.len() {
+        0 => "missing",
+        1 => "ok",
+        _ => "invalid",
+    };
+    DnsCheck { name, status, records, policy: None }
+}
+
+/// The `p=` tag of a DMARC record.
+fn dmarc_policy(record: &str) -> Option<String> {
+    record.split(';').find_map(|tag| {
+        let (key, value) = tag.split_once('=')?;
+        let value = value.trim().to_ascii_lowercase();
+        (key.trim().eq_ignore_ascii_case("p") && ["none", "quarantine", "reject"].contains(&value.as_str()))
+            .then_some(value)
+    })
+}
+
+pub async fn sender_dns(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<SenderDns> {
+    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
+    access.require(Action::WorkspaceAuthRead)?;
+    ensure_ready(state)?;
+    let row = repo::enduser::settings(&state.db, workspace_id).await?;
+    let from = match row.as_ref().filter(|r| r.smtp_host.is_some()) {
+        Some(row) => row.sender_from.clone(),
+        None => state.config.auth.mail.is_some().then(|| state.config.auth.mail_from.clone()).flatten(),
+    };
+    let Some(domain) = from.as_deref().and_then(mail_domain) else {
+        return Ok(SenderDns { domain: None, spf: None, dmarc: None });
+    };
+    let resolver = state.compute.domains.resolver()?;
+    let dmarc_name = format!("_dmarc.{domain}");
+    let (spf, dmarc) = tokio::join!(resolver.lookup(state, &domain, "TXT"), resolver.lookup(state, &dmarc_name, "TXT"));
+    let spf = judge(domain.clone(), spf, "v=spf1");
+    let mut dmarc = judge(dmarc_name, dmarc, "v=DMARC1");
+    if dmarc.status == "ok" {
+        dmarc.policy = dmarc.records.first().and_then(|r| dmarc_policy(r));
+    }
+    Ok(SenderDns { domain: Some(domain), spf: Some(spf), dmarc: Some(dmarc) })
+}
+
 /// A DNS name (not an address literal: the last label has a letter).
 fn is_smtp_host(host: &str) -> bool {
     host.len() <= 253

@@ -176,7 +176,7 @@ impl Hooks {
         }
     }
 
-    fn resolver(&self) -> AppResult<Arc<dyn Resolver>> {
+    pub(crate) fn resolver(&self) -> AppResult<Arc<dyn Resolver>> {
         self.resolver.read().map(|r| r.clone()).map_err(|_| AppError::internal("resolver lock poisoned"))
     }
 

@@ -236,6 +236,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/database/access/{project_id}", put(databases::put_access))
         // end-user sign-in (iteration 5, auth.md)
         .route("/v1/workspaces/{workspace_id}/auth", get(enduser::get_workspace).put(enduser::put_workspace))
+        .route("/v1/workspaces/{workspace_id}/auth/sender/dns", get(enduser::sender_dns))
         .route("/v1/projects/{project_id}/auth", get(enduser::get_project).patch(enduser::patch_project))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/projects/{project_id}/users", get(users::list_project))

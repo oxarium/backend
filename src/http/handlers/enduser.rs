@@ -19,6 +19,14 @@ pub async fn get_workspace(
     Ok(Json(service::get_workspace(&state, &caller, path_id(&workspace_id)?).await?))
 }
 
+pub async fn sender_dns(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::sender_dns(&state, &caller, path_id(&workspace_id)?).await?))
+}
+
 pub async fn put_workspace(
     State(state): State<AppState>,
     Auth(caller): Auth,
