@@ -362,7 +362,8 @@ async fn on_demand_alert_messages_are_rate_limited() {
     let owner = app.setup_owner().await;
     let (auth, ws) = (&owner.auth, owner.workspace_id);
     let channels = format!("/v1/workspaces/{ws}/alert-channels");
-    let addresses = |from: usize, n: usize| -> Vec<String> { (from..from + n).map(|i| format!("a{i}@example.test")).collect() };
+    let addresses =
+        |from: usize, n: usize| -> Vec<String> { (from..from + n).map(|i| format!("a{i}@example.test")).collect() };
     let sent = || app.state.mailer.captured().into_iter().filter(|m| m.subject.contains("Confirm")).count();
 
     for batch in 0..2 {
@@ -380,5 +381,7 @@ async fn on_demand_alert_messages_are_rate_limited() {
     let plain = app.post(&channels, auth, json!({ "type": "email" })).await;
     plain.assert(StatusCode::CREATED, "");
     let id = plain.body["id"].as_str().unwrap();
-    app.post_empty(&format!("/v1/alert-channels/{id}/test"), auth).await.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    app.post_empty(&format!("/v1/alert-channels/{id}/test"), auth)
+        .await
+        .assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 }

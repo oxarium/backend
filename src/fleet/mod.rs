@@ -9,8 +9,8 @@ pub mod hub;
 pub mod ipam;
 pub mod listener;
 pub mod model;
-pub mod prefetch;
 pub mod pki;
+pub mod prefetch;
 pub mod scheduler;
 pub mod tls;
 
