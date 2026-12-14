@@ -11,7 +11,8 @@
 //! `MAIL_DIR` (development, tests, a demo without a mail provider) writes
 //! every message, the instance's and workspaces' alike, as an `.eml` file
 //! (mode 0600) into that directory instead of sending it: no SMTP server
-//! anywhere. The log names the file and the subject, never the recipient.
+//! anywhere. The log names only the file: never the recipient, and not the
+//! subject, which carries the sign-in code.
 
 pub mod smtp;
 
@@ -176,8 +177,8 @@ fn write_file(dir: &Path, mail: &Mail) {
         .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path))
         .and_then(|mut file| file.write_all(&message));
     match written {
-        // Never the recipient: an address is personal data.
-        Ok(()) => tracing::info!(file = %path.display(), subject = %mail.subject, "mail written to MAIL_DIR"),
+        // Not the recipient (personal data) nor the subject (it carries the code).
+        Ok(()) => tracing::info!(file = %path.display(), "mail written to MAIL_DIR"),
         Err(err) => tracing::warn!(error = %err, dir = %dir.display(), "mail not written"),
     }
 }
