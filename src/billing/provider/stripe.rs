@@ -200,6 +200,53 @@ impl Provider for Stripe {
         })
     }
 
+    /// Sessions cannot be listed by `client_reference_id`: the payment
+    /// intent is searched by `metadata['reference']` (searchable within a
+    /// minute), then its session listed. An intent exists once the payer
+    /// paid, so `None` means nothing was paid.
+    fn find<'a>(
+        &'a self,
+        ctx: &'a Ctx<'a>,
+        reference: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+        Box::pin(async move {
+            if !reference.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Ok(None);
+            }
+            let query = form(&[("query", &format!("metadata['reference']:'{reference}'"))]);
+            let reply = call(
+                ctx.state,
+                Request::get(&url(ctx, &format!("/v1/payment_intents/search?{query}")))
+                    .header("authorization", bearer(ctx)),
+            )
+            .await?;
+            if reply.status != 200 {
+                return Err(failure(&reply));
+            }
+            let intents: Vec<&str> = reply.json["data"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter(|i| i["metadata"]["reference"] == reference)
+                .filter_map(|i| i["id"].as_str().filter(|id| is_id(id)))
+                .collect();
+            for intent in intents {
+                let path = format!("/v1/checkout/sessions?payment_intent={intent}&limit=1");
+                let reply =
+                    call(ctx.state, Request::get(&url(ctx, &path)).header("authorization", bearer(ctx))).await?;
+                if reply.status != 200 {
+                    return Err(failure(&reply));
+                }
+                let session = reply.json["data"].as_array().and_then(|d| d.first()).and_then(|s| s["id"].as_str());
+                if let Some(id) = session.filter(|id| is_id(id)) {
+                    return Ok(Some(id.to_owned()));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// `Stripe-Signature: t=<unix>,v1=<hex>[,v1=…]`: HMAC-SHA-256 of
     /// `t.body` with the endpoint's secret, within five minutes.
     fn verify(

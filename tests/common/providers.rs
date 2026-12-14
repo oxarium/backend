@@ -86,11 +86,12 @@ impl Providers {
             .route("/v2/charge", post(midtrans_charge))
             .route("/v2/{id}/status", get(midtrans_status))
             .route("/balance", get(xendit_balance))
-            .route("/v3/payment_requests", post(xendit_create))
+            .route("/v3/payment_requests", post(xendit_create).get(xendit_list))
             .route("/v3/payment_requests/{id}", get(xendit_get))
             .route("/v3/refunds", get(xendit_refunds))
             .route("/v1/balance", get(stripe_balance))
-            .route("/v1/checkout/sessions", post(stripe_create))
+            .route("/v1/checkout/sessions", post(stripe_create).get(stripe_list))
+            .route("/v1/payment_intents/search", get(stripe_search))
             .route("/v1/checkout/sessions/{id}", get(stripe_get))
             .route("/v1/webhook_endpoints", post(stripe_endpoint))
             .with_state(me.clone());
@@ -539,6 +540,25 @@ async fn xendit_get(State(sim): State<Providers>, Path(id): Path<String>, header
     }
 }
 
+/// `?reference_id=`: the payment requests of one reference, under `data`.
+async fn xendit_list(
+    State(sim): State<Providers>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let reference = query.get("reference_id").cloned().unwrap_or_default();
+    if let Some(fail) = sim.enter(format!("GET /v3/payment_requests?reference_id={reference}")) {
+        return fail;
+    }
+    if let Err(denied) = xendit_auth(&headers, true) {
+        return denied;
+    }
+    let inner = sim.inner.lock().unwrap();
+    let data: Vec<Value> =
+        inner.txns.iter().filter(|t| t.provider == "xendit" && t.reference == reference).map(xendit_view).collect();
+    reply(200, json!({ "data": data, "has_more": false }))
+}
+
 async fn xendit_refunds(
     State(sim): State<Providers>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -687,6 +707,59 @@ async fn stripe_create(State(sim): State<Providers>, headers: HeaderMap, body: B
     let view = stripe_session(&txn, false);
     inner.txns.push(txn);
     reply(200, view)
+}
+
+/// `?query=metadata['reference']:'<ref>'`: the intents of paid sessions.
+async fn stripe_search(
+    State(sim): State<Providers>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let q = query.get("query").cloned().unwrap_or_default();
+    if let Some(fail) = sim.enter(format!("GET /v1/payment_intents/search?query={q}")) {
+        return fail;
+    }
+    if let Err(denied) = stripe_auth(&headers) {
+        return denied;
+    }
+    let Some(reference) = q.strip_prefix("metadata['reference']:'").and_then(|r| r.strip_suffix('\'')) else {
+        return stripe_error("Invalid search query");
+    };
+    let inner = sim.inner.lock().unwrap();
+    let data: Vec<Value> = inner
+        .txns
+        .iter()
+        .filter(|t| t.provider == "stripe" && t.reference == reference)
+        .filter_map(|t| {
+            t.payment_id
+                .as_ref()
+                .map(|id| json!({ "id": id, "object": "payment_intent", "metadata": { "reference": t.reference } }))
+        })
+        .collect();
+    reply(200, json!({ "object": "search_result", "data": data, "has_more": false }))
+}
+
+/// `?payment_intent=`: the session of that intent.
+async fn stripe_list(
+    State(sim): State<Providers>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let intent = query.get("payment_intent").cloned().unwrap_or_default();
+    if let Some(fail) = sim.enter(format!("GET /v1/checkout/sessions?payment_intent={intent}")) {
+        return fail;
+    }
+    if let Err(denied) = stripe_auth(&headers) {
+        return denied;
+    }
+    let inner = sim.inner.lock().unwrap();
+    let data: Vec<Value> = inner
+        .txns
+        .iter()
+        .filter(|t| t.provider == "stripe" && t.payment_id.as_deref() == Some(intent.as_str()))
+        .map(|t| stripe_session(t, false))
+        .collect();
+    reply(200, json!({ "object": "list", "data": data, "has_more": false }))
 }
 
 async fn stripe_get(

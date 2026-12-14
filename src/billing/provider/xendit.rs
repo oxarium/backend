@@ -195,6 +195,33 @@ impl Provider for Xendit {
         })
     }
 
+    /// `GET /v3/payment_requests?reference_id=`: a list, bare or under
+    /// `data`; a paid request first (the idempotency key makes one per
+    /// reference, but never trust that).
+    fn find<'a>(
+        &'a self,
+        ctx: &'a Ctx<'a>,
+        reference: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+        Box::pin(async move {
+            if !is_id(reference) {
+                return Ok(None);
+            }
+            let url = url(ctx, &format!("/v3/payment_requests?reference_id={reference}"));
+            let reply = call(ctx.state, request(ctx, Request::get(&url))).await?;
+            if reply.status != 200 {
+                return Err(failure(&reply));
+            }
+            let list = reply.json.as_array().or_else(|| reply.json["data"].as_array()).ok_or_else(|| {
+                ProviderError::Unavailable("Xendit answered without a list of payment requests".to_owned())
+            })?;
+            let ours = |r: &&Value| r["reference_id"] == reference;
+            let id = |r: &Value| r["payment_request_id"].as_str().filter(|id| is_id(id)).map(str::to_owned);
+            let paid = list.iter().filter(ours).find(|r| status(r) == Some(RemoteStatus::Paid));
+            Ok(paid.and_then(id).or_else(|| list.iter().filter(ours).find_map(id)))
+        })
+    }
+
     /// A shared token, not a signature: the body is only trusted to say
     /// which transaction to look up.
     fn verify(

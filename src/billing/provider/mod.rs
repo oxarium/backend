@@ -211,6 +211,12 @@ pub trait Provider: Send + Sync {
         provider_ref: &'a str,
     ) -> BoxFuture<'a, Result<RemoteState, ProviderError>>;
 
+    /// The `provider_ref` of the transaction `create` opened for our
+    /// `reference`, found at the provider when it was not stored (billing.md
+    /// "Reconciliation"). `Ok(None)`: the provider has no such transaction.
+    fn find<'a>(&'a self, ctx: &'a Ctx<'a>, reference: &'a str)
+    -> BoxFuture<'a, Result<Option<String>, ProviderError>>;
+
     /// Checks a notification's signature or token (constant time) and
     /// reads which transaction it is about. No network, no state.
     fn verify(

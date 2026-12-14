@@ -200,6 +200,27 @@ impl Provider for Midtrans {
         })
     }
 
+    /// The order id is our reference: the transaction exists unless the
+    /// status answers 404.
+    fn find<'a>(
+        &'a self,
+        ctx: &'a Ctx<'a>,
+        reference: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+        Box::pin(async move {
+            let url = url(ctx, &format!("/v2/{reference}/status"));
+            let reply =
+                call(ctx.state, Request::get(&url).header("authorization", basic(ctx.credentials.get("server_key"))))
+                    .await?;
+            match status_code(&reply.json, reply.status) {
+                401 | 403 => Err(ProviderError::Auth(message(&reply.json, reply.status))),
+                404 => Ok(None),
+                200..=299 => Ok(Some(reference.to_owned())),
+                _ => Err(ProviderError::Unavailable(message(&reply.json, reply.status))),
+            }
+        })
+    }
+
     /// `signature_key = SHA512(order_id + status_code + gross_amount + ServerKey)`,
     /// the values as written in the body.
     fn verify(
