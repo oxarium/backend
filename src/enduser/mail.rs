@@ -18,11 +18,22 @@ pub struct Sender {
 }
 
 pub fn sender(state: &AppState, tenant: &Tenant) -> Option<Sender> {
-    let s = &tenant.settings;
-    if let (Some(host), Some(from)) = (&s.smtp_host, &s.sender_from) {
+    sender_for(state, tenant.workspace_id, Some(&tenant.settings))
+}
+
+/// The same, from the workspace's settings (`None`: it has none, so the
+/// instance's sender), for mail sent outside a sign-in request.
+pub fn sender_for(
+    state: &AppState,
+    workspace_id: uuid::Uuid,
+    settings: Option<&crate::repo::enduser::WorkspaceAuthRow>,
+) -> Option<Sender> {
+    if let Some(s) = settings
+        && let (Some(host), Some(from)) = (&s.smtp_host, &s.sender_from)
+    {
         let password = match (&s.smtp_password_key_id, &s.smtp_password_sealed) {
             (Some(key_id), Some(sealed)) => {
-                let aad = Aad::AuthSecret { workspace_id: tenant.workspace_id, name: "smtp_password" };
+                let aad = Aad::AuthSecret { workspace_id, name: "smtp_password" };
                 match state.keyring.open(key_id, sealed, aad) {
                     Ok(bytes) => String::from_utf8(bytes).ok(),
                     Err(err) => {
