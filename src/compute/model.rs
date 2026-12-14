@@ -302,6 +302,27 @@ pub struct SummaryActivity {
     pub actor: Actor,
 }
 
+/// `ProjectSummary.auth`, from the control plane's counters.
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryAuth {
+    pub enabled: bool,
+    pub login_url: Option<String>,
+    pub users: i64,
+    pub new_users_7d: i64,
+    pub sign_ins_24h: i64,
+}
+
+/// `ProjectSummary.billing`, from the control plane's copies.
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryBilling {
+    pub currency: String,
+    pub revenue_30d: i64,
+    pub payments_30d: i64,
+    pub pending_payments: i64,
+    pub active_subscriptions: i64,
+    pub needs_attention: i64,
+}
+
 /// `ProjectSummary.analytics`: the environment's last 7 days (in the
 /// project's time zone) and the 7 before.
 #[derive(Clone, Debug, Serialize)]
@@ -320,8 +341,8 @@ pub struct ProjectSummary {
     /// The database of every environment of the project that has one.
     pub databases: Vec<SummaryDatabase>,
     pub compute: Option<SummaryCompute>,
-    pub auth: Option<()>,
-    pub billing: Option<()>,
+    pub auth: Option<SummaryAuth>,
+    pub billing: Option<SummaryBilling>,
     pub analytics: Option<SummaryAnalytics>,
     pub approvals: SummaryApprovals,
     pub last_activity: Option<SummaryActivity>,

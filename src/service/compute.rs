@@ -1160,6 +1160,45 @@ pub async fn project_summary(
     } else {
         None
     };
+    // Auth: null without the feature or while the workspace's sign-in is off.
+    let auth = if state.config.auth_enabled() && access.allows_in_project(Action::ProjectAuthRead, project.id) {
+        let settings = repo::enduser::settings(&state.db, project.workspace_id).await?;
+        match (settings.filter(|s| s.enabled), repo::enduser::project_settings(&state.db, project.id).await?) {
+            (Some(_), Some(row)) => {
+                let slug = repo::workspaces::get(&state.db, project.workspace_id).await?.map(|w| w.slug);
+                let issuer = slug.and_then(|slug| crate::enduser::issuer(&state.config, &slug));
+                Some(crate::compute::model::SummaryAuth {
+                    enabled: true,
+                    login_url: issuer.map(|issuer| crate::enduser::project_login_url(&issuer, &row.project_ref)),
+                    users: row.users_total,
+                    new_users_7d: row.users_new_7d,
+                    sign_ins_24h: repo::numbers::project_active_24h(&state.db, project.id).await?,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // Billing: null without the feature or while no payment connection covers
+    // the project. Live numbers in production, test numbers elsewhere.
+    let billing = if state.config.billing_enabled()
+        && access.allows_in_project(Action::BillingRead, project.id)
+        && repo::numbers::has_billing(&state.db, project.workspace_id, project.id).await?
+    {
+        let mode = if env.kind == EnvironmentKind::Production { "live" } else { "test" };
+        let b = repo::numbers::environment_billing(&state.db, env.id, mode).await?;
+        Some(crate::compute::model::SummaryBilling {
+            currency: b.currency,
+            revenue_30d: b.revenue_30d,
+            payments_30d: b.payments_30d,
+            pending_payments: b.pending_payments,
+            active_subscriptions: b.active_subscriptions,
+            needs_attention: b.awaiting_review,
+        })
+    } else {
+        None
+    };
     // Null without the analytics (compute) feature or while analytics is off.
     let analytics = if state.config.compute.enabled() {
         let mut conn = state.db.acquire().await?;
@@ -1183,8 +1222,8 @@ pub async fn project_summary(
         database,
         databases,
         compute,
-        auth: None,
-        billing: None,
+        auth,
+        billing,
         analytics,
         approvals: SummaryApprovals { pending },
         last_activity,

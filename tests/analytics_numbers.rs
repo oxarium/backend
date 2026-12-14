@@ -98,6 +98,9 @@ async fn auth_and_billing_numbers_reach_analytics_and_the_user_counters() {
     .await
     .unwrap();
 
+    // A live payment waiting for a person (its paid_at still counts a payer).
+    stack.scalar(&format!("WITH u AS (UPDATE billing.payments SET status = 'awaiting_review' WHERE user_id = '{}' RETURNING 1) SELECT count(*) FROM u", users[2])).await;
+
     oxarium_backend::analytics::numbers::maintenance(&app.state).await;
     // Claimed once an hour: a second pass right after counts nothing again.
     oxarium_backend::analytics::numbers::maintenance(&app.state).await;
@@ -173,6 +176,37 @@ async fn auth_and_billing_numbers_reach_analytics_and_the_user_counters() {
     assert_eq!(
         app.get(&summary, auth).await.body["analytics"],
         serde_json::json!({ "visitors_7d": 0, "pageviews_7d": 0, "visitors_previous_7d": 0 })
+    );
+
+    // ProjectSummary.auth from the counters; billing once a connection covers it.
+    let body = app.get(&summary, auth).await.body;
+    let sign_ins = stack
+        .scalar(&format!(
+            "SELECT count(*) FROM auth.consents WHERE project_id = '{project}' AND last_seen_at > now() - interval '24 hours'"
+        ))
+        .await;
+    let a = &body["auth"];
+    assert_eq!(
+        (&a["enabled"], &a["users"], &a["new_users_7d"], &a["sign_ins_24h"]),
+        (&Value::from(true), &Value::from(4), &Value::from(2), &Value::from(sign_ins)),
+        "{a}"
+    );
+    assert!(a["login_url"].is_string(), "{a}");
+    assert_eq!(body["billing"], Value::Null, "no payment connection yet");
+    sqlx::query(
+        "INSERT INTO billing_connections (id, workspace_id, provider, mode, methods) \
+         VALUES ($1, $2, 'manual', 'live', ARRAY['manual_transfer'])",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ws)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(
+        app.get(&summary, auth).await.body["billing"],
+        serde_json::json!({ "currency": "IDR", "revenue_30d": 35000, "payments_30d": 4, "pending_payments": 0,
+            "active_subscriptions": 0, "needs_attention": 1 }),
+        "live numbers of the production environment"
     );
 
     stack.teardown().await;
