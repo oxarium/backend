@@ -33,6 +33,7 @@ pub mod tokens;
 pub mod users;
 pub mod variables;
 pub mod webhooks;
+pub mod workspace_summary;
 pub mod workspaces;
 
 use std::future::Future;

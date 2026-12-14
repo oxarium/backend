@@ -63,8 +63,9 @@ pub async fn summary(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(workspace_id): Path<String>,
+    Query(query): Query<crate::service::workspace_summary::SummaryQuery>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(workspaces::summary(&state, &caller, path_id(&workspace_id)?).await?))
+    Ok(Json(crate::service::workspace_summary::get(&state, &caller, path_id(&workspace_id)?, query).await?))
 }
 
 // ------------------------------------------------------------------ members

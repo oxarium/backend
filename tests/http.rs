@@ -141,7 +141,18 @@ async fn projects_and_pagination() {
         .await
         .assert(StatusCode::CONFLICT, "name_taken");
     let summary = app.get(&format!("/v1/workspaces/{ws}/summary"), &owner.auth).await;
-    assert_eq!(summary.body, json!({ "projects": 7, "members": 1, "pending_approvals": 0, "active_tokens": 0 }));
+    let b = &summary.body;
+    assert_eq!(
+        (&b["projects"], &b["members"], &b["pending_approvals"], &b["active_tokens"]),
+        (&json!(7), &json!(1), &json!(0), &json!(0))
+    );
+    // WS-06 parts: this instance has no auth, billing or compute feature.
+    assert_eq!(
+        (&b["range"], &b["firing_alerts"], &b["users"], &b["revenue"], &b["traffic"], &b["as_of"]),
+        (&json!("30d"), &json!(0), &json!(null), &json!(null), &json!(null), &json!(null)),
+        "{b}"
+    );
+    assert_eq!(b["by_project"].as_array().map(Vec::len), Some(7));
 }
 
 #[tokio::test]
