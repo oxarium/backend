@@ -45,10 +45,17 @@ pub async fn healthz() -> &'static str {
 
 /// Ready when the database answers within two seconds.
 pub async fn readyz(State(state): State<AppState>) -> Response {
+    // Degraded, not down, while a planned restart holds the API and for
+    // the first 30 s of an outage (requests wait for the database).
+    if state.hold.held() {
+        return "degraded: database restart".into_response();
+    }
     let ping = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.db);
-    match tokio::time::timeout(Duration::from_secs(2), ping).await {
-        Ok(Ok(_)) => "ok".into_response(),
-        _ => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    let ok = matches!(tokio::time::timeout(Duration::from_secs(2), ping).await, Ok(Ok(_)));
+    match state.hold.note_ping(ok) {
+        None => "ok".into_response(),
+        Some(down) if down < Duration::from_secs(30) => "degraded: database unavailable".into_response(),
+        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
     }
 }
 
