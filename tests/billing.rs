@@ -958,13 +958,14 @@ async fn a_foreign_transaction_under_our_reference_never_pays_us() {
     shop.allow_test().await;
     let erin = shop.stack.user("erin@example.com").await;
     shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
-    shop.connect(
-        "xendit",
-        "test",
-        json!({ "methods": ["qris"],
+    let xendit = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["qris"],
                 "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
-    )
-    .await;
+        )
+        .await;
     let start = async |key: &str| -> (String, String, String) {
         let (created, path) = shop.checkout(json!({ "product": "ebook", "user_id": erin }), key).await;
         let id = created["payment"]["id"].as_str().unwrap().to_owned();
@@ -1030,6 +1031,24 @@ async fn a_foreign_transaction_under_our_reference_never_pays_us() {
         .unwrap()
     };
     assert!(notes.contains("is for OTHER-000001") && notes.contains("not marked paid"), "{notes}");
+
+    // B3: forged notifications at a real connection never spend its
+    // allowance; the provider's own still applies after 150 of them.
+    let (third, third_ref, method) = start("foreign-0003").await;
+    assert_eq!(shop.form(&method, "method=qris").await.status, StatusCode::SEE_OTHER);
+    let paid = shop.providers.pay(&third_ref);
+    let mut forged = paid.clone();
+    for (name, value) in &mut forged.headers {
+        if *name == "x-callback-token" {
+            *value = "forged".to_owned();
+        }
+    }
+    for i in 0..150 {
+        let r = shop.hook(&xendit, &forged).await;
+        assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS, "forged {i}");
+    }
+    shop.hook(&xendit, &paid).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&third).await["status"], "paid");
     shop.close().await;
 }
 

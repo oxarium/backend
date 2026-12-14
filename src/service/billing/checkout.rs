@@ -801,7 +801,7 @@ pub async fn notify(
     body: &[u8],
 ) -> AppResult<Notified> {
     ensure_ready(state)?;
-    state.billing.notify_rate.check(&connection_id)?;
+    state.billing.notify_workspace_rate.check(&tenant.workspace_id)?;
     let connection = match repo::billing::connection(&state.db, connection_id).await? {
         Some(row) if row.workspace_id == tenant.workspace_id && row.enabled => row,
         _ => return Ok(Notified::Ignored("unknown connection")),
@@ -815,6 +815,7 @@ pub async fn notify(
         Err(NotificationError::Unverified) => return Ok(Notified::Ignored("signature")),
         Err(NotificationError::Malformed) => return Ok(Notified::Ignored("malformed")),
     };
+    state.billing.notify_rate.check(&connection.id)?;
     let mut conn = connect(state, tenant.workspace_id).await?;
     let payment = match &notification.target {
         Target::Reference(reference) => payments::by_reference(&mut conn, reference).await?,

@@ -98,8 +98,12 @@ pub struct Billing {
     pub checkout_rate: Limiter<Uuid>,
     /// Ledger operations per project: 100 a second.
     pub ledger_rate: Limiter<Uuid>,
-    /// Provider notifications per connection: 100 a second.
+    /// Provider notifications per connection, counted once the signature
+    /// is verified (a forger cannot spend the real provider's): 100 a second.
     pub notify_rate: Limiter<Uuid>,
+    /// Notifications per workspace before the connection is known: bounds
+    /// the lookups made for made-up connection ids (200 a second).
+    pub notify_workspace_rate: Limiter<Uuid>,
     ledger_slots: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
     /// Provider calls of the timers in flight (at most 8).
     pub provider_calls: Arc<Semaphore>,
@@ -123,6 +127,7 @@ impl Default for Billing {
             checkout_rate: Limiter::new(600, Duration::from_millis(100)),
             ledger_rate: Limiter::new(100, Duration::from_millis(10)),
             notify_rate: Limiter::new(100, Duration::from_millis(10)),
+            notify_workspace_rate: Limiter::new(200, Duration::from_millis(5)),
             ledger_slots: Mutex::new(HashMap::new()),
             provider_calls: Arc::new(Semaphore::new(8)),
             ticks: std::sync::atomic::AtomicU64::new(0),
@@ -154,6 +159,7 @@ impl Billing {
         self.checkout_rate.prune();
         self.ledger_rate.prune();
         self.notify_rate.prune();
+        self.notify_workspace_rate.prune();
         self.ledger_slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
