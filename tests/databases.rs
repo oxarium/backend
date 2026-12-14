@@ -3809,6 +3809,81 @@ async fn paid_backups_are_verified_by_a_throwaway_restore() {
     c.drop_test_databases().await;
 }
 
+/// Iteration 9: the WAL tail time ends the PITR window, and a target after the
+/// newest stored commit replays to that commit (database.md "WAL tail time").
+#[tokio::test]
+async fn the_wal_tail_ends_the_pitr_window_and_late_targets_use_the_last_commit() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "tail").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let paid = c.node("db-paid", "paid-1").await;
+    app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await.assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&paid).await;
+    c.pass().await;
+    {
+        let mut block = c.pg_block.lock().unwrap();
+        block["backups"] = json!([
+            { "name": "base_A", "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:05:00Z", "size_bytes": 1000 }
+        ]);
+        block["last_archived_wal_at"] = json!("2026-12-01T10:00:00Z");
+        block["wal_tail_commit_at"] = json!("2026-12-01T10:00:30.123456Z");
+        block["wal_tail_at"] = json!("2026-12-01T10:00:57Z");
+    }
+    c.converge(&paid).await;
+    let backups = app.get(&format!("/v1/databases/{id}/backups"), auth).await;
+    assert_eq!(backups.body["latest_restore_at"], "2026-12-01T10:00:57Z", "{}", backups.body);
+
+    let restore_path = format!("/v1/databases/{id}/restore/in-place");
+    let restore =
+        |time: &str| app.post(&restore_path, auth, json!({ "target": { "time": time }, "confirm_name": db_ref }));
+    restore("2026-12-01T10:00:58Z").await.assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+
+    // After the newest stored commit: the agent replays to that commit.
+    let serving = uuid_at(&c.admin_db(id).await, "/instance_id").to_string();
+    let r = restore("2026-12-01T10:00:45Z").await;
+    r.assert(StatusCode::OK, "");
+    c.pass().await;
+    let init = |desired: &Value| -> Value {
+        postgres_instances(desired)
+            .into_iter()
+            .find(|i| i["id"] != serving.as_str())
+            .map(|i| i["spec"]["init"]["target"].clone())
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(init(&paid.desired(0, 0).await.body), json!({ "time": "2026-12-01T10:00:30.123456Z" }));
+    let started = c.audit_actions("database.restore_started").await;
+    assert_eq!(started[0]["metadata"]["target"], json!({ "time": "2026-12-01T10:00:45Z" }));
+    assert_eq!(started[0]["metadata"]["effective_time"], "2026-12-01T10:00:30.123456Z");
+
+    // Before it: the target as given (a later commit exists to stop at). A
+    // restore into a new database records nothing extra either.
+    let desired = paid.desired(0, 0).await.body;
+    let new_id =
+        postgres_instances(&desired).into_iter().find(|i| i["id"] != serving.as_str()).map(|i| uuid_at(&i, "/id"));
+    c.report_one(&paid, new_id.unwrap(), "running").await;
+    c.pass().await;
+    assert_eq!(c.get_db(id).await["status"], "ready");
+    let fork = app
+        .post(&format!("/v1/databases/{id}/restore"), auth, json!({ "target": { "time": "2026-12-01T10:00:10Z" } }))
+        .await;
+    fork.assert(StatusCode::CREATED, "");
+    assert_eq!(fork.body["restored_from"]["target"], json!({ "time": "2026-12-01T10:00:10Z" }));
+    assert!(fork.body["restored_from"].get("effective_time").is_none(), "{}", fork.body);
+    let late = app
+        .post(&format!("/v1/databases/{id}/restore"), auth, json!({ "target": { "time": "2026-12-01T10:00:50Z" } }))
+        .await;
+    late.assert(StatusCode::CREATED, "");
+    assert_eq!(late.body["restored_from"]["effective_time"], "2026-12-01T10:00:30.123456Z");
+    c.drop_test_databases().await;
+}
+
 /// OB-01: the agent's and the router's numbers become per-minute series,
 /// served with states and annotations; hours roll up from the minutes.
 #[tokio::test]

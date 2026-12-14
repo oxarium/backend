@@ -22,7 +22,7 @@ use crate::db::model::{
     CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
     MaintenanceRequest, MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest,
     RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess,
-    present, present_admin, restore_window,
+    effective_time, present, present_admin, restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
 use crate::db::user_migrations::{self, MigrationPlan};
@@ -1038,6 +1038,25 @@ fn restore_target(
     }
 }
 
+/// The time a validated time target replays to when it is not the target
+/// itself ([`effective_time`]), as RFC 3339.
+fn effective_of(row: &DatabaseRow, target: &Value) -> AppResult<Option<String>> {
+    let Some(at) = target.get("time").and_then(Value::as_str).and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+    else {
+        return Ok(None);
+    };
+    effective_time(row, at)
+        .map(|t| t.to_offset(time::UtcOffset::UTC).format(&Rfc3339).map_err(AppError::internal))
+        .transpose()
+}
+
+fn with_effective(mut object: Value, effective: Option<&str>) -> Value {
+    if let (Some(t), Some(map)) = (effective, object.as_object_mut()) {
+        map.insert("effective_time".into(), json!(t));
+    }
+    object
+}
+
 fn ensure_idle(row: &DatabaseRow) -> AppResult<()> {
     if row.op.is_some() || matches!(row.status.as_str(), "restoring" | "moving") {
         return Err(AppError::database_busy());
@@ -1211,22 +1230,18 @@ async fn restore_new_locked(
     let key = state.keyring.open(&key_id, &blob, Aad::DbBackupKey { database_id: src.id })?;
     let mut effects =
         insert_project_database(conn, state, audit, &env, id, &db_ref, requester, approval_id, tier, &key).await?;
-    let params = json!({ "target": target, "from": src.id });
+    let effective = effective_of(&src, target)?;
+    let params = with_effective(json!({ "target": target, "from": src.id }), effective.as_deref());
     repo::databases::set_op(&mut *conn, id, "restoring", Some("restore"), Some(&params)).await?;
-    let from = json!({ "database_id": src.id, "ref": src.db_ref, "target": target });
+    let from =
+        with_effective(json!({ "database_id": src.id, "ref": src.db_ref, "target": target }), effective.as_deref());
     repo::databases::set_restored_from(&mut *conn, id, &from).await?;
-    audit_db(
-        conn,
-        audit,
-        &src,
-        "database.restore_started",
-        json!({
-            "target": target,
-            "into": { "database_id": id, "ref": db_ref, "environment_id": env.id, "tier": tier },
-            "approval_id": approval_id,
-        }),
-    )
-    .await?;
+    let meta = json!({
+        "target": target,
+        "into": { "database_id": id, "ref": db_ref, "environment_id": env.id, "tier": tier },
+        "approval_id": approval_id,
+    });
+    audit_db(conn, audit, &src, "database.restore_started", with_effective(meta, effective.as_deref())).await?;
     effects.kick = true;
     Ok(effects)
 }
@@ -1240,10 +1255,11 @@ async fn restore_locked(
 ) -> AppResult<Effects> {
     let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
     ensure_idle(&row)?;
-    repo::databases::set_op(&mut *conn, row.id, "restoring", Some("restore"), Some(&json!({ "target": target })))
-        .await?;
-    audit_db(conn, audit, &row, "database.restore_started", json!({ "target": target, "approval_id": approval_id }))
-        .await?;
+    let effective = effective_of(&row, target)?;
+    let params = with_effective(json!({ "target": target }), effective.as_deref());
+    repo::databases::set_op(&mut *conn, row.id, "restoring", Some("restore"), Some(&params)).await?;
+    let meta = with_effective(json!({ "target": target, "approval_id": approval_id }), effective.as_deref());
+    audit_db(conn, audit, &row, "database.restore_started", meta).await?;
     repo::fleet::notify_scheduler(conn).await?;
     Ok(Effects { kick: true, routes_changed: true, ..Effects::default() })
 }

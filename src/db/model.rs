@@ -120,19 +120,44 @@ struct ReportedPostgres {
     disk_high: bool,
     #[serde(default, with = "time::serde::rfc3339::option")]
     restart_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    wal_tail_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    wal_tail_commit_at: Option<OffsetDateTime>,
 }
 
 fn reported(row: &DatabaseRow) -> ReportedPostgres {
     row.inst_postgres.as_ref().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
-/// `earliest_restore_at` / `latest_restore_at` of a database.
+/// `earliest_restore_at` / `latest_restore_at` of a database: pitr ends at
+/// the later of the last archived WAL and the agent's WAL tail time
+/// (database.md "WAL tail time").
 pub fn restore_window(row: &DatabaseRow) -> (Option<OffsetDateTime>, Option<OffsetDateTime>) {
     let latest = match row.tier {
-        DatabaseTier::Paid => reported(row).last_archived_wal_at.or(row.last_backup_at),
+        DatabaseTier::Paid => {
+            let r = reported(row);
+            r.last_archived_wal_at.max(r.wal_tail_at).or(row.last_backup_at)
+        }
         DatabaseTier::Free => row.last_backup_at,
     };
     (row.earliest_backup_at, latest)
+}
+
+/// The time a point-in-time restore to `at` replays to, when it is not `at`:
+/// a target after the newest stored commit but within the WAL tail time is
+/// that commit, the same data (Postgres fails a recovery whose WAL ends
+/// before a commit later than the target; database.md "A target after the
+/// last commit").
+pub fn effective_time(row: &DatabaseRow, at: OffsetDateTime) -> Option<OffsetDateTime> {
+    if row.tier != DatabaseTier::Paid {
+        return None;
+    }
+    let r = reported(row);
+    match (r.wal_tail_commit_at, r.wal_tail_at) {
+        (Some(commit), Some(tail)) if commit < at && at <= tail => Some(commit),
+        _ => None,
+    }
 }
 
 /// Login names (`<login>.<ref>`) per role; Workspace DBs list their project roles.

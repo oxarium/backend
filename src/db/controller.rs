@@ -525,6 +525,12 @@ async fn restore_step(
 ) -> AppResult<()> {
     let params = row.op_params.clone().unwrap_or(Value::Null);
     let restore_target = params.get("target").cloned().unwrap_or(Value::String("latest".into()));
+    // A target after the newest stored commit replays to that commit
+    // (database.md "A target after the last commit").
+    let init_target = match params.get("effective_time").and_then(Value::as_str) {
+        Some(t) => json!({ "time": t }),
+        None => restore_target.clone(),
+    };
     let failed_now = timed_out(row) || target.is_some_and(|t| failed(t) || cap.is_down(t.node_id));
     if failed_now {
         if let Some(t) = target {
@@ -546,8 +552,7 @@ async fn restore_step(
         None => {
             // A restore into a new database reads the source's backups.
             let from = params.get("from").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(row.id);
-            let init =
-                spec::init_restore(spec::key_prefix(state.config.databases.backup.as_ref()), from, restore_target);
+            let init = spec::init_restore(spec::key_prefix(state.config.databases.backup.as_ref()), from, init_target);
             let exclude = cap.other_arch(serving.map(|s| s.node_id).or(row.inst_node_id));
             if let Some(id) = place_new(conn, state, cap, row, None, &exclude, init, nodes).await? {
                 repo::databases::set_instances(&mut *conn, row.id, row.instance_id, Some(id)).await?;
