@@ -449,11 +449,20 @@ async fn compute_env(state: &AppState, environment_id: Uuid) -> AppResult<EnvRow
     repo::compute::environment(&state.db, environment_id).await?.ok_or_else(AppError::not_found)
 }
 
+/// [`environment_access`] for compute: the environment as compute needs it
+/// and the caller's access, from one read of the row (404 if invisible).
+async fn compute_access(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<(EnvRow, Access)> {
+    let env = compute_env(state, environment_id).await?;
+    let access = workspace_access(&state.db, &caller.principal, env.workspace_id).await?;
+    access.ensure_project_visible(env.project_id)?;
+    Ok((env, access))
+}
+
 pub async fn list_runtimes(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<Vec<ServiceRuntime>> {
-    let (env, access) = environment_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
-    runtime_views(state, &compute_env(state, env.id).await?).await
+    runtime_views(state, &env).await
 }
 
 async fn one_runtime(state: &AppState, environment_id: Uuid, service_id: Uuid) -> AppResult<ServiceRuntime> {
@@ -467,10 +476,10 @@ pub async fn get_runtime(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<ServiceRuntime> {
-    let (env, access) = environment_access(state, caller, environment_id).await?;
+    let (env, access) = compute_access(state, caller, environment_id).await?;
     access.require_in_project(Action::ComputeRead, env.project_id)?;
     ensure_enabled(state)?;
-    one_runtime(state, env.id, service_id).await
+    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
 }
 
 pub async fn list_runs(
@@ -723,10 +732,9 @@ pub async fn update_runtime(
     service_id: Uuid,
     req: UpdateRuntimeRequest,
 ) -> AppResult<Outcome<ServiceRuntime>> {
-    let (env_ref, access) = environment_access(state, caller, environment_id).await?;
-    access.require_in_project(Action::RuntimeWrite, env_ref.project_id)?;
+    let (env, access) = compute_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::RuntimeWrite, env.project_id)?;
     ensure_enabled(state)?;
-    let env = compute_env(state, env_ref.id).await?;
     // Humans need admin on production; tokens are held for approval there.
     if env.kind == EnvironmentKind::Production && !caller.principal.is_token() {
         access.require_in_project(Action::RuntimeWriteProduction, env.project_id)?;
@@ -792,10 +800,9 @@ pub async fn remove_runtime(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<Outcome<()>> {
-    let (env_ref, access) = environment_access(state, caller, environment_id).await?;
-    access.require_in_project(Action::RuntimeRemove, env_ref.project_id)?;
+    let (env, access) = compute_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::RuntimeRemove, env.project_id)?;
     ensure_enabled(state)?;
-    let env = compute_env(state, env_ref.id).await?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     let audit = AuditCtx::from_caller(caller);
     if token_on_production(caller, env.kind) {
@@ -860,10 +867,9 @@ pub async fn run_now(
     environment_id: Uuid,
     service_id: Uuid,
 ) -> AppResult<Outcome<()>> {
-    let (env_ref, access) = environment_access(state, caller, environment_id).await?;
-    access.require_in_project(Action::DeploymentWrite, env_ref.project_id)?;
+    let (env, access) = compute_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DeploymentWrite, env.project_id)?;
     ensure_enabled(state)?;
-    let env = compute_env(state, env_ref.id).await?;
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     if rt.kind != ServiceKind::Cron {
         return Err(not_runnable("Only cron services can be run on demand."));
