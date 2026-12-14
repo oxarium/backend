@@ -59,6 +59,8 @@ pub struct Request<'a> {
     pub body: Option<Bytes>,
     pub max_bytes: usize,
     pub timeout: Duration,
+    /// Instead of the web PKI: a connector with more roots ([`tls_with_roots`]).
+    pub tls: Option<TlsConnector>,
 }
 
 impl<'a> Request<'a> {
@@ -70,7 +72,12 @@ impl<'a> Request<'a> {
             body: None,
             max_bytes: 1 << 20,
             timeout: Duration::from_secs(10),
+            tls: None,
         }
+    }
+
+    pub fn head(url: &'a str) -> Self {
+        Self { method: hyper::Method::HEAD, ..Self::get(url) }
     }
 
     pub fn post(url: &'a str, content_type: &'static str, body: impl Into<Bytes>) -> Self {
@@ -296,6 +303,7 @@ async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchE
     let (host, port, https, addr) = target(allow, &url).await?;
     let default_port = if https { 443 } else { 80 };
     let authority = if port == default_port { host.clone() } else { format!("{host}:{port}") };
+    let connector = request.tls.clone();
     let (outgoing, max_bytes) = outgoing(request, &url, authority)?;
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
@@ -304,7 +312,11 @@ async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchE
     let _ = tcp.set_nodelay(true);
     if https {
         let name = ServerName::try_from(host).map_err(io)?;
-        let stream = tls()?.connect(name, tcp).await.map_err(io)?;
+        let connector = match connector {
+            Some(connector) => connector,
+            None => tls()?,
+        };
+        let stream = connector.connect(name, tcp).await.map_err(io)?;
         exchange(stream, outgoing, max_bytes).await
     } else {
         exchange(tcp, outgoing, max_bytes).await
