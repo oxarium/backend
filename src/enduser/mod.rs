@@ -181,6 +181,9 @@ pub struct EndUser {
     pub clients: TtlCache<(Uuid, String), Option<Arc<clients::Client>>>,
     /// Workspace → ref of its Workspace DB with the sign-in schema, 30 s.
     pub refs: TtlCache<Uuid, String>,
+    /// Workspaces whose Workspace DB this replica is waking for the sign-in
+    /// schema ([`connect`]): one wake per workspace per 30 s.
+    pub waking: TtlCache<Uuid, ()>,
     /// The instance secret the runtime's MACs use ([`flow::runtime_key`]).
     pub runtime_key: tokio::sync::OnceCell<[u8; 32]>,
     /// Brute-force limits of this replica.
@@ -199,6 +202,7 @@ impl Default for EndUser {
             keys: TtlCache::new(KEYS_TTL, 10_000),
             clients: TtlCache::new(LOOKUP_TTL, 10_000),
             refs: TtlCache::new(Duration::from_secs(30), 10_000),
+            waking: TtlCache::new(Duration::from_secs(30), 10_000),
             runtime_key: tokio::sync::OnceCell::new(),
             limits: limits::Limits::default(),
             relaying: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -243,11 +247,32 @@ pub async fn connect(state: &AppState, workspace_id: Uuid) -> AppResult<crate::w
                     state.enduser.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
                     db_ref
                 }
+                Some((db_ref, status, false)) if status == "ready" => {
+                    wake_for_schema(state, workspace_id, db_ref);
+                    return Err(crate::error::AppError::database_unavailable());
+                }
                 _ => return Err(crate::error::AppError::database_unavailable()),
             }
         }
     };
     Ok(state.wsdb.acquire(state, &db_ref).await?)
+}
+
+/// The controller adds the sign-in schema only to a running database, so a
+/// Workspace DB that was asleep when sign-in was turned on would never get it:
+/// a connection through the DB router wakes it (whether or not the `platform`
+/// role exists yet), and the page's "try again in a moment" then holds.
+fn wake_for_schema(state: &AppState, workspace_id: Uuid, db_ref: String) {
+    if state.enduser.waking.get(&workspace_id).is_some() {
+        return;
+    }
+    state.enduser.waking.insert_if_epoch(state.enduser.waking.epoch(), workspace_id, ());
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = state.wsdb.acquire(&state, &db_ref).await {
+            tracing::debug!(error = %err, "Workspace DB woken for the sign-in schema");
+        }
+    });
 }
 
 /// The workspace a sign-in host label names, with sign-in enabled.
