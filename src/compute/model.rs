@@ -302,6 +302,15 @@ pub struct SummaryActivity {
     pub actor: Actor,
 }
 
+/// `ProjectSummary.analytics`: the environment's last 7 days (in the
+/// project's time zone) and the 7 before.
+#[derive(Clone, Debug, Serialize)]
+pub struct SummaryAnalytics {
+    pub visitors_7d: i64,
+    pub pageviews_7d: i64,
+    pub visitors_previous_7d: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ProjectSummary {
     pub project_id: Uuid,
@@ -313,7 +322,7 @@ pub struct ProjectSummary {
     pub compute: Option<SummaryCompute>,
     pub auth: Option<()>,
     pub billing: Option<()>,
-    pub analytics: Option<()>,
+    pub analytics: Option<SummaryAnalytics>,
     pub approvals: SummaryApprovals,
     pub last_activity: Option<SummaryActivity>,
 }

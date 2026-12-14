@@ -1160,6 +1160,23 @@ pub async fn project_summary(
     } else {
         None
     };
+    // Null without the analytics (compute) feature or while analytics is off.
+    let analytics = if state.config.compute.enabled() {
+        let mut conn = state.db.acquire().await?;
+        let settings = repo::analytics::settings(&mut *conn, project.id).await?;
+        if settings.enabled {
+            let (now, before, _) = repo::analytics::daily_totals(&mut *conn, env.id, &settings.time_zone, 7).await?;
+            Some(crate::compute::model::SummaryAnalytics {
+                visitors_7d: now.visitors,
+                pageviews_7d: now.pageviews,
+                visitors_previous_7d: before.visitors,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(ProjectSummary {
         project_id: project.id,
         environment_id: env.id,
@@ -1168,7 +1185,7 @@ pub async fn project_summary(
         compute,
         auth: None,
         billing: None,
-        analytics: None,
+        analytics,
         approvals: SummaryApprovals { pending },
         last_activity,
     })

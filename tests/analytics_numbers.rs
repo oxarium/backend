@@ -141,5 +141,39 @@ async fn auth_and_billing_numbers_reach_analytics_and_the_user_counters() {
     let r = app.get(&analytics("24h"), auth).await;
     assert_eq!(r.body["totals"]["new_users"], 1, "{}", r.body["totals"]);
 
+    // WS-06: the workspace summary from the same copies.
+    let r = app.get(&format!("/v1/workspaces/{ws}/summary?range=7d"), auth).await;
+    r.assert(StatusCode::OK, "");
+    let b = &r.body;
+    assert_eq!(b["range"], "7d");
+    let total = stack.scalar("SELECT count(*) FROM auth.users").await;
+    let new = stack.scalar("SELECT count(*) FROM auth.users WHERE created_at > now() - interval '7 days'").await;
+    let active = stack.scalar("SELECT count(*) FROM auth.users WHERE last_seen_at > now() - interval '7 days'").await;
+    assert_eq!(b["users"], serde_json::json!({ "total": total, "new": new, "active": active }), "{b}");
+    assert_eq!(b["revenue"][0], serde_json::json!({ "currency": "IDR", "amount": 25000, "previous": 10000 }), "{b}");
+    assert_eq!(b["revenue"][1]["currency"], "USD");
+    assert_eq!(b["traffic"], serde_json::json!({ "visitors": 0, "pageviews": 0 }));
+    assert_eq!(b["firing_alerts"], 0);
+    let line = b["by_project"].as_array().unwrap().iter().find(|l| l["project_id"] == project.to_string()).unwrap();
+    assert_eq!(
+        (&line["name"], &line["users"], &line["revenue"], &line["currency"], &line["visitors"]),
+        (&Value::from("Numbers"), &Value::from(4), &Value::from(25000), &Value::from("IDR"), &Value::from(0)),
+        "{line}"
+    );
+    let r = app.get(&format!("/v1/workspaces/{ws}/summary?range=1y"), auth).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // ProjectSummary.analytics: null while analytics is off, counts once on.
+    let summary = format!("/v1/projects/{project}/summary");
+    assert_eq!(app.get(&summary, auth).await.body["analytics"], Value::Null);
+    let r = app
+        .patch(&format!("/v1/projects/{project}/analytics/settings"), auth, serde_json::json!({ "enabled": true }))
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(
+        app.get(&summary, auth).await.body["analytics"],
+        serde_json::json!({ "visitors_7d": 0, "pageviews_7d": 0, "visitors_previous_7d": 0 })
+    );
+
     stack.teardown().await;
 }
