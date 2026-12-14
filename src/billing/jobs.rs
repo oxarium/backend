@@ -46,6 +46,9 @@ pub async fn maintenance(state: &AppState) {
                 if let Err(err) = relay_outbox(state, workspace_id).await {
                     tracing::warn!(workspace = %workspace_id, error = %err, "billing outbox relay failed");
                 }
+                if let Err(err) = send_mail(state, workspace_id).await {
+                    tracing::warn!(workspace = %workspace_id, error = %err, "billing mail failed");
+                }
             }
         }
         Err(err) => tracing::warn!(error = %err, "billing outbox relay failed"),
@@ -174,7 +177,83 @@ pub fn relay_soon(state: &AppState, workspace_id: Uuid) {
                 }
             }
         }
+        // A receipt leaves with the payment's webhook, not a minute later.
+        if let Err(err) = send_mail(&state, workspace_id).await {
+            tracing::debug!(workspace = %workspace_id, error = %err, "billing mail failed; the timer retries");
+        }
     });
+}
+
+#[derive(Deserialize)]
+struct MailRow {
+    id: Uuid,
+    recipient: String,
+    subject: String,
+    body_text: String,
+}
+
+/// Emails one pass hands to the mailer.
+const MAIL_BATCH: i64 = 50;
+
+/// Sends the workspace's queued billing emails (billing.md "Delivery of
+/// these emails"): claimed by setting `sent_at` before they are handed to
+/// the mailer, so each leaves at most once; what the mailer or the caps
+/// refuse is released for the next pass. Returns how many were handed on.
+pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
+    let mut conn = connect(state, workspace_id).await?;
+    let dropped: Vec<serde_json::Value> = conn
+        .query(
+            "WITH gone AS (DELETE FROM billing.mail_queue \
+                            WHERE (sent_at IS NULL AND created_at < now() - interval '3 days') \
+                               OR sent_at < now() - interval '30 days' \
+                           RETURNING sent_at) \
+             SELECT to_jsonb(count(*)) FROM gone WHERE sent_at IS NULL",
+            Vec::new(),
+        )
+        .await?;
+    if let Some(n) = dropped.first().and_then(serde_json::Value::as_i64).filter(|n| *n > 0) {
+        tracing::warn!(workspace = %workspace_id, count = n, "billing emails not sent within 3 days were dropped");
+    }
+    let settings = repo::enduser::settings(&state.db, workspace_id).await?;
+    let Some(sender) = crate::enduser::mail::sender_for(state, workspace_id, settings.as_ref()) else {
+        return Ok(0);
+    };
+    let rows: Vec<MailRow> = conn
+        .query(
+            "UPDATE billing.mail_queue m SET sent_at = now() \
+              WHERE m.id IN (SELECT id FROM billing.mail_queue WHERE sent_at IS NULL \
+                              ORDER BY created_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) \
+             RETURNING jsonb_build_object('id', m.id, 'recipient', m.recipient, \
+                                          'subject', m.subject, 'body_text', m.body_text)",
+            params![MAIL_BATCH],
+        )
+        .await?;
+    let limits = &state.enduser.limits;
+    let mut released = Vec::new();
+    let mut sent = 0;
+    for row in &rows {
+        let capped = sender.instance
+            && (limits.mail_minute.check(&workspace_id).is_err() || limits.mail_day.check(&workspace_id).is_err());
+        let handed = !capped && {
+            let paragraphs: Vec<&str> = row.body_text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+            let mail =
+                crate::enduser::mail::plain_mail(&sender, &row.recipient, row.subject.clone(), &paragraphs, None);
+            state.mailer.send(mail, crate::mailer::Priority::Notice).is_ok()
+        };
+        if handed {
+            sent += 1;
+        } else {
+            released.push(row.id.to_string());
+        }
+    }
+    if !released.is_empty() {
+        conn.execute(
+            "UPDATE billing.mail_queue SET sent_at = NULL WHERE id = ANY(string_to_array($1, ',')::uuid[])",
+            params![released.join(",")],
+        )
+        .await?;
+    }
+    Ok(sent)
 }
 
 /// Open payments: those past their time expire; the provider is asked
@@ -311,6 +390,10 @@ pub async fn subscriptions_of(state: &AppState, workspace_id: Uuid) -> AppResult
     let ended = access::expire_due(&mut conn).await?;
     if ended > 0 {
         tracing::info!(workspace = %workspace_id, count = ended, "subscriptions expired");
+    }
+    drop(conn);
+    if !due.is_empty() {
+        send_mail(state, workspace_id).await?;
     }
     Ok(())
 }
