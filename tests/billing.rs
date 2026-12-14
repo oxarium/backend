@@ -1003,6 +1003,16 @@ async fn a_foreign_transaction_under_our_reference_never_pays_us() {
     reconcile(&lost).await;
     let payment = shop.payment(&lost).await;
     assert_eq!(payment["status"], "pending", "{payment}");
+    // B2: the recovered transaction keeps the payer's instructions (the QR).
+    let instructions: String = {
+        let mut admin = shop.stack.admin().await;
+        sqlx::query_scalar("SELECT instructions::text FROM billing.payments WHERE id = $1::uuid")
+            .bind(&lost)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    };
+    assert!(instructions.contains("qr_string"), "{instructions}");
     // Our own transaction is found once the payer pays it.
     shop.providers.pay(&lost_ref);
     reconcile(&lost).await;
