@@ -3835,6 +3835,7 @@ async fn the_wal_tail_ends_the_pitr_window_and_late_targets_use_the_last_commit(
         ]);
         block["last_archived_wal_at"] = json!("2026-12-01T10:00:00Z");
         block["wal_tail_commit_at"] = json!("2026-12-01T10:00:30.123456Z");
+        block["wal_tail_commit_xid"] = json!("760");
         block["wal_tail_at"] = json!("2026-12-01T10:00:57Z");
     }
     c.converge(&paid).await;
@@ -3858,8 +3859,15 @@ async fn the_wal_tail_ends_the_pitr_window_and_late_targets_use_the_last_commit(
             .map(|i| i["spec"]["init"]["target"].clone())
             .unwrap_or(Value::Null)
     };
-    assert_eq!(init(&paid.desired(0, 0).await.body), json!({ "time": "2026-12-01T10:00:30.123456Z" }));
+    // Stopped right after that commit by its xid (a time target equal to the
+    // last commit is never reached: PITR drill 2, P2b); the time chooses the
+    // base backup.
+    assert_eq!(
+        init(&paid.desired(0, 0).await.body),
+        json!({ "time": "2026-12-01T10:00:30.123456Z", "xid": "760" })
+    );
     let started = c.audit_actions("database.restore_started").await;
+    assert!(started[0]["metadata"].get("effective_xid").is_none(), "the xid is for the agent only");
     assert_eq!(started[0]["metadata"]["target"], json!({ "time": "2026-12-01T10:00:45Z" }));
     assert_eq!(started[0]["metadata"]["effective_time"], "2026-12-01T10:00:30.123456Z");
 
