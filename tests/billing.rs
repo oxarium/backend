@@ -945,6 +945,94 @@ async fn reconciliation_finds_what_notifications_missed() {
     shop.close().await;
 }
 
+/// Order 31 B1: two workspaces share one merchant account, and their
+/// references collide (unique only per Workspace DB). Workspace B's paid
+/// transactions sit at the provider under workspace A's reference.
+/// Recovery by reference must not attach them, and a stored transaction
+/// whose own record is not this payment never marks it paid.
+#[tokio::test]
+async fn a_foreign_transaction_under_our_reference_never_pays_us() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let shop = Shop::open().await;
+    let (app, ws) = (&shop.stack.app, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let erin = shop.stack.user("erin@example.com").await;
+    shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
+    shop.connect(
+        "xendit",
+        "test",
+        json!({ "methods": ["qris"],
+                "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+    )
+    .await;
+    let start = async |key: &str| -> (String, String, String) {
+        let (created, path) = shop.checkout(json!({ "product": "ebook", "user_id": erin }), key).await;
+        let id = created["payment"]["id"].as_str().unwrap().to_owned();
+        (id, created["payment"]["reference"].as_str().unwrap().to_owned(), format!("{path}/method"))
+    };
+    let reconcile = async |id: &str| {
+        shop.exec(&format!(
+            "UPDATE billing.payments SET updated_at = now() - interval '3 minutes', checked_at = NULL WHERE id = '{id}'"
+        ))
+        .await;
+        oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
+    };
+    // Workspace B's transaction: paid, under `reference`, at the same account.
+    let plant = |reference: &str, amount: i64, age: time::Duration| -> String {
+        let mut txn = shop.providers.txns().into_iter().find(|t| t.provider == "xendit").expect("a xendit txn");
+        txn.reference = reference.to_owned();
+        txn.id = format!("pr-{}", uuid::Uuid::now_v7());
+        txn.payment_id = Some(format!("py-{}", uuid::Uuid::now_v7()));
+        txn.amount = amount;
+        txn.status = "paid";
+        txn.created = time::OffsetDateTime::now_utc() - age;
+        shop.providers.inner.lock().unwrap().txns.push(txn.clone());
+        txn.id
+    };
+
+    // Recovery: our transaction's id was lost; B's paid ones carry our
+    // reference, one for another amount, one for ours but older than our
+    // payment. Neither is attached, and ours is unpaid: still pending.
+    let failing = &app.state.billing.failing_transaction_writes;
+    failing.store(usize::MAX, Relaxed);
+    let (lost, lost_ref, method) = start("foreign-0001").await;
+    assert_eq!(shop.form(&method, "method=qris").await.status, StatusCode::SERVICE_UNAVAILABLE);
+    plant(&lost_ref, 99_000, time::Duration::ZERO);
+    plant(&lost_ref, 40_000, time::Duration::hours(1));
+    reconcile(&lost).await;
+    let payment = shop.payment(&lost).await;
+    assert_eq!(payment["status"], "pending", "{payment}");
+    // Our own transaction is found once the payer pays it.
+    shop.providers.pay(&lost_ref);
+    reconcile(&lost).await;
+    let payment = shop.payment(&lost).await;
+    assert_eq!(payment["status"], "paid", "{payment}");
+    failing.store(0, Relaxed);
+
+    // A stored transaction whose own record is another payment's (another
+    // reference), same amount and paid: not marked paid, a note says why.
+    let (stored, _, method) = start("foreign-0002").await;
+    assert_eq!(shop.form(&method, "method=qris").await.status, StatusCode::SEE_OTHER);
+    let foreign = plant("OTHER-000001", 40_000, time::Duration::ZERO);
+    shop.exec(&format!("UPDATE billing.payments SET provider_ref = '{foreign}' WHERE id = '{stored}'")).await;
+    reconcile(&stored).await;
+    let payment = shop.payment(&stored).await;
+    assert_eq!(payment["status"], "pending", "{payment}");
+    assert_eq!(payment["provider_ref"], foreign.as_str(), "{payment}");
+    let notes: String = {
+        let mut admin = shop.stack.admin().await;
+        sqlx::query_scalar(
+            "SELECT coalesce(string_agg(detail, ' | '), '') FROM billing.payment_events WHERE payment_id = $1::uuid",
+        )
+        .bind(&stored)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+    };
+    assert!(notes.contains("is for OTHER-000001") && notes.contains("not marked paid"), "{notes}");
+    shop.close().await;
+}
+
 /// #17 (order 28): the provider opened the transaction but its id was not
 /// stored. Retries store it; when every write is lost (the replica died),
 /// reconciliation finds it at the provider by our reference. Either way the

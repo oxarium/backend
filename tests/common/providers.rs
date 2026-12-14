@@ -48,6 +48,8 @@ pub struct Txn {
     pub status: &'static str,
     pub refunds: Vec<(String, i64)>,
     pub request: Value,
+    /// When the provider created it.
+    pub created: time::OffsetDateTime,
 }
 
 #[derive(Default)]
@@ -304,6 +306,7 @@ fn midtrans_state(txn: &Txn) -> Value {
     let mut body = json!({
         "status_code": code, "status_message": "Success, transaction is found", "transaction_id": Uuid::now_v7(),
         "order_id": txn.reference, "gross_amount": gross, "currency": "IDR", "payment_type": txn.kind,
+        "transaction_time": wib(txn.created),
         "transaction_status": status, "fraud_status": "accept", "merchant_id": "G000000000",
         "signature_key": data_encoding::HEXLOWER.encode(&hasher.finalize()),
     });
@@ -386,6 +389,7 @@ async fn midtrans_charge(State(sim): State<Providers>, headers: HeaderMap, body:
         );
     }
     inner.txns.push(Txn {
+        created: time::OffsetDateTime::now_utc(),
         provider: "midtrans",
         reference: order_id.to_owned(),
         id: order_id.to_owned(),
@@ -448,6 +452,7 @@ fn xendit_view(txn: &Txn) -> Value {
     json!({
         "payment_request_id": txn.id, "reference_id": txn.reference, "type": "PAY", "country": "ID",
         "currency": txn.currency, "request_amount": txn.amount, "channel_code": txn.kind,
+        "created": txn.created.format(&time::format_description::well_known::Rfc3339).unwrap(),
         "status": xendit_status(txn), "actions": actions, "latest_payment_id": txn.payment_id,
     })
 }
@@ -510,6 +515,7 @@ async fn xendit_create(State(sim): State<Providers>, headers: HeaderMap, body: B
         return bad("channel_properties.expires_at is not a timestamp");
     }
     let txn = Txn {
+        created: time::OffsetDateTime::now_utc(),
         provider: "xendit",
         reference: reference.to_owned(),
         id: format!("pr-{}", Uuid::now_v7()),
@@ -693,6 +699,7 @@ async fn stripe_create(State(sim): State<Providers>, headers: HeaderMap, body: B
         return reply(200, stripe_session(existing, false));
     }
     let txn = Txn {
+        created: time::OffsetDateTime::now_utc(),
         provider: "stripe",
         reference,
         id: format!("cs_test_{}", Uuid::now_v7().simple()),
@@ -731,9 +738,11 @@ async fn stripe_search(
         .iter()
         .filter(|t| t.provider == "stripe" && t.reference == reference)
         .filter_map(|t| {
-            t.payment_id
-                .as_ref()
-                .map(|id| json!({ "id": id, "object": "payment_intent", "metadata": { "reference": t.reference } }))
+            t.payment_id.as_ref().map(|id| {
+                json!({ "id": id, "object": "payment_intent", "metadata": { "reference": t.reference },
+                            "amount": t.amount, "currency": t.currency.to_lowercase(),
+                            "created": t.created.unix_timestamp() })
+            })
         })
         .collect();
     reply(200, json!({ "object": "search_result", "data": data, "has_more": false }))
@@ -805,5 +814,19 @@ async fn stripe_endpoint(State(sim): State<Providers>, headers: HeaderMap, body:
     reply(
         200,
         json!({ "id": "we_sim", "object": "webhook_endpoint", "url": url, "enabled_events": events, "secret": STRIPE_SECRET, "status": "enabled" }),
+    )
+}
+
+/// Midtrans' `transaction_time`: Jakarta time, no offset.
+fn wib(at: time::OffsetDateTime) -> String {
+    let t = at.to_offset(time::UtcOffset::from_hms(7, 0, 0).unwrap());
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
     )
 }
