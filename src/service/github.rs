@@ -92,8 +92,6 @@ async fn issue_state(state: &AppState, purpose: &str, account: Uuid, workspace: 
     let workspace_text = workspace.map_or_else(|| "-".to_owned(), |w| w.simple().to_string());
     let payload = format!("{purpose}|{}|{workspace_text}|{}|{nonce}", account.simple(), expires.unix_timestamp());
     let mac = sign(&state_key(state).await?, &payload)?;
-    let mut conn = state.db.acquire().await?;
-    repo::github::insert_state(&mut conn, &nonce, purpose, account, workspace, expires).await?;
     Ok(format!("{}.{}", BASE64URL_NOPAD.encode(payload.as_bytes()), BASE64URL_NOPAD.encode(&mac)))
 }
 
@@ -117,13 +115,18 @@ async fn take_state(state: &AppState, text: &str, purpose: &str, account: Uuid) 
     let parts: Vec<&str> = payload.split('|').collect();
     let [p, a, w, expires, nonce] = parts.as_slice() else { return Err(state_invalid()) };
     let workspace = if *w == "-" { None } else { Some(Uuid::try_parse(w).map_err(|_| state_invalid())?) };
-    if *p != purpose
-        || Uuid::try_parse(a).ok() != Some(account)
-        || expires.parse::<i64>().ok().is_none_or(|at| at <= OffsetDateTime::now_utc().unix_timestamp())
-    {
+    let expires_at = expires
+        .parse::<i64>()
+        .ok()
+        .and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok())
+        .filter(|at| *at > OffsetDateTime::now_utc());
+    let Some(expires_at) = expires_at else { return Err(state_invalid()) };
+    if *p != purpose || Uuid::try_parse(a).ok() != Some(account) {
         return Err(state_invalid());
     }
-    let stored = repo::github::consume_state(&state.db, nonce, purpose, account).await?.ok_or_else(state_invalid)?;
+    let stored = repo::github::consume_state(&state.db, nonce, purpose, account, workspace, expires_at)
+        .await?
+        .ok_or_else(state_invalid)?;
     if stored != workspace {
         return Err(state_invalid());
     }

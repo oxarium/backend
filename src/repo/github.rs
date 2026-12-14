@@ -24,44 +24,37 @@ pub async fn delete_secret(db: impl PgExecutor<'_>, name: &str) -> Result<(), sq
     sqlx::query("DELETE FROM instance_secrets WHERE name = $1").bind(name).execute(db).await.map(|_| ())
 }
 
-pub async fn insert_state(
-    conn: &mut PgConnection,
+/// Uses the nonce of a signed state (single use): the signature already
+/// binds purpose, account, workspace and expiry, so issuing a state writes
+/// nothing (the listing that issues one is a read). Nonces stored by
+/// earlier releases at issue time are used here too. `None` when the nonce
+/// was used before.
+pub async fn consume_state(
+    db: &sqlx::PgPool,
     nonce: &str,
     purpose: &str,
     account_id: Uuid,
     workspace_id: Option<Uuid>,
     expires_at: OffsetDateTime,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM github_states WHERE expires_at < now() - interval '1 hour'").execute(&mut *conn).await?;
-    sqlx::query(
-        "INSERT INTO github_states (nonce, purpose, account_id, workspace_id, expires_at) VALUES ($1, $2, $3, $4, $5)",
+) -> Result<Option<Option<Uuid>>, sqlx::Error> {
+    sqlx::query("DELETE FROM github_states WHERE expires_at < now() - interval '1 hour'").execute(db).await?;
+    sqlx::query_scalar(
+        "WITH stored AS ( \
+             UPDATE github_states SET used_at = now() \
+             WHERE nonce = $1 AND purpose = $2 AND account_id = $3 AND used_at IS NULL AND expires_at > now() \
+             RETURNING workspace_id), \
+         fresh AS ( \
+             INSERT INTO github_states (nonce, purpose, account_id, workspace_id, expires_at, used_at) \
+             SELECT $1, $2, $3, $4, $5, now() WHERE NOT EXISTS (SELECT 1 FROM stored) AND $5 > now() \
+             ON CONFLICT (nonce) DO NOTHING \
+             RETURNING workspace_id) \
+         SELECT workspace_id FROM stored UNION ALL SELECT workspace_id FROM fresh",
     )
     .bind(nonce)
     .bind(purpose)
     .bind(account_id)
     .bind(workspace_id)
     .bind(expires_at)
-    .execute(&mut *conn)
-    .await
-    .map(|_| ())
-}
-
-/// Uses the nonce once: `Some(workspace)` when it was issued to this
-/// account for this purpose, is not expired and was not used before.
-pub async fn consume_state(
-    db: impl PgExecutor<'_>,
-    nonce: &str,
-    purpose: &str,
-    account_id: Uuid,
-) -> Result<Option<Option<Uuid>>, sqlx::Error> {
-    sqlx::query_scalar(
-        "UPDATE github_states SET used_at = now() \
-         WHERE nonce = $1 AND purpose = $2 AND account_id = $3 AND used_at IS NULL AND expires_at > now() \
-         RETURNING workspace_id",
-    )
-    .bind(nonce)
-    .bind(purpose)
-    .bind(account_id)
     .fetch_optional(db)
     .await
 }
