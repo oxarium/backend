@@ -13,6 +13,7 @@ use crate::billing::model::{Method, Mode, PaymentStatus, ProductKind, ProviderKi
 use crate::billing::payments::{self, Cause, Grants, Mail, NewPayment, Payment, PaymentRow};
 use crate::billing::provider::{
     self, Ctx, Instructions, NewTransaction, NotificationError, ProviderError, RemoteState, RemoteStatus, Target,
+    Transaction,
 };
 use crate::billing::{connect, ensure_ready};
 use crate::crypto::sha256;
@@ -383,6 +384,11 @@ pub async fn choose(
     channel: Option<&str>,
 ) -> AppResult<PaymentRow> {
     let payment = payment_of(state, tenant, Purpose::Checkout, token).await?;
+    if is_unstored(&payment) {
+        // Chosen, but the provider's transaction is not stored yet (being
+        // written, or found later by reconciliation): a temporary problem.
+        return Err(AppError::database_unavailable());
+    }
     if payment.status != PaymentStatus::Pending || payment.method.is_some() {
         return Ok(payment);
     }
@@ -439,23 +445,140 @@ pub async fn choose(
             },
         )
         .await;
+    let err = match opened {
+        Ok(transaction) => return store_transaction(state, tenant.workspace_id, claimed.id, transaction).await,
+        Err(err) => err,
+    };
     let mut conn = connect(state, tenant.workspace_id).await?;
-    match opened {
-        Ok(transaction) => {
-            match payments::set_transaction(&mut conn, claimed.id, &transaction.provider_ref, &transaction.instructions)
-                .await?
-            {
-                Some(row) => Ok(row),
-                None => payments::get(&mut conn, claimed.id).await?.ok_or_else(AppError::not_found),
+    payments::release_method(&mut conn, claimed.id).await?;
+    let line = format!("{}: {}", connection.provider, err.message());
+    payments::note(&mut conn, claimed.id, "checkout", "pending", &line).await?;
+    drop(conn);
+    Err(provider_failure(state, &connection, err).await)
+}
+
+/// A provider payment whose transaction was opened (or is being opened)
+/// but whose `provider_ref` is not stored.
+pub fn is_unstored(payment: &PaymentRow) -> bool {
+    payment.status == PaymentStatus::Pending
+        && payment.method.is_some()
+        && payment.provider_ref.is_none()
+        && payment.unique_code.is_none()
+        && payment.provider.is_some_and(|kind| provider::provider(kind).is_some())
+}
+
+/// A payment that [`is_unstored`] (claimed over 2 min ago), as
+/// reconciliation finds it.
+#[derive(Debug, Deserialize)]
+pub struct Unstored {
+    #[serde(flatten)]
+    pub payment: PaymentRow,
+    /// Claimed over 15 min ago: no writer of this choice is left.
+    pub abandoned: bool,
+}
+
+/// Reconciliation of a payment whose `provider_ref` was not stored: finds
+/// the transaction at the provider by our reference and stores it, then
+/// looks it up as usual. A provider with no transaction for it lets the
+/// payment expire, or gives the choice back once no writer is left; a
+/// provider that cannot be asked changes nothing (billing.md "Reconciliation").
+pub async fn recover_unstored(
+    state: &AppState,
+    workspace_id: Uuid,
+    slug: &str,
+    connection: &ConnectionRow,
+    unstored: &Unstored,
+) -> AppResult<()> {
+    let payment = &unstored.payment;
+    let Some(adapter) = ProviderKind::parse(&connection.provider).and_then(provider::provider) else {
+        return Ok(());
+    };
+    let credentials = connections::credentials(state, connection)?;
+    let ctx = Ctx { state, mode: payment.mode, credentials: &credentials };
+    let found = match adapter.find(&ctx, &payment.reference).await {
+        Ok(found) => found,
+        Err(err) => return Err(provider_failure(state, connection, err).await),
+    };
+    let mut conn = connect(state, workspace_id).await?;
+    match found {
+        Some(provider_ref) => {
+            let stored =
+                payments::set_transaction(&mut conn, payment.id, &provider_ref, &Instructions::default()).await?;
+            let Some(row) = stored else { return Ok(()) };
+            let line = format!("{}: transaction {provider_ref} found by reference", connection.provider);
+            payments::note(&mut conn, payment.id, "reconciliation", "pending", &line).await?;
+            drop(conn);
+            sync(state, workspace_id, slug, connection, &row, "reconciliation").await?;
+        }
+        None if payment.expires_at <= OffsetDateTime::now_utc() => {
+            let mut cause = Cause::new("reconciliation");
+            cause.detail = Some("not paid in time");
+            payments::close(&mut conn, payment.id, PaymentStatus::Expired, &cause).await?;
+        }
+        None if unstored.abandoned => {
+            payments::release_method(&mut conn, payment.id).await?;
+            let line =
+                format!("{}: no transaction for this reference; the method can be chosen again", connection.provider);
+            payments::note(&mut conn, payment.id, "reconciliation", "pending", &line).await?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Waits before each try of the transaction write in the request (≈ 8 s
+/// in all); then a writer in the background tries every 5 s for 10 min.
+const STORE_DELAYS_MS: [u64; 5] = [0, 250, 750, 2_000, 5_000];
+const STORE_BACKGROUND: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The provider opened a transaction: its id must not be lost, or the
+/// payment could never match the provider's notification (billing.md
+/// "Checkout"). The write is idempotent (only while `provider_ref` is
+/// unset), so retrying it is safe.
+async fn store_transaction(
+    state: &AppState,
+    workspace_id: Uuid,
+    id: Uuid,
+    transaction: Transaction,
+) -> AppResult<PaymentRow> {
+    let mut last = None;
+    for delay in STORE_DELAYS_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        match write_transaction(state, workspace_id, id, &transaction).await {
+            Ok(row) => return Ok(row),
+            Err(err) => last = Some(err),
+        }
+    }
+    tracing::warn!(payment = %id, error = ?last, "provider transaction not stored yet; writing it in the background");
+    let state = state.clone();
+    tokio::spawn(async move {
+        let until = tokio::time::Instant::now() + STORE_BACKGROUND;
+        while tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            match write_transaction(&state, workspace_id, id, &transaction).await {
+                Ok(_) => return,
+                Err(err) => tracing::debug!(payment = %id, error = %err, "provider transaction write failed"),
             }
         }
-        Err(err) => {
-            payments::release_method(&mut conn, claimed.id).await?;
-            let line = format!("{}: {}", connection.provider, err.message());
-            payments::note(&mut conn, claimed.id, "checkout", "pending", &line).await?;
-            drop(conn);
-            Err(provider_failure(state, &connection, err).await)
-        }
+        tracing::error!(payment = %id, "provider transaction not stored for 10 min; reconciliation finds it by reference");
+    });
+    // Not a refusal: the payer's browser retries.
+    Err(AppError::database_unavailable())
+}
+
+async fn write_transaction(
+    state: &AppState,
+    workspace_id: Uuid,
+    id: Uuid,
+    transaction: &Transaction,
+) -> AppResult<PaymentRow> {
+    if state.billing.take_write_failure() {
+        return Err(AppError::database_unavailable());
+    }
+    let mut conn = connect(state, workspace_id).await?;
+    match payments::set_transaction(&mut conn, id, &transaction.provider_ref, &transaction.instructions).await? {
+        Some(row) => Ok(row),
+        None => payments::get(&mut conn, id).await?.ok_or_else(AppError::not_found),
     }
 }
 

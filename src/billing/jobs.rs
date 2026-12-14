@@ -28,6 +28,11 @@ const WORKSPACES: i64 = 20;
 /// Provider lookups per connection and pass (billing.md "Reconciliation").
 const LOOKUPS: i64 = 50;
 
+/// A provider payment whose transaction id was not stored
+/// (`checkout::is_unstored`).
+const UNSTORED: &str = "p.status = 'pending' AND p.method IS NOT NULL AND p.provider_ref IS NULL \
+                        AND p.unique_code IS NULL AND p.provider IS NOT NULL AND p.provider <> 'manual'";
+
 /// Once a minute.
 pub async fn maintenance(state: &AppState) {
     state.billing.prune();
@@ -187,12 +192,16 @@ pub async fn reconcile_workspace(state: &AppState, workspace_id: Uuid) -> AppRes
     let Some(workspace) = repo::workspaces::get(&state.db, workspace_id).await? else { return Ok(()) };
     let mut conn = connect(state, workspace_id).await?;
     // Nothing to ask anyone about: no method chosen, or a manual transfer.
+    // A provider payment whose transaction id was not stored is not one of
+    // them: the provider is asked first (below).
     let lapsed: Vec<PaymentRow> = conn
         .query(
-            "SELECT to_jsonb(p) FROM billing.payments p \
-              WHERE p.status IN ('pending', 'awaiting_review') AND p.expires_at <= now() \
-                AND p.provider_ref IS NULL \
-              ORDER BY p.expires_at LIMIT 200",
+            &format!(
+                "SELECT to_jsonb(p) FROM billing.payments p \
+                  WHERE p.status IN ('pending', 'awaiting_review') AND p.expires_at <= now() \
+                    AND p.provider_ref IS NULL AND NOT ({UNSTORED}) \
+                  ORDER BY p.expires_at LIMIT 200"
+            ),
             Vec::new(),
         )
         .await?;
@@ -217,10 +226,36 @@ pub async fn reconcile_workspace(state: &AppState, workspace_id: Uuid) -> AppRes
             params![LOOKUPS],
         )
         .await?;
+    let unstored: Vec<checkout::Unstored> = conn
+        .query(
+            &format!(
+                "SELECT to_jsonb(p) || jsonb_build_object('abandoned', p.updated_at < now() - interval '15 minutes') \
+                   FROM billing.payments p \
+                  WHERE {UNSTORED} AND p.updated_at < now() - interval '2 minutes' \
+                  ORDER BY p.updated_at LIMIT $1::bigint"
+            ),
+            params![LOOKUPS],
+        )
+        .await?;
     conn.execute("DELETE FROM billing.provider_events WHERE received_at < now() - interval '30 days'", Vec::new())
         .await?;
     drop(conn);
     let mut connections = std::collections::HashMap::new();
+    for found in &unstored {
+        let Some(connection_id) = found.payment.connection_id else { continue };
+        let connection = match connections.get(&connection_id) {
+            Some(known) => known,
+            None => {
+                let row = repo::billing::connection(&state.db, connection_id).await?;
+                connections.entry(connection_id).or_insert(row)
+            }
+        };
+        let Some(connection) = connection else { continue };
+        let Ok(_permit) = state.billing.provider_calls.acquire().await else { return Ok(()) };
+        if let Err(err) = checkout::recover_unstored(state, workspace_id, &workspace.slug, connection, found).await {
+            tracing::warn!(payment = %found.payment.id, error = %err, "provider transaction not found by reference yet");
+        }
+    }
     for payment in &open {
         let Some(connection_id) = payment.connection_id else { continue };
         let connection = match connections.get(&connection_id) {

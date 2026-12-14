@@ -106,6 +106,10 @@ pub struct Billing {
     ticks: std::sync::atomic::AtomicU64,
     /// Workspaces with an outbox relay about to run on this replica.
     relaying: Mutex<std::collections::HashSet<Uuid>>,
+    /// Fault injection for tests: the next this many writes of a provider
+    /// transaction fail as if the Workspace DB did not answer. Always 0
+    /// outside tests.
+    pub failing_transaction_writes: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Billing {
@@ -123,11 +127,25 @@ impl Default for Billing {
             provider_calls: Arc::new(Semaphore::new(8)),
             ticks: std::sync::atomic::AtomicU64::new(0),
             relaying: Mutex::new(std::collections::HashSet::new()),
+            failing_transaction_writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
 
 impl Billing {
+    /// Takes one injected transaction-write failure, if any is left.
+    pub fn take_write_failure(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut left = self.failing_transaction_writes.load(Relaxed);
+        while left > 0 {
+            match self.failing_transaction_writes.compare_exchange_weak(left, left - 1, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
     pub fn prune(&self) {
         self.refs.purge_expired();
         self.ledgers.purge_expired();
