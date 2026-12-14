@@ -69,7 +69,8 @@ async fn status_document_incidents_and_publication() {
     let path = "/v1/admin/status/incidents";
     let body = json!({ "title": "Slow builds", "components": ["builds", "api"], "status": "investigating",
                        "message": "Builds wait longer than usual." });
-    app.post(path, &viewer.auth, body.clone()).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    // Like every /v1/admin route: 404 to anyone but an operator.
+    app.post(path, &viewer.auth, body.clone()).await.assert(StatusCode::NOT_FOUND, "not_found");
     let bad = app.post(path, &owner.auth, json!({ "title": "", "components": ["nope"], "status": "fixed" })).await;
     bad.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     for field in ["title", "components[0]", "status", "message"] {
