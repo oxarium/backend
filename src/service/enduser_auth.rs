@@ -594,6 +594,10 @@ pub struct ProjectAuth {
     pub branding: Branding,
     pub oidc: OidcView,
     pub users: UserCounts,
+    /// The workspace's sign-in readiness (`WorkspaceAuth.state`), so the
+    /// dashboard can skip the project's users and billing while preparing.
+    pub state: Option<&'static str>,
+    pub state_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -627,6 +631,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
     let workspace = repo::workspaces::get(&state.db, row.workspace_id).await?.ok_or_else(AppError::not_found)?;
     let issuer = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
+    let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
@@ -647,6 +652,8 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
             active_7d: row.users_active_7d,
             banned: row.users_banned,
         },
+        state: ready,
+        state_reason: reason,
     })
 }
 
