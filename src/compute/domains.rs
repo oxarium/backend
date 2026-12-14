@@ -236,6 +236,16 @@ async fn routing_found(state: &AppState, resolver: &dyn Resolver, row: &DomainRo
 /// One step of a domain's state machine. Lookups and the issuer run outside
 /// any transaction; the outcome is written under the row's lock.
 pub async fn advance(state: &AppState, domain_id: Uuid) -> AppResult<Option<DomainRow>> {
+    step(state, domain_id, true).await
+}
+
+/// `/verify`: the DNS checks now; a certificate step is left to the minute sweep
+/// (it calls the CA, which must not hold up an API request).
+pub async fn check_dns(state: &AppState, domain_id: Uuid) -> AppResult<Option<DomainRow>> {
+    step(state, domain_id, false).await
+}
+
+async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<Option<DomainRow>> {
     let Some(row) = repo::domains::get(&state.db, domain_id).await? else { return Ok(None) };
     let now = OffsetDateTime::now_utc();
     let age = now - row.created_at;
@@ -278,7 +288,8 @@ pub async fn advance(state: &AppState, domain_id: Uuid) -> AppResult<Option<Doma
         }
     }
     let renew = status == "active" && row.certificate_expires_at.is_none_or(|at| at - now < RENEW_BEFORE);
-    if status == "issuing" || renew {
+    let wants_issue = status == "issuing" || renew;
+    if wants_issue && may_issue {
         issued = Some(state.compute.domains.issuer()?.issue(state, &row.hostname).await);
     }
 
@@ -343,6 +354,9 @@ pub async fn advance(state: &AppState, domain_id: Uuid) -> AppResult<Option<Doma
     }
     if status == "failed" {
         next = None;
+    } else if wants_issue && !may_issue {
+        // The sweep takes the certificate step within the minute.
+        next = Some(0.0);
     } else if status == "active" && !asked {
         // Nothing to do until the renewal is due.
         next = locked.certificate_expires_at.map(|at| ((at - RENEW_BEFORE - now).as_seconds_f64()).max(3600.0));
@@ -360,6 +374,9 @@ pub async fn advance(state: &AppState, domain_id: Uuid) -> AppResult<Option<Doma
     Ok(repo::domains::get(&state.db, domain_id).await?)
 }
 
+/// How long one sweep starts new domain steps.
+const SWEEP_FOR: std::time::Duration = std::time::Duration::from_secs(50);
+
 /// Checks the domains that are due (the minute job calls this).
 pub async fn maintenance(state: &AppState) {
     let due = match repo::domains::due(&state.db, 20).await {
@@ -369,7 +386,13 @@ pub async fn maintenance(state: &AppState) {
             return;
         }
     };
+    // A slow CA must not make the sweep overrun its minute: the rest waits for the next one.
+    let deadline = tokio::time::Instant::now() + SWEEP_FOR;
     for id in due {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::info!("domain sweep out of time; the rest is checked next minute");
+            break;
+        }
         if let Err(err) = advance(state, id).await {
             tracing::warn!(domain_id = %id, error = ?err, "checking a domain failed");
         }

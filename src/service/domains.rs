@@ -7,7 +7,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::compute::domains::{TXT_PREFIX, TXT_VALUE_PREFIX, advance, default_hostname, is_hostname, revoke};
+use crate::compute::domains::{TXT_PREFIX, TXT_VALUE_PREFIX, check_dns, default_hostname, is_hostname, revoke};
 use crate::compute::{ensure_enabled, hostnames, routes};
 use crate::crypto::new_opaque_token;
 use crate::domain::EnvironmentKind;
@@ -23,6 +23,9 @@ use crate::state::AppState;
 const MAX_PER_ENVIRONMENT: i64 = 20;
 /// `POST …/verify` at most this often per domain.
 const VERIFY_EVERY_S: i64 = 10;
+/// After the CA failed a domain, `/verify` starts a new order at most this often: the
+/// account's order budget is shared by every tenant (compute.md "Budget").
+const REISSUE_EVERY_S: i64 = 3600;
 
 #[derive(Debug, Serialize)]
 pub struct DnsRecord {
@@ -278,11 +281,16 @@ pub async fn verify(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Do
     require_write(&access, kind, row.project_id)?;
     if let Some(checked) = row.checked_at {
         let since = (OffsetDateTime::now_utc() - checked).whole_seconds();
+        let ca_failed =
+            row.status == "failed" && matches!(row.status_message.as_deref(), Some("acme_failed" | "caa_forbids"));
+        if ca_failed && since < REISSUE_EVERY_S {
+            return Err(AppError::rate_limited(u64::try_from(REISSUE_EVERY_S - since).unwrap_or(1)));
+        }
         if since < VERIFY_EVERY_S {
             return Err(AppError::rate_limited(u64::try_from(VERIFY_EVERY_S - since).unwrap_or(1)));
         }
     }
-    let row = advance(state, id).await?.ok_or_else(AppError::not_found)?;
+    let row = check_dns(state, id).await?.ok_or_else(AppError::not_found)?;
     Ok(present(state, row, &repo::domains::edge_addresses(&state.db).await?))
 }
 
@@ -294,6 +302,8 @@ pub async fn delete(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()
     let mut tx = state.db.begin().await?;
     let row = repo::domains::lock(&mut tx, id).await?.ok_or_else(AppError::not_found)?;
     repo::domains::delete(&mut *tx, id).await?;
+    // An order under way goes too, with its sealed key.
+    repo::acme::delete_order(&mut *tx, &row.hostname).await?;
     let chain = match row.certificate_id {
         Some(certificate_id) => repo::domains::delete_certificate(&mut tx, certificate_id).await?,
         None => None,

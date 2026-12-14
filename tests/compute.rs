@@ -2874,6 +2874,37 @@ async fn custom_domains_verify_issue_and_route() {
     set("caa.example.org", "CNAME", &[&default_host]);
     let d = advance(refused_id).await.unwrap().unwrap();
     assert_eq!((d.status.as_str(), d.status_message.as_deref()), ("failed", Some("caa_forbids")));
+    // One account serves every tenant: after the CA's failure `/verify` starts again at most hourly.
+    let again = app.post_empty(&format!("/v1/domains/{refused_id}/verify"), &admin).await;
+    again.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(again.headers.contains_key("retry-after"));
+
+    // `/verify` checks DNS only: the certificate step (a call to the CA) is the sweep's.
+    let queued = app.post(&domains, &admin, json!({ "hostname": "queued.example.org", "service_id": web })).await;
+    let queued_id = uuid_at(&queued.body, "/id");
+    set("_oxarium.queued.example.org", "TXT", &[queued.body["dns_records"][0]["value"].as_str().unwrap()]);
+    set("queued.example.org", "CNAME", &[&default_host]);
+    let checked = app.post_empty(&format!("/v1/domains/{queued_id}/verify"), &admin).await;
+    checked.assert(StatusCode::OK, "");
+    assert_eq!(checked.body["status"], "issuing");
+    assert!(!issuer.asked.lock().unwrap().contains_key("queued.example.org"), "the CA is not called inline");
+    let due_now: bool = sqlx::query_scalar("SELECT next_check_at <= now() FROM domains WHERE id = $1")
+        .bind(queued_id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(due_now, "the sweep takes it within the minute");
+    // Removing it drops an order under way, sealed key and all.
+    sqlx::query(
+        "INSERT INTO acme_orders (hostname, directory_url, order_url, finalize_url, challenges, key_key_id, key_sealed) \
+         VALUES ('queued.example.org', 'https://ca.example/dir', 'o', 'f', '[]', 'k1', '\\x00')",
+    )
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    app.delete(&format!("/v1/domains/{queued_id}"), &admin).await.assert(StatusCode::NO_CONTENT, "");
+    let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM acme_orders").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(orders, 0);
     let late = app.post(&domains, &admin, json!({ "hostname": "late.example.org", "service_id": web })).await;
     let late_id = uuid_at(&late.body, "/id");
     sqlx::query("UPDATE domains SET created_at = created_at - interval '73 hours' WHERE id = $1")
