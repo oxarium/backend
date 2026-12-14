@@ -158,12 +158,14 @@ async fn readiness(
     let row = repo::enduser::sign_in_readiness(&state.db, workspace_id, enduser::schema::LATEST).await?;
     Ok(match row {
         None => (Some("preparing"), Some("creating_database")),
-        Some((status, schema, last_failed)) => match status.as_str() {
+        Some((status, message, schema, last_failed)) => match status.as_str() {
             "ready" if schema => (Some("ready"), None),
             "ready" if last_failed => (Some("failed"), Some("schema_failed")),
             "ready" => (Some("preparing"), Some("applying_schema")),
             "failed" => (Some("failed"), Some("database_failed")),
             "restoring" | "moving" => (Some("preparing"), Some("database_busy")),
+            // No database node has room: it waits for one (database.md).
+            "provisioning" if message.as_deref() == Some("unschedulable") => (Some("preparing"), Some("unschedulable")),
             _ => (Some("preparing"), Some("creating_database")),
         },
     })

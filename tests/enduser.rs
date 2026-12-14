@@ -169,6 +169,13 @@ async fn workspace_settings_enable_and_replace() {
         (r.body["state"].as_str(), r.body["state_reason"].as_str()),
         (Some("preparing"), Some("creating_database"))
     );
+    // A controller pass finds no database node with room: it says so, still preparing.
+    oxarium_backend::db::controller::run_pass(&app.state).await.unwrap();
+    let ready = app.get(&auth_path(ws), &owner.auth).await;
+    assert_eq!(
+        (ready.body["state"].as_str(), ready.body["state_reason"].as_str()),
+        (Some("preparing"), Some("unschedulable"))
+    );
     assert_eq!(r.body["sender"]["source"], "workspace");
     assert_eq!(r.body["sender"]["has_smtp_password"], true);
     let workspace = app.get(&format!("/v1/workspaces/{ws}"), &owner.auth).await;

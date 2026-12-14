@@ -586,15 +586,15 @@ pub async fn workspace_database(
 }
 
 /// What sign-in readiness is made of (auth.md "Readiness"): the Workspace DB's
-/// status, whether `migration` (the sign-in schema) is in it, and whether its
-/// latest system migration failed.
+/// status and status message, whether `migration` (the sign-in schema) is in
+/// it, and whether its latest system migration failed.
 pub async fn sign_in_readiness(
     db: impl PgExecutor<'_>,
     workspace_id: Uuid,
     migration: &str,
-) -> Result<Option<(String, bool, bool)>, sqlx::Error> {
+) -> Result<Option<(String, Option<String>, bool, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.status, \
+        "SELECT d.status, d.status_message, \
                 EXISTS (SELECT 1 FROM database_system_migrations m WHERE m.database_id = d.id AND m.name = $2), \
                 COALESCE((SELECT o.state = 'failed' FROM operations o \
                            WHERE o.database_id = d.id AND o.kind = 'postgres.system_migration' \
