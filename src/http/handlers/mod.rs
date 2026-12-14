@@ -4,6 +4,7 @@ pub mod admin;
 pub mod alerts;
 pub mod analytics;
 pub mod approvals;
+pub mod agents;
 pub mod attributes;
 pub mod auth;
 pub mod billing;

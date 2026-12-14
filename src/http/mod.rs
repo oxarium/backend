@@ -23,7 +23,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, analytics, approvals, attributes, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
+    admin, agents, analytics, approvals, attributes, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
     system, users, webhooks, workspaces,
 };
 
@@ -73,6 +73,8 @@ fn api_routes() -> Router<AppState> {
         .route("/healthz", get(system::healthz))
         .route("/readyz", get(system::readyz))
         .route("/v1/meta", get(system::meta))
+        .route("/llms.txt", get(agents::llms))
+        .route("/llms-full.txt", get(agents::llms_full))
         // auth
         .route("/v1/auth/setup", post(auth::setup))
         .route("/v1/auth/login", post(auth::login))
@@ -237,6 +239,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/export", get(users::export))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/attributes", patch(users::write_attributes))
         .route("/v1/workspaces/{workspace_id}/attributes", get(attributes::list_workspace).post(attributes::define_workspace))
+        .route("/v1/projects/{project_id}/agents.md", get(agents::agents_md))
         .route("/v1/projects/{project_id}/attributes", get(attributes::list_project).post(attributes::define_project))
         .route("/v1/attributes/{attribute_id}", patch(attributes::update).delete(attributes::delete))
         .route("/v1/environments/{environment_id}/webhooks", get(webhooks::list).post(webhooks::create))
@@ -376,6 +379,8 @@ fn long_routes() -> Router<AppState> {
 
 /// Builds the application with its full middleware stack.
 pub fn router(state: AppState) -> Router {
+    let api = state.config.compute.public_api_url.as_deref().unwrap_or(&state.config.public_dashboard_url);
+    crate::error::set_doc_base(api);
     let routes = api_routes()
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, state.config.request_timeout))
         .merge(long_routes().layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, LONG_TIMEOUT)));
