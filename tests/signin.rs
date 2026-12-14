@@ -906,6 +906,38 @@ async fn password_reset_signs_out_everywhere_else() {
 }
 
 #[tokio::test]
+async fn a_restore_of_the_workspace_db_revokes_its_sessions() {
+    let site = Site::open().await;
+    let mut b = Browser::new("198.51.100.11:5000");
+    let r = site.sign_up(&mut b, "rani@example.test").await;
+    site.consent(&mut b, &r).await;
+    assert_eq!(site.sessions().await, 1);
+    let state = &site.stack.app.state;
+    let ws = site.stack.owner.workspace_id;
+    // What the controller marks when a restore of the Workspace DB finishes.
+    sqlx::query("UPDATE databases SET revoke_sessions = true WHERE workspace_id = $1 AND kind = 'workspace'")
+        .bind(ws)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    state.enduser.forget_workspace(ws);
+    // Until the sessions are gone, sign-in waits instead of serving them.
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 1);
+    assert_eq!(site.sessions().await, 0);
+    let mut admin = site.stack.admin().await;
+    let tokens: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_private.refresh_tokens").fetch_one(&mut admin).await.unwrap();
+    assert_eq!(tokens, 0);
+    // The browser is signed out, and the pass has nothing left to do.
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    assert!(r.location().starts_with("/signin?flow="), "{} {}", r.status, r.location());
+    assert_eq!(oxarium_backend::enduser::revoke_restored_sessions(state).await.unwrap(), 0);
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
 async fn brute_force_against_passwords_is_stopped() {
     let site = Site::open().await;
     let mut b = Browser::new("198.51.100.11:5000");
