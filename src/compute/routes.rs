@@ -327,8 +327,15 @@ impl Writer {
     }
 
     fn certificate_for(&self, hostname: &str) -> Option<Uuid> {
-        self.certificates.iter().find(|(_, names)| hostnames::covered_by(names, hostname)).map(|(id, _)| *id)
+        certificate_for(&self.certificates, hostname)
     }
+}
+
+/// The certificate a host's route names: one issued for exactly that name before a wildcard
+/// that covers it (a self-hosted fallback wildcard serves only until the name has its own).
+fn certificate_for(certificates: &[(Uuid, Vec<String>)], hostname: &str) -> Option<Uuid> {
+    let exact = certificates.iter().find(|(_, names)| names.iter().any(|n| n == hostname));
+    exact.or_else(|| certificates.iter().find(|(_, names)| hostnames::covered_by(names, hostname))).map(|(id, _)| *id)
 }
 
 fn certificate_json(state: &AppState, row: &CertificateRow, out: &mut Vec<u8>) -> AppResult<()> {
@@ -823,6 +830,20 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport<'_>) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hosts_own_certificate_comes_before_a_covering_wildcard() {
+        let (wildcard, own, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let certs = vec![
+            (wildcard, vec!["oxa.example".to_owned(), "*.apps.oxa.example".to_owned()]),
+            (other, vec!["shop.example.org".to_owned()]),
+            (own, vec!["web-abc.apps.oxa.example".to_owned()]),
+        ];
+        assert_eq!(certificate_for(&certs, "web-abc.apps.oxa.example"), Some(own));
+        assert_eq!(certificate_for(&certs, "api-abc.apps.oxa.example"), Some(wildcard));
+        assert_eq!(certificate_for(&certs, "shop.example.org"), Some(other));
+        assert_eq!(certificate_for(&certs, "a.b.apps.oxa.example"), None);
+    }
 
     #[test]
     fn path_routes_follow_the_mount_rules() {
