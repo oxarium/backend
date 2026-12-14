@@ -70,6 +70,28 @@ REVOKE ALL ON auth.users_view FROM PUBLIC;
 CREATE SCHEMA IF NOT EXISTS shared AUTHORIZATION migration;
 "#,
     },
+    // The workspace reads its users (`auth.users_view`) in the table viewer
+    // and SQL with or without end-user sign-in: USAGE on `auth` and SELECT
+    // on that view, nothing else in `auth` (its tables stay unreachable).
+    SystemMigration {
+        name: "0003_workspace_users_view_read",
+        workspace_only: true,
+        auth_only: false,
+        sql: r#"
+DO $$
+DECLARE
+    r text;
+BEGIN
+    FOREACH r IN ARRAY ARRAY['readonly', 'app'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+            EXECUTE format('GRANT USAGE ON SCHEMA auth TO %I', r);
+            EXECUTE format('GRANT SELECT ON auth.users_view TO %I', r);
+        END IF;
+    END LOOP;
+END
+$$;
+"#,
+    },
     SystemMigration {
         name: "auth_0001_platform_role",
         workspace_only: true,
@@ -151,8 +173,8 @@ mod tests {
         assert!(names.iter().all(|n| n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')));
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
-        assert_eq!(count(DatabaseKind::Workspace, false), 2);
-        assert_eq!(count(DatabaseKind::Workspace, true), 8);
+        assert_eq!(count(DatabaseKind::Workspace, false), 3);
+        assert_eq!(count(DatabaseKind::Workspace, true), 9);
         assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::billing::schema::LATEST));
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::LATEST < crate::billing::schema::LEDGER);
@@ -161,7 +183,7 @@ mod tests {
 
     #[test]
     fn the_platform_verifier_is_rendered_only_when_well_formed() {
-        let role = &MIGRATIONS[2];
+        let role = &MIGRATIONS[3];
         assert_eq!(render(role, None), None);
         assert_eq!(render(role, Some("x'; DROP ROLE app; --")), None);
         let verifier = "SCRAM-SHA-256$4096:c2FsdHNhbHQ=$c3RvcmVk:c2VydmVy";

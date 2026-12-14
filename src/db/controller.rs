@@ -1086,16 +1086,16 @@ mod tests {
         let all: Vec<_> = migrations::for_kind(DatabaseKind::Workspace, true).collect();
         // Without the `platform` verifier the batch stops before the auth migrations.
         let Some((last, sql)) = migration_batch(&all, None) else { panic!("no batch") };
-        assert_eq!(last, "0002_workspace_schemas");
-        assert_eq!(batch_names(&sql), ["0001_platform", "0002_workspace_schemas"]);
-        assert_eq!(sql.matches("INSERT INTO _platform.system_migrations").count(), 1, "the last is the agent's");
+        assert_eq!(last, "0003_workspace_users_view_read");
+        assert_eq!(batch_names(&sql), ["0001_platform", "0002_workspace_schemas", "0003_workspace_users_view_read"]);
+        assert_eq!(sql.matches("INSERT INTO _platform.system_migrations").count(), 2, "the last is the agent's");
         assert!(sql.contains("VALUES ('0001_platform') ON CONFLICT DO NOTHING"));
         let verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
-        let Some((last, sql)) = migration_batch(&all[2..], Some(verifier)) else { panic!("no auth batch") };
+        let Some((last, sql)) = migration_batch(&all[3..], Some(verifier)) else { panic!("no auth batch") };
         assert_eq!(Some(last), all.last().map(|m| m.name));
-        assert_eq!(batch_names(&sql), all[2..].iter().map(|m| m.name).collect::<Vec<_>>());
+        assert_eq!(batch_names(&sql), all[3..].iter().map(|m| m.name).collect::<Vec<_>>());
         assert!(sql.len() < 512 * 1024);
-        assert_eq!(migration_batch(&all[2..3], None), None, "nothing renderable");
+        assert_eq!(migration_batch(&all[3..4], None), None, "nothing renderable");
         // An operation of an older control plane carries no markers.
         assert!(batch_names("CREATE SCHEMA x;\n-- oxarium:system_migration nope\n").is_empty());
     }
