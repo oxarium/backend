@@ -682,6 +682,10 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 - See the operation's own description in the API reference.
 
+### restore_arch_mismatch
+
+- See the operation's own description in the API reference.
+
 ### restore_target_out_of_range
 
 - See the operation's own description in the API reference.
