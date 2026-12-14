@@ -4,6 +4,7 @@
 //! `service` (business rules, transactions, audit) → `repo` (SQL only).
 //! Authorization decisions live in `policy`; errors in `error`.
 
+pub mod alerts;
 pub mod analytics;
 pub mod audit_queue;
 pub mod billing;

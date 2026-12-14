@@ -166,6 +166,10 @@ pub enum Action {
     AnalyticsRead,
     /// Metrics series of a service (OB-01).
     MetricsRead,
+    /// A workspace's alerts and rule switches (OB-02).
+    AlertRead,
+    /// Alert channels and rules, acknowledging: admins, humans only.
+    AlertAdmin,
     AnalyticsSettingsWrite,
     /// Erase a project's analytics counts: humans only.
     AnalyticsErase,
@@ -295,6 +299,8 @@ fn rule(action: Action) -> Rule {
         LedgerAdjust => r(Admin, TokenRule::Scope(Scope::BillingWrite), Workspace),
         AnalyticsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
         MetricsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
+        AlertRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Workspace),
+        AlertAdmin => r(Admin, Denied, Workspace),
         AnalyticsSettingsWrite => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
         AnalyticsErase => r(Admin, Denied, Project),
         ImportRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Project),

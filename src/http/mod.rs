@@ -156,6 +156,23 @@ fn api_routes() -> Router<AppState> {
             "/v1/projects/{project_id}/repository",
             get(handlers::github::get_link).put(handlers::github::put_link).delete(handlers::github::delete_link),
         )
+        .route("/v1/workspaces/{workspace_id}/alerts", get(handlers::alerts::list))
+        .route("/v1/workspaces/{workspace_id}/alerts/{alert_id}/acknowledge", post(handlers::alerts::acknowledge))
+        .route(
+            "/v1/workspaces/{workspace_id}/alert-rules",
+            get(handlers::alerts::rules).put(handlers::alerts::put_rules),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/alert-channels",
+            get(handlers::alerts::channels).post(handlers::alerts::create_channel),
+        )
+        .route(
+            "/v1/alert-channels/{channel_id}",
+            patch(handlers::alerts::update_channel).delete(handlers::alerts::delete_channel),
+        )
+        .route("/v1/alert-channels/{channel_id}/test", post(handlers::alerts::test_channel))
+        .route("/webhooks/telegram", post(handlers::alerts::telegram_webhook))
+        .route("/alerts/confirm", get(handlers::alerts::confirm))
         .route(
             "/webhooks/github",
             post(handlers::github::webhook).layer(DefaultBodyLimit::max(crate::service::github::WEBHOOK_BODY_MAX)),
