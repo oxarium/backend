@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::{
-    BoxFuture, Credentials, Ctx, Instructions, NewTransaction, Notification, NotificationError, Provider,
+    BoxFuture, Credentials, Ctx, Found, Instructions, NewTransaction, Notification, NotificationError, Provider,
     ProviderError, RemoteState, RemoteStatus, Target, Transaction, Wanted, base, basic, brief, call, ct_eq,
     whole_amount,
 };
@@ -211,7 +211,7 @@ impl Provider for Xendit {
         &'a self,
         ctx: &'a Ctx<'a>,
         wanted: &'a Wanted<'a>,
-    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<Found>, ProviderError>> {
         Box::pin(async move {
             let reference = wanted.reference;
             if !is_id(reference) {
@@ -233,9 +233,16 @@ impl Provider for Xendit {
                         r["created"].as_str().and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()),
                     )
             };
-            let id = |r: &Value| r["payment_request_id"].as_str().filter(|id| is_id(id)).map(str::to_owned);
+            let found = |r: &Value| {
+                let provider_ref = r["payment_request_id"].as_str().filter(|id| is_id(id))?.to_owned();
+                let instructions = wanted
+                    .method
+                    .map(|m| instructions(r, m, r["channel_code"].as_str().unwrap_or("")))
+                    .unwrap_or_default();
+                Some(Found { provider_ref, instructions })
+            };
             let paid = list.iter().filter(ours).find(|r| status(r) == Some(RemoteStatus::Paid));
-            Ok(paid.and_then(id).or_else(|| list.iter().filter(ours).find_map(id)))
+            Ok(paid.and_then(found).or_else(|| list.iter().filter(ours).find_map(found)))
         })
     }
 

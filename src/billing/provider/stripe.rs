@@ -8,7 +8,7 @@ use sha2::Sha256;
 use time::OffsetDateTime;
 
 use super::{
-    BoxFuture, Credentials, Ctx, Instructions, NewTransaction, Notification, NotificationError, Provider,
+    BoxFuture, Credentials, Ctx, Found, Instructions, NewTransaction, Notification, NotificationError, Provider,
     ProviderError, RemoteState, RemoteStatus, Target, Transaction, Wanted, base, brief, call, ct_eq,
 };
 use crate::billing::model::{Method, ProviderKind};
@@ -211,7 +211,7 @@ impl Provider for Stripe {
         &'a self,
         ctx: &'a Ctx<'a>,
         wanted: &'a Wanted<'a>,
-    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<Found>, ProviderError>> {
         Box::pin(async move {
             let reference = wanted.reference;
             if !reference.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -251,9 +251,11 @@ impl Provider for Stripe {
                 if reply.status != 200 {
                     return Err(failure(&reply));
                 }
-                let session = reply.json["data"].as_array().and_then(|d| d.first()).and_then(|s| s["id"].as_str());
-                if let Some(id) = session.filter(|id| is_id(id)) {
-                    return Ok(Some(id.to_owned()));
+                let session = reply.json["data"].as_array().and_then(|d| d.first());
+                if let Some(id) = session.and_then(|s| s["id"].as_str()).filter(|id| is_id(id)) {
+                    let page = session.and_then(|s| s["url"].as_str()).map(str::to_owned);
+                    let instructions = Instructions { redirect_url: page, ..Default::default() };
+                    return Ok(Some(Found { provider_ref: id.to_owned(), instructions }));
                 }
             }
             Ok(None)

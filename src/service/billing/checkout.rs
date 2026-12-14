@@ -500,6 +500,7 @@ pub async fn recover_unstored(
         amount: payment.amount,
         currency: &payment.currency,
         not_before: payment.created_at,
+        method: payment.method,
     };
     let found = match adapter.find(&ctx, &wanted).await {
         Ok(found) => found,
@@ -507,9 +508,8 @@ pub async fn recover_unstored(
     };
     let mut conn = connect(state, workspace_id).await?;
     match found {
-        Some(provider_ref) => {
-            let stored =
-                payments::set_transaction(&mut conn, payment.id, &provider_ref, &Instructions::default()).await?;
+        Some(provider::Found { provider_ref, instructions }) => {
+            let stored = payments::set_transaction(&mut conn, payment.id, &provider_ref, &instructions).await?;
             let Some(row) = stored else { return Ok(()) };
             let line = format!("{}: transaction {provider_ref} found by reference", connection.provider);
             payments::note(&mut conn, payment.id, "reconciliation", "pending", &line).await?;

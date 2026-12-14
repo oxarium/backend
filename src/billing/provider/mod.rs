@@ -175,6 +175,16 @@ pub struct Wanted<'a> {
     pub currency: &'a str,
     /// When the payment was created: the provider's transaction is newer.
     pub not_before: OffsetDateTime,
+    /// The method chosen: how the payer's instructions are read.
+    pub method: Option<Method>,
+}
+
+/// What `find` found: the transaction and the payer's instructions as the
+/// provider's record gives them (billing.md "Reconciliation").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub provider_ref: String,
+    pub instructions: Instructions,
 }
 
 impl Wanted<'_> {
@@ -247,7 +257,7 @@ pub trait Provider: Send + Sync {
         &'a self,
         ctx: &'a Ctx<'a>,
         wanted: &'a Wanted<'a>,
-    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>>;
+    ) -> BoxFuture<'a, Result<Option<Found>, ProviderError>>;
 
     /// Checks a notification's signature or token (constant time) and
     /// reads which transaction it is about. No network, no state.

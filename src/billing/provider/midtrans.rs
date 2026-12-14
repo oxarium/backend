@@ -8,7 +8,7 @@ use sha2::{Digest, Sha512};
 use time::{OffsetDateTime, UtcOffset};
 
 use super::{
-    BoxFuture, Credentials, Ctx, Instructions, NewTransaction, Notification, NotificationError, Provider,
+    BoxFuture, Credentials, Ctx, Found, Instructions, NewTransaction, Notification, NotificationError, Provider,
     ProviderError, RemoteState, RemoteStatus, Target, Transaction, Wanted, base, basic, brief, call, ct_eq,
     whole_amount,
 };
@@ -230,7 +230,7 @@ impl Provider for Midtrans {
         &'a self,
         ctx: &'a Ctx<'a>,
         wanted: &'a Wanted<'a>,
-    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<Found>, ProviderError>> {
         Box::pin(async move {
             let reference = wanted.reference;
             let url = url(ctx, &format!("/v2/{reference}/status"));
@@ -245,7 +245,10 @@ impl Provider for Midtrans {
                     let created = json["transaction_time"].as_str().and_then(transaction_time);
                     let ours = json["order_id"] == reference
                         && wanted.matches(whole_amount(&json["gross_amount"]), json["currency"].as_str(), created);
-                    Ok(ours.then(|| reference.to_owned()))
+                    Ok(ours.then(|| Found {
+                        provider_ref: reference.to_owned(),
+                        instructions: wanted.method.map(|m| instructions(json, m)).unwrap_or_default(),
+                    }))
                 }
                 _ => Err(ProviderError::Unavailable(message(&reply.json, reply.status))),
             }
