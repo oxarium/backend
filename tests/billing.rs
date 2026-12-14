@@ -239,10 +239,12 @@ async fn midtrans_qris_from_checkout_to_refund() {
     assert!(missing.text.contains("This link is not valid"), "{}", missing.text);
     assert_eq!(shop.form(&format!("{path}/method"), "method=card").await.status, StatusCode::CONFLICT);
 
-    // The provider refuses once: shown on the page, and the choice is open again.
+    // The provider does not answer once: a temporary 503 with Retry-After
+    // (never a refusal), shown on the page, and the choice is open again.
     shop.providers.fail_next(1);
     let refused = shop.form(&format!("{path}/method"), "method=qris").await;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE, "{}", refused.text);
+    assert!(refused.headers.contains_key("retry-after"), "{:?}", refused.headers);
     assert!(refused.text.contains("role=\"alert\"") && refused.text.contains("Pay with QRIS"), "{}", refused.text);
 
     let chosen = shop.form(&format!("{path}/method"), "method=qris").await;
@@ -940,6 +942,111 @@ async fn reconciliation_finds_what_notifications_missed() {
 
     // The nightly check: entries and balances agree.
     oxarium_backend::billing::jobs::integrity(&app.state).await.unwrap();
+    shop.close().await;
+}
+
+/// #17 (order 28): the provider opened the transaction but its id was not
+/// stored. Retries store it; when every write is lost (the replica died),
+/// reconciliation finds it at the provider by our reference. Either way the
+/// payment ends `paid` with one event, and the pay page answers `503`.
+#[tokio::test]
+async fn a_lost_transaction_write_still_ends_paid_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let shop = Shop::open().await;
+    let (app, ws) = (&shop.stack.app, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let erin = shop.stack.user("erin@example.com").await;
+    shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
+    let xendit = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["qris"],
+                    "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    shop.connect("stripe", "test", json!({ "methods": ["card"], "credentials": { "api_key": providers::STRIPE_KEY } }))
+        .await;
+    shop.connect(
+        "midtrans",
+        "test",
+        json!({ "methods": ["ewallet"], "credentials": { "server_key": providers::MIDTRANS_KEY } }),
+    )
+    .await;
+    let start = async |key: &str| -> (String, String, String) {
+        let (created, path) = shop.checkout(json!({ "product": "ebook", "user_id": erin }), key).await;
+        let id = created["payment"]["id"].as_str().unwrap().to_owned();
+        (id, created["payment"]["reference"].as_str().unwrap().to_owned(), format!("{path}/method"))
+    };
+    let failing = &app.state.billing.failing_transaction_writes;
+    let reconcile = async |id: &str| {
+        shop.exec(&format!("UPDATE billing.payments SET updated_at = now() - interval '3 minutes' WHERE id = '{id}'"))
+            .await;
+        oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
+    };
+
+    // Two writes fail: the request's own retries store the transaction.
+    let (retried, retried_ref, method) = start("lost-0001").await;
+    failing.store(2, Relaxed);
+    assert_eq!(shop.form(&method, "method=qris").await.status, StatusCode::SEE_OTHER);
+    assert_eq!(failing.load(Relaxed), 0);
+    let paid = shop.providers.pay(&retried_ref);
+    shop.hook(&xendit, &paid).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&retried).await["status"], "paid");
+
+    // Every write fails: a temporary 503 with Retry-After, never a refusal,
+    // and choosing again opens no second transaction.
+    failing.store(usize::MAX, Relaxed);
+    let (lost, lost_ref, method) = start("lost-0002").await;
+    for _ in 0..2 {
+        let r = shop.form(&method, "method=qris").await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+        assert!(r.headers.contains_key("retry-after") && r.headers.contains_key("refresh"), "{:?}", r.headers);
+    }
+    assert_eq!(shop.providers.txns().iter().filter(|t| t.reference == lost_ref).count(), 1);
+    // The payer pays; the notification cannot match a payment yet.
+    let paid = shop.providers.pay(&lost_ref);
+    shop.hook(&xendit, &paid).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&lost).await["status"], "pending");
+    // Reconciliation finds it by reference (the writes still fail: only
+    // reconciliation can store it), and the notification sent again
+    // changes nothing.
+    reconcile(&lost).await;
+    let payment = shop.payment(&lost).await;
+    assert_eq!(payment["status"], "paid", "{payment}");
+    assert_eq!(shop.providers.count("GET /v3/payment_requests?reference_id="), 1);
+    shop.hook(&xendit, &paid).await.assert(StatusCode::OK, "");
+
+    // Stripe (intent search, then its session) and Midtrans (the order id).
+    for (key, form) in [("lost-0003", "method=card"), ("lost-0004", "method=ewallet&channel=gopay")] {
+        let (id, reference, method) = start(key).await;
+        assert_eq!(shop.form(&method, form).await.status, StatusCode::SERVICE_UNAVAILABLE);
+        shop.providers.pay(&reference);
+        reconcile(&id).await;
+        let payment = shop.payment(&id).await;
+        assert_eq!(payment["status"], "paid", "{key}: {payment}");
+    }
+    failing.store(0, Relaxed);
+
+    // Chosen, but nothing was opened at the provider, and no writer is left
+    // (15 min): the choice is given back; past its time it expires.
+    let (none, _, _) = start("lost-0005").await;
+    let (gone, _, _) = start("lost-0006").await;
+    shop.exec(&format!(
+        "UPDATE billing.payments SET method = 'qris', provider = 'xendit', connection_id = '{xendit}', \
+                updated_at = now() - interval '20 minutes' WHERE id IN ('{none}', '{gone}')"
+    ))
+    .await;
+    shop.exec(&format!("UPDATE billing.payments SET expires_at = now() - interval '1 minute' WHERE id = '{gone}'"))
+        .await;
+    oxarium_backend::billing::jobs::reconcile_workspace(&app.state, ws).await.unwrap();
+    let payment = shop.payment(&none).await;
+    assert_eq!((payment["status"].as_str(), &payment["method"]), (Some("pending"), &Value::Null), "{payment}");
+    assert_eq!(shop.payment(&gone).await["status"], "expired");
+
+    // One receipt and one event per paid payment.
+    assert_eq!(shop.count("SELECT count(*) FROM billing.receipts").await, 4);
+    assert_eq!(shop.stack.events("payment.paid").await, 4);
     shop.close().await;
 }
 
