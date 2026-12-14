@@ -191,6 +191,28 @@ fn verify(public_key: &[u8], timestamp: &str, body: &[u8], signature: &str) -> b
     UnparsedPublicKey::new(&ED25519, public_key).verify(&message, &sig).is_ok()
 }
 
+/// An idle queue lets the worker sleep: nothing queued is `None`, not "due
+/// now", and a retry of a disabled endpoint does not count.
+#[tokio::test]
+async fn an_idle_queue_is_not_due() {
+    let web = FakeWeb::start().await;
+    web.on(|_| Answer::empty(500));
+    let app = spawn(&web).await;
+    let next = || oxarium_backend::repo::webhooks::next_due_in(&app.db);
+    assert_eq!(next().await.unwrap(), None, "no deliveries at all");
+    let (owner, _, prod, _) = setup(&app).await;
+    let hook = app.post(&hooks(prod), &owner.auth, json!({ "url": web.url("/h") })).await.id_at("/id");
+    enqueue(&app, "user.created", prod, json!({})).await.unwrap();
+    drain(&app).await;
+    let wait = next().await.unwrap().expect("the failed attempt is retried");
+    assert!(wait > 0.0, "the retry is in the future: {wait}");
+    due_now(&app).await;
+    assert!(next().await.unwrap().is_some_and(|s| s <= 0.0), "overdue");
+    let r = app.patch(&format!("/v1/webhooks/{hook}"), &owner.auth, json!({ "enabled": false })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(next().await.unwrap(), None, "the claim never takes a disabled endpoint's retry");
+}
+
 #[tokio::test]
 async fn events_are_signed_retried_disabled_and_redelivered() {
     let web = FakeWeb::start().await;

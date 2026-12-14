@@ -360,11 +360,17 @@ pub async fn attempt_row(db: impl PgExecutor<'_>, delivery_id: Uuid) -> Result<O
     .await
 }
 
-/// Seconds until the next delivery is due (`None`: nothing queued).
+/// Seconds until the next delivery [`claim_due`] would take is due (`None`:
+/// nothing queued). Negative when one is overdue. Only enabled endpoints
+/// count, as in the claim: a retry it would never take must not keep the
+/// worker awake.
 pub async fn next_due_in(db: impl PgExecutor<'_>) -> Result<Option<f64>, sqlx::Error> {
+    // Not `greatest(0, …)`: greatest ignores NULL, so an empty queue would
+    // read as due now and the worker would poll every 50 ms forever.
     sqlx::query_scalar(
-        "SELECT greatest(0, extract(epoch FROM min(next_attempt_at) - now()))::float8 \
-         FROM webhook_deliveries WHERE status = 'retrying'",
+        "SELECT extract(epoch FROM min(d.next_attempt_at) - now())::float8 \
+         FROM webhook_deliveries d JOIN webhook_endpoints w ON w.id = d.endpoint_id \
+         WHERE d.status = 'retrying' AND w.enabled",
     )
     .fetch_one(db)
     .await
