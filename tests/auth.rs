@@ -15,7 +15,18 @@ async fn setup_runs_once_and_requires_the_token() {
     assert_eq!(meta.body["setup_required"], true);
     assert_eq!(
         meta.body["features"],
-        json!(["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet"])
+        json!([
+            "projects",
+            "environments",
+            "variables",
+            "members",
+            "tokens",
+            "approvals",
+            "audit",
+            "mfa",
+            "fleet",
+            "alerts"
+        ])
     );
 
     let body = |token: &str| json!({ "setup_token": token, "email": "a@example.com", "name": "A", "password": PASSWORD, "workspace_name": "W" });

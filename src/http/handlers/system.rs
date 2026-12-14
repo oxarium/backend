@@ -9,7 +9,7 @@ use crate::models::Meta;
 use crate::state::AppState;
 
 pub const FEATURES: &[&str] =
-    &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet"];
+    &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet", "alerts"];
 
 /// `FEATURES`, plus `databases` with managed databases configured
 /// (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`) and `compute` with
