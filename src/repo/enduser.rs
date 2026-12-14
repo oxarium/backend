@@ -575,7 +575,8 @@ pub async fn workspace_database(
     migration: &str,
 ) -> Result<Option<(String, String, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.ref, d.status, EXISTS (SELECT 1 FROM database_system_migrations m \
+        "SELECT d.ref, CASE WHEN d.revoke_sessions THEN 'revoking' ELSE d.status END, \
+                EXISTS (SELECT 1 FROM database_system_migrations m \
                                           WHERE m.database_id = d.id AND m.name = $2) \
            FROM databases d WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting'",
     )
@@ -594,7 +595,7 @@ pub async fn sign_in_readiness(
     migration: &str,
 ) -> Result<Option<(String, Option<String>, bool, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.status, d.status_message, \
+        "SELECT CASE WHEN d.revoke_sessions THEN 'revoking' ELSE d.status END, d.status_message, \
                 EXISTS (SELECT 1 FROM database_system_migrations m WHERE m.database_id = d.id AND m.name = $2), \
                 COALESCE((SELECT o.state = 'failed' FROM operations o \
                            WHERE o.database_id = d.id AND o.kind = 'postgres.system_migration' \
@@ -605,6 +606,22 @@ pub async fn sign_in_readiness(
     .bind(migration)
     .fetch_optional(db)
     .await
+}
+
+/// Restored Workspace DBs whose sign-in sessions are still to be deleted:
+/// (workspace, database id, ref).
+pub async fn restored_with_sessions(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.workspace_id, d.id, d.ref FROM databases d \
+          WHERE d.revoke_sessions AND d.kind = 'workspace' AND d.status = 'ready' LIMIT 100",
+    )
+    .fetch_all(db)
+    .await
+}
+
+pub async fn sessions_revoked(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET revoke_sessions = false WHERE id = $1").bind(database_id).execute(db).await?;
+    Ok(())
 }
 
 /// Project roles of the workspace's Workspace DB: (role, project id).

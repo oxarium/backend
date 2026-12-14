@@ -564,6 +564,13 @@ async fn restore_step(
         Some(t) if running(t) => {
             // Switch routes to the restored instance, then drop the old one.
             repo::databases::set_instances(&mut *conn, row.id, Some(t.id), None).await?;
+            if row.kind == crate::domain::DatabaseKind::Workspace {
+                // Its sign-in sessions came back with it (auth.md "Restore").
+                sqlx::query("UPDATE databases SET revoke_sessions = true WHERE id = $1")
+                    .bind(row.id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
             if let Some(old) = serving {
                 remove(conn, old, nodes).await?;
             }
