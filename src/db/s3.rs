@@ -123,6 +123,21 @@ impl S3Client {
         if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
     }
 
+    /// Like [`Self::put`], with the headers a public bucket serves it with
+    /// (the status page).
+    pub async fn put_typed(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        content_type: &'static str,
+        cache_control: &'static str,
+    ) -> Result<(), S3Error> {
+        let url = self.bucket.put_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
+        let payload = Payload::Typed { bytes, content_type, cache_control };
+        let (status, _, _) = self.send_raw(hyper::Method::PUT, &url, payload).await?;
+        if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
+    }
+
     /// Deletes the given objects (missing ones count as deleted).
     pub async fn delete_keys(&self, keys: &[String]) -> Result<(), S3Error> {
         for batch in keys.chunks(DELETE_BATCH) {
@@ -254,6 +269,12 @@ impl S3Client {
                 Bytes::from(text)
             }
             Payload::Raw(bytes) => bytes,
+            Payload::Typed { bytes, content_type, cache_control } => {
+                request = request
+                    .header(hyper::header::CONTENT_TYPE, content_type)
+                    .header(hyper::header::CACHE_CONTROL, cache_control);
+                bytes
+            }
             Payload::None => Bytes::new(),
         };
         let request = request.body(Full::new(payload)).map_err(err)?;
@@ -276,6 +297,12 @@ enum Payload {
     /// An XML body with its MD5.
     Xml(String, String),
     Raw(Bytes),
+    /// A body with its content type and cache control.
+    Typed {
+        bytes: Bytes,
+        content_type: &'static str,
+        cache_control: &'static str,
+    },
 }
 
 type Answer = (hyper::StatusCode, hyper::HeaderMap, Bytes);
