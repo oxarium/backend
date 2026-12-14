@@ -495,7 +495,13 @@ pub async fn recover_unstored(
     };
     let credentials = connections::credentials(state, connection)?;
     let ctx = Ctx { state, mode: payment.mode, credentials: &credentials };
-    let found = match adapter.find(&ctx, &payment.reference).await {
+    let wanted = provider::Wanted {
+        reference: &payment.reference,
+        amount: payment.amount,
+        currency: &payment.currency,
+        not_before: payment.created_at,
+    };
+    let found = match adapter.find(&ctx, &wanted).await {
         Ok(found) => found,
         Err(err) => return Err(provider_failure(state, connection, err).await),
     };
@@ -674,6 +680,25 @@ pub async fn refund(
     Ok(done)
 }
 
+/// Why the provider's record of a paid transaction is not `payment`, if
+/// it is not.
+fn mismatch(payment: &PaymentRow, remote: &RemoteState) -> Option<String> {
+    match remote.amount {
+        None => return Some(format!("the provider reports no amount paid, the payment is {}", payment.amount)),
+        Some(amount) if amount != payment.amount => {
+            return Some(format!("the provider reports {amount} paid, the payment is {}", payment.amount));
+        }
+        Some(_) => {}
+    }
+    if let Some(currency) = remote.currency.as_deref().filter(|c| !c.eq_ignore_ascii_case(&payment.currency)) {
+        return Some(format!("the provider reports currency {currency}, the payment is {}", payment.currency));
+    }
+    if let Some(reference) = remote.reference.as_deref().filter(|r| *r != payment.reference) {
+        return Some(format!("the provider's transaction is for {reference}, the payment is {}", payment.reference));
+    }
+    None
+}
+
 /// Applies what the provider says about `payment` (the only way a provider
 /// payment changes status).
 async fn apply(
@@ -692,14 +717,12 @@ async fn apply(
         RemoteStatus::Paid => {
             let mut current = payment.clone();
             if !was_paid {
-                // The provider's amount must be ours: a transaction for
-                // another amount under our reference is not this payment.
-                if remote.amount.is_some_and(|amount| amount != payment.amount) {
-                    let line = format!(
-                        "the provider reports {} paid, the payment is {}: not marked paid",
-                        remote.amount.unwrap_or(0),
-                        payment.amount
-                    );
+                // Paid only on the provider's own record of this payment:
+                // our exact amount, and our currency and reference where
+                // the record has them (billing.md). A missing amount is a
+                // mismatch, not a pass.
+                if let Some(mismatch) = mismatch(payment, remote) {
+                    let line = format!("{mismatch}: not marked paid");
                     tracing::error!(payment = %payment.id, "{line}");
                     let mut conn = connect(state, workspace_id).await?;
                     payments::note(&mut conn, payment.id, source, payment.status.as_str(), &line).await?;

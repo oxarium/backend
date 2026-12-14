@@ -9,7 +9,8 @@ use time::format_description::well_known::Rfc3339;
 
 use super::{
     BoxFuture, Credentials, Ctx, Instructions, NewTransaction, Notification, NotificationError, Provider,
-    ProviderError, RemoteState, RemoteStatus, Target, Transaction, base, basic, brief, call, ct_eq, whole_amount,
+    ProviderError, RemoteState, RemoteStatus, Target, Transaction, Wanted, base, basic, brief, call, ct_eq,
+    whole_amount,
 };
 use crate::billing::model::{Method, ProviderKind};
 use crate::outbound::Request;
@@ -180,8 +181,15 @@ impl Provider for Xendit {
             let status = status(&reply.json)
                 .ok_or_else(|| ProviderError::Unavailable("Xendit answered with an unknown status".to_owned()))?;
             let payment_ref = reply.json["latest_payment_id"].as_str().filter(|id| is_id(id)).map(str::to_owned);
-            let mut state =
-                RemoteState { status, amount: whole_amount(&reply.json["request_amount"]), refunded: 0, payment_ref };
+            let text = |name: &str| reply.json[name].as_str().map(str::to_owned);
+            let mut state = RemoteState {
+                status,
+                amount: whole_amount(&reply.json["request_amount"]),
+                refunded: 0,
+                payment_ref,
+                currency: text("currency"),
+                reference: text("reference_id"),
+            };
             // The payment has no refund fields: its refunds are a list.
             if let (RemoteStatus::Paid, Some(payment_id)) = (status, state.payment_ref.as_deref()) {
                 let url = self::url(ctx, &format!("/v3/refunds?payment_id={payment_id}"));
@@ -196,14 +204,16 @@ impl Provider for Xendit {
     }
 
     /// `GET /v3/payment_requests?reference_id=`: a list, bare or under
-    /// `data`; a paid request first (the idempotency key makes one per
-    /// reference, but never trust that).
+    /// `data`; of the requests that are ours (`Wanted::matches`), a paid
+    /// one first (the idempotency key makes one per reference, but never
+    /// trust that).
     fn find<'a>(
         &'a self,
         ctx: &'a Ctx<'a>,
-        reference: &'a str,
+        wanted: &'a Wanted<'a>,
     ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
         Box::pin(async move {
+            let reference = wanted.reference;
             if !is_id(reference) {
                 return Ok(None);
             }
@@ -215,7 +225,14 @@ impl Provider for Xendit {
             let list = reply.json.as_array().or_else(|| reply.json["data"].as_array()).ok_or_else(|| {
                 ProviderError::Unavailable("Xendit answered without a list of payment requests".to_owned())
             })?;
-            let ours = |r: &&Value| r["reference_id"] == reference;
+            let ours = |r: &&Value| {
+                r["reference_id"] == reference
+                    && wanted.matches(
+                        whole_amount(&r["request_amount"]),
+                        r["currency"].as_str(),
+                        r["created"].as_str().and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()),
+                    )
+            };
             let id = |r: &Value| r["payment_request_id"].as_str().filter(|id| is_id(id)).map(str::to_owned);
             let paid = list.iter().filter(ours).find(|r| status(r) == Some(RemoteStatus::Paid));
             Ok(paid.and_then(id).or_else(|| list.iter().filter(ours).find_map(id)))

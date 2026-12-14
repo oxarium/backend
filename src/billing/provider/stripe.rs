@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 
 use super::{
     BoxFuture, Credentials, Ctx, Instructions, NewTransaction, Notification, NotificationError, Provider,
-    ProviderError, RemoteState, RemoteStatus, Target, Transaction, base, brief, call, ct_eq,
+    ProviderError, RemoteState, RemoteStatus, Target, Transaction, Wanted, base, brief, call, ct_eq,
 };
 use crate::billing::model::{Method, ProviderKind};
 use crate::outbound::Request;
@@ -108,6 +108,8 @@ fn remote_state(json: &Value) -> Option<RemoteState> {
         amount: json["amount_total"].as_i64().map(|a| a / per),
         refunded: intent["latest_charge"]["amount_refunded"].as_i64().unwrap_or(0) / per,
         payment_ref,
+        currency: json["currency"].as_str().map(str::to_owned),
+        reference: json["client_reference_id"].as_str().map(str::to_owned),
     })
 }
 
@@ -203,13 +205,15 @@ impl Provider for Stripe {
     /// Sessions cannot be listed by `client_reference_id`: the payment
     /// intent is searched by `metadata['reference']` (searchable within a
     /// minute), then its session listed. An intent exists once the payer
-    /// paid, so `None` means nothing was paid.
+    /// paid, so `None` means nothing was paid. Only intents that are ours
+    /// (`Wanted::matches`: amount, currency, `created`) count.
     fn find<'a>(
         &'a self,
         ctx: &'a Ctx<'a>,
-        reference: &'a str,
+        wanted: &'a Wanted<'a>,
     ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
         Box::pin(async move {
+            let reference = wanted.reference;
             if !reference.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 return Ok(None);
             }
@@ -229,6 +233,15 @@ impl Provider for Stripe {
                 .unwrap_or_default()
                 .iter()
                 .filter(|i| i["metadata"]["reference"] == reference)
+                .filter(|i| {
+                    let currency = i["currency"].as_str();
+                    let per = factor(currency.unwrap_or(""));
+                    wanted.matches(
+                        i["amount"].as_i64().map(|a| a / per),
+                        currency,
+                        i["created"].as_i64().and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok()),
+                    )
+                })
                 .filter_map(|i| i["id"].as_str().filter(|id| is_id(id)))
                 .collect();
             for intent in intents {

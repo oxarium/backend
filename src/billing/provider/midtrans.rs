@@ -9,7 +9,8 @@ use time::{OffsetDateTime, UtcOffset};
 
 use super::{
     BoxFuture, Credentials, Ctx, Instructions, NewTransaction, Notification, NotificationError, Provider,
-    ProviderError, RemoteState, RemoteStatus, Target, Transaction, base, basic, brief, call, ct_eq, whole_amount,
+    ProviderError, RemoteState, RemoteStatus, Target, Transaction, Wanted, base, basic, brief, call, ct_eq,
+    whole_amount,
 };
 use crate::billing::model::{Method, ProviderKind};
 use crate::outbound::Request;
@@ -32,6 +33,13 @@ fn message(json: &Value, status: u16) -> String {
 /// Midtrans answers 200/201 over HTTP and puts the real status in the body.
 fn status_code(json: &Value, http: u16) -> u16 {
     json["status_code"].as_str().and_then(|s| s.parse().ok()).unwrap_or(http)
+}
+
+/// `transaction_time`: `YYYY-MM-DD HH:MM:SS`, Jakarta time (UTC+7).
+fn transaction_time(text: &str) -> Option<OffsetDateTime> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day] [hour]:[minute]:[second]").ok()?;
+    let at = time::PrimitiveDateTime::parse(text, &format).ok()?;
+    Some(at.assume_offset(UtcOffset::from_hms(7, 0, 0).ok()?))
 }
 
 /// `YYYY-MM-DD HH:MM:SS +0700`.
@@ -125,7 +133,15 @@ fn remote_state(json: &Value) -> Option<RemoteState> {
         Some("refund") => whole_amount(&json["refund_amount"]).or(amount).unwrap_or(0),
         _ => whole_amount(&json["refund_amount"]).unwrap_or(0),
     };
-    Some(RemoteState { status, amount, refunded, payment_ref: None })
+    let text = |name: &str| json[name].as_str().map(str::to_owned);
+    Some(RemoteState {
+        status,
+        amount,
+        refunded,
+        payment_ref: None,
+        currency: text("currency"),
+        reference: text("order_id"),
+    })
 }
 
 impl Provider for Midtrans {
@@ -193,7 +209,14 @@ impl Provider for Midtrans {
             match status_code(&reply.json, reply.status) {
                 401 | 403 => Err(ProviderError::Auth(message(&reply.json, reply.status))),
                 // Never charged (our request did not arrive): still ours to expire.
-                404 => Ok(RemoteState { status: RemoteStatus::Pending, amount: None, refunded: 0, payment_ref: None }),
+                404 => Ok(RemoteState {
+                    status: RemoteStatus::Pending,
+                    amount: None,
+                    refunded: 0,
+                    payment_ref: None,
+                    currency: None,
+                    reference: None,
+                }),
                 _ => remote_state(&reply.json)
                     .ok_or_else(|| ProviderError::Unavailable("Midtrans answered with an unknown status".to_owned())),
             }
@@ -201,13 +224,15 @@ impl Provider for Midtrans {
     }
 
     /// The order id is our reference: the transaction exists unless the
-    /// status answers 404.
+    /// status answers 404, and is ours only if `Wanted::matches` (another
+    /// workspace on the same merchant account may own the order id).
     fn find<'a>(
         &'a self,
         ctx: &'a Ctx<'a>,
-        reference: &'a str,
+        wanted: &'a Wanted<'a>,
     ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
         Box::pin(async move {
+            let reference = wanted.reference;
             let url = url(ctx, &format!("/v2/{reference}/status"));
             let reply =
                 call(ctx.state, Request::get(&url).header("authorization", basic(ctx.credentials.get("server_key"))))
@@ -215,7 +240,13 @@ impl Provider for Midtrans {
             match status_code(&reply.json, reply.status) {
                 401 | 403 => Err(ProviderError::Auth(message(&reply.json, reply.status))),
                 404 => Ok(None),
-                200..=299 => Ok(Some(reference.to_owned())),
+                200..=299 => {
+                    let json = &reply.json;
+                    let created = json["transaction_time"].as_str().and_then(transaction_time);
+                    let ours = json["order_id"] == reference
+                        && wanted.matches(whole_amount(&json["gross_amount"]), json["currency"].as_str(), created);
+                    Ok(ours.then(|| reference.to_owned()))
+                }
                 _ => Err(ProviderError::Unavailable(message(&reply.json, reply.status))),
             }
         })

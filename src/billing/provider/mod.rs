@@ -158,6 +158,34 @@ pub struct RemoteState {
     pub refunded: i64,
     /// The id refund notifications carry, when it is not `provider_ref`.
     pub payment_ref: Option<String>,
+    /// The transaction's currency, when the provider's record has one.
+    pub currency: Option<String>,
+    /// Our reference as the provider's record carries it, when it does.
+    pub reference: Option<String>,
+}
+
+/// What `find` looks for: our transaction, not merely one with our
+/// reference. References are unique only within one Workspace DB, and a
+/// merchant account can serve several workspaces (billing.md
+/// "Reconciliation").
+#[derive(Clone, Copy, Debug)]
+pub struct Wanted<'a> {
+    pub reference: &'a str,
+    pub amount: i64,
+    pub currency: &'a str,
+    /// When the payment was created: the provider's transaction is newer.
+    pub not_before: OffsetDateTime,
+}
+
+impl Wanted<'_> {
+    /// A candidate is ours only with our amount and currency, created no
+    /// earlier than the payment (a minute of clock skew allowed). A
+    /// candidate missing any of these is not ours.
+    pub fn matches(&self, amount: Option<i64>, currency: Option<&str>, created: Option<OffsetDateTime>) -> bool {
+        amount == Some(self.amount)
+            && currency.is_some_and(|c| c.eq_ignore_ascii_case(self.currency))
+            && created.is_some_and(|at| at >= self.not_before - time::Duration::minutes(1))
+    }
 }
 
 /// A verified notification: which transaction to look up.
@@ -211,11 +239,15 @@ pub trait Provider: Send + Sync {
         provider_ref: &'a str,
     ) -> BoxFuture<'a, Result<RemoteState, ProviderError>>;
 
-    /// The `provider_ref` of the transaction `create` opened for our
-    /// `reference`, found at the provider when it was not stored (billing.md
-    /// "Reconciliation"). `Ok(None)`: the provider has no such transaction.
-    fn find<'a>(&'a self, ctx: &'a Ctx<'a>, reference: &'a str)
-    -> BoxFuture<'a, Result<Option<String>, ProviderError>>;
+    /// The `provider_ref` of the transaction `create` opened for
+    /// `wanted`, found at the provider when it was not stored (billing.md
+    /// "Reconciliation"). Only candidates `wanted.matches`. `Ok(None)`: the
+    /// provider has no such transaction.
+    fn find<'a>(
+        &'a self,
+        ctx: &'a Ctx<'a>,
+        wanted: &'a Wanted<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>>;
 
     /// Checks a notification's signature or token (constant time) and
     /// reads which transaction it is about. No network, no state.
