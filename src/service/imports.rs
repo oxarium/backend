@@ -1,4 +1,4 @@
-//! Imports from Supabase and Vercel (migration.md): the API side. Starting an
+//! Imports from Biome, Supabase and Vercel (migration.md): the API side. Starting an
 //! import validates the sources, reads Vercel while the token is in the
 //! request (it is never stored), creates the preview environment, its
 //! database and the `web` service, and queues the job ([`crate::imports`]).
@@ -46,10 +46,20 @@ pub struct VercelRequest {
     pub team_id: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BiomeRequest {
+    pub database_url: Option<String>,
+    pub ca_certificate: Option<String>,
+    pub app: Option<String>,
+    pub ledger: Option<String>,
+}
+
 /// Deliberately no `Debug`: it holds the secrets.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportRequest {
+    pub biome: Option<BiomeRequest>,
     pub supabase: Option<SupabaseRequest>,
     pub vercel: Option<VercelRequest>,
     pub request_cutover: Option<bool>,
@@ -130,16 +140,53 @@ fn preview_name() -> AppResult<String> {
 }
 
 struct Parsed {
+    /// The one sealed source: Supabase or Biome, and which.
     supabase: Option<(Source, Sealed)>,
+    biome: bool,
     vercel: Option<Target>,
     request_cutover: bool,
 }
 
 fn parse(req: ImportRequest) -> AppResult<Parsed> {
     let mut v = Validator::new();
-    if req.supabase.is_none() && req.vercel.is_none() {
+    if req.supabase.is_none() && req.vercel.is_none() && req.biome.is_none() {
         v.error("supabase", "required");
     }
+    if req.supabase.is_some() && req.biome.is_some() {
+        v.error("biome", "conflicts");
+    }
+    let biome = req.biome.and_then(|b| {
+        let app = match b.app {
+            Some(a) if crate::imports::biome::valid_app(&a) => Some(a),
+            Some(_) => {
+                v.error("biome.app", "invalid_format");
+                None
+            }
+            None => {
+                v.error("biome.app", "required");
+                None
+            }
+        };
+        let ledger = b.ledger.unwrap_or_else(|| "saldo".to_owned());
+        if !crate::service::ledgers::is_ledger_name(&ledger) {
+            v.error("biome.ledger", "invalid_format");
+        }
+        let Some(url) = b.database_url else {
+            v.error("biome.database_url", "required");
+            return None;
+        };
+        let ca = b.ca_certificate.filter(|c| !c.trim().is_empty());
+        match Source::parse(&url, ca.as_deref()) {
+            Ok(source) => Some((
+                source,
+                Sealed { database_url: url, ca_certificate: ca, biome_app: Some(app?), biome_ledger: Some(ledger) },
+            )),
+            Err((field, code)) => {
+                v.error(&format!("biome.{field}"), code);
+                None
+            }
+        }
+    });
     let supabase = req.supabase.and_then(|s| {
         let Some(url) = s.database_url else {
             v.error("supabase.database_url", "required");
@@ -147,7 +194,7 @@ fn parse(req: ImportRequest) -> AppResult<Parsed> {
         };
         let ca = s.ca_certificate.filter(|c| !c.trim().is_empty());
         match Source::parse(&url, ca.as_deref()) {
-            Ok(source) => Some((source, Sealed { database_url: url, ca_certificate: ca })),
+            Ok(source) => Some((source, Sealed { database_url: url, ca_certificate: ca, biome_app: None, biome_ledger: None })),
             Err((field, code)) => {
                 v.error(&format!("supabase.{field}"), code);
                 None
@@ -183,17 +230,19 @@ fn parse(req: ImportRequest) -> AppResult<Parsed> {
         Some(Target { token: token?, project: project?, team_id: r.team_id })
     });
     v.finish()?;
-    Ok(Parsed { supabase, vercel, request_cutover: req.request_cutover.unwrap_or(false) })
+    let is_biome = biome.is_some();
+    Ok(Parsed { supabase: supabase.or(biome), biome: is_biome, vercel, request_cutover: req.request_cutover.unwrap_or(false) })
 }
 
 /// The host must resolve to public addresses; `sslmode=disable` only for
 /// hosts the operator exempts.
-async fn check_source(state: &AppState, source: &Source) -> AppResult<()> {
+async fn check_source(state: &AppState, source: &Source, biome: bool) -> AppResult<()> {
+    let field = if biome { "biome.database_url" } else { "supabase.database_url" };
     match outbound::check_host(state, &source.host, source.port).await {
-        Ok(exempt) if source.plain && !exempt => Err(AppError::field("supabase.database_url", "tls_required")),
+        Ok(exempt) if source.plain && !exempt => Err(AppError::field(field, "tls_required")),
         Ok(_) => Ok(()),
-        Err(FetchError::Blocked) => Err(AppError::field("supabase.database_url", "blocked_address")),
-        Err(_) => Err(AppError::field("supabase.database_url", "unresolvable")),
+        Err(FetchError::Blocked) => Err(AppError::field(field, "blocked_address")),
+        Err(_) => Err(AppError::field(field, "unresolvable")),
     }
 }
 
@@ -204,7 +253,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
     access.require_in_project(Action::EnvironmentWrite, project.id)?;
     let parsed = parse(req)?;
     if let Some((source, _)) = &parsed.supabase {
-        check_source(state, source).await?;
+        check_source(state, source, parsed.biome).await?;
     }
     if repo::imports::list(&state.db, project.id, None, 1).await?.first().is_some_and(|r| !r.ended()) {
         return Err(in_progress());
@@ -219,7 +268,7 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
     let id = Uuid::now_v7();
     let mut sources = Vec::new();
     if parsed.supabase.is_some() {
-        sources.push("supabase".to_owned());
+        sources.push(if parsed.biome { "biome" } else { "supabase" }.to_owned());
     }
     if fetched.is_some() {
         sources.push("vercel".to_owned());
@@ -639,6 +688,12 @@ fn cutover_detail(report: &Report) -> String {
     if let Some(auth) = &report.auth {
         parts.push(format!("import {} users", auth.importable));
     }
+    if let Some(b) = &report.biome {
+        parts.push(format!(
+            "import {} Biome accounts, {} balances (Rp{}), {} plans, {} payments into the history",
+            b.users.importable, b.wallet.accounts, b.wallet.total, b.plans, b.payments
+        ));
+    }
     if let Some(v) = &report.vercel {
         let vars = v.variables.iter().filter(|x| x.status.iter().any(|s| s == "staged")).count();
         let domains = v.domains.iter().filter(|d| d.status == "staged").count();
@@ -667,7 +722,9 @@ async fn request_cutover(conn: &mut PgConnection, state: &AppState, audit: &Audi
         return Err(not_ready());
     }
     let report: Report = serde_json::from_value(row.report.clone()).unwrap_or_default();
-    if report.auth.as_ref().is_some_and(|a| a.importable > 0) && !auth_enabled(&mut *conn, row.workspace_id).await? {
+    let users = report.auth.as_ref().is_some_and(|a| a.importable > 0)
+        || report.biome.as_ref().is_some_and(|b| b.users.importable > 0);
+    if users && !auth_enabled(&mut *conn, row.workspace_id).await? {
         return Err(AppError::conflict(
             ErrorCode::AuthDisabled,
             "Turn on end-user sign-in for the workspace before the users can be imported.",

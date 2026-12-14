@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::biome;
 use super::catalog::{self, Catalog};
-use super::report::{Check, DatabaseReport, DomainReport, Report, Verification};
+use super::report::{Check, CutoverReport, DatabaseReport, DomainReport, Report, Verification};
 use super::restore::{self, Restorer};
 use super::source::{self, Sealed, Source, SourceConn};
 use super::users::{self, Reader};
@@ -122,6 +123,19 @@ async fn save(state: &AppState, row: &ImportRow, lease: &Lease, report: &Report)
     Ok(())
 }
 
+/// The sealed source as it was given (Biome's options are in it).
+fn open_sealed(state: &AppState, row: &ImportRow) -> Result<(Source, Sealed), JobError> {
+    let (Some(key_id), Some(blob)) = (row.source_key_id.as_deref(), row.source_sealed.as_deref()) else {
+        return Err(JobError::internal("import without its sealed source"));
+    };
+    let plain = state.keyring.open(key_id, blob, Aad::ImportSource { import_id: row.id })?;
+    let sealed: Sealed = serde_json::from_slice(&plain).map_err(JobError::internal)?;
+    drop(plain);
+    let source = Source::parse(&sealed.database_url, sealed.ca_certificate.as_deref())
+        .map_err(|_| JobError::internal("the sealed source no longer parses"))?;
+    Ok((source, sealed))
+}
+
 /// The sealed Supabase connection.
 fn open_source(state: &AppState, row: &ImportRow) -> Result<Source, JobError> {
     let (Some(key_id), Some(blob)) = (row.source_key_id.as_deref(), row.source_sealed.as_deref()) else {
@@ -182,6 +196,9 @@ async fn import(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(), 
             catalog::finish(&mut src).await;
             src.close().await;
         }
+    }
+    if row.has("biome") && !report.biome.as_ref().is_some_and(|b| b.history_written) {
+        import_biome(state, row, lease, &mut report).await?;
     }
     repo::imports::set_state(&state.db, row.id, "verifying").await?;
     report.verification = Some(verify(&report));
@@ -373,6 +390,38 @@ pub fn verify(report: &Report) -> Verification {
             check("users", "warning", format!("{detail}; {skipped} skipped, see the report"))
         });
     }
+    if let Some(b) = &report.biome {
+        let skipped: u64 = b.users.skipped.values().sum();
+        let detail = format!("{} accounts, {} suspended", b.users.importable, b.users.suspended);
+        checks.push(if skipped == 0 {
+            check("users", "passed", detail)
+        } else {
+            check("users", "warning", format!("{detail}; {skipped} skipped, see the report"))
+        });
+        let detail = format!("{} balances, Rp{} in total, {} below zero", b.wallet.accounts, b.wallet.total, b.wallet.negative);
+        checks.push(if !b.ledger_enabled {
+            check("balances", "failed", "balances are off on this instance (LEDGER=off)".to_owned())
+        } else if b.wallet.left_out_entries > 0 {
+            check(
+                "balances",
+                "warning",
+                format!("{detail}; Rp{} of accounts not imported stays behind", b.wallet.left_out_total),
+            )
+        } else {
+            check("balances", "passed", detail)
+        });
+        checks.push(check(
+            "history",
+            if b.history_written { "passed" } else { "warning" },
+            format!("{} payments, {} plan grants, {} running plans", b.payments, b.plan_grants, b.plans),
+        ));
+        let by_hand = b.not_carried.iter().filter(|n| n.value.is_some()).count();
+        checks.push(check(
+            "app",
+            if by_hand == 0 { "passed" } else { "warning" },
+            format!("{} redirect URIs; {by_hand} settings to set up by hand", b.app.redirect_uris.len()),
+        ));
+    }
     if let Some(v) = &report.vercel {
         let imported = v.variables.iter().filter(|x| x.status.iter().any(|s| s == "preview" || s == "staged")).count();
         let not = v.variables.len() - imported;
@@ -446,6 +495,9 @@ async fn cutover(state: &AppState, row: &ImportRow, lease: &Lease) -> Result<(),
         }
         catalog::finish(&mut src).await;
         src.close().await;
+    }
+    if row.has("biome") && cut.history.is_none() {
+        cutover_biome(state, row, lease, &prod, &mut report, &mut cut).await?;
     }
     if row.has("vercel") && cut.variables.is_none() {
         cut.variables = Some(write_variables(state, row, &prod).await?);
@@ -640,4 +692,114 @@ async fn add_domains(
     }
     tx.commit().await?;
     Ok(json!({ "added": added }))
+}
+
+// ------------------------------------------------------------------ Biome
+
+/// Counts the Aplikasi's data and writes the history tables into the
+/// preview database (migration.md "MG-01: Biome").
+async fn import_biome(state: &AppState, row: &ImportRow, lease: &Lease, report: &mut Report) -> Result<(), JobError> {
+    let (source, sealed) = open_sealed(state, row)?;
+    let prefix = sealed.biome_app.clone().ok_or_else(|| JobError::internal("Biome import without its app"))?;
+    drop(sealed);
+    let mut src = source::connect(state, &source).await?;
+    src.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|_| JobError::new("source_invalid", "The source refused a read-only snapshot."))?;
+    if report.biome.is_none() {
+        let mut found = biome::survey(&mut src, &prefix).await?;
+        found.ledger_enabled = crate::billing::ensure_ledger(state).is_ok();
+        report.biome = Some(found);
+        save(state, row, lease, report).await?;
+    }
+    let env_id = row
+        .preview_environment_id
+        .ok_or_else(|| JobError::new("database_not_ready", "The preview environment was deleted."))?;
+    let db = repo::databases::for_environment(&state.db, env_id)
+        .await?
+        .ok_or_else(|| JobError::new("database_not_ready", "The preview environment has no database."))?;
+    let db = wait_ready(state, lease, db.id).await?;
+    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
+        .await
+        .map_err(|_| JobError::new("database_not_ready", "The target database could not be reached."))?;
+    // Before the cutover users are matched against the Workspace DB when
+    // there is one; otherwise they keep their Biome ids.
+    let mut ws = crate::enduser::connect(state, row.workspace_id).await.ok();
+    let app = report.biome.as_ref().map(|b| b.app.clone()).unwrap_or_default();
+    let check = || lease.check();
+    biome::write_history(&mut src, &mut dst, ws.as_mut(), &app, &check).await?;
+    dst.close().await;
+    catalog::finish(&mut src).await;
+    src.close().await;
+    if let Some(b) = report.biome.as_mut() {
+        b.history_written = true;
+    }
+    save(state, row, lease, report).await
+}
+
+/// The Biome steps of a cutover, each recorded and skipped on a retry.
+async fn cutover_biome(
+    state: &AppState,
+    row: &ImportRow,
+    lease: &Lease,
+    prod: &repo::environments::EnvironmentRef,
+    report: &mut Report,
+    cut: &mut CutoverReport,
+) -> Result<(), JobError> {
+    let (source, sealed) = open_sealed(state, row)?;
+    let prefix = sealed.biome_app.clone().ok_or_else(|| JobError::internal("Biome import without its app"))?;
+    let ledger = sealed.biome_ledger.clone().unwrap_or_else(|| "saldo".to_owned());
+    drop(sealed);
+    let mut src = source::connect(state, &source).await?;
+    src.simple("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|_| JobError::new("source_invalid", "The source refused a read-only snapshot."))?;
+    // A fresh read of the Aplikasi (its configuration may have changed).
+    let app = biome::survey(&mut src, &prefix).await?.app;
+    let mut ws = crate::enduser::connect(state, row.workspace_id).await.map_err(|_| {
+        JobError::new("auth_disabled", "End-user sign-in is not enabled for the workspace (no Workspace DB).")
+    })?;
+    let check = || lease.check();
+    if cut.biome_users.is_none() {
+        cut.biome_users = Some(biome::write_users(state, row.workspace_id, &mut src, &mut ws, &check).await?);
+        report.cutover = Some(cut.clone());
+        save(state, row, lease, report).await?;
+    }
+    if cut.consents.is_none() {
+        let consents = biome::write_consents(&mut src, &mut ws, &prefix, row.project_id, &check).await?;
+        let settings = biome::apply_app(state, row.project_id, &app).await?;
+        cut.consents = Some(json!({ "written": consents, "app": settings }));
+        report.cutover = Some(cut.clone());
+        save(state, row, lease, report).await?;
+    }
+    if cut.ledger.is_none() {
+        let created = biome::ensure_ledger(state, row.workspace_id, &mut ws, &ledger, biome::ACTOR).await?;
+        let mut done = biome::write_ledger(&mut src, &mut ws, &ledger, biome::ACTOR, &check).await?;
+        done["created"] = json!(created);
+        state.billing.forget_ledger(row.workspace_id, &ledger);
+        cut.ledger = Some(done);
+        report.cutover = Some(cut.clone());
+        save(state, row, lease, report).await?;
+    }
+    if cut.entitlements.is_none() {
+        let done = match app.plan_group.as_deref() {
+            Some(group) => biome::write_entitlements(&mut src, &mut ws, group, row.project_id, prod.id, &check).await?,
+            None => json!({ "written": 0 }),
+        };
+        cut.entitlements = Some(done);
+        report.cutover = Some(cut.clone());
+        save(state, row, lease, report).await?;
+    }
+    let database_id = ensure_database(state, row, prod).await?;
+    let db = wait_ready(state, lease, database_id).await?;
+    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
+        .await
+        .map_err(|_| JobError::new("database_not_ready", "The production database could not be reached."))?;
+    let history = biome::write_history(&mut src, &mut dst, Some(&mut ws), &app, &check).await?;
+    dst.close().await;
+    catalog::finish(&mut src).await;
+    src.close().await;
+    cut.history = Some(history);
+    report.cutover = Some(cut.clone());
+    save(state, row, lease, report).await
 }
