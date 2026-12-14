@@ -9,8 +9,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::routing::post;
-use common::{OWNER_EMAIL, TestApp};
-use http::{Request, StatusCode};
+use common::{Auth, OWNER_EMAIL, TestApp, build};
+use http::{Method, Request, StatusCode};
 use oxarium_backend::alerts::{self, links};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -294,4 +294,26 @@ async fn alerts_rules_channels_firing_and_resolving() {
     app.get(&channels, v).await.assert(StatusCode::FORBIDDEN, "forbidden");
     app.put(&path, v, json!({ "data": [] })).await.assert(StatusCode::FORBIDDEN, "forbidden");
     app.post_empty(&format!("/v1/alert-channels/{tg_id}/test"), v).await.assert(StatusCode::FORBIDDEN, "forbidden");
+}
+
+/// Telegram posts updates with no `Origin` and no token: the CSRF check must
+/// let them through to the secret check.
+#[tokio::test]
+async fn telegram_updates_pass_the_csrf_check_and_need_the_secret() {
+    let app = TestApp::spawn_with(|env| {
+        for (k, v) in [
+            ("TELEGRAM_BOT_TOKEN", "1:test"),
+            ("TELEGRAM_BOT_USERNAME", "oxa_test_bot"),
+            ("TELEGRAM_WEBHOOK_SECRET", "hook-secret_1"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let update = start_update(7, "Ops", "hello");
+    for (secret, status) in [("hook-secret_1", StatusCode::OK), ("wrong", StatusCode::UNAUTHORIZED)] {
+        let mut req = build(Method::POST, "/webhooks/telegram", &Auth::None, Some(update.clone()));
+        req.headers_mut().insert("x-telegram-bot-api-secret-token", secret.parse().unwrap());
+        app.send(req).await.assert(status, "");
+    }
 }

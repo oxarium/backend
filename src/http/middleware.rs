@@ -140,6 +140,8 @@ pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Re
     let allowed = match req.uri().path() {
         // GitHub's deliveries carry no cookie and are verified by their signature.
         "/webhooks/github" => true,
+        // Telegram's updates neither: checked by `X-Telegram-Bot-Api-Secret-Token`.
+        "/webhooks/telegram" => true,
         // Registry clients (docker, BuildKit) are no browsers: the token
         // service reads HTTP Basic credentials and never the session cookie,
         // and its POST only answers 404.
