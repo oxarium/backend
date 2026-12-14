@@ -374,6 +374,11 @@ pub async fn key_set(state: &AppState, workspace_id: Uuid) -> AppResult<Arc<keys
 /// expired secret keys, cache trimming.
 pub async fn maintenance(state: &AppState) {
     state.enduser.prune();
+    // Before the auth switch: a restore revives sessions whether sign-in is
+    // on or not, and while they are there sign-in waits.
+    if let Err(err) = revoke_restored_sessions(state).await {
+        tracing::warn!(error = %err, "revoking the sessions of a restored Workspace DB failed");
+    }
     if !state.config.auth_enabled() {
         return;
     }
@@ -385,6 +390,52 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = crate::repo::enduser::delete_expired_secret_keys(&state.db).await {
         tracing::warn!(error = %err, "secret key expiry failed");
     }
+}
+
+/// auth.md "Restore": deletes the SSO sessions and refresh tokens a PITR
+/// restore brought back, then lets sign-in serve again. Returns how many
+/// Workspace DBs were done; one that cannot be reached yet waits for the
+/// next pass.
+pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
+    let mut done = 0;
+    for (workspace_id, database_id, db_ref) in crate::repo::enduser::restored_with_sessions(&state.db).await? {
+        let mut conn = match state.wsdb.acquire(state, &db_ref).await {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::debug!(%workspace_id, error = %err, "restored Workspace DB not reachable yet");
+                continue;
+            }
+        };
+        let counts: Vec<serde_json::Value> = conn
+            .query(
+                "SELECT CASE WHEN to_regclass('auth_private.sessions') IS NULL THEN to_jsonb(0) ELSE \
+                   (SELECT to_jsonb(count(*)) FROM auth_private.sessions) END",
+                Vec::new(),
+            )
+            .await?;
+        let with_sign_in = conn
+            .query::<serde_json::Value>(
+                "SELECT to_jsonb(to_regclass('auth_private.refresh_tokens') IS NOT NULL)",
+                Vec::new(),
+            )
+            .await?
+            .first()
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if with_sign_in {
+            conn.begin().await?;
+            conn.execute("DELETE FROM auth_private.refresh_tokens", Vec::new()).await?;
+            conn.execute("DELETE FROM auth_private.sessions", Vec::new()).await?;
+            conn.commit().await?;
+        }
+        drop(conn);
+        crate::repo::enduser::sessions_revoked(&state.db, database_id).await?;
+        state.enduser.forget_workspace(workspace_id);
+        let sessions = counts.first().and_then(serde_json::Value::as_i64).unwrap_or(0);
+        tracing::info!(%workspace_id, sessions, "sessions revived by a restore were revoked");
+        done += 1;
+    }
+    Ok(done)
 }
 
 #[cfg(test)]
