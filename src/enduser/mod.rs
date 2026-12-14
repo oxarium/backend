@@ -248,25 +248,59 @@ pub async fn connect(state: &AppState, workspace_id: Uuid) -> AppResult<crate::w
                     db_ref
                 }
                 Some((db_ref, status, false)) if status == "ready" => {
-                    wake_for_schema(state, workspace_id, db_ref);
+                    log_unavailable(state, workspace_id, "the sign-in schema is not in it yet").await;
+                    wake_for_schema(state, workspace_id, db_ref, "sign-in page");
                     return Err(crate::error::AppError::database_unavailable());
                 }
-                _ => return Err(crate::error::AppError::database_unavailable()),
+                Some(_) => {
+                    log_unavailable(state, workspace_id, "the Workspace DB is not ready").await;
+                    return Err(crate::error::AppError::database_unavailable());
+                }
+                None => {
+                    log_unavailable(state, workspace_id, "the workspace has no Workspace DB").await;
+                    return Err(crate::error::AppError::database_unavailable());
+                }
             }
         }
     };
-    Ok(state.wsdb.acquire(state, &db_ref).await?)
+    match state.wsdb.acquire(state, &db_ref).await {
+        Ok(conn) => Ok(conn),
+        Err(err) => {
+            tracing::warn!(%workspace_id, db_ref = %db_ref, error = %err, code = "database_unavailable",
+                "sign-in unavailable: no connection to the Workspace DB");
+            Err(err.into())
+        }
+    }
+}
+
+/// One line per `503 database_unavailable` of the sign-in pages and API: the
+/// reason and the Workspace DB's state (status, instance, migrations applied of
+/// those sign-in needs).
+async fn log_unavailable(state: &AppState, workspace_id: Uuid, reason: &'static str) {
+    let needed = crate::db::migrations::count(crate::domain::DatabaseKind::Workspace, true);
+    match crate::repo::databases::workspace_database_state(&state.db, workspace_id).await {
+        Ok(Some((db_ref, status, instance, applied))) => tracing::warn!(
+            %workspace_id, db_ref = %db_ref, status = %status, instance = instance.as_deref().unwrap_or("none"),
+            migrations = %format!("{applied}/{needed}"), code = "database_unavailable", "sign-in unavailable: {reason}"
+        ),
+        Ok(None) => tracing::warn!(%workspace_id, code = "database_unavailable", "sign-in unavailable: {reason}"),
+        Err(err) => {
+            tracing::warn!(%workspace_id, error = %err, code = "database_unavailable", "sign-in unavailable: {reason}")
+        }
+    }
 }
 
 /// The controller adds the sign-in schema only to a running database, so a
-/// Workspace DB that was asleep when sign-in was turned on would never get it:
+/// Workspace DB asleep before it was in would not get it until woken (by the
+/// controller's pass, or by a sign-in page here):
 /// a connection through the DB router wakes it (whether or not the `platform`
 /// role exists yet), and the page's "try again in a moment" then holds.
-fn wake_for_schema(state: &AppState, workspace_id: Uuid, db_ref: String) {
+pub(crate) fn wake_for_schema(state: &AppState, workspace_id: Uuid, db_ref: String, by: &'static str) {
     if state.enduser.waking.get(&workspace_id).is_some() {
         return;
     }
     state.enduser.waking.insert_if_epoch(state.enduser.waking.epoch(), workspace_id, ());
+    tracing::info!(%workspace_id, db_ref = %db_ref, by, "waking the Workspace DB for its sign-in schema");
     let state = state.clone();
     tokio::spawn(async move {
         if let Err(err) = state.wsdb.acquire(&state, &db_ref).await {

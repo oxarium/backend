@@ -281,6 +281,7 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
     effects.merge(sync_ingress(conn).await?);
     more |= collect_volumes(conn, &mut effects).await?;
     more |= queue_migrations(conn, &mut effects).await?;
+    wake_unmigrated(conn, state).await?;
     effects.apply(state).await;
     Ok(more)
 }
@@ -969,6 +970,19 @@ async fn collect_volumes(conn: &mut PgConnection, effects: &mut Effects) -> AppR
         tx.commit().await?;
     }
     Ok(due.len() as i64 == BATCH)
+}
+
+/// A Workspace DB that fell asleep before its sign-in and billing schemas were
+/// in would keep them out until an end user's page woke it (and that user got a
+/// 503 first): wake it, so [`queue_migrations`] carries on.
+async fn wake_unmigrated(conn: &mut PgConnection, state: &AppState) -> AppResult<()> {
+    let auth_total = migrations::count(crate::domain::DatabaseKind::Workspace, true) as i64;
+    for (workspace_id, db_ref) in
+        repo::databases::asleep_unmigrated_workspace_dbs(&mut *conn, auth_total, BATCH).await?
+    {
+        crate::enduser::wake_for_schema(state, workspace_id, db_ref, "controller");
+    }
+    Ok(())
 }
 
 /// Queues the next missing system migration of ready databases.

@@ -1517,6 +1517,46 @@ pub struct MigrationCandidate {
     pub applied: Vec<String>,
 }
 
+/// Sleeping Workspace DBs of workspaces with sign-in on that still miss system
+/// migrations (`auth_total` for such a database): the controller migrates
+/// only running databases, so these wait for a wake. (workspace, ref).
+pub async fn asleep_unmigrated_workspace_dbs(
+    db: impl PgExecutor<'_>,
+    auth_total: i64,
+    limit: i64,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.workspace_id, d.ref FROM databases d JOIN instances i ON i.id = d.instance_id \
+           JOIN nodes n ON n.id = i.node_id \
+           JOIN workspace_auth a ON a.workspace_id = d.workspace_id AND a.enabled \
+          WHERE d.kind = 'workspace' AND d.status = 'ready' AND d.op IS NULL AND i.state = 'sleeping' \
+            AND n.health = 'healthy' \
+            AND (SELECT count(*) FROM database_system_migrations m WHERE m.database_id = d.id) < $1 \
+          ORDER BY d.id LIMIT $2",
+    )
+    .bind(auth_total)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Why a Workspace DB cannot serve sign-in yet, for the log: (ref, status,
+/// instance state, system migrations applied).
+pub async fn workspace_database_state(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+) -> Result<Option<(String, String, Option<String>, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.ref, d.status, i.state, \
+                (SELECT count(*) FROM database_system_migrations m WHERE m.database_id = d.id) \
+           FROM databases d LEFT JOIN instances i ON i.id = d.instance_id \
+          WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting'",
+    )
+    .bind(workspace_id)
+    .fetch_optional(db)
+    .await
+}
+
 pub async fn migration_candidates(
     db: impl PgExecutor<'_>,
     project_total: i64,
