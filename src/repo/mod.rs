@@ -27,6 +27,7 @@ pub mod logs;
 pub mod members;
 pub mod mfa;
 pub mod migrations;
+pub mod numbers;
 pub mod operators;
 pub mod prefetch;
 pub mod previews;
