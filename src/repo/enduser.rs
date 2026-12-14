@@ -265,6 +265,8 @@ pub struct ServiceHostRow {
     pub environment_name: String,
     pub environment_kind: String,
     pub service_name: String,
+    /// Paths of the services mounted on this one (`mount = { service, path }`).
+    pub mount_paths: Vec<String>,
 }
 
 /// Public routed services of every environment of the project (their
@@ -272,7 +274,10 @@ pub struct ServiceHostRow {
 pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<ServiceHostRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id AS environment_id, e.name AS environment_name, e.kind AS environment_kind, \
-                s.name AS service_name \
+                s.name AS service_name, \
+                ARRAY(SELECT m.config->'mount'->>'path' FROM service_runtimes m \
+                       WHERE m.environment_id = r.environment_id AND m.config->'mount'->>'service' = s.name \
+                         AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) AS mount_paths \
            FROM service_runtimes r JOIN services s ON s.id = r.service_id \
            JOIN environments e ON e.id = r.environment_id \
           WHERE e.project_id = $1 AND r.public AND s.kind IN ('web', 'api') \
@@ -283,10 +288,18 @@ pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<
     .await
 }
 
-/// Active custom domains of the project: (hostname, environment kind).
-pub async fn custom_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<(String, String)>, sqlx::Error> {
+/// Active custom domains of the project: (hostname, environment kind, paths of the services
+/// mounted on the domain's service).
+pub async fn custom_hosts(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+) -> Result<Vec<(String, String, Vec<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.hostname, e.kind FROM domains d JOIN environments e ON e.id = d.environment_id \
+        "SELECT d.hostname, e.kind, \
+                ARRAY(SELECT m.config->'mount'->>'path' FROM service_runtimes m \
+                       WHERE m.environment_id = d.environment_id AND m.config->'mount'->>'service' = s.name \
+                         AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) \
+           FROM domains d JOIN environments e ON e.id = d.environment_id JOIN services s ON s.id = d.service_id \
           WHERE d.project_id = $1 AND d.status = 'active' AND d.redirect_to IS NULL ORDER BY d.hostname LIMIT 500",
     )
     .bind(project_id)

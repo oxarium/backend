@@ -60,12 +60,16 @@ pub fn is_registrable_uri(value: &str) -> bool {
     }
 }
 
-/// The automatic URIs of a project, from its services' hostnames.
+/// The automatic URIs of a project, from its services' hostnames: the callback on each, and
+/// under the path of every service mounted on it (a Hono API at `/api`: `…/api/auth/callback`).
 pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult<Automatic> {
     let mut out = Automatic::default();
-    let mut add = |host: &str, env: EnvironmentKind| {
+    let mut add = |host: &str, env: EnvironmentKind, mounts: &[String]| {
         let base = state.config.edge_url(host);
         out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), env });
+        for path in mounts {
+            out.redirect.push(AutoUri { uri: format!("{base}{path}{CALLBACK_PATH}"), env });
+        }
         out.logout.push(AutoUri { uri: format!("{base}/"), env });
     };
     if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
@@ -78,12 +82,12 @@ pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult
                 &row.project_ref,
                 apps_domain,
             );
-            add(&host, kind);
+            add(&host, kind, &service.mount_paths);
         }
     }
-    for (hostname, kind) in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
+    for (hostname, kind, mounts) in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
         if let Some(kind) = EnvironmentKind::parse(&kind) {
-            add(&hostname, kind);
+            add(&hostname, kind, &mounts);
         }
     }
     Ok(out)

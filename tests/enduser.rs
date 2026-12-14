@@ -337,6 +337,61 @@ async fn workspace_settings_are_validated() {
     assert_eq!(r.status, StatusCode::OK, "the same slug is no change: {}", r.text);
 }
 
+/// A service with a runtime in `environment`; `config` is the runtime's settings (e.g. a mount).
+async fn runtime(
+    app: &TestApp,
+    owner: &User,
+    project: Uuid,
+    environment: Uuid,
+    name: &str,
+    public: bool,
+    config: Value,
+) {
+    let service = Uuid::now_v7();
+    sqlx::query("INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, $4, $4)")
+        .bind(service)
+        .bind(project)
+        .bind(owner.workspace_id)
+        .bind(name)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, public, config) \
+         VALUES ($1, $2, $3, $4, 250, 268435456, $5, $6)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(service)
+    .bind(environment)
+    .bind(project)
+    .bind(public)
+    .bind(config)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+}
+
+/// The callback of an API mounted under `/api` of the web service is automatic too (the
+/// Vite + Hono template signs in at `/api/auth/callback`).
+#[tokio::test]
+async fn mounted_services_get_an_automatic_callback() {
+    let app = spawn(true).await;
+    let owner = app.setup_owner().await;
+    enable(&app, &owner).await;
+    let (project, production) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    runtime(&app, &owner, project, production, "web", true, json!({ "port": 8080 })).await;
+    let mount = json!({ "port": 8080, "mount": { "service": "web", "path": "/api" } });
+    runtime(&app, &owner, project, production, "api", false, mount).await;
+    let r = app.get(&format!("/v1/projects/{project}/auth"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let uris: Vec<&str> =
+        r.body["oidc"]["automatic_redirect_uris"].as_array().unwrap().iter().map(|u| u.as_str().unwrap()).collect();
+    assert_eq!(uris.len(), 2, "{uris:?}");
+    let web = uris[0].strip_suffix("/auth/callback").unwrap_or_else(|| panic!("{uris:?}"));
+    assert!(web.starts_with("https://web-") && web.ends_with(".apps.example.test"), "{uris:?}");
+    assert_eq!(uris[1], format!("{web}/api/auth/callback"));
+}
+
 #[tokio::test]
 async fn permissions() {
     let app = spawn(true).await;
