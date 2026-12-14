@@ -264,12 +264,18 @@ pub async fn primary_domains(
     .await
 }
 
-/// Public addresses of the edge nodes (what an apex domain points at).
+/// Public addresses of the nodes the HTTP routers run on (what an apex domain points at):
+/// the `edge` pool, and a `system` node holding a router (a one-box self-hosted install).
 pub async fn edge_addresses(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT advertise_address FROM nodes WHERE pool = 'edge' AND status IN ('ready', 'cordoned') \
-          ORDER BY advertise_address",
+        "SELECT DISTINCT n.advertise_address FROM nodes n \
+          WHERE n.status IN ('ready', 'cordoned') \
+            AND (n.pool = 'edge' \
+                 OR EXISTS (SELECT 1 FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
+                             WHERE i.node_id = n.id AND w.name = $1)) \
+          ORDER BY n.advertise_address",
     )
+    .bind(crate::compute::ROUTER_WORKLOAD)
     .fetch_all(db)
     .await
 }
