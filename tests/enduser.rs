@@ -16,7 +16,14 @@ const AUTH_DOMAIN: &str = "auth.example.test";
 /// Databases, compute and `AUTH_DOMAIN` configured (nothing is contacted:
 /// the S3 endpoint and the images are never used by these tests).
 async fn spawn(mail: bool) -> TestApp {
+    spawn_extra(mail, &[]).await
+}
+
+async fn spawn_extra(mail: bool, extra: &[(&str, &str)]) -> TestApp {
     TestApp::spawn_with(|env| {
+        for (k, v) in extra {
+            env.insert((*k).to_owned(), (*v).to_owned());
+        }
         for (k, v) in [
             ("POSTGRES_IMAGE", "registry.example/postgres:18"),
             ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0"),
@@ -701,4 +708,78 @@ async fn signing_keys_rotate_and_the_jwks_lists_them() {
     app.put(&auth_path(ws), &owner.auth, json!({ "enabled": false })).await.ok();
     let (status, _, _) = runtime_get(&app, &host, "/.well-known/jwks.json").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sender_domain_records_are_checked() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let dns = common::web::FakeWeb::start().await;
+    let records: Arc<Mutex<HashMap<String, Vec<&'static str>>>> = Arc::default();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (records, failing) = (records.clone(), failing.clone());
+        dns.on(move |seen| {
+            if failing.load(std::sync::atomic::Ordering::Relaxed) {
+                return common::web::Answer::json(200, json!({ "Status": 2 }));
+            }
+            assert_eq!(seen.param("type").as_deref(), Some("TXT"));
+            let name = seen.param("name").unwrap_or_default();
+            let answers: Vec<Value> = records
+                .lock()
+                .unwrap()
+                .get(&name)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|data| json!({ "name": name, "type": 16, "TTL": 60, "data": format!("\"{data}\"") }))
+                .collect();
+            common::web::Answer::json(200, json!({ "Status": 0, "Answer": answers }))
+        });
+    }
+    let resolver = format!("http://{}/dns-query", dns.host);
+    let app = spawn_extra(true, &[("DNS_RESOLVER_URL", &resolver), ("OUTBOUND_ALLOW_HOSTS", &dns.host)]).await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let path = format!("/v1/workspaces/{ws}/auth/sender/dns");
+
+    // The instance's sender: SPF in place (other TXT records ignored), no DMARC.
+    records.lock().unwrap().insert(
+        "example.test".to_owned(),
+        vec!["google-site-verification=abc", "v=spf1 include:_spf.example.test ~all"],
+    );
+    let r = app.get(&path, &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["domain"], "example.test");
+    assert_eq!(r.body["spf"]["status"], "ok");
+    assert_eq!(r.body["spf"]["records"], json!(["v=spf1 include:_spf.example.test ~all"]));
+    assert_eq!(r.body["dmarc"]["name"], "_dmarc.example.test");
+    assert_eq!(r.body["dmarc"]["status"], "missing");
+
+    // The workspace's own sender: two SPF records are an error; DMARC with its policy.
+    let r = app
+        .put(
+            &auth_path(ws),
+            &owner.auth,
+            json!({ "sender": { "from": "Biome <login@Biome.example>", "smtp_host": "smtp.biome.example", "smtp_port": 587 } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    records.lock().unwrap().insert("biome.example".to_owned(), vec!["v=spf1 -all", "v=spf1 mx -all"]);
+    records
+        .lock()
+        .unwrap()
+        .insert("_dmarc.biome.example".to_owned(), vec!["v=DMARC1; p=Reject; rua=mailto:d@biome.example"]);
+    let r = app.get(&path, &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["domain"], "biome.example");
+    assert_eq!(r.body["spf"]["status"], "invalid");
+    assert_eq!(r.body["dmarc"]["status"], "ok");
+    assert_eq!(r.body["dmarc"]["policy"], "reject");
+
+    // The resolver fails: unknown, not missing.
+    failing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = app.get(&path, &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!((&r.body["spf"]["status"], &r.body["dmarc"]["status"]), (&json!("unknown"), &json!("unknown")));
 }
