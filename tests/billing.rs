@@ -1059,6 +1059,28 @@ async fn a_foreign_transaction_under_our_reference_never_pays_us() {
     }
     shop.hook(&xendit, &paid).await.assert(StatusCode::OK, "");
     assert_eq!(shop.payment(&third).await["status"], "paid");
+
+    // Order 33: a payment's QR (a provider fetch each time) is limited per
+    // payment, and the pay pages per address.
+    let (_, _, method) = start("foreign-0004").await;
+    let page = method.trim_end_matches("/method").to_owned();
+    for i in 0..10 {
+        let r = shop.send(shop.request(Method::GET, &format!("{page}/qr"), None).body(Body::empty()).unwrap()).await;
+        assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS, "qr {i}");
+    }
+    let r = shop.send(shop.request(Method::GET, &format!("{page}/qr"), None).body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    let mut limited = None;
+    for i in 0..130 {
+        let r =
+            shop.send(shop.request(Method::GET, &format!("{page}/status"), None).body(Body::empty()).unwrap()).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            assert!(r.headers.contains_key("retry-after"));
+            limited = Some(i);
+            break;
+        }
+    }
+    assert!(limited.is_some_and(|i| i >= 60), "pay pages limited per address: {limited:?}");
     shop.close().await;
 }
 
