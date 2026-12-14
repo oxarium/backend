@@ -108,6 +108,8 @@ impl Site {
             )
             .await;
         r.assert(StatusCode::OK, "");
+        // The stack's Workspace DB holds the sign-in schema: the pages serve.
+        assert_eq!((r.body["state"].as_str(), r.body["state_reason"].as_str()), (Some("ready"), None), "{}", r.text);
         let (project, environment) = stack.app.create_project(&stack.owner.auth, ws, "ReIntrview").await;
         let r = stack
             .app

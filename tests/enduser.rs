@@ -124,6 +124,7 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.body["sender"]["source"], "none");
     assert_eq!(r.body["sender"]["from"], Value::Null);
     assert_eq!(r.body["users"], json!({ "total": 0, "new_7d": 0, "active_7d": 0, "banned": 0 }));
+    assert_eq!((&r.body["state"], &r.body["state_reason"]), (&Value::Null, &Value::Null), "no state while off");
 
     // Codes need a sender: the instance has none, the workspace gives none.
     let r = app.put(&auth_path(ws), &owner.auth, json!({ "enabled": true, "slug": "biome" })).await;
@@ -163,6 +164,11 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.body["signup"], "invite_only");
     assert_eq!(r.body["google"]["has_client_secret"], true);
     assert_eq!(r.body["google"]["redirect_uri"], format!("{issuer}/signin/google/callback").as_str());
+    // No node has created the Workspace DB yet: sign-in is preparing, honestly.
+    assert_eq!(
+        (r.body["state"].as_str(), r.body["state_reason"].as_str()),
+        (Some("preparing"), Some("creating_database"))
+    );
     assert_eq!(r.body["sender"]["source"], "workspace");
     assert_eq!(r.body["sender"]["has_smtp_password"], true);
     let workspace = app.get(&format!("/v1/workspaces/{ws}"), &owner.auth).await;
@@ -260,7 +266,11 @@ async fn workspace_settings_enable_and_replace() {
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     // Turning sign-in off keeps the issuer's slug and answers `issuer: null`.
     let r = app
-        .put(&auth_path(ws), &owner.auth, json!({ "enabled": false, "methods": { "google": true, "email_code": false } }))
+        .put(
+            &auth_path(ws),
+            &owner.auth,
+            json!({ "enabled": false, "methods": { "google": true, "email_code": false } }),
+        )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["issuer"], Value::Null);

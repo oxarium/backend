@@ -101,6 +101,9 @@ pub struct WorkspaceAuth {
     /// the setting): mail users who sign in from a new browser.
     pub notify_new_device: bool,
     pub users: UserCounts,
+    /// auth.md "Readiness": `preparing`, `ready` or `failed`; `None` while off.
+    pub state: Option<&'static str>,
+    pub state_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -143,7 +146,35 @@ fn ensure_ready(state: &AppState) -> AppResult<()> {
     if state.config.auth_enabled() { Ok(()) } else { Err(AppError::auth_not_ready()) }
 }
 
-fn workspace_view(state: &AppState, slug: &str, row: &WorkspaceAuthRow) -> WorkspaceAuth {
+/// auth.md "Readiness": (`state`, `state_reason`) of sign-in on this workspace.
+async fn readiness(
+    state: &AppState,
+    workspace_id: Uuid,
+    enabled: bool,
+) -> AppResult<(Option<&'static str>, Option<&'static str>)> {
+    if !enabled {
+        return Ok((None, None));
+    }
+    let row = repo::enduser::sign_in_readiness(&state.db, workspace_id, enduser::schema::LATEST).await?;
+    Ok(match row {
+        None => (Some("preparing"), Some("creating_database")),
+        Some((status, schema, last_failed)) => match status.as_str() {
+            "ready" if schema => (Some("ready"), None),
+            "ready" if last_failed => (Some("failed"), Some("schema_failed")),
+            "ready" => (Some("preparing"), Some("applying_schema")),
+            "failed" => (Some("failed"), Some("database_failed")),
+            "restoring" | "moving" => (Some("preparing"), Some("database_busy")),
+            _ => (Some("preparing"), Some("creating_database")),
+        },
+    })
+}
+
+fn workspace_view(
+    state: &AppState,
+    slug: &str,
+    row: &WorkspaceAuthRow,
+    readiness: (Option<&'static str>, Option<&'static str>),
+) -> WorkspaceAuth {
     let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
     let own_sender = row.smtp_host.is_some();
     // `none`: no mail can be sent, so sign-in cannot be turned on yet.
@@ -185,6 +216,8 @@ fn workspace_view(state: &AppState, slug: &str, row: &WorkspaceAuthRow) -> Works
             active_7d: row.users_active_7d,
             banned: row.users_banned,
         },
+        state: readiness.0,
+        state_reason: readiness.1,
     }
 }
 
@@ -196,7 +229,8 @@ pub async fn get_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid
     let row = repo::enduser::settings(&state.db, workspace_id)
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
-    Ok(workspace_view(state, &workspace.slug, &row))
+    let ready = readiness(state, workspace_id, row.enabled).await?;
+    Ok(workspace_view(state, &workspace.slug, &row, ready))
 }
 
 /// A DNS name (not an address literal: the last label has a letter).
@@ -494,7 +528,8 @@ pub async fn put_workspace(
     state.enduser.forget_workspace(workspace_id);
     state.enduser.forget_host(&workspace.slug);
     state.enduser.forget_host(&slug);
-    Ok(workspace_view(state, &slug, &row))
+    let ready = readiness(state, workspace_id, row.enabled).await?;
+    Ok(workspace_view(state, &slug, &row, ready))
 }
 
 /// Hook (inside the environment-create transaction, also for a new

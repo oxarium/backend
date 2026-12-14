@@ -585,6 +585,28 @@ pub async fn workspace_database(
     .await
 }
 
+/// What sign-in readiness is made of (auth.md "Readiness"): the Workspace DB's
+/// status, whether `migration` (the sign-in schema) is in it, and whether its
+/// latest system migration failed.
+pub async fn sign_in_readiness(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    migration: &str,
+) -> Result<Option<(String, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.status, \
+                EXISTS (SELECT 1 FROM database_system_migrations m WHERE m.database_id = d.id AND m.name = $2), \
+                COALESCE((SELECT o.state = 'failed' FROM operations o \
+                           WHERE o.database_id = d.id AND o.kind = 'postgres.system_migration' \
+                           ORDER BY o.created_at DESC LIMIT 1), false) \
+           FROM databases d WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting'",
+    )
+    .bind(workspace_id)
+    .bind(migration)
+    .fetch_optional(db)
+    .await
+}
+
 /// Project roles of the workspace's Workspace DB: (role, project id).
 pub async fn project_roles(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
     sqlx::query_as(
