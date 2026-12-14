@@ -7,10 +7,16 @@
 //!
 //! `MAIL_CAPTURE=on` (development and tests) records messages in memory
 //! instead of sending them: [`Mailer::captured`] reads them back.
+//!
+//! `MAIL_DIR` (development, tests, a demo without a mail provider) writes
+//! every message, the instance's and workspaces' alike, as an `.eml` file
+//! (mode 0600) into that directory instead of sending it: no SMTP server
+//! anywhere. The log names the file and the subject, never the recipient.
 
 pub mod smtp;
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -78,10 +84,11 @@ pub struct Mailer {
     lanes: Mutex<Option<Lanes>>,
     capture: bool,
     captured: Mutex<VecDeque<Captured>>,
+    dir: Option<PathBuf>,
 }
 
 impl Mailer {
-    pub fn new(capture: bool) -> Self {
+    pub fn new(capture: bool, dir: Option<PathBuf>) -> Self {
         // Codes get most of the room; notices never crowd them out.
         let (codes, codes_rx) = mpsc::channel(QUEUE * 4 / 5);
         let (notices, notices_rx) = mpsc::channel(QUEUE / 5);
@@ -91,6 +98,7 @@ impl Mailer {
             lanes: Mutex::new(Some((codes_rx, notices_rx))),
             capture,
             captured: Mutex::new(VecDeque::new()),
+            dir,
         }
     }
 
@@ -108,6 +116,12 @@ impl Mailer {
                 text: mail.text,
                 html: mail.html,
             });
+            return Ok(());
+        }
+        if let Some(dir) = &self.dir {
+            let dir = dir.clone();
+            // A small file, off the request's thread; a failure is logged like a failed send.
+            tokio::task::spawn_blocking(move || write_file(&dir, &mail));
             return Ok(());
         }
         let lane = match priority {
@@ -143,6 +157,29 @@ pub fn spawn_worker(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
             });
         }
     }))
+}
+
+/// `MAIL_DIR`: the message as it would be sent, in `<dir>/<unix ms>-<uuid>.eml`.
+fn write_file(dir: &Path, mail: &Mail) {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let Some(message) = render(mail) else {
+        tracing::warn!("mail not written: the message is too large");
+        return;
+    };
+    let millis = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let path = dir.join(format!("{millis}-{}.eml", Uuid::now_v7().simple()));
+    let written = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path))
+        .and_then(|mut file| file.write_all(&message));
+    match written {
+        // Never the recipient: an address is personal data.
+        Ok(()) => tracing::info!(file = %path.display(), subject = %mail.subject, "mail written to MAIL_DIR"),
+        Err(err) => tracing::warn!(error = %err, dir = %dir.display(), "mail not written"),
+    }
 }
 
 async fn deliver(mail: &Mail) {
@@ -278,11 +315,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mail_dir_writes_each_message_as_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("oxarium-mail-dir-{}", Uuid::now_v7().simple()));
+        let dir = root.join("mail");
+        let mailer = Mailer::new(false, Some(dir.clone()));
+        for _ in 0..2 {
+            assert_eq!(mailer.send(mail(), Priority::Code), Ok(()));
+        }
+        let files = loop {
+            let files: Vec<_> =
+                std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            if files.len() == 2 {
+                break files;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(mode(&dir), 0o700);
+        for file in files {
+            assert!(file.extension().is_some_and(|e| e == "eml"), "{}", file.display());
+            assert_eq!(mode(&file), 0o600);
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            assert!(text.contains("Content-Type: text/plain; charset=utf-8"), "{text}");
+        }
+        assert!(std::fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[tokio::test]
     async fn capture_records_and_the_queue_is_bounded() {
-        let mailer = Mailer::new(true);
+        let mailer = Mailer::new(true, None);
         assert_eq!(mailer.send(mail(), Priority::Code), Ok(()));
         assert_eq!(mailer.captured().len(), 1);
-        let mailer = Mailer::new(false);
+        let mailer = Mailer::new(false, None);
         let mut queued = 0;
         while mailer.send(mail(), Priority::Notice).is_ok() {
             queued += 1;

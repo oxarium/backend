@@ -1117,6 +1117,21 @@ pub struct SmtpSettings {
     pub public_only: bool,
 }
 
+impl SmtpSettings {
+    /// The instance's sender under `MAIL_DIR`: messages are written to files,
+    /// so no server is ever contacted with these.
+    pub fn unused() -> Self {
+        Self {
+            host: "mail-dir.invalid".into(),
+            port: 25,
+            tls: SmtpTls::None,
+            username: None,
+            password: None,
+            public_only: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmtpTls {
     /// TLS from the first byte (port 465).
@@ -1196,6 +1211,10 @@ pub struct AuthConfig {
     /// `MAIL_CAPTURE=on` (development, tests): messages are recorded in
     /// memory instead of sent.
     pub mail_capture: bool,
+    /// `MAIL_DIR` (development, tests, a demo): every message is written as an
+    /// `.eml` file into this directory instead of sent; the instance then has
+    /// a sender without SMTP (`mail` holds [`SmtpSettings::unused`]).
+    pub mail_dir: Option<std::path::PathBuf>,
     /// Where the HTTP routers reach the auth runtime (the platform service's
     /// upstreams): `AUTH_UPSTREAMS`, else the listener's address, with
     /// `127.0.0.1` for an unspecified one (routers on the same host).
@@ -1252,6 +1271,10 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
             SocketAddr::from(([0, 0, 0, 0], 8081))
         }
     };
+    let mail_dir = get("MAIL_DIR").map(std::path::PathBuf::from);
+    if mail_dir.as_ref().is_some_and(|dir| !dir.is_absolute()) {
+        errors.push("MAIL_DIR must be an absolute path such as /var/lib/oxarium/mail".into());
+    }
     let mail = match get("MAIL_SMTP_URL") {
         Some(raw) => match parse_mail_url(&raw) {
             Some(transport) => Some(transport),
@@ -1274,8 +1297,10 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
         }
         None => None,
     };
+    // With MAIL_DIR the directory is the instance's sender, SMTP or not.
+    let mail = mail.or_else(|| mail_dir.as_ref().map(|_| SmtpSettings::unused()));
     if mail.is_some() && mail_from.is_none() {
-        errors.push("MAIL_FROM is required with MAIL_SMTP_URL".into());
+        errors.push("MAIL_FROM is required with MAIL_SMTP_URL or MAIL_DIR".into());
     }
     let upstreams = match get("AUTH_UPSTREAMS") {
         Some(raw) => parse_upstreams(&raw, "AUTH_UPSTREAMS", "10.90.0.1:8081", errors),
@@ -1316,6 +1341,7 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
         mail,
         mail_from,
         mail_capture,
+        mail_dir,
         upstreams,
         tls_cert_file,
         tls_key_file,
@@ -1768,6 +1794,21 @@ mod tests {
         assert_eq!((smtp.host.as_str(), smtp.port, smtp.tls), ("smtp.example.test", 465, SmtpTls::Implicit));
         assert_eq!((smtp.username.as_deref(), smtp.password.as_deref()), (Some("login@x"), Some("p:ss")));
         assert!(!format!("{:?}", cfg.auth).contains("p:ss"), "the SMTP password is not logged");
+        assert_eq!(cfg.auth.mail_dir, None);
+
+        // MAIL_DIR: the directory is the instance's sender, no SMTP needed; MAIL_FROM still is.
+        let mut dir = base.to_vec();
+        dir.extend([("AUTH_DOMAIN", "auth.example.test"), ("MAIL_DIR", "/var/lib/oxarium-mail")]);
+        let err = config(&dir).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("MAIL_FROM is required with MAIL_SMTP_URL or MAIL_DIR"), "{err}");
+        dir.push(("MAIL_FROM", "Oxarium <login@example.test>"));
+        let cfg = config(&dir).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.auth.mail_dir.as_deref(), Some(std::path::Path::new("/var/lib/oxarium-mail")));
+        assert!(cfg.auth.mail.is_some(), "the instance has a sender");
+        dir.retain(|(k, _)| *k != "MAIL_DIR");
+        dir.push(("MAIL_DIR", "mail"));
+        let err = config(&dir).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("MAIL_DIR must be an absolute path"), "{err}");
 
         assert_eq!(parse_mail_url("smtp://mail.test").map(|s| (s.port, s.tls)), Some((587, SmtpTls::StartTls)));
         assert_eq!(parse_mail_url("smtp://mail:1025?tls=none").map(|s| s.tls), Some(SmtpTls::None));
