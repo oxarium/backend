@@ -874,8 +874,18 @@ async fn audit_db(
     audit: &AuditCtx,
     row: &DatabaseRow,
     action: &'static str,
-    mut meta: Value,
+    meta: Value,
 ) -> AppResult<()> {
+    repo::audit::insert(&mut *conn, &db_event(audit, row, action, meta)).await?;
+    Ok(())
+}
+
+fn db_event<'a>(
+    audit: &'a AuditCtx,
+    row: &'a DatabaseRow,
+    action: &'static str,
+    mut meta: Value,
+) -> repo::audit::NewEvent<'a> {
     if let Some(map) = meta.as_object_mut() {
         if let Some(env) = row.environment_id {
             map.insert("environment_id".into(), json!(env));
@@ -887,8 +897,7 @@ async fn audit_db(
     if let Some(project) = row.project_id {
         event = event.project(project);
     }
-    repo::audit::insert(&mut *conn, &event.meta(meta)).await?;
-    Ok(())
+    event.meta(meta)
 }
 
 /// `DELETE /v1/databases/{id}` (humans, admin+, `confirm_name` = ref).
@@ -1501,8 +1510,9 @@ pub async fn query(
         if production {
             meta["statement"] = json!(clip(&sql, AUDIT_SQL_CHARS));
         }
-        let mut conn = state.db.acquire().await?;
-        audit_db(&mut conn, &audit, &row, "database.query", meta).await?;
+        // After the query: queued, so the answer never waits for a pool
+        // connection once the statement has run.
+        crate::audit_queue::record(state, &db_event(&audit, &row, "database.query", meta)).await?;
     }
     Ok(Outcome::Applied(result?))
 }

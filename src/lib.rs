@@ -5,6 +5,7 @@
 //! Authorization decisions live in `policy`; errors in `error`.
 
 pub mod analytics;
+pub mod audit_queue;
 pub mod billing;
 pub mod cache;
 pub mod coalesce;

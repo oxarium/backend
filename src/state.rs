@@ -101,6 +101,8 @@ pub struct AppInner {
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     pub agent_in_flight: crate::http::inflight::InFlight,
+    /// Audit events written after the request's work (batched).
+    pub audit_queue: crate::audit_queue::AuditQueue,
 }
 
 #[derive(Clone)]
@@ -153,6 +155,7 @@ impl AppState {
             wsdb,
             analytics: crate::analytics::Analytics::default(),
             mailer: crate::mailer::Mailer::new(config_mail_capture),
+            audit_queue: crate::audit_queue::AuditQueue::default(),
         })))
     }
 }

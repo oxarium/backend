@@ -230,6 +230,8 @@ async fn run(config: Config) -> Result<(), String> {
     }
     // The listeners are closed: count the analytics events still queued.
     oxarium_backend::analytics::shutdown(&state, analytics).await;
+    // And write the audit events still queued.
+    state.audit_queue.flushed_within(std::time::Duration::from_secs(10)).await;
     for task in background {
         task.abort();
     }

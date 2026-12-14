@@ -104,6 +104,7 @@ pub async fn revoke_operator(state: &AppState, caller: &Caller, account_id: Uuid
 }
 
 pub async fn audit(state: &AppState, action_prefix: Option<&str>, page: PageRequest) -> AppResult<Page<AuditEvent>> {
+    state.audit_queue.flushed_within(crate::audit_queue::READ_WAIT).await;
     let rows = repo::audit::list_instance(&state.db, action_prefix, page.before, page.fetch_limit()).await?;
     Ok(Page::from_rows(rows, page, |e| e.id))
 }

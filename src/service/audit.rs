@@ -24,6 +24,7 @@ pub async fn list(
         }
         filter.project_id = Some(pinned);
     }
+    state.audit_queue.flushed_within(crate::audit_queue::READ_WAIT).await;
     let rows = repo::audit::list(&state.db, workspace_id, &filter, page.before, page.fetch_limit()).await?;
     Ok(Page::from_rows(rows, page, |e| e.id))
 }
