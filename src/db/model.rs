@@ -124,6 +124,8 @@ struct ReportedPostgres {
     wal_tail_at: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     wal_tail_commit_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    wal_tail_commit_xid: Option<String>,
 }
 
 fn reported(row: &DatabaseRow) -> ReportedPostgres {
@@ -158,6 +160,16 @@ pub fn effective_time(row: &DatabaseRow, at: OffsetDateTime) -> Option<OffsetDat
         (Some(commit), Some(tail)) if commit < at && at <= tail => Some(commit),
         _ => None,
     }
+}
+
+/// The transaction id of the commit [`effective_time`] replays to: recovery
+/// stops right after it, since a time target equal to the last commit is
+/// never reached either (fleet-protocol.md `init.target.xid`).
+pub fn effective_xid(row: &DatabaseRow, at: OffsetDateTime) -> Option<String> {
+    effective_time(row, at)?;
+    reported(row)
+        .wal_tail_commit_xid
+        .filter(|x| !x.is_empty() && x.len() <= 10 && x.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Login names (`<login>.<ref>`) per role; Workspace DBs list their project roles.

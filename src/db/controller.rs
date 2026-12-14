@@ -527,9 +527,12 @@ async fn restore_step(
     let restore_target = params.get("target").cloned().unwrap_or(Value::String("latest".into()));
     // A target after the newest stored commit replays to that commit
     // (database.md "A target after the last commit").
-    let init_target = match params.get("effective_time").and_then(Value::as_str) {
-        Some(t) => json!({ "time": t }),
-        None => restore_target.clone(),
+    // Recovery stops right after that commit by its xid when the agent
+    // reported one (fleet-protocol.md `init.target.xid`).
+    let init_target = match (params.get("effective_time").and_then(Value::as_str), params.get("effective_xid")) {
+        (Some(t), Some(Value::String(x))) => json!({ "time": t, "xid": x }),
+        (Some(t), _) => json!({ "time": t }),
+        (None, _) => restore_target.clone(),
     };
     let failed_now = timed_out(row) || target.is_some_and(|t| failed(t) || cap.is_down(t.node_id));
     if failed_now {

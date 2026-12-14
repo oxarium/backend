@@ -22,7 +22,7 @@ use crate::db::model::{
     CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
     MaintenanceRequest, MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest,
     RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess,
-    effective_time, present, present_admin, restore_window,
+    effective_time, effective_xid, present, present_admin, restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
 use crate::db::user_migrations::{self, MigrationPlan};
@@ -1050,6 +1050,22 @@ fn effective_of(row: &DatabaseRow, target: &Value) -> AppResult<Option<String>> 
         .transpose()
 }
 
+/// The xid of that commit ([`effective_xid`]), for the agent only.
+fn effective_xid_of(row: &DatabaseRow, target: &Value) -> Option<String> {
+    let at = target.get("time").and_then(Value::as_str).and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())?;
+    effective_xid(row, at)
+}
+
+/// Operation parameters of a restore: the target, the effective time and,
+/// for the agent, the xid of that commit.
+fn restore_params(mut params: Value, effective: Option<&str>, xid: Option<String>) -> Value {
+    params = with_effective(params, effective);
+    if let (Some(x), Some(map), true) = (xid, params.as_object_mut(), effective.is_some()) {
+        map.insert("effective_xid".into(), json!(x));
+    }
+    params
+}
+
 fn with_effective(mut object: Value, effective: Option<&str>) -> Value {
     if let (Some(t), Some(map)) = (effective, object.as_object_mut()) {
         map.insert("effective_time".into(), json!(t));
@@ -1231,7 +1247,11 @@ async fn restore_new_locked(
     let mut effects =
         insert_project_database(conn, state, audit, &env, id, &db_ref, requester, approval_id, tier, &key).await?;
     let effective = effective_of(&src, target)?;
-    let params = with_effective(json!({ "target": target, "from": src.id }), effective.as_deref());
+    let params = restore_params(
+        json!({ "target": target, "from": src.id }),
+        effective.as_deref(),
+        effective_xid_of(&src, target),
+    );
     repo::databases::set_op(&mut *conn, id, "restoring", Some("restore"), Some(&params)).await?;
     let from =
         with_effective(json!({ "database_id": src.id, "ref": src.db_ref, "target": target }), effective.as_deref());
@@ -1256,7 +1276,7 @@ async fn restore_locked(
     let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
     ensure_idle(&row)?;
     let effective = effective_of(&row, target)?;
-    let params = with_effective(json!({ "target": target }), effective.as_deref());
+    let params = restore_params(json!({ "target": target }), effective.as_deref(), effective_xid_of(&row, target));
     repo::databases::set_op(&mut *conn, row.id, "restoring", Some("restore"), Some(&params)).await?;
     let meta = with_effective(json!({ "target": target, "approval_id": approval_id }), effective.as_deref());
     audit_db(conn, audit, &row, "database.restore_started", meta).await?;
