@@ -1,7 +1,7 @@
 //! ACME accounts and orders (compute.md "The ACME client").
 
 use serde_json::Value;
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgExecutor;
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct AccountRow {
@@ -49,12 +49,22 @@ pub struct OrderRow {
     pub key_sealed: Vec<u8>,
 }
 
-/// Steps for one hostname exclude each other until the transaction ends.
-pub async fn lock_hostname(conn: &mut PgConnection, hostname: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('acme-order:' || $1, 0))")
-        .bind(hostname)
-        .fetch_one(conn)
-        .await
+/// Takes the hostname for `lease` unless another step holds it (an expired lease is taken over).
+pub async fn claim(db: impl PgExecutor<'_>, hostname: &str, lease: std::time::Duration) -> Result<bool, sqlx::Error> {
+    let taken: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO acme_leases (hostname, until) VALUES ($1, now() + make_interval(secs => $2)) \
+         ON CONFLICT (hostname) DO UPDATE SET until = EXCLUDED.until WHERE acme_leases.until < now() \
+         RETURNING true",
+    )
+    .bind(hostname)
+    .bind(lease.as_secs_f64())
+    .fetch_optional(db)
+    .await?;
+    Ok(taken.is_some())
+}
+
+pub async fn release(db: impl PgExecutor<'_>, hostname: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM acme_leases WHERE hostname = $1").bind(hostname).execute(db).await.map(|_| ())
 }
 
 pub async fn order(db: impl PgExecutor<'_>, hostname: &str) -> Result<Option<OrderRow>, sqlx::Error> {
@@ -106,4 +116,9 @@ pub async fn set_answered(db: impl PgExecutor<'_>, hostname: &str) -> Result<(),
 
 pub async fn delete_order(db: impl PgExecutor<'_>, hostname: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM acme_orders WHERE hostname = $1").bind(hostname).execute(db).await.map(|_| ())
+}
+
+/// The workspace whose domain `hostname` is (one per instance).
+pub async fn workspace_of(db: impl PgExecutor<'_>, hostname: &str) -> Result<Option<uuid::Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT workspace_id FROM domains WHERE hostname = $1").bind(hostname).fetch_optional(db).await
 }

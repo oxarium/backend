@@ -8,6 +8,7 @@
 //! A transport error or a busy CA is logged and tried again at the next step.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use data_encoding::BASE64URL_NOPAD;
 use ring::rand::SystemRandom;
@@ -19,6 +20,7 @@ use tokio_rustls::TlsConnector;
 use super::domains::{Challenge, Issued, Issuer};
 use crate::crypto::Aad;
 use crate::outbound::{self, Request, Response};
+use crate::ratelimit::Limiter;
 use crate::repo;
 use crate::state::AppState;
 
@@ -27,6 +29,15 @@ type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Sen
 const JOSE: &str = "application/jose+json";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const DETAIL_MAX: usize = 500;
+/// How long a step may hold a hostname; a crashed replica's lease ends by itself.
+const LEASE: std::time::Duration = std::time::Duration::from_secs(300);
+const HOUR: Duration = Duration::from_secs(3600);
+/// New orders an hour (compute.md "Budget").
+const ORDERS_PER_HOSTNAME: u32 = 3;
+const ORDERS_PER_WORKSPACE: u32 = 10;
+/// The pause after `rateLimited` without a usable `Retry-After`, and the longest one.
+const PAUSE_DEFAULT: Duration = HOUR;
+const PAUSE_MAX: Duration = Duration::from_secs(24 * 3600);
 
 pub struct AcmeIssuer {
     directory_url: String,
@@ -34,6 +45,11 @@ pub struct AcmeIssuer {
     tls: Option<TlsConnector>,
     directory: Mutex<Option<Directory>>,
     nonce: Mutex<Option<String>>,
+    /// New orders per hostname and per workspace (one account serves every tenant).
+    per_hostname: Limiter<String>,
+    per_workspace: Limiter<uuid::Uuid>,
+    /// The CA answered `rateLimited`: no calls until then.
+    paused_until: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +118,9 @@ impl AcmeIssuer {
             tls,
             directory: Mutex::new(None),
             nonce: Mutex::new(None),
+            per_hostname: Limiter::new(ORDERS_PER_HOSTNAME, HOUR / ORDERS_PER_HOSTNAME),
+            per_workspace: Limiter::new(ORDERS_PER_WORKSPACE, HOUR / ORDERS_PER_WORKSPACE),
+            paused_until: Mutex::new(None),
         }))
     }
 
@@ -164,6 +183,11 @@ impl AcmeIssuer {
             if kind.ends_with(":badNonce") && attempt == 0 {
                 continue;
             }
+            if kind.ends_with(":rateLimited") {
+                let wait = retry_after(&answer).unwrap_or(PAUSE_DEFAULT).min(PAUSE_MAX);
+                *self.paused_until.lock().map_err(|_| "lock".to_owned())? = Some(Instant::now() + wait);
+                return Err(Stop::Retry(format!("the CA's rate limit: paused {} s: {detail}", wait.as_secs())));
+            }
             return Err(match kind.rsplit(':').next() {
                 Some("caa") => Stop::Failed("caa_forbids", detail),
                 Some("rejectedIdentifier" | "unsupportedIdentifier" | "malformed" | "unauthorized") => {
@@ -203,19 +227,30 @@ impl AcmeIssuer {
     }
 
     async fn step(&self, state: &AppState, hostname: &str) -> Result<Issued, Stop> {
-        let mut tx = state.db.begin().await?;
-        if !repo::acme::lock_hostname(&mut tx, hostname).await? {
+        let paused = *self.paused_until.lock().map_err(|_| "lock".to_owned())?;
+        if paused.is_some_and(|until| Instant::now() < until) {
+            return Err(Stop::Retry("paused by the CA's rate limit".to_owned()));
+        }
+        // A lease, not a transaction: no connection is held across the CA's answers.
+        if !repo::acme::claim(&state.db, hostname, LEASE).await? {
             // Another replica is at it: keep the pace of a waiting order.
             let order = repo::acme::order(&state.db, hostname).await?;
             return Ok(Issued::Pending(order.map(|o| published(&o.challenges)).unwrap_or_default()));
         }
+        let result = self.leased_step(state, hostname).await;
+        if let Err(e) = repo::acme::release(&state.db, hostname).await {
+            tracing::warn!(hostname, error = %e, "releasing the ACME lease failed; it expires by itself");
+        }
+        result
+    }
+
+    async fn leased_step(&self, state: &AppState, hostname: &str) -> Result<Issued, Stop> {
         let dir = self.directory(state).await?;
         let account = self.account(state, &dir).await?;
-        let order = match repo::acme::order(&mut *tx, hostname).await? {
+        let order = match repo::acme::order(&state.db, hostname).await? {
             Some(o) if o.directory_url == self.directory_url => o,
             _ => {
-                let issued = self.new_order(state, &mut tx, &dir, &account, hostname).await?;
-                tx.commit().await?;
+                let issued = self.new_order(state, &dir, &account, hostname).await?;
                 return Ok(issued);
             }
         };
@@ -225,15 +260,13 @@ impl AcmeIssuer {
             for url in order.challenges.as_array().into_iter().flatten().filter_map(|c| c["url"].as_str()) {
                 self.post(state, &dir, url, Some(&json!({})), &Signer::Kid(&account)).await?;
             }
-            repo::acme::set_answered(&mut *tx, hostname).await?;
-            tx.commit().await?;
+            repo::acme::set_answered(&state.db, hostname).await?;
             return Ok(Issued::Pending(challenges));
         }
         let answer = match self.post(state, &dir, &order.order_url, None, &Signer::Kid(&account)).await {
             Err(Stop::Retry(e)) if e.contains("answered 404") => {
                 // The CA forgot the order (expired and purged): start again.
-                let issued = self.new_order(state, &mut tx, &dir, &account, hostname).await?;
-                tx.commit().await?;
+                let issued = self.new_order(state, &dir, &account, hostname).await?;
                 return Ok(issued);
             }
             other => other?,
@@ -257,34 +290,41 @@ impl AcmeIssuer {
                     String::from_utf8(chain.body.to_vec()).map_err(|_| Stop::Retry("the chain is not PEM".into()))?;
                 let not_after = not_after(&chain_pem)?;
                 let key_pem = key_pem()?;
-                repo::acme::delete_order(&mut *tx, hostname).await?;
+                repo::acme::delete_order(&state.db, hostname).await?;
                 Issued::Ready { chain_pem, key_pem, not_after }
             }
             "invalid" if expired(&current) => {
-                let issued = self.new_order(state, &mut tx, &dir, &account, hostname).await?;
-                tx.commit().await?;
+                let issued = self.new_order(state, &dir, &account, hostname).await?;
                 return Ok(issued);
             }
             "invalid" => {
                 let (reason, detail) = self.failure(state, &dir, &account, &current).await;
-                repo::acme::delete_order(&mut *tx, hostname).await?;
+                repo::acme::delete_order(&state.db, hostname).await?;
                 Issued::Failed(reason, detail)
             }
             // pending (the CA validates) or processing (it signs).
             _ => Issued::Pending(challenges),
         };
-        tx.commit().await?;
         Ok(issued)
     }
 
     async fn new_order(
         &self,
         state: &AppState,
-        tx: &mut sqlx::PgConnection,
         dir: &Directory,
         account: &Account,
         hostname: &str,
     ) -> Result<Issued, Stop> {
+        // The budget: one tenant must not spend the account's orders for everyone.
+        let workspace = repo::acme::workspace_of(&state.db, hostname).await?;
+        self.per_hostname
+            .check(&hostname.to_owned())
+            .map_err(|_| Stop::Retry(format!("{ORDERS_PER_HOSTNAME} new orders an hour for this hostname spent")))?;
+        if let Some(workspace) = workspace {
+            self.per_workspace.check(&workspace).map_err(|_| {
+                Stop::Retry(format!("{ORDERS_PER_WORKSPACE} new orders an hour for workspace {workspace} spent"))
+            })?;
+        }
         let payload = json!({ "identifiers": [{ "type": "dns", "value": hostname }] });
         let answer = self.post(state, dir, &dir.new_order, Some(&payload), &Signer::Kid(account)).await?;
         let order_url = answer.header("location").ok_or_else(|| Stop::Retry("the order has no URL".into()))?.to_owned();
@@ -313,7 +353,7 @@ impl AcmeIssuer {
         let sealed = state.keyring.seal(key.serialize_pem().as_bytes(), Aad::AcmeOrderKey { hostname })?;
         let challenges = Value::Array(challenges);
         repo::acme::put_order(
-            &mut *tx,
+            &state.db,
             &repo::acme::NewOrder {
                 hostname,
                 directory_url: &self.directory_url,
@@ -327,7 +367,7 @@ impl AcmeIssuer {
         .await?;
         if challenges.as_array().is_some_and(Vec::is_empty) {
             // Every authorization is valid already: nothing to answer.
-            repo::acme::set_answered(&mut *tx, hostname).await?;
+            repo::acme::set_answered(&state.db, hostname).await?;
         }
         tracing::info!(hostname, "ACME order made");
         Ok(Issued::Pending(published(&challenges)))
@@ -496,6 +536,11 @@ fn first_certificate(chain_pem: &str) -> Result<Vec<u8>, String> {
         .ok_or("the chain holds no certificate")?
         .map_err(|e| format!("the chain: {e}"))?;
     Ok(leaf.to_vec())
+}
+
+/// `Retry-After` in seconds (an HTTP date is not used by ACME CAs in practice).
+fn retry_after(answer: &Response) -> Option<Duration> {
+    answer.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs)
 }
 
 /// The order passed its `expires` (the CA marks it invalid then).
