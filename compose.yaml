@@ -139,6 +139,30 @@ services:
       APP_PAID_MAX_REPLICAS: ${APP_PAID_MAX_REPLICAS:-10}
       APP_STATIC_CPU_MILLIS: ${APP_STATIC_CPU_MILLIS:-50}
       APP_STATIC_MEMORY_MB: ${APP_STATIC_MEMORY_MB:-32}
+      # Behind a port forward: the public HTTPS port of the edge (empty: 443).
+      PUBLIC_EDGE_PORT: ${PUBLIC_EDGE_PORT:-}
+      # End-user sign-in (auth.md): on with AUTH_DOMAIN plus databases and
+      # compute. AUTH_UPSTREAMS must be an address the HTTP routers reach (the
+      # auth listener is 8081 in this container); empty: 127.0.0.1:8081.
+      AUTH_DOMAIN: ${AUTH_DOMAIN:-}
+      AUTH_UPSTREAMS: ${AUTH_UPSTREAMS:-}
+      AUTH_TLS_CERT_FILE: ${AUTH_TLS_CERT_FILE:-}
+      AUTH_TLS_KEY_FILE: ${AUTH_TLS_KEY_FILE:-}
+      # The instance's sender (see .env.example). MAIL_DIR writes messages to
+      # files instead (development, tests; mount a writable volume there).
+      MAIL_SMTP_URL: ${MAIL_SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      MAIL_DIR: ${MAIL_DIR:-}
+      MAIL_CAPTURE: ${MAIL_CAPTURE:-}
+      # Billing comes with sign-in; balances with LEDGER=on (billing.md).
+      LEDGER: ${LEDGER:-}
+      # Alerts by Telegram (the installation's bot) and the public status page.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      TELEGRAM_API_URL: ${TELEGRAM_API_URL:-}
+      STATUS_S3_BUCKET: ${STATUS_S3_BUCKET:-}
+      STATUS_S3_PREFIX: ${STATUS_S3_PREFIX:-}
     ports:
       - "127.0.0.1:${OXARIUM_API_PORT:-8480}:8080"
       - "127.0.0.1:${OXARIUM_AGENT_PORT:-8490}:8443"

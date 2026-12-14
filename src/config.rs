@@ -1560,6 +1560,44 @@ mod tests {
         assert!(with(&[("PUBLIC_EDGE_PORT", "https")]).is_err());
     }
 
+    /// compose.yaml passes these through as `${VAR:-}`: empty must mean unset.
+    #[test]
+    fn empty_pass_through_variables_are_unset() {
+        let mut vars = vec![
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("PUBLIC_DASHBOARD_URL", "https://console.example.com"),
+        ];
+        for name in [
+            "PUBLIC_EDGE_PORT",
+            "AUTH_DOMAIN",
+            "AUTH_UPSTREAMS",
+            "AUTH_TLS_CERT_FILE",
+            "AUTH_TLS_KEY_FILE",
+            "MAIL_SMTP_URL",
+            "MAIL_FROM",
+            "MAIL_DIR",
+            "MAIL_CAPTURE",
+            "LEDGER",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_BOT_USERNAME",
+            "TELEGRAM_WEBHOOK_SECRET",
+            "TELEGRAM_API_URL",
+            "STATUS_S3_BUCKET",
+            "STATUS_S3_PREFIX",
+        ] {
+            vars.push((name, ""));
+        }
+        let cfg = match config(&vars) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(cfg.public_edge_port, 443);
+        assert!(cfg.auth.domain.is_none() && cfg.auth.mail.is_none() && cfg.auth.mail_dir.is_none());
+        assert!(!cfg.auth.mail_capture && !cfg.billing.ledger);
+        assert!(cfg.telegram.is_none() && cfg.status.bucket.is_none());
+    }
+
     #[test]
     fn rejects_bad_values() {
         let err = config(&[
