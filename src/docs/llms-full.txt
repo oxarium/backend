@@ -1,0 +1,785 @@
+# Oxarium for agents (API 0.4.0-draft)
+
+The platform documentation for agents in one file: concepts, approvals, the `oxa` CLI, the MCP tools, the API operations and every problem code. Index: /llms.txt.
+
+## Concepts
+
+- **Workspace**: the account of a team. Members have a role (owner, admin, developer, viewer);
+  API tokens have scopes and may be pinned to one project. Billing, end users and their
+  Workspace DB belong to the workspace.
+- **Project**: one app. It has environments: one `production` and any number of previews.
+  `Project.ref` is its public id (also its OIDC client id for end-user sign-in).
+- **Environment**: variables (values are write-only: nobody reads them back), services,
+  domains, an optional managed Postgres database, deployments.
+- **Service**: what runs: `web` (HTTP, gets a hostname), `worker`, `cron`, `static`. Defined
+  in `oxa.toml` or through the API; a deployment builds and releases all services of an
+  environment at once.
+- **Database**: managed Postgres, one per environment, reached through the DB router (no public
+  endpoint). Roles: `migration` (DDL, migrations), `app` (DML), `readonly`. Migrations run as
+  part of a release.
+- **Workspace DB**: the workspace's own database for end users (`auth.*`), balances (`ledger.*`)
+  and payments (`billing.*`). Projects read it through views (`auth.users_view`,
+  `ledger.balances_view`, …), never the tables.
+- **End users**: the people who sign in to the workspace's apps, on the workspace's sign-in host
+  (OIDC with PKCE; email code, password, Google; a `supabase-js` adapter at `/auth/v1`).
+- **Approvals**: risky changes requested by an API token are held as an approval request that a
+  human owner or admin decides in the dashboard. A held request answers `202` with the
+  `Approval`; poll `GET /v1/approvals/{id}` or wait with `oxa approvals wait`.
+- **Imports**: from Biome, Supabase and Vercel into a preview environment, verified, then cut
+  over to production after an approval.
+- **Errors** are `application/problem+json` with a stable `code` and a `doc_url` pointing to
+  the section of this file about that code. Field errors are in `errors[]`
+  (`{field, code}`). Every response carries `X-Request-Id`; the problem carries `request_id`.
+
+## Approvals
+
+Requests from API tokens for these actions are held for a human decision (`202 Approval`); humans with the role act directly:
+
+
+## CLI (`oxa`)
+
+Secrets are never arguments: they come from the environment, a hidden prompt or stdin. `--json` gives machine output; `oxa <command> --help` has every flag.
+
+- `oxa login`: Store an API token (read from stdin, or prompted without echo)
+- `oxa logout`: Delete the stored token (it stays valid until revoked in the dashboard)
+- `oxa whoami`: Show the API, token source, workspace and link in use
+- `oxa link`: Link this directory to a project (writes .oxa/project.json)
+- `oxa unlink`: Remove the link of this directory
+- `oxa workspaces`: Workspaces
+- `oxa workspaces list`: List workspaces visible to the token
+- `oxa workspaces get`: Show a workspace [default: linked or only workspace]
+- `oxa projects`: Projects
+- `oxa projects list`: List projects of the workspace
+- `oxa projects create`: Create a project (a production environment is created with it)
+- `oxa projects get`: Show a project [default: linked project]
+- `oxa projects rename`: Rename a project [default: linked project]
+- `oxa projects delete`: Delete a project and everything in it (asks for the name)
+- `oxa envs`: Environments (production and previews)
+- `oxa envs list`: List environments of the project (production first)
+- `oxa envs create`: Create a preview environment
+- `oxa envs delete`: Delete a preview environment and its variables
+- `oxa vars`: Environment variables (values are write-only)
+- `oxa vars list`: List variable keys of an environment (values are never shown)
+- `oxa vars set`: Create or replace a variable; the value is read from stdin or a hidden prompt
+- `oxa vars unset`: Delete a variable
+- `oxa vars import`: Set every variable of a .env file ("-" reads stdin)
+- `oxa approvals`: Approval requests (deciding them is done by a human in the dashboard)
+- `oxa approvals list`: List approval requests, newest first
+- `oxa approvals get`: Show one approval request
+- `oxa approvals wait`: Wait until a request is approved (exit 0), rejected (11) or expired (12)
+- `oxa audit`: Audit log
+- `oxa audit list`: List audit events, newest first (filters by project only with --project)
+- `oxa members`: Workspace members
+- `oxa members list`: List members of the workspace
+- `oxa db`: Managed Postgres: one database per environment
+- `oxa db list`: List the project's databases (one per environment)
+- `oxa db info`: Status, size and quota, connections, connection details and backup window
+- `oxa db create`: Create the environment's database (writes DATABASE_URL and DATABASE_MIGRATION_URL)
+- `oxa db backups`: Retained backups and the restore window
+- `oxa db backup`: Take a full backup now
+- `oxa db restore`: Restore in place to a point in time or a backup (asks for the database ref)
+- `oxa db rotate`: New password for a role: its managed variable is updated, the old password stops working
+- `oxa db extensions`: Extensions: list (default), add or remove
+- `oxa db schema`: Schemas and tables, or the columns of one table
+- `oxa db query`: Run one SQL statement (read-only unless --write)
+- `oxa db sessions`: Temporary logins: list (default), create or revoke
+- `oxa db tunnel`: Forward 127.0.0.1:<port> to the database through the API, for psql and GUI tools
+- `oxa db workspace`: The workspace's shared Workspace DB (read-only; admins manage it in the dashboard)
+- `oxa deploy`: Deploy the linked directory: upload the source, or images built elsewhere or here
+- `oxa deployments`: Deployments of an environment
+- `oxa deployments list`: List deployments, newest first
+- `oxa deployments show`: Status, builds and the plan (images, pending migrations) of one deployment
+- `oxa deployments cancel`: Cancel a deployment that has not started releasing
+- `oxa deployments wait`: Follow a deployment: exit 0 ready, 10 held for approval, 1 failed
+- `oxa deployments logs`: Build, migration and release-command output of a deployment
+- `oxa promote`: Release a ready deployment to another environment (the same images, no rebuild)
+- `oxa rollback`: Return the environment to an earlier ready deployment (never undoes a migration)
+- `oxa services`: Services: what a project defines and what an environment runs
+- `oxa services list`: What the environment runs of each service
+- `oxa services show`: One service in the environment: status, URL, resources, instances
+- `oxa services create`: Define a service (oxarium.toml does this on deploy; this is for projects without one)
+- `oxa services update`: Change the definition of a service (applies with the next deployment)
+- `oxa services delete`: Delete a service from the project, in every environment (humans only)
+- `oxa services remove`: Stop running a service in the environment (its definition stays)
+- `oxa services restart`: Restart instances one by one with the same images [default: every service]
+- `oxa services scale`: Change replicas, resources, sleep or public access of a service in the environment
+- `oxa cron`: Cron services: past runs, or run one now
+- `oxa cron runs`: Past runs of a cron service, newest first
+- `oxa cron run`: Run a cron service now
+- `oxa logs`: Runtime logs of an environment
+- `oxa domains`: Custom domains of an environment
+- `oxa domains list`: Hostnames of the environment and their state
+- `oxa domains add`: Add a custom domain to a service; prints the DNS records to create
+- `oxa domains show`: One domain: state, DNS records and certificate
+- `oxa domains verify`: Check the DNS records now
+- `oxa domains remove`: Remove a custom domain
+- `oxa migrations`: Platform migrations of the environment's database, outside a deployment
+- `oxa migrations plan`: Which files are pending and which statements are destructive (changes nothing)
+- `oxa migrations apply`: Apply the pending files in name order (shows the plan first)
+- `oxa migrations list`: Migrations already applied to the database
+- `oxa import`: Import from Supabase and Vercel into a preview, then cut over on approval
+- `oxa import supabase`: Import a Supabase database and its users into a new preview environment
+- `oxa import vercel`: Import a Vercel project's variables, domains and settings into a new preview environment
+- `oxa import status`: An import's state and report [default: the project's newest import]
+- `oxa import cutover`: Ask for the cutover into production; always held for a human's approval
+- `oxa import cancel`: Cancel an open import (the preview environment stays)
+- `oxa init`: Start a project from a template (writes files, calls no API)
+- `oxa mcp`: Run the MCP server on stdio (for Claude Code, Cursor, Codex)
+
+## MCP tools (`oxa mcp`)
+
+- `approvals_list`: List approval requests, newest first. Only a human can approve or reject, in the dashboard.
+- `audit_list`: List audit events of the workspace, newest first.
+- `db_backups`: List backups and the point-in-time restore window of an environment's database.
+- `db_info`: Show an environment's database: status, size, quota, connection details, backup window.
+- `db_list`: List a project's managed Postgres databases (one per environment): status, size, connections.
+- `db_migration_apply`: Apply pending migration files in name order. Destructive plans need allow_destructive.
+- `db_migration_plan`: Show which migration files are pending and which statements are destructive. Changes nothing.
+- `db_query`: Run one SQL statement. Read-only unless write=true; writes on production wait for approval.
+- `db_restore`: Restore a database in place to a time or backup; later changes are lost. Needs confirm_ref.
+- `db_schema`: List schemas, tables and columns of an environment's database.
+- `deploy_cancel`: Cancel a deployment that has not started releasing.
+- `deploy_create`: Deploy to an environment: images by digest, or upload the directory's source. Production may wait for approval.
+- `deploy_list`: List deployments of an environment, newest first.
+- `deploy_promote`: Release a ready deployment to another environment (default production) without rebuilding.
+- `deploy_rollback`: Return an environment to an earlier ready deployment (same images). Never undoes a migration.
+- `deploy_status`: Status of a deployment: builds, the plan (images, pending migrations), failure reason, approval.
+- `domains_list`: List hostnames of an environment with their state and the DNS records they need.
+- `env_create_preview`: Create a preview environment in a project.
+- `env_delete`: Delete a preview environment and all its variables. Production cannot be deleted.
+- `env_list`: List environments of a project (production first) with variable counts.
+- `envvar_delete`: Delete a variable. On production the change is held for human approval.
+- `envvar_list`: List variable keys of an environment. Values are write-only and never returned.
+- `envvar_set`: Create or replace a variable. On production the change is held for human approval and \ not applied until approved.
+- `logs_query`: Read recent runtime log lines of an environment, filtered by service, deployment, time or text.
+- `migration_cutover`: Ask for an import's cutover into production. Always held for human approval.
+- `migration_import`: Import Supabase and/or Vercel into a new preview, verify it, ask for the cutover approval.
+- `migration_status`: An import's state, report and next step; waits up to wait_seconds for it to settle.
+- `project_create`: Create a project. A production environment is created with it.
+- `project_list`: List projects in the workspace.
+- `services_list`: List what an environment runs: services with status, URL, replicas, resources, instances.
+- `services_update`: Change replicas, CPU, memory, sleep or public access of a service in an environment.
+- `whoami`: Show the token (name, scopes, project pin, expiry), its workspace and role, and the linked project.
+
+## API operations
+
+Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limit`.
+
+### alerts
+
+- `DELETE /v1/alert-channels/{channel_id}`: Remove the channel
+- `PATCH /v1/alert-channels/{channel_id}`: Change the name, the rules and projects it wants, or enabled
+- `POST /v1/alert-channels/{channel_id}/test`: Send a test message now
+- `GET /v1/workspaces/{workspace_id}/alert-channels`: Where alerts are sent
+- `POST /v1/workspaces/{workspace_id}/alert-channels`: Add a channel (admin; human-only; at most 10)
+- `GET /v1/workspaces/{workspace_id}/alert-rules`: The fixed rules with this workspace's switches and thresholds
+- `PUT /v1/workspaces/{workspace_id}/alert-rules`: Change switches and thresholds (admin; human-only)
+- `GET /v1/workspaces/{workspace_id}/alerts`: Alerts, firing first, then newest (OB-02)
+- `POST /v1/workspaces/{workspace_id}/alerts/{alert_id}/acknowledge`: Acknowledge an alert that only a person can close (ledger_integrity_failed; admin)
+
+### analytics
+
+- `DELETE /v1/projects/{project_id}/analytics`: Erase the project's analytics counts (admin; human-only)
+- `GET /v1/projects/{project_id}/analytics`: Web analytics with the numbers of auth and billing (AN-01, AN-02)
+- `GET /v1/projects/{project_id}/analytics/settings`: Analytics settings
+- `PATCH /v1/projects/{project_id}/analytics/settings`: Turn analytics on or off, set the time zone, exclude paths
+
+### approvals
+
+- `GET /v1/approvals/{approval_id}`: Get an approval
+- `POST /v1/approvals/{approval_id}/approve`: Approve and apply (admin+, humans only)
+- `POST /v1/approvals/{approval_id}/reject`: Reject (admin+, humans only)
+- `GET /v1/workspaces/{workspace_id}/approvals`: List approvals
+
+### attributes
+
+- `DELETE /v1/attributes/{attribute_id}`: Delete the definition and every value (human-only)
+- `PATCH /v1/attributes/{attribute_id}`: Change what may change (writable_by, include_in_session, default, validation)
+- `GET /v1/projects/{project_id}/attributes`: Attribute definitions the project sees (its own and the workspace's)
+- `POST /v1/projects/{project_id}/attributes`: Define a project attribute
+- `GET /v1/workspaces/{workspace_id}/attributes`: Attribute definitions of workspace scope
+- `POST /v1/workspaces/{workspace_id}/attributes`: Define a workspace attribute (admin)
+
+### audit
+
+- `GET /v1/workspaces/{workspace_id}/audit`: Audit events (admin+), newest first
+
+### auth
+
+- `POST /v1/auth/login`: Sign in with email and password
+- `POST /v1/auth/login/mfa`: Complete sign-in with a TOTP code or a recovery code
+- `POST /v1/auth/logout`: Sign out the current session
+- `POST /v1/auth/setup`: First-run setup. Creates the first owner account and workspace, then signs in.
+- `GET /v1/auth/token`: The calling API token (bearer only; cookie sessions get 404)
+
+### billing
+
+- `DELETE /v1/products/{product_id}`: Delete, or archive when it has payments (human-only)
+- `GET /v1/products/{product_id}`: One product with its price history
+- `PATCH /v1/products/{product_id}`: Change a product; a change of price makes a new price version
+- `GET /v1/projects/{project_id}/billing`: Billing summary of a project (BL-11)
+- `GET /v1/projects/{project_id}/billing/connections`: The project's own connections and the ones in effect
+- `DELETE /v1/projects/{project_id}/billing/connections/{provider}/{mode}`: Remove the project's own connection (admin; human-only)
+- `PUT /v1/projects/{project_id}/billing/connections/{provider}/{mode}`: Configure a connection of the project's own (overrides the workspace's)
+- `GET /v1/projects/{project_id}/billing/settings`: Currency, reference prefix, seller details for receipts
+- `PATCH /v1/projects/{project_id}/billing/settings`: Change billing settings (admin; human-only)
+- `GET /v1/projects/{project_id}/payments`: Payments, newest first
+- `GET /v1/projects/{project_id}/payments/{payment_id}`: One payment with its provider events and webhook deliveries
+- `POST /v1/projects/{project_id}/payments/{payment_id}/mark-refunded`: Record a refund made outside the platform (admin; human-only)
+- `GET /v1/projects/{project_id}/payments/{payment_id}/proof`: The uploaded proof of a manual transfer, streamed by the API
+- `POST /v1/projects/{project_id}/payments/{payment_id}/review`: Approve or reject a manual transfer (admin; human-only; BL-05)
+- `GET /v1/projects/{project_id}/products`: Products and prices (BL-03)
+- `POST /v1/projects/{project_id}/products`: Create a product (a token's request waits for approval `billing.product`)
+- `GET /v1/projects/{project_id}/subscriptions`: Subscriptions (BL-08)
+- `POST /v1/projects/{project_id}/subscriptions/{subscription_id}/cancel`: Cancel; access stays until the period ends (admin; human-only)
+- `GET /v1/projects/{project_id}/users/{user_id}/entitlements`: What the person has access to in this project (BL-09)
+- `POST /v1/projects/{project_id}/users/{user_id}/entitlements`: Grant or revoke by hand (admin; a token's request waits for approval `billing.entitlement`)
+- `GET /v1/workspaces/{workspace_id}/billing`: Revenue summary of the workspace, per currency and per project (BL-11)
+- `GET /v1/workspaces/{workspace_id}/billing/connections`: The workspace's default payment connections (never with credentials)
+- `DELETE /v1/workspaces/{workspace_id}/billing/connections/{provider}/{mode}`: Remove the connection (admin; human-only). Open payments on it expire.
+- `PUT /v1/workspaces/{workspace_id}/billing/connections/{provider}/{mode}`: Configure a connection (admin; a token's request waits for approval `billing.connection`)
+
+### databases
+
+- `DELETE /v1/databases/{database_id}`: Delete the database (admin+, humans only; confirm_name = ref)
+- `GET /v1/databases/{database_id}`: Get a database
+- `PATCH /v1/databases/{database_id}`: Change settings (admin+, humans only)
+- `GET /v1/databases/{database_id}/backups`: Retained backups and the restore window
+- `POST /v1/databases/{database_id}/backups`: Take a full backup now
+- `POST /v1/databases/{database_id}/credentials/rotate`: New password for a role; the managed variable is updated, the old password stops working
+- `GET /v1/databases/{database_id}/extensions`: Allowed extensions and whether each is installed
+- `DELETE /v1/databases/{database_id}/extensions/{extension}`: Drop an extension (fails while objects depend on it)
+- `PUT /v1/databases/{database_id}/extensions/{extension}`: Install an allowed extension
+- `GET /v1/databases/{database_id}/migrations`: Applied platform migrations (from _platform.migrations)
+- `POST /v1/databases/{database_id}/migrations`: Apply pending migration files outside a deployment
+- `POST /v1/databases/{database_id}/migrations/plan`: Which of these files are pending, and which statements are destructive (changes nothing)
+- `POST /v1/databases/{database_id}/query`: Run one SQL statement (read-only unless read_only is false)
+- `POST /v1/databases/{database_id}/restore`: Restore a point in time or a backup into a new database (the source is untouched)
+- `POST /v1/databases/{database_id}/restore/in-place`: Restore in place to a point in time or a backup (make-before-break); writes after it are lost
+- `GET /v1/databases/{database_id}/schema`: Schemas, tables and columns for navigation
+- `GET /v1/databases/{database_id}/sessions`: Active temporary logins (no passwords)
+- `POST /v1/databases/{database_id}/sessions`: Create a temporary login (password shown once)
+- `DELETE /v1/databases/{database_id}/sessions/{db_session_id}`: Revoke a temporary login and end its connections
+- `GET /v1/databases/{database_id}/tunnel`: WebSocket byte tunnel to the database (subprotocol oxarium-tunnel.v1)
+- `POST /v1/databases/{database_id}/unarchive`: Restore an archived database from its latest backup (database.md,
+- `GET /v1/environments/{environment_id}/database`: The environment's database (404 if it has none)
+- `POST /v1/environments/{environment_id}/database`: Create the environment's database (one per environment)
+- `GET /v1/projects/{project_id}/databases`: Databases of the project's environments
+- `GET /v1/workspaces/{workspace_id}/database`: The Workspace DB (404 if not created)
+- `POST /v1/workspaces/{workspace_id}/database`: Create the Workspace DB (admin+, humans only)
+- `GET /v1/workspaces/{workspace_id}/database/access`: Each project's role and table grants in the Workspace DB
+- `PUT /v1/workspaces/{workspace_id}/database/access/{project_id}`: Replace a project's table grants on the shared schema (admin+, humans only)
+
+### deployments
+
+- `GET /v1/deployments/{deployment_id}`: A deployment with its builds and its plan (AG-03)
+- `POST /v1/deployments/{deployment_id}/cancel`: Cancel before migrations start
+- `POST /v1/deployments/{deployment_id}/promote`: Release a ready deployment to another environment (default production)
+- `POST /v1/deployments/{deployment_id}/start`: The source archive is uploaded; queue the deployment
+- `GET /v1/environments/{environment_id}/deployments`: Deployments of the environment, newest first
+- `POST /v1/environments/{environment_id}/deployments`: Create a deployment from an upload, a commit or pushed images
+- `POST /v1/environments/{environment_id}/rollback`: Roll back to an earlier ready deployment (default the previous one); never needs approval
+- `GET /v1/projects/{project_id}/deploy-settings`: Get the deploy settings of a project
+- `PATCH /v1/projects/{project_id}/deploy-settings`: Change deploy settings (admin+, humans only)
+- `GET /v1/projects/{project_id}/registry-credentials`: Registries the project has pull credentials for (hosts only; secrets are write-only)
+- `DELETE /v1/projects/{project_id}/registry-credentials/{registry_host}`: Delete a registry credential
+- `PUT /v1/projects/{project_id}/registry-credentials/{registry_host}`: Set the pull credential for an external registry (admin+, humans only)
+
+### domains
+
+- `DELETE /v1/domains/{domain_id}`: Remove a custom domain (its certificate is revoked and deleted)
+- `GET /v1/domains/{domain_id}`: Get a domain
+- `POST /v1/domains/{domain_id}/verify`: Check the DNS records now instead of waiting for the next automatic check
+- `GET /v1/environments/{environment_id}/domains`: Default hostnames and custom domains of the environment
+- `POST /v1/environments/{environment_id}/domains`: Add a custom domain to a service (admin+; production is human-only)
+
+### enduser-auth
+
+- `POST /v1/environments/{environment_id}/auth/secret-key/rotate`: New secret key for the environment's backend (admin; human-only)
+- `GET /v1/projects/{project_id}/auth`: Sign-in settings of a project (branding, OIDC client, user counts)
+- `PATCH /v1/projects/{project_id}/auth`: Change branding, the methods turned off, redirect URIs
+- `GET /v1/workspaces/{workspace_id}/auth`: End-user sign-in settings of the workspace
+- `PUT /v1/workspaces/{workspace_id}/auth`: Enable or change end-user sign-in (admin; human-only)
+
+### environments
+
+- `DELETE /v1/environments/{environment_id}`: Delete a preview environment (production cannot be deleted)
+- `GET /v1/projects/{project_id}/environments`: List environments
+- `POST /v1/projects/{project_id}/environments`: Create a preview environment
+
+### fleet
+
+- `GET /v1/admin/audit`: Instance-level audit events (fleet, operators), newest first
+- `GET /v1/admin/databases`: Every database on the instance
+- `GET /v1/admin/databases/{database_id}`: Get a database (operator view)
+- `PATCH /v1/admin/databases/{database_id}`: Change tier or sizing; a tier change moves the database
+- `DELETE /v1/admin/databases/{database_id}/maintenance`: Cancel maintenance that has not started
+- `POST /v1/admin/databases/{database_id}/maintenance`: Schedule an image update or restart in the database's window (database.md,
+- `POST /v1/admin/databases/{database_id}/move`: Move to another node (rebuilt from backup storage)
+- `POST /v1/admin/databases/{database_id}/verify`: Verify the latest backup now (restore into a throwaway copy; database.md "Restore verification")
+- `PATCH /v1/admin/environments/{environment_id}/services/{service_id}`: Change a service's tier or its limits beyond the tier (operators)
+- `POST /v1/admin/instances/{instance_id}/restart`: Restart an instance
+- `GET /v1/admin/join-tokens`: Unused, unexpired join tokens
+- `POST /v1/admin/join-tokens`: Create a single-use join token. The secret and command are returned once.
+- `DELETE /v1/admin/join-tokens/{join_token_id}`: Revoke a join token
+- `GET /v1/admin/nodes`: List nodes
+- `DELETE /v1/admin/nodes/{node_id}`: Remove a node. Allowed when drained or down. Revokes its certificate.
+- `GET /v1/admin/nodes/{node_id}`: Get a node with its instances
+- `POST /v1/admin/nodes/{node_id}/cordon`: Stop placing new instances on this node
+- `POST /v1/admin/nodes/{node_id}/drain`: Move every instance off this node (make-before-break)
+- `POST /v1/admin/nodes/{node_id}/restore-elsewhere`: Restore every database of a lost node elsewhere, paid first, one restore at a time per target node (database.md,
+- `POST /v1/admin/nodes/{node_id}/uncordon`: Accept new instances again (also cancels a drain)
+- `GET /v1/admin/operators`: List operators
+- `POST /v1/admin/operators`: Grant operator to an existing account
+- `DELETE /v1/admin/operators/{account_id}`: Remove an operator
+- `GET /v1/admin/overview`: Fleet overview (operators only)
+- `POST /v1/admin/status/incidents`: Open an incident on the status page (instance operator)
+- `POST /v1/admin/status/incidents/{incident_id}/updates`: Add an update to an incident; `resolved` closes it (instance operator)
+- `GET /v1/admin/workloads`: System workloads
+- `POST /v1/admin/workloads`: Create a system workload
+- `DELETE /v1/admin/workloads/{workload_id}`: Delete a system workload
+- `GET /v1/admin/workloads/{workload_id}`: Get a system workload
+- `PATCH /v1/admin/workloads/{workload_id}`: Change replicas and/or spec. A spec change rolls instances (make-before-break).
+
+### github
+
+- `DELETE /v1/admin/github/app`: Forget the app's credentials (confirm_name = the app slug); repository links stop deploying
+- `GET /v1/admin/github/app`: The instance's GitHub App (404 until one is registered)
+- `POST /v1/admin/github/app`: Finish registering the instance's GitHub App with the code GitHub sent back
+- `POST /v1/admin/github/app/manifest`: Hand-off page that submits the app manifest to GitHub (operators, a browser form post)
+- `POST /v1/github/installations`: Link an installation after GitHub redirected back (humans only)
+- `DELETE /v1/projects/{project_id}/repository`: Unlink (deployments and environments stay)
+- `GET /v1/projects/{project_id}/repository`: The linked GitHub repository (404 if none)
+- `PUT /v1/projects/{project_id}/repository`: Link a repository of one of the workspace's GitHub installations (admin+, humans only)
+- `GET /v1/workspaces/{workspace_id}/github/installations`: GitHub App installations linked to the workspace, and the URL to add one
+- `DELETE /v1/workspaces/{workspace_id}/github/installations/{installation_id}`: Unlink the installation (repository links that use it are removed)
+- `GET /v1/workspaces/{workspace_id}/github/installations/{installation_id}/repositories`: Repositories the installation can access
+- `POST /webhooks/github`: GitHub App webhook receiver
+
+### imports
+
+- `GET /v1/imports/{import_id}`: An import with its report
+- `POST /v1/imports/{import_id}/cancel`: Cancel an open import (the preview environment stays)
+- `POST /v1/imports/{import_id}/cutover`: Ask for the cutover into production (always held for approval, AG-04)
+- `GET /v1/projects/{project_id}/imports`: List the project's imports, newest first (migration.md)
+- `POST /v1/projects/{project_id}/imports`: Import from Supabase and/or Vercel into a new preview environment (MG-02–MG-04)
+
+### ledger
+
+- `GET /v1/workspaces/{workspace_id}/ledgers`: Ledger definitions with totals (LG-01)
+- `POST /v1/workspaces/{workspace_id}/ledgers`: Define a ledger (admin; human-only)
+- `DELETE /v1/workspaces/{workspace_id}/ledgers/{ledger}`: Delete a ledger that has no entries (admin; human-only)
+- `PATCH /v1/workspaces/{workspace_id}/ledgers/{ledger}`: Change the floor or who may credit (admin; human-only)
+- `POST /v1/workspaces/{workspace_id}/ledgers/{ledger}/adjust`: Credit or debit by hand (admin; a token's request waits for approval `ledger.adjust`; LG-04)
+- `GET /v1/workspaces/{workspace_id}/ledgers/{ledger}/balances`: Balances, largest first
+- `GET /v1/workspaces/{workspace_id}/ledgers/{ledger}/entries`: Entries, newest first (LG-03)
+- `GET /v1/workspaces/{workspace_id}/users/{user_id}/balances`: One user's balance in every ledger of the workspace (ledgers without an entry for the user are left out)
+
+### logs
+
+- `GET /v1/deployments/{deployment_id}/logs`: Build, migration and release-command output of a deployment, oldest first
+- `GET /v1/environments/{environment_id}/logs`: Search runtime logs (bounded scan, see compute.md)
+- `GET /v1/environments/{environment_id}/logs/stream`: Live tail (Server-Sent Events; event `line` carries a LogLine, `ping` every 15 s)
+
+### me
+
+- `GET /v1/me`: Current account and its workspaces
+- `PATCH /v1/me`: Update profile
+- `POST /v1/me/mfa/totp`: Start TOTP enrollment (not active until enabled)
+- `POST /v1/me/mfa/totp/disable`: Disable TOTP
+- `POST /v1/me/mfa/totp/enable`: Confirm enrollment with a code. Returns recovery codes once.
+- `POST /v1/me/password`: Change password. Revokes all other sessions.
+- `GET /v1/me/sessions`: Active sessions
+- `DELETE /v1/me/sessions/{session_id}`: Revoke a session
+
+### members
+
+- `GET /v1/invitations/{token}`: Preview an invitation
+- `POST /v1/invitations/{token}/accept`: Accept an invitation
+- `GET /v1/workspaces/{workspace_id}/invitations`: Pending invitations
+- `POST /v1/workspaces/{workspace_id}/invitations`: Invite by email. The accept link is returned once (email delivery comes later).
+- `DELETE /v1/workspaces/{workspace_id}/invitations/{invitation_id}`: Revoke an invitation
+- `GET /v1/workspaces/{workspace_id}/members`: List members
+- `DELETE /v1/workspaces/{workspace_id}/members/{account_id}`: Remove a member, or leave when account_id is the caller
+- `PATCH /v1/workspaces/{workspace_id}/members/{account_id}`: Change role
+
+### metrics
+
+- `GET /v1/databases/{database_id}/annotations`: What changed a database's behaviour, as graph markers (insights.md,
+- `GET /v1/databases/{database_id}/metrics`: CPU, memory, connections, transactions and state of a database (OB-01)
+- `GET /v1/services/{service_id}/metrics`: CPU, memory, requests, errors, latency and state of a service in one environment (OB-01)
+
+### platform-billing
+
+- `GET /v1/admin/plans`: The platform's plans (operators)
+- `PUT /v1/admin/plans/{plan}`: Replace a plan's price, included usage, overage prices and fee rate (audited)
+- `POST /v1/admin/platform-invoices/{invoice_id}/void`: Void an open invoice (audited)
+- `POST /v1/admin/workspaces/{workspace_id}/plan`: Set a workspace's plan at once, enterprise included (audited)
+- `GET /v1/platform-invoices/{invoice_id}`: One invoice with its lines (admin+ of its workspace)
+- `GET /v1/workspaces/{workspace_id}/invoices`: The platform's invoices to this workspace, newest first (admin+)
+- `GET /v1/workspaces/{workspace_id}/plan`: The workspace's plan, its tier, price and included usage (WS-05)
+- `POST /v1/workspaces/{workspace_id}/plan`: Change the plan (owner): an upgrade at once, a downgrade at the start of next month
+- `GET /v1/workspaces/{workspace_id}/usage`: Usage of a month per meter and project, with what it costs on the plan
+
+### projects
+
+- `DELETE /v1/projects/{project_id}`: Delete (admin+). Requires typing the project name.
+- `GET /v1/projects/{project_id}`: Get a project
+- `PATCH /v1/projects/{project_id}`: Update a project
+- `GET /v1/projects/{project_id}/agents.md`: AGENTS.md generated from the project's state (AG-06)
+- `GET /v1/projects/{project_id}/summary`: Project overview for one environment (one request, every pillar)
+- `GET /v1/workspaces/{workspace_id}/projects`: List projects
+- `POST /v1/workspaces/{workspace_id}/projects`: Create a project. A `production` environment is created with it.
+
+### registry
+
+- `GET /v1/registry/jwks`: Public keys of the registry token signer (what the registry is configured with)
+- `GET /v1/registry/token`: Docker registry token service (used by docker, BuildKit and containerd, not by people)
+- `POST /v1/registry/token`: Always 404, so that clients which try the OAuth2 form first fall back to GET
+
+### services
+
+- `POST /v1/environments/{environment_id}/restart`: Rolling restart with the same images and the current variables
+- `GET /v1/environments/{environment_id}/services`: What this environment runs of each service (image, instances, URL, settings)
+- `DELETE /v1/environments/{environment_id}/services/{service_id}`: Stop running the service in this environment (admin+; the definition stays)
+- `GET /v1/environments/{environment_id}/services/{service_id}`: Get what an environment runs of a service
+- `PATCH /v1/environments/{environment_id}/services/{service_id}`: Change replicas, resources, sleep or public exposure in this environment
+- `GET /v1/environments/{environment_id}/services/{service_id}/runs`: Recent runs of a cron service (newest first, at most 100)
+- `POST /v1/environments/{environment_id}/services/{service_id}/runs`: Run a cron service now
+- `GET /v1/projects/{project_id}/services`: Service definitions of the project
+- `POST /v1/projects/{project_id}/services`: Create a service definition (deployments also create the ones listed in oxarium.toml)
+- `DELETE /v1/services/{service_id}`: Delete the definition (admin+, humans only; confirm_name = service name)
+- `GET /v1/services/{service_id}`: Get a service definition
+- `PATCH /v1/services/{service_id}`: Change the definition; applies from the next deployment (oxarium.toml wins where it sets a key)
+
+### system
+
+- `GET /healthz`: Liveness
+- `GET /llms-full.txt`: The platform documentation for agents in one file
+- `GET /llms.txt`: Index of the platform documentation for agents (AG-06)
+- `GET /readyz`: Readiness (database reachable)
+- `GET /v1/meta`: Instance metadata
+- `GET /v1/status`: Platform status as published on the status page (OB-03)
+
+### tokens
+
+- `GET /v1/workspaces/{workspace_id}/tokens`: Active API tokens (admin+)
+- `POST /v1/workspaces/{workspace_id}/tokens`: Create an API token. The secret is returned once.
+- `DELETE /v1/workspaces/{workspace_id}/tokens/{token_id}`: Revoke
+
+### users
+
+- `GET /v1/projects/{project_id}/users`: People who use this project (AU-06, AT-05)
+- `GET /v1/workspaces/{workspace_id}/users`: Every person of the workspace
+- `DELETE /v1/workspaces/{workspace_id}/users/{user_id}`: Erase the person from the whole workspace (admin; human-only; UU PDP)
+- `GET /v1/workspaces/{workspace_id}/users/{user_id}`: One person with projects used, attributes and sessions
+- `PATCH /v1/workspaces/{workspace_id}/users/{user_id}/attributes`: Set or clear (null) attribute values of one person
+- `POST /v1/workspaces/{workspace_id}/users/{user_id}/ban`: Ban (admin; a token's request waits for approval `user.ban`)
+- `GET /v1/workspaces/{workspace_id}/users/{user_id}/export`: Everything stored about the person (admin; human-only; UU PDP)
+- `POST /v1/workspaces/{workspace_id}/users/{user_id}/sessions/revoke`: Sign the person out everywhere
+- `POST /v1/workspaces/{workspace_id}/users/{user_id}/unban`: Lift a ban
+
+### variables
+
+- `GET /v1/environments/{environment_id}/variables`: Variable keys (values are write-only and never returned)
+- `DELETE /v1/environments/{environment_id}/variables/{key}`: Delete a variable
+- `PUT /v1/environments/{environment_id}/variables/{key}`: Create or replace a variable
+
+### webhooks
+
+- `GET /v1/environments/{environment_id}/webhooks`: Webhook endpoints of the environment's backend (AU-07)
+- `POST /v1/environments/{environment_id}/webhooks`: Add an endpoint (at most `limits.webhooks_per_environment`, else 409 webhook_limit_reached)
+- `POST /v1/projects/{project_id}/webhook-signing-key/rotate`: New Ed25519 signing key; the previous one stays listed for 24 hours (admin)
+- `POST /v1/webhook-deliveries/{delivery_id}/redeliver`: Send the same event again (same X-Event-Id)
+- `DELETE /v1/webhooks/{webhook_id}`: Remove the endpoint
+- `PATCH /v1/webhooks/{webhook_id}`: Change URL, events or enabled
+- `GET /v1/webhooks/{webhook_id}/deliveries`: Delivery log, newest first (30 days)
+- `POST /v1/webhooks/{webhook_id}/test`: Send a signed `webhook.test` event now
+
+### workspaces
+
+- `GET /v1/workspaces`: Workspaces the caller belongs to (a token sees only its own workspace)
+- `POST /v1/workspaces`: Create a workspace (caller becomes owner)
+- `DELETE /v1/workspaces/{workspace_id}`: Delete (owner). Requires typing the workspace name.
+- `GET /v1/workspaces/{workspace_id}`: Get a workspace
+- `PATCH /v1/workspaces/{workspace_id}`: Rename (owner). The slug does not change, so links keep working.
+- `GET /v1/workspaces/{workspace_id}/summary`: Workspace overview — counts, users, revenue, traffic, per project (WS-06)
+
+## Problem codes
+
+Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
+
+### bad_request
+
+- See the operation's own description in the API reference.
+
+### validation_failed
+
+- 422: disabling a method that is the only one enabled (auth)
+- 422: Google method on without credentials (auth)
+- 422: sign-in enabled, or `email_code` / `password` on, while `sender.source` is `none` (no instance sender and no workspace sender) (auth)
+- 422: value does not match its definition (auth)
+- 422: webhook URL resolves to a private address (auth)
+- 422: amount outside a top-up's range (billing)
+
+### unauthenticated
+
+- 401: `POST /webhooks/github` with a bad signature, or while no app is registered (compute)
+
+### invalid_credentials
+
+- See the operation's own description in the API reference.
+
+### mfa_invalid
+
+- See the operation's own description in the API reference.
+
+### session_expired
+
+- See the operation's own description in the API reference.
+
+### csrf_rejected
+
+- See the operation's own description in the API reference.
+
+### forbidden
+
+- 403: project credits a ledger with `credit_by: admins` (billing)
+
+### not_found
+
+- 404: user of another workspace, or unknown (auth)
+- 404: product inactive or unknown (billing)
+- 404: ledger unknown or out of the project's scope (billing)
+
+### conflict
+
+- 409: review of a payment that is not `awaiting_review` (billing)
+- 409: `start` before the upload exists, or twice (compute)
+- 409: delete a service that still runs somewhere (compute)
+- 409: `canceled` (migration)
+
+### already_set_up
+
+- See the operation's own description in the API reference.
+
+### setup_token_invalid
+
+- See the operation's own description in the API reference.
+
+### name_taken
+
+- 409: attribute name in use (auth)
+- 409: service name in use (compute)
+
+### email_taken
+
+- See the operation's own description in the API reference.
+
+### sign_in_required
+
+- See the operation's own description in the API reference.
+
+### last_owner
+
+- See the operation's own description in the API reference.
+
+### confirmation_mismatch
+
+- See the operation's own description in the API reference.
+
+### production_protected
+
+- See the operation's own description in the API reference.
+
+### approval_not_pending
+
+- See the operation's own description in the API reference.
+
+### mfa_setup_required
+
+- See the operation's own description in the API reference.
+
+### last_operator
+
+- See the operation's own description in the API reference.
+
+### node_not_drained
+
+- See the operation's own description in the API reference.
+
+### variable_managed
+
+- See the operation's own description in the API reference.
+
+### database_exists
+
+- See the operation's own description in the API reference.
+
+### database_busy
+
+- See the operation's own description in the API reference.
+
+### database_not_ready
+
+- See the operation's own description in the API reference.
+
+### query_failed
+
+- See the operation's own description in the API reference.
+
+### extension_not_allowed
+
+- See the operation's own description in the API reference.
+
+### extension_in_use
+
+- See the operation's own description in the API reference.
+
+### restore_target_out_of_range
+
+- See the operation's own description in the API reference.
+
+### approval_invalid
+
+- See the operation's own description in the API reference.
+
+### compute_not_ready
+
+- 409: compute not configured (`APPS_DOMAIN` unset or no HTTP router image) (compute)
+
+### builds_unavailable
+
+- 409: source needs a build and no builder exists (compute)
+
+### source_too_large
+
+- 413: Source size (compressed) (compute)
+- 413: upload larger than the limit (compute)
+
+### deployment_in_progress
+
+- 409: cancel after `migrating` started (compute)
+
+### deployment_not_promotable
+
+- 409: promote of a deployment that is not `ready`, or into its own environment (compute)
+
+### no_rollback_target
+
+- 409: rollback with no earlier `ready` deployment, or to one whose images were pruned (compute)
+
+### domain_taken
+
+- 409: hostname in use on the instance (compute)
+
+### preview_limit
+
+- 409: more previews than allowed (compute)
+
+### import_in_progress
+
+- See the operation's own description in the API reference.
+
+### import_not_ready
+
+- See the operation's own description in the API reference.
+
+### migration_changed
+
+- 422: changed migration file (compute)
+
+### migration_lock_timeout
+
+- See the operation's own description in the API reference.
+
+### github_not_configured
+
+- 409: GitHub App not registered / repository not linked (compute)
+
+### repository_not_linked
+
+- 409: GitHub App not registered / repository not linked (compute)
+
+### github_state_invalid
+
+- 422: GitHub `state` unknown, used, expired or issued to another account (compute)
+
+### tier_limit_exceeded
+
+- 422: replicas, resources or `sleep_after_s` beyond the service's tier (compute)
+
+### not_supported
+
+- 501: domains without a certificate issuer, logs without object storage, deploy settings or registry credentials without compute (compute)
+- 501: `POST /v1/workspaces/{id}/plan` (platform-billing)
+
+### auth_not_ready
+
+- 409: auth not configured on the instance (auth)
+
+### auth_disabled
+
+- 409: auth not enabled for the workspace (auth)
+- 409: billing not available on the instance / auth not enabled for the workspace (billing)
+
+### issuer_in_use
+
+- 409: changing the slug or sign-in domain with users present (auth)
+
+### session_attributes_too_large
+
+- 422: too many `include_in_session` attributes (auth)
+
+### webhook_limit_reached
+
+- See the operation's own description in the API reference.
+
+### database_unavailable
+
+- 503: Workspace DB restoring, moving or failed (auth)
+- 503: Workspace DB unavailable (billing)
+
+### billing_not_ready
+
+- 409: billing not available on the instance / auth not enabled for the workspace (billing)
+
+### ledger_not_enabled
+
+- 409: balances not turned on by the operator (billing)
+
+### no_payment_connection
+
+- 409: checkout with no connection in effect for the environment's mode (billing)
+
+### connection_check_failed
+
+- 422: credentials refused by the provider (billing)
+
+### user_required
+
+- 422: guest checkout of a subscription or top-up (billing)
+
+### insufficient_balance
+
+- 409: debit below the floor (billing)
+
+### idempotency_key_reused
+
+- 409: idempotency key reused with other parameters (billing)
+
+### rate_limited
+
+- See the operation's own description in the API reference.
+
+### overloaded
+
+- 503: `password` (auth)
+
+### payload_too_large
+
+- See the operation's own description in the API reference.
+
+### internal
+
+- 502: GitHub does not answer, or not as expected (compute)
