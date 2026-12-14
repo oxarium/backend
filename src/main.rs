@@ -189,6 +189,7 @@ async fn run(config: Config) -> Result<(), String> {
     background.push(oxarium_backend::imports::spawn_worker(&state));
     let analytics = oxarium_backend::analytics::spawn_worker(&state);
     background.extend(oxarium_backend::mailer::spawn_worker(&state));
+    background.extend(oxarium_backend::http::hold::spawn_signals(state.hold.clone()));
     background.extend(oxarium_backend::alerts::spawn(&state));
     background.push(oxarium_backend::status::spawn(&state));
     // One signal stops both listeners; each drains its own connections

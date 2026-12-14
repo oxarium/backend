@@ -3,6 +3,7 @@
 pub mod cookies;
 pub mod extract;
 pub mod handlers;
+pub mod hold;
 pub mod inflight;
 pub mod middleware;
 pub mod spa;
@@ -402,6 +403,8 @@ pub fn router(state: AppState) -> Router {
     routes
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(from_fn_with_state(state.api_in_flight.clone(), inflight::limit))
+        // Outside the in-flight cap: requests waiting out a hold take no slot.
+        .layer(from_fn_with_state(state.hold.clone(), hold::gate))
         .layer(axum::middleware::from_fn(middleware::change_reason))
         .layer(from_fn_with_state(state.clone(), middleware::csrf))
         .layer(cors(&state))

@@ -100,6 +100,8 @@ pub struct AppInner {
     pub mailer: crate::mailer::Mailer,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
+    /// A planned control-database restart (self-host.md "upgrade").
+    pub hold: crate::http::hold::Hold,
     pub agent_in_flight: crate::http::inflight::InFlight,
     /// Audit events written after the request's work (batched).
     pub audit_queue: crate::audit_queue::AuditQueue,
@@ -143,6 +145,7 @@ impl AppState {
             tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             setup,
             api_in_flight: crate::http::inflight::InFlight::new("api", "/v1/", config_limits.0),
+            hold: crate::http::hold::Hold::default(),
             agent_in_flight: crate::http::inflight::InFlight::new("agent", "/agent/v1/", config_limits.1)
                 .with_retryable_writes(),
             fleet,
