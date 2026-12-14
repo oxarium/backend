@@ -265,10 +265,7 @@ fn mail_domain(from: &str) -> Option<String> {
 /// The TXT records at `name` that start with `tag` (case ignored), judged.
 fn judge(name: String, found: Result<Vec<String>, String>, tag: &str) -> DnsCheck {
     let records: Vec<String> = match found {
-        Ok(all) => all
-            .into_iter()
-            .filter(|r| r.trim_start().get(..tag.len()).is_some_and(|head| head.eq_ignore_ascii_case(tag)))
-            .collect(),
+        Ok(all) => all.into_iter().filter(|r| has_version_tag(r, tag)).collect(),
         Err(reason) => {
             tracing::debug!(%name, %reason, "sender TXT lookup failed");
             return DnsCheck { name, status: "unknown", records: Vec::new(), policy: None };
@@ -279,7 +276,32 @@ fn judge(name: String, found: Result<Vec<String>, String>, tag: &str) -> DnsChec
         1 => "ok",
         _ => "invalid",
     };
+    // The domain owner's text: bounded before it is returned.
+    let records = records.into_iter().take(RECORDS_SHOWN).map(|r| cut(r, RECORD_BYTES)).collect();
     DnsCheck { name, status, records, policy: None }
+}
+
+const RECORDS_SHOWN: usize = 5;
+const RECORD_BYTES: usize = 512;
+
+/// `tag` (case ignored) followed by a space, `;` or the end (RFC 7208
+/// 4.5: `v=spf10` is not SPF).
+fn has_version_tag(record: &str, tag: &str) -> bool {
+    let record = record.trim_start();
+    record.get(..tag.len()).is_some_and(|head| head.eq_ignore_ascii_case(tag))
+        && matches!(record.as_bytes().get(tag.len()), None | Some(b' ' | b';'))
+}
+
+/// At most `max` bytes, on a character boundary.
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 /// The `p=` tag of a DMARC record.
@@ -296,6 +318,7 @@ pub async fn sender_dns(state: &AppState, caller: &Caller, workspace_id: Uuid) -
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceAuthRead)?;
     ensure_ready(state)?;
+    state.limits.sender_dns_workspace.check(&workspace_id)?;
     let row = repo::enduser::settings(&state.db, workspace_id).await?;
     let from = match row.as_ref().filter(|r| r.smtp_host.is_some()) {
         Some(row) => row.sender_from.clone(),
@@ -313,6 +336,33 @@ pub async fn sender_dns(state: &AppState, caller: &Caller, workspace_id: Uuid) -
         dmarc.policy = dmarc.records.first().and_then(|r| dmarc_policy(r));
     }
     Ok(SenderDns { domain: Some(domain), spf: Some(spf), dmarc: Some(dmarc) })
+}
+
+#[cfg(test)]
+mod sender_dns_tests {
+    use super::{cut, has_version_tag, mail_domain};
+
+    #[test]
+    fn version_tags_are_exact() {
+        assert!(has_version_tag("v=spf1 -all", "v=spf1"));
+        assert!(has_version_tag("V=SPF1", "v=spf1"));
+        assert!(!has_version_tag("v=spf10 -all", "v=spf1"));
+        assert!(has_version_tag("v=DMARC1;p=none", "v=DMARC1"));
+        assert!(!has_version_tag("v=DMARC10; p=none", "v=DMARC1"));
+    }
+
+    #[test]
+    fn records_are_cut_on_a_character_boundary() {
+        assert_eq!(cut("ab\u{e9}".to_owned(), 3), "ab");
+        assert_eq!(cut("abc".to_owned(), 512), "abc");
+    }
+
+    #[test]
+    fn the_domain_comes_from_the_address() {
+        assert_eq!(mail_domain("Biome <login@Biome.example>").as_deref(), Some("biome.example"));
+        assert_eq!(mail_domain("login@biome.example").as_deref(), Some("biome.example"));
+        assert_eq!(mail_domain("nobody"), None);
+    }
 }
 
 /// A DNS name (not an address literal: the last label has a letter).
