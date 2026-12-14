@@ -609,8 +609,32 @@ impl From<sqlx::Error> for AppError {
                 err.pool_exhausted = true;
                 err
             }
+            // The control database went away under the request (a restart,
+            // a crash): temporary, so 503 with Retry-After, not 500.
+            err if connection_lost(&err) => {
+                tracing::warn!(error = %err, "control database connection lost");
+                let mut lost = Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::DatabaseUnavailable,
+                    "The database is restarting; retry shortly.",
+                );
+                lost.retry_after = Some(2);
+                lost
+            }
             err => Self::internal(format_args!("database: {err}")),
         }
+    }
+}
+
+/// The connection was cut or refused (`57P01` admin shutdown, `57P02`
+/// crash shutdown, `57P03` cannot connect now, I/O, a closed pool):
+/// nothing about the request itself.
+pub(crate) fn connection_lost(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Database(db) => matches!(db.code().as_deref(), Some("57P01" | "57P02" | "57P03")),
+        sqlx::Error::Protocol(text) => text.contains("closed") || text.contains("unexpected end"),
+        _ => false,
     }
 }
 
@@ -643,5 +667,20 @@ pub fn unique_violation(err: &sqlx::Error) -> Option<&str> {
     match err {
         sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => db.constraint(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_connection_is_a_temporary_503() {
+        let io = sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+        let err = AppError::from(io);
+        assert_eq!(err.problem.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.retry_after(), Some(2));
+        let other = AppError::from(sqlx::Error::RowNotFound);
+        assert_eq!(other.problem.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
