@@ -145,6 +145,8 @@ pub struct Hooks {
     issuer: RwLock<Arc<dyn Issuer>>,
     /// An issuer other than the placeholder is in place.
     issuing: std::sync::atomic::AtomicBool,
+    /// A sweep is running (one at a time per replica; it may take most of a minute).
+    sweeping: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Hooks {
@@ -153,6 +155,7 @@ impl Default for Hooks {
             resolver: RwLock::new(Arc::new(DohResolver)),
             issuer: RwLock::new(Arc::new(NoIssuer)),
             issuing: std::sync::atomic::AtomicBool::new(false),
+            sweeping: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -376,28 +379,74 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
 
 /// How long one sweep starts new domain steps.
 const SWEEP_FOR: std::time::Duration = std::time::Duration::from_secs(50);
+/// How soon a step the CA is waiting on is taken again within a sweep.
+const ROUND_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Checks the domains that are due (the minute job calls this).
+/// Starts [`maintenance`] beside the minute job (its rounds must not hold up the jobs after it),
+/// unless the last one is still running.
+pub fn spawn_maintenance(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    if state.compute.domains.sweeping.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    /// Clears the flag however the sweep ends (a panic included).
+    struct Done(AppState);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.compute.domains.sweeping.store(false, Ordering::Release);
+        }
+    }
+    let done = Done(state.clone());
+    tokio::spawn(async move {
+        maintenance(&done.0).await;
+        drop(done);
+    });
+}
+
+/// Checks the domains that are due (the minute job calls this). A step the CA is waiting on
+/// (next check within `ROUND_GAP`) is taken again every `ROUND_GAP` until `SWEEP_FOR` runs out,
+/// so a certificate takes a few rounds, not a step a minute.
 pub async fn maintenance(state: &AppState) {
+    // A slow CA must not make the sweep overrun its minute: the rest waits for the next one.
+    let deadline = tokio::time::Instant::now() + SWEEP_FOR;
+    loop {
+        if !round(state, deadline).await {
+            return;
+        }
+        if tokio::time::Instant::now() + ROUND_GAP >= deadline {
+            return;
+        }
+        match repo::domains::due_within(&state.db, ROUND_GAP.as_secs_f64()).await {
+            Ok(true) => tokio::time::sleep(ROUND_GAP).await,
+            Ok(false) => return,
+            Err(err) => {
+                tracing::warn!(error = %err, "looking for waiting certificate steps failed");
+                return;
+            }
+        }
+    }
+}
+
+/// The due domains, then the platform hosts; false when the domains cannot be listed.
+async fn round(state: &AppState, deadline: tokio::time::Instant) -> bool {
     let due = match repo::domains::due(&state.db, 20).await {
         Ok(due) => due,
         Err(err) => {
             tracing::warn!(error = %err, "listing domains to check failed");
-            return;
+            return false;
         }
     };
-    // A slow CA must not make the sweep overrun its minute: the rest waits for the next one.
-    let deadline = tokio::time::Instant::now() + SWEEP_FOR;
     for id in due {
         if tokio::time::Instant::now() >= deadline {
             tracing::info!("domain sweep out of time; the rest is checked next minute");
-            break;
+            return true;
         }
         if let Err(err) = advance(state, id).await {
             tracing::warn!(domain_id = %id, error = ?err, "checking a domain failed");
         }
     }
     super::platform_hosts::sweep(state, deadline).await;
+    true
 }
 
 /// Revokes (best effort) the certificate of a removed domain.

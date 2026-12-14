@@ -4443,3 +4443,31 @@ async fn platform_hosts_get_their_own_certificates() {
     sweep().await;
     assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), asked);
 }
+
+/// The sweep takes a step the CA is waiting on again within the same minute: one sweep takes a
+/// platform host from new to active (challenge, then the certificate 5 s later).
+#[tokio::test]
+async fn one_sweep_takes_a_certificate_through_its_steps() {
+    let _ = logs();
+    let c = Cluster::start_with(|env| {
+        env.insert("ACME_DIRECTORY_URL".to_owned(), "https://ca.example/directory".to_owned());
+        env.insert("ACME_HOSTS".to_owned(), "true".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let issuer = Arc::new(FakeIssuer::default());
+    app.state.compute.domains.set_issuer(issuer.clone());
+    let (project, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "rounds").await;
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let started = std::time::Instant::now();
+    oxarium_backend::compute::domains::maintenance(&app.state).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM platform_hosts WHERE hostname = $1")
+        .bind(&host)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(status, "active", "one sweep, two steps");
+    assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(2));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}

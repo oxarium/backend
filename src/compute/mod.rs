@@ -413,7 +413,7 @@ pub async fn maintenance(state: &AppState) {
         tracing::warn!(error = ?err, "queueing image prunes failed");
     }
     retention::maintenance(state).await;
-    domains::maintenance(state).await;
+    domains::spawn_maintenance(state);
     logs::maintenance(state).await;
     builds::run(state).await;
     if let Err(err) = crate::service::previews::expire(state).await {

@@ -109,6 +109,17 @@ pub async fn due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx:
     .await
 }
 
+/// A domain or platform host is due within `seconds` (a certificate step waiting on the CA).
+pub async fn due_within(db: impl PgExecutor<'_>, seconds: f64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE next_check_at <= now() + make_interval(secs => $1)) \
+             OR EXISTS (SELECT 1 FROM platform_hosts WHERE next_check_at <= now() + make_interval(secs => $1))",
+    )
+    .bind(seconds)
+    .fetch_one(db)
+    .await
+}
+
 pub struct Checked<'a> {
     pub status: &'a str,
     pub status_message: Option<&'a str>,
