@@ -71,6 +71,39 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `oxa audit list`: List audit events, newest first (filters by project only with --project)
 - `oxa members`: Workspace members
 - `oxa members list`: List members of the workspace
+- `oxa users`: End users: the people who sign in to the workspace's apps
+- `oxa users list`: List the people who use the project (or, with --workspace-wide, the whole workspace)
+- `oxa users show`: One person: projects used, attributes, open sessions
+- `oxa users ban`: Ban a person from every project (--reason is required; a token's request waits for approval)
+- `oxa users unban`: Lift a ban (a token's request waits for approval)
+- `oxa users sign-out`: Sign the person out everywhere (sessions and refresh tokens)
+- `oxa users export`: Everything stored about the person, as JSON (human-only in the API)
+- `oxa users delete`: Erase the person from the whole workspace (human-only in the API; cannot be undone)
+- `oxa users set`: Set attribute values: name=value (JSON when it parses, otherwise text); `name=` clears one
+- `oxa attributes`: Attribute definitions of end users
+- `oxa attributes list`: Definitions the project sees (its own and the workspace's)
+- `oxa attributes define`: Define an attribute of the project (or, with --workspace-wide, of the workspace)
+- `oxa attributes update`: Change who writes, the session flag, the default or the rules of an attribute
+- `oxa attributes delete`: Delete a definition and every stored value (human-only in the API)
+- `oxa auth`: End-user sign-in settings of the workspace and the project
+- `oxa auth show`: Sign-in settings of the workspace, and of the project when one is selected
+- `oxa auth enable`: Turn end-user sign-in on for the workspace (admin; human-only)
+- `oxa auth disable`: Turn end-user sign-in off for the workspace (admin; human-only)
+- `oxa auth configure`: Change the workspace's sign-in settings; everything not given is kept
+- `oxa auth project`: Change the project's branding, methods turned off and redirect URIs
+- `oxa auth rotate-key`: New secret key for the environment's backend; the old one stays valid 24 hours
+- `oxa ledger`: Ledgers: balances and adjustments by hand
+- `oxa ledger list`: Ledgers of the workspace with their totals
+- `oxa ledger balance`: One person's balance in every ledger (or in one)
+- `oxa ledger balances`: Balances of a ledger, largest first
+- `oxa ledger adjust`: Credit or debit a balance by hand (--reason is required; a token's request waits for approval)
+- `oxa billing`: Payments: connections, products, payments, webhook redelivery
+- `oxa billing connections`: Payment connections of the project (its own and the ones in effect)
+- `oxa billing connect`: Configure a payment connection (a token's request waits for approval)
+- `oxa billing products`: Products and prices
+- `oxa billing payments`: Payments, newest first
+- `oxa billing redeliver`: Send a payment's failed webhook deliveries again (the same event id)
+- `oxa analytics`: Web analytics of the project (with sign-ups and revenue), or the workspace summary
 - `oxa db`: Managed Postgres: one database per environment
 - `oxa db list`: List the project's databases (one per environment)
 - `oxa db info`: Status, size and quota, connections, connection details and backup window
@@ -117,13 +150,15 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `oxa migrations plan`: Which files are pending and which statements are destructive (changes nothing)
 - `oxa migrations apply`: Apply the pending files in name order (shows the plan first)
 - `oxa migrations list`: Migrations already applied to the database
-- `oxa import`: Import from Supabase and Vercel into a preview, then cut over on approval
+- `oxa import`: Import from Biome, Supabase or Vercel into a preview, then cut over on approval
+- `oxa import biome`: Import a Biome Aplikasi (users, balances, plans, history) into a new preview environment
 - `oxa import supabase`: Import a Supabase database and its users into a new preview environment
 - `oxa import vercel`: Import a Vercel project's variables, domains and settings into a new preview environment
 - `oxa import status`: An import's state and report [default: the project's newest import]
 - `oxa import cutover`: Ask for the cutover into production; always held for a human's approval
 - `oxa import cancel`: Cancel an open import (the preview environment stays)
 - `oxa init`: Start a project from a template (writes files, calls no API)
+- `oxa agents-md`: Write the project's agent guide into AGENTS.md, between its marker lines
 - `oxa mcp`: Run the MCP server on stdio (for Claude Code, Cursor, Codex)
 
 ## MCP tools (`oxa mcp`)
@@ -162,7 +197,7 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `ledger_balance`: Balances of a ledger, largest first, or one user's balance in every ledger.
 - `logs_query`: Read recent runtime log lines of an environment, filtered by service, deployment, time or text.
 - `migration_cutover`: Ask for an import's cutover into production. Always held for human approval.
-- `migration_import`: Import Supabase and/or Vercel into a new preview, verify it, ask for the cutover approval.
+- `migration_import`: Import Supabase or Biome and/or Vercel into a new preview, verify it, ask for the cutover approval.
 - `migration_status`: An import's state, report and next step; waits up to wait_seconds for it to settle.
 - `project_create`: Create a project. A production environment is created with it.
 - `project_list`: List projects in the workspace.
