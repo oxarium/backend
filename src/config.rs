@@ -326,6 +326,8 @@ pub struct Config {
     pub platform: crate::platform::PlatformConfig,
     /// The installation's Telegram bot for alerts (`TELEGRAM_*`, OB-02).
     pub telegram: Option<crate::alerts::telegram::TelegramConfig>,
+    /// Where the status page is published (`STATUS_S3_*`, OB-03).
+    pub status: crate::status::StatusConfig,
 }
 
 impl fmt::Debug for Config {
@@ -360,6 +362,7 @@ impl fmt::Debug for Config {
             .field("billing", &self.billing)
             .field("platform", &self.platform)
             .field("telegram", &self.telegram)
+            .field("status", &self.status)
             .finish()
     }
 }
@@ -581,6 +584,7 @@ impl Config {
         let billing = crate::billing::config::parse(&get, &mut errors);
         let platform = crate::platform::parse_config(&get, &mut errors);
         let telegram = crate::alerts::telegram::parse(&get, &mut errors);
+        let status = crate::status::parse(&get, &mut errors);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
             errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
         }
@@ -621,6 +625,7 @@ impl Config {
             billing,
             platform,
             telegram,
+            status,
         })
     }
 

@@ -35,6 +35,7 @@ pub mod repo;
 pub mod server;
 pub mod service;
 pub mod state;
+pub mod status;
 pub mod telemetry;
 pub mod totp;
 pub mod validation;

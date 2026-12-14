@@ -174,6 +174,11 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/alert-channels/{channel_id}/test", post(handlers::alerts::test_channel))
         .route("/webhooks/telegram", post(handlers::alerts::telegram_webhook))
+        .route("/v1/status", get(handlers::status::document))
+        .route("/status.json", get(handlers::status::document))
+        .route("/status", get(handlers::status::page))
+        .route("/v1/admin/status/incidents", post(handlers::status::create_incident))
+        .route("/v1/admin/status/incidents/{incident_id}/updates", post(handlers::status::add_update))
         .route("/alerts/confirm", get(handlers::alerts::confirm))
         .route(
             "/webhooks/github",

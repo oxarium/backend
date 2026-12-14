@@ -190,6 +190,7 @@ async fn run(config: Config) -> Result<(), String> {
     let analytics = oxarium_backend::analytics::spawn_worker(&state);
     background.extend(oxarium_backend::mailer::spawn_worker(&state));
     background.extend(oxarium_backend::alerts::spawn(&state));
+    background.push(oxarium_backend::status::spawn(&state));
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);

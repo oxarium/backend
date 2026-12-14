@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxarium status</title>
+<style>
+  :root { color-scheme: light dark; --ok: #2e9e5b; --warn: #d99a1e; --bad: #d1453b; --none: #9aa1ab; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  nav button { font: inherit; background: none; border: 1px solid var(--none); border-radius: 4px; padding: 0.1rem 0.5rem; cursor: pointer; }
+  nav button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
+  .banner { margin: 1.5rem 0; padding: 0.9rem 1rem; border-radius: 6px; color: #fff; font-weight: 600; }
+  .operational { background: var(--ok); } .degraded { background: var(--warn); } .outage { background: var(--bad); } .stale { background: var(--none); }
+  .component { margin: 1.2rem 0; }
+  .row { display: flex; justify-content: space-between; }
+  .bars { display: flex; gap: 1px; margin-top: 0.3rem; height: 1.6rem; }
+  .bars span { flex: 1; border-radius: 1px; }
+  .bars .unknown { background: var(--none); opacity: 0.35; }
+  .incident { border-left: 4px solid var(--warn); padding: 0.3rem 0.9rem; margin: 1rem 0; }
+  .incident p { margin: 0.3rem 0; }
+  small, .muted { color: var(--none); }
+</style>
+</head>
+<body>
+<header>
+  <h1 data-t="title">Oxarium status</h1>
+  <nav><button data-lang="id">Indonesia</button> <button data-lang="en">English</button></nav>
+</header>
+<div id="banner" class="banner stale" data-t="loading">Loading…</div>
+<section id="incidents"></section>
+<section id="components"></section>
+<p class="muted"><small id="updated"></small></p>
+<noscript><p>This page needs JavaScript to read <a href="status.json">status.json</a>.</p></noscript>
+<script>
+(function () {
+  "use strict";
+  var T = {
+    en: {
+      title: "Oxarium status", loading: "Loading…",
+      operational: "All systems operational", degraded: "Some systems are degraded", outage: "Some systems are down",
+      stale: "No update since {t}: the status below may be out of date.",
+      unreachable: "The status could not be read.", updated: "Updated {t}",
+      s_operational: "Operational", s_degraded: "Degraded", s_outage: "Outage",
+      api: "API and dashboard", database_routing: "Database routing", app_routing: "App routing",
+      builds: "Builds and deploys", auth: "Sign-in", payments: "Payments and webhooks",
+      investigating: "Investigating", identified: "Identified", monitoring: "Monitoring", resolved: "Resolved",
+      days: "90 days ago", today: "Today"
+    },
+    id: {
+      title: "Status Oxarium", loading: "Memuat…",
+      operational: "Semua sistem berjalan normal", degraded: "Sebagian sistem terganggu", outage: "Sebagian sistem mati",
+      stale: "Tidak ada pembaruan sejak {t}: status di bawah mungkin sudah usang.",
+      unreachable: "Status tidak dapat dibaca.", updated: "Diperbarui {t}",
+      s_operational: "Normal", s_degraded: "Terganggu", s_outage: "Mati",
+      api: "API dan dasbor", database_routing: "Routing database", app_routing: "Routing aplikasi",
+      builds: "Build dan deploy", auth: "Masuk (sign-in)", payments: "Pembayaran dan webhook",
+      investigating: "Diselidiki", identified: "Penyebab ditemukan", monitoring: "Dipantau", resolved: "Selesai",
+      days: "90 hari lalu", today: "Hari ini"
+    }
+  };
+  var saved = null;
+  try { saved = localStorage.getItem("lang"); } catch (e) {}
+  var lang = saved || ((navigator.language || "").toLowerCase().indexOf("id") === 0 ? "id" : "en");
+  var doc = null, failed = false;
+
+  function t(key, at) { var s = T[lang][key] || key; return at ? s.replace("{t}", at) : s; }
+  function when(iso) { return new Date(iso).toLocaleString(lang === "id" ? "id-ID" : "en-GB", { dateStyle: "medium", timeStyle: "short" }); }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  function render() {
+    document.documentElement.lang = lang;
+    document.title = t("title");
+    document.querySelectorAll("[data-t]").forEach(function (e) { if (e.id !== "banner") e.textContent = t(e.getAttribute("data-t")); });
+    document.querySelectorAll("nav button").forEach(function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-lang") === lang)); });
+    var banner = document.getElementById("banner");
+    if (!doc) { banner.className = "banner stale"; banner.textContent = failed ? t("unreachable") : t("loading"); return; }
+    var age = Date.now() - new Date(doc.updated_at).getTime();
+    if (age > 3 * 60 * 1000) { banner.className = "banner stale"; banner.textContent = t("stale", when(doc.updated_at)); }
+    else { banner.className = "banner " + doc.status; banner.textContent = t(doc.status); }
+    var inc = document.getElementById("incidents"); inc.textContent = "";
+    (doc.incidents || []).forEach(function (i) {
+      var box = el("div", "incident");
+      box.appendChild(el("strong", null, i.title));
+      box.appendChild(el("p", "muted", i.components.map(function (c) { return t(c); }).join(", ")));
+      (i.updates || []).slice().reverse().forEach(function (u) {
+        var p = el("p"); p.appendChild(el("strong", null, t(u.status) + " ")); p.appendChild(document.createTextNode(u.message + " "));
+        p.appendChild(el("small", null, when(u.at))); box.appendChild(p);
+      });
+      inc.appendChild(box);
+    });
+    var list = document.getElementById("components"); list.textContent = "";
+    doc.components.forEach(function (c) {
+      var box = el("div", "component"), row = el("div", "row");
+      row.appendChild(el("strong", null, t(c.name) + (c.region ? " (" + c.region + ")" : "")));
+      row.appendChild(el("span", null, t("s_" + c.status)));
+      box.appendChild(row);
+      var bars = el("div", "bars");
+      c.history.forEach(function (d) { var b = el("span", d.status); b.title = d.day + ": " + (d.status === "unknown" ? "-" : t("s_" + d.status)); bars.appendChild(b); });
+      box.appendChild(bars);
+      var ends = el("div", "row"); ends.appendChild(el("small", null, t("days"))); ends.appendChild(el("small", null, t("today")));
+      box.appendChild(ends);
+      list.appendChild(box);
+    });
+    document.getElementById("updated").textContent = t("updated", when(doc.updated_at));
+  }
+
+  function load() {
+    fetch("status.json", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (d) { doc = d; failed = false; render(); })
+      .catch(function () { failed = true; render(); });
+  }
+
+  document.querySelectorAll("nav button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      lang = b.getAttribute("data-lang");
+      try { localStorage.setItem("lang", lang); } catch (e) {}
+      render();
+    });
+  });
+  render(); load(); setInterval(load, 60000); setInterval(render, 30000);
+})();
+</script>
+</body>
+</html>
