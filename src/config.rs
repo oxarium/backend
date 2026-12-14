@@ -305,7 +305,9 @@ pub struct Config {
     pub dashboard_dir: Option<PathBuf>,
     pub trusted_proxies: Vec<IpNet>,
     /// `host[:port]` entries exempt from the outbound address check
-    /// (`OUTBOUND_ALLOW_HOSTS`; see [`crate::outbound`]).
+    /// (`OUTBOUND_ALLOW_HOSTS`; see [`crate::outbound`]). Tests and local
+    /// stand-ins only, never in production: every tenant's webhooks may
+    /// then reach these hosts, over plain http too.
     pub outbound_allow: Vec<String>,
     /// Vercel's REST API for imports (`VERCEL_API_URL`, migration.md).
     pub vercel_api_url: String,
