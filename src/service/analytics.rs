@@ -78,8 +78,8 @@ impl From<SeriesRow> for Point {
     }
 }
 
-/// `AnalyticsTotals`. The numbers of auth and billing (AN-02) are `null`
-/// until their counters exist on this side.
+/// `AnalyticsTotals`. The numbers of auth and billing (AN-02) come from the
+/// counting job's copies ([`crate::analytics::numbers`]), set by [`compute`].
 #[derive(Debug, Serialize)]
 pub struct TotalsView {
     pub visitors: i64,
@@ -107,6 +107,22 @@ impl From<Totals> for TotalsView {
     }
 }
 
+/// When the numbers of auth and billing were counted (`null` before the
+/// first count).
+#[derive(Debug, Serialize)]
+pub struct NumbersAsOf {
+    #[serde(with = "crate::domain::rfc3339::option")]
+    pub auth: Option<OffsetDateTime>,
+    #[serde(with = "crate::domain::rfc3339::option")]
+    pub billing: Option<OffsetDateTime>,
+}
+
+/// `count ÷ visitors`; `None` without either.
+fn ratio(count: Option<i64>, visitors: i64) -> Option<f64> {
+    #[allow(clippy::cast_precision_loss)]
+    count.filter(|_| visitors > 0).map(|n| n as f64 / visitors as f64)
+}
+
 #[derive(Debug, Serialize)]
 pub struct Row {
     pub key: String,
@@ -121,6 +137,7 @@ pub struct Analytics {
     pub range: &'static str,
     pub time_zone: String,
     pub currency: Option<String>,
+    pub numbers_as_of: NumbersAsOf,
     pub enabled: bool,
     pub receiving: bool,
     pub script_tag: &'static str,
@@ -211,7 +228,7 @@ pub async fn get(
         return Ok(body);
     }
     let epoch = cache.epoch();
-    let answer = compute(state, project.id, environment_id, range, range_name).await?;
+    let answer = compute(state, project.workspace_id, project.id, environment_id, range, range_name).await?;
     let body = axum::body::Bytes::from(serde_json::to_vec(&answer).map_err(AppError::internal)?);
     cache.insert_if_epoch(epoch, key, (project.id, body.clone()));
     Ok(body)
@@ -219,6 +236,7 @@ pub async fn get(
 
 async fn compute(
     state: &AppState,
+    workspace_id: Uuid,
     project_id: Uuid,
     environment_id: Uuid,
     range: Range,
@@ -245,19 +263,48 @@ async fn compute(
             )
         }
     };
+    // AN-02: the counting job's copies, never the Workspace DB.
+    let (window_h, days) = match range {
+        Range::Day => (24, 1),
+        Range::Days(days) => (days * 24, days),
+    };
+    let numbers = repo::numbers::numbers(&mut *conn, project_id, environment_id, window_h).await?;
+    let production = repo::analytics::production_environment(&mut *conn, project_id).await? == Some(environment_id);
+    let revenue = if !state.config.billing_enabled() {
+        None
+    } else if let Some(r) = repo::numbers::revenue(&mut *conn, environment_id, days).await? {
+        Some((Some(r.currency), r.current, r.previous))
+    } else if repo::numbers::has_billing(&mut *conn, workspace_id, project_id).await? {
+        Some((None, 0, 0))
+    } else {
+        None
+    };
     drop(conn);
+    let (mut totals, mut previous): (TotalsView, TotalsView) = (totals.into(), previous.into());
+    totals.new_users = numbers.new_users;
+    previous.new_users = numbers.new_users_previous;
+    // Only the last activity is kept: no active users of an earlier window.
+    totals.active_users = numbers.active_users;
+    totals.revenue = revenue.as_ref().map(|r| r.1);
+    previous.revenue = revenue.as_ref().map(|r| r.2);
+    // Users are per project, visitors per environment: only production compares.
+    totals.signup_conversion = ratio(numbers.new_users.filter(|_| production), totals.visitors);
+    previous.signup_conversion = ratio(numbers.new_users_previous.filter(|_| production), previous.visitors);
+    totals.purchase_conversion = ratio(numbers.payers, totals.visitors);
+    previous.purchase_conversion = ratio(numbers.payers_previous, previous.visitors);
     Ok(Analytics {
         project_id,
         environment_id,
         range: range_name,
-        currency: None,
+        currency: revenue.and_then(|r| r.0),
+        numbers_as_of: NumbersAsOf { auth: numbers.auth_counted_at, billing: numbers.billing_counted_at },
         enabled: settings.enabled,
         receiving: settings.receiving,
         script_tag: SCRIPT_TAG,
         estimated,
         series: series.into_iter().map(Point::from).collect(),
-        totals: totals.into(),
-        previous: previous.into(),
+        totals,
+        previous,
         pages: rows_of(&mut rows, Dimension::Path),
         referrers: rows_of(&mut rows, Dimension::Referrer),
         campaigns: rows_of(&mut rows, Dimension::UtmCampaign),
