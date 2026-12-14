@@ -221,6 +221,14 @@ pub struct Problem {
     pub number: Option<i64>,
 }
 
+/// `{API}/llms-full.txt`: every problem's `doc_url` points to the section
+/// about its code. Set once, by the first router built.
+static DOC_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_doc_base(api_url: &str) {
+    let _ = DOC_BASE.set(format!("{}/llms-full.txt", api_url.trim_end_matches('/')));
+}
+
 #[derive(Serialize)]
 struct ProblemBody<'a> {
     #[serde(rename = "type")]
@@ -230,6 +238,8 @@ struct ProblemBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
     code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doc_url: Option<String>,
     #[serde(skip_serializing_if = "<[FieldError]>::is_empty")]
     errors: &'a [FieldError],
     request_id: &'a str,
@@ -260,6 +270,7 @@ impl Problem {
             status: self.status.as_u16(),
             detail: self.detail.as_deref(),
             code: self.code.as_str(),
+            doc_url: DOC_BASE.get().map(|base| format!("{base}#{}", self.code.as_str())),
             errors: &self.errors,
             request_id,
             sqlstate: self.sqlstate.as_deref(),
