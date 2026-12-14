@@ -46,7 +46,11 @@ impl From<std::io::Error> for PgError {
 }
 
 /// Fields of an ErrorResponse that clients may see.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` (what logs print) leaves `detail` out: Postgres puts row values
+/// there (`Key (email)=(…)`, `Failing row contains (…)`), i.e. users'
+/// emails and possibly hashes.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ServerError {
     pub severity: String,
     pub code: String,
@@ -57,6 +61,20 @@ pub struct ServerError {
     pub position: Option<u32>,
     /// The constraint a violation names.
     pub constraint: Option<String>,
+}
+
+impl std::fmt::Debug for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerError")
+            .field("severity", &self.severity)
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("detail", &self.detail.as_ref().map(|_| "<omitted>"))
+            .field("hint", &self.hint)
+            .field("position", &self.position)
+            .field("constraint", &self.constraint)
+            .finish()
+    }
 }
 
 fn parse_error(body: &[u8]) -> ServerError {
@@ -794,6 +812,21 @@ pub fn builtin_type_name(oid: u32) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn debug_leaves_row_values_out() {
+        let err = ServerError {
+            code: "23505".to_owned(),
+            message: "duplicate key value violates unique constraint \"users_email_key\"".to_owned(),
+            detail: Some("Key (email)=(ana@example.test) already exists.".to_owned()),
+            constraint: Some("users_email_key".to_owned()),
+            ..Default::default()
+        };
+        let printed = format!("{err:?}");
+        assert!(!printed.contains("ana@example.test"), "{printed}");
+        assert!(printed.contains("23505") && printed.contains("users_email_key"), "{printed}");
+    }
+
     use super::*;
 
     #[test]
