@@ -2,6 +2,7 @@
 //! viewer"), run through a router's `control` listener in trusted mode.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -19,6 +20,53 @@ pub const RESULT_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Extra time over the statement timeout before the console gives up on
 /// the router.
 const SLACK: Duration = Duration::from_secs(5);
+/// Console queries running at once per database. Each holds one of the
+/// router's session connections, and a free database has three
+/// (router `session_cap`): one stays free for logins and the tunnel.
+const QUERIES_PER_DATABASE: usize = 2;
+/// How long a console query waits for its turn before `503 overloaded`.
+const TURN_WAIT: Duration = Duration::from_secs(3);
+/// The router's answer when the database's session connections are taken.
+const TOO_MANY_SESSIONS: &str = "53300";
+
+/// Console queries' turns, by database (entries go when unused).
+static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> = LazyLock::new(Mutex::default);
+
+/// Waits for a console query's turn on `db_ref` (`503 overloaded` after
+/// [`TURN_WAIT`]).
+async fn turn(db_ref: &str) -> AppResult<Turn> {
+    let semaphore = {
+        let mut turns = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns
+            .entry(db_ref.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(QUERIES_PER_DATABASE)))
+            .clone()
+    };
+    let permit = tokio::time::timeout(TURN_WAIT, semaphore.acquire_owned()).await;
+    match permit {
+        Ok(Ok(permit)) => Ok(Turn { db_ref: db_ref.to_owned(), permit: Some(permit) }),
+        _ => {
+            crate::http::inflight::note_shed("console");
+            Err(AppError::overloaded())
+        }
+    }
+}
+
+struct Turn {
+    db_ref: String,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        let mut turns = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only the map holds it and nobody waits: forget the database.
+        if turns.get(&self.db_ref).is_some_and(|s| Arc::strong_count(s) == 1) {
+            turns.remove(&self.db_ref);
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct QueryColumn {
@@ -102,7 +150,11 @@ pub(crate) async fn open(
     let user = format!("{role}.{db_ref}");
     conn.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-console")], None)
         .await
-        .map_err(map_error)?;
+        .map_err(|err| match err {
+            // The database's session connections are all taken: retry later.
+            PgError::Server(e) if e.code == TOO_MANY_SESSIONS => AppError::overloaded(),
+            err => map_error(err),
+        })?;
     Ok(conn)
 }
 
@@ -134,6 +186,7 @@ where
 pub async fn query(state: &AppState, req: &QueryRequest<'_>) -> AppResult<QueryResult> {
     let role = if req.read_only { "readonly" } else { "migration" };
     let budget = Duration::from_millis(u64::from(req.timeout_ms)) + SLACK;
+    let _turn = turn(req.db_ref).await?;
     let work = async {
         let mut conn = open(state, req.db_ref, role).await?;
         let started = Instant::now();
@@ -254,9 +307,12 @@ pub struct DatabaseSchema {
     pub schemas: Vec<SchemaEntry>,
 }
 
+/// What the table viewer lists: only what its role (`readonly`) can read,
+/// so a locked schema it has no access to is not offered at all.
 const SCHEMAS_SQL: &str = "SELECT n.nspname::text FROM pg_catalog.pg_namespace n \
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
       AND n.nspname NOT LIKE 'pg\\_temp\\_%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
+      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') \
     ORDER BY 1";
 
 const COLUMNS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
@@ -274,6 +330,7 @@ const COLUMNS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind::t
     WHERE c.relkind IN ('r', 'v', 'm', 'p') \
       AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
       AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
+      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT') \
     ORDER BY n.nspname, c.relname, a.attnum";
 
 /// At most this many columns are listed.
@@ -340,6 +397,27 @@ pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn console_queries_take_turns_per_database() {
+        let (a, b) = (turn("turns-a").await, turn("turns-a").await);
+        assert!(a.is_ok() && b.is_ok());
+        // Another database has its own turns.
+        let other = turn("turns-b").await;
+        assert!(other.is_ok());
+        // A third query on the first waits for a turn, then is shed.
+        let started = Instant::now();
+        let Err(err) = turn("turns-a").await else { panic!("a third turn") };
+        assert!(started.elapsed() >= TURN_WAIT);
+        assert_eq!(err.code().as_str(), "overloaded");
+        // A turn given back is taken by the next query.
+        drop(a);
+        let next = turn("turns-a").await;
+        assert!(next.is_ok());
+        drop((b, next, other));
+        let turns = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!turns.contains_key("turns-a") && !turns.contains_key("turns-b"), "unused entries are dropped");
+    }
 
     #[test]
     fn value_rules() {
