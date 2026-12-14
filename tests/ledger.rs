@@ -210,8 +210,10 @@ async fn permissions() {
         app.get(&path, &token).await.assert(StatusCode::OK, "");
         app.get(&path, &other).await.assert(StatusCode::FORBIDDEN, "");
     }
-    // Defining and moving: admins; a token never moves a balance on its own.
-    for auth in [&viewer.auth, &dev.auth, &token] {
+    // Defining and moving: admins; a token's move waits for a human (approval).
+    adjust(app, &token, ws, "credits", Some("key-00001"), mv(user, "credit", 5)).await.assert(StatusCode::ACCEPTED, "");
+    app.post(&base, &token, json!({ "name": "x", "unit": "pt" })).await.assert(StatusCode::FORBIDDEN, "");
+    for auth in [&viewer.auth, &dev.auth] {
         app.post(&base, auth, json!({ "name": "x", "unit": "pt" })).await.assert(StatusCode::FORBIDDEN, "");
         app.patch(&format!("{base}/credits"), auth, json!({ "credit_by": "projects" }))
             .await

@@ -806,9 +806,10 @@ async fn manual_transfer_is_reviewed_by_an_admin() {
     app.post(&path, &developer.auth, json!({ "entitlement": "beta", "action": "grant", "reason": "tester" }))
         .await
         .assert(StatusCode::FORBIDDEN, "");
-    app.post(&path, &token, json!({ "entitlement": "beta", "action": "grant", "reason": "tester" }))
-        .await
-        .assert(StatusCode::FORBIDDEN, "");
+    // A token's grant waits for a human (approval `billing.entitlement`; tests/money_approvals.rs).
+    let held = app.post(&path, &token, json!({ "entitlement": "beta", "action": "grant", "reason": "tester" })).await;
+    held.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(held.body["action"], "billing.entitlement");
     app.post(&path, &owner.auth, json!({ "entitlement": "beta", "action": "grant" }))
         .await
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "");
