@@ -3,6 +3,7 @@
 //! instance specs, default hostnames, the operator's wildcard certificate
 //! and the routes snapshot for HTTP routers.
 
+pub mod acme;
 pub mod builds;
 pub mod config;
 pub mod controller;
@@ -346,6 +347,7 @@ pub async fn startup(state: &AppState) -> Result<(), String> {
     }
     ensure_router_workload(state).await.map_err(|e| format!("http-router workload: {e:?}"))?;
     load_operator_certificate(state).await?;
+    acme::install(state)?;
     if state.config.auth_enabled() {
         load_auth_certificate(state).await?;
     }

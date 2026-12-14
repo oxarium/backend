@@ -222,6 +222,11 @@ pub struct ComputeConfig {
     pub registry_host: Option<String>,
     /// DNS-over-HTTPS endpoint (JSON answers) that checks custom domains.
     pub dns_resolver_url: String,
+    /// The ACME directory certificates come from (`ACME_DIRECTORY_URL`); none = no issuer.
+    pub acme_directory_url: Option<String>,
+    pub acme_contact_email: Option<String>,
+    /// A CA (PEM) the directory's TLS may chain to (Pebble in tests).
+    pub acme_ca_file: Option<String>,
     /// Successful deployments per environment whose images are kept.
     pub image_retention: u32,
     /// Days runtime logs are kept (`LOG_RETENTION_DAYS`).
@@ -973,6 +978,23 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     if !url::Url::parse(&dns_resolver_url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some()) {
         errors.push("DNS_RESOLVER_URL must be an http(s) URL of a DNS-over-HTTPS JSON endpoint".into());
     }
+    let acme_directory_url = text("ACME_DIRECTORY_URL");
+    if let Some(url) = &acme_directory_url
+        && !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some())
+    {
+        errors.push("ACME_DIRECTORY_URL must be the http(s) URL of an ACME directory".into());
+    }
+    let acme_contact_email = text("ACME_CONTACT_EMAIL");
+    if acme_contact_email.as_deref().is_some_and(|e| {
+        e.split_once('@').is_none_or(|(local, domain)| {
+            local.is_empty()
+                || !domain.contains('.')
+                || e.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
+        })
+    }) {
+        errors.push("ACME_CONTACT_EMAIL must be an email address".into());
+    }
+    let acme_ca_file = text("ACME_CA_FILE");
     let http_router_image = match text("HTTP_ROUTER_IMAGE") {
         Some(image) if is_image_ref(&image) => Some(image),
         Some(_) => {
@@ -1055,6 +1077,9 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         apps_domain,
         registry_host,
         dns_resolver_url,
+        acme_directory_url,
+        acme_contact_email,
+        acme_ca_file,
         log_retention_days: parse_num(get("LOG_RETENTION_DAYS"), 7, 1..=365, "LOG_RETENTION_DAYS", errors),
         image_retention: parse_num(get("IMAGE_RETENTION"), 10, 1..=100, "IMAGE_RETENTION", errors),
         preview_limit: parse_num(get("PREVIEW_LIMIT"), 10, 0..=100, "PREVIEW_LIMIT", errors),

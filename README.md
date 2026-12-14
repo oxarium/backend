@@ -843,11 +843,21 @@ State machine (`compute::domains::advance`, run by the minute job with a back-of
 - `failed`: `verification_timeout` / `dns_mismatch` after 72 h, or the issuer's
   `acme_failed` / `caa_forbids`. A failed domain is only checked again by `/verify`.
 
-DNS is asked over DNS-over-HTTPS through the outbound client. Deviation: the issuer is a
-trait (`compute::domains::Issuer`) with no ACME client behind it yet, so without one a
-verified domain waits in `issuing`; tests use a double that hands out a challenge and then a
-self-signed certificate. Removing a domain deletes its certificate and calls the issuer's
-`revoke`.
+DNS is asked over DNS-over-HTTPS through the outbound client. The issuer is a trait
+(`compute::domains::Issuer`). With `ACME_DIRECTORY_URL` set, `compute::acme` is behind it, an
+RFC 8555 HTTP-01 client. It signs with ES256 (ring) and uses the outbound client.
+- **One step per domain check**, under an advisory lock per hostname: make the order and
+  publish its challenges; tell the CA to validate (the routers have had the challenges since);
+  poll; finalize with an rcgen CSR; download the chain.
+- **Stored state:** the account (`acme_accounts`) and the order with its certificate key
+  (`acme_orders`) live in the database, keys sealed.
+- **Errors:** a network error or a busy CA is tried again at the next check. An `invalid`
+  order fails the domain (`acme_failed`, `caa_forbids`), and an expired order is replaced.
+- **Without the setting** a verified domain waits in `issuing`.
+- **Tests:** `tests/compute.rs` uses a double; `tests/acme.rs` runs against Pebble, which
+  `scripts/test.sh` starts from `compose.test.yaml` (the test is skipped without it).
+
+Removing a domain deletes its certificate and calls the issuer's `revoke`.
 
 ### Logs
 
