@@ -61,6 +61,8 @@ fn cors(state: &AppState) -> CorsLayer {
             AUTHORIZATION,
             middleware::REQUEST_ID,
             middleware::CHANGE_REASON,
+            middleware::AGENT_NAME,
+            middleware::AGENT_PROMPT,
             APPROVAL_ID,
             IDEMPOTENCY_KEY,
         ])

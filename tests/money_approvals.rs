@@ -100,6 +100,35 @@ async fn money_writes_from_a_token_wait_for_a_human_and_apply_once() {
     assert_eq!(entries().await, 1);
     assert_eq!(audited(&stack, "approval.rejected").await, 1);
 
+    // The agent and its prompt (AG-05) land on the audit event of the request.
+    let mut req = build(Method::POST, &format!("/v1/workspaces/{ws}/ledgers/credits/adjust"), &token, Some(mv.clone()));
+    for (k, v) in [
+        ("idempotency-key", "agent-key-0003"),
+        ("x-agent-name", "claude-code/2.1"),
+        ("x-agent-prompt", "give ana 500 credits for the outage"),
+    ] {
+        req.headers_mut().insert(k, v.parse().unwrap());
+    }
+    let noted = app.send(req).await;
+    let third = held(&noted, "ledger.adjust");
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action = 'approval.requested' AND resource_id = $1",
+    )
+    .bind(&third)
+    .fetch_one(&stack.app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (&meta["agent"], &meta["prompt"]),
+        (&json!("claude-code/2.1"), &json!("give ana 500 credits for the outage")),
+        "{meta}"
+    );
+    let mut req = build(Method::POST, &format!("/v1/workspaces/{ws}/ledgers/credits/adjust"), &token, Some(mv.clone()));
+    req.headers_mut().insert("idempotency-key", "agent-key-0004".parse().unwrap());
+    req.headers_mut().insert("x-agent-prompt", "x".repeat(2001).parse().unwrap());
+    app.send(req).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "");
+    app.post(&format!("/v1/approvals/{third}/reject"), owner, json!({})).await.assert(StatusCode::OK, "");
+
     // A person goes straight through.
     adjust(app, owner, ws, "owner-key-0001", mv.clone()).await.assert(StatusCode::OK, "");
     assert_eq!(entries().await, 2);

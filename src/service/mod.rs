@@ -57,6 +57,29 @@ tokio::task_local! {
     /// The request's `X-Change-Reason` (already normalized), set by the HTTP
     /// layer for the duration of one request.
     static CHANGE_REASON: Option<Arc<str>>;
+    /// The request's `X-Agent-Name` / `X-Agent-Prompt` (AG-05).
+    static AGENT_NOTE: Option<Arc<AgentNote>>;
+}
+
+/// Who the agent is and what asked for the change, as the agent said (AG-05).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentNote {
+    pub agent: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// Maximum lengths, in characters.
+pub const AGENT_NAME_MAX: usize = 100;
+pub const AGENT_PROMPT_MAX: usize = 2000;
+
+/// Runs `future` with `note` merged into everything it audits.
+pub async fn with_agent_note<F: Future>(note: Option<Arc<AgentNote>>, future: F) -> F::Output {
+    AGENT_NOTE.scope(note, future).await
+}
+
+/// The agent note of the current request, if one was sent.
+pub fn agent_note() -> Option<Arc<AgentNote>> {
+    AGENT_NOTE.try_with(Clone::clone).ok().flatten()
 }
 
 /// Runs `future` with `reason` as the change reason of everything it audits.
@@ -75,13 +98,19 @@ pub const CHANGE_REASON_MAX: usize = 500;
 /// Normalizes an `X-Change-Reason` value: UTF-8, control characters
 /// stripped, trimmed, at most 500 characters. `Ok(None)` when empty.
 pub fn normalize_change_reason(raw: &[u8]) -> Result<Option<String>, &'static str> {
+    normalize_note(raw, CHANGE_REASON_MAX)
+}
+
+/// The reason's rules with another length: UTF-8, control characters
+/// stripped, trimmed, at most `max` characters; `Ok(None)` when empty.
+pub fn normalize_note(raw: &[u8], max: usize) -> Result<Option<String>, &'static str> {
     let text = std::str::from_utf8(raw).map_err(|_| "invalid_format")?;
     let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.chars().count() > CHANGE_REASON_MAX {
+    if trimmed.chars().count() > max {
         return Err("too_long");
     }
     Ok(Some(trimmed.to_owned()))

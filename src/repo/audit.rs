@@ -35,11 +35,22 @@ pub struct NewEvent<'a> {
 }
 
 impl NewEvent<'_> {
+    /// `metadata` with the request's reason and agent note (AG-05) merged in.
     fn metadata_with_reason(&self) -> std::borrow::Cow<'_, Value> {
-        match (self.reason, &self.metadata) {
-            (Some(reason), Value::Object(map)) => {
+        let note = crate::service::agent_note();
+        match &self.metadata {
+            Value::Object(map) if self.reason.is_some() || note.is_some() => {
                 let mut map = map.clone();
-                map.insert("reason".into(), Value::String(reason.to_owned()));
+                if let Some(reason) = self.reason {
+                    map.insert("reason".into(), Value::String(reason.to_owned()));
+                }
+                if let Some(note) = note {
+                    for (key, value) in [("agent", &note.agent), ("prompt", &note.prompt)] {
+                        if let Some(value) = value {
+                            map.insert(key.into(), Value::String(value.clone()));
+                        }
+                    }
+                }
                 std::borrow::Cow::Owned(Value::Object(map))
             }
             _ => std::borrow::Cow::Borrowed(&self.metadata),

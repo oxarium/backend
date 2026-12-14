@@ -19,6 +19,8 @@ use crate::state::AppState;
 pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 /// AG-05: free-text intent of a mutating request, recorded in the audit log.
 pub const CHANGE_REASON: HeaderName = HeaderName::from_static("x-change-reason");
+pub const AGENT_NAME: HeaderName = HeaderName::from_static("x-agent-name");
+pub const AGENT_PROMPT: HeaderName = HeaderName::from_static("x-agent-prompt");
 
 /// Marks responses produced by the static dashboard (they get their own
 /// cache and CSP headers instead of the API ones).
@@ -156,7 +158,7 @@ pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Re
 
 /// Validates `X-Change-Reason` on unsafe requests (`422` when not UTF-8 or
 /// longer than 500 characters) and makes it the change reason of everything
-/// the request audits.
+/// the request audits; `X-Agent-Name` and `X-Agent-Prompt` likewise (AG-05).
 pub async fn change_reason(req: Request, next: Next) -> Response {
     if req.method().is_safe() {
         return next.run(req).await;
@@ -172,7 +174,23 @@ pub async fn change_reason(req: Request, next: Next) -> Response {
             Err(code) => return AppError::field("X-Change-Reason", code).into_response(),
         },
     };
-    crate::service::with_change_reason(reason, next.run(req)).await
+    let mut note = crate::service::AgentNote::default();
+    for (name, label, max, slot) in [
+        (&AGENT_NAME, "X-Agent-Name", crate::service::AGENT_NAME_MAX, &mut note.agent),
+        (&AGENT_PROMPT, "X-Agent-Prompt", crate::service::AGENT_PROMPT_MAX, &mut note.prompt),
+    ] {
+        let mut values = req.headers().get_all(name).iter();
+        *slot = match (values.next(), values.next()) {
+            (None, _) => None,
+            (Some(_), Some(_)) => return AppError::field(label, "invalid_format").into_response(),
+            (Some(value), None) => match crate::service::normalize_note(value.as_bytes(), max) {
+                Ok(text) => text,
+                Err(code) => return AppError::field(label, code).into_response(),
+            },
+        };
+    }
+    let note = (note != crate::service::AgentNote::default()).then(|| std::sync::Arc::new(note));
+    crate::service::with_change_reason(reason, crate::service::with_agent_note(note, next.run(req))).await
 }
 
 pub fn csrf_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
