@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Writes `x-problem-codes: [...]` on every operation of contract/openapi.yaml.
+"""Writes `x-problem-codes: [...]` on every operation of contract/openapi.yaml, and
+adds a status the code answers but the operation does not list as the shared
+Problem response.
 
 Best-effort static pass over the backend (stdlib only, run with `python3 -I`):
 
@@ -714,6 +716,33 @@ def operations(lines):
     return ops
 
 
+PROBLEM_RESPONSE = "        '{status}': {{ $ref: '#/components/responses/Problem' }}"
+
+
+def response_inserts(lines, a, b, statuses):
+    """{line idx: [lines to insert before it]}: each missing status as the shared
+    Problem response, before the first documented status above it, else at the
+    end of the operation's `responses:` block."""
+    start = next((k for k in range(a, b) if lines[k] == "      responses:"), None)
+    if start is None:
+        return {}
+    end = start + 1
+    while end < b and (lines[end].startswith("        ") or not lines[end].strip()):
+        end += 1
+    while end - 1 > start and not lines[end - 1].strip():
+        end -= 1
+    documented = []
+    for k in range(start + 1, end):
+        m = re.match(r"^        '(\d{3})':", lines[k])
+        if m:
+            documented.append((int(m.group(1)), k))
+    out = {}
+    for status in sorted(statuses):
+        before = next((k for s, k in documented if s > status), end)
+        out.setdefault(before, []).append(PROBLEM_RESPONSE.format(status=status))
+    return out
+
+
 def documented_statuses(lines, a, b):
     out = set()
     for line in lines[a:b]:
@@ -760,6 +789,7 @@ def main():
 
     ops = operations(lines)
     edits = {}  # line idx -> ("replace"|"insert", text)
+    before = {}  # line idx -> lines inserted before it (missing Problem responses)
     notes = []
     used = set()
     for method, path, mi, end in ops:
@@ -791,13 +821,16 @@ def main():
             edits[existing] = ("replace", text)
         else:
             edits[mi] = ("insert", text)
+        doc = documented_statuses(lines, mi, end)
+        specific = found - {"internal", "validation_failed", "not_found", "forbidden", "unauthenticated"}
+        got = set()
+        for c in specific:
+            got |= statuses.get(c, set())
+        missing = sorted(s for s in got - doc if s not in (500, 401))
+        # A status the code answers is documented as the shared Problem response.
+        for idx, extra in response_inserts(lines, mi, end, missing).items():
+            before.setdefault(idx, []).extend(extra)
         if report:
-            doc = documented_statuses(lines, mi, end)
-            specific = found - {"internal", "validation_failed", "not_found", "forbidden", "unauthenticated"}
-            got = set()
-            for c in specific:
-                got |= statuses.get(c, set())
-            missing = sorted(s for s in got - doc if s not in (500, 401))
             have = set()
             for c in codes:
                 have |= statuses.get(c, set())
@@ -810,6 +843,7 @@ def main():
 
     out = []
     for idx, line in enumerate(lines):
+        out.extend(before.get(idx, []))
         if idx in edits and edits[idx][0] == "replace":
             out.append(edits[idx][1])
             continue
