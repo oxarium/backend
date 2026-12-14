@@ -8,8 +8,8 @@
 //! unknown email after the same hashing work. Every form post carries the
 //! CSRF token of the browser's pre-session.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
@@ -42,8 +42,28 @@ pub mod google;
 pub const PASSWORD_MIN: usize = 10;
 pub const PASSWORD_MAX: usize = 128;
 
-/// Passwords refused whatever their length (a short built-in list; the
-/// contract's list of the 10 000 most common is not bundled yet).
+/// The bundled list (AU-08): the 10 000 most common passwords of 10-128
+/// characters, lowercased; source and licence in the file's header.
+static COMMON_LIST: LazyLock<HashSet<String>> = LazyLock::new(|| decode_common(include_str!("common_passwords.txt")));
+
+/// Front coding (scripts/gen_common_passwords.py): each line is one character
+/// for the length shared with the line before (`chr(48 + n)`), then the rest.
+/// Header lines start with `#`, below `0`, so no entry is mistaken for one.
+fn decode_common(text: &str) -> HashSet<String> {
+    let mut set = HashSet::with_capacity(10_000);
+    let mut previous = String::new();
+    for line in text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut chars = line.chars();
+        let shared = chars.next().map_or(0, |c| (c as usize).saturating_sub(48));
+        let mut word: String = previous.chars().take(shared).collect();
+        word.push_str(chars.as_str());
+        set.insert(word.clone());
+        previous = word;
+    }
+    set
+}
+
+/// Refused as well: a short built-in list, with this region's common ones the bundled list lacks.
 const COMMON: &[&str] = &[
     "1234567890",
     "0123456789",
@@ -122,7 +142,7 @@ pub fn password_acceptable(password: &str, email: &str) -> bool {
     let lower = password.to_lowercase();
     let mut chars = lower.chars();
     let first = chars.next();
-    if chars.all(|c| Some(c) == first) || COMMON.contains(&lower.as_str()) {
+    if chars.all(|c| Some(c) == first) || COMMON.contains(&lower.as_str()) || COMMON_LIST.contains(&lower) {
         return false;
     }
     let local = email.split('@').next().unwrap_or("");
@@ -854,6 +874,9 @@ mod tests {
         assert!(!password_acceptable(&"x".repeat(129), "ana@example.test"));
         assert!(!password_acceptable("1234567890", "ana@example.test"), "common");
         assert!(!password_acceptable("Password123", "ana@example.test"), "common, any case");
+        assert!(!password_acceptable("QwertyUiop", "ana@example.test"), "in the bundled list, any case");
+        assert!(!password_acceptable("iloveyou12", "ana@example.test"), "in the bundled list");
+        assert!(password_acceptable("violet-lantern-orbit", "ana@example.test"));
         assert!(!password_acceptable("zzzzzzzzzzzz", "ana@example.test"), "one character");
         assert!(!password_acceptable("my-anastasia-pw", "anastasia@example.test"), "the email's local part");
         assert!(password_acceptable("ab-long-enough-pw", "ab@example.test"), "two letters are no rule");
@@ -871,5 +894,17 @@ mod tests {
         let token = BASE64URL_NOPAD.encode(&raw);
         assert_eq!(parse_link(&token).map(|(id, s)| (id, s.len())), Some((Uuid::nil(), 32)));
         assert_eq!(parse_link("short"), None);
+    }
+
+    #[test]
+    fn the_bundled_list_decodes_to_10000_entries() {
+        let list = &*COMMON_LIST;
+        assert_eq!(list.len(), 10_000);
+        assert!(list.iter().all(|w| (10..=128).contains(&w.chars().count()) && *w == w.to_lowercase()));
+        for word in ["qwertyuiop", "1234567890", "1q2w3e4r5t", "0987654321"] {
+            assert!(list.contains(word), "{word}");
+        }
+        let small = decode_common("# header\n0abcdefghij\n9x\n5zzzzzz\n");
+        assert_eq!(small, HashSet::from(["abcdefghij".into(), "abcdefghix".into(), "abcdezzzzzz".into()]));
     }
 }
