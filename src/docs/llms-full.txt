@@ -668,7 +668,9 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 ### database_not_ready
 
-- See the operation's own description in the API reference.
+- 409: Workspace DB being created, restored or moved, or its schema not yet applied (`state: preparing`) (auth)
+- 409: Workspace DB failed (`state: failed`) (auth)
+- 409: Workspace DB or its billing schema not there yet (auth.md "One answer for the wait") (billing)
 
 ### query_failed
 
@@ -787,8 +789,9 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 ### database_unavailable
 
-- 503: Workspace DB restoring, moving or failed (auth)
-- 503: Workspace DB unavailable (billing)
+- 503: Workspace DB being created, restored or moved, or its schema not yet applied (`state: preparing`) (auth)
+- 503: Workspace DB failed (`state: failed`) (auth)
+- 503: Workspace DB ready but not answering in time (auth)
 
 ### billing_not_ready
 
