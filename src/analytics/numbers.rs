@@ -51,6 +51,21 @@ const PAYERS_SQL: &str = "WITH w(h) AS (VALUES (24), (168), (720), (2160)) \
     WHERE p.mode = 'live' AND p.paid_at > now() - interval '180 days' \
     GROUP BY p.environment_id, w.h";
 
+/// Per environment and mode: open checkouts, payments awaiting a person, and
+/// subscriptions (which have no mode: counted under both).
+const BILLING_COUNTS_SQL: &str = "WITH m(mode) AS (VALUES ('test'), ('live')), \
+    p AS (SELECT environment_id, mode, \
+            count(*) FILTER (WHERE status = 'pending' AND expires_at > now()) AS pending, \
+            count(*) FILTER (WHERE status = 'awaiting_review') AS review \
+          FROM billing.payments WHERE status IN ('pending', 'awaiting_review') GROUP BY environment_id, mode), \
+    s AS (SELECT environment_id, count(*) AS subs FROM billing.subscriptions \
+          WHERE status IN ('active', 'ending') GROUP BY environment_id), \
+    k AS (SELECT environment_id, mode FROM p UNION SELECT s.environment_id, m.mode FROM s CROSS JOIN m) \
+    SELECT jsonb_build_object('environment_id', k.environment_id, 'mode', k.mode, \
+      'pending', COALESCE(p.pending, 0), 'review', COALESCE(p.review, 0), 'subscriptions', COALESCE(s.subs, 0)) \
+    FROM k LEFT JOIN p ON p.environment_id = k.environment_id AND p.mode = k.mode \
+    LEFT JOIN s ON s.environment_id = k.environment_id";
+
 #[derive(Deserialize)]
 struct WorkspaceRow {
     total: i64,
@@ -112,7 +127,7 @@ pub async fn count(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
     else {
         return Ok(());
     };
-    let (workspace, projects, payers, windows) = {
+    let (workspace, projects, payers, windows, billing) = {
         let mut conn = state.wsdb.acquire(state, &db_ref).await?;
         let results = conn
             .run(&[
@@ -130,9 +145,14 @@ pub async fn count(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
         let projects: Vec<ProjectRow> = wsdb::rows(projects)?;
         let windows: Vec<WindowRow> = wsdb::rows(windows)?;
         let has_payments = wsdb::rows::<bool>(has_payments)?.first().copied().unwrap_or(false);
-        let payers: Option<Vec<PayerRow>> =
-            if has_payments { Some(conn.query(PAYERS_SQL, Vec::new()).await?) } else { None };
-        (workspace, projects, payers, windows)
+        let (payers, billing) = if has_payments {
+            let payers: Vec<PayerRow> = conn.query(PAYERS_SQL, Vec::new()).await?;
+            let billing: Vec<repo::numbers::BillingCounts> = conn.query(BILLING_COUNTS_SQL, Vec::new()).await?;
+            (Some(payers), Some(billing))
+        } else {
+            (None, None)
+        };
+        (workspace, projects, payers, windows, billing)
     };
 
     let projects: Vec<ProjectWindow> = projects
@@ -173,6 +193,9 @@ pub async fn count(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
             })
             .collect();
         repo::numbers::put_payers(&mut tx, workspace_id, &WINDOWS_H, &payers).await?;
+    }
+    if let Some(billing) = billing {
+        repo::numbers::put_billing(&mut tx, workspace_id, &billing).await?;
     }
     tx.commit().await?;
     Ok(())

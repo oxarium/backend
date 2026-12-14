@@ -1,6 +1,7 @@
 //! The AN-02 copies (insights.md "Numbers of auth and billing"): what the
 //! counting job reads from each Workspace DB, and what analytics answers read.
 
+use serde::Deserialize;
 use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -355,5 +356,99 @@ pub async fn project_lines(
     .bind(workspace_id)
     .bind(days)
     .fetch_all(db)
+    .await
+}
+
+/// One environment and mode of `project_billing_numbers`.
+#[derive(Debug, Deserialize)]
+pub struct BillingCounts {
+    pub environment_id: Uuid,
+    pub mode: String,
+    pub pending: i64,
+    pub review: i64,
+    pub subscriptions: i64,
+}
+
+/// Writes the billing counts of every environment of the workspace in both
+/// modes, 0 where the Workspace DB had none.
+pub async fn put_billing(
+    conn: &mut PgConnection,
+    workspace_id: Uuid,
+    rows: &[BillingCounts],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.environment_id).collect();
+    let modes: Vec<&str> = rows.iter().map(|r| r.mode.as_str()).collect();
+    let pending: Vec<i64> = rows.iter().map(|r| r.pending).collect();
+    let review: Vec<i64> = rows.iter().map(|r| r.review).collect();
+    let subscriptions: Vec<i64> = rows.iter().map(|r| r.subscriptions).collect();
+    sqlx::query(
+        "INSERT INTO project_billing_numbers \
+           (environment_id, mode, pending_payments, awaiting_review, active_subscriptions, counted_at) \
+         SELECT e.id, m.mode, COALESCE(t.pending, 0), COALESCE(t.review, 0), COALESCE(t.subs, 0), now() \
+           FROM environments e JOIN projects p ON p.id = e.project_id \
+          CROSS JOIN (VALUES ('test'), ('live')) AS m(mode) \
+           LEFT JOIN unnest($2::uuid[], $3::text[], $4::bigint[], $5::bigint[], $6::bigint[]) \
+                     AS t(environment_id, mode, pending, review, subs) \
+                  ON t.environment_id = e.id AND t.mode = m.mode \
+          WHERE p.workspace_id = $1 \
+         ON CONFLICT (environment_id, mode) DO UPDATE SET pending_payments = EXCLUDED.pending_payments, \
+           awaiting_review = EXCLUDED.awaiting_review, active_subscriptions = EXCLUDED.active_subscriptions, \
+           counted_at = EXCLUDED.counted_at",
+    )
+    .bind(workspace_id)
+    .bind(&ids)
+    .bind(&modes)
+    .bind(&pending)
+    .bind(&review)
+    .bind(&subscriptions)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
+}
+
+/// `ProjectSummary.billing` from the copies: the environment's largest
+/// currency over the last 30 UTC days in `mode`, and the last counts.
+#[derive(Debug, FromRow)]
+pub struct EnvironmentBilling {
+    pub currency: String,
+    pub revenue_30d: i64,
+    pub payments_30d: i64,
+    pub pending_payments: i64,
+    pub awaiting_review: i64,
+    pub active_subscriptions: i64,
+}
+
+pub async fn environment_billing(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    mode: &str,
+) -> Result<EnvironmentBilling, sqlx::Error> {
+    sqlx::query_as(
+        "WITH t AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today), \
+         v AS (SELECT v.currency, sum(v.paid_amount - v.refunded_amount)::bigint AS revenue, \
+                      sum(v.paid_count)::bigint AS payments \
+                 FROM billing_volume_daily v CROSS JOIN t \
+                WHERE v.environment_id = $1 AND v.mode = $2 AND v.day > t.today - 30 \
+                GROUP BY v.currency ORDER BY revenue DESC, v.currency LIMIT 1) \
+         SELECT COALESCE(v.currency, 'IDR') AS currency, COALESCE(v.revenue, 0) AS revenue_30d, \
+                COALESCE(v.payments, 0) AS payments_30d, COALESCE(n.pending_payments, 0) AS pending_payments, \
+                COALESCE(n.awaiting_review, 0) AS awaiting_review, \
+                COALESCE(n.active_subscriptions, 0) AS active_subscriptions \
+           FROM (SELECT 1) one LEFT JOIN v ON true \
+           LEFT JOIN project_billing_numbers n ON n.environment_id = $1 AND n.mode = $2",
+    )
+    .bind(environment_id)
+    .bind(mode)
+    .fetch_one(db)
+    .await
+}
+
+/// The project's 24 h active users (`ProjectSummary.auth.sign_ins_24h`).
+pub async fn project_active_24h(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT active_users FROM auth_numbers WHERE project_id = $1 AND window_h = 24), 0)",
+    )
+    .bind(project_id)
+    .fetch_one(db)
     .await
 }
