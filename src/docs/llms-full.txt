@@ -128,8 +128,15 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 
 ## MCP tools (`oxa mcp`)
 
+- `analytics_report`: Web analytics with sign-ins and revenue for a project, or the workspace summary.
 - `approvals_list`: List approval requests, newest first. Only a human can approve or reject, in the dashboard.
+- `attribute_define`: Define a user attribute for the project or the whole workspace.
 - `audit_list`: List audit events of the workspace, newest first.
+- `auth_users_list`: List the end users of the project or the workspace, by email, name, status or attribute.
+- `billing_connection_configure`: Set up a payment provider connection; credentials are write-only. Held for approval.
+- `billing_payments_list`: List the project's payments, newest first, by status, user or reference.
+- `billing_product_upsert`: Create a product or change one by its key (price, entitlement, top-up). Held for approval.
+- `billing_redeliver`: Send a webhook event to the app's backend again (same X-Event-Id).
 - `db_backups`: List backups and the point-in-time restore window of an environment's database.
 - `db_info`: Show an environment's database: status, size, quota, connection details, backup window.
 - `db_list`: List a project's managed Postgres databases (one per environment): status, size, connections.
@@ -151,6 +158,8 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `envvar_delete`: Delete a variable. On production the change is held for human approval.
 - `envvar_list`: List variable keys of an environment. Values are write-only and never returned.
 - `envvar_set`: Create or replace a variable. On production the change is held for human approval and \ not applied until approved.
+- `ledger_adjust`: Credit or debit a user's balance by hand, with a reason. Held for approval for tokens.
+- `ledger_balance`: Balances of a ledger, largest first, or one user's balance in every ledger.
 - `logs_query`: Read recent runtime log lines of an environment, filtered by service, deployment, time or text.
 - `migration_cutover`: Ask for an import's cutover into production. Always held for human approval.
 - `migration_import`: Import Supabase and/or Vercel into a new preview, verify it, ask for the cutover approval.
@@ -167,6 +176,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### alerts
 
+- `GET /alerts/confirm`: Confirm an address listed on an email alert channel (the link in its email)
 - `DELETE /v1/alert-channels/{channel_id}`: Remove the channel
 - `PATCH /v1/alert-channels/{channel_id}`: Change the name, the rules and projects it wants, or enabled
 - `POST /v1/alert-channels/{channel_id}/test`: Send a test message now
@@ -176,6 +186,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `PUT /v1/workspaces/{workspace_id}/alert-rules`: Change switches and thresholds (admin; human-only)
 - `GET /v1/workspaces/{workspace_id}/alerts`: Alerts, firing first, then newest (OB-02)
 - `POST /v1/workspaces/{workspace_id}/alerts/{alert_id}/acknowledge`: Acknowledge an alert that only a person can close (ledger_integrity_failed; admin)
+- `POST /webhooks/telegram`: The installation's Telegram bot's updates (OB-02)
 
 ### analytics
 
