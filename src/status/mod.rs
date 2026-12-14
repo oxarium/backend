@@ -240,7 +240,14 @@ pub async fn document(state: &AppState) -> Result<Value, sqlx::Error> {
 
 // ------------------------------------------------------------------ serving
 
-static LATEST: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
+/// The served document, serialized once per refresh. It is ~22 KB (90 days
+/// per component): cloning and serializing it per request took the whole CPU
+/// of a debug backend at ~350 req/s, and requests holding pool connections
+/// starved behind it (claude4-07 #19).
+static LATEST: LazyLock<Mutex<Option<(Instant, Bytes)>>> = LazyLock::new(|| Mutex::new(None));
+/// One refresh at a time: requests arriving while it runs wait for its result
+/// instead of each reading the tables.
+static REFRESH: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 static POKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 /// Something the page shows changed (an incident): publish now.
@@ -249,16 +256,23 @@ pub fn poke() {
     POKE.notify_one();
 }
 
-/// The document as served: at most 10 s old.
-pub async fn current(state: &AppState) -> Result<Value, sqlx::Error> {
-    if let Some((at, doc)) = LATEST.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-        && at.elapsed() < Duration::from_secs(10)
-    {
-        return Ok(doc.clone());
+fn fresh() -> Option<Bytes> {
+    let latest = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+    latest.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(10)).map(|(_, body)| body.clone())
+}
+
+/// The document as served (JSON bytes): at most 10 s old.
+pub async fn current(state: &AppState) -> Result<Bytes, sqlx::Error> {
+    if let Some(body) = fresh() {
+        return Ok(body);
     }
-    let doc = document(state).await?;
-    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), doc.clone()));
-    Ok(doc)
+    let _refresh = REFRESH.lock().await;
+    if let Some(body) = fresh() {
+        return Ok(body);
+    }
+    let body = Bytes::from(serde_json::to_vec(&document(state).await?).unwrap_or_default());
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), body.clone()));
+    Ok(body)
 }
 
 // ------------------------------------------------------------------ publishing

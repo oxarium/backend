@@ -14,8 +14,8 @@ use crate::status::{self, incidents};
 
 /// `GET /v1/status` and `/status.json`: no authentication.
 pub async fn document(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
-    let doc = status::current(&state).await?;
-    Ok(([(header::CACHE_CONTROL, "max-age=10")], Json(doc)))
+    let body = status::current(&state).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "max-age=10")], body))
 }
 
 /// `GET /status`: the page (self-hosted installations serve it here).
