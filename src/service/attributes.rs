@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::enduser::attributes::{self, Definition, JSON_MAX, STRING_MAX};
-use crate::enduser::connect;
+use crate::enduser::connect_api;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::params;
 use crate::policy::{Access, Action, workspace_access};
@@ -44,7 +44,7 @@ async fn open(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
     if !repo::enduser::is_enabled(&state.db, workspace_id).await? {
         return Err(AppError::auth_disabled());
     }
-    connect(state, workspace_id).await
+    connect_api(state, workspace_id).await
 }
 
 /// Where a definition belongs.

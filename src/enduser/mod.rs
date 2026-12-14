@@ -273,6 +273,29 @@ pub async fn connect(state: &AppState, workspace_id: Uuid) -> AppResult<crate::w
     }
 }
 
+/// [`connect`] for the management API (auth.md "One answer for the wait"):
+/// until the Workspace DB is ready with the sign-in schema it answers
+/// `409 database_not_ready`, not the sign-in host's `503`.
+pub async fn connect_api(state: &AppState, workspace_id: Uuid) -> AppResult<crate::wsdb::Conn> {
+    if state.enduser.refs.get(&workspace_id).is_none() {
+        let not_ready = crate::error::AppError::workspace_db_not_ready;
+        match crate::repo::enduser::workspace_database(&state.db, workspace_id, schema::LATEST).await? {
+            Some((_, status, true)) if status == "ready" => {}
+            Some((db_ref, status, false)) if status == "ready" => {
+                let row = crate::repo::enduser::sign_in_readiness(&state.db, workspace_id, schema::LATEST).await?;
+                let failed = row.is_some_and(|(.., last_failed)| last_failed);
+                if !failed {
+                    wake_for_schema(state, workspace_id, db_ref, "dashboard");
+                }
+                return Err(not_ready(failed));
+            }
+            Some((_, status, _)) => return Err(not_ready(status == "failed")),
+            None => return Err(not_ready(false)),
+        }
+    }
+    connect(state, workspace_id).await
+}
+
 /// One line per `503 database_unavailable` of the sign-in pages and API: the
 /// reason and the Workspace DB's state (status, instance, migrations applied of
 /// those sign-in needs).

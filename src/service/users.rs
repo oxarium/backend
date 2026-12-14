@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::enduser::attributes::{self, Writer};
 use crate::enduser::users::{self, Filter};
-use crate::enduser::{connect, relay};
+use crate::enduser::{connect_api, relay};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
@@ -53,7 +53,8 @@ pub struct EraseRequest {
 }
 
 /// Sign-in configured on the instance and enabled for the workspace; then
-/// a connection to its Workspace DB (`503` while it is unavailable).
+/// a connection to its Workspace DB (`409 database_not_ready` while it is
+/// being prepared, `503` when it does not answer).
 async fn open(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
     if !state.config.auth_enabled() {
         return Err(AppError::auth_not_ready());
@@ -61,7 +62,7 @@ async fn open(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
     if !repo::enduser::is_enabled(&state.db, workspace_id).await? {
         return Err(AppError::auth_disabled());
     }
-    connect(state, workspace_id).await
+    connect_api(state, workspace_id).await
 }
 
 fn filter(q: ListQuery) -> AppResult<(Filter, PageRequest)> {
