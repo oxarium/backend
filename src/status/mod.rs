@@ -120,8 +120,9 @@ async fn routers(conn: &mut PgConnection, workload: &str) -> Result<&'static str
     Ok(by_share(good, total))
 }
 
-/// One reading of a component.
-async fn check(conn: &mut PgConnection, name: &str) -> Result<&'static str, sqlx::Error> {
+/// One reading of a component (public for the test that runs every
+/// component's query, whatever the installation offers).
+pub async fn check(conn: &mut PgConnection, name: &str) -> Result<&'static str, sqlx::Error> {
     Ok(match name {
         "database_routing" => {
             let routing = routers(&mut *conn, crate::db::ROUTER_WORKLOAD).await?;
@@ -136,7 +137,7 @@ async fn check(conn: &mut PgConnection, name: &str) -> Result<&'static str, sqlx
         "app_routing" => routers(conn, crate::compute::ROUTER_WORKLOAD).await?,
         "builds" => {
             let age: Option<i64> = sqlx::query_scalar(
-                "SELECT extract(epoch FROM now() - min(queued_at))::bigint FROM builds WHERE status = 'queued'",
+                "SELECT extract(epoch FROM now() - min(queued_at))::bigint FROM builds WHERE state = 'queued'",
             )
             .fetch_one(conn)
             .await?;

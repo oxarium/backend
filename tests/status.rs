@@ -47,6 +47,14 @@ async fn status_document_incidents_and_publication() {
     assert_eq!(history.len(), 90);
     assert_eq!(history[89]["status"], "unknown", "no reading yet");
 
+    // Every component's reading runs against the schema, offered here or not.
+    let mut conn = app.db.acquire().await.unwrap();
+    for name in status::COMPONENTS {
+        let reading = status::check(&mut conn, name).await;
+        assert!(reading.is_ok(), "{name}: {reading:?}");
+    }
+    drop(conn);
+
     // First readings publish at once; a change needs two agreeing readings.
     assert!(status::check_all(&app.state).await.unwrap());
     assert!(!status::check_all(&app.state).await.unwrap());
