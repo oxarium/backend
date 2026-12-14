@@ -270,6 +270,35 @@ pub async fn project_summary(
     Ok(([(CACHE_CONTROL, "private, max-age=5")], Json(summary)))
 }
 
+// ------------------------------------------------------------------ metrics
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MetricsQuery {
+    environment_id: Option<String>,
+    range: Option<String>,
+}
+
+/// A service's series in one environment (OB-01).
+pub async fn service_metrics(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(service_id): Path<String>,
+    Query(query): Query<MetricsQuery>,
+) -> AppResult<impl IntoResponse> {
+    let environment_id = query
+        .environment_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::field("environment_id", "required"))?;
+    let environment_id = crate::validation::parse_uuid(environment_id)
+        .ok_or_else(|| AppError::field("environment_id", "invalid_format"))?;
+    let service_id = path_id(&service_id)?;
+    let metrics =
+        crate::service::service_metrics::metrics(&state, &caller, service_id, environment_id, query.range.as_deref())
+            .await?;
+    Ok(Json(metrics))
+}
+
 // ------------------------------------------------------------------ registry
 
 pub async fn list_registry_credentials(

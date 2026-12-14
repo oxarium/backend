@@ -394,7 +394,7 @@ pub async fn annotations(
 }
 
 /// `range` → its length and the series' step in seconds (insights.md).
-fn metrics_range(range: Option<&str>) -> AppResult<(time::Duration, i64)> {
+pub(crate) fn metrics_range(range: Option<&str>) -> AppResult<(time::Duration, i64)> {
     Ok(match range.unwrap_or("24h") {
         "1h" => (time::Duration::HOUR, 60),
         "24h" => (time::Duration::DAY, 600),
@@ -500,7 +500,7 @@ pub async fn metrics(state: &AppState, caller: &Caller, database_id: Uuid, range
 
 /// Spans of the contract's states from the serving instance's changes
 /// (the first one may start before `from`: it is cut there).
-fn state_spans(mut events: Vec<(OffsetDateTime, String)>, from: OffsetDateTime) -> Vec<Value> {
+pub(crate) fn state_spans(mut events: Vec<(OffsetDateTime, String)>, from: OffsetDateTime) -> Vec<Value> {
     events.sort_by_key(|(at, _)| *at);
     let shown = |s: &str| match s {
         "running" => "running",

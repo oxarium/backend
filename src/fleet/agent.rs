@@ -740,7 +740,26 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     )
     .await?
     .ok_or_else(AppError::node_revoked)?;
+    // App instances as stored before this report: restarts and state changes
+    // of the service series (OB-01) are the differences.
+    let app_ids: Vec<Uuid> = report.instances.iter().filter(|i| i.app.is_some()).map(|i| i.id).collect();
+    let apps_before = repo::service_metrics::app_instances(&mut tx, node_id, &app_ids).await?;
     let changed = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
+    let apps_after: Vec<repo::service_metrics::AppAfter<'_>> = report
+        .instances
+        .iter()
+        .filter_map(|i| {
+            let app = i.app.as_ref()?;
+            Some(repo::service_metrics::AppAfter {
+                instance_id: i.id,
+                state: i.state.as_str(),
+                restarts: i32::try_from(i.restarts).unwrap_or(i32::MAX),
+                cpu_millis: app.cpu_millis,
+                memory_bytes: app.memory_bytes,
+            })
+        })
+        .collect();
+    repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
     record_database_reports(&mut tx, node_id, &postgres, &report.volumes).await?;
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;

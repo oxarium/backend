@@ -806,7 +806,12 @@ pub async fn record_report(state: &AppState, report: HttpRouterReport<'_>) -> Ap
             }
         })
         .collect();
-    repo::compute::record_http_report(&state.db, &stats).await?;
+    // The totals and this minute's series (OB-01) together: a report that
+    // failed is sent again whole, so neither is counted twice.
+    let mut tx = state.db.begin().await?;
+    repo::compute::record_http_report(&mut *tx, &stats).await?;
+    repo::service_metrics::record_router(&mut tx, &stats).await?;
+    tx.commit().await?;
     // After the counters: a report that failed above is sent again whole.
     state.analytics.push(chunk);
     Ok(())

@@ -25,6 +25,7 @@ pub mod members;
 pub mod previews;
 pub mod projects;
 pub mod registry;
+pub mod service_metrics;
 pub mod settings;
 pub mod tokens;
 pub mod users;

@@ -31,6 +31,7 @@ pub mod prefetch;
 pub mod previews;
 pub mod projects;
 pub mod registry;
+pub mod service_metrics;
 pub mod sessions;
 pub mod settings;
 pub mod setup;

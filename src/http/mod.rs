@@ -288,6 +288,7 @@ fn api_routes() -> Router<AppState> {
             "/v1/services/{service_id}",
             get(compute::get_service).patch(compute::update_service).delete(compute::delete_service),
         )
+        .route("/v1/services/{service_id}/metrics", get(compute::service_metrics))
         .route("/v1/environments/{environment_id}/services", get(compute::list_runtimes))
         .route(
             "/v1/environments/{environment_id}/services/{service_id}",

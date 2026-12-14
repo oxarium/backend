@@ -4239,3 +4239,99 @@ async fn compute_nodes_prefetch_the_images_of_apps_elsewhere() {
     assert!(oxarium_backend::fleet::prefetch::refresh(&app.state).await.unwrap() >= 1);
     assert_eq!(oxarium_backend::fleet::prefetch::refresh(&app.state).await.unwrap(), 0);
 }
+
+/// OB-01: a service's series in one environment, from the HTTP router's
+/// counters and the agent's app instance reports.
+#[tokio::test]
+async fn service_metrics_from_router_and_agent_reports() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Graphs").await;
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    let images = json!({ "web": image("web", 1), "api": image("api", 1), "jobs": image("jobs", 1) });
+    c.deploy(owner, prod, images, Some(WEB_API_JOBS)).await.assert(StatusCode::CREATED, "");
+    // Services start in order (jobs, api, web): run until web is placed and
+    // has reported twice (5 millicores and 64 MiB each time).
+    let mut desired = Value::Null;
+    for _ in 0..5 {
+        c.settle().await;
+        desired = c.run(&c.node).await;
+        if !of_service(&desired, "web").is_empty() {
+            break;
+        }
+    }
+    c.settle().await;
+    let desired = if of_service(&desired, "web").is_empty() { desired } else { c.run(&c.node).await };
+    let services = app.get(&format!("/v1/projects/{project}/services"), owner).await.body;
+    let web = services["data"].as_array().unwrap().iter().find(|s| s["name"] == "web").unwrap()["id"].clone();
+    let path = format!("/v1/services/{}/metrics", web.as_str().unwrap());
+
+    app.get(&path, owner).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.get(&format!("{path}?environment_id={prod}&range=2h"), owner)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let other = Uuid::now_v7();
+    app.get(&format!("{path}?environment_id={other}"), owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+
+    // A third sample: two restarts, 15 millicores, 80 MiB.
+    let webs = of_service(&desired, "web");
+    assert_eq!(webs.len(), 1, "{desired}");
+    let inst = webs[0].clone();
+    let id = inst["id"].as_str().unwrap();
+    let restarted = json!([{
+        "id": id, "generation": inst["generation"], "state": "running", "restarts": 2, "healthy": true,
+        "started_at": "2026-01-01T00:00:00Z", "address": address_of(id),
+        "app": { "connections": 0, "memory_bytes": 80 << 20, "cpu_millis": 15 },
+    }]);
+    c.node.report(desired["generation"].as_i64().unwrap(), restarted, json!([])).await.assert(200, "");
+    // Two router reports: counts add up, latency keeps the worst.
+    let runtime = c.router.snapshot().await.service_for(&host).unwrap()["id"].clone();
+    for (requests, errors, p95) in [(12, 1, 20), (8, 0, 30)] {
+        c.router
+            .report(json!([{ "id": runtime, "requests": requests, "status_2xx": requests - errors,
+                             "status_5xx": errors, "bytes_in": 100, "bytes_out": 1000, "latency_p50_ms": 4,
+                             "latency_p95_ms": p95, "wakes": { "count": 1, "p50_ms": 300, "p95_ms": 400, "max_ms": 500 } }]))
+            .await
+            .assert(204, "");
+    }
+
+    let r = app.get(&format!("{path}?environment_id={prod}&range=1h"), owner).await;
+    r.assert(StatusCode::OK, "");
+    let m = &r.body;
+    assert_eq!((&m["service_id"], &m["environment_id"], &m["step_s"]), (&web, &json!(prod), &json!(60)));
+    assert_eq!(m["at"].as_array().unwrap().len(), 60);
+    let values = |k: &str| -> Vec<i64> { m[k].as_array().unwrap().iter().filter_map(Value::as_i64).collect() };
+    let sum = |k: &str| values(k).iter().sum::<i64>();
+    let max = |k: &str| values(k).into_iter().max().unwrap_or(0);
+    assert_eq!(sum("requests"), 20, "{m}");
+    assert_eq!(sum("errors_5xx"), 1);
+    assert_eq!(sum("bytes_out"), 2000);
+    assert_eq!(sum("wakes"), 2);
+    assert_eq!(max("latency_p95_ms"), 30);
+    assert_eq!(max("latency_p50_ms"), 4);
+    assert_eq!(sum("restarts"), 2);
+    assert_eq!(max("memory_bytes"), 80 << 20);
+    let cpu = max("cpu_millis");
+    assert!((5..=15).contains(&cpu), "the mean of the samples: {m}");
+    assert_eq!(m["cpu_millis"][0], Value::Null, "nothing reported an hour ago");
+    let states: Vec<&str> = m["states"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap()).collect();
+    assert_eq!(states.last(), Some(&"running"), "{m}");
+
+    // Hours: an old minute rolled up; 30d reads it, and this hour's minutes.
+    sqlx::query(
+        "INSERT INTO service_metrics (runtime_id, step_s, bucket, requests) \
+         VALUES ($1, 60, date_trunc('hour', now()) - interval '2 hours' + interval '5 minutes', 7)",
+    )
+    .bind(Uuid::parse_str(runtime.as_str().unwrap()).unwrap())
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let mut conn = app.db.acquire().await.unwrap();
+    oxarium_backend::repo::service_metrics::roll_up(&mut conn).await.unwrap();
+    drop(conn);
+    let m = app.get(&format!("{path}?environment_id={prod}&range=30d"), owner).await.body;
+    assert_eq!(m["step_s"], 3600);
+    let n = m["at"].as_array().unwrap().len();
+    assert_eq!(n, 720);
+    assert_eq!(m["requests"][n - 3], 7, "the rolled-up hour: {m}");
+}

@@ -164,6 +164,8 @@ pub enum Action {
     LedgerAdjust,
     /// Analytics numbers and settings, metrics (insights.md "Permissions").
     AnalyticsRead,
+    /// Metrics series of a service (OB-01).
+    MetricsRead,
     AnalyticsSettingsWrite,
     /// Erase a project's analytics counts: humans only.
     AnalyticsErase,
@@ -292,6 +294,7 @@ fn rule(action: Action) -> Rule {
         LedgerAdmin => r(Admin, Denied, Workspace),
         LedgerAdjust => r(Admin, TokenRule::Scope(Scope::BillingWrite), Workspace),
         AnalyticsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
+        MetricsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
         AnalyticsSettingsWrite => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
         AnalyticsErase => r(Admin, Denied, Project),
         ImportRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Project),

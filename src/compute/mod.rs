@@ -416,6 +416,17 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = crate::service::previews::expire(state).await {
         tracing::warn!(error = ?err, "removing idle previews failed");
     }
+    // Every 10 minutes (the job runs every minute): hours and retention of
+    // the service series (OB-01).
+    if time::OffsetDateTime::now_utc().minute().is_multiple_of(10) {
+        let rolled = async {
+            let mut conn = state.db.acquire().await?;
+            crate::repo::service_metrics::roll_up(&mut conn).await
+        };
+        if let Err(err) = rolled.await {
+            tracing::warn!(error = ?err, "rolling up service metrics failed");
+        }
+    }
 }
 
 async fn queue_prunes(state: &AppState) -> AppResult<()> {
