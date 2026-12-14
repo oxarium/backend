@@ -246,6 +246,14 @@ pub enum Aad<'a> {
     CertificateKey {
         certificate_id: Uuid,
     },
+    /// The key of the ACME account at a directory (PKCS#8 DER).
+    AcmeAccountKey {
+        directory_url: &'a str,
+    },
+    /// The key of the certificate an ACME order for a hostname is getting (PEM).
+    AcmeOrderKey {
+        hostname: &'a str,
+    },
     /// A secret of the instance itself (`instance_secrets.name`).
     InstanceSecret {
         name: &'a str,
@@ -337,6 +345,14 @@ impl Aad<'_> {
             Self::CertificateKey { certificate_id } => {
                 out.extend_from_slice(b"certificate-key/v1/");
                 out.extend_from_slice(certificate_id.as_bytes());
+            }
+            Self::AcmeAccountKey { directory_url } => {
+                out.extend_from_slice(b"acme-account-key/v1/");
+                out.extend_from_slice(directory_url.as_bytes());
+            }
+            Self::AcmeOrderKey { hostname } => {
+                out.extend_from_slice(b"acme-order-key/v1/");
+                out.extend_from_slice(hostname.as_bytes());
             }
             Self::InstanceSecret { name } => {
                 out.extend_from_slice(b"instance-secret/v1/");
