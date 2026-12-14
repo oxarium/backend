@@ -64,8 +64,9 @@ pub fn is_registrable_uri(value: &str) -> bool {
 pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult<Automatic> {
     let mut out = Automatic::default();
     let mut add = |host: &str, env: EnvironmentKind| {
-        out.redirect.push(AutoUri { uri: format!("https://{host}{CALLBACK_PATH}"), env });
-        out.logout.push(AutoUri { uri: format!("https://{host}/"), env });
+        let base = state.config.edge_url(host);
+        out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), env });
+        out.logout.push(AutoUri { uri: format!("{base}/"), env });
     };
     if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
         for service in repo::enduser::service_hosts(&state.db, row.project_id).await? {

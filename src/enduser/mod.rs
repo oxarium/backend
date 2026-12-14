@@ -128,9 +128,10 @@ pub fn sign_in_host(config: &Config, slug: &str) -> Option<String> {
     config.auth.domain.as_deref().map(|domain| format!("{slug}.{domain}"))
 }
 
-/// The issuer of a workspace: `https://<sign-in host>`.
+/// The issuer of a workspace: `https://<sign-in host>` (with the edge's
+/// public port when it is not 443).
 pub fn issuer(config: &Config, slug: &str) -> Option<String> {
-    sign_in_host(config, slug).map(|host| format!("https://{host}"))
+    sign_in_host(config, slug).map(|host| config.edge_url(&host))
 }
 
 /// The slug a request's `Host` names, if it is a sign-in host.
@@ -364,5 +365,15 @@ mod tests {
             assert_eq!(slug_of_host(&config, bad), None, "{bad}");
         }
         assert_eq!(issuer(&config, "biome").as_deref(), Some("https://biome.auth.example.test"));
+    }
+
+    /// self-host.md "The edge's public port": behind a port forward the issuer
+    /// carries the port, and the host still selects the workspace without it.
+    #[test]
+    fn the_issuer_carries_a_forwarded_edge_port() {
+        let mut config = config("auth.example.test");
+        config.public_edge_port = 5191;
+        assert_eq!(issuer(&config, "biome").as_deref(), Some("https://biome.auth.example.test:5191"));
+        assert_eq!(slug_of_host(&config, "biome.auth.example.test:5191").as_deref(), Some("biome"));
     }
 }

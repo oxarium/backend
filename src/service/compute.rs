@@ -351,6 +351,7 @@ fn status_of(rt: &RuntimeRow, own: &[&AppInstanceRow]) -> (&'static str, Option<
 
 fn runtime_view(
     compute: &ComputeConfig,
+    edge_port: u16,
     env: &EnvRow,
     rt: &RuntimeRow,
     instances: &[AppInstanceRow],
@@ -366,7 +367,10 @@ fn runtime_view(
     let routed = rt.kind.routed();
     let url = (routed && rt.public).then(|| {
         let domain = compute.apps_domain.as_deref().unwrap_or_default();
-        format!("https://{}", hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, domain))
+        crate::config::edge_url(
+            edge_port,
+            &hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, domain),
+        )
     });
     let is_static = rt.runtime.as_deref() == Some(spec::STATIC_RUNTIME);
     let resources = if is_static {
@@ -427,7 +431,17 @@ async fn runtime_views(state: &AppState, env: &EnvRow) -> AppResult<Vec<ServiceR
     let now = OffsetDateTime::now_utc();
     Ok(runtimes
         .iter()
-        .map(|rt| runtime_view(&state.config.compute, env, rt, &instances, runs.get(&rt.id), now))
+        .map(|rt| {
+            runtime_view(
+                &state.config.compute,
+                state.config.public_edge_port,
+                env,
+                rt,
+                &instances,
+                runs.get(&rt.id),
+                now,
+            )
+        })
         .collect())
 }
 

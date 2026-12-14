@@ -280,6 +280,8 @@ struct World {
     internal: Vec<String>,
     /// Primary custom domain per service id.
     primary: Vec<(Uuid, String)>,
+    /// `PUBLIC_EDGE_PORT`: service URLs carry it when it is not 443.
+    edge_port: u16,
 }
 
 impl World {
@@ -294,12 +296,12 @@ impl World {
             return None;
         }
         if let Some((_, hostname)) = self.primary.iter().find(|(id, _)| *id == rt.service_id) {
-            return Some(format!("https://{hostname}"));
+            return Some(crate::config::edge_url(self.edge_port, hostname));
         }
         let env = &self.env;
-        Some(format!(
-            "https://{}",
-            hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, apps_domain)
+        Some(crate::config::edge_url(
+            self.edge_port,
+            &hostnames::hostname(&rt.service_name, &env.name, env.kind, &env.project_ref, apps_domain),
         ))
     }
 
@@ -344,7 +346,8 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
     let one_offs = repo::compute::one_offs_of_environment(&mut *conn, id).await?;
     let internal = runtimes.iter().filter(|r| r.kind.routed()).map(|r| r.service_name.clone()).collect();
     let primary = repo::domains::primary_domains(&mut *conn, id).await?;
-    let world = World { env, runtimes, instances, one_offs, internal, primary };
+    let world =
+        World { env, runtimes, instances, one_offs, internal, primary, edge_port: cx.state.config.public_edge_port };
 
     let open = repo::compute::open_deployments(&mut *conn, id).await?;
     let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));

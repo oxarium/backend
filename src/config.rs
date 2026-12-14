@@ -293,6 +293,10 @@ pub struct Config {
     /// The API listener as the edge reaches it (`CONSOLE_UPSTREAMS`,
     /// self-host.md): the HTTP router then publishes the dashboard host.
     pub console_upstreams: Vec<SocketAddr>,
+    /// The port browsers use for the hosts the HTTP router serves
+    /// (`PUBLIC_EDGE_PORT`, self-host.md; 443 unless a port forward
+    /// reaches the edge): see [`Config::edge_url`].
+    pub public_edge_port: u16,
     pub cookie_secure: bool,
     pub setup_token: Option<String>,
     pub log_format: LogFormat,
@@ -495,6 +499,8 @@ impl Config {
             errors.push("CONSOLE_UPSTREAMS needs an https:// PUBLIC_DASHBOARD_URL (its host is published)".into());
         }
 
+        let public_edge_port = parse_num(get("PUBLIC_EDGE_PORT"), 443, 1..=65535, "PUBLIC_EDGE_PORT", &mut errors);
+
         let cookie_secure = parse_bool(get("COOKIE_SECURE"), true, "COOKIE_SECURE", &mut errors);
         let access_log = parse_bool(get("ACCESS_LOG"), true, "ACCESS_LOG", &mut errors);
 
@@ -589,6 +595,7 @@ impl Config {
             allowed_origins,
             public_dashboard_url,
             console_upstreams,
+            public_edge_port,
             cookie_secure,
             setup_token,
             log_format,
@@ -628,6 +635,13 @@ impl Config {
         if self.cookie_secure { "__Host-sid" } else { "sid" }
     }
 
+    /// `https://<host>` for a host the HTTP router serves (an app, a custom
+    /// domain, a sign-in host), with `:<PUBLIC_EDGE_PORT>` when that is not
+    /// 443 (self-host.md "The edge's public port").
+    pub fn edge_url(&self, host: &str) -> String {
+        edge_url(self.public_edge_port, host)
+    }
+
     /// The dashboard host the HTTP router publishes (self-host.md): the host
     /// of `PUBLIC_DASHBOARD_URL`, when `CONSOLE_UPSTREAMS` is set.
     pub fn console_host(&self) -> Option<String> {
@@ -639,6 +653,11 @@ impl Config {
         let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
         (!host.is_empty()).then(|| host.to_ascii_lowercase())
     }
+}
+
+/// [`Config::edge_url`] for code that holds only the port.
+pub fn edge_url(port: u16, host: &str) -> String {
+    if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") }
 }
 
 fn is_postgres_url(url: &str) -> bool {
@@ -1469,6 +1488,7 @@ mod tests {
         };
         assert_eq!(cfg.console_host().as_deref(), Some("console.example.com"));
         assert_eq!(cfg.console_upstreams, vec![SocketAddr::from(([127, 0, 0, 1], 8080))]);
+        assert_eq!(cfg.edge_url("web-x.apps.example.com"), "https://web-x.apps.example.com");
         let plain = match with(&[("PUBLIC_DASHBOARD_URL", "https://console.example.com")]) {
             Ok(c) => c,
             Err(e) => panic!("{e}"),
@@ -1481,6 +1501,27 @@ mod tests {
             let err = with(&bad).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(err.contains("CONSOLE_UPSTREAMS"), "{err}");
         }
+    }
+
+    #[test]
+    fn edge_urls_carry_a_forwarded_port() {
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("PUBLIC_DASHBOARD_URL", "https://console.example.com:5190"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = base.to_vec();
+            vars.extend_from_slice(extra);
+            config(&vars)
+        };
+        let cfg = match with(&[("PUBLIC_EDGE_PORT", "5191")]) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(cfg.edge_url("acme.auth.example.com"), "https://acme.auth.example.com:5191");
+        assert!(with(&[("PUBLIC_EDGE_PORT", "0")]).is_err());
+        assert!(with(&[("PUBLIC_EDGE_PORT", "https")]).is_err());
     }
 
     #[test]
