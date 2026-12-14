@@ -155,9 +155,36 @@ async fn alerts_rules_channels_firing_and_resolving() {
         let app = &app;
         async move { app.send(Request::get(format!("/alerts/confirm?token={t}")).body(Body::empty()).unwrap()).await }
     };
+    // A form post with no Origin and no cookie: the token is the credential.
+    let press = |t: String| {
+        let app = &app;
+        async move {
+            let req = Request::post("/alerts/confirm")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={t}")))
+                .unwrap();
+            app.send(req).await
+        }
+    };
+    let confirmed = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT confirmed_at IS NOT NULL FROM alert_channel_addresses WHERE address = 'ops@example.test'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+    };
     assert_eq!(open("x".repeat(43)).await.status, StatusCode::NOT_FOUND);
-    let r = open(token).await;
+    assert_eq!(press("x".repeat(43)).await.status, StatusCode::NOT_FOUND);
+    // Opening the link (as a mail scanner does) changes nothing.
+    let r = open(token.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("<form method=\"post\"") && r.text.contains(&token), "{}", r.text);
+    assert!(!confirmed().await);
+    let r = press(token).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("now receives"), "{}", r.text);
+    assert!(confirmed().await);
     let listed_id = listed.body["id"].as_str().unwrap().to_owned();
 
     // Fire: a payment connection in error.
@@ -304,16 +331,54 @@ async fn telegram_updates_pass_the_csrf_check_and_need_the_secret() {
         for (k, v) in [
             ("TELEGRAM_BOT_TOKEN", "1:test"),
             ("TELEGRAM_BOT_USERNAME", "oxa_test_bot"),
-            ("TELEGRAM_WEBHOOK_SECRET", "hook-secret_1"),
+            ("TELEGRAM_WEBHOOK_SECRET", "hook-secret_1-0123456789"),
         ] {
             env.insert(k.to_owned(), v.to_owned());
         }
     })
     .await;
     let update = start_update(7, "Ops", "hello");
-    for (secret, status) in [("hook-secret_1", StatusCode::OK), ("wrong", StatusCode::UNAUTHORIZED)] {
+    for (secret, status) in [("hook-secret_1-0123456789", StatusCode::OK), ("wrong", StatusCode::UNAUTHORIZED)] {
         let mut req = build(Method::POST, "/webhooks/telegram", &Auth::None, Some(update.clone()));
         req.headers_mut().insert("x-telegram-bot-api-secret-token", secret.parse().unwrap());
         app.send(req).await.assert(status, "");
     }
+}
+
+/// Confirmations and test sends come from the installation's sender and
+/// bot: a workspace gets 20 at once, then 429 and nothing is sent.
+#[tokio::test]
+async fn on_demand_alert_messages_are_rate_limited() {
+    let app = TestApp::spawn_with(|env| {
+        for (k, v) in [
+            ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none"),
+            ("MAIL_FROM", "Oxarium <alerts@example.test>"),
+            ("MAIL_CAPTURE", "on"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (auth, ws) = (&owner.auth, owner.workspace_id);
+    let channels = format!("/v1/workspaces/{ws}/alert-channels");
+    let addresses = |from: usize, n: usize| -> Vec<String> { (from..from + n).map(|i| format!("a{i}@example.test")).collect() };
+    let sent = || app.state.mailer.captured().into_iter().filter(|m| m.subject.contains("Confirm")).count();
+
+    for batch in 0..2 {
+        let r = app.post(&channels, auth, json!({ "type": "email", "addresses": addresses(batch * 10, 10) })).await;
+        r.assert(StatusCode::CREATED, "");
+    }
+    assert_eq!(sent(), 20);
+    let r = app.post(&channels, auth, json!({ "type": "email", "addresses": addresses(20, 1) })).await;
+    r.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert_eq!(sent(), 20, "nothing sent past the limit");
+    let listed = app.get(&channels, auth).await;
+    assert_eq!(listed.body["data"].as_array().unwrap().len(), 2, "no channel created past the limit");
+
+    // Test sends share the budget; a channel without addresses still works.
+    let plain = app.post(&channels, auth, json!({ "type": "email" })).await;
+    plain.assert(StatusCode::CREATED, "");
+    let id = plain.body["id"].as_str().unwrap();
+    app.post_empty(&format!("/v1/alert-channels/{id}/test"), auth).await.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 }

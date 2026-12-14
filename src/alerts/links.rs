@@ -105,6 +105,22 @@ pub async fn handle_update(state: &AppState, cfg: &TelegramConfig, update: &Valu
     }
 }
 
+/// The workspace name of a listed address's channel, when the token is valid;
+/// changes nothing (the link's page: mail scanners open links).
+pub async fn address_workspace(state: &AppState, token: &str) -> Result<Option<String>, sqlx::Error> {
+    if !crate::crypto::looks_like_opaque_token(token) {
+        return Ok(None);
+    }
+    let hash = crate::crypto::sha256(token.as_bytes());
+    sqlx::query_scalar(
+        "SELECT w.name FROM alert_channel_addresses a JOIN alert_channels c ON c.id = a.channel_id \
+           JOIN workspaces w ON w.id = c.workspace_id WHERE a.token_hash = $1",
+    )
+    .bind(&hash[..])
+    .fetch_optional(&state.db)
+    .await
+}
+
 /// Confirms a listed address; the channel's workspace name when it was valid.
 pub async fn confirm_address(state: &AppState, token: &str) -> Result<Option<String>, sqlx::Error> {
     if !crate::crypto::looks_like_opaque_token(token) {

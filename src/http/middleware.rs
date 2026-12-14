@@ -142,6 +142,9 @@ pub async fn csrf(State(state): State<AppState>, req: Request, next: Next) -> Re
         "/webhooks/github" => true,
         // Telegram's updates neither: checked by `X-Telegram-Bot-Api-Secret-Token`.
         "/webhooks/telegram" => true,
+        // The button of an alert confirmation link's page: no cookie is read,
+        // the token in the form is the only credential.
+        "/alerts/confirm" => true,
         // Registry clients (docker, BuildKit) are no browsers: the token
         // service reads HTTP Basic credentials and never the session cookie,
         // and its POST only answers 404.

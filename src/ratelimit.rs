@@ -31,6 +31,20 @@ impl<K: Hash + Eq + Clone> Limiter<K> {
         })
     }
 
+    /// `n` attempts at once: all of them or none.
+    pub fn check_n(&self, key: &K, n: u32) -> AppResult<()> {
+        let Some(n) = NonZeroU32::new(n) else { return Ok(()) };
+        match self.inner.check_key_n(key, n) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(not_until)) => {
+                let wait = not_until.wait_time_from(self.clock.now());
+                Err(AppError::rate_limited(wait.as_secs() + u64::from(wait.subsec_nanos() > 0)))
+            }
+            // More than the burst: never allowed (callers stay below it).
+            Err(_) => Err(AppError::rate_limited(60)),
+        }
+    }
+
     pub fn prune(&self) {
         self.inner.retain_recent();
         self.inner.shrink_to_fit();
@@ -53,6 +67,10 @@ pub struct RateLimits {
     pub sensitive_account: Limiter<Uuid>,
     /// Imports started per workspace (migration.md: 10 an hour).
     pub import_workspace: Limiter<Uuid>,
+    /// Alert messages sent on demand (confirmations, test sends) per
+    /// workspace and per account (insights.md "Alerts").
+    pub alert_message_workspace: Limiter<Uuid>,
+    pub alert_message_account: Limiter<Uuid>,
 }
 
 impl RateLimits {
@@ -65,6 +83,8 @@ impl RateLimits {
             invitation_ip: Limiter::new(30, Duration::from_secs(2)),
             sensitive_account: Limiter::new(5, Duration::from_secs(30)),
             import_workspace: Limiter::new(10, Duration::from_secs(360)),
+            alert_message_workspace: Limiter::new(20, Duration::from_secs(180)),
+            alert_message_account: Limiter::new(30, Duration::from_secs(120)),
         }
     }
 
@@ -77,6 +97,8 @@ impl RateLimits {
         self.invitation_ip.prune();
         self.sensitive_account.prune();
         self.import_workspace.prune();
+        self.alert_message_workspace.prune();
+        self.alert_message_account.prune();
     }
 }
 

@@ -53,9 +53,9 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
     };
     let webhook_secret = get("TELEGRAM_WEBHOOK_SECRET").filter(|s| !s.is_empty());
     if let Some(secret) = &webhook_secret
-        && (secret.len() > 256 || !secret.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        && (!(16..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
     {
-        errors.push("TELEGRAM_WEBHOOK_SECRET must be 1-256 characters A-Z, a-z, 0-9, _ or -".into());
+        errors.push("TELEGRAM_WEBHOOK_SECRET must be 16-256 characters A-Z, a-z, 0-9, _ or -".into());
     }
     match (token, username) {
         (None, None) => None,

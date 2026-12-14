@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::alerts::{self, Delivery, RULES, Setting, Target, links};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::policy::{Action, workspace_access};
-use crate::principal::Caller;
+use crate::principal::{Caller, Principal};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::state::AppState;
@@ -436,6 +436,9 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
     v.finish()?;
     let (rules, projects) = (rules.flatten(), projects.flatten());
     check_projects(state, workspace_id, projects.as_ref()).await?;
+    if let Some(list) = &addresses {
+        spend_messages(state, caller, workspace_id, list.len())?;
+    }
 
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
@@ -504,6 +507,17 @@ pub async fn create_channel(state: &AppState, caller: &Caller, workspace_id: Uui
     }
     send_confirmations(state, workspace_id, &confirmations).await;
     Ok(channel_view(state, &row))
+}
+
+/// Messages a workspace makes the installation send on demand: its sender
+/// and its one Telegram bot are shared by every workspace.
+fn spend_messages(state: &AppState, caller: &Caller, workspace_id: Uuid, n: usize) -> AppResult<()> {
+    let n = u32::try_from(n).unwrap_or(u32::MAX);
+    state.limits.alert_message_workspace.check_n(&workspace_id, n)?;
+    if let Principal::Account(account) = &caller.principal {
+        state.limits.alert_message_account.check_n(&account.account_id, n)?;
+    }
+    Ok(())
 }
 
 async fn send_confirmations(state: &AppState, workspace_id: Uuid, confirmations: &[(String, String)]) {
@@ -623,6 +637,7 @@ pub async fn test_channel(state: &AppState, caller: &Caller, channel_id: Uuid) -
     if c.kind == "telegram" && c.telegram_chat_id.is_none() {
         return Ok(json!({ "delivered": false, "error": "The channel is not linked to a chat yet." }));
     }
+    spend_messages(state, caller, c.workspace_id, 1)?;
     let workspace: String = sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
         .bind(c.workspace_id)
         .fetch_one(&state.db)

@@ -211,10 +211,11 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### alerts
 
-- `GET /alerts/confirm`: Confirm an address listed on an email alert channel (the link in its email)
+- `GET /alerts/confirm`: The page of the link in an alert confirmation email; changes nothing
+- `POST /alerts/confirm`: Confirm an address listed on an email alert channel (the button of the link's page)
 - `DELETE /v1/alert-channels/{channel_id}`: Remove the channel
 - `PATCH /v1/alert-channels/{channel_id}`: Change the name, the rules and projects it wants, or enabled
-- `POST /v1/alert-channels/{channel_id}/test`: Send a test message now
+- `POST /v1/alert-channels/{channel_id}/test`: Send a test message now (rate-limited with the confirmations, insights.md "Alerts")
 - `GET /v1/workspaces/{workspace_id}/alert-channels`: Where alerts are sent
 - `POST /v1/workspaces/{workspace_id}/alert-channels`: Add a channel (admin; human-only; at most 10)
 - `GET /v1/workspaces/{workspace_id}/alert-rules`: The fixed rules with this workspace's switches and thresholds

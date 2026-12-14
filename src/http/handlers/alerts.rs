@@ -115,24 +115,63 @@ pub struct ConfirmQuery {
     pub token: Option<String>,
 }
 
-/// `GET /alerts/confirm?token=`: the link sent to a listed address.
-pub async fn confirm(State(state): State<AppState>, Query(q): Query<ConfirmQuery>) -> AppResult<impl IntoResponse> {
-    let workspace = links::confirm_address(&state, q.token.as_deref().unwrap_or("")).await?;
-    let (status, text) = match workspace {
-        Some(name) => (
-            StatusCode::OK,
-            format!(
-                "This address now receives the Oxarium alerts of the workspace “{}”.",
-                name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-            ),
-        ),
-        None => {
-            (StatusCode::NOT_FOUND, "This confirmation link is not valid (the channel may have been removed).".into())
-        }
-    };
-    let page = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Oxarium alerts</title></head>\
-         <body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto\"><p>{text}</p></body></html>"
+/// `GET /alerts/confirm?token=`: the link sent to a listed address. Shows a
+/// button and changes nothing: mail scanners open links on their own.
+pub async fn confirm_page(
+    State(state): State<AppState>,
+    Query(q): Query<ConfirmQuery>,
+) -> AppResult<impl IntoResponse> {
+    let token = q.token.unwrap_or_default();
+    let Some(name) = links::address_workspace(&state, &token).await? else { return Ok(invalid_link()) };
+    // `address_workspace` only answers for a token of the opaque format
+    // (URL-safe base64): it goes into the attribute as it is.
+    let body = format!(
+        "<p>Receive the Oxarium alerts of the workspace “{}” at this address?</p>\
+         <form method=\"post\" action=\"confirm\"><input type=\"hidden\" name=\"token\" value=\"{token}\">\
+         <button type=\"submit\">Receive alerts</button></form>\
+         <p>If you did not expect this, close this page.</p>",
+        escape(&name)
     );
-    Ok((status, Html(page)))
+    Ok(page(StatusCode::OK, &body))
+}
+
+/// `POST /alerts/confirm` (form `token=`): the button of the link's page.
+pub async fn confirm(State(state): State<AppState>, body: Bytes) -> AppResult<impl IntoResponse> {
+    let token = url::form_urlencoded::parse(&body).find(|(k, _)| k == "token").map(|(_, v)| v.into_owned());
+    let workspace = links::confirm_address(&state, token.as_deref().unwrap_or("")).await?;
+    Ok(match workspace {
+        Some(name) => page(
+            StatusCode::OK,
+            &format!("<p>This address now receives the Oxarium alerts of the workspace “{}”.</p>", escape(&name)),
+        ),
+        None => invalid_link(),
+    })
+}
+
+fn invalid_link() -> (StatusCode, [(http::HeaderName, &'static str); 3], Html<String>) {
+    page(StatusCode::NOT_FOUND, "<p>This confirmation link is not valid (the channel may have been removed).</p>")
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn page(status: StatusCode, body: &str) -> (StatusCode, [(http::HeaderName, &'static str); 3], Html<String>) {
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Oxarium alerts</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto\">{body}</body></html>"
+    );
+    (
+        status,
+        [
+            (http::header::CACHE_CONTROL, "no-store"),
+            (http::header::REFERRER_POLICY, "no-referrer"),
+            // No framing: the button must not be clickable from another page.
+            (
+                http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+        ],
+        Html(html),
+    )
 }
