@@ -871,7 +871,9 @@ pub struct RouteRow {
 
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
-        "SELECT d.id, d.ref, d.status, d.tier, d.instance_id, i.node_id, i.address, n.overlay_address, \
+        "SELECT d.id, d.ref, \
+                CASE WHEN d.status = 'ready' AND i.state = 'sleeping' THEN 'sleeping' ELSE d.status END AS status, \
+                d.tier, d.instance_id, i.node_id, i.address, n.overlay_address, \
                 c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key, \
                 d.traffic \
          FROM databases d LEFT JOIN instances i ON i.id = d.instance_id LEFT JOIN nodes n ON n.id = i.node_id \

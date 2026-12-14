@@ -704,7 +704,8 @@ pub struct InstanceReportOutcome {
     pub moved: bool,
     /// A postgres instance changed state (the database controller acts).
     pub postgres_changed: bool,
-    /// A serving postgres instance changed address (routes change).
+    /// A serving postgres instance changed address, or fell asleep or woke
+    /// (routes change: a router wakes a `sleeping` database before trying it).
     pub routes_changed: bool,
     /// An app instance changed state, health or address: its environment
     /// was queued for the deployment controller and HTTP routes may change.
@@ -764,7 +765,8 @@ pub async fn record_instance_reports(
                 EXISTS (SELECT 1 FROM u WHERE u.kind = 'postgres' AND (u.state <> u.old_state \
                         OR u.state_generation IS DISTINCT FROM u.old_generation)), \
                 EXISTS (SELECT 1 FROM u JOIN databases d ON d.instance_id = u.id \
-                        WHERE u.address IS DISTINCT FROM u.old_address), \
+                        WHERE u.address IS DISTINCT FROM u.old_address \
+                           OR (u.state = 'sleeping') <> (u.old_state = 'sleeping')), \
                 EXISTS (SELECT 1 FROM a)",
     )
     .bind(node_id)

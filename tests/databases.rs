@@ -3610,10 +3610,24 @@ async fn annotations_mark_settings_wakes_and_backups() {
     app.patch(&format!("/v1/databases/{id}"), auth, json!({ "statement_timeout_ms": 45_000 }))
         .await
         .assert(StatusCode::OK, "");
-    // A wake: the agent reports the instance asleep, then running.
+    // A wake: the agent reports the instance asleep, then running. Routers
+    // see both at once (a new generation each): a `sleeping` route is woken
+    // before the router tries its address.
     let inst = uuid_at(&c.admin_db(id).await, "/instance_id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let route_status = async |since: i64| {
+        let r = c.sim.routes(0, 0).await;
+        let generation = r.body["generation"].as_i64().unwrap();
+        assert!(generation > since, "a new routes generation");
+        (generation, route(&r.body, &db_ref)["status"].as_str().unwrap().to_owned())
+    };
+    let (g0, status) = route_status(0).await;
+    assert_eq!(status, "ready");
     c.report_one(&c.db_node, inst, "sleeping").await;
+    let (g1, status) = route_status(g0).await;
+    assert_eq!(status, "sleeping");
     c.report_one(&c.db_node, inst, "running").await;
+    assert_eq!(route_status(g1).await.1, "ready");
     // A finished backup.
     sqlx::query(
         "INSERT INTO database_backups (database_id, name, started_at, finished_at, size_bytes) \
