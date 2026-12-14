@@ -9,6 +9,7 @@ pub mod config;
 pub mod controller;
 pub mod domains;
 pub mod hostnames;
+pub mod platform_hosts;
 pub mod jobs;
 pub mod logs;
 pub mod model;

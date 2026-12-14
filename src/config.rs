@@ -227,6 +227,8 @@ pub struct ComputeConfig {
     pub acme_contact_email: Option<String>,
     /// A CA (PEM) the directory's TLS may chain to (Pebble in tests).
     pub acme_ca_file: Option<String>,
+    /// The platform's own hosts get ACME certificates too (`ACME_HOSTS`, compute.md "Platform hosts").
+    pub acme_hosts: bool,
     /// Successful deployments per environment whose images are kept.
     pub image_retention: u32,
     /// Days runtime logs are kept (`LOG_RETENTION_DAYS`).
@@ -1008,6 +1010,10 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         errors.push("ACME_CONTACT_EMAIL must be an email address".into());
     }
     let acme_ca_file = text("ACME_CA_FILE");
+    let acme_hosts = parse_bool(get("ACME_HOSTS"), false, "ACME_HOSTS", errors);
+    if acme_hosts && acme_directory_url.is_none() {
+        errors.push("ACME_HOSTS needs ACME_DIRECTORY_URL".into());
+    }
     let http_router_image = match text("HTTP_ROUTER_IMAGE") {
         Some(image) if is_image_ref(&image) => Some(image),
         Some(_) => {
@@ -1093,6 +1099,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         acme_directory_url,
         acme_contact_email,
         acme_ca_file,
+        acme_hosts,
         log_retention_days: parse_num(get("LOG_RETENTION_DAYS"), 7, 1..=365, "LOG_RETENTION_DAYS", errors),
         image_retention: parse_num(get("IMAGE_RETENTION"), 10, 1..=100, "IMAGE_RETENTION", errors),
         preview_limit: parse_num(get("PREVIEW_LIMIT"), 10, 0..=100, "PREVIEW_LIMIT", errors),

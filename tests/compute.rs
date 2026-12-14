@@ -4371,3 +4371,75 @@ async fn service_metrics_from_router_and_agent_reports() {
     assert_eq!(n, 720);
     assert_eq!(m["requests"][n - 3], 7, "the rolled-up hour: {m}");
 }
+
+/// `ACME_HOSTS=true`: the default hostname of a service gets a certificate for exactly its name
+/// through the issuer (challenge first, then the certificate), and its route names it.
+#[tokio::test]
+async fn platform_hosts_get_their_own_certificates() {
+    let _ = logs();
+    let c = Cluster::start_with(|env| {
+        env.insert("ACME_DIRECTORY_URL".to_owned(), "https://ca.example/directory".to_owned());
+        env.insert("ACME_HOSTS".to_owned(), "true".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let issuer = Arc::new(FakeIssuer::default());
+    app.state.compute.domains.set_issuer(issuer.clone());
+    let owner = &c.owner.auth;
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "shop").await;
+    let project_ref = c.project_ref(project).await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let host = format!("web-{project_ref}.{APPS_DOMAIN}");
+    let sweep = || {
+        oxarium_backend::compute::platform_hosts::sweep(
+            &app.state,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(50),
+        )
+    };
+    let due_now = || async {
+        sqlx::query("UPDATE platform_hosts SET next_check_at = now()").execute(&app.owner_db).await.unwrap();
+    };
+
+    // First sweep: the name is taken up and its challenge published for the routers.
+    sweep().await;
+    let (status, cert): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, certificate_id FROM platform_hosts WHERE hostname = $1")
+            .bind(&host)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), cert), ("issuing", None));
+    let routes = c.router.snapshot().await;
+    assert!(
+        routes.0["acme_challenges"].as_array().unwrap().iter().any(|ch| ch["hostname"] == host.as_str()),
+        "{}",
+        routes.0["acme_challenges"]
+    );
+    assert_eq!(routes.host(&host).unwrap()["certificate_id"], Value::Null);
+
+    // Next step: the certificate; the route names it and the challenge is gone.
+    due_now().await;
+    sweep().await;
+    let (status, cert): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, certificate_id FROM platform_hosts WHERE hostname = $1")
+            .bind(&host)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(status, "active");
+    let cert = cert.expect("a certificate");
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.host(&host).unwrap()["certificate_id"], cert.to_string());
+    assert!(!routes.0["acme_challenges"].as_array().unwrap().iter().any(|ch| ch["hostname"] == host.as_str()));
+    let names: Vec<String> = sqlx::query_scalar("SELECT unnest(names) FROM certificates WHERE id = $1")
+        .bind(cert)
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(names, [host.clone()]);
+
+    // Not due: nothing is asked again.
+    let asked = issuer.asked.lock().unwrap().get(&host).copied();
+    sweep().await;
+    assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), asked);
+}

@@ -180,7 +180,7 @@ impl Hooks {
         self.resolver.read().map(|r| r.clone()).map_err(|_| AppError::internal("resolver lock poisoned"))
     }
 
-    fn issuer(&self) -> AppResult<Arc<dyn Issuer>> {
+    pub(crate) fn issuer(&self) -> AppResult<Arc<dyn Issuer>> {
         self.issuer.read().map(|i| i.clone()).map_err(|_| AppError::internal("issuer lock poisoned"))
     }
 }
@@ -397,6 +397,7 @@ pub async fn maintenance(state: &AppState) {
             tracing::warn!(domain_id = %id, error = ?err, "checking a domain failed");
         }
     }
+    super::platform_hosts::sweep(state, deadline).await;
 }
 
 /// Revokes (best effort) the certificate of a removed domain.
