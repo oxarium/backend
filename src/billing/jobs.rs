@@ -370,21 +370,47 @@ pub async fn subscriptions(state: &AppState) -> AppResult<()> {
 pub async fn subscriptions_of(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
     let mut conn = connect(state, workspace_id).await?;
     let due = access::due_reminders(&mut conn, 200).await?;
-    let mut names = std::collections::HashMap::new();
+    let slug = match due.first() {
+        Some(_) => repo::workspaces::get(&state.db, workspace_id).await?.map(|w| w.slug),
+        None => None,
+    };
+    let mut products = std::collections::HashMap::new();
+    let mut currencies = std::collections::HashMap::new();
     for row in &due {
-        let name = match names.get(&row.product_id) {
-            Some(known) => known,
-            None => {
-                let name = repo::billing::product(&state.db, row.product_id).await?.map(|p| p.name);
-                names.entry(row.product_id).or_insert(name.unwrap_or_else(|| row.entitlement.clone()))
-            }
+        if let std::collections::hash_map::Entry::Vacant(slot) = products.entry(row.product_id) {
+            slot.insert(repo::billing::product(&state.db, row.product_id).await?);
+        }
+        let product = products.get(&row.product_id).and_then(Option::as_ref);
+        let name = product.map_or_else(|| row.entitlement.clone(), |p| p.name.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot) = currencies.entry(row.project_id) {
+            let currency = match repo::projects::get(&state.db, row.project_id).await? {
+                Some(project) => Some(crate::service::billing::settings::ensure(state, &project).await?.currency),
+                None => None,
+            };
+            slot.insert(currency);
+        }
+        let renewable = product.filter(|p| p.active && p.kind == "subscription");
+        let price = match (renewable.and_then(|p| p.amount), currencies.get(&row.project_id).cloned().flatten()) {
+            (Some(amount), Some(currency)) => Some(format!("{currency} {amount}")),
+            _ => None,
+        };
+        let link = match (&slug, &price) {
+            (Some(slug), Some(_)) => checkout::renew_url(state, slug, row.id).await.ok(),
+            _ => None,
         };
         let end = row.current_period_end.to_offset(time::UtcOffset::UTC).date();
         let subject = format!("Your {name} subscription ends on {end}");
-        let body = format!(
-            "Your {name} subscription is paid until {end}.\n\n\
-             Renew it where you bought it to keep your access; if you do nothing, it ends then.\n"
-        );
+        let body = match (price, link) {
+            (Some(price), Some(link)) => format!(
+                "Your {name} subscription is paid until {end}.\n\n\
+                 Renewing it for the next period costs {price} (the current price). Renew here: {link}\n\n\
+                 If you do nothing, it ends then.\n"
+            ),
+            _ => format!(
+                "Your {name} subscription is paid until {end}.\n\n\
+                 It can no longer be renewed here; if you do nothing, it ends then.\n"
+            ),
+        };
         access::remind(&mut conn, row, &subject, &body).await?;
     }
     let ended = access::expire_due(&mut conn).await?;
