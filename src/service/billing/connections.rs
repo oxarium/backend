@@ -258,6 +258,22 @@ pub async fn put(
     if caller.principal.is_token() {
         return hold_put(state, caller, workspace_id, project_id, kind, mode, input).await;
     }
+    let audit = AuditCtx::from_caller(caller);
+    Ok(Outcome::Applied(put_in(state, audit, workspace_id, project_id, kind, mode, input).await?))
+}
+
+/// Saves a connection once access is checked: validated, proved with one provider call,
+/// sealed and audited as `audit`. Also how the platform's own gateway keys from the
+/// environment reach its billing project (platform-billing.md "Gateways").
+pub async fn put_in(
+    state: &AppState,
+    audit: AuditCtx,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    kind: ProviderKind,
+    mode: Mode,
+    input: ConnectionInput,
+) -> AppResult<Connection> {
     let slug = slug(state, workspace_id).await?;
     let existing =
         repo::billing::lock_connection(&state.db, workspace_id, project_id, kind.as_str(), mode.as_str()).await?;
@@ -381,7 +397,6 @@ pub async fn put(
         }
         Err(err) => return Err(err.into()),
     };
-    let audit = AuditCtx::from_caller(caller);
     let label = format!("{} ({})", row.provider, row.mode);
     let mut event = audit
         .event(
@@ -396,7 +411,7 @@ pub async fn put(
     }
     repo::audit::insert(&mut *tx, &event).await?;
     tx.commit().await?;
-    Ok(Outcome::Applied(view(state, &slug, row)))
+    Ok(view(state, &slug, row))
 }
 
 /// A token's connection change, held for approval (`billing.connection`). The
