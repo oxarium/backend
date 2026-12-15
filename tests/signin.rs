@@ -976,6 +976,18 @@ async fn brute_force_against_passwords_is_stopped() {
         assert_eq!(attempt(addr, "fajar@example.test", "wrong-password-x").await.status, StatusCode::UNAUTHORIZED);
     }
     assert_eq!(attempt("203.0.113.7:1", "fajar@example.test", PASSWORD).await.status, StatusCode::UNAUTHORIZED);
+    // The failure that locked fajar out mailed one "was this you?".
+    let asked = |site: &Site| {
+        site.stack
+            .app
+            .state
+            .mailer
+            .captured()
+            .iter()
+            .filter(|m| m.to == "fajar@example.test" && m.subject.starts_with("Was this you?"))
+            .count()
+    };
+    assert_eq!(asked(&site), 1);
     // Twenty failures from one address across users: 429 (one sign-in
     // page, many posts: page loads have their own limit).
     let mut one = Browser::new("203.0.113.50:1");
@@ -1002,6 +1014,12 @@ async fn brute_force_against_passwords_is_stopped() {
         .unwrap();
     let r = attempt("203.0.113.8:1", "fajar@example.test", PASSWORD).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    // Locked out again the same day: no second email.
+    for addr in ["203.0.113.9:1", "203.0.113.10:1", "203.0.113.11:1", "203.0.113.12:1", "203.0.113.13:1"] {
+        assert_eq!(attempt(addr, "fajar@example.test", "wrong-password-z").await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(attempt("203.0.113.14:1", "fajar@example.test", PASSWORD).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(asked(&site), 1, "one a day");
     // Page loads per address: 60 a minute.
     let mut flood = Browser::new("203.0.113.99:1");
     let mut limited = false;
