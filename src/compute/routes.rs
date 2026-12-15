@@ -331,11 +331,14 @@ impl Writer {
     }
 }
 
-/// The certificate a host's route names: one issued for exactly that name before a wildcard
-/// that covers it (a self-hosted fallback wildcard serves only until the name has its own).
+/// The certificate a host's route names: one issued for that name alone, then one that names it
+/// among others, then a wildcard that covers it. A self-hosted fallback (which names the console
+/// exactly and covers the rest) serves only until the name has its own.
 fn certificate_for(certificates: &[(Uuid, Vec<String>)], hostname: &str) -> Option<Uuid> {
-    let exact = certificates.iter().find(|(_, names)| names.iter().any(|n| n == hostname));
-    exact.or_else(|| certificates.iter().find(|(_, names)| hostnames::covered_by(names, hostname))).map(|(id, _)| *id)
+    let only = certificates.iter().find(|(_, names)| names.len() == 1 && names[0] == hostname);
+    let named = || certificates.iter().find(|(_, names)| names.iter().any(|n| n == hostname));
+    let covering = || certificates.iter().find(|(_, names)| hostnames::covered_by(names, hostname));
+    only.or_else(named).or_else(covering).map(|(id, _)| *id)
 }
 
 fn certificate_json(state: &AppState, row: &CertificateRow, out: &mut Vec<u8>) -> AppResult<()> {
@@ -834,12 +837,18 @@ mod tests {
     #[test]
     fn a_hosts_own_certificate_comes_before_a_covering_wildcard() {
         let (wildcard, own, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let console = Uuid::now_v7();
+        let fallback = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
         let certs = vec![
-            (wildcard, vec!["oxa.example".to_owned(), "*.apps.oxa.example".to_owned()]),
+            (wildcard, fallback(&["oxa.example", "console.oxa.example", "*.apps.oxa.example"])),
             (other, vec!["shop.example.org".to_owned()]),
             (own, vec!["web-abc.apps.oxa.example".to_owned()]),
+            (console, vec!["console.oxa.example".to_owned()]),
         ];
         assert_eq!(certificate_for(&certs, "web-abc.apps.oxa.example"), Some(own));
+        // The fallback names the console exactly too: the console's own certificate still wins.
+        assert_eq!(certificate_for(&certs, "console.oxa.example"), Some(console));
+        assert_eq!(certificate_for(&certs[..3], "console.oxa.example"), Some(wildcard));
         assert_eq!(certificate_for(&certs, "api-abc.apps.oxa.example"), Some(wildcard));
         assert_eq!(certificate_for(&certs, "shop.example.org"), Some(other));
         assert_eq!(certificate_for(&certs, "a.b.apps.oxa.example"), None);
