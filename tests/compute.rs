@@ -4663,3 +4663,113 @@ async fn operators_see_compute_and_suspend_projects() {
         .collect();
     assert_eq!(actions, ["admin.project.resumed", "admin.project.suspended"]);
 }
+
+/// Free-tier safety (prd.md "Cloud plans", compute.md "Plan limits"): a Free web service with
+/// no request for a week is paused after a notice a day before; a request in between keeps it;
+/// visits never wake it, the owner's resume does; Pro never pauses.
+#[tokio::test]
+async fn idle_free_services_are_paused_and_resumed_by_the_owner() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(owner, ws, "Idle").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let rt = c.runtime(prod, "web").await;
+    let (runtime_id, service_id) = (
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM service_runtimes WHERE environment_id = $1")
+            .bind(prod)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap(),
+        uuid_at(&rt, "/service_id"),
+    );
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    let idle_for = |days: &'static str| async move {
+        sqlx::query("UPDATE service_runtimes SET activity_since = now() - $2::interval WHERE id = $1")
+            .bind(runtime_id)
+            .bind(days)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+    };
+    let sweep = || async { oxarium_backend::platform::free::pause_idle(&app.state).await.unwrap() };
+    let audit = |action: &'static str| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = $1")
+            .bind(action)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+
+    // Not idle long enough: nothing. Six days: the notice, pausing a day later.
+    idle_for("5 days").await;
+    assert_eq!(sweep().await, 0);
+    assert_eq!(c.runtime(prod, "web").await["pause_at"], Value::Null);
+    idle_for("6 days 1 hour").await;
+    assert_eq!(sweep().await, 0);
+    let web = c.runtime(prod, "web").await;
+    let pause_at =
+        time::OffsetDateTime::parse(web["pause_at"].as_str().unwrap(), &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    let left = pause_at - time::OffsetDateTime::now_utc();
+    assert!(left > time::Duration::hours(23) && left <= time::Duration::days(1), "{web}");
+    assert_eq!(audit("service.pause_warning").await, 1);
+
+    // A request after the notice keeps it running.
+    sqlx::query("INSERT INTO http_service_stats (runtime_id, last_request_at) VALUES ($1, now())")
+        .bind(runtime_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(sweep().await, 0);
+    assert_eq!(c.runtime(prod, "web").await["pause_at"], Value::Null);
+    assert_eq!(audit("service.pause_canceled").await, 1);
+
+    // A week without requests: paused. Its instances leave and routes stop waking it.
+    sqlx::query("UPDATE http_service_stats SET last_request_at = now() - interval '6 days 2 hours'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    idle_for("8 days").await;
+    assert_eq!(sweep().await, 0, "first the notice");
+    sqlx::query("UPDATE service_runtimes SET pause_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(runtime_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(sweep().await, 1);
+    let web = c.runtime(prod, "web").await;
+    assert_eq!(web["status"], "paused", "{web}");
+    assert!(web["paused_at"].is_string() && web["pause_at"].is_null(), "{web}");
+    c.settle().await;
+    c.drain_out().await;
+    let web = c.runtime(prod, "web").await;
+    assert_eq!(web["instances"].as_array().unwrap().len(), 0, "no instances while paused: {web}");
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.service_for(&host).unwrap()["status"], "suspended", "visits do not wake it");
+
+    // The owner's click brings it back.
+    let path = format!("/v1/environments/{prod}/services/{service_id}/resume");
+    let r = app.post(&path, owner, json!({})).await;
+    r.assert(StatusCode::OK, "");
+    assert!(r.body["paused_at"].is_null(), "{}", r.text);
+    assert_eq!(audit("service.resumed").await, 1);
+    c.settle().await;
+    let routes = c.router.snapshot().await;
+    assert_eq!(routes.service_for(&host).unwrap()["status"], "active");
+    let placed = c.desired(&c.node).await;
+    assert!(!placed["instances"].as_array().unwrap().is_empty(), "the service runs again: {placed}");
+    assert_eq!(sweep().await, 0, "a resumed service starts a new week");
+
+    // Pro never pauses.
+    app.post(&format!("/v1/admin/workspaces/{ws}/plan"), owner, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    idle_for("30 days").await;
+    sqlx::query("UPDATE http_service_stats SET last_request_at = NULL").execute(&app.owner_db).await.unwrap();
+    assert_eq!(sweep().await, 0);
+    assert_eq!(c.runtime(prod, "web").await["pause_at"], Value::Null, "no notice on Pro");
+}

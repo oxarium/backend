@@ -4189,7 +4189,9 @@ async fn plan_limits_follow_the_workspace_plan() {
         json!({ "size": "nano", "size_selectable": false, "replicas_max": 1, "concurrent_requests_per_service": 200,
                 "service_sleep_after_s": 300, "database_sleep_after_s": 600, "database_disk_bytes": GIB,
                 "database_pool": 5, "pitr_days": 1, "backup_download_days": 7,
-                "custom_domains_per_environment": 0, "previews_per_project": 2 })
+                "custom_domains_per_environment": 0, "previews_per_project": 2, "projects_per_workspace": 2,
+                "free_workspaces_per_account": 2, "idle_pause_days": 7,
+                "active_free_projects_per_account": 2 })
     );
     let db = c.ready_db(auth, prod).await;
     let id = uuid_at(&db, "/id");
@@ -4330,5 +4332,191 @@ async fn plan_limits_follow_the_workspace_plan() {
     // Applying again changes nothing.
     let again = oxarium_backend::platform::limits::apply_plan_limits(&app.state, ws).await.unwrap();
     assert_eq!((again.databases, again.services, again.databases_deferred), (0, 0, 0));
+    c.drop_test_databases().await;
+}
+
+/// Sends `body` to `path` (POST) asking for `lang` (Accept-Language).
+async fn post_lang(app: &TestApp, auth: &Auth, lang: &str, path: &str, body: Value) -> Resp {
+    let mut req = common::build(http::Method::POST, path, auth, Some(body));
+    req.headers_mut().insert(http::header::ACCEPT_LANGUAGE, lang.parse().unwrap());
+    app.send(req).await
+}
+
+/// Free-tier safety (prd.md "Cloud plans"): an account owns at most 2 Free workspaces
+/// (`FREE_WORKSPACES_PER_ACCOUNT`), counting a scheduled downgrade; Pro ones don't count.
+#[tokio::test]
+async fn an_account_owns_at_most_two_free_workspaces() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    // The first workspace is Free; one more may be made.
+    let r = app.post("/v1/workspaces", auth, json!({ "name": "Second", "plan": "free" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let second = uuid_at(&r.body, "/id");
+    let r = post_lang(app, auth, "en", "/v1/workspaces", json!({ "name": "Third", "plan": "free" })).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_limit");
+    assert_eq!(r.body["errors"][0], json!({ "field": "plan", "code": "plan_limit" }));
+    assert!(r.body["detail"].as_str().unwrap().contains("already owns 2 Free workspaces"), "{}", r.text);
+    let r = post_lang(app, auth, "id", "/v1/workspaces", json!({ "name": "Third", "plan": "free" })).await;
+    assert!(r.body["detail"].as_str().unwrap().contains("sudah memiliki 2 workspace Free"), "{}", r.text);
+
+    // A Pro workspace frees a place; going back to Free needs one again.
+    app.post(&format!("/v1/admin/workspaces/{second}/plan"), auth, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let r = app.post("/v1/workspaces", auth, json!({ "name": "Third", "plan": "free" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let r = app.post(&format!("/v1/workspaces/{second}/plan"), auth, json!({ "plan": "free" })).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_limit");
+    let limits = app.get(&format!("/v1/workspaces/{second}/limits"), auth).await;
+    assert_eq!(limits.body["limits"]["free_workspaces_per_account"], 2, "{}", limits.text);
+}
+
+/// Free-tier safety: a Free workspace holds at most 2 projects (`PLAN_PROJECTS`); Pro has no
+/// limit; after a downgrade the extra project stays and is listed over the limit.
+#[tokio::test]
+async fn a_free_workspace_holds_at_most_two_projects() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    app.create_project(auth, ws, "One").await;
+    app.create_project(auth, ws, "Two").await;
+    let r = post_lang(app, auth, "id", &format!("/v1/workspaces/{ws}/projects"), json!({ "name": "Three" })).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_limit");
+    assert_eq!(r.body["errors"][0], json!({ "field": "name", "code": "plan_limit" }));
+    assert!(r.body["detail"].as_str().unwrap().contains("paling banyak berisi 2 project"), "{}", r.text);
+    let limits = app.get(&format!("/v1/workspaces/{ws}/limits"), auth).await;
+    assert_eq!(limits.body["limits"]["projects_per_workspace"], 2);
+
+    app.post(&format!("/v1/admin/workspaces/{ws}/plan"), auth, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    app.create_project(auth, ws, "Three").await;
+    let limits = app.get(&format!("/v1/workspaces/{ws}/limits"), auth).await;
+    assert_eq!(limits.body["limits"]["projects_per_workspace"], Value::Null, "Pro has no limit");
+
+    app.post(&format!("/v1/admin/workspaces/{ws}/plan"), auth, json!({ "plan": "free" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let limits = app.get(&format!("/v1/workspaces/{ws}/limits"), auth).await;
+    assert_eq!(limits.body["over_limit"][0]["kind"], "projects", "{}", limits.text);
+    assert_eq!(limits.body["over_limit"][0]["used"], 3);
+    let listed = app.get(&format!("/v1/workspaces/{ws}/projects"), auth).await;
+    assert_eq!(listed.body["data"].as_array().unwrap().len(), 3, "nothing is deleted");
+    app.post(&format!("/v1/workspaces/{ws}/projects"), auth, json!({ "name": "Four" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "plan_limit");
+}
+
+/// Free-tier safety: while the Free pools have less free capacity than
+/// `FREE_CAPACITY_MIN_PERCENT`, a new Free database answers 503 capacity (en/id); a Pro
+/// one is never refused for it. Free databases pause (archive) after 7 idle days with a
+/// notice a day before; Pro ones never.
+#[tokio::test]
+async fn free_capacity_guard_and_idle_databases() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+        env.insert("FREE_CAPACITY_MIN_PERCENT".to_owned(), "90".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (_, first) = app.create_project(auth, ws, "First").await;
+    let (_, second) = app.create_project(auth, ws, "Second").await;
+    // An empty pool has room: the first Free database is placed and takes its share.
+    let db = c.ready_db(auth, first).await;
+    let id = uuid_at(&db, "/id");
+    let r = post_lang(app, auth, "en", &format!("/v1/environments/{second}/database"), json!({})).await;
+    r.assert(StatusCode::SERVICE_UNAVAILABLE, "capacity");
+    assert!(r.body["detail"].as_str().unwrap().contains("free tier is at capacity"), "{}", r.text);
+    let r = post_lang(app, auth, "id", &format!("/v1/environments/{second}/database"), json!({})).await;
+    assert!(r.body["detail"].as_str().unwrap().contains("Kapasitas paket Free sedang penuh"), "{}", r.text);
+
+    // Pro is never refused for Free's sake.
+    let r = app.post("/v1/workspaces", auth, json!({ "name": "Paid", "plan": "free" })).await;
+    let paid_ws = uuid_at(&r.body, "/id");
+    app.post(&format!("/v1/admin/workspaces/{paid_ws}/plan"), auth, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let (_, paid_env) = app.create_project(auth, paid_ws, "Shop").await;
+    let paid_db = c.create_db(auth, paid_env).await;
+    assert_eq!(paid_db["tier"], "paid");
+
+    // Idle databases: six days without a client brings the notice, the pause a day later.
+    let since = |id: Uuid, days: &'static str| async move {
+        sqlx::query("UPDATE databases SET activity_since = now() - $2::interval, last_client_at = NULL WHERE id = $1")
+            .bind(id)
+            .bind(days)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+    };
+    since(id, "5 days").await;
+    since(uuid_at(&paid_db, "/id"), "30 days").await;
+    oxarium_backend::db::reap::run(&app.state).await.unwrap();
+    assert_eq!(c.admin_db(id).await["reap_at"], Value::Null, "not yet");
+    since(id, "6 days 1 hour").await;
+    oxarium_backend::db::reap::run(&app.state).await.unwrap();
+    let d = c.admin_db(id).await;
+    let reap_at =
+        time::OffsetDateTime::parse(d["reap_at"].as_str().unwrap(), &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    let left = reap_at - time::OffsetDateTime::now_utc();
+    assert!(left > time::Duration::hours(23) && left <= time::Duration::days(1), "{d}");
+    assert_eq!(c.admin_db(uuid_at(&paid_db, "/id")).await["reap_at"], Value::Null, "Pro never pauses");
+    c.drop_test_databases().await;
+}
+
+/// Free-tier safety (owner decision 2026-12-15): an account runs at most 2 Free projects at
+/// once across its workspaces (`FREE_ACTIVE_PROJECTS_PER_ACCOUNT`); starting a third answers
+/// 409 free_active_limit naming the running ones (en/id); pausing one frees a slot; Pro
+/// projects don't count.
+#[tokio::test]
+async fn an_account_runs_at_most_two_free_projects() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+    })
+    .await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (_, alpha) = app.create_project(auth, ws, "Alpha").await;
+    let (_, beta) = app.create_project(auth, ws, "Beta").await;
+    let alpha_db = uuid_at(&c.ready_db(auth, alpha).await, "/id");
+    c.ready_db(auth, beta).await;
+
+    // A third, in another Free workspace of the same account.
+    let r = app.post("/v1/workspaces", auth, json!({ "name": "Side", "plan": "free" })).await;
+    r.assert(StatusCode::CREATED, "");
+    let side = uuid_at(&r.body, "/id");
+    let (_, gamma) = app.create_project(auth, side, "Gamma").await;
+    let path = format!("/v1/environments/{gamma}/database");
+    let r = post_lang(app, auth, "en", &path, json!({})).await;
+    r.assert(StatusCode::CONFLICT, "free_active_limit");
+    let detail = r.body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("already runs 2 Free projects") && detail.contains("Alpha") && detail.contains("Beta"),
+        "{detail}"
+    );
+    let r = post_lang(app, auth, "id", &path, json!({})).await;
+    assert!(r.body["detail"].as_str().unwrap().contains("sudah menjalankan 2 project Free"), "{}", r.text);
+    let limits = app.get(&format!("/v1/workspaces/{side}/limits"), auth).await;
+    assert_eq!(limits.body["limits"]["active_free_projects_per_account"], 2, "{}", limits.text);
+
+    // Pausing (archiving) Alpha's database frees its slot.
+    let r = app.post_empty(&format!("/v1/databases/{alpha_db}/archive"), auth).await;
+    r.assert(StatusCode::OK, "");
+    c.create_db(auth, gamma).await;
+
+    // A Pro workspace's projects don't count.
+    app.post(&format!("/v1/admin/workspaces/{side}/plan"), auth, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let (_, delta) = app.create_project(auth, side, "Delta").await;
+    c.create_db(auth, delta).await;
     c.drop_test_databases().await;
 }
