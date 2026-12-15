@@ -22,6 +22,8 @@ const MAC_LEN: usize = 16;
 pub enum Purpose {
     Checkout,
     Receipt,
+    /// A subscription's renewal link (billing.md "Subscriptions").
+    Renew,
 }
 
 impl Purpose {
@@ -29,6 +31,7 @@ impl Purpose {
         match self {
             Self::Checkout => b"billing-checkout/v1/",
             Self::Receipt => b"billing-receipt/v1/",
+            Self::Renew => b"billing-renew/v1/",
         }
     }
 }

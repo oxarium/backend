@@ -147,6 +147,105 @@ pub async fn checkout_url(state: &AppState, slug: &str, payment_id: Uuid) -> App
     Ok(format!("{issuer}/pay/{token}"))
 }
 
+/// A subscription's renewal link (billing.md "Subscriptions").
+pub async fn renew_url(state: &AppState, slug: &str, subscription_id: Uuid) -> AppResult<String> {
+    let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
+    let token = links::token(&links::key(state).await?, Purpose::Renew, subscription_id)?;
+    Ok(format!("{issuer}/renew/{token}"))
+}
+
+/// What renewing a subscription costs now. `None`: its product is no
+/// longer an active subscription with a price.
+pub struct Renewal {
+    pub subscription: crate::billing::access::SubscriptionRow,
+    pub offer: Option<(ProductRow, i64, String)>,
+}
+
+/// The subscription a renewal token names, and its price now.
+pub async fn renewal(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<Renewal> {
+    ensure_ready(state)?;
+    let id = links::open(&links::key(state).await?, Purpose::Renew, token).ok_or_else(AppError::not_found)?;
+    let mut conn = connect(state, tenant.workspace_id).await?;
+    let subscription = crate::billing::access::subscription(&mut conn, id).await?.ok_or_else(AppError::not_found)?;
+    drop(conn);
+    let product = repo::billing::product(&state.db, subscription.product_id).await?.filter(|p| {
+        p.active && p.kind == "subscription" && p.amount.is_some() && p.project_id == subscription.project_id
+    });
+    let offer = match product {
+        Some(product) => {
+            let project =
+                repo::projects::get(&state.db, subscription.project_id).await?.ok_or_else(AppError::not_found)?;
+            let config = settings::ensure(state, &project).await?;
+            let amount = product.amount.unwrap_or_default();
+            Some((product, amount, config.currency))
+        }
+        None => None,
+    };
+    Ok(Renewal { subscription, offer })
+}
+
+/// The renewal button: a payment for the subscription's user at the
+/// current price, the same one for every click in the period. Returns the
+/// payment's checkout token.
+pub async fn create_renewal(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<String> {
+    let Renewal { subscription: sub, offer } = renewal(state, tenant, token).await?;
+    let (product, _, currency) = offer.ok_or_else(|| AppError::not_found().with_detail("Renewal is not available."))?;
+    state.billing.checkout_rate.check(&sub.project_id)?;
+    let mut errors = Vec::new();
+    let (amount, grants) = price(&product, None, &mut errors);
+    if !errors.is_empty() {
+        return Err(AppError::validation(errors));
+    }
+    let environment =
+        repo::environments::get_ref(&state.db, sub.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let project = repo::projects::get(&state.db, sub.project_id).await?.ok_or_else(AppError::not_found)?;
+    let config = settings::ensure(state, &project).await?;
+    let rows = connections::in_effect(state, tenant.workspace_id, sub.project_id).await?;
+    let mode = mode_for(environment.kind.as_str(), config.allow_test_in_production, &rows)
+        .ok_or_else(AppError::no_payment_connection)?;
+    let key = format!("renew-{}-{}", sub.id, sub.current_period_end.unix_timestamp());
+    let metadata = serde_json::json!({ "renewal_of": sub.id });
+    let hash_text = format!("renew\n{}\n{}\n{amount}\n{}", sub.id, product.id, product.price_version);
+    let request_hash = data_encoding::HEXLOWER.encode(&sha256(hash_text.as_bytes()));
+    let mut conn = connect(state, tenant.workspace_id).await?;
+    let (row, replayed) = payments::create(
+        &mut conn,
+        &NewPayment {
+            project_id: sub.project_id,
+            environment_id: sub.environment_id,
+            reference_prefix: &config.reference_prefix,
+            mode,
+            amount,
+            currency: &currency,
+            product_id: product.id,
+            product_key: &product.key,
+            product_name: &product.name,
+            kind: ProductKind::Subscription,
+            price_version: product.price_version,
+            grants: &grants,
+            user_id: Some(sub.user_id),
+            customer_email: None,
+            customer_name: None,
+            metadata: &metadata,
+            success_url: None,
+            cancel_url: None,
+            idempotency_key: Some(&key),
+            request_hash: &request_hash,
+            max_open: MAX_OPEN_PER_USER,
+        },
+    )
+    .await?;
+    drop(conn);
+    if !replayed {
+        if !config.locked {
+            repo::billing::lock_settings(&state.db, sub.project_id).await?;
+        }
+        crate::billing::touch_open(state, tenant.workspace_id).await;
+        crate::billing::jobs::relay_soon(state, tenant.workspace_id);
+    }
+    links::token(&links::key(state).await?, Purpose::Checkout, row.id)
+}
+
 pub async fn receipt_url(state: &AppState, slug: &str, payment_id: Uuid) -> AppResult<String> {
     let issuer = enduser::issuer(&state.config, slug).ok_or_else(AppError::billing_not_ready)?;
     let token = links::token(&links::key(state).await?, Purpose::Receipt, payment_id)?;

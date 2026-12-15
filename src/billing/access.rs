@@ -121,6 +121,17 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
     .await
 }
 
+/// One subscription.
+pub async fn subscription(conn: &mut Conn, id: Uuid) -> Result<Option<SubscriptionRow>, DbError> {
+    let rows: Vec<SubscriptionRow> = conn
+        .query(
+            concat!("SELECT ", subscription_json!(), " FROM billing.subscriptions s WHERE s.id = $1::uuid"),
+            params![id],
+        )
+        .await?;
+    Ok(rows.into_iter().next())
+}
+
 /// Cancels: access stays until the period end, then nothing renews. With
 /// `user_id`, only that user's own subscription. `None`: not cancelable.
 pub async fn cancel(

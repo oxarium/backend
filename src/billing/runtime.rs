@@ -61,6 +61,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route("/pay/{token}/qr", get(pay_qr))
         .route("/pay/{token}/proof", post(pay_proof).layer(DefaultBodyLimit::max(PROOF_BODY_MAX)))
         .route("/receipts/{token}", get(receipt_page))
+        .route("/renew/{token}", get(renew_page).post(renew_submit))
         .layer(axum::middleware::from_fn(crate::http::inflight::shed_pool_timeouts))
         .layer(axum::middleware::from_fn_with_state(state.clone(), page_limit))
 }
@@ -72,7 +73,7 @@ async fn page_limit(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
-    if !path.starts_with("/pay/") && !path.starts_with("/receipts/") {
+    if !path.starts_with("/pay/") && !path.starts_with("/receipts/") && !path.starts_with("/renew/") {
         return next.run(req).await;
     }
     let (parts, body) = req.into_parts();
@@ -598,6 +599,32 @@ async fn pay_proof(
         },
     };
     render(&state, &tenant, &token, refusal).await.unwrap_or_else(page_error)
+}
+
+/// `GET /renew/<token>`: the price of the next period; creates nothing.
+async fn renew_page(State(state): State<AppState>, Extension(tenant): Host, Path(token): Path<String>) -> Response {
+    let found: AppResult<Response> = async {
+        let r = checkout::renewal(&state, &tenant, &token).await?;
+        let name = match &r.offer {
+            Some((product, ..)) => product.name.clone(),
+            None => repo::billing::product(&state.db, r.subscription.product_id)
+                .await?
+                .map(|p| p.name)
+                .unwrap_or_else(|| r.subscription.entitlement.clone()),
+        };
+        let offer = r.offer.as_ref().map(|(_, amount, currency)| (*amount, currency.as_str()));
+        Ok(html(StatusCode::OK, pages::renew(&name, r.subscription.current_period_end, offer), false))
+    }
+    .await;
+    found.unwrap_or_else(page_error)
+}
+
+/// `POST /renew/<token>`: the renewal payment, then its pay page.
+async fn renew_submit(State(state): State<AppState>, Extension(tenant): Host, Path(token): Path<String>) -> Response {
+    match checkout::create_renewal(&state, &tenant, &token).await {
+        Ok(pay) => see_other(&pay),
+        Err(err) => page_error(err),
+    }
 }
 
 async fn receipt_page(State(state): State<AppState>, Extension(tenant): Host, Path(token): Path<String>) -> Response {
