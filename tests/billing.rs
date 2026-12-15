@@ -1876,6 +1876,113 @@ async fn a_workspace_pays_in_its_own_currency() {
     shop.close().await;
 }
 
+/// Operators approve or reject a manual platform transfer; approving settles it exactly like a
+/// provider's paid notice (admin.md "Reviewing manual payments").
+#[tokio::test]
+async fn an_operator_reviews_a_manual_platform_transfer() {
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    let bank = json!({ "methods": ["manual_transfer"], "bank": { "name": "BCA", "account_number": "1234567890", "account_holder": "PT Oxarium" } });
+    shop.connect("manual", "test", bank).await;
+    shop.allow_test().await;
+    let png = b"\x89PNG\r\n\x1a\n-not-really-a-picture-";
+    // A pending Pro workspace whose owner chose the transfer and uploaded a proof.
+    let transfer = async |name: &str| -> (Uuid, Uuid) {
+        let r = app.post("/v1/workspaces", &owner.auth, json!({ "name": name, "plan": "pro" })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+        let url = r.body["checkout"]["checkout_url"].as_str().unwrap();
+        let path = url[format!("https://{HOST}").len()..].to_owned();
+        assert_eq!(shop.form(&format!("{path}/method"), "method=manual_transfer").await.status, StatusCode::SEE_OTHER);
+        let (form_type, body) = multipart("proof.png", "image/png", png);
+        let req = shop.request(Method::POST, &format!("{path}/proof"), None).header("content-type", form_type);
+        assert_eq!(shop.send(req.body(Body::from(body)).unwrap()).await.status, StatusCode::SEE_OTHER);
+        let (id, review): (Uuid, bool) =
+            sqlx::query_as("SELECT payment_id, review_at IS NOT NULL FROM platform_payments WHERE workspace_id = $1")
+                .bind(ws)
+                .fetch_one(&app.owner_db)
+                .await
+                .unwrap();
+        assert!(review, "the proof puts it in the review queue");
+        (ws, id)
+    };
+    let review = |id: Uuid| format!("/v1/admin/platform-payments/{id}/review");
+    let status =
+        async |ws: Uuid| app.get(&format!("/v1/workspaces/{ws}/plan"), &owner.auth).await.body["status"].clone();
+
+    // Approved: paid and applied at once, like a provider's notice; never twice.
+    let (ws, id) = transfer("Approved").await;
+    // A member, not an operator: the admin route is not there for them.
+    let member = app.add_member(&owner.auth, owner.workspace_id, "dev@example.com", "admin").await;
+    app.post(&review(id), &member.auth, json!({ "decision": "approve" }))
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+    app.post(&review(id), &owner.auth, json!({ "decision": "maybe" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.post(&review(id), &owner.auth, json!({ "decision": "reject" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.post(&review(id), &owner.auth, json!({ "decision": "approve", "reason": "seen in BCA" })).await;
+    assert_eq!(
+        (r.status, &r.body["status"], &r.body["duplicate"]),
+        (StatusCode::OK, &json!("paid"), &json!(false)),
+        "{}",
+        r.text
+    );
+    assert_eq!(status(ws).await, "active");
+    app.post(&review(id), &owner.auth, json!({ "decision": "approve" })).await.assert(StatusCode::CONFLICT, "conflict");
+    let audits: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, metadata FROM audit_events WHERE action LIKE 'admin.platform_payment.%' ORDER BY id",
+    )
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(
+        (&audits[0].0, &audits[0].1["amount"], &audits[0].1["currency"]),
+        (&"admin.platform_payment.approved".to_owned(), &json!(60_000), &json!("IDR"))
+    );
+    let left: bool = sqlx::query_scalar("SELECT review_at IS NULL FROM platform_payments WHERE payment_id = $1")
+        .bind(id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(left, "out of the queue");
+
+    // Rejected: the payment expires, the workspace still waits, the owners hear why.
+    let (ws, id) = transfer("Rejected").await;
+    let r = app.post(&review(id), &owner.auth, json!({ "decision": "reject", "reason": "No transfer arrived" })).await;
+    assert_eq!((r.status, &r.body["status"]), (StatusCode::OK, &json!("expired")), "{}", r.text);
+    assert_eq!(status(ws).await, "pending_payment");
+    let mail =
+        app.state.mailer.captured().into_iter().rev().find(|m| m.subject.contains("not accepted")).expect("a mail");
+    assert_eq!(mail.to, common::OWNER_EMAIL);
+    assert!(mail.text.contains("No transfer arrived") && mail.text.contains("Rp 60.000"), "{}", mail.text);
+
+    // The workspace's currency changed meanwhile: approved, but credited for operators, not applied.
+    let (ws, id) = transfer("Switched").await;
+    let r = app.post(&format!("/v1/admin/workspaces/{ws}/currency"), &owner.auth, json!({ "currency": "USD" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = app.post(&review(id), &owner.auth, json!({ "decision": "approve" })).await;
+    assert_eq!(
+        (r.status, &r.body["status"], &r.body["duplicate"]),
+        (StatusCode::OK, &json!("paid"), &json!(true)),
+        "{}",
+        r.text
+    );
+    assert_eq!(status(ws).await, "pending_payment");
+    let reason: String = sqlx::query_scalar(
+        "SELECT metadata->>'reason' FROM audit_events WHERE action = 'workspace.credit_added' AND workspace_id = $1",
+    )
+    .bind(ws)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(reason, "other_currency");
+    shop.close().await;
+}
+
 /// A pro workspace with its first month paid.
 async fn paid_workspace(shop: &Shop, name: &str) -> Uuid {
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
