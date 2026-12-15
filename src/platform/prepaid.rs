@@ -962,6 +962,10 @@ async fn settle(tx: &mut Transaction<'_, Postgres>, payment_id: Uuid, status: &s
 /// The once-a-minute job: applies paid platform payments, closes expired ones, and deletes
 /// pending workspaces unpaid after [`PENDING_FOR`].
 pub async fn tick(state: &AppState) -> AppResult<()> {
+    // The platform's gateway keys from the environment (a no-op once in line).
+    if let Err(err) = super::gateways::sync(state).await {
+        tracing::warn!(error = ?err, "platform gateways not synced");
+    }
     let links: Vec<PaymentLink> = sqlx::query_as(concat!(
         "SELECT ",
         link_columns!(),

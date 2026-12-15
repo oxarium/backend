@@ -7,6 +7,7 @@
 //! is on `self_host`, and no invoices are made.
 
 pub mod free;
+pub mod gateways;
 pub mod invoices;
 pub mod limits;
 pub mod mail_quota;
@@ -37,6 +38,8 @@ pub struct PlatformConfig {
     /// The seller on platform invoices (platform-billing.md "Prepaid plans"):
     /// `PLATFORM_LEGAL_NAME` (default `Oxarium`), `PLATFORM_LEGAL_ADDRESS`, `PLATFORM_TAX_ID`.
     pub seller: invoices::Party,
+    /// The platform's Midtrans and Xendit keys (platform-billing.md "Gateways").
+    pub gateways: gateways::Gateways,
 }
 
 pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> PlatformConfig {
@@ -68,7 +71,7 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
         address: text("PLATFORM_LEGAL_ADDRESS"),
         tax_id: text("PLATFORM_TAX_ID"),
     };
-    PlatformConfig { enabled, billing_project, billing_project_usd, free: free::parse(get, errors), seller }
+    PlatformConfig { enabled, billing_project, billing_project_usd, free: free::parse(get, errors), seller, gateways: gateways::parse(get, errors) }
 }
 
 impl PlatformConfig {
