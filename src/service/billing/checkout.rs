@@ -795,18 +795,31 @@ pub async fn refund(
 /// Why the provider's record of a paid transaction is not `payment`, if
 /// it is not.
 fn mismatch(payment: &PaymentRow, remote: &RemoteState) -> Option<String> {
+    differs(payment.amount, &payment.currency, &payment.reference, remote)
+}
+
+/// Why the provider's record is not this payment (amount, currency and reference must all
+/// match), or `None`. A record without a currency is taken as Rupiah, the only currency of the
+/// providers that leave it out: for any other payment it is a mismatch (claude4-22 S4).
+fn differs(amount: i64, currency: &str, reference: &str, remote: &RemoteState) -> Option<String> {
     match remote.amount {
-        None => return Some(format!("the provider reports no amount paid, the payment is {}", payment.amount)),
-        Some(amount) if amount != payment.amount => {
-            return Some(format!("the provider reports {amount} paid, the payment is {}", payment.amount));
+        None => return Some(format!("the provider reports no amount paid, the payment is {amount}")),
+        Some(paid) if paid != amount => {
+            return Some(format!("the provider reports {paid} paid, the payment is {amount}"));
         }
         Some(_) => {}
     }
-    if let Some(currency) = remote.currency.as_deref().filter(|c| !c.eq_ignore_ascii_case(&payment.currency)) {
-        return Some(format!("the provider reports currency {currency}, the payment is {}", payment.currency));
+    match remote.currency.as_deref() {
+        Some(theirs) if !theirs.eq_ignore_ascii_case(currency) => {
+            return Some(format!("the provider reports currency {theirs}, the payment is {currency}"));
+        }
+        None if !currency.eq_ignore_ascii_case("IDR") => {
+            return Some(format!("the provider reports no currency, the payment is {currency}"));
+        }
+        _ => {}
     }
-    if let Some(reference) = remote.reference.as_deref().filter(|r| *r != payment.reference) {
-        return Some(format!("the provider's transaction is for {reference}, the payment is {}", payment.reference));
+    if let Some(theirs) = remote.reference.as_deref().filter(|r| *r != reference) {
+        return Some(format!("the provider's transaction is for {theirs}, the payment is {reference}"));
     }
     None
 }
@@ -979,6 +992,25 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn a_record_without_a_currency_only_matches_a_rupiah_payment() {
+        let remote = |currency: Option<&str>| RemoteState {
+            status: RemoteStatus::Paid,
+            amount: Some(2_000),
+            refunded: 0,
+            payment_ref: None,
+            currency: currency.map(str::to_owned),
+            reference: Some("ACME-000001".to_owned()),
+        };
+        // US$20.00 is 2 000 cents: a Rp2.000 record must never settle it.
+        assert!(differs(2_000, "USD", "ACME-000001", &remote(None)).is_some_and(|m| m.contains("no currency")));
+        assert!(differs(2_000, "USD", "ACME-000001", &remote(Some("IDR"))).is_some());
+        assert_eq!(differs(2_000, "USD", "ACME-000001", &remote(Some("usd"))), None);
+        assert_eq!(differs(2_000, "IDR", "ACME-000001", &remote(None)), None);
+        assert!(differs(2_000, "IDR", "ACME-000002", &remote(None)).is_some());
+        assert!(differs(2_001, "IDR", "ACME-000001", &remote(None)).is_some());
     }
 
     #[test]
