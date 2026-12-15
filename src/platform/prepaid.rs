@@ -84,6 +84,59 @@ pub async fn require_running(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) 
     }
 }
 
+/// A service's compute size and its monthly add-on price on a plan (`0` when included).
+struct SizePrice {
+    runtime_id: Uuid,
+    environment_id: Uuid,
+    price: i64,
+    pending: Option<String>,
+    pending_price: Option<i64>,
+}
+
+/// Every sized service of the workspace, oldest first, priced on `plan` (platform-billing.md
+/// "Compute add-ons"). With `per_workspace`, a database above the Free size is the included
+/// one, else the oldest such service.
+async fn add_on_prices(db: &sqlx::PgPool, workspace_id: Uuid, plan: &str) -> AppResult<Vec<SizePrice>> {
+    use crate::compute::sizes::{self, Availability};
+    let catalog = sizes::catalog();
+    let free = catalog.free().name.as_str();
+    let rows: Vec<(Uuid, Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT r.id, r.environment_id, r.size, r.size_pending FROM service_runtimes r \
+         JOIN projects p ON p.id = r.project_id \
+         WHERE p.workspace_id = $1 AND (r.size IS NOT NULL OR r.size_pending IS NOT NULL) \
+         ORDER BY r.created_at, r.id",
+    )
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await?;
+    let mut taken = catalog.per_workspace
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM databases WHERE workspace_id = $1 AND deleted_at IS NULL \
+                 AND size IS NOT NULL AND size <> $2)",
+        )
+        .bind(workspace_id)
+        .bind(free)
+        .fetch_one(db)
+        .await?;
+    let price = |name: &str, taken: bool| match catalog.availability(plan, name, taken) {
+        Availability::AddOn => catalog.get(name).and_then(|s| s.monthly_price).unwrap_or(0),
+        Availability::Included | Availability::NotAllowed => 0,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (runtime_id, environment_id, size, pending) in rows {
+        let current = size.as_deref().unwrap_or(free);
+        out.push(SizePrice {
+            runtime_id,
+            environment_id,
+            price: price(current, taken),
+            pending_price: pending.as_deref().map(|name| price(name, taken)),
+            pending,
+        });
+        taken |= catalog.per_workspace && catalog.above_free(current);
+    }
+    Ok(out)
+}
+
 /// `difference × days left / days in the period`, rounded up to whole Rupiah; a started day
 /// counts as left.
 pub fn prorated(difference: i64, start: OffsetDateTime, end: OffsetDateTime, now: OffsetDateTime) -> i64 {
@@ -177,6 +230,15 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
         // Billed by contract: never renewed, upgraded or suspended here.
         return Ok(None);
     }
+    // Once the period is overdue only its renewal is due; upgrades and add-ons wait for it.
+    if row.period_end.is_some_and(|end| end <= now) {
+        return renewal_due(db, workspace_id, row, now).await;
+    }
+    let period = row.period_end.map(|e| e.unix_timestamp().to_string()).unwrap_or_else(|| "none".into());
+    let left = |difference: i64| match (row.period_start, row.period_end) {
+        (Some(start), Some(end)) => prorated(difference, start, end, now),
+        _ => difference.max(0),
+    };
     if let Some(wanted) = row.pending_plan.clone() {
         // An upgrade, paid first: the price difference for the days left in the paid period,
         // or a full first month from a plan without one (free).
@@ -189,7 +251,6 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
             _ => new_price,
         };
         if amount > 0 {
-            let period = row.period_end.map(|e| e.unix_timestamp().to_string()).unwrap_or_else(|| "none".into());
             return Ok(Some(Due {
                 purpose: "upgrade".into(),
                 due_key: format!("upgrade:{workspace_id}:{wanted}:{period}"),
@@ -199,6 +260,41 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
             }));
         }
     }
+    // Compute add-ons waiting for their payment: one payment for all of them.
+    let mut amount = 0;
+    let mut items = Vec::new();
+    for size in add_on_prices(db, workspace_id, &current).await? {
+        if let (Some(pending), Some(price)) = (&size.pending, size.pending_price)
+            && price > size.price
+        {
+            amount += left(price - size.price);
+            items.push(format!("{}={pending}", size.runtime_id));
+        }
+    }
+    if amount > 0 {
+        return Ok(Some(Due {
+            purpose: "add_on".into(),
+            // The sizes paid for, hashed: billing's idempotency keys stay under 100 characters.
+            due_key: format!(
+                "add_on:{workspace_id}:{period}:{}",
+                &data_encoding::HEXLOWER.encode(&sha256(items.join(",").as_bytes()))[..16]
+            ),
+            plan: None,
+            amount_idr: amount,
+            checkout: None,
+        }));
+    }
+    renewal_due(db, workspace_id, row, now).await
+}
+
+/// The renewal of the paid period, from 7 days before its end: the next plan's price plus the
+/// add-on price of every size in use. `None` when the next plan costs nothing.
+async fn renewal_due(
+    db: &sqlx::PgPool,
+    workspace_id: Uuid,
+    row: &Billing,
+    now: OffsetDateTime,
+) -> AppResult<Option<Due>> {
     let Some(end) = row.period_end else { return Ok(None) };
     if now < end - RENEW_FROM {
         return Ok(None);
@@ -207,7 +303,10 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
     if plan == "enterprise" {
         return Ok(None);
     }
-    let amount = plan_price(db, &plan).await.unwrap_or(0);
+    let mut amount = plan_price(db, &plan).await.unwrap_or(0);
+    if amount > 0 {
+        amount += add_on_prices(db, workspace_id, &plan).await?.iter().map(|s| s.price).sum::<i64>();
+    }
     if amount <= 0 {
         return Ok(None);
     }
@@ -535,7 +634,44 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         _ => None,
     };
     let mut resumed = false;
-    if let (Some(row), Some(due)) = (&workspace, due.filter(|d| d.due_key == link.due_key)) {
+    let mut resized = Vec::new();
+    let due = due.filter(|d| d.due_key == link.due_key);
+    if let (Some(row), Some(due)) = (&workspace, due.as_ref().filter(|d| d.purpose == "add_on")) {
+        // Each pending size it paid for applies; the controller replaces the instances.
+        let catalog = crate::compute::sizes::catalog();
+        let current = plan_after(&state.db, link.workspace_id, now).await?;
+        let mut applied = Vec::new();
+        for size in add_on_prices(&state.db, link.workspace_id, &current).await? {
+            let (Some(pending), Some(price)) = (&size.pending, size.pending_price) else { continue };
+            let Some(spec) = catalog.get(pending).filter(|_| price > size.price) else { continue };
+            sqlx::query(
+                "UPDATE service_runtimes SET size = $2, size_pending = NULL, cpu_millis = $3, memory_bytes = $4, \
+                     updated_at = now() WHERE id = $1 AND size_pending = $2",
+            )
+            .bind(size.runtime_id)
+            .bind(pending)
+            .bind(spec.cpu_millis)
+            .bind(spec.memory_bytes)
+            .execute(&mut *tx)
+            .await?;
+            resized.push(size.environment_id);
+            applied.push(json!({ "service_runtime_id": size.runtime_id, "size": pending }));
+        }
+        settle(&mut tx, link.payment_id, "applied").await?;
+        repo::audit::insert(
+            &mut *tx,
+            &audit
+                .event(Some(link.workspace_id), "workspace.paid")
+                .resource(Resource::new("workspace", link.workspace_id, &row.name))
+                .meta(json!({
+                    "purpose": due.purpose,
+                    "amount_idr": link.amount_idr,
+                    "payment_id": link.payment_id,
+                    "sizes": applied,
+                })),
+        )
+        .await?;
+    } else if let (Some(row), Some(due)) = (&workspace, due) {
         let plan = due.plan.as_deref().unwrap_or("free");
         // A creation, an upgrade from free or a suspended workspace starts a period today; a
         // renewal on time continues from the current end; a prorated upgrade keeps the period.
@@ -617,6 +753,9 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         // Routes serve the workspace's services again.
         crate::compute::routes::changed(state).await;
     }
+    resized.sort();
+    resized.dedup();
+    crate::compute::attention(state, &resized).await;
     Ok(())
 }
 
@@ -678,7 +817,7 @@ pub async fn advance_periods(state: &AppState, now: OffsetDateTime) -> AppResult
                 .await?;
         let Some(row) = row else { continue };
         let Some(end) = row.period_end else { continue };
-        let Some(due) = due_of(&state.db, workspace_id, &row, now).await? else {
+        let Some(due) = renewal_due(&state.db, workspace_id, &row, now).await? else {
             // The next plan is free (a downgrade at the period end): the paid period ends.
             if now >= end {
                 sqlx::query(
