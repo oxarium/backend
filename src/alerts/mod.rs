@@ -626,6 +626,7 @@ pub async fn deliver(state: &AppState, channel: &Target, subject: &str, text: &s
                 Ok(()) => Delivery::Delivered,
                 Err(telegram::SendError::Gone(why)) => Delivery::Gone(why),
                 Err(telegram::SendError::Failed(why)) => Delivery::Failed(why),
+                Err(err @ telegram::SendError::RateLimited(_)) => Delivery::Failed(err.to_string()),
             }
         }
         _ => {

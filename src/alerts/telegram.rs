@@ -38,10 +38,42 @@ impl fmt::Debug for TelegramConfig {
     }
 }
 
-pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<TelegramConfig> {
-    let token = get("TELEGRAM_BOT_TOKEN").filter(|t| !t.is_empty());
-    let username = get("TELEGRAM_BOT_USERNAME").map(|u| u.trim_start_matches('@').to_owned());
-    let api_url = match get("TELEGRAM_API_URL") {
+/// `TELEGRAM_BOT_TOKEN`, or the file `TELEGRAM_BOT_TOKEN_FILE` names (mode 0600 or
+/// stricter: a token others can read is refused). Never logged.
+pub fn bot_token(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<String> {
+    let inline = get("TELEGRAM_BOT_TOKEN").filter(|t| !t.is_empty());
+    let Some(path) = get("TELEGRAM_BOT_TOKEN_FILE").filter(|p| !p.is_empty()) else { return inline };
+    if inline.is_some() {
+        errors.push("set TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN_FILE, not both".into());
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+                errors.push("TELEGRAM_BOT_TOKEN_FILE must not be readable by group or others (chmod 600)".into());
+                return None;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                errors.push("TELEGRAM_BOT_TOKEN_FILE cannot be read".into());
+                return None;
+            }
+        }
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        _ => {
+            errors.push("TELEGRAM_BOT_TOKEN_FILE cannot be read or is empty".into());
+            None
+        }
+    }
+}
+
+/// `TELEGRAM_API_URL` (tests), `https://api.telegram.org` by default.
+pub fn api_url(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> String {
+    match get("TELEGRAM_API_URL") {
         None => "https://api.telegram.org".to_owned(),
         Some(raw) => {
             let url: Option<url::Url> = raw.parse().ok();
@@ -50,7 +82,13 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
             }
             raw.trim_end_matches('/').to_owned()
         }
-    };
+    }
+}
+
+pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<TelegramConfig> {
+    let token = bot_token(get, errors);
+    let username = get("TELEGRAM_BOT_USERNAME").map(|u| u.trim_start_matches('@').to_owned());
+    let api_url = api_url(get, errors);
     let webhook_secret = get("TELEGRAM_WEBHOOK_SECRET").filter(|s| !s.is_empty());
     if let Some(secret) = &webhook_secret
         && (!(16..=256).contains(&secret.len())
@@ -60,6 +98,9 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
     }
     match (token, username) {
         (None, None) => None,
+        // The bot only sends operator notices (platform-billing.md "Operator notifications"):
+        // no alert channels without its @name.
+        (Some(_), None) if get("TELEGRAM_CHAT_ID").is_some_and(|c| !c.is_empty()) => None,
         (Some(token), Some(username))
             if !username.is_empty() && username.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
         {
@@ -80,12 +121,15 @@ pub enum SendError {
     Gone(String),
     /// Anything else: try again later.
     Failed(String),
+    /// Telegram's rate limit (`429`): try again after this many seconds.
+    RateLimited(u64),
 }
 
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gone(why) | Self::Failed(why) => f.write_str(why),
+            Self::RateLimited(secs) => write!(f, "Telegram asked to wait {secs} s"),
         }
     }
 }
@@ -115,6 +159,7 @@ async fn call(
     }
     let why = answer["description"].as_str().unwrap_or("Telegram refused the request").chars().take(200).collect();
     match response.status.as_u16() {
+        429 => Err(SendError::RateLimited(answer["parameters"]["retry_after"].as_u64().unwrap_or(30).clamp(1, 3600))),
         400 | 403 if method == "sendMessage" => Err(SendError::Gone(why)),
         _ => Err(SendError::Failed(why)),
     }
@@ -122,6 +167,22 @@ async fn call(
 
 pub async fn send_message(state: &AppState, cfg: &TelegramConfig, chat_id: i64, text: &str) -> Result<(), SendError> {
     let body = json!({ "chat_id": chat_id, "text": text, "link_preview_options": { "is_disabled": true } });
+    call(state, cfg, "sendMessage", body, Duration::ZERO).await.map(|_| ())
+}
+
+/// `send_message` with inline buttons that open a URL (`[(label, url)]`, one row).
+pub async fn send_with_links(
+    state: &AppState,
+    cfg: &TelegramConfig,
+    chat_id: i64,
+    text: &str,
+    links: &[(String, String)],
+) -> Result<(), SendError> {
+    let mut body = json!({ "chat_id": chat_id, "text": text, "link_preview_options": { "is_disabled": true } });
+    if !links.is_empty() {
+        let row: Vec<Value> = links.iter().map(|(label, url)| json!({ "text": label, "url": url })).collect();
+        body["reply_markup"] = json!({ "inline_keyboard": [row] });
+    }
     call(state, cfg, "sendMessage", body, Duration::ZERO).await.map(|_| ())
 }
 
