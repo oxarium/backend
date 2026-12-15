@@ -319,6 +319,12 @@ pub async fn change_plan(
             .event(Some(workspace_id), "workspace.payment_due")
             .meta(json!({ "purpose": "upgrade", "from": current, "to": wanted }))
     } else {
+        // Going Free: the account's Free workspaces (prd.md "Cloud plans").
+        if wanted == "free"
+            && let crate::principal::Principal::Account(account) = &caller.principal
+        {
+            super::free::ensure_workspace_room(&mut tx, state, account.account_id, Some(workspace_id)).await?;
+        }
         // A paid period runs to its end; without one, the next month.
         let at =
             period_end.filter(|end| *end > now).unwrap_or_else(|| BillingMonth::containing(now).next().starts_at());

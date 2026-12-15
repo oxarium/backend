@@ -39,13 +39,21 @@ pub struct Limits {
     pub paid: bool,
     pub custom_domains: u32,
     pub previews: u32,
+    /// Projects per workspace; `None`: no limit.
+    pub projects: Option<u32>,
 }
 
 impl Limits {
     pub fn of_plan(plan: &str, paid: bool) -> Self {
         let n = numbers();
         let i = usize::from(paid);
-        Self { plan: plan.to_owned(), paid, custom_domains: n.custom_domains[i], previews: n.previews[i] }
+        Self {
+            plan: plan.to_owned(),
+            paid,
+            custom_domains: n.custom_domains[i],
+            previews: n.previews[i],
+            projects: Some(n.projects[i]).filter(|&p| p > 0),
+        }
     }
 
     pub fn database_tier(&self) -> DatabaseTier {
@@ -57,11 +65,12 @@ impl Limits {
     }
 }
 
-/// `[free, paid]` counts: `PLAN_CUSTOM_DOMAINS` and `PLAN_PREVIEWS` (`free,paid`, the
-/// PRD's proposals by default).
+/// `[free, paid]` counts: `PLAN_CUSTOM_DOMAINS`, `PLAN_PREVIEWS` and `PLAN_PROJECTS`
+/// (`free,paid`, the PRD's proposals by default; projects `0`: no limit).
 struct Numbers {
     custom_domains: [u32; 2],
     previews: [u32; 2],
+    projects: [u32; 2],
 }
 
 fn numbers() -> &'static Numbers {
@@ -69,6 +78,7 @@ fn numbers() -> &'static Numbers {
     NUMBERS.get_or_init(|| Numbers {
         custom_domains: pair(std::env::var("PLAN_CUSTOM_DOMAINS").ok().as_deref(), [0, 20]),
         previews: pair(std::env::var("PLAN_PREVIEWS").ok().as_deref(), [2, 10]),
+        projects: pair(std::env::var("PLAN_PROJECTS").ok().as_deref(), [2, 0]),
     })
 }
 
@@ -132,6 +142,17 @@ pub fn previews_text(limit: u32, used: i64) -> String {
     )
 }
 
+fn projects_text(limit: u32, used: i64) -> String {
+    pick(
+        format!(
+            "A Free workspace holds at most {limit} projects and this one has {used}. Delete one first, or upgrade to Pro."
+        ),
+        format!(
+            "Workspace Free paling banyak berisi {limit} project dan workspace ini sudah punya {used}. Hapus satu dulu, atau tingkatkan ke Pro."
+        ),
+    )
+}
+
 fn database_disk_text(limit_bytes: i64) -> String {
     let gib = limit_bytes as f64 / (1u64 << 30) as f64;
     pick(
@@ -160,6 +181,20 @@ pub async fn ensure_custom_domain_room(
         .await?;
     if used >= i64::from(limits.custom_domains) {
         return Err(AppError::plan_limit("hostname", custom_domains_text(limits.custom_domains, used)));
+    }
+    Ok(())
+}
+
+/// `403 plan_limit` (field `name`) when `workspace_id` holds its plan's projects. The
+/// caller holds the workspace's lock.
+pub async fn ensure_project_room(conn: &mut PgConnection, state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    let Some(limit) = of(state, &mut *conn, workspace_id).await?.and_then(|l| l.projects) else { return Ok(()) };
+    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM projects WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if used >= i64::from(limit) {
+        return Err(AppError::plan_limit("name", projects_text(limit, used)));
     }
     Ok(())
 }
@@ -289,7 +324,7 @@ pub async fn sweep(state: &AppState) -> AppResult<usize> {
 
 /// The workspace of `PLATFORM_BILLING_PROJECT` (`workspace-slug/project-slug` or a
 /// project id), if any.
-async fn platform_workspace(state: &AppState) -> Result<Option<Uuid>, sqlx::Error> {
+pub(crate) async fn platform_workspace(state: &AppState) -> Result<Option<Uuid>, sqlx::Error> {
     let Some(named) = state.config.platform.billing_project.as_deref() else { return Ok(None) };
     if let Ok(project_id) = Uuid::parse_str(named) {
         return sqlx::query_scalar("SELECT workspace_id FROM projects WHERE id = $1")
@@ -306,8 +341,8 @@ async fn platform_workspace(state: &AppState) -> Result<Option<Uuid>, sqlx::Erro
 /// One thing over a limit of the plan, and what to do about it.
 #[derive(Clone, Debug, Serialize)]
 pub struct OverLimit {
-    /// `custom_domains` (an environment), `previews` (a project) or
-    /// `database_disk` (a database).
+    /// `projects` (the workspace), `custom_domains` (an environment), `previews` (a
+    /// project) or `database_disk` (a database).
     pub kind: &'static str,
     pub id: Uuid,
     pub name: String,
@@ -318,6 +353,24 @@ pub struct OverLimit {
 
 async fn over_limit(state: &AppState, workspace_id: Uuid, limits: &Limits) -> AppResult<Vec<OverLimit>> {
     let mut out = Vec::new();
+    if let Some(limit) = limits.projects {
+        let (name, used): (String, i64) = sqlx::query_as(
+            "SELECT w.name, (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) FROM workspaces w WHERE w.id = $1",
+        )
+        .bind(workspace_id)
+        .fetch_one(&state.db)
+        .await?;
+        if used > i64::from(limit) {
+            out.push(OverLimit {
+                kind: "projects",
+                id: workspace_id,
+                name,
+                limit: i64::from(limit),
+                used: Some(used),
+                message: projects_text(limit, used),
+            });
+        }
+    }
     let domains: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
         "SELECT e.id, p.name, e.name, count(*) FROM domains d JOIN environments e ON e.id = d.environment_id \
            JOIN projects p ON p.id = e.project_id \
@@ -394,6 +447,14 @@ pub struct LimitsView {
     pub backup_download_days: i64,
     pub custom_domains_per_environment: u32,
     pub previews_per_project: u32,
+    /// `null`: no limit.
+    pub projects_per_workspace: Option<u32>,
+    /// Free workspaces an account may own (with any plan in force).
+    pub free_workspaces_per_account: Option<u32>,
+    /// Free projects an account may run at once, across its workspaces.
+    pub active_free_projects_per_account: Option<u32>,
+    /// A Free web service or database with no request this long is paused; `null` on Pro.
+    pub idle_pause_days: Option<u32>,
 }
 
 pub fn limits_view(state: &AppState, limits: &Limits) -> LimitsView {
@@ -417,6 +478,11 @@ pub fn limits_view(state: &AppState, limits: &Limits) -> LimitsView {
         backup_download_days: windows.download_days,
         custom_domains_per_environment: limits.custom_domains,
         previews_per_project: limits.previews,
+        projects_per_workspace: limits.projects,
+        free_workspaces_per_account: Some(state.config.platform.free.workspaces_per_account).filter(|&n| n > 0),
+        active_free_projects_per_account: Some(state.config.platform.free.active_projects_per_account)
+            .filter(|&n| n > 0),
+        idle_pause_days: Some(state.config.platform.free.idle_pause_days).filter(|&d| d > 0 && !limits.paid),
     }
 }
 

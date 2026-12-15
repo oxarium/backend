@@ -78,6 +78,10 @@ pub async fn create(
         None
     };
     let mut tx = state.db.begin().await?;
+    // Free workspaces per account (prd.md "Cloud plans").
+    if state.config.platform.enabled && paid_plan.is_none() {
+        crate::platform::free::ensure_workspace_room(&mut tx, state, account.account_id, None).await?;
+    }
     let mut row = repo::workspaces::insert(&mut tx, &name, &slugify(&name)).await?;
     repo::members::insert(&mut *tx, row.id, account.account_id, Role::Owner).await?;
     if let Some(plan) = &paid_plan {

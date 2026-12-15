@@ -6,6 +6,7 @@
 //! With `PLATFORM_BILLING=off` (the default) usage is still metered and shown, every workspace
 //! is on `self_host`, and no invoices are made.
 
+pub mod free;
 pub mod limits;
 pub mod meter;
 pub mod prepaid;
@@ -24,6 +25,8 @@ pub struct PlatformConfig {
     /// payments (platform-billing.md "Prepaid plans"), as its id or `<workspace>/<project>`
     /// slugs. Without it paid plans cannot be bought.
     pub billing_project: Option<String>,
+    /// Free-tier safety (prd.md "Cloud plans"), with platform billing on.
+    pub free: free::FreeTier,
 }
 
 pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> PlatformConfig {
@@ -46,7 +49,7 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
             errors.push("PLATFORM_BILLING_PROJECT must be a project id or <workspace-slug>/<project-slug>".into());
         }
     }
-    PlatformConfig { enabled, billing_project }
+    PlatformConfig { enabled, billing_project, free: free::parse(get, errors) }
 }
 
 /// Days and months of platform billing are in WIB (UTC+7, no daylight saving).
@@ -147,6 +150,12 @@ pub async fn maintenance(state: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!(workspaces = n, "plan limits applied"),
         Err(err) => tracing::warn!(error = %err, "plan limits sweep failed"),
+    }
+    // Free web services idle for a week are paused (after a notice).
+    match free::pause_idle(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(services = n, "idle free services paused"),
+        Err(err) => tracing::warn!(error = %err, "idle pause failed"),
     }
 }
 

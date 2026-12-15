@@ -899,6 +899,10 @@ async fn remove_instances(
 }
 
 fn wanted(rt: &RuntimeRow) -> usize {
+    // Paused (an idle Free service, compute.md "Plan limits"): its instances leave.
+    if rt.paused_at.is_some() {
+        return 0;
+    }
     match rt.kind {
         // The agent starts one container per due minute from one instance.
         ServiceKind::Cron => 1,

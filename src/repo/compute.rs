@@ -232,6 +232,10 @@ pub struct RuntimeRow {
     pub size: Option<String>,
     /// A larger add-on size waiting for its payment.
     pub size_pending: Option<String>,
+    /// Free and idle: paused at this time unless a request comes first (the notice went out).
+    pub pause_at: Option<OffsetDateTime>,
+    /// Paused: no instances, routes do not wake it; the owner resumes it.
+    pub paused_at: Option<OffsetDateTime>,
 }
 
 macro_rules! runtime_select {
@@ -239,7 +243,7 @@ macro_rules! runtime_select {
         "SELECT r.id, r.service_id, r.environment_id, r.project_id, s.name AS service_name, s.kind, r.tier, \
                 r.replicas, r.cpu_millis, r.memory_bytes, r.sleep_after_s, r.public, r.sandbox, r.deployment_id, \
                 r.image, r.runtime, r.config, r.route_status, r.status_message, r.variables_version, \
-                st.last_request_at, r.size, r.size_pending \
+                st.last_request_at, r.size, r.size_pending, r.pause_at, r.paused_at \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          LEFT JOIN http_service_stats st ON st.runtime_id = r.id "
     };
@@ -358,6 +362,26 @@ pub async fn included_size_taken(
 }
 
 /// The runtime's compute size and the add-on size waiting for payment.
+/// The owner's activity on a service (a deploy, a resume): the idle clock restarts and a
+/// notice or pause ends (compute.md "Plan limits"). Whether it was paused.
+pub async fn touch_activity(
+    conn: &mut PgConnection,
+    environment_id: Uuid,
+    service_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let was: Option<bool> = sqlx::query_scalar(
+        "UPDATE service_runtimes r SET activity_since = now(), pause_at = NULL, paused_at = NULL, updated_at = now() \
+           FROM service_runtimes prev \
+          WHERE r.id = prev.id AND r.environment_id = $1 AND r.service_id = $2 \
+         RETURNING prev.paused_at IS NOT NULL",
+    )
+    .bind(environment_id)
+    .bind(service_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(was.unwrap_or(false))
+}
+
 pub async fn set_runtime_size(
     db: impl PgExecutor<'_>,
     id: Uuid,
@@ -1557,7 +1581,7 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
     sqlx::query_as(
         "SELECT r.id AS runtime_id, r.environment_id, r.project_id, COALESCE(a.enabled, false) AS analytics, \
                 COALESCE(a.excluded_paths, '{}') AS excluded_paths, s.name, r.tier, r.public, r.route_status, \
-                (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL \
+                (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL OR r.paused_at IS NOT NULL \
                  OR EXISTS (SELECT 1 FROM workspaces w WHERE w.id = p.workspace_id AND w.status = 'suspended')) \
                   AS suspended, \
                 (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \

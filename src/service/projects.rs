@@ -54,6 +54,9 @@ pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     crate::platform::prepaid::require_running(&state.db, workspace_id).await?;
     let (name, slug) = name_and_slug(req.name.as_deref())?;
     let mut tx = state.db.begin().await?;
+    // The plan's projects (prd.md "Cloud plans"); the lock keeps the count true.
+    repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
+    crate::platform::limits::ensure_project_room(&mut tx, state, workspace_id).await?;
     let project_ref = crate::crypto::new_project_ref()?;
     let project = match repo::projects::insert(&mut *tx, workspace_id, &name, &slug, &project_ref).await {
         Ok(p) => p,

@@ -305,6 +305,9 @@ fn status_of(rt: &RuntimeRow, own: &[&AppInstanceRow]) -> (&'static str, Option<
     if rt.deployment_id.is_none() {
         return ("not_deployed", None);
     }
+    if rt.paused_at.is_some() {
+        return ("paused", None);
+    }
     let wanted = if rt.kind == ServiceKind::Cron { rt.replicas.min(1) } else { rt.replicas };
     if wanted == 0 {
         return ("stopped", None);
@@ -408,6 +411,8 @@ fn runtime_view(
             .map(instance_view)
             .collect(),
         last_request_at: rt.last_request_at,
+        pause_at: rt.pause_at,
+        paused_at: rt.paused_at,
         next_run_at: cron.then(|| {
             schedule
                 .as_deref()
@@ -761,6 +766,14 @@ async fn apply_change(
 ) -> AppResult<Effects> {
     let rt = repo::compute::runtime(&mut *conn, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     check_tier(&state.config.compute, rt.tier, change)?;
+    // Replicas from 0 start the service: the account's active Free projects.
+    if rt.replicas == 0
+        && change.replicas.is_some_and(|n| n > 0)
+        && rt.deployment_id.is_some()
+        && rt.paused_at.is_none()
+    {
+        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;
+    }
     let cpu = change.cpu_millis.unwrap_or(rt.cpu_millis);
     let memory = change.memory_bytes.unwrap_or(rt.memory_bytes);
     repo::compute::set_runtime_settings(
@@ -965,6 +978,92 @@ pub async fn run_now(
     let effects = run_locked(&mut tx, &audit, &env, service_id, &audit.actor, json!({})).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(()))
+}
+
+/// `POST /v1/environments/{id}/services/{service_id}/pause`: the owner pauses a deployed
+/// service (compute.md "Plan limits"): its instances leave, visits do not wake it, settings
+/// and deployments stay; `resume` brings it back. On Free this frees one of the account's
+/// active projects once nothing else of the project runs.
+pub async fn pause(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+    service_id: Uuid,
+) -> AppResult<ServiceRuntime> {
+    let (env, access) = compute_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DeploymentWrite, env.project_id)?;
+    ensure_enabled(state)?;
+    let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
+    if rt.deployment_id.is_none() {
+        return Err(not_runnable("The service is not deployed in this environment."));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, env.id).await?.ok_or_else(AppError::not_found)?;
+    let paused = sqlx::query(
+        "UPDATE service_runtimes SET paused_at = now(), pause_at = NULL, updated_at = now() \
+          WHERE id = $1 AND paused_at IS NULL",
+    )
+    .bind(rt.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    let effects = if paused {
+        repo::audit::insert(
+            &mut *tx,
+            &audit
+                .event(Some(env.workspace_id), "service.paused")
+                .resource(Resource::new("service", rt.service_id, &rt.service_name))
+                .project(env.project_id)
+                .meta(json!({ "environment_id": env.id, "environment_name": env.name, "by": "owner" })),
+        )
+        .await?;
+        Effects { attention: vec![env.id], http_routes_changed: true, ..Effects::default() }
+    } else {
+        Effects::default()
+    };
+    effects.commit(state, tx).await?;
+    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
+}
+
+/// `POST /v1/environments/{id}/services/{service_id}/resume`: the owner's click that brings
+/// a paused Free service back (compute.md "Plan limits"); visits never do. Also ends a
+/// pending pause notice. Its instances start like after a deploy.
+pub async fn resume(
+    state: &AppState,
+    caller: &Caller,
+    environment_id: Uuid,
+    service_id: Uuid,
+) -> AppResult<ServiceRuntime> {
+    let (env, access) = compute_access(state, caller, environment_id).await?;
+    access.require_in_project(Action::DeploymentWrite, env.project_id)?;
+    ensure_enabled(state)?;
+    let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let env = repo::compute::lock_environment(&mut tx, env.id).await?.ok_or_else(AppError::not_found)?;
+    // A Free project runs again: the account's active Free projects (prd.md "Cloud plans").
+    if rt.paused_at.is_some() && rt.replicas > 0 {
+        crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.project_id).await?;
+    }
+    let was_paused = repo::compute::touch_activity(&mut tx, env.id, service_id).await?;
+    let effects = if was_paused {
+        repo::audit::insert(
+            &mut *tx,
+            &audit
+                .event(Some(env.workspace_id), "service.resumed")
+                .resource(Resource::new("service", rt.service_id, &rt.service_name))
+                .project(env.project_id)
+                .meta(json!({ "environment_id": env.id, "environment_name": env.name })),
+        )
+        .await?;
+        Effects { attention: vec![env.id], http_routes_changed: true, ..Effects::default() }
+    } else {
+        Effects::default()
+    };
+    effects.commit(state, tx).await?;
+    runtime_views(state, &env).await?.into_iter().find(|r| r.service_id == service_id).ok_or_else(AppError::not_found)
 }
 
 /// `POST /v1/environments/{id}/restart`: a rolling restart with the same
@@ -1386,6 +1485,10 @@ pub(crate) async fn apply_plan(
         };
         repo::compute::set_runtime_settings(&mut *conn, rt.id, &settings).await?;
         repo::compute::set_runtime_size(&mut *conn, rt.id, size.map(|s| s.name.as_str()), None).await?;
+        if limits.paid {
+            // Pro never pauses: a paused service runs again.
+            repo::compute::touch_activity(&mut *conn, env.id, rt.service_id).await?;
+        }
         repo::audit::insert(
             &mut *conn,
             &audit

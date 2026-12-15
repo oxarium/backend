@@ -26,7 +26,19 @@ use crate::state::AppState;
 const BATCH: i64 = 20;
 
 pub async fn run(state: &AppState) -> AppResult<()> {
-    let reap = state.config.databases.reap;
+    let mut reap = state.config.databases.reap;
+    // Cloud: Free databases pause (archive) after the free tier's idle days, warned the
+    // notice days before (prd.md "Cloud plans"); `DB_REAP_*` are self-host settings.
+    if state.config.platform.enabled {
+        match crate::platform::free::reap_days(&state.config.platform.free) {
+            Some((unused, idle, grace)) => {
+                reap.unused_days = unused;
+                reap.idle_days = idle;
+                reap.grace_days = grace;
+            }
+            None => return Ok(()),
+        }
+    }
     if reap.unused_days == 0 || state.config.databases.backup.is_none() {
         return Ok(());
     }

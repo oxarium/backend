@@ -808,6 +808,11 @@ async fn insert_project_database(
     // With platform billing the workspace's plan decides (database.md "Plan limits").
     let limits = crate::platform::limits::of(state, &mut *conn, env.workspace_id).await?;
     let tier = limits.as_ref().map_or(tier, |l| l.database_tier());
+    // A new Free database waits while the free tier is full (prd.md "Cloud plans").
+    if limits.is_some() && tier == DatabaseTier::Free {
+        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;
+        crate::platform::free::ensure_capacity(&mut *conn, state, crate::domain::Pool::DbFree).await?;
+    }
     let mut sizing = match tier {
         DatabaseTier::Free => tiers.free,
         DatabaseTier::Paid => tiers.paid,
@@ -1209,10 +1214,39 @@ pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> 
     if row.status != "archived" || row.op.is_some() {
         return Err(AppError::conflict(ErrorCode::DatabaseBusy, "The database is not archived."));
     }
+    // A Free project runs again: the account's active Free projects (prd.md "Cloud plans").
+    if let (Some(workspace_id), Some(project_id)) = (row.workspace_id, row.project_id) {
+        crate::platform::free::ensure_active_room(&mut tx, state, workspace_id, project_id).await?;
+    }
     let params =
         json!({ "reason": crate::db::controller::UNARCHIVE, "node_id": null, "force": true, "phase": "restoring" });
     repo::databases::set_op(&mut *tx, row.id, "restoring", Some("move"), Some(&params)).await?;
     audit_db(&mut tx, &audit, &row, "database.restore_requested", json!({ "unarchive": true })).await?;
+    repo::fleet::notify_scheduler(&mut tx).await?;
+    Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
+    reload(state, row.id).await
+}
+
+/// `POST /v1/databases/{id}/archive`: the owner pauses a project database (database.md
+/// "Archive"): backed up, its instance removed, data kept; `unarchive` restores it. On
+/// Free this frees one of the account's active projects. Needs backup storage.
+pub async fn archive(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Database> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Write)?;
+    if state.config.databases.backup.is_none() {
+        return Err(AppError::not_supported("archiving (no backup storage)"));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+    if row.kind != DatabaseKind::Project {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "Only a project database can be archived."));
+    }
+    if row.status != "ready" || row.op.is_some() {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "The database is busy or not ready."));
+    }
+    repo::databases::set_op(&mut *tx, row.id, "ready", Some("archive"), Some(&json!({ "phase": "backup" }))).await?;
+    audit_db(&mut tx, &audit, &row, "database.archive_requested", json!({})).await?;
     repo::fleet::notify_scheduler(&mut tx).await?;
     Effects { kick: true, routes_changed: true, ..Effects::default() }.commit(state, tx).await?;
     reload(state, row.id).await
@@ -1981,6 +2015,10 @@ pub(crate) async fn create_workspace_database_locked(
     // With platform billing the workspace's plan decides (database.md "Plan limits").
     let limits = crate::platform::limits::of(state, &mut *tx, workspace_id).await?;
     let tier = limits.as_ref().map_or(DatabaseTier::Free, |l| l.database_tier());
+    // A new Free database waits while the free tier is full (prd.md "Cloud plans").
+    if limits.is_some() && tier == DatabaseTier::Free {
+        crate::platform::free::ensure_capacity(&mut *tx, state, crate::domain::Pool::DbFree).await?;
+    }
     let mut sizing = match tier {
         DatabaseTier::Free => tiers.free,
         DatabaseTier::Paid => tiers.paid,
@@ -2417,7 +2455,10 @@ pub(crate) async fn apply_plan(
         let bumped = controller::respec(conn, state, row.id).await?;
         return Ok(Some((changed, Effects { bumped, ..Effects::default() })));
     }
-    if row.op.is_some() || !matches!(row.status.as_str(), "ready" | "sleeping" | "failed") {
+    // An archived (paused) database has no instance to move: its settings change, and an
+    // unarchive restores it in its tier's pool.
+    let archived = row.status == "archived" && row.op.is_none();
+    if !archived && (row.op.is_some() || !matches!(row.status.as_str(), "ready" | "sleeping" | "failed")) {
         return Ok(None);
     }
     // An upgrade keeps the size (the owner picks another); a downgrade is `nano`.
@@ -2435,6 +2476,17 @@ pub(crate) async fn apply_plan(
     };
     repo::databases::set_sizing(&mut *conn, row.id, &sizing).await?;
     repo::databases::set_plan_fields(&mut *conn, row.id, Some(&size.name), write_limit).await?;
+    if archived {
+        audit_db(
+            conn,
+            audit,
+            row,
+            "database.plan_applied",
+            json!({ "plan": limits.plan, "tier": { "from": row.tier, "to": tier }, "archived": true }),
+        )
+        .await?;
+        return Ok(Some((true, Effects::default())));
+    }
     // A tier lives in its pool: move (stop, archive, restore elsewhere). A
     // sleeping database comes back awake on a paid node.
     let params = json!({ "reason": "plan", "node_id": null, "force": false, "phase": "stopping" });

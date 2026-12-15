@@ -197,6 +197,15 @@ pub async fn restore(
 }
 
 /// An archived database comes back from its latest backup (#44).
+/// `POST /v1/databases/{id}/archive`: the owner pauses a project database.
+pub async fn archive(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::archive(&state, &caller, path_id(&database_id)?).await?))
+}
+
 pub async fn unarchive(
     State(state): State<AppState>,
     Auth(caller): Auth,

@@ -175,6 +175,10 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     }
     // A workspace pending or suspended for its plan's payment starts nothing.
     crate::platform::prepaid::require_running(&mut *conn, env.workspace_id).await?;
+    // A deploy starts the project: the account's active Free projects (prd.md "Cloud plans").
+    if plan.failure.is_none() {
+        crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;
+    }
     let (status, message, detail) = match &plan.failure {
         Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
         None => (DeploymentStatus::Queued, None, None),
@@ -248,10 +252,17 @@ async fn attach(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>, row:
             limits.as_ref(),
         );
         let inserted = repo::compute::insert_runtime(&mut *conn, &runtime).await?;
+        // A new Free service waits while the free tier is full (prd.md "Cloud plans").
+        if inserted && limits.as_ref().is_some_and(|l| !l.paid) {
+            crate::platform::free::ensure_capacity(&mut *conn, state, crate::domain::Pool::Compute).await?;
+        }
         if inserted && let Some(limits) = &limits {
             let size = crate::compute::sizes::catalog().default_for(&limits.plan);
             repo::compute::set_runtime_size(&mut *conn, runtime.id, Some(&size.name), None).await?;
         }
+        // A deploy is the owner's activity: the idle clock restarts and a paused service
+        // runs again (compute.md "Plan limits").
+        repo::compute::touch_activity(&mut *conn, env.id, s.service_id).await?;
         repo::compute::insert_deployment_service(
             &mut *conn,
             &repo::compute::NewDeploymentService {
@@ -899,6 +910,8 @@ async fn create_build(
     let source_type = if build.size.is_some() { "upload" } else { "git" };
     let mut tx = state.db.begin().await?;
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
+    // Refused before building, not after (the fill checks again, in `insert_plan`).
+    crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.project_id).await?;
     let by_setting = repo::settings::production_needs_approval(&mut *tx, env.project_id).await?;
     let status = if build.size.is_some() { DeploymentStatus::AwaitingUpload } else { DeploymentStatus::Queued };
     let plan = Plan {

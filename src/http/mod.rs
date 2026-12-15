@@ -238,6 +238,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/databases/{database_id}/downloads/{download_id}", get(databases::download))
         .route("/v1/databases/{database_id}/restore", post(databases::restore_new))
         .route("/v1/databases/{database_id}/restore/in-place", post(databases::restore))
+        .route("/v1/databases/{database_id}/archive", post(databases::archive))
         .route("/v1/databases/{database_id}/unarchive", post(databases::unarchive))
         .route("/v1/databases/{database_id}/credentials/rotate", post(databases::rotate))
         .route("/v1/databases/{database_id}/annotations", get(databases::annotations))
@@ -352,6 +353,8 @@ fn api_routes() -> Router<AppState> {
             "/v1/environments/{environment_id}/services/{service_id}/runs",
             get(compute::list_runs).post(compute::run_now),
         )
+        .route("/v1/environments/{environment_id}/services/{service_id}/pause", post(compute::pause))
+        .route("/v1/environments/{environment_id}/services/{service_id}/resume", post(compute::resume))
         .route("/v1/environments/{environment_id}/restart", post(compute::restart))
         .route(
             "/v1/environments/{environment_id}/deployments",

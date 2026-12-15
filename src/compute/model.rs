@@ -108,6 +108,13 @@ pub struct ServiceRuntime {
     pub instances: Vec<ServiceInstance>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_request_at: Option<OffsetDateTime>,
+    /// A Free service without requests: paused at this time unless one comes first
+    /// (compute.md "Plan limits").
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub pause_at: Option<OffsetDateTime>,
+    /// Paused: visits do not wake it; `POST …/resume` does.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub paused_at: Option<OffsetDateTime>,
     /// Cron only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Option<String>>,

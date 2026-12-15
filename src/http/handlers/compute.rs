@@ -160,6 +160,24 @@ pub async fn run_now(
     Ok(held_empty(outcome))
 }
 
+/// `POST /v1/environments/{id}/services/{service_id}/pause` (compute.md "Plan limits").
+pub async fn pause(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((environment_id, service_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(compute::pause(&state, &caller, path_id(&environment_id)?, path_id(&service_id)?).await?))
+}
+
+/// `POST /v1/environments/{id}/services/{service_id}/resume` (compute.md "Plan limits").
+pub async fn resume(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((environment_id, service_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(compute::resume(&state, &caller, path_id(&environment_id)?, path_id(&service_id)?).await?))
+}
+
 pub async fn restart(
     State(state): State<AppState>,
     Auth(caller): Auth,

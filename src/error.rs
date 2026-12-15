@@ -72,6 +72,10 @@ pub enum ErrorCode {
     PlanRequired,
     /// The workspace is at a limit of its plan (prd.md "Cloud plans").
     PlanLimit,
+    /// The free tier is at capacity: new Free resources wait (prd.md "Cloud plans").
+    Capacity,
+    /// The account already runs its active Free projects (prd.md "Cloud plans").
+    FreeActiveLimit,
     MigrationChanged,
     MigrationLockTimeout,
     // Imports (migration.md).
@@ -160,6 +164,8 @@ impl ErrorCode {
             Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::PlanRequired => "plan_required",
             Self::PlanLimit => "plan_limit",
+            Self::Capacity => "capacity",
+            Self::FreeActiveLimit => "free_active_limit",
             Self::MigrationChanged => "migration_changed",
             Self::MigrationLockTimeout => "migration_lock_timeout",
             Self::AuthNotReady => "auth_not_ready",
@@ -388,6 +394,17 @@ impl AppError {
         let mut err = Self::new(StatusCode::FORBIDDEN, ErrorCode::PlanLimit, detail);
         err.problem.errors = vec![FieldError::new(field, "plan_limit")];
         err
+    }
+
+    /// `503 capacity`: the free tier is full right now; `detail` in the caller's language.
+    pub fn capacity(detail: String) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Capacity, detail)
+    }
+
+    /// `409 free_active_limit`: starting another Free project would pass the account's
+    /// active ones; the detail names them.
+    pub fn free_active_limit(detail: String) -> Self {
+        Self::new(StatusCode::CONFLICT, ErrorCode::FreeActiveLimit, detail)
     }
 
     pub fn field(field: impl Into<String>, code: &'static str) -> Self {
