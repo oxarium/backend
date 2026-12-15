@@ -363,8 +363,19 @@ pub async fn store_proof(
         at: OffsetDateTime::now_utc(),
     };
     let mut conn = connect(state, tenant.workspace_id).await?;
-    let row = payments::add_proof(&mut conn, payment.id, &proof).await?.ok_or_else(full)?;
+    let added = payments::add_proof(&mut conn, payment.id, &proof).await;
     drop(conn);
+    let row = match added {
+        Ok(Some(row)) => row,
+        refused => {
+            // Refused (a racing upload took the last place, or the payment closed): the stored
+            // object is nobody's, so it goes.
+            if let Err(err) = storage.delete_keys(std::slice::from_ref(&proof.key)).await {
+                tracing::warn!(error = %err, "an unrecorded proof was not deleted");
+            }
+            return Err(refused.err().unwrap_or_else(full));
+        }
+    };
     // A platform payment waits for an operator (platform-billing.md "Operator notifications").
     crate::platform::notify::payment(state, &row, crate::platform::notify::PaymentEvent::AwaitingReview).await;
     // A platform payment now waits for an operator (admin.md "Reviewing manual payments").
