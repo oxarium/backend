@@ -62,8 +62,13 @@ pub fn grouped(amount: i64) -> String {
     out
 }
 
+/// Minor units shown in their currency: `Rp 25.000`, `US$ 20.00`.
 fn money(currency: &str, amount: i64) -> String {
-    if currency == "IDR" { format!("Rp {}", grouped(amount)) } else { format!("{} {}", esc(currency), grouped(amount)) }
+    match currency {
+        "IDR" => format!("Rp {}", grouped(amount)),
+        "USD" => format!("US$ {}.{:02}", grouped(amount / 100).replace('.', ","), amount % 100),
+        _ => format!("{} {}", esc(currency), grouped(amount)),
+    }
 }
 
 fn when(at: OffsetDateTime) -> String {
@@ -394,7 +399,9 @@ mod tests {
         assert_eq!(grouped(999_999_999_999), "999.999.999.999");
         assert_eq!(grouped(-1500), "-1.500");
         assert_eq!(money("IDR", 25_000), "Rp 25.000");
-        assert_eq!(money("USD", 5), "USD 5");
+        assert_eq!(money("USD", 5), "US$ 0.05");
+        assert_eq!(money("USD", 2_000), "US$ 20.00");
+        assert_eq!(money("EUR", 5), "EUR 5");
     }
 
     #[test]

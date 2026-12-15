@@ -119,8 +119,9 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Se
     let mut errors = Vec::new();
     let mut frozen = false;
     if let Some(currency) = req.currency {
-        // One currency in this iteration: the providers' adapters are IDR.
-        if currency != "IDR" {
+        // IDR, or USD (platform-billing.md "Currencies"): USD is collected by the manual
+        // provider (and Stripe); the Midtrans and Xendit adapters charge Rupiah only.
+        if currency != "IDR" && currency != "USD" {
             errors.push(FieldError::new("currency", "invalid_value"));
         }
         frozen |= row.locked && currency != row.currency;

@@ -454,11 +454,14 @@ pub async fn status(state: &AppState, tenant: &Tenant, token: &str) -> AppResult
 }
 
 /// Distinct random unique codes to try (1–999).
-fn unique_codes(count: usize) -> AppResult<Vec<i32>> {
+/// Candidate unique codes, in minor units added to the amount: up to 999 (Rupiah), or up to
+/// 99 cents where the minor unit is a cent (USD), so the transfer stays near its price.
+fn unique_codes(count: usize, currency: &str) -> AppResult<Vec<i32>> {
+    let max: u16 = if currency == "IDR" { 999 } else { 99 };
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count * 4 {
         let bytes = crate::crypto::random_array::<2>()?;
-        let code = i32::from(u16::from_be_bytes(bytes) % 999) + 1;
+        let code = i32::from(u16::from_be_bytes(bytes) % max) + 1;
         if !codes.contains(&code) {
             codes.push(code);
         }
@@ -496,6 +499,10 @@ pub async fn choose(
         connections::serving(&rows, payment.mode, method).ok_or_else(AppError::no_payment_connection)?.clone();
     let kind =
         ProviderKind::parse(&connection.provider).ok_or_else(|| AppError::internal("unknown payment provider"))?;
+    // Midtrans and Xendit charge Rupiah only (platform-billing.md "Currencies").
+    if payment.currency != "IDR" && matches!(kind, ProviderKind::Midtrans | ProviderKind::Xendit) {
+        return Err(AppError::no_payment_connection());
+    }
     let claimed = {
         let mut conn = connect(state, tenant.workspace_id).await?;
         match payments::claim_method(&mut conn, payment.id, method, kind, connection.id).await? {
@@ -511,8 +518,9 @@ pub async fn choose(
             account_holder: connection.bank_account_holder.clone(),
             ..Default::default()
         };
+        let codes = unique_codes(12, &payment.currency)?;
         let mut conn = connect(state, tenant.workspace_id).await?;
-        return match payments::set_unique_code(&mut conn, claimed.id, &instructions, &unique_codes(12)?).await? {
+        return match payments::set_unique_code(&mut conn, claimed.id, &instructions, &codes).await? {
             Some(row) => Ok(row),
             None => {
                 payments::release_method(&mut conn, claimed.id).await?;
@@ -1007,8 +1015,10 @@ mod tests {
         assert!(
             is_email("a@example.com") && !is_email("a@b") && !is_email("@example.com") && !is_email("a b@example.com")
         );
-        let codes = unique_codes(12).unwrap_or_default();
+        let codes = unique_codes(12, "IDR").unwrap_or_default();
         assert_eq!(codes.len(), 12);
         assert!(codes.iter().all(|c| (1..=999).contains(c)));
+        let cents = unique_codes(12, "USD").unwrap_or_default();
+        assert!(cents.len() == 12 && cents.iter().all(|c| (1..=99).contains(c)), "{cents:?}");
     }
 }
