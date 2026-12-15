@@ -32,26 +32,20 @@ pub async fn erase(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/environments/{id}/analytics/v2/{query,overview}` and
-/// `GET …/realtime` (insights.md "Web analytics v2").
-pub async fn v2_query(
+/// `POST /v1/environments/{id}/analytics/v2/{kind}` (`query`, `overview`,
+/// `funnel`, `retention`, `paths`) and `GET …/realtime` (insights.md "Web
+/// analytics v2").
+pub async fn v2_post(
     State(state): State<AppState>,
     Auth(caller): Auth,
-    Path(environment_id): Path<String>,
+    Path((environment_id, kind)): Path<(String, String)>,
     ApiJson(body): ApiJson<serde_json::Value>,
 ) -> AppResult<impl IntoResponse> {
-    let answer = crate::service::analytics_v2::ask(&state, &caller, path_id(&environment_id)?, "query", body).await?;
-    Ok(([(http::header::CONTENT_TYPE, "application/json")], answer))
-}
-
-pub async fn v2_overview(
-    State(state): State<AppState>,
-    Auth(caller): Auth,
-    Path(environment_id): Path<String>,
-    ApiJson(body): ApiJson<serde_json::Value>,
-) -> AppResult<impl IntoResponse> {
-    let answer =
-        crate::service::analytics_v2::ask(&state, &caller, path_id(&environment_id)?, "overview", body).await?;
+    let kind = crate::service::analytics_v2::POST_KINDS
+        .iter()
+        .find(|k| **k == kind)
+        .ok_or_else(crate::error::AppError::not_found)?;
+    let answer = crate::service::analytics_v2::ask(&state, &caller, path_id(&environment_id)?, kind, body).await?;
     Ok(([(http::header::CONTENT_TYPE, "application/json")], answer))
 }
 

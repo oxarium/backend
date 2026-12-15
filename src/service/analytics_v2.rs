@@ -21,7 +21,10 @@ use crate::state::AppState;
 /// The shard interrupts a query at 10 s; this leaves room for the answer.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// `kind`: `query`, `overview` or `realtime`.
+/// The answers asked with `POST`.
+pub const POST_KINDS: [&str; 5] = ["query", "overview", "funnel", "retention", "paths"];
+
+/// `kind`: one of [`POST_KINDS`], or `realtime`.
 pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: &str, body: Value) -> AppResult<Bytes> {
     ensure_enabled(state)?;
     let Some(config) = &state.config.analytics_v2 else {

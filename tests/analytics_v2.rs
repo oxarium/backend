@@ -245,6 +245,12 @@ async fn v2_answers_check_access_and_ask_the_shard() {
         .post(&format!("{base}/overview"), &owner.auth, json!({ "range": { "last": "7d" }, "time_zone": "UTC" }))
         .await;
     assert_eq!((r.body["kind"].as_str(), r.body["got"]["time_zone"].as_str()), (Some("overview"), Some("UTC")));
+    for kind in ["funnel", "retention", "paths"] {
+        let r = app.post(&format!("{base}/{kind}"), &owner.auth, json!({ "range": { "last": "7d" } })).await;
+        assert_eq!((r.status, r.body["kind"].as_str()), (StatusCode::OK, Some(kind)), "{}", r.text);
+        assert_eq!(r.body["got"]["time_zone"], "Asia/Jakarta");
+    }
+    assert_eq!(app.post(&format!("{base}/sql_drop"), &owner.auth, json!({})).await.status, StatusCode::NOT_FOUND);
     let r = app.get(&format!("{base}/realtime"), &owner.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["got"], json!({ "environment_id": environment }));
