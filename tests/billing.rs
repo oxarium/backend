@@ -167,6 +167,27 @@ fn midtrans() -> Value {
     json!({ "methods": ["qris", "virtual_account", "ewallet"], "credentials": { "server_key": providers::MIDTRANS_KEY } })
 }
 
+/// A gateway's notice settles only a payment of its currency: a Rp2.000 record never pays a
+/// US$20.00 payment of 2 000 cents (claude4-22 S4).
+#[tokio::test]
+async fn a_rupiah_notice_never_settles_a_dollar_payment() {
+    let shop = Shop::open().await;
+    let alice = shop.stack.user("alice@example.com").await;
+    let connection = shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+    shop.product(json!({ "key": "tiny", "name": "Tiny", "kind": "one_time", "amount": 2_000 })).await;
+    let (created, path) = shop.checkout(json!({ "product": "tiny", "user_id": alice }), "order-s4").await;
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+    assert_eq!(shop.form(&format!("{path}/method"), "method=qris").await.status, StatusCode::SEE_OTHER);
+    // The same amount in cents (only a forged or mistaken record could look like this).
+    shop.exec(&format!("UPDATE billing.payments SET currency = 'USD' WHERE id = '{id}'")).await;
+    let paid = shop.providers.pay(&reference);
+    shop.hook(&connection, &paid).await.assert(StatusCode::OK, "");
+    assert_eq!(shop.payment(&id).await["status"], "pending");
+    shop.close().await;
+}
+
 #[tokio::test]
 async fn midtrans_qris_from_checkout_to_refund() {
     let shop = Shop::open().await;
@@ -2111,6 +2132,96 @@ async fn every_prepaid_payment_is_invoiced_in_its_currency() {
         .await
         .unwrap();
     assert_eq!(issued, 2);
+    shop.close().await;
+}
+
+/// The platform's own Midtrans and Xendit keys come from the environment: they become the
+/// billing project's connections, and a Pro checkout is paid through the gateway
+/// (platform-billing.md "Gateways").
+#[tokio::test]
+async fn the_platform_takes_gateway_payments_with_keys_from_the_environment() {
+    use oxarium_backend::platform::prepaid;
+    let shop = Shop::open_with(&[
+        ("PLATFORM_BILLING", "on"),
+        ("PLATFORM_BILLING_PROJECT", "biome/acme-shop"),
+        ("MIDTRANS_SERVER_KEY", providers::MIDTRANS_KEY),
+        ("XENDIT_SECRET_KEY", providers::XENDIT_KEY),
+        ("XENDIT_CALLBACK_TOKEN", providers::XENDIT_TOKEN),
+    ])
+    .await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.allow_test().await;
+    let list = format!("/v1/projects/{}/billing/connections", shop.project);
+    let connections = async || -> Vec<Value> {
+        let r = app.get(&list, &owner.auth).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body["data"].as_array().unwrap().clone()
+    };
+    assert!(connections().await.is_empty(), "nothing before the job runs");
+    let created = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'billing.connection_created'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+
+    // The minute job connects both, checked with the providers, then leaves them alone.
+    prepaid::tick(&app.state).await.unwrap();
+    let mut made: Vec<(String, String, String)> = connections()
+        .await
+        .iter()
+        .map(|c| {
+            (
+                c["provider"].as_str().unwrap().to_owned(),
+                c["mode"].as_str().unwrap().to_owned(),
+                c["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    made.sort();
+    assert_eq!(
+        made,
+        [("midtrans".into(), "test".into(), "connected".into()), ("xendit".into(), "test".into(), "connected".into())]
+    );
+    assert!(connections().await.iter().all(|c| c.get("credentials").is_none()), "keys never shown");
+    prepaid::tick(&app.state).await.unwrap();
+    assert_eq!(created().await, 2, "once");
+
+    // A Pro workspace pays by QRIS through whichever gateway serves it first.
+    let r = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Gateway", "plan": "pro" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    let url = r.body["checkout"]["checkout_url"].as_str().unwrap();
+    let path = url[format!("https://{HOST}").len()..].to_owned();
+    let page = shop.page(&path).await;
+    assert!(page.text.contains("Pay with QRIS") && page.text.contains("Rp 60.000"), "{}", page.text);
+    assert_eq!(shop.form(&format!("{path}/method"), "method=qris").await.status, StatusCode::SEE_OTHER);
+    let id: Uuid = sqlx::query_scalar("SELECT payment_id FROM platform_payments WHERE workspace_id = $1")
+        .bind(ws)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let reference = shop.payment(&id.to_string()).await["reference"].as_str().unwrap().to_owned();
+    let provider = shop.providers.txn(&reference).provider;
+    let connection = connections()
+        .await
+        .iter()
+        .find(|c| c["provider"] == provider)
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .unwrap();
+    let paid = shop.providers.pay(&reference);
+    shop.hook(&connection, &paid).await.assert(StatusCode::OK, "");
+    // The same notice again changes nothing.
+    shop.hook(&connection, &paid).await.assert(StatusCode::OK, "");
+    let plan = app.get(&format!("/v1/workspaces/{ws}/plan"), &owner.auth).await;
+    assert_eq!(plan.body["status"], "active", "{}", plan.text);
+    let applied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM platform_payments WHERE workspace_id = $1 AND status = 'applied'")
+            .bind(ws)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(applied, 1);
     shop.close().await;
 }
 
