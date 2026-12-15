@@ -665,6 +665,22 @@ async fn server_side_events() {
     assert_eq!(n["receiving"], true);
     analytics::shutdown(&app.state, worker).await;
 
+    // The rate per key (insights.md "API"): 1 000 at once, then 100 a second. The quiet project
+    // counts nothing, so its key can be spent here without filling the queue.
+    let mut accepted = 1; // its one event above
+    let refused = loop {
+        match track(ws, Some(&quiet_key), event.clone()).await {
+            None => accepted += 1,
+            other => break other,
+        }
+        assert!(accepted <= 1_100, "no limit after {accepted} events");
+    };
+    assert_eq!(refused, Some(429), "past the burst: rate_limited");
+    assert!(accepted >= 1_000, "the burst of 1 000 is allowed, refused after {accepted}");
+    // Another environment's key has its own budget; an unknown key is still 401 and costs nothing.
+    assert_eq!(track(ws, Some(&key), event.clone()).await, None);
+    assert_eq!(track(ws, Some(&unknown), event.clone()).await, Some(401));
+
     // The route exists on the sign-in host only (unknown hosts: 404).
     use tower::ServiceExt;
     let request = http::Request::builder()

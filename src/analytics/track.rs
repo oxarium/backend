@@ -58,13 +58,15 @@ fn visitor_of(project_id: Uuid, user_id: &str) -> u64 {
 }
 
 /// Queues one event (`body`: `{ name, user_id? }`, read only after the key
-/// was accepted). `401` for a key that is not this workspace's, `422`
-/// for a bad name, `503` with `Retry-After` when the queue is full. A
+/// was accepted). `401` for a key that is not this workspace's, `429` past
+/// the key's rate (1 000 at once, then 100 a second, per environment and
+/// replica), `422` for a bad name, `503` with `Retry-After` when the queue is full. A
 /// project with analytics off is answered like any other and counts nothing.
 pub async fn track(state: &AppState, workspace_id: Uuid, key: Option<&str>, body: &[u8]) -> AppResult<()> {
     let Some(environment_id) = environment_of(state, workspace_id, key.unwrap_or("")).await? else {
         return Err(AppError::unauthenticated());
     };
+    state.limits.events_key.check(&environment_id)?;
     let req: TrackRequest = crate::http::extract::parse_json(body)?;
     let name = req.name.as_deref().unwrap_or("");
     if !is_event_name(name) || name == super::event::PAGEVIEW {

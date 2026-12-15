@@ -75,6 +75,8 @@ pub struct RateLimits {
     pub webhook_send_endpoint: Limiter<Uuid>,
     /// Sender domain checks per workspace (two DoH lookups each).
     pub sender_dns_workspace: Limiter<Uuid>,
+    /// `POST /v1/events` per environment's secret key (insights.md "API").
+    pub events_key: Limiter<Uuid>,
 }
 
 impl RateLimits {
@@ -91,6 +93,7 @@ impl RateLimits {
             alert_message_account: Limiter::new(30, Duration::from_secs(120)),
             webhook_send_endpoint: Limiter::new(10, Duration::from_secs(6)),
             sender_dns_workspace: Limiter::new(10, Duration::from_secs(6)),
+            events_key: Limiter::new(1000, Duration::from_millis(10)),
         }
     }
 
@@ -107,6 +110,7 @@ impl RateLimits {
         self.webhook_send_endpoint.prune();
         self.sender_dns_workspace.prune();
         self.alert_message_account.prune();
+        self.events_key.prune();
     }
 }
 
