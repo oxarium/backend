@@ -39,6 +39,8 @@ pub async fn run_once(state: &AppState) {
     state.sessions.purge_expired();
     state.tokens.purge_expired();
     state.fleet.prune();
+    // Workspace DB connections idle past IDLE_FOR, and pools nobody uses (wsdb.rs).
+    state.wsdb.prune();
 }
 
 /// Runs maintenance forever; the caller aborts the task on shutdown.
