@@ -6,9 +6,11 @@ mod config;
 mod event;
 mod extensions;
 mod http;
+mod journeys;
 mod query;
 mod read;
 mod schema;
+mod sql;
 mod store;
 
 use std::os::unix::fs::PermissionsExt;

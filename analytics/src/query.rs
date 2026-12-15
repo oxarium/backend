@@ -191,24 +191,24 @@ impl Span {
 
 /// SQL text with its parameters, built in order.
 #[derive(Default)]
-struct Sql {
-    text: String,
-    params: Vec<Db>,
+pub struct Sql {
+    pub text: String,
+    pub params: Vec<Db>,
 }
 
 impl Sql {
-    fn s(&mut self, text: &str) -> &mut Self {
+    pub fn s(&mut self, text: &str) -> &mut Self {
         self.text.push_str(text);
         self
     }
 
-    fn p(&mut self, value: Db) -> &mut Self {
+    pub fn p(&mut self, value: Db) -> &mut Self {
         self.text.push('?');
         self.params.push(value);
         self
     }
 
-    fn text_param(&mut self, value: &str) -> &mut Self {
+    pub fn text_param(&mut self, value: &str) -> &mut Self {
         self.p(Db::Text(value.to_owned()))
     }
 }
@@ -250,7 +250,7 @@ const COLUMNS: [&str; 25] = [
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-enum Dim {
+pub enum Dim {
     Column(&'static str),
     Prop(String),
     EntryPage,
@@ -262,7 +262,7 @@ enum Dim {
 }
 
 impl Dim {
-    fn parse(name: &str) -> Result<Self, Invalid> {
+    pub fn parse(name: &str) -> Result<Self, Invalid> {
         if let Some(key) = name.strip_prefix("prop:") {
             return if key_ok(key) { Ok(Self::Prop(key.to_owned())) } else { invalid(format!("property key {key:?}")) };
         }
@@ -293,7 +293,7 @@ impl Dim {
     }
 
     /// The expression, as text.
-    fn emit(&self, sql: &mut Sql) {
+    pub fn emit(&self, sql: &mut Sql) {
         match self {
             Self::Column(c) => {
                 sql.s("CAST(\"").s(c).s("\" AS VARCHAR)");
@@ -433,7 +433,7 @@ pub struct Plan {
     metrics: Vec<Metric>,
     dim_names: Vec<String>,
     dims: Vec<Dim>,
-    filters: Vec<(Dim, String, Value)>,
+    filters: Filters,
     order: Vec<(usize, Dir)>,
     limit: u32,
     interval: Option<Interval>,
@@ -444,10 +444,40 @@ pub struct Plan {
 const OPS: [&str; 11] =
     ["eq", "neq", "in", "not_in", "contains", "not_contains", "starts_with", "gt", "lt", "is_set", "is_not_set"];
 
-fn time_zone_ok(tz: &str) -> bool {
+pub fn time_zone_ok(tz: &str) -> bool {
     !tz.is_empty()
         && tz.len() <= 64
         && tz.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+}
+
+/// Checked filters: (dimension, operator, value).
+pub type Filters = Vec<(Dim, String, Value)>;
+
+pub fn checked_filters(list: Vec<Filter>) -> Result<Filters, Invalid> {
+    if list.len() > 20 {
+        return invalid("filters: at most 20");
+    }
+    let mut filters = Vec::new();
+    for f in list {
+        if !OPS.contains(&f.op.as_str()) {
+            return invalid(format!("unknown filter op {:?}", f.op));
+        }
+        let needs_value = !matches!(f.op.as_str(), "is_set" | "is_not_set");
+        let ok = match (&f.value, f.op.as_str()) {
+            (Value::Array(items), "in" | "not_in") => {
+                !items.is_empty() && items.len() <= 50 && items.iter().all(|v| v.is_string() || v.is_number())
+            }
+            (Value::Number(_), "gt" | "lt") => true,
+            (Value::String(_) | Value::Number(_) | Value::Bool(_), op) => !matches!(op, "in" | "not_in" | "gt" | "lt"),
+            (Value::Null, _) => !needs_value,
+            _ => false,
+        };
+        if !ok {
+            return invalid(format!("filter {} {}: wrong value", f.field, f.op));
+        }
+        filters.push((Dim::filter(&f.field)?, f.op, f.value));
+    }
+    Ok(filters)
 }
 
 impl Plan {
@@ -461,33 +491,9 @@ impl Plan {
         if q.dimensions.len() > 3 {
             return invalid("dimensions: at most 3");
         }
-        if q.filters.len() > 20 {
-            return invalid("filters: at most 20");
-        }
         let metrics = q.metrics.iter().map(|m| Metric::parse(m)).collect::<Result<Vec<_>, _>>()?;
         let dims = q.dimensions.iter().map(|d| Dim::parse(d)).collect::<Result<Vec<_>, _>>()?;
-        let mut filters = Vec::new();
-        for f in q.filters {
-            if !OPS.contains(&f.op.as_str()) {
-                return invalid(format!("unknown filter op {:?}", f.op));
-            }
-            let needs_value = !matches!(f.op.as_str(), "is_set" | "is_not_set");
-            let ok = match (&f.value, f.op.as_str()) {
-                (Value::Array(items), "in" | "not_in") => {
-                    !items.is_empty() && items.len() <= 50 && items.iter().all(|v| v.is_string() || v.is_number())
-                }
-                (Value::Number(_), "gt" | "lt") => true,
-                (Value::String(_) | Value::Number(_) | Value::Bool(_), op) => {
-                    !matches!(op, "in" | "not_in" | "gt" | "lt")
-                }
-                (Value::Null, _) => !needs_value,
-                _ => false,
-            };
-            if !ok {
-                return invalid(format!("filter {} {}: wrong value", f.field, f.op));
-            }
-            filters.push((Dim::filter(&f.field)?, f.op, f.value));
-        }
+        let filters = checked_filters(q.filters)?;
         let mut order = Vec::new();
         for o in &q.order_by {
             let Some(i) = q.metrics.iter().position(|m| *m == o.metric) else {
@@ -523,57 +529,7 @@ impl Plan {
     fn compile(&self, span: Span, dims: &[Dim], files: &[PathBuf], limit: Option<u32>, order_by_dims: bool) -> Sql {
         let mut sql = Sql::default();
         let windows = dims.iter().chain(self.filters.iter().map(|(d, _, _)| d)).any(Dim::window);
-        // base: committed files and staged rows of the environment.
-        sql.s("WITH base AS (");
-        if !files.is_empty() {
-            sql.s("SELECT * FROM read_parquet([");
-            for (i, f) in files.iter().enumerate() {
-                if i > 0 {
-                    sql.s(", ");
-                }
-                // Our own file names: no quote can occur (checked when listed).
-                sql.s("'").s(&f.to_string_lossy()).s("'");
-            }
-            sql.s("], union_by_name = true, hive_partitioning = false) UNION ALL BY NAME ");
-        }
-        sql.s("SELECT * FROM staged_events WHERE environment_id = ")
-            .text_param(&self.environment_id.to_string())
-            .s("::UUID), ev AS (SELECT *, timezone(")
-            .text_param(&self.time_zone)
-            .s("::VARCHAR, \"at\") AS local");
-        if windows {
-            let w = " OVER (PARTITION BY session_id ORDER BY \"at\" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
-            sql.s(", first_value(CASE WHEN name = 'pageview' THEN path END IGNORE NULLS)").s(w).s(" AS entry_page");
-            sql.s(", last_value(CASE WHEN name = 'pageview' THEN path END IGNORE NULLS)").s(w).s(" AS exit_page");
-        }
-        sql.s(" FROM base WHERE ");
-        match span {
-            Span::Days { from, to } => {
-                for (i, d) in [from, to].into_iter().enumerate() {
-                    sql.s(if i == 0 { "\"at\" >= " } else { " AND \"at\" < " })
-                        .s("timezone(")
-                        .text_param(&self.time_zone)
-                        .s("::VARCHAR, ")
-                        .text_param(&format!("{d} 00:00:00"))
-                        .s("::TIMESTAMP)");
-                }
-            }
-            Span::Instants { from, to } => {
-                let rfc =
-                    |t: OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
-                sql.s("\"at\" >= ")
-                    .text_param(&rfc(from))
-                    .s("::TIMESTAMPTZ AND \"at\" < ")
-                    .text_param(&rfc(to))
-                    .s("::TIMESTAMPTZ");
-            }
-        }
-        sql.s("), f AS (SELECT * FROM ev WHERE true");
-        for (dim, op, value) in &self.filters {
-            sql.s(" AND ");
-            emit_filter(&mut sql, dim, op, value);
-        }
-        sql.s(")");
+        prefix(&mut sql, self.environment_id, &self.time_zone, &self.filters, span, files, windows);
 
         let event_metrics: Vec<usize> = (0..self.metrics.len()).filter(|i| !self.metrics[*i].per_session()).collect();
         let session_metrics: Vec<usize> = (0..self.metrics.len()).filter(|i| self.metrics[*i].per_session()).collect();
@@ -657,7 +613,72 @@ impl Plan {
     }
 }
 
-fn emit_filter(sql: &mut Sql, dim: &Dim, op: &str, value: &Value) {
+/// `WITH base AS (…), ev AS (…), f AS (…)`: the environment's events of
+/// `span` (`ev`, with `local` time, and `entry_page`/`exit_page` when
+/// `windows`), and those passing the filters (`f`).
+pub fn prefix(
+    sql: &mut Sql,
+    environment_id: Uuid,
+    time_zone: &str,
+    filters: &Filters,
+    span: Span,
+    files: &[PathBuf],
+    windows: bool,
+) {
+    // base: committed files and staged rows of the environment.
+    sql.s("WITH base AS (");
+    if !files.is_empty() {
+        sql.s("SELECT * FROM read_parquet([");
+        for (i, f) in files.iter().enumerate() {
+            if i > 0 {
+                sql.s(", ");
+            }
+            // Our own file names: no quote can occur (checked when listed).
+            sql.s("'").s(&f.to_string_lossy()).s("'");
+        }
+        sql.s("], union_by_name = true, hive_partitioning = false) UNION ALL BY NAME ");
+    }
+    sql.s("SELECT * FROM staged_events WHERE environment_id = ")
+        .text_param(&environment_id.to_string())
+        .s("::UUID), ev AS (SELECT *, timezone(")
+        .text_param(time_zone)
+        .s("::VARCHAR, \"at\") AS local");
+    if windows {
+        let w =
+            " OVER (PARTITION BY session_id ORDER BY \"at\" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
+        sql.s(", first_value(CASE WHEN name = 'pageview' THEN path END IGNORE NULLS)").s(w).s(" AS entry_page");
+        sql.s(", last_value(CASE WHEN name = 'pageview' THEN path END IGNORE NULLS)").s(w).s(" AS exit_page");
+    }
+    sql.s(" FROM base WHERE ");
+    match span {
+        Span::Days { from, to } => {
+            for (i, d) in [from, to].into_iter().enumerate() {
+                sql.s(if i == 0 { "\"at\" >= " } else { " AND \"at\" < " })
+                    .s("timezone(")
+                    .text_param(time_zone)
+                    .s("::VARCHAR, ")
+                    .text_param(&format!("{d} 00:00:00"))
+                    .s("::TIMESTAMP)");
+            }
+        }
+        Span::Instants { from, to } => {
+            let rfc = |t: OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+            sql.s("\"at\" >= ")
+                .text_param(&rfc(from))
+                .s("::TIMESTAMPTZ AND \"at\" < ")
+                .text_param(&rfc(to))
+                .s("::TIMESTAMPTZ");
+        }
+    }
+    sql.s("), f AS (SELECT * FROM ev WHERE true");
+    for (dim, op, value) in filters {
+        sql.s(" AND ");
+        emit_filter(sql, dim, op, value);
+    }
+    sql.s(")");
+}
+
+pub fn emit_filter(sql: &mut Sql, dim: &Dim, op: &str, value: &Value) {
     let text = |v: &Value| match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -759,7 +780,7 @@ impl From<Invalid> for Failed {
     }
 }
 
-fn number(v: f64) -> Value {
+pub fn number(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 9.0e15 {
         // Exact: the value is a whole number well inside i64.
         #[allow(clippy::cast_possible_truncation)]

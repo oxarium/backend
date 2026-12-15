@@ -18,6 +18,7 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use crate::event::{Incoming, check, micros};
+use crate::journeys;
 use crate::query::{self, Failed};
 use crate::read::{Outcome, Readers, Refused};
 use crate::store::{Job, Writer};
@@ -74,6 +75,10 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/query/query", post(query_general))
         .route("/internal/v1/query/overview", post(query_overview))
         .route("/internal/v1/query/realtime", post(query_realtime))
+        .route("/internal/v1/query/funnel", post(query_funnel))
+        .route("/internal/v1/query/retention", post(query_retention))
+        .route("/internal/v1/query/paths", post(query_paths))
+        .route("/internal/v1/query/sql", post(query_sql))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app)
@@ -219,6 +224,51 @@ async fn query_overview(State(app): State<App>, body: Bytes) -> Response {
     };
     let env = q.environment_id;
     answer(app.readers.run(env, move |conn, data| query::overview(conn, data, q, now())).await)
+}
+
+async fn query_funnel(State(app): State<App>, body: Bytes) -> Response {
+    let q: journeys::Funnel = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    answer(app.readers.run(env, move |conn, data| journeys::funnel(conn, data, q, now())).await)
+}
+
+async fn query_retention(State(app): State<App>, body: Bytes) -> Response {
+    let q: journeys::Retention = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    answer(app.readers.run(env, move |conn, data| journeys::retention(conn, data, q, now())).await)
+}
+
+async fn query_paths(State(app): State<App>, body: Bytes) -> Response {
+    let q: journeys::Paths = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    answer(app.readers.run(env, move |conn, data| journeys::paths(conn, data, q, now())).await)
+}
+
+async fn query_sql(State(app): State<App>, body: Bytes) -> Response {
+    let q: crate::sql::Console = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    answer(
+        app.readers
+            .run(env, move |conn, data| {
+                let newest: Option<String> = conn
+                    .query_row("SELECT max(id) FROM flushes", [], |r| r.get(0))
+                    .map_err(|e| Failed::Internal(e.to_string()))?;
+                crate::sql::run(data, newest.as_deref(), &q, crate::read::TIME_LIMIT)
+            })
+            .await,
+    )
 }
 
 #[derive(serde::Deserialize)]
