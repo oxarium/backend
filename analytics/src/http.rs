@@ -39,7 +39,19 @@ pub struct App {
     pub shard: Arc<str>,
     /// The bucket copy; none: this shard cannot hand environments over.
     pub sync: Option<Arc<Sync>>,
-    seen: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Batch ids of the last 10 minutes: whether each is stored (or still in flight).
+    seen: Arc<Mutex<HashMap<String, (Instant, bool)>>>,
+    /// The last (time, appended rows) health saw, and the rate since (events/s).
+    rate: Arc<Mutex<(Instant, u64, f64)>>,
+    /// Bytes of Parquet on disk, measured at most every minute.
+    disk: Arc<Mutex<Option<(Instant, u64)>>>,
+}
+
+/// A batch id: new, being stored by an earlier try, or stored.
+enum Seen {
+    New,
+    InFlight,
+    Stored,
 }
 
 impl App {
@@ -50,24 +62,45 @@ impl App {
         shard: String,
         sync: Option<Arc<Sync>>,
     ) -> Self {
-        Self { writer, readers, token: token.map(Into::into), shard: shard.into(), sync, seen: Arc::default() }
+        Self {
+            writer,
+            readers,
+            token: token.map(Into::into),
+            shard: shard.into(),
+            sync,
+            seen: Arc::default(),
+            rate: Arc::new(Mutex::new((Instant::now(), 0, 0.0))),
+            disk: Arc::default(),
+        }
     }
 
-    /// Whether `id` was seen recently; remembers it either way.
-    fn seen_before(&self, id: &str) -> bool {
+    /// What this shard knows of a batch id; a new one is remembered as in flight.
+    fn seen(&self, id: &str) -> Seen {
         let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         if seen.len() >= DEDUP_MAX {
-            seen.retain(|_, at| now.duration_since(*at) < DEDUP_FOR);
+            seen.retain(|_, (at, _)| now.duration_since(*at) < DEDUP_FOR);
         }
         match seen.get(id) {
-            Some(at) if now.duration_since(*at) < DEDUP_FOR => true,
+            Some((at, stored)) if now.duration_since(*at) < DEDUP_FOR => {
+                if *stored {
+                    Seen::Stored
+                } else {
+                    Seen::InFlight
+                }
+            }
             _ => {
                 if seen.len() < DEDUP_MAX {
-                    seen.insert(id.to_owned(), now);
+                    seen.insert(id.to_owned(), (now, false));
                 }
-                false
+                Seen::New
             }
+        }
+    }
+
+    fn stored(&self, id: &str) {
+        if let Some(entry) = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(id) {
+            entry.1 = true;
         }
     }
 
@@ -146,8 +179,13 @@ async fn ingest(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
             Err(why) => return problem(StatusCode::BAD_REQUEST, "bad_request", &format!("line {}: {why}", n + 1)),
         }
     }
-    if app.seen_before(batch) {
-        return (StatusCode::ACCEPTED, axum::Json(json!({ "stored": 0, "duplicate": true }))).into_response();
+    match app.seen(batch) {
+        Seen::Stored => {
+            return (StatusCode::ACCEPTED, axum::Json(json!({ "stored": 0, "duplicate": true }))).into_response();
+        }
+        // An earlier try may still fail: answer when it is done.
+        Seen::InFlight => return busy(),
+        Seen::New => {}
     }
     let (tx, rx) = oneshot::channel();
     let received = micros(time::OffsetDateTime::now_utc());
@@ -156,7 +194,10 @@ async fn ingest(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
         return busy();
     }
     match rx.await {
-        Ok(Ok(stored)) => (StatusCode::ACCEPTED, axum::Json(json!({ "stored": stored }))).into_response(),
+        Ok(Ok(stored)) => {
+            app.stored(batch);
+            (StatusCode::ACCEPTED, axum::Json(json!({ "stored": stored }))).into_response()
+        }
         Ok(Err(Unstored::Elsewhere { wrong_shard, sealed })) => {
             app.forget(batch);
             elsewhere(&wrong_shard, &sealed)
@@ -431,8 +472,41 @@ fn memory_kib() -> (Option<u64>, Option<u64>) {
     (field("Pss:"), field("Rss:"))
 }
 
+/// Bytes under `dir`.
+fn size_of(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.metadata() {
+            Ok(m) if m.is_dir() => total += size_of(&entry.path()),
+            Ok(m) => total += m.len(),
+            Err(_) => {}
+        }
+    }
+    total
+}
+
 async fn health(State(app): State<App>) -> Response {
     let s = &app.writer.stats;
+    // Ingest per second over at least 10 s (placement weighs it).
+    let events_per_s = {
+        let mut rate = app.rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let appended = s.appended_rows.load(Ordering::Relaxed);
+        let secs = rate.0.elapsed().as_secs_f64();
+        if secs >= 10.0 {
+            *rate = (Instant::now(), appended, appended.saturating_sub(rate.1) as f64 / secs);
+        }
+        rate.2
+    };
+    let cached = *app.disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let disk_bytes = match cached {
+        Some((at, bytes)) if at.elapsed() < Duration::from_secs(60) => bytes,
+        _ => {
+            let dir = crate::store::events_dir(app.readers.data());
+            let bytes = tokio::task::spawn_blocking(move || size_of(&dir)).await.unwrap_or(0);
+            *app.disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), bytes));
+            bytes
+        }
+    };
     let (pss, rss) = memory_kib();
     let last = s.last_flush_at.load(Ordering::Relaxed);
     let rfc = |unix: i64| {
@@ -465,6 +539,8 @@ async fn health(State(app): State<App>) -> Response {
         "appended_rows": s.appended_rows.load(Ordering::Relaxed),
         "flushed_rows": s.flushed_rows.load(Ordering::Relaxed),
         "last_flush_at": rfc(last),
+        "disk_bytes": disk_bytes,
+        "events_per_s": (events_per_s * 10.0).round() / 10.0,
         "bucket": bucket,
         "environments": { "sealed": sealed, "released": released },
         "sessions": s.sessions.load(Ordering::Relaxed),

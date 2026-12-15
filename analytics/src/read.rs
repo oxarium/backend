@@ -53,6 +53,11 @@ impl Drop for Slot<'_> {
 }
 
 impl Readers {
+    /// The data directory.
+    pub fn data(&self) -> &std::path::Path {
+        &self.data
+    }
+
     pub fn new(base: Connection, data: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             base: Mutex::new(base),
