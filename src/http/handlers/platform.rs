@@ -81,6 +81,42 @@ pub async fn invoice(
     Ok(Json(service::invoice(&state, &caller, path_id(&invoice_id)?).await?))
 }
 
+/// `GET /v1/platform-invoices/{id}/print`: a page to print, nothing it can run or fetch.
+pub async fn invoice_print(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(invoice_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+    let html = crate::platform::invoices::print(&state, &caller, path_id(&invoice_id)?).await?;
+    Ok((
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (CACHE_CONTROL, "private, no-store"),
+        ],
+        html,
+    ))
+}
+
+pub async fn invoice_details(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::platform::invoices::details(&state, &caller, path_id(&workspace_id)?).await?))
+}
+
+pub async fn set_invoice_details(
+    State(state): State<AppState>,
+    human: Human,
+    Path(workspace_id): Path<String>,
+    ApiJson(req): ApiJson<crate::platform::invoices::InvoiceDetails>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::platform::invoices::set_details(&state, &human.caller, path_id(&workspace_id)?, req).await?))
+}
+
 pub async fn admin_plans(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
     Ok(Json(DataList { data: service::admin_plans(&state).await? }))
 }

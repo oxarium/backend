@@ -113,6 +113,11 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
         .route("/v1/workspaces/{workspace_id}/invoices", get(platform::invoices))
         .route("/v1/platform-invoices/{invoice_id}", get(platform::invoice))
+        .route("/v1/platform-invoices/{invoice_id}/print", get(platform::invoice_print))
+        .route(
+            "/v1/workspaces/{workspace_id}/invoice-details",
+            get(platform::invoice_details).put(platform::set_invoice_details),
+        )
         .route("/v1/workspaces/{workspace_id}/members", get(workspaces::list_members))
         .route(
             "/v1/workspaces/{workspace_id}/members/{account_id}",
