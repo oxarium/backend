@@ -460,8 +460,8 @@ pub async fn workspace_members(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<
 
 macro_rules! invoice_columns {
     () => {
-        "i.id, i.workspace_id, i.number, i.month, i.status, i.currency, i.total, i.total_idr, i.payment_id, i.seller, \
-         i.customer, i.lines, i.issued_at, i.paid_at, i.voided_at, i.void_reason"
+        "i.id, i.workspace_id, i.number, i.month, i.status, i.total_idr, i.lines, i.issued_at, i.paid_at, \
+         i.voided_at, i.void_reason"
     };
 }
 
