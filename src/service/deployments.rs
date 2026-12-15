@@ -170,6 +170,9 @@ struct Plan<'a> {
 /// holds the environment's lock.
 async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>) -> AppResult<DeploymentRow> {
     let env = plan.env;
+    if repo::admin_console::project_suspended(&mut *conn, env.project_id).await? {
+        return Err(crate::service::admin_console::project_suspended());
+    }
     let (status, message, detail) = match &plan.failure {
         Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
         None => (DeploymentStatus::Queued, None, None),

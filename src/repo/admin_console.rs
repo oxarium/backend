@@ -148,6 +148,196 @@ pub async fn viewed_recently(
     .await
 }
 
+// ------------------------------------------------------------------ projects
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ProjectRow {
+    pub id: Uuid,
+    pub r#ref: String,
+    pub name: String,
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub environments: i64,
+    pub services: i64,
+    pub databases: i64,
+    pub suspended_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+macro_rules! project_columns {
+    () => {
+        "p.id, p.ref, p.name, w.id AS workspace_id, w.name AS workspace_name, \
+         (SELECT count(*) FROM environments e WHERE e.project_id = p.id) AS environments, \
+         (SELECT count(*) FROM services s WHERE s.project_id = p.id) AS services, \
+         (SELECT count(*) FROM databases d WHERE d.project_id = p.id AND d.status <> 'deleting') AS databases, \
+         p.suspended_at, p.created_at"
+    };
+}
+
+pub struct ProjectFilter<'a> {
+    pub pattern: Option<&'a str>,
+    pub workspace_id: Option<Uuid>,
+    pub suspended: Option<bool>,
+    pub before: Option<Uuid>,
+    pub limit: i64,
+}
+
+pub async fn list_projects(db: impl PgExecutor<'_>, f: &ProjectFilter<'_>) -> Result<Vec<ProjectRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        project_columns!(),
+        " FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
+          WHERE ($1::uuid IS NULL OR p.id < $1) \
+            AND ($2::text IS NULL OR p.name ILIKE $2 ESCAPE '\\' OR p.ref ILIKE $2 ESCAPE '\\') \
+            AND ($3::uuid IS NULL OR p.workspace_id = $3) \
+            AND ($4::boolean IS NULL OR (p.suspended_at IS NOT NULL) = $4) \
+          ORDER BY p.id DESC LIMIT $5"
+    ))
+    .bind(f.before)
+    .bind(f.pattern)
+    .bind(f.workspace_id)
+    .bind(f.suspended)
+    .bind(f.limit)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn get_project(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<ProjectRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        project_columns!(),
+        " FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct EnvironmentRow {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub suspended_at: Option<OffsetDateTime>,
+}
+
+pub async fn project_environments(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<EnvironmentRow>, sqlx::Error> {
+    sqlx::query_as("SELECT id, name, kind, suspended_at FROM environments WHERE project_id = $1 ORDER BY name, id")
+        .bind(id)
+        .fetch_all(db)
+        .await
+}
+
+/// Whether new deployments of the project are refused (an operator suspended it).
+pub async fn project_suspended(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND suspended_at IS NOT NULL)")
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
+// ------------------------------------------------------------------ compute
+
+/// A service in one environment (its runtime) or a database.
+#[derive(Debug, Clone, FromRow)]
+pub struct ComputeRow {
+    pub kind: String,
+    pub id: Uuid,
+    pub service_id: Option<Uuid>,
+    pub name: String,
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
+    pub project_ref: Option<String>,
+    pub environment_id: Option<Uuid>,
+    pub environment_name: Option<String>,
+    pub cpu_millis: Option<i64>,
+    pub memory_bytes: Option<i64>,
+    pub status: String,
+}
+
+pub struct ComputeFilter<'a> {
+    pub pattern: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub node_id: Option<Uuid>,
+    pub before: Option<Uuid>,
+    pub limit: i64,
+}
+
+pub async fn list_compute(db: impl PgExecutor<'_>, f: &ComputeFilter<'_>) -> Result<Vec<ComputeRow>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH items AS ( \
+             SELECT 'service' AS kind, r.id, s.id AS service_id, s.name, s.workspace_id, s.project_id, \
+                    r.environment_id, r.cpu_millis, r.memory_bytes, \
+                    CASE WHEN EXISTS (SELECT 1 FROM instances i WHERE i.service_id = s.id \
+                                         AND i.environment_id = r.environment_id AND i.state = 'running') \
+                         THEN 'running' ELSE 'idle' END AS status \
+               FROM service_runtimes r JOIN services s ON s.id = r.service_id \
+             UNION ALL \
+             SELECT 'database', d.id, NULL, d.ref, d.workspace_id, d.project_id, d.environment_id, \
+                    d.cpu_millis, d.memory_bytes, d.status \
+               FROM databases d WHERE d.status <> 'deleting' AND d.workspace_id IS NOT NULL) \
+         SELECT it.kind, it.id, it.service_id, it.name, it.workspace_id, w.name AS workspace_name, \
+                it.project_id, p.name AS project_name, p.ref AS project_ref, \
+                it.environment_id, e.name AS environment_name, it.cpu_millis, it.memory_bytes, it.status \
+           FROM items it JOIN workspaces w ON w.id = it.workspace_id \
+           LEFT JOIN projects p ON p.id = it.project_id LEFT JOIN environments e ON e.id = it.environment_id \
+          WHERE ($1::uuid IS NULL OR it.id < $1) \
+            AND ($2::text IS NULL OR it.name ILIKE $2 ESCAPE '\\' OR p.ref ILIKE $2 ESCAPE '\\' \
+                 OR w.name ILIKE $2 ESCAPE '\\') \
+            AND ($3::text IS NULL OR it.kind = $3) \
+            AND ($4::uuid IS NULL OR it.workspace_id = $4) \
+            AND ($5::uuid IS NULL OR it.project_id = $5) \
+            AND ($6::uuid IS NULL OR EXISTS (SELECT 1 FROM instances i WHERE i.node_id = $6 \
+                 AND ((it.kind = 'service' AND i.service_id = it.service_id AND i.environment_id = it.environment_id) \
+                      OR (it.kind = 'database' AND i.database_id = it.id)))) \
+          ORDER BY it.id DESC LIMIT $7",
+    )
+    .bind(f.before)
+    .bind(f.pattern)
+    .bind(f.kind)
+    .bind(f.workspace_id)
+    .bind(f.project_id)
+    .bind(f.node_id)
+    .bind(f.limit)
+    .fetch_all(db)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ComputeInstance {
+    pub id: Uuid,
+    pub state: String,
+    pub service_id: Option<Uuid>,
+    pub environment_id: Option<Uuid>,
+    pub database_id: Option<Uuid>,
+    pub node_id: Uuid,
+    pub hostname: String,
+    pub pool: String,
+}
+
+/// The instances (not builds, not stopped) of the listed services and databases.
+pub async fn compute_instances(
+    db: impl PgExecutor<'_>,
+    service_ids: &[Uuid],
+    database_ids: &[Uuid],
+) -> Result<Vec<ComputeInstance>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT i.id, i.state, i.service_id, i.environment_id, i.database_id, n.id AS node_id, n.hostname, n.pool \
+           FROM instances i JOIN nodes n ON n.id = i.node_id \
+          WHERE i.kind <> 'build' AND i.state <> 'stopped' \
+            AND (i.service_id = ANY($1) OR i.database_id = ANY($2)) \
+          ORDER BY i.id",
+    )
+    .bind(service_ids)
+    .bind(database_ids)
+    .fetch_all(db)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::contains_pattern;

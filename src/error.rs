@@ -40,6 +40,7 @@ pub enum ErrorCode {
     // Admin console (admin.md).
     AccountDisabled,
     AccountIsOperator,
+    ProjectSuspended,
     // Databases (database.md).
     VariableManaged,
     DatabaseExists,
@@ -125,6 +126,7 @@ impl ErrorCode {
             Self::LastOperator => "last_operator",
             Self::AccountDisabled => "account_disabled",
             Self::AccountIsOperator => "account_is_operator",
+            Self::ProjectSuspended => "project_suspended",
             Self::NodeNotDrained => "node_not_drained",
             Self::VariableManaged => "variable_managed",
             Self::DatabaseExists => "database_exists",

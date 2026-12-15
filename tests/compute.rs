@@ -4576,3 +4576,84 @@ async fn compute_sizes_follow_the_plan() {
     // Signed in only.
     app.get("/v1/compute/sizes", &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
 }
+
+/// Admin console (admin.md): operators see every service with its node, and suspend a project:
+/// its routes answer 503 and new deployments 409 until it is resumed.
+#[tokio::test]
+async fn operators_see_compute_and_suspend_projects() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Acme Shop").await;
+    let r#ref = c.project_ref(project).await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let host = format!("web-{ref}.{APPS_DOMAIN}");
+    let member = app.add_member(owner, c.owner.workspace_id, "dev@example.com", "admin").await;
+
+    // Not an operator: 404.
+    for path in
+        ["/v1/admin/compute".to_owned(), "/v1/admin/projects".to_owned(), format!("/v1/admin/projects/{project}")]
+    {
+        app.get(&path, &member.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    }
+    let suspend = format!("/v1/admin/projects/{project}/suspend");
+    app.post(&suspend, &member.auth, json!({ "confirm_name": r#ref, "reason": "x" }))
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+
+    // Compute: the service in prod, its size and the node it runs on.
+    let compute = app.get("/v1/admin/compute?kind=service&q=ACME", owner).await;
+    compute.assert(StatusCode::OK, "");
+    let rows = compute.body["data"].as_array().unwrap();
+    let web = rows.iter().find(|r| r["name"] == "web").expect("the web service");
+    assert_eq!((&web["project"]["ref"], &web["environment"]["id"]), (&json!(r#ref), &json!(prod)), "{web}");
+    assert_eq!(web["status"], "running", "{web}");
+    let node = &web["instances"][0]["node"];
+    assert_eq!(node["hostname"], "compute-1", "{web}");
+    let on_node = app.get(&format!("/v1/admin/compute?node_id={}", node["id"].as_str().unwrap()), owner).await;
+    assert!(on_node.body["data"].as_array().unwrap().iter().any(|r| r["name"] == "web"));
+    let on_other = app.get(&format!("/v1/admin/compute?node_id={}", Uuid::now_v7()), owner).await;
+    assert!(on_other.body["data"].as_array().unwrap().is_empty());
+    app.get("/v1/admin/compute?kind=vm", owner).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Projects: search by ref, detail with environments and compute.
+    let list = app.get(&format!("/v1/admin/projects?q={ref}"), owner).await;
+    assert_eq!(list.body["data"][0]["id"], json!(project));
+    assert_eq!(list.body["data"][0]["services"], 1);
+    let detail = app.get(&format!("/v1/admin/projects/{project}"), owner).await;
+    detail.assert(StatusCode::OK, "");
+    assert!(detail.body["environments_list"].as_array().unwrap().iter().any(|e| e["id"] == json!(prod)));
+    assert_eq!(detail.body["compute"][0]["name"], "web");
+
+    // Suspend: the ref typed exactly and a reason.
+    app.post(&suspend, owner, json!({ "confirm_name": "acme", "reason": "abuse" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    let done = app.post(&suspend, owner, json!({ "confirm_name": r#ref, "reason": "abuse" })).await;
+    done.assert(StatusCode::OK, "");
+    assert!(done.body["suspended_at"].is_string());
+    app.post(&suspend, owner, json!({ "confirm_name": r#ref, "reason": "abuse" }))
+        .await
+        .assert(StatusCode::CONFLICT, "conflict");
+    assert_eq!(c.router.snapshot().await.service_for(&host).unwrap()["status"], "suspended");
+    c.deploy(owner, prod, json!({ "web": image("web", 2) }), Some(WEB_ONLY))
+        .await
+        .assert(StatusCode::CONFLICT, "project_suspended");
+    let suspended = app.get("/v1/admin/projects?suspended=true", owner).await;
+    assert_eq!(suspended.body["data"].as_array().unwrap().len(), 1);
+
+    // Resume: routes serve again and deployments are accepted.
+    let resume = format!("/v1/admin/projects/{project}/resume");
+    app.post(&resume, owner, json!({ "reason": "paid" })).await.assert(StatusCode::OK, "");
+    assert_eq!(c.router.snapshot().await.service_for(&host).unwrap()["status"], "active");
+    c.deploy(owner, prod, json!({ "web": image("web", 2) }), Some(WEB_ONLY)).await.assert(StatusCode::CREATED, "");
+    let audit = app.get("/v1/admin/audit", owner).await;
+    let actions: Vec<&str> = audit.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .filter(|a| a.starts_with("admin.project."))
+        .collect();
+    assert_eq!(actions, ["admin.project.resumed", "admin.project.suspended"]);
+}

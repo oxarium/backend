@@ -213,6 +213,11 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/accounts/{account_id}/disable", post(admin_console::disable_account))
         .route("/v1/admin/accounts/{account_id}/enable", post(admin_console::enable_account))
         .route("/v1/admin/accounts/{account_id}/sign-out", post(admin_console::sign_out_account))
+        .route("/v1/admin/projects", get(admin_console::list_projects))
+        .route("/v1/admin/projects/{project_id}", get(admin_console::get_project))
+        .route("/v1/admin/projects/{project_id}/suspend", post(admin_console::suspend_project))
+        .route("/v1/admin/projects/{project_id}/resume", post(admin_console::resume_project))
+        .route("/v1/admin/compute", get(admin_console::list_compute))
         // databases
         .route("/v1/projects/{project_id}/databases", get(databases::list_for_project))
         .route(

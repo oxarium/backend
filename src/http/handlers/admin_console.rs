@@ -9,7 +9,9 @@ use http::StatusCode;
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, OperatorAuth};
 use crate::http::handlers::path_id;
-use crate::service::admin_console::{self, AccountListQuery, ConfirmReasonRequest, ReasonRequest};
+use crate::service::admin_console::{
+    self, AccountListQuery, ComputeListQuery, ConfirmReasonRequest, ProjectListQuery, ReasonRequest,
+};
 use crate::state::AppState;
 
 pub async fn list_accounts(
@@ -53,4 +55,46 @@ pub async fn sign_out_account(
 ) -> AppResult<impl IntoResponse> {
     admin_console::sign_out_account(&state, &op.caller, path_id(&account_id)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_projects(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Query(query): Query<ProjectListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::list_projects(&state, query).await?))
+}
+
+pub async fn get_project(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(project_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::get_project(&state, &op.caller, path_id(&project_id)?).await?))
+}
+
+pub async fn suspend_project(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(project_id): Path<String>,
+    ApiJson(req): ApiJson<ConfirmReasonRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::suspend_project(&state, &op.caller, path_id(&project_id)?, req).await?))
+}
+
+pub async fn resume_project(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(project_id): Path<String>,
+    ApiJson(req): ApiJson<ReasonRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::resume_project(&state, &op.caller, path_id(&project_id)?, req).await?))
+}
+
+pub async fn list_compute(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Query(query): Query<ComputeListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::list_compute(&state, query).await?))
 }
