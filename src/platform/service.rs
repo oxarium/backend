@@ -400,7 +400,15 @@ pub struct Invoice {
     pub number: String,
     pub month: String,
     pub status: String,
-    pub total_idr: i64,
+    /// The currency of `total` and the lines' `amount` (platform-billing.md "Prepaid plans").
+    pub currency: String,
+    pub total: i64,
+    /// The IDR copy of `total`; null on a USD invoice.
+    pub total_idr: Option<i64>,
+    /// The platform payment it records; null on a monthly invoice.
+    pub payment_id: Option<Uuid>,
+    pub seller: Option<Value>,
+    pub customer: Option<Value>,
     pub lines: Value,
     #[serde(with = "time::serde::rfc3339")]
     pub issued_at: OffsetDateTime,
@@ -412,19 +420,20 @@ pub struct Invoice {
 }
 
 const INVOICE_COLUMNS: &str =
-    "id, workspace_id, number, month, status, total_idr, lines, issued_at, paid_at, voided_at, void_reason";
+    "id, workspace_id, number, month, status, currency, total, total_idr, payment_id, seller, customer, lines, \
+     issued_at, paid_at, voided_at, void_reason";
 
 pub async fn invoices(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Vec<Invoice>> {
     workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlatformInvoicesRead)?;
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE workspace_id = $1 ORDER BY month DESC"
+        "SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE workspace_id = $1 ORDER BY issued_at DESC, id DESC"
     )))
     .bind(workspace_id)
     .fetch_all(&state.db)
     .await?)
 }
 
-async fn invoice_row(db: &PgPool, id: Uuid) -> AppResult<Invoice> {
+pub(crate) async fn invoice_row(db: &PgPool, id: Uuid) -> AppResult<Invoice> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE id = $1")))
         .bind(id)
         .fetch_optional(db)
@@ -684,15 +693,12 @@ pub async fn invoice_due(state: &AppState, now: OffsetDateTime) -> Result<usize,
                 continue;
             }
             issued += 1;
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM platform_invoices WHERE month = $1")
-                .bind(target.to_string())
-                .fetch_one(&mut *tx)
-                .await?;
-            let number = format!("OXA-{target}-{:06}", count + 1);
+            let number = super::invoices::number(&mut tx, &target.to_string()).await?;
             let id = Uuid::now_v7();
             let inserted = sqlx::query(
-                "INSERT INTO platform_invoices (id, workspace_id, workspace_name, number, month, total_idr, lines) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (workspace_id, month) DO NOTHING",
+                "INSERT INTO platform_invoices (id, workspace_id, workspace_name, number, month, total_idr, total, lines) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7) \
+                 ON CONFLICT (workspace_id, month) WHERE payment_id IS NULL DO NOTHING",
             )
             .bind(id)
             .bind(workspace_id)

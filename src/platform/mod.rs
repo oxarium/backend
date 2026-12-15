@@ -7,6 +7,7 @@
 //! is on `self_host`, and no invoices are made.
 
 pub mod free;
+pub mod invoices;
 pub mod limits;
 pub mod mail_quota;
 pub mod meter;
@@ -33,6 +34,9 @@ pub struct PlatformConfig {
     pub billing_project_usd: Option<String>,
     /// Free-tier safety (prd.md "Cloud plans"), with platform billing on.
     pub free: free::FreeTier,
+    /// The seller on platform invoices (platform-billing.md "Prepaid plans"):
+    /// `PLATFORM_LEGAL_NAME` (default `Oxarium`), `PLATFORM_LEGAL_ADDRESS`, `PLATFORM_TAX_ID`.
+    pub seller: invoices::Party,
 }
 
 pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> PlatformConfig {
@@ -58,7 +62,13 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
     };
     let billing_project = project("PLATFORM_BILLING_PROJECT", errors);
     let billing_project_usd = project("PLATFORM_BILLING_PROJECT_USD", errors);
-    PlatformConfig { enabled, billing_project, billing_project_usd, free: free::parse(get, errors) }
+    let text = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let seller = invoices::Party {
+        name: text("PLATFORM_LEGAL_NAME").unwrap_or_else(|| "Oxarium".to_owned()),
+        address: text("PLATFORM_LEGAL_ADDRESS"),
+        tax_id: text("PLATFORM_TAX_ID"),
+    };
+    PlatformConfig { enabled, billing_project, billing_project_usd, free: free::parse(get, errors), seller }
 }
 
 impl PlatformConfig {

@@ -763,6 +763,8 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     };
     let mut resumed = false;
     let mut resized = Vec::new();
+    // What it bought, for its invoice (platform-billing.md "Prepaid plans").
+    let mut line = None;
     // The same item in the workspace's present currency (an operator may have changed it).
     let due = due.filter(|d| d.due_key == link.due_key && d.currency == link.currency);
     if let (Some(row), Some(due)) = (&workspace, due.as_ref().filter(|d| d.purpose == "add_on")) {
@@ -787,6 +789,14 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             applied.push(json!({ "service_runtime_id": size.runtime_id, "size": pending }));
         }
         settle(&mut tx, link.payment_id, "applied").await?;
+        line = Some(super::invoices::Line {
+            kind: "add_on",
+            plan: None,
+            description: match row.period_end {
+                Some(end) => format!("Bigger compute sizes until {}", invoice_day(end)),
+                None => "Bigger compute sizes".to_owned(),
+            },
+        });
         repo::audit::insert(
             &mut *tx,
             &audit
@@ -825,6 +835,20 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             super::service::start_plan_at(&mut tx, link.workspace_id, plan, now).await?;
         }
         settle(&mut tx, link.payment_id, "applied").await?;
+        let name = plan_name(plan);
+        line = Some(if due.purpose == "upgrade" {
+            super::invoices::Line {
+                kind: "upgrade",
+                plan: Some(plan.to_owned()),
+                description: format!("Upgrade to {name}, {} – {}", invoice_day(now), invoice_day(period_end)),
+            }
+        } else {
+            super::invoices::Line {
+                kind: "plan",
+                plan: Some(plan.to_owned()),
+                description: format!("{name} plan, {} – {}", invoice_day(start), invoice_day(period_end)),
+            }
+        });
         repo::audit::insert(
             &mut *tx,
             &audit
@@ -865,6 +889,17 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
                 .await?;
         }
         settle(&mut tx, link.payment_id, "credited").await?;
+        if workspace.is_some() {
+            line = Some(super::invoices::Line {
+                kind: "credit",
+                plan: None,
+                description: match (link.purpose.as_str(), same_currency) {
+                    (_, false) => format!("Payment in {}, settled by the operators", link.currency),
+                    ("credit", true) => "Prepaid credit".to_owned(),
+                    (_, true) => "Prepaid credit (paid for something no longer due)".to_owned(),
+                },
+            });
+        }
         let meta = json!({
             "reason": match (&workspace, same_currency) {
                 (None, _) => "workspace_gone",
@@ -884,7 +919,25 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         tracing::warn!(workspace_id = %link.workspace_id, payment_id = %link.payment_id, %meta,
             "platform payment paid for nothing due: credited, operators should check");
     }
+    let invoice = match line {
+        Some(line) => {
+            super::invoices::issue(
+                &mut tx,
+                state,
+                link.payment_id,
+                link.workspace_id,
+                link.amount_idr,
+                &link.currency,
+                line,
+            )
+            .await?
+        }
+        None => None,
+    };
     tx.commit().await?;
+    if let Some(invoice) = invoice {
+        super::invoices::mail(state, invoice).await;
+    }
     // A created workspace's plan starts now (compute.md "Plan limits").
     super::limits::plan_changed(state, link.workspace_id).await;
     if resumed {
@@ -1027,7 +1080,7 @@ pub async fn advance_periods(state: &AppState, now: OffsetDateTime) -> AppResult
     Ok(taken)
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -1048,6 +1101,18 @@ pub fn money(amount: i64, currency: &str) -> String {
         "USD" => format!("US$ {}.{:02}", group(amount / 100, ','), amount % 100),
         _ => format!("Rp {}", group(amount, '.')),
     }
+}
+
+/// "15 Dec 2026" (WIB), as invoices name a period.
+pub(crate) fn invoice_day(at: OffsetDateTime) -> String {
+    let local = at.to_offset(WIB);
+    format!("{} {} {}", local.day(), &local.month().to_string()[..3], local.year())
+}
+
+/// "Pro" for `pro`.
+fn plan_name(plan: &str) -> String {
+    let mut chars = plan.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 fn day(at: OffsetDateTime) -> String {
@@ -1072,6 +1137,15 @@ async fn mail_owners(state: &AppState, workspace_id: Uuid, row: &Billing, step: 
 /// Mails the workspace's owners (plain text and the same paragraphs as HTML). Never fails:
 /// without mail configured, or with a send refused, it logs and goes on.
 pub async fn mail_to_owners(state: &AppState, workspace_id: Uuid, subject: &str, paragraphs: &[String]) {
+    let html = format!(
+        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
+        paragraphs.iter().map(|p| format!("<p>{}</p>", escape(p))).collect::<String>()
+    );
+    mail_html_to_owners(state, workspace_id, subject, &paragraphs.join("\n\n"), &html).await;
+}
+
+/// Mails the workspace's owners a text and an HTML body. Never fails, like [`mail_to_owners`].
+pub async fn mail_html_to_owners(state: &AppState, workspace_id: Uuid, subject: &str, text: &str, html: &str) {
     let auth = &state.config.auth;
     let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
     let owners: Vec<String> = match sqlx::query_scalar(
@@ -1094,11 +1168,8 @@ pub async fn mail_to_owners(state: &AppState, workspace_id: Uuid, subject: &str,
             from: from.clone(),
             to,
             subject: subject.to_owned(),
-            text: paragraphs.join("\n\n"),
-            html: format!(
-                "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
-                paragraphs.iter().map(|p| format!("<p>{}</p>", escape(p))).collect::<String>()
-            ),
+            text: text.to_owned(),
+            html: html.to_owned(),
         };
         if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
             tracing::warn!(%workspace_id, subject, "billing mail not queued");
