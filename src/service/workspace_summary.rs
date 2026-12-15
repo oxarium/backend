@@ -55,6 +55,9 @@ pub struct ProjectLine {
 pub struct Summary {
     #[serde(flatten)]
     pub counts: WorkspaceSummary,
+    /// The workspace's status, as `Workspace.status`: the overview shows `pending_payment`,
+    /// `grace`, `suspended` and `pending_deletion` (rehearsal N1).
+    pub status: String,
     pub range: &'static str,
     pub firing_alerts: i64,
     pub users: Option<Users>,
@@ -75,6 +78,7 @@ pub async fn get(state: &AppState, caller: &Caller, workspace_id: Uuid, query: S
     };
     let mut conn = state.db.acquire().await?;
     let counts = repo::workspaces::summary(&mut *conn, workspace_id).await?;
+    let workspace = repo::workspaces::get(&mut *conn, workspace_id).await?.ok_or_else(AppError::not_found)?;
     let firing_alerts = repo::numbers::firing_alerts(&mut *conn, workspace_id).await?;
     let auth = state.config.auth_enabled();
     let billing = state.config.billing_enabled();
@@ -115,5 +119,5 @@ pub async fn get(state: &AppState, caller: &Caller, workspace_id: Uuid, query: S
             firing_alerts: l.firing_alerts,
         })
         .collect();
-    Ok(Summary { counts, range, firing_alerts, users, revenue, traffic, as_of, by_project })
+    Ok(Summary { counts, status: workspace.status, range, firing_alerts, users, revenue, traffic, as_of, by_project })
 }

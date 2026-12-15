@@ -1597,6 +1597,9 @@ async fn a_renewal_is_reminded_then_graced_then_suspended() {
     // Three days later: suspended, nothing new starts.
     assert_eq!(prepaid::advance_periods(&app.state, end + prepaid::GRACE + Duration::hours(1)).await.unwrap(), 1);
     assert_eq!(app.get(&plan_path, &owner.auth).await.body["status"], "suspended");
+    // The overview reads it from the summary (rehearsal N1).
+    let summary = app.get(&format!("/v1/workspaces/{ws}/summary"), &owner.auth).await;
+    assert_eq!(summary.body["status"], "suspended", "{}", summary.text);
     // Operators hear of it through the notice outbox, once.
     let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM operator_notices WHERE kind = 'workspace_suspended'")
         .fetch_one(&app.owner_db)
