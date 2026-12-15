@@ -164,6 +164,8 @@ pub enum Action {
     LedgerAdjust,
     /// Analytics numbers and settings, metrics (insights.md "Permissions").
     AnalyticsRead,
+    /// The read-only analytics SQL console (insights.md "Read-only SQL console").
+    AnalyticsSql,
     /// Metrics series of a service (OB-01).
     MetricsRead,
     /// A workspace's alerts and rule switches (OB-02).
@@ -298,6 +300,7 @@ fn rule(action: Action) -> Rule {
         LedgerAdmin => r(Admin, Denied, Workspace),
         LedgerAdjust => r(Admin, TokenRule::Scope(Scope::BillingWrite), Workspace),
         AnalyticsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
+        AnalyticsSql => r(Developer, TokenRule::Scope(Scope::MetricsRead), Project),
         MetricsRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Project),
         AlertRead => r(Viewer, TokenRule::Scope(Scope::MetricsRead), Workspace),
         AlertAdmin => r(Admin, Denied, Workspace),

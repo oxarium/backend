@@ -280,6 +280,21 @@ async fn v2_answers_check_access_and_ask_the_shard() {
     let r =
         app.post(&format!("/v1/environments/{}/analytics/v2/query", Uuid::now_v7()), &owner.auth, query.clone()).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // The SQL console: developers and up; audited by hash, never the text.
+    let statement = json!({ "sql": "SELECT count(*) FROM events -- secret-marker" });
+    let r = app.post(&format!("{base}/sql"), &viewer.auth, statement.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    let r = app.post(&format!("{base}/sql"), &owner.auth, statement.clone()).await;
+    assert_eq!((r.status, r.body["kind"].as_str()), (StatusCode::OK, Some("sql")), "{}", r.text);
+    assert_eq!(r.body["got"]["environment_id"], json!(environment));
+    assert!(r.body["got"].get("time_zone").is_none());
+    let audit: Vec<Value> = sqlx::query_scalar("SELECT metadata FROM audit_events WHERE action = 'analytics.sql_run'")
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "one run audited (the viewer was refused first)");
+    assert_eq!(audit[0]["sql_sha256"].as_str().map(str::len), Some(64));
+    assert!(!audit[0].to_string().contains("secret-marker"), "{}", audit[0]);
     let meta = app.get("/v1/meta", &owner.auth).await;
     assert!(meta.text.contains("analytics_v2"), "{}", meta.text);
     let _ = std::fs::remove_dir_all(&dir);

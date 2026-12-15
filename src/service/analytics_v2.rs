@@ -6,14 +6,15 @@
 use std::time::Duration;
 
 use hyper::body::Bytes;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::analytics::forward;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::Action;
 use crate::principal::Caller;
-use crate::repo;
+use crate::repo::{self, audit::Resource};
+use crate::service::AuditCtx;
 use crate::service::analytics::ensure_enabled;
 use crate::service::projects::project_access;
 use crate::state::AppState;
@@ -22,7 +23,7 @@ use crate::state::AppState;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The answers asked with `POST`.
-pub const POST_KINDS: [&str; 5] = ["query", "overview", "funnel", "retention", "paths"];
+pub const POST_KINDS: [&str; 6] = ["query", "overview", "funnel", "retention", "paths", "sql"];
 
 /// `kind`: one of [`POST_KINDS`], or `realtime`.
 pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: &str, body: Value) -> AppResult<Bytes> {
@@ -32,14 +33,22 @@ pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: 
     };
     let environment = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
     let (project, access) = project_access(state, caller, environment.project_id).await?;
-    access.require_in_project(Action::AnalyticsRead, project.id)?;
+    let sql = kind == "sql";
+    access.require_in_project(if sql { Action::AnalyticsSql } else { Action::AnalyticsRead }, project.id)?;
     let Value::Object(mut body) = body else {
         return Err(AppError::bad_request("The body must be a JSON object."));
     };
     if body.contains_key("environment_id") {
         return Err(AppError::field("environment_id", "unknown_field"));
     }
-    if kind != "realtime" && !body.contains_key("time_zone") {
+    // The statement's hash for the audit log (never its text).
+    let statement_hash = if sql {
+        let text = body.get("sql").and_then(Value::as_str).unwrap_or_default();
+        Some(data_encoding::HEXLOWER.encode(&crate::crypto::sha256(text.as_bytes())))
+    } else {
+        None
+    };
+    if !sql && kind != "realtime" && !body.contains_key("time_zone") {
         let settings = repo::analytics::settings(&state.db, project.id).await?;
         body.insert("time_zone".into(), Value::String(settings.time_zone));
     }
@@ -53,6 +62,19 @@ pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: 
             return Err(AppError::analytics_unavailable(5));
         }
     };
+    if let Some(hash) = statement_hash {
+        let duration_ms = serde_json::from_slice::<Value>(&answer.body).ok().and_then(|a| a["duration_ms"].as_u64());
+        let audit = AuditCtx::from_caller(caller);
+        repo::audit::insert(
+            &state.db,
+            &audit
+                .event(Some(project.workspace_id), "analytics.sql_run")
+                .resource(Resource::new("environment", environment.id, &environment.name))
+                .project(project.id)
+                .meta(json!({ "sql_sha256": hash, "status": answer.status.as_u16(), "duration_ms": duration_ms })),
+        )
+        .await?;
+    }
     match answer.status.as_u16() {
         200 => Ok(answer.body),
         422 => {
