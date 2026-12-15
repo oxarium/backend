@@ -33,7 +33,7 @@ pub struct Step {
     pub filters: Vec<Filter>,
 }
 
-struct CheckedStep {
+pub(crate) struct CheckedStep {
     event: Option<String>,
     page: Option<String>,
     filters: Filters,
@@ -47,7 +47,7 @@ fn name_ok(name: &str) -> bool {
 }
 
 impl Step {
-    fn check(self) -> Result<CheckedStep, Failed> {
+    pub(crate) fn check(self) -> Result<CheckedStep, Failed> {
         match (&self.event, &self.page) {
             (Some(e), None) if name_ok(e) => {}
             (None, Some(p)) if p.starts_with('/') && p.len() <= 200 && !p.chars().any(char::is_control) => {}
@@ -59,7 +59,7 @@ impl Step {
 
 impl CheckedStep {
     /// The condition an event meets to be this step.
-    fn emit(&self, sql: &mut Sql) {
+    pub(crate) fn emit(&self, sql: &mut Sql) {
         sql.s("(");
         match (&self.event, &self.page) {
             (Some(e), _) => {
@@ -103,7 +103,7 @@ impl By {
 }
 
 /// Reads in one snapshot (see `query::run`): `f` gets the newest committed flush.
-fn snapshot<T>(
+pub(crate) fn snapshot<T>(
     conn: &mut Connection,
     f: impl FnOnce(&Connection, Option<&str>) -> Result<T, Failed>,
 ) -> Result<T, Failed> {
@@ -121,7 +121,7 @@ fn db_err(e: duckdb::Error) -> Failed {
 }
 
 /// Rows of a statement as JSON values (text, numbers, nulls).
-fn rows(conn: &Connection, sql: &Sql, columns: usize) -> Result<Vec<Vec<Value>>, Failed> {
+pub(crate) fn rows(conn: &Connection, sql: &Sql, columns: usize) -> Result<Vec<Vec<Value>>, Failed> {
     let mut stmt = conn.prepare(&sql.text).map_err(db_err)?;
     let mut rows = stmt.query(duckdb::params_from_iter(sql.params.iter())).map_err(db_err)?;
     let mut out = Vec::new();

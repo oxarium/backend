@@ -2,6 +2,7 @@
 //! analytics v2"). Embedded DuckDB stages forwarded events and writes them to
 //! Parquet per environment and day; the backend is its only client.
 
+mod attribution;
 mod config;
 mod event;
 mod extensions;

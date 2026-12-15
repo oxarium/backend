@@ -121,6 +121,7 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/query/retention", post(query_retention))
         .route("/internal/v1/query/paths", post(query_paths))
         .route("/internal/v1/query/sql", post(query_sql))
+        .route("/internal/v1/query/attribution", post(query_attribution))
         .route("/internal/v1/upload", post(upload))
         .route("/internal/v1/environments/{environment_id}/seal", post(seal))
         .route("/internal/v1/environments/{environment_id}/unseal", post(unseal))
@@ -371,6 +372,19 @@ async fn query_general(State(app): State<App>, body: Bytes) -> Response {
         return r;
     }
     answer(app.readers.run(env, move |conn, data| query::run(conn, data, &plan)).await)
+}
+
+/// Attribution (contract/insights.md "Attribution").
+async fn query_attribution(State(app): State<App>, body: Bytes) -> Response {
+    let q: crate::attribution::Attribution = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
+    answer(app.readers.run(env, move |conn, data| crate::attribution::attribution(conn, data, q, now())).await)
 }
 
 async fn query_overview(State(app): State<App>, body: Bytes) -> Response {
