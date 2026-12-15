@@ -17,8 +17,9 @@ use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
-/// People may choose these; `enterprise` is set by operators.
-const SELF_SERVE: &[&str] = &["free", "pro", "team"];
+/// People may choose these (the cloud picker); `enterprise` is set by operators and `team` is
+/// hidden: kept for workspaces already on it, never offered (platform-billing.md "Plans").
+pub const SELF_SERVE: &[&str] = &["free", "pro"];
 const RANK: &[&str] = &["free", "pro", "team", "enterprise"];
 
 fn rank(plan: &str) -> usize {
@@ -90,10 +91,26 @@ pub struct WorkspacePlan {
     pub pending: Option<Pending>,
     /// The plans an owner may choose, with prices (none when platform billing is off).
     pub choices: Vec<PlanRow>,
+    /// `active`, `pending_payment`, `grace` or `suspended`.
+    pub status: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub period_start: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub period_end: Option<OffsetDateTime>,
+    pub credit_idr: i64,
+    /// What must be paid now, with its open checkout.
+    pub due: Option<super::prepaid::Due>,
 }
 
 async fn plan_view(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) -> AppResult<WorkspacePlan> {
     let enabled = state.config.platform.enabled;
+    let (status, period_start, period_end, credit_idr): (String, Option<OffsetDateTime>, Option<OffsetDateTime>, i64) =
+        sqlx::query_as("SELECT status, period_start, period_end, credit_idr FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    let due = if enabled { super::prepaid::due(state, workspace_id).await? } else { None };
     let periods = usage::periods(&state.db, workspace_id).await?;
     let current_name = usage::plan_at(&periods, now);
     let current = periods.iter().find(|p| p.starts_at <= now && p.ends_at.is_none_or(|end| end > now));
@@ -121,11 +138,53 @@ async fn plan_view(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) ->
         since,
         pending,
         choices,
+        status,
+        period_start,
+        period_end,
+        credit_idr,
+        due,
     })
+}
+
+/// The plans a new workspace may start on (`GET /v1/plans`).
+#[derive(Debug, Serialize)]
+pub struct PlanChoices {
+    pub enabled: bool,
+    pub data: Vec<PlanRow>,
+}
+
+pub async fn plan_choices(state: &AppState) -> AppResult<PlanChoices> {
+    let enabled = state.config.platform.enabled;
+    let data = if enabled {
+        usage::plans(&state.db).await?.into_iter().filter(|p| SELF_SERVE.contains(&p.plan.as_str())).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(PlanChoices { enabled, data })
+}
+
+/// The checkout of what is due now (`POST /v1/workspaces/{id}/plan/checkout`, owner).
+pub async fn plan_checkout(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+) -> AppResult<super::prepaid::PlatformCheckout> {
+    workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlanChange)?;
+    if !state.config.platform.enabled {
+        return Err(AppError::not_supported("platform billing"));
+    }
+    let crate::principal::Principal::Account(account) = &caller.principal else {
+        return Err(AppError::forbidden());
+    };
+    super::prepaid::checkout_due(state, workspace_id, &account.email).await
 }
 
 pub async fn workspace_plan(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<WorkspacePlan> {
     workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlanRead)?;
+    if state.config.platform.enabled {
+        // A payment made a moment ago shows at once (before `now`, so a plan it starts is current).
+        super::prepaid::refresh(state, workspace_id).await?;
+    }
     plan_view(state, workspace_id, OffsetDateTime::now_utc()).await
 }
 
@@ -136,7 +195,7 @@ pub struct PlanRequest {
 }
 
 /// Ends what runs after `at` and starts `plan` there (no end).
-async fn start_plan_at(
+pub(super) async fn start_plan_at(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
     plan: &str,
@@ -205,6 +264,7 @@ pub async fn change_plan(
     if !state.config.platform.enabled {
         return Err(AppError::not_supported("platform billing"));
     }
+    super::prepaid::require_active(&state.db, workspace_id).await?;
     let wanted =
         req.plan.as_deref().filter(|p| SELF_SERVE.contains(p)).ok_or_else(|| AppError::field("plan", "invalid"))?;
     let now = OffsetDateTime::now_utc();
@@ -476,8 +536,14 @@ pub async fn invoice_due(state: &AppState, now: OffsetDateTime) -> Result<usize,
         if done >= target {
             return Ok(0);
         }
-        let workspaces: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id, name FROM workspaces ORDER BY created_at").fetch_all(&mut *tx).await?;
+        // Prepaid workspaces pay their plan before each period ("Prepaid plans"): no invoice
+        // in arrears for them, and none for a workspace still waiting for its first payment.
+        let workspaces: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM workspaces WHERE status <> 'pending_payment' AND period_start IS NULL \
+             ORDER BY created_at",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let audit = AuditCtx::system();
         for (workspace_id, name) in workspaces {
             let month = usage::month(&state.db, workspace_id, target, true, now).await?;

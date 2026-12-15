@@ -7,6 +7,7 @@
 //! is on `self_host`, and no invoices are made.
 
 pub mod meter;
+pub mod prepaid;
 pub mod service;
 pub mod usage;
 
@@ -18,6 +19,10 @@ use crate::state::AppState;
 #[derive(Clone, Debug, Default)]
 pub struct PlatformConfig {
     pub enabled: bool,
+    /// `PLATFORM_BILLING_PROJECT`: the operator's project whose billing collects platform
+    /// payments (platform-billing.md "Prepaid plans"), as its id or `<workspace>/<project>`
+    /// slugs. Without it paid plans cannot be bought.
+    pub billing_project: Option<String>,
 }
 
 pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> PlatformConfig {
@@ -29,7 +34,18 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
             false
         }
     };
-    PlatformConfig { enabled }
+    let billing_project = get("PLATFORM_BILLING_PROJECT").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if let Some(raw) = &billing_project {
+        let slugs = raw.split_once('/').is_some_and(|(w, p)| {
+            let ok =
+                |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            ok(w) && ok(p)
+        });
+        if uuid::Uuid::parse_str(raw).is_err() && !slugs {
+            errors.push("PLATFORM_BILLING_PROJECT must be a project id or <workspace-slug>/<project-slug>".into());
+        }
+    }
+    PlatformConfig { enabled, billing_project }
 }
 
 /// Days and months of platform billing are in WIB (UTC+7, no daylight saving).
@@ -106,8 +122,9 @@ impl std::fmt::Display for BillingMonth {
     }
 }
 
-/// Every minute from the maintenance loop: the hourly sample, the 400-day purge and, on the
-/// 1st, the month's invoices. Errors are logged; the next minute tries again.
+/// Every minute from the maintenance loop: the hourly sample, the 400-day purge, on the 1st
+/// the month's invoices, and prepaid payments (applied when paid; unpaid pending workspaces
+/// deleted after 72 h). Errors are logged; the next minute tries again.
 pub async fn maintenance(state: &AppState) {
     match meter::sample(&state.db, OffsetDateTime::now_utc()).await {
         Ok(Some(hours)) => tracing::debug!(hours, "platform usage sampled"),
@@ -118,6 +135,11 @@ pub async fn maintenance(state: &AppState) {
         && let Err(err) = service::invoice_due(state, OffsetDateTime::now_utc()).await
     {
         tracing::warn!(error = %err, "platform invoices failed");
+    }
+    if state.config.platform.enabled
+        && let Err(err) = prepaid::tick(state).await
+    {
+        tracing::warn!(error = %err, "prepaid plan payments failed");
     }
 }
 

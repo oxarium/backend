@@ -52,6 +52,8 @@ pub enum ErrorCode {
     RestoreTargetOutOfRange,
     RestoreArchMismatch,
     ApprovalInvalid,
+    /// A workspace waiting for (or overdue on) its prepaid plan (platform-billing.md).
+    PaymentRequired,
     // Compute (compute.md).
     ComputeNotReady,
     BuildsUnavailable,
@@ -140,6 +142,7 @@ impl ErrorCode {
             Self::RestoreTargetOutOfRange => "restore_target_out_of_range",
             Self::RestoreArchMismatch => "restore_arch_mismatch",
             Self::ApprovalInvalid => "approval_invalid",
+            Self::PaymentRequired => "payment_required",
             Self::ComputeNotReady => "compute_not_ready",
             Self::BuildsUnavailable => "builds_unavailable",
             Self::DeploymentInProgress => "deployment_in_progress",

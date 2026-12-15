@@ -13,11 +13,21 @@ pub struct WorkspaceRow {
     pub name: String,
     pub slug: String,
     pub created_at: OffsetDateTime,
+    /// `active`, `pending_payment`, `grace` or `suspended` (platform-billing.md "Prepaid plans").
+    pub status: String,
 }
 
 impl WorkspaceRow {
     pub fn with_role(self, role: Role) -> Workspace {
-        Workspace { id: self.id, name: self.name, slug: self.slug, role, created_at: self.created_at }
+        Workspace {
+            id: self.id,
+            name: self.name,
+            slug: self.slug,
+            role,
+            created_at: self.created_at,
+            status: self.status,
+            checkout: None,
+        }
     }
 }
 
@@ -27,6 +37,7 @@ struct WorkspaceWithRole {
     name: String,
     slug: String,
     created_at: OffsetDateTime,
+    status: String,
     #[sqlx(try_from = "String")]
     role: Role,
 }
@@ -38,7 +49,7 @@ pub async fn insert(conn: &mut PgConnection, name: &str, base_slug: &str) -> App
         let slug = if attempt == 0 { base.to_owned() } else { format!("{base}-{}", random_suffix()?) };
         let row: Option<WorkspaceRow> = sqlx::query_as(
             "INSERT INTO workspaces (id, name, slug) VALUES ($1, $2, $3) \
-             ON CONFLICT (slug) DO NOTHING RETURNING id, name, slug, created_at",
+             ON CONFLICT (slug) DO NOTHING RETURNING id, name, slug, created_at, status",
         )
         .bind(Uuid::now_v7())
         .bind(name)
@@ -61,7 +72,7 @@ fn random_suffix() -> AppResult<String> {
 
 pub async fn list_for_account(db: impl PgExecutor<'_>, account_id: Uuid) -> Result<Vec<Workspace>, sqlx::Error> {
     let rows: Vec<WorkspaceWithRole> = sqlx::query_as(
-        "SELECT w.id, w.name, w.slug, w.created_at, m.role \
+        "SELECT w.id, w.name, w.slug, w.created_at, w.status, m.role \
          FROM memberships m JOIN workspaces w ON w.id = m.workspace_id \
          WHERE m.account_id = $1 ORDER BY w.created_at, w.id",
     )
@@ -70,17 +81,28 @@ pub async fn list_for_account(db: impl PgExecutor<'_>, account_id: Uuid) -> Resu
     .await?;
     Ok(rows
         .into_iter()
-        .map(|r| Workspace { id: r.id, name: r.name, slug: r.slug, role: r.role, created_at: r.created_at })
+        .map(|r| Workspace {
+            id: r.id,
+            name: r.name,
+            slug: r.slug,
+            role: r.role,
+            created_at: r.created_at,
+            status: r.status,
+            checkout: None,
+        })
         .collect())
 }
 
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<WorkspaceRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, slug, created_at FROM workspaces WHERE id = $1").bind(id).fetch_optional(db).await
+    sqlx::query_as("SELECT id, name, slug, created_at, status FROM workspaces WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
 }
 
 /// Row-locks the workspace: serialises membership changes (last-owner rule).
 pub async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<WorkspaceRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, slug, created_at FROM workspaces WHERE id = $1 FOR UPDATE")
+    sqlx::query_as("SELECT id, name, slug, created_at, status FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(conn)
         .await
@@ -88,7 +110,7 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<WorkspaceR
 
 pub async fn rename(db: impl PgExecutor<'_>, id: Uuid, name: &str) -> Result<Option<WorkspaceRow>, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, name, slug, created_at",
+        "UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, name, slug, created_at, status",
     )
     .bind(id)
     .bind(name)
