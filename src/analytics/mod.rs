@@ -23,6 +23,7 @@
 
 pub mod count;
 pub mod event;
+pub mod forward;
 pub mod numbers;
 pub mod salt;
 pub mod track;
@@ -70,6 +71,8 @@ const IDLE_WAKE: Duration = Duration::from_secs(1);
 const PURGE_EVERY: u64 = 10;
 /// Shutdown waits this long for the queue to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Of which the v2 forwarder gets this long once the queue is counted.
+const FORWARD_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The caps of insights.md "Storage".
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +126,9 @@ pub struct Analytics {
     pub caps: Caps,
     pub stats: Stats,
     pub salt: salt::Salts,
+    /// Analytics v2: the forwarder to `oxa-analytics`, set when the writer
+    /// starts with `ANALYTICS_V2=on`.
+    pub forward: std::sync::OnceLock<Arc<forward::Forward>>,
 }
 
 impl Default for Analytics {
@@ -149,6 +155,7 @@ impl Analytics {
             caps,
             stats: Stats::default(),
             salt: salt::Salts::default(),
+            forward: std::sync::OnceLock::new(),
         }
     }
 
@@ -167,7 +174,8 @@ impl Analytics {
     /// larger than the queue is not refused forever.
     pub fn has_room(&self, events: usize) -> bool {
         let queued = self.queued();
-        let room = queued == 0 || queued + events <= self.capacity;
+        let room = (queued == 0 || queued + events <= self.capacity)
+            && self.forward.get().is_none_or(|forward| forward.has_room());
         if !room {
             self.stats.refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -303,6 +311,10 @@ async fn write(state: &AppState, batch: &[Chunk]) {
 
 async fn run(state: AppState) {
     let analytics = &state.analytics;
+    let forwarder = state.config.analytics_v2.clone().map(|config| {
+        let forward = analytics.forward.get_or_init(|| Arc::new(forward::Forward::new(config))).clone();
+        (forward.clone(), forward::spawn(forward))
+    });
     loop {
         analytics.busy.store(true, Ordering::Release);
         loop {
@@ -311,12 +323,18 @@ async fn run(state: AppState) {
                 break;
             }
             write(&state, &batch).await;
+            if let Some(forward) = analytics.forward.get() {
+                forward.enqueue(&batch);
+            }
             let events: usize = batch.iter().map(Chunk::len).sum();
             analytics.queued.fetch_sub(events, Ordering::Relaxed);
         }
         analytics.busy.store(false, Ordering::Release);
         analytics.idle.notify_waiters();
         if analytics.closed.load(Ordering::Acquire) && analytics.queued() == 0 {
+            if let Some((forward, task)) = forwarder {
+                forward::shutdown(&forward, task, FORWARD_DRAIN_TIMEOUT).await;
+            }
             return;
         }
         let _ = tokio::time::timeout(IDLE_WAKE, analytics.kick.notified()).await;

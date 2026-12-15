@@ -345,6 +345,8 @@ pub struct Config {
     /// `OXARIUM_EDITION` and the console's OAuth clients (auth.md "Console
     /// accounts in the cloud edition").
     pub console: ConsoleSignIn,
+    /// `ANALYTICS_V2` and its shard (insights.md "Web analytics v2"); `None`: off.
+    pub analytics_v2: Option<crate::analytics::forward::ForwardConfig>,
 }
 
 impl fmt::Debug for Config {
@@ -383,6 +385,7 @@ impl fmt::Debug for Config {
             .field("instance_mail", &self.instance_mail)
             .field("status", &self.status)
             .field("console", &self.console)
+            .field("analytics_v2", &self.analytics_v2)
             .finish()
     }
 }
@@ -608,6 +611,7 @@ impl Config {
         let instance_mail = crate::platform::mail_quota::parse(&get, &mut errors);
         let status = crate::status::parse(&get, &mut errors);
         let console = parse_console(&get, &mut errors);
+        let analytics_v2 = crate::analytics::forward::parse(&get, &mut errors);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
             errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
         }
@@ -652,6 +656,7 @@ impl Config {
             instance_mail,
             status,
             console,
+            analytics_v2,
         })
     }
 
