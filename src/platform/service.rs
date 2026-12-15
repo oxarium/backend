@@ -252,14 +252,16 @@ async fn lock_workspace(tx: &mut Transaction<'_, Postgres>, workspace_id: Uuid) 
         .ok_or_else(AppError::not_found)
 }
 
-/// The owner changes the plan: an upgrade at once, a downgrade at the start of next month;
-/// choosing the current plan withdraws a pending change.
+/// The owner changes the plan (platform-billing.md "Prepaid plans"): an upgrade is paid first
+/// (`true`: 202, the plan switches when `due.checkout` is paid); a downgrade applies at the
+/// period's end (the start of next month without a paid period); choosing the current plan
+/// withdraws a pending change of either kind.
 pub async fn change_plan(
     state: &AppState,
     caller: &Caller,
     workspace_id: Uuid,
     req: PlanRequest,
-) -> AppResult<WorkspacePlan> {
+) -> AppResult<(WorkspacePlan, bool)> {
     workspace_access(&state.db, &caller.principal, workspace_id).await?.require(Action::PlanChange)?;
     if !state.config.platform.enabled {
         return Err(AppError::not_supported("platform billing"));
@@ -280,19 +282,50 @@ pub async fn change_plan(
         ));
     }
     let audit = AuditCtx::from_caller(caller);
+    let (pending_upgrade, period_end): (Option<String>, Option<OffsetDateTime>) =
+        sqlx::query_as("SELECT pending_plan, period_end FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut upgrade = false;
     let event = if wanted == current {
-        if !withdraw_pending(&mut tx, workspace_id, now).await? {
+        let dropped_upgrade = pending_upgrade.is_some();
+        if dropped_upgrade {
+            sqlx::query("UPDATE workspaces SET pending_plan = NULL WHERE id = $1")
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !withdraw_pending(&mut tx, workspace_id, now).await? && !dropped_upgrade {
             tx.commit().await?;
-            return plan_view(state, workspace_id, now).await;
+            return Ok((plan_view(state, workspace_id, now).await?, false));
         }
         audit
             .event(Some(workspace_id), "workspace.plan_change_scheduled")
             .meta(json!({ "plan": current, "withdrawn": true }))
     } else if rank(wanted) > rank(&current) {
-        start_plan_at(&mut tx, workspace_id, wanted, now).await?;
-        audit.event(Some(workspace_id), "workspace.plan_changed").meta(json!({ "from": current, "to": wanted }))
+        // Paid first: the upgrade waits for its payment ("Prepaid plans").
+        if state.config.platform.billing_project.is_none() {
+            return Err(AppError::billing_not_ready().with_detail("Paid plans are not available yet."));
+        }
+        withdraw_pending(&mut tx, workspace_id, now).await?;
+        sqlx::query("UPDATE workspaces SET pending_plan = $2 WHERE id = $1")
+            .bind(workspace_id)
+            .bind(wanted)
+            .execute(&mut *tx)
+            .await?;
+        upgrade = true;
+        audit
+            .event(Some(workspace_id), "workspace.payment_due")
+            .meta(json!({ "purpose": "upgrade", "from": current, "to": wanted }))
     } else {
-        let at = BillingMonth::containing(now).next().starts_at();
+        // A paid period runs to its end; without one, the next month.
+        let at =
+            period_end.filter(|end| *end > now).unwrap_or_else(|| BillingMonth::containing(now).next().starts_at());
+        sqlx::query("UPDATE workspaces SET pending_plan = NULL WHERE id = $1")
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await?;
         start_plan_at(&mut tx, workspace_id, wanted, at).await?;
         audit
             .event(Some(workspace_id), "workspace.plan_change_scheduled")
@@ -300,9 +333,16 @@ pub async fn change_plan(
     };
     repo::audit::insert(&mut *tx, &event.resource(Resource::new("workspace", workspace_id, &name))).await?;
     tx.commit().await?;
+    if upgrade {
+        let crate::principal::Principal::Account(account) = &caller.principal else {
+            return Err(AppError::forbidden());
+        };
+        super::prepaid::checkout_due(state, workspace_id, &account.email).await?;
+        return Ok((plan_view(state, workspace_id, now).await?, true));
+    }
     // An upgrade is in force now: resources follow it (compute.md "Plan limits").
     super::limits::plan_changed(state, workspace_id).await;
-    plan_view(state, workspace_id, now).await
+    Ok((plan_view(state, workspace_id, now).await?, false))
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,6 +501,16 @@ pub async fn admin_set_plan(
     let name = lock_workspace(&mut tx, workspace_id).await?;
     let from = usage::plan_at(&usage::periods(&state.db, workspace_id).await?, now).to_owned();
     start_plan_at(&mut tx, workspace_id, wanted, now).await?;
+    if wanted == "enterprise" {
+        // Billed by contract: no paid period, nothing pending, never renewed or suspended.
+        sqlx::query(
+            "UPDATE workspaces SET status = 'active', pending_until = NULL, pending_plan = NULL, period_start = NULL, \
+                 period_end = NULL, renewal_notice = NULL, updated_at = now() WHERE id = $1",
+        )
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,

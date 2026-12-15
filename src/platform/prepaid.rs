@@ -84,6 +84,24 @@ pub async fn require_running(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) 
     }
 }
 
+/// `difference × days left / days in the period`, rounded up to whole Rupiah; a started day
+/// counts as left.
+pub fn prorated(difference: i64, start: OffsetDateTime, end: OffsetDateTime, now: OffsetDateTime) -> i64 {
+    if difference <= 0 || end <= now {
+        return 0;
+    }
+    let day = Duration::days(1).whole_seconds();
+    let total = ((end - start).whole_seconds() + day / 2) / day;
+    let left = ((end - now).whole_seconds() + day - 1) / day;
+    if total <= 0 {
+        return difference;
+    }
+    let left = left.min(total);
+    // All positive here: rounding up is (a + b - 1) / b.
+    let (product, total) = (i128::from(difference) * i128::from(left), i128::from(total));
+    ((product + total - 1) / total).try_into().unwrap_or(i64::MAX)
+}
+
 /// The same day next month in WIB (the last day of a shorter month), at the same time.
 pub fn add_month(at: OffsetDateTime) -> OffsetDateTime {
     let local = at.to_offset(WIB);
@@ -117,13 +135,14 @@ struct Billing {
     slug: String,
     status: String,
     pending_plan: Option<String>,
+    period_start: Option<OffsetDateTime>,
     period_end: Option<OffsetDateTime>,
     renewal_notice: Option<String>,
 }
 
 macro_rules! billing_columns {
     () => {
-        "name, slug, status, pending_plan, period_end, renewal_notice"
+        "name, slug, status, pending_plan, period_start, period_end, renewal_notice"
     };
 }
 
@@ -153,11 +172,41 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
             checkout: None,
         }));
     }
+    let current = plan_after(db, workspace_id, now).await?;
+    if current == "enterprise" {
+        // Billed by contract: never renewed, upgraded or suspended here.
+        return Ok(None);
+    }
+    if let Some(wanted) = row.pending_plan.clone() {
+        // An upgrade, paid first: the price difference for the days left in the paid period,
+        // or a full first month from a plan without one (free).
+        let new_price = plan_price(db, &wanted).await?;
+        let amount = match (row.period_start, row.period_end) {
+            (Some(start), Some(end)) if end > now => {
+                let old_price = plan_price(db, &current).await.unwrap_or(0);
+                prorated(new_price - old_price, start, end, now)
+            }
+            _ => new_price,
+        };
+        if amount > 0 {
+            let period = row.period_end.map(|e| e.unix_timestamp().to_string()).unwrap_or_else(|| "none".into());
+            return Ok(Some(Due {
+                purpose: "upgrade".into(),
+                due_key: format!("upgrade:{workspace_id}:{wanted}:{period}"),
+                plan: Some(wanted),
+                amount_idr: amount,
+                checkout: None,
+            }));
+        }
+    }
     let Some(end) = row.period_end else { return Ok(None) };
     if now < end - RENEW_FROM {
         return Ok(None);
     }
     let plan = plan_after(db, workspace_id, end).await?;
+    if plan == "enterprise" {
+        return Ok(None);
+    }
     let amount = plan_price(db, &plan).await.unwrap_or(0);
     if amount <= 0 {
         return Ok(None);
@@ -488,24 +537,25 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     let mut resumed = false;
     if let (Some(row), Some(due)) = (&workspace, due.filter(|d| d.due_key == link.due_key)) {
         let plan = due.plan.as_deref().unwrap_or("free");
-        // A creation, or a suspended workspace, starts a period today; a renewal on time
-        // continues from the current end.
-        let start = match (due.purpose.as_str(), row.period_end) {
-            ("renewal", Some(end)) if row.status != "suspended" => end,
-            _ => now,
+        // A creation, an upgrade from free or a suspended workspace starts a period today; a
+        // renewal on time continues from the current end; a prorated upgrade keeps the period.
+        let (start, period_end) = match (due.purpose.as_str(), row.period_start, row.period_end) {
+            ("renewal", _, Some(end)) if row.status != "suspended" => (end, add_month(end)),
+            ("upgrade", Some(start), Some(end)) if end > now => (start, end),
+            _ => (now, add_month(now)),
         };
-        let period_end = add_month(start);
         resumed = row.status == "suspended";
         sqlx::query(
             "UPDATE workspaces SET status = 'active', pending_until = NULL, pending_plan = NULL, \
-                 period_start = $2, period_end = $3, renewal_notice = NULL, updated_at = now() WHERE id = $1",
+                 period_start = $2, period_end = $3, \
+                 renewal_notice = CASE WHEN period_end = $3 THEN renewal_notice END, updated_at = now() WHERE id = $1",
         )
         .bind(link.workspace_id)
         .bind(start)
         .bind(period_end)
         .execute(&mut *tx)
         .await?;
-        if due.purpose == "creation" {
+        if due.purpose != "renewal" {
             super::service::start_plan_at(&mut tx, link.workspace_id, plan, now).await?;
         }
         settle(&mut tx, link.payment_id, "applied").await?;
@@ -863,6 +913,17 @@ pub async fn mark_pending(
 mod tests {
     use super::*;
     use time::macros::datetime;
+
+    #[test]
+    fn an_upgrade_pays_the_difference_for_the_days_left() {
+        let start = datetime!(2026-12-01 00:00 UTC);
+        let end = datetime!(2026-12-31 00:00 UTC);
+        assert_eq!(prorated(300_000, start, end, start), 300_000, "the whole period");
+        assert_eq!(prorated(300_000, start, end, datetime!(2026-12-16 00:00 UTC)), 150_000, "half of it");
+        assert_eq!(prorated(100, start, end, datetime!(2026-12-30 12:00 UTC)), 4, "a started day counts, rounded up");
+        assert_eq!(prorated(-5, start, end, start), 0, "no refund");
+        assert_eq!(prorated(300_000, start, end, end), 0, "nothing left");
+    }
 
     #[test]
     fn a_period_ends_on_the_same_day_next_month_in_wib() {

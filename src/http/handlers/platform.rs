@@ -37,7 +37,9 @@ pub async fn change_plan(
     Path(workspace_id): Path<String>,
     ApiJson(req): ApiJson<PlanRequest>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::change_plan(&state, &human.caller, path_id(&workspace_id)?, req).await?))
+    let (plan, upgrade) = service::change_plan(&state, &human.caller, path_id(&workspace_id)?, req).await?;
+    let status = if upgrade { http::StatusCode::ACCEPTED } else { http::StatusCode::OK };
+    Ok((status, Json(plan)))
 }
 
 /// `GET /v1/plans`: the plans a new workspace may start on.
