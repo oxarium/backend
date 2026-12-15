@@ -1625,6 +1625,65 @@ async fn a_renewal_is_reminded_then_graced_then_suspended() {
     shop.close().await;
 }
 
+/// Upgrades are paid first, downgrades wait for the period end, enterprise is never renewed
+/// (platform-billing.md "Prepaid plans").
+#[tokio::test]
+async fn a_plan_change_is_paid_first_or_waits_for_the_period_end() {
+    use oxarium_backend::platform::prepaid;
+    use time::{Duration, OffsetDateTime};
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+    let rfc =
+        |v: &Value| OffsetDateTime::parse(v.as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap();
+
+    // Free → pro: 202, still free and running until the first month is paid.
+    let r = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Grows", "plan": "free" })).await;
+    let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/workspaces/{ws}/plan");
+    let up = app.post(&path, &owner.auth, json!({ "plan": "pro" })).await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text);
+    assert_eq!((&up.body["plan"]["plan"], &up.body["status"]), (&json!("free"), &json!("active")));
+    assert_eq!((&up.body["due"]["purpose"], &up.body["due"]["amount_idr"]), (&json!("upgrade"), &json!(320_000)));
+    assert!(up.body["due"]["checkout"]["checkout_url"].is_string(), "{}", up.text);
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "Web" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    // Choosing free again withdraws it.
+    let back = app.post(&path, &owner.auth, json!({ "plan": "free" })).await;
+    assert_eq!((back.status, &back.body["due"]), (StatusCode::OK, &Value::Null), "{}", back.text);
+    // Asked again and paid: pro now, with a month from today.
+    assert_eq!(app.post(&path, &owner.auth, json!({ "plan": "pro" })).await.status, StatusCode::ACCEPTED);
+    pay_platform(&shop, ws).await;
+    let plan = app.get(&path, &owner.auth).await;
+    assert_eq!((&plan.body["plan"]["plan"], &plan.body["due"]), (&json!("pro"), &Value::Null), "{}", plan.text);
+    let end = rfc(&plan.body["period_end"]);
+    assert_eq!(end, prepaid::add_month(rfc(&plan.body["period_start"])));
+
+    // Pro → free: at the period end, not before; no renewal is due for it.
+    let down = app.post(&path, &owner.auth, json!({ "plan": "free" })).await;
+    assert_eq!((down.status, &down.body["plan"]["plan"]), (StatusCode::OK, &json!("pro")), "{}", down.text);
+    assert_eq!((&down.body["pending"]["plan"], rfc(&down.body["pending"]["at"])), (&json!("free"), end));
+    assert_eq!(prepaid::advance_periods(&app.state, end - Duration::days(6)).await.unwrap(), 0, "no reminder for free");
+    assert_eq!(prepaid::advance_periods(&app.state, end + Duration::minutes(1)).await.unwrap(), 1);
+    let plan = app.get(&path, &owner.auth).await;
+    assert_eq!(
+        (&plan.body["period_end"], &plan.body["status"], &plan.body["due"]),
+        (&Value::Null, &json!("active"), &Value::Null)
+    );
+
+    // Enterprise (operators): no paid period, nothing due, never renewed or suspended.
+    let ws2 = paid_workspace(&shop, "Big").await;
+    let ent = app.post(&format!("/v1/admin/workspaces/{ws2}/plan"), &owner.auth, json!({ "plan": "enterprise" })).await;
+    assert_eq!(ent.status, StatusCode::OK, "{}", ent.text);
+    assert_eq!((&ent.body["period_end"], &ent.body["due"]), (&Value::Null, &Value::Null), "{}", ent.text);
+    let later = OffsetDateTime::now_utc() + Duration::days(90);
+    prepaid::advance_periods(&app.state, later).await.unwrap();
+    assert_eq!(app.get(&format!("/v1/workspaces/{ws2}/plan"), &owner.auth).await.body["status"], "active");
+    shop.close().await;
+}
+
 /// A pro workspace with its first month paid.
 async fn paid_workspace(shop: &Shop, name: &str) -> Uuid {
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
