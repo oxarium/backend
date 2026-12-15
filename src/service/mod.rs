@@ -13,6 +13,7 @@ pub mod audit;
 pub mod auth;
 pub mod billing;
 pub mod compute;
+pub mod console_signin;
 pub mod databases;
 pub mod deployments;
 pub mod domains;

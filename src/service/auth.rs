@@ -48,7 +48,11 @@ fn truncate(s: &str, max_chars: usize) -> String {
 }
 
 /// Session rotation: a sign-in replaces whatever session the browser had.
-async fn revoke_presented_session(state: &AppState, conn: &mut PgConnection, presented: Option<&str>) -> AppResult<()> {
+pub(crate) async fn revoke_presented_session(
+    state: &AppState,
+    conn: &mut PgConnection,
+    presented: Option<&str>,
+) -> AppResult<()> {
     if let Some(old) = presented.filter(|v| looks_like_opaque_token(v)) {
         let hash = sha256(old.as_bytes());
         repo::sessions::delete_by_hash(&mut *conn, &hash).await?;

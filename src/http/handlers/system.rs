@@ -71,5 +71,12 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
         features.push("github");
     }
     let registry_host = state.config.compute.registry_host.clone().filter(|_| features.contains(&"registries"));
-    Json(Meta { version: env!("CARGO_PKG_VERSION"), setup_required: !state.setup.is_done(), registry_host, features })
+    Json(Meta {
+        version: env!("CARGO_PKG_VERSION"),
+        edition: state.config.console.edition.as_str(),
+        sign_in_methods: crate::service::console_signin::methods(&state.config),
+        setup_required: !state.setup.is_done(),
+        registry_host,
+        features,
+    })
 }

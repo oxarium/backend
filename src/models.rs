@@ -9,6 +9,10 @@ use crate::domain::{Actor, ApprovalAction, ApprovalStatus, EnvironmentKind, Role
 #[derive(Clone, Debug, Serialize)]
 pub struct Meta {
     pub version: &'static str,
+    /// `OXARIUM_EDITION`: `self_host` or `cloud`.
+    pub edition: &'static str,
+    /// How console accounts sign in here (`password`, `github`, `google`, `email_link`).
+    pub sign_in_methods: Vec<&'static str>,
     pub setup_required: bool,
     /// Host of the instance's image registry; `None` while there is none.
     pub registry_host: Option<String>,

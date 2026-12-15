@@ -22,6 +22,9 @@ pub async fn run_once(state: &AppState) {
     if let Err(err) = repo::mfa::purge_expired_tickets(&state.db).await {
         tracing::warn!(error = %err, "mfa ticket purge failed");
     }
+    if let Err(err) = crate::service::console_signin::purge_expired(&state.db).await {
+        tracing::warn!(error = %err, "console sign-in flow purge failed");
+    }
     crate::db::maintenance(state).await;
     crate::fleet::autoscale::maintenance(state).await;
     crate::fleet::prefetch::maintenance(state).await;
