@@ -128,6 +128,10 @@ struct Cloud {
 }
 
 async fn cloud() -> Cloud {
+    cloud_signups("open").await
+}
+
+async fn cloud_signups(signups: &'static str) -> Cloud {
     let github = GitHub::start().await;
     let google = google_stub::Google::start(G_ID, G_SECRET).await;
     let (gh_base, g_issuer) = (github.base.clone(), google.issuer().to_owned());
@@ -135,6 +139,7 @@ async fn cloud() -> Cloud {
     let app = TestApp::spawn_with(move |env| {
         for (k, v) in [
             ("OXARIUM_EDITION", "cloud"),
+            ("CONSOLE_SIGNUPS", signups),
             ("GITHUB_OAUTH_CLIENT_ID", GH_ID),
             ("GITHUB_OAUTH_CLIENT_SECRET", GH_SECRET),
             ("GOOGLE_OAUTH_CLIENT_ID", G_ID),
@@ -502,4 +507,40 @@ async fn sign_in_endpoints_are_rate_limited() {
     get_with_cookie(app, "/v1/auth/oauth/github/start", None)
         .await
         .assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+}
+
+/// `CONSOLE_SIGNUPS=invite_only` (the default): only invited addresses may create an account;
+/// strangers get the same answers and no mail; existing accounts sign in as usual.
+#[tokio::test]
+async fn invite_only_signs_up_only_invited_addresses() {
+    assert_eq!(TestApp::spawn().await.get("/v1/meta", &Auth::None).await.body["signups"], "invite_only", "the default");
+    let c = cloud_signups("invite_only").await;
+    let app = &c.app;
+    let owner = app.setup_owner().await;
+    assert_eq!(app.get("/v1/meta", &Auth::None).await.body["signups"], "invite_only");
+
+    // A stranger: the same 202, but nothing mailed or stored.
+    request_link(app, "stranger@example.com", None).await.assert(StatusCode::ACCEPTED, "");
+    assert!(app.state.mailer.captured().iter().all(|m| m.to != "stranger@example.com"));
+    assert_eq!(count(app, "SELECT count(*) FROM console_email_links").await, 0);
+    // GitHub with a verified but uninvited email: signups_closed, no account.
+    let (url, flow) = start(app, "github", "/").await;
+    let back = c.github.approve(&url, 7, "stranger", "stranger@example.com", true);
+    let r = callback(app, "github", &back, Some(&flow)).await;
+    assert_eq!((r.status, header(&r, LOCATION)), (StatusCode::SEE_OTHER, "/login#error=signups_closed".to_owned()));
+    assert!(r.session_cookie().is_none());
+    assert_eq!(count(app, "SELECT count(*) FROM accounts WHERE email = 'stranger@example.com'").await, 0);
+
+    // Invited: the link comes and its first use creates the account.
+    let invite = json!({ "email": "guest@example.com", "role": "developer" });
+    let r = app.post(&format!("/v1/workspaces/{}/invitations", owner.workspace_id), &owner.auth, invite).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    request_link(app, "guest@example.com", None).await.assert(StatusCode::ACCEPTED, "");
+    let r = verify(app, &mailed_token(app, "guest@example.com")).await;
+    assert_eq!((r.status, &r.body["created"]), (StatusCode::OK, &json!(true)), "{}", r.text);
+
+    // An existing account signs in whatever the mode.
+    request_link(app, OWNER_EMAIL, None).await.assert(StatusCode::ACCEPTED, "");
+    let r = verify(app, &mailed_token(app, OWNER_EMAIL)).await;
+    assert_eq!((r.status, &r.body["created"]), (StatusCode::OK, &json!(false)), "{}", r.text);
 }

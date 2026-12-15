@@ -414,6 +414,20 @@ fn account_name(name: Option<&str>, login: Option<&str>, email: &str) -> String 
     if name.is_empty() { "user".to_owned() } else { name }
 }
 
+/// Whether a sign-in may create an account for `email`: sign-ups are open, or the address has
+/// a pending workspace invitation (auth.md "Who may sign up").
+async fn may_sign_up(conn: &mut PgConnection, config: &Config, email: &str) -> AppResult<bool> {
+    if config.console.open_signups {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM invitations WHERE email = $1 AND accepted_at IS NULL AND expires_at > now())",
+    )
+    .bind(email)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 /// Creates a passwordless account for `email`, or finds the one a
 /// concurrent sign-in just made. `(account, created)`.
 async fn find_or_create(
@@ -478,6 +492,11 @@ async fn sign_in_identity(
             let Some(email) = identity.verified_email.as_deref() else {
                 return Ok(Outcome::Failed("email_unverified"));
             };
+            if repo::accounts::find_by_email(&mut *tx, email).await?.is_none()
+                && !may_sign_up(&mut tx, &state.config, email).await?
+            {
+                return Ok(Outcome::Failed("signups_closed"));
+            }
             let name = account_name(identity.name.as_deref(), identity.login.as_deref(), email);
             let (account, created) = find_or_create(&mut tx, email, &name, provider.as_str(), meta).await?;
             let linked = sqlx::query(
@@ -568,6 +587,15 @@ pub async fn email_link(state: &AppState, meta: &ClientMeta, req: EmailLinkReque
     state.limits.email_link_address.check(&sha256(email.as_bytes()))?;
     let auth = &state.config.auth;
     let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return Ok(()) };
+    // Invite-only: nothing is mailed to an address that could not sign in (same answer).
+    if !state.config.console.open_signups {
+        let mut conn = state.db.acquire().await?;
+        if repo::accounts::find_by_email(&mut *conn, &email).await?.is_none()
+            && !may_sign_up(&mut conn, &state.config, &email).await?
+        {
+            return Ok(());
+        }
+    }
     let return_to = sanitize_return_to(req.return_to.as_deref());
     let token = new_opaque_token()?;
     sqlx::query(
@@ -654,6 +682,8 @@ pub async fn email_link_verify(
     let Some((email, return_to)) = link else { return Err(AppError::invalid_credentials()) };
     let (account, created) = match repo::accounts::find_by_email(&mut *tx, &email).await? {
         Some(account) => (account, false),
+        // The invitation may have gone since the link was sent: the same answer as a bad link.
+        None if !may_sign_up(&mut tx, &state.config, &email).await? => return Err(AppError::invalid_credentials()),
         None => find_or_create(&mut tx, &email, &account_name(None, None, &email), "email_link", meta).await?,
     };
     match finish(state, meta, presented_session, tx, account, "email_link", return_to, created).await? {

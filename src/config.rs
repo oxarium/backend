@@ -1440,6 +1440,9 @@ pub struct ConsoleSignIn {
     pub edition: Edition,
     pub github: Option<OAuthClient>,
     pub google: Option<OAuthClient>,
+    /// `CONSOLE_SIGNUPS=open`: a first sign-in may create an account without an invitation
+    /// (default `invite_only`, auth.md "Who may sign up").
+    pub open_signups: bool,
 }
 
 impl ConsoleSignIn {
@@ -1475,7 +1478,15 @@ fn parse_console(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     };
     let github = client("GITHUB_OAUTH");
     let google = client("GOOGLE_OAUTH");
-    ConsoleSignIn { edition, github, google }
+    let open_signups = match get("CONSOLE_SIGNUPS").as_deref() {
+        None | Some("invite_only") => false,
+        Some("open") => true,
+        Some(_) => {
+            errors.push("CONSOLE_SIGNUPS must be `invite_only` or `open`".into());
+            false
+        }
+    };
+    ConsoleSignIn { edition, github, google, open_signups }
 }
 
 fn agent_url_host(url: &str) -> Option<String> {

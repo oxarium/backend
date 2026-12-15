@@ -75,6 +75,7 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
         version: env!("CARGO_PKG_VERSION"),
         edition: state.config.console.edition.as_str(),
         sign_in_methods: crate::service::console_signin::methods(&state.config),
+        signups: if state.config.console.open_signups { "open" } else { "invite_only" },
         setup_required: !state.setup.is_done(),
         registry_host,
         features,
