@@ -7,6 +7,8 @@
 #
 # The repo's Dockerfile is the build (cargo-chef, static musl, FROM scratch), so CI and a local
 # `docker build` make the same binary. amd64 only: the installer accepts x86_64.
+# Job `analytics` builds oxa-analytics the same way from analytics/Dockerfile (analytics v2,
+# contract/insights.md); on a tag it adds its binary to the release and pushes <image>/oxa-analytics.
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used.
 name: release
 
@@ -114,3 +116,84 @@ jobs:
           (cd dist && sha256sum $(ls | grep -v '^SHA256SUMS$') > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             ${{ steps.v.outputs.prerelease }} --notes "Image: $IMAGE@$DIGEST" dist/*
+
+  analytics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # On a tag it uploads to the release the build job makes.
+    needs: build
+    permissions:
+      contents: write
+      packages: write
+    env:
+      ABIN: oxa-analytics
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Version from the tag (or the commit)
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="0.0.0-edge.${GITHUB_SHA::7}"; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build (release, static musl, DuckDB's released static libraries) and export the binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: analytics
+          platforms: linux/amd64
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=${{ env.ABIN }}
+          cache-to: type=gha,scope=${{ env.ABIN }},mode=max
+
+      - name: Check the binary
+        run: |
+          set -euo pipefail
+          f="out/$ABIN"
+          kind=$(file "$f"); echo "$kind"
+          [[ "$kind" == *"static-pie linked"* || "$kind" == *"statically linked"* ]]
+          if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
+          "$f" version
+          mkdir -p dist
+          cp "$f" "dist/$ABIN-${{ steps.v.outputs.version }}-linux-amd64"
+          (cd dist && sha256sum * > SHA256SUMS-$ABIN)
+          echo "$ABIN: $(stat -c %s "$f") bytes, gzip $(gzip -9c "$f" | wc -c) bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.ABIN }}-linux-amd64
+          path: dist/
+          retention-days: 14
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the image
+        id: push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: analytics
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}/${{ env.ABIN }}:${{ steps.v.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+          cache-from: type=gha,scope=${{ env.ABIN }}
+
+      - name: Add it to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "$IMAGE/$ABIN@$DIGEST" > "dist/IMAGE-$ABIN"
+          (cd dist && sha256sum $(ls | grep -v '^SHA256SUMS') > "SHA256SUMS-$ABIN")
+          gh release upload "$GITHUB_REF_NAME" dist/*

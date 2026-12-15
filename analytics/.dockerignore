@@ -1,0 +1,7 @@
+# Only sources, manifests and the library fetcher go into the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!scripts/
