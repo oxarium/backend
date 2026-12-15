@@ -392,6 +392,15 @@ pub async fn proof(
 ) -> AppResult<(String, Bytes)> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::BillingDataRead, project.id)?;
+    // A platform payment's proof is a customer's bank document: the operator's billing
+    // project shows it to its admins only (operators use the admin console).
+    let platform: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM platform_payments WHERE payment_id = $1)")
+        .bind(payment_id)
+        .fetch_one(&state.db)
+        .await?;
+    if platform {
+        access.require_in_project(Action::BillingAdmin, project.id)?;
+    }
     proof_in(state, caller, &project, payment_id).await
 }
 
