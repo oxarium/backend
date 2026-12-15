@@ -18,6 +18,7 @@ use crate::compute::model::{
     ServiceResources, ServiceRuntime, SummaryActivity, SummaryApprovals, SummaryCompute, SummaryDatabase,
     SummaryDeployment, UpdateRuntimeRequest, UpdateServiceRequest,
 };
+use crate::compute::sizes::{self, Availability};
 use crate::compute::{ensure_enabled, hostnames, release, spec};
 use crate::config::{ComputeConfig, Sandbox};
 use crate::domain::{Actor, ApprovalAction, EnvironmentKind, ServiceKind, ServiceTier};
@@ -395,6 +396,8 @@ fn runtime_view(
         internal_host: routed.then(|| format!("{}.internal", rt.service_name)),
         replicas: rt.replicas,
         resources,
+        size: if is_static { None } else { rt.size.clone() },
+        size_pending: if is_static { None } else { rt.size_pending.clone() },
         sleep_after_s: if routed { rt.sleep_after_s } else { None },
         public: routed && rt.public,
         // Static services get no variables.
@@ -515,6 +518,12 @@ pub struct RuntimeChange {
     pub sleep_after_s: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
+    /// A compute size applied now (`cpu_millis` and `memory_bytes` follow it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// An add-on size that waits for its prepaid checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_pending: Option<String>,
 }
 
 impl RuntimeChange {
@@ -524,13 +533,19 @@ impl RuntimeChange {
 
     fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(size) = &self.size {
+            parts.push(format!("size {size}"));
+        }
+        if let Some(size) = &self.size_pending {
+            parts.push(format!("size {size} (add-on, after payment)"));
+        }
         if let Some(n) = self.replicas {
             parts.push(format!("replicas {n}"));
         }
-        if let Some(cpu) = self.cpu_millis {
+        if let (None, Some(cpu)) = (&self.size, self.cpu_millis) {
             parts.push(format!("cpu {cpu} m"));
         }
-        if let Some(memory) = self.memory_bytes {
+        if let (None, Some(memory)) = (&self.size, self.memory_bytes) {
             parts.push(format!("memory {} MiB", memory >> 20));
         }
         if self.set_sleep {
@@ -601,10 +616,12 @@ fn check_tier(compute: &ComputeConfig, tier: ServiceTier, change: &RuntimeChange
     if change.replicas.is_some_and(|n| n > limits.max_replicas) {
         errors.push(FieldError::tier_limit("replicas", Some(i64::from(limits.max_replicas))));
     }
-    if change.cpu_millis.is_some_and(|cpu| cpu > limits.max_cpu_millis) {
+    // A size is the plan's to allow (`size_change`), not the tier's.
+    let sized = change.size.is_some();
+    if !sized && change.cpu_millis.is_some_and(|cpu| cpu > limits.max_cpu_millis) {
         errors.push(FieldError::tier_limit("resources.cpu_millis", Some(i64::from(limits.max_cpu_millis))));
     }
-    if change.memory_bytes.is_some_and(|memory| memory > limits.max_memory_bytes) {
+    if !sized && change.memory_bytes.is_some_and(|memory| memory > limits.max_memory_bytes) {
         errors.push(FieldError::tier_limit("resources.memory_bytes", Some(limits.max_memory_bytes)));
     }
     // A tier that sleeps allows at most its own idle time, and never "never".
@@ -614,6 +631,63 @@ fn check_tier(compute: &ComputeConfig, tier: ServiceTier, change: &RuntimeChange
         errors.push(FieldError::tier_limit("sleep_after_s", Some(i64::from(most))));
     }
     if errors.is_empty() { Ok(()) } else { Err(AppError::tier_limit(errors)) }
+}
+
+/// `size` in a PATCH (compute.md "Compute sizes"): with platform billing on, the
+/// workspace's plan decides. Free keeps its one size (`403 plan_required`); Pro
+/// takes the included sizes at once and keeps a larger add-on size pending until
+/// its prepaid checkout is paid. `resources` is the size's to set then.
+async fn size_change(
+    state: &AppState,
+    env: &EnvRow,
+    rt: &RuntimeRow,
+    req: &UpdateRuntimeRequest,
+    change: &mut RuntimeChange,
+) -> AppResult<()> {
+    let enabled = state.config.platform.enabled;
+    if enabled && req.resources.is_some() {
+        return Err(AppError::field("resources", "not_supported"));
+    }
+    let Some(name) = req.size.as_deref() else { return Ok(()) };
+    if !enabled || rt.runtime.as_deref() == Some(spec::STATIC_RUNTIME) {
+        return Err(AppError::field("size", "not_supported"));
+    }
+    let catalog = sizes::catalog();
+    let Some(size) = catalog.get(name) else { return Err(AppError::field("size", "unknown")) };
+    let periods = crate::platform::usage::periods(&state.db, env.workspace_id).await?;
+    let plan = crate::platform::usage::plan_at(&periods, OffsetDateTime::now_utc());
+    let taken = catalog.per_workspace
+        && repo::compute::included_size_taken(&state.db, env.workspace_id, &catalog.free().name, Some(rt.id)).await?;
+    match catalog.availability(plan, name, taken) {
+        Availability::NotAllowed => Err(AppError::plan_required("size")),
+        Availability::Included => {
+            change.size = Some(size.name.clone());
+            change.cpu_millis = Some(size.cpu_millis);
+            change.memory_bytes = Some(size.memory_bytes);
+            Ok(())
+        }
+        Availability::AddOn => {
+            change.size_pending = Some(size.name.clone());
+            Ok(())
+        }
+    }
+}
+
+/// The size catalog, with what each size is on the workspace's plan when one is named.
+pub async fn sizes(state: &AppState, caller: &Caller, workspace_id: Option<Uuid>) -> AppResult<Vec<sizes::SizeView>> {
+    let catalog = sizes::catalog();
+    let (plan, taken) = match workspace_id {
+        Some(id) => {
+            workspace_access(&state.db, &caller.principal, id).await?.require(Action::PlanRead)?;
+            let periods = crate::platform::usage::periods(&state.db, id).await?;
+            let plan = crate::platform::usage::plan_at(&periods, OffsetDateTime::now_utc()).to_owned();
+            let taken = catalog.per_workspace
+                && repo::compute::included_size_taken(&state.db, id, &catalog.free().name, None).await?;
+            (Some(plan), taken)
+        }
+        None => (None, false),
+    };
+    Ok(sizes::views(catalog, plan.as_deref(), taken))
 }
 
 /// Whether a token must be held for approval here.
@@ -703,6 +777,11 @@ async fn apply_change(
         },
     )
     .await?;
+    // A size applied now ends any pending add-on; a pending one keeps the size.
+    if change.size.is_some() || change.size_pending.is_some() {
+        let size = change.size.as_deref().or(rt.size.as_deref());
+        repo::compute::set_runtime_size(&mut *conn, rt.id, size, change.size_pending.as_deref()).await?;
+    }
     let mut meta = json!({
         "environment_id": env.id,
         "environment_name": env.name,
@@ -740,7 +819,8 @@ pub async fn update_runtime(
         access.require_in_project(Action::RuntimeWriteProduction, env.project_id)?;
     }
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
-    let change = parse_change(&req, rt.kind)?;
+    let mut change = parse_change(&req, rt.kind)?;
+    size_change(state, &env, &rt, &req, &mut change).await?;
     check_tier(&state.config.compute, rt.tier, &change)?;
     let audit = AuditCtx::from_caller(caller);
     if !change.is_empty() {

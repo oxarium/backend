@@ -17,6 +17,7 @@ pub mod registry;
 pub mod release;
 pub mod retention;
 pub mod routes;
+pub mod sizes;
 pub mod spec;
 
 use std::collections::BTreeMap;

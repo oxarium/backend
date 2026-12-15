@@ -38,6 +38,23 @@ fn held_empty(outcome: Outcome<()>) -> Response {
     }
 }
 
+// ------------------------------------------------------------------ compute sizes
+
+#[derive(Debug, Deserialize)]
+pub struct SizesQuery {
+    pub workspace_id: Option<String>,
+}
+
+/// `GET /v1/compute/sizes` (compute.md "Compute sizes").
+pub async fn sizes(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Query(query): Query<SizesQuery>,
+) -> AppResult<impl IntoResponse> {
+    let workspace_id = query.workspace_id.as_deref().map(path_id).transpose()?;
+    Ok(Json(DataList { data: compute::sizes(&state, &caller, workspace_id).await? }))
+}
+
 // ------------------------------------------------------------------ service definitions
 
 pub async fn list_services(

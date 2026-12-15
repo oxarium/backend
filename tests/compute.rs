@@ -1087,6 +1087,11 @@ async fn tier_limits_and_operator_changes() {
     let r = app.patch(&path, owner, json!({ "sleep_after_s": 120 })).await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["sleep_after_s"], 120);
+    // Sizes are the cloud plans' (compute.md "Compute sizes"): without platform billing, none.
+    let r = app.patch(&path, owner, json!({ "size": "micro" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["field"], "size");
+    assert_eq!(r.body["size"], Value::Null);
 
     // Operators change the tier; tenants cannot reach the operator endpoint.
     let admin_path = format!("/v1/admin/environments/{prod}/services/{service_id}");
@@ -4505,4 +4510,69 @@ async fn a_router_rollout_is_not_an_outage_on_the_status_page() {
     assert_eq!(reading().await, "outage", "a rollout stuck for over 3 minutes");
     roll("failed", 5).await;
     assert_eq!(reading().await, "outage", "a failed instance is down at once");
+}
+
+/// Compute sizes follow the workspace's plan (compute.md "Compute sizes", prd.md "Cloud
+/// plans"): Free keeps nano, Pro picks up to the included micro at once and keeps a larger
+/// add-on size pending until it is paid.
+#[tokio::test]
+async fn compute_sizes_follow_the_plan() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let ws = c.owner.workspace_id;
+    let (_, prod) = app.create_project(owner, ws, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let service_id = uuid_at(&c.runtime(prod, "web").await, "/service_id");
+    let path = format!("/v1/environments/{prod}/services/{service_id}");
+
+    // The catalog, and what each size is on Free.
+    let sizes = app.get(&format!("/v1/compute/sizes?workspace_id={ws}"), owner).await;
+    sizes.assert(StatusCode::OK, "");
+    let row = |name: &str| sizes.body["data"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap().clone();
+    assert_eq!(row("micro")["label"], "1 vCPU · 1 GB RAM");
+    assert_eq!(
+        (&row("nano")["availability"], &row("micro")["availability"]),
+        (&json!("included"), &json!("not_allowed"))
+    );
+    let anyone = app.get("/v1/compute/sizes", owner).await;
+    assert_eq!(anyone.body["data"][0]["availability"], Value::Null, "no workspace, no plan");
+
+    // Free: the size is fixed; resources are the size's to set.
+    let r = app.patch(&path, owner, json!({ "size": "micro" })).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_required");
+    assert_eq!(r.body["errors"][0]["field"], "size");
+    let r = app.patch(&path, owner, json!({ "resources": { "cpu_millis": 500, "memory_bytes": 512 << 20 } })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0], json!({ "field": "resources", "code": "not_supported" }));
+    app.patch(&path, owner, json!({ "size": "huge" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let r = app.patch(&path, owner, json!({ "size": "nano" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["size"], "nano");
+    assert_eq!(r.body["resources"], json!({ "cpu_millis": 500, "memory_bytes": 512 << 20 }));
+
+    // Pro: micro at once, a larger size waits for its payment, micro again ends the wait.
+    app.post(&format!("/v1/admin/workspaces/{ws}/plan"), owner, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let sizes = app.get(&format!("/v1/compute/sizes?workspace_id={ws}"), owner).await;
+    let large = sizes.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "large").unwrap().clone();
+    assert_eq!((&large["availability"], &large["monthly_price"]), (&json!("add_on"), &json!(600_000)));
+    let r = app.patch(&path, owner, json!({ "size": "micro" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("micro"), &Value::Null));
+    assert_eq!(r.body["resources"], json!({ "cpu_millis": 1000, "memory_bytes": 1 << 30 }));
+    let r = app.patch(&path, owner, json!({ "size": "large" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("micro"), &json!("large")));
+    assert_eq!(r.body["resources"]["cpu_millis"], 1000, "nothing changes before the payment");
+    let r = app.patch(&path, owner, json!({ "size": "micro" })).await;
+    assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("micro"), &Value::Null));
+
+    // Signed in only.
+    app.get("/v1/compute/sizes", &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
 }

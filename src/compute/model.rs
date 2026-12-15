@@ -98,6 +98,10 @@ pub struct ServiceRuntime {
     pub internal_host: Option<String>,
     pub replicas: i32,
     pub resources: ServiceResources,
+    /// The compute size (compute.md "Compute sizes"); null with platform
+    /// billing off and for static services.
+    pub size: Option<String>,
+    pub size_pending: Option<String>,
     pub sleep_after_s: Option<i32>,
     pub public: bool,
     pub config_stale: bool,
@@ -119,6 +123,8 @@ pub struct ServiceRuntime {
 pub struct UpdateRuntimeRequest {
     pub replicas: Option<i64>,
     pub resources: Option<ResourcesInput>,
+    /// A compute size name, with platform billing on.
+    pub size: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub sleep_after_s: Option<Value>,
     pub public: Option<bool>,

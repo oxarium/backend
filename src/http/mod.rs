@@ -94,6 +94,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/me/mfa/totp/disable", post(me::disable_totp))
         .route("/v1/me/sessions", get(me::list_sessions))
         .route("/v1/me/sessions/{session_id}", delete(me::revoke_session))
+        .route("/v1/compute/sizes", get(compute::sizes))
         // workspaces
         .route("/v1/workspaces", get(workspaces::list).post(workspaces::create))
         .route(

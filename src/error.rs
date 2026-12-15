@@ -62,6 +62,8 @@ pub enum ErrorCode {
     GithubStateInvalid,
     NotSupported,
     TierLimitExceeded,
+    /// The workspace's plan does not allow this (compute.md "Compute sizes").
+    PlanRequired,
     MigrationChanged,
     MigrationLockTimeout,
     // Imports (migration.md).
@@ -144,6 +146,7 @@ impl ErrorCode {
             Self::GithubStateInvalid => "github_state_invalid",
             Self::NotSupported => "not_supported",
             Self::TierLimitExceeded => "tier_limit_exceeded",
+            Self::PlanRequired => "plan_required",
             Self::MigrationChanged => "migration_changed",
             Self::MigrationLockTimeout => "migration_lock_timeout",
             Self::AuthNotReady => "auth_not_ready",
@@ -349,6 +352,17 @@ impl AppError {
             "The service's tier does not allow these values.",
         );
         err.problem.errors = errors;
+        err
+    }
+
+    /// `403 plan_required`: a field's value needs a larger plan (Pro).
+    pub fn plan_required(field: &str) -> Self {
+        let mut err = Self::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::PlanRequired,
+            "The workspace's plan does not allow this; upgrade to Pro.",
+        );
+        err.problem.errors = vec![FieldError::new(field, "plan_required")];
         err
     }
 

@@ -228,6 +228,10 @@ pub struct RuntimeRow {
     pub status_message: Option<String>,
     pub variables_version: i64,
     pub last_request_at: Option<OffsetDateTime>,
+    /// The compute size (compute.md "Compute sizes"); null with platform billing off.
+    pub size: Option<String>,
+    /// A larger add-on size waiting for its payment.
+    pub size_pending: Option<String>,
 }
 
 macro_rules! runtime_select {
@@ -235,7 +239,7 @@ macro_rules! runtime_select {
         "SELECT r.id, r.service_id, r.environment_id, r.project_id, s.name AS service_name, s.kind, r.tier, \
                 r.replicas, r.cpu_millis, r.memory_bytes, r.sleep_after_s, r.public, r.sandbox, r.deployment_id, \
                 r.image, r.runtime, r.config, r.route_status, r.status_message, r.variables_version, \
-                st.last_request_at \
+                st.last_request_at, r.size, r.size_pending \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          LEFT JOIN http_service_stats st ON st.runtime_id = r.id "
     };
@@ -328,6 +332,45 @@ pub async fn set_runtime_settings(
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// Whether another service runtime or database of the workspace has a size
+/// other than `free_size` (`COMPUTE_PRO_INCLUDED=per_workspace`).
+pub async fn included_size_taken(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    free_size: &str,
+    except_runtime: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service_runtimes r JOIN projects p ON p.id = r.project_id \
+                        WHERE p.workspace_id = $1 AND r.size IS NOT NULL AND r.size <> $2 \
+                          AND r.id IS DISTINCT FROM $3) \
+             OR EXISTS (SELECT 1 FROM databases d \
+                        WHERE d.workspace_id = $1 AND d.deleted_at IS NULL \
+                          AND d.size IS NOT NULL AND d.size <> $2)",
+    )
+    .bind(workspace_id)
+    .bind(free_size)
+    .bind(except_runtime)
+    .fetch_one(db)
+    .await
+}
+
+/// The runtime's compute size and the add-on size waiting for payment.
+pub async fn set_runtime_size(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    size: Option<&str>,
+    pending: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET size = $2, size_pending = $3, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(size)
+        .bind(pending)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// The release switched: what the runtime runs from now on.
