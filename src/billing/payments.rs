@@ -618,6 +618,7 @@ UPDATE billing.payments p SET status = 'paid', paid_at = now(), updated_at = now
        provider_payment_ref = COALESCE($2, p.provider_payment_ref), \
        review = COALESCE($3::jsonb, p.review) \
  WHERE p.id = $1::uuid AND p.status IN ('pending', 'awaiting_review', 'expired', 'failed') \
+   AND ($3::jsonb IS NULL OR p.status = 'awaiting_review') \
 RETURNING to_jsonb(p)";
 
 /// The next receipt number of the project and year, a receipt row, and the
@@ -837,6 +838,7 @@ pub async fn close(
             statement(
                 "UPDATE billing.payments p SET status = $2, updated_at = now(), review = COALESCE($3::jsonb, p.review) \
                   WHERE p.id = $1::uuid AND p.status IN ('pending', 'awaiting_review') \
+                    AND ($3::jsonb IS NULL OR p.status = 'awaiting_review') \
                  RETURNING to_jsonb(p)",
                 params![id, status, review],
             ),
