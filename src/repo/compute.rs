@@ -1557,7 +1557,9 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
     sqlx::query_as(
         "SELECT r.id AS runtime_id, r.environment_id, r.project_id, COALESCE(a.enabled, false) AS analytics, \
                 COALESCE(a.excluded_paths, '{}') AS excluded_paths, s.name, r.tier, r.public, r.route_status, \
-                (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL) AS suspended, \
+                (e.suspended_at IS NOT NULL OR p.suspended_at IS NOT NULL \
+                 OR EXISTS (SELECT 1 FROM workspaces w WHERE w.id = p.workspace_id AND w.status = 'suspended')) \
+                  AS suspended, \
                 (r.config->>'port')::int AS port, r.deployment_id, e.name AS environment_name, \
                 e.kind AS environment_kind, p.ref AS project_ref, i.id AS instance_id, i.node_id, i.address, i.state, \
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \

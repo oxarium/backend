@@ -66,6 +66,24 @@ pub async fn require_active(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<
     }
 }
 
+/// `409 payment_required` when nothing may start: a pending workspace, or one suspended for an
+/// unpaid renewal (no new project, deployment or build; platform-billing.md "Prepaid plans").
+pub async fn require_running(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) -> AppResult<()> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM workspaces WHERE id = $1").bind(workspace_id).fetch_optional(db).await?;
+    match status.as_deref() {
+        Some("pending_payment") => Err(AppError::conflict(
+            ErrorCode::PaymentRequired,
+            "This workspace waits for the payment of its plan. Pay it first.",
+        )),
+        Some("suspended") => Err(AppError::conflict(
+            ErrorCode::PaymentRequired,
+            "This workspace is suspended until its plan is paid. Pay it to resume.",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The same day next month in WIB (the last day of a shorter month), at the same time.
 pub fn add_month(at: OffsetDateTime) -> OffsetDateTime {
     let local = at.to_offset(WIB);
@@ -87,18 +105,46 @@ async fn plan_price(db: &sqlx::PgPool, plan: &str) -> AppResult<i64> {
     price.ok_or_else(|| AppError::internal("plan without a price row"))
 }
 
-/// The due item of a workspace now, without its checkout.
-async fn due_item(state: &AppState, workspace_id: Uuid) -> AppResult<Option<Due>> {
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, pending_plan FROM workspaces WHERE id = $1")
-            .bind(workspace_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((status, pending_plan)) = row else { return Err(AppError::not_found()) };
-    if status == "pending_payment"
-        && let Some(plan) = pending_plan
-    {
-        let amount = plan_price(&state.db, &plan).await?;
+/// Renewal reminders and the window in which the next period may be paid.
+pub const RENEW_FROM: Duration = Duration::days(7);
+/// After an unpaid period end: everything runs this long, then the workspace is suspended.
+pub const GRACE: Duration = Duration::days(3);
+
+/// The workspace columns that decide what is due.
+#[derive(Clone, Debug, sqlx::FromRow)]
+struct Billing {
+    name: String,
+    slug: String,
+    status: String,
+    pending_plan: Option<String>,
+    period_end: Option<OffsetDateTime>,
+    renewal_notice: Option<String>,
+}
+
+macro_rules! billing_columns {
+    () => {
+        "name, slug, status, pending_plan, period_end, renewal_notice"
+    };
+}
+
+/// The plan that runs after `at` (a downgrade scheduled for the period end counts).
+async fn plan_after(db: &sqlx::PgPool, workspace_id: Uuid, at: OffsetDateTime) -> AppResult<String> {
+    let periods = super::usage::periods(db, workspace_id).await?;
+    Ok(super::usage::plan_at(&periods, at).to_owned())
+}
+
+/// The key of a renewal: one per period end.
+fn renewal_key(workspace_id: Uuid, period_end: OffsetDateTime) -> String {
+    format!("renewal:{workspace_id}:{}", period_end.unix_timestamp())
+}
+
+/// What `row` owes at `now`, without its checkout: the first period of a pending workspace,
+/// or the next period from 7 days before the end (and while overdue). A renewal to a free
+/// plan (a downgrade at the period end) owes nothing.
+async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: OffsetDateTime) -> AppResult<Option<Due>> {
+    if row.status == "pending_payment" {
+        let Some(plan) = row.pending_plan.clone() else { return Ok(None) };
+        let amount = plan_price(db, &plan).await?;
         return Ok(Some(Due {
             purpose: "creation".into(),
             due_key: format!("creation:{workspace_id}"),
@@ -107,7 +153,36 @@ async fn due_item(state: &AppState, workspace_id: Uuid) -> AppResult<Option<Due>
             checkout: None,
         }));
     }
-    Ok(None)
+    let Some(end) = row.period_end else { return Ok(None) };
+    if now < end - RENEW_FROM {
+        return Ok(None);
+    }
+    let plan = plan_after(db, workspace_id, end).await?;
+    let amount = plan_price(db, &plan).await.unwrap_or(0);
+    if amount <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(Due {
+        purpose: "renewal".into(),
+        due_key: renewal_key(workspace_id, end),
+        plan: Some(plan),
+        amount_idr: amount,
+        checkout: None,
+    }))
+}
+
+async fn billing(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<Billing> {
+    sqlx::query_as(concat!("SELECT ", billing_columns!(), " FROM workspaces WHERE id = $1"))
+        .bind(workspace_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(AppError::not_found)
+}
+
+/// The due item of a workspace now, without its checkout.
+async fn due_item(state: &AppState, workspace_id: Uuid) -> AppResult<Option<Due>> {
+    let row = billing(&state.db, workspace_id).await?;
+    due_of(&state.db, workspace_id, &row, OffsetDateTime::now_utc()).await
 }
 
 /// What is due now with its open checkout, if any (for `WorkspacePlan.due`).
@@ -324,7 +399,6 @@ struct PaymentLink {
     payment_id: Uuid,
     workspace_id: Uuid,
     purpose: String,
-    plan: Option<String>,
     due_key: String,
     amount_idr: i64,
     expires_at: OffsetDateTime,
@@ -332,7 +406,7 @@ struct PaymentLink {
 
 macro_rules! link_columns {
     () => {
-        "payment_id, workspace_id, purpose, plan, due_key, amount_idr, expires_at"
+        "payment_id, workspace_id, purpose, due_key, amount_idr, expires_at"
     };
 }
 
@@ -395,8 +469,8 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     if open.is_none() {
         return Ok(());
     }
-    let workspace: Option<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT name, status, pending_plan FROM workspaces WHERE id = $1 FOR UPDATE")
+    let workspace: Option<Billing> =
+        sqlx::query_as(concat!("SELECT ", billing_columns!(), " FROM workspaces WHERE id = $1 FOR UPDATE"))
             .bind(link.workspace_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -406,44 +480,61 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             .fetch_one(&mut *tx)
             .await?;
     let audit = AuditCtx::system();
-    let still_due = match &workspace {
-        Some((_, status, pending_plan)) => {
-            !applied_before
-                && link.purpose == "creation"
-                && status == "pending_payment"
-                && pending_plan.as_deref() == link.plan.as_deref()
-        }
-        None => false,
+    // Applied only to exactly what is due now (the row is locked, so it cannot move).
+    let due = match &workspace {
+        Some(row) if !applied_before => due_of(&state.db, link.workspace_id, row, now).await?,
+        _ => None,
     };
-    if still_due {
-        let (name, _, _) = workspace.clone().unwrap_or_default();
-        let plan = link.plan.as_deref().unwrap_or("free");
-        let period_end = add_month(now);
+    let mut resumed = false;
+    if let (Some(row), Some(due)) = (&workspace, due.filter(|d| d.due_key == link.due_key)) {
+        let plan = due.plan.as_deref().unwrap_or("free");
+        // A creation, or a suspended workspace, starts a period today; a renewal on time
+        // continues from the current end.
+        let start = match (due.purpose.as_str(), row.period_end) {
+            ("renewal", Some(end)) if row.status != "suspended" => end,
+            _ => now,
+        };
+        let period_end = add_month(start);
+        resumed = row.status == "suspended";
         sqlx::query(
             "UPDATE workspaces SET status = 'active', pending_until = NULL, pending_plan = NULL, \
-                 period_start = $2, period_end = $3, updated_at = now() WHERE id = $1",
+                 period_start = $2, period_end = $3, renewal_notice = NULL, updated_at = now() WHERE id = $1",
         )
         .bind(link.workspace_id)
-        .bind(now)
+        .bind(start)
         .bind(period_end)
         .execute(&mut *tx)
         .await?;
-        super::service::start_plan_at(&mut tx, link.workspace_id, plan, now).await?;
+        if due.purpose == "creation" {
+            super::service::start_plan_at(&mut tx, link.workspace_id, plan, now).await?;
+        }
         settle(&mut tx, link.payment_id, "applied").await?;
         repo::audit::insert(
             &mut *tx,
             &audit
                 .event(Some(link.workspace_id), "workspace.paid")
-                .resource(Resource::new("workspace", link.workspace_id, &name))
+                .resource(Resource::new("workspace", link.workspace_id, &row.name))
                 .meta(json!({
-                    "purpose": link.purpose,
+                    "purpose": due.purpose,
                     "plan": plan,
                     "amount_idr": link.amount_idr,
                     "payment_id": link.payment_id,
+                    "period_start": start.unix_timestamp(),
                     "period_end": period_end.unix_timestamp(),
                 })),
         )
         .await?;
+        if resumed {
+            repo::audit::insert(
+                &mut *tx,
+                &audit.event(Some(link.workspace_id), "workspace.resumed").resource(Resource::new(
+                    "workspace",
+                    link.workspace_id,
+                    &row.name,
+                )),
+            )
+            .await?;
+        }
     } else {
         // Paid twice, or for something no longer due: never applied twice. The money is the
         // workspace's credit (when it still exists); operators see it in the log and audit.
@@ -470,6 +561,10 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             "platform payment paid for nothing due: credited, operators should check");
     }
     tx.commit().await?;
+    if resumed {
+        // Routes serve the workspace's services again.
+        crate::compute::routes::changed(state).await;
+    }
     Ok(())
 }
 
@@ -496,8 +591,212 @@ pub async fn tick(state: &AppState) -> AppResult<()> {
     .fetch_all(&state.db)
     .await?;
     check_links(state, links).await?;
-    expire_pending(state, OffsetDateTime::now_utc()).await?;
+    let now = OffsetDateTime::now_utc();
+    expire_pending(state, now).await?;
+    advance_periods(state, now).await?;
     Ok(())
+}
+
+/// The renewal steps in order: reminders 7 days and 1 day before the end, then grace, then
+/// suspension. Each is mailed to the owners once (`workspaces.renewal_notice`).
+const STEPS: [&str; 4] = ["d7", "d1", "grace", "suspended"];
+
+fn step_rank(step: Option<&str>) -> Option<usize> {
+    step.and_then(|s| STEPS.iter().position(|x| *x == s))
+}
+
+/// Renewal reminders, grace and suspension of prepaid workspaces (platform-billing.md
+/// "Prepaid plans"); a period whose next plan is free just ends. Returns the steps taken.
+pub async fn advance_periods(state: &AppState, now: OffsetDateTime) -> AppResult<usize> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workspaces WHERE period_end IS NOT NULL AND status IN ('active', 'grace') \
+         AND period_end <= $1 ORDER BY period_end LIMIT 500",
+    )
+    .bind(now + RENEW_FROM)
+    .fetch_all(&state.db)
+    .await?;
+    let mut taken = 0;
+    let mut suspended = false;
+    for workspace_id in ids {
+        let mut tx = state.db.begin().await?;
+        let row: Option<Billing> =
+            sqlx::query_as(concat!("SELECT ", billing_columns!(), " FROM workspaces WHERE id = $1 FOR UPDATE"))
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(row) = row else { continue };
+        let Some(end) = row.period_end else { continue };
+        let Some(due) = due_of(&state.db, workspace_id, &row, now).await? else {
+            // The next plan is free (a downgrade at the period end): the paid period ends.
+            if now >= end {
+                sqlx::query(
+                    "UPDATE workspaces SET status = 'active', period_start = NULL, period_end = NULL, \
+                         renewal_notice = NULL, updated_at = now() WHERE id = $1",
+                )
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                taken += 1;
+            }
+            continue;
+        };
+        let step = if now >= end + GRACE {
+            "suspended"
+        } else if now >= end {
+            "grace"
+        } else if now >= end - Duration::days(1) {
+            "d1"
+        } else {
+            "d7"
+        };
+        if step_rank(row.renewal_notice.as_deref()) >= step_rank(Some(step)) {
+            continue;
+        }
+        let status = match step {
+            "grace" | "suspended" => step,
+            _ => row.status.as_str(),
+        };
+        sqlx::query("UPDATE workspaces SET renewal_notice = $2, status = $3, updated_at = now() WHERE id = $1")
+            .bind(workspace_id)
+            .bind(step)
+            .bind(status)
+            .execute(&mut *tx)
+            .await?;
+        let action = match step {
+            "grace" => "workspace.grace",
+            "suspended" => "workspace.suspended",
+            _ => "workspace.payment_due",
+        };
+        repo::audit::insert(
+            &mut *tx,
+            &AuditCtx::system()
+                .event(Some(workspace_id), action)
+                .resource(Resource::new("workspace", workspace_id, &row.name))
+                .meta(json!({
+                    "step": step,
+                    "plan": due.plan,
+                    "amount_idr": due.amount_idr,
+                    "period_end": end.unix_timestamp(),
+                })),
+        )
+        .await?;
+        tx.commit().await?;
+        mail_owners(state, workspace_id, &row, step, &due, end).await;
+        taken += 1;
+        suspended |= step == "suspended";
+    }
+    if suspended {
+        // The routers answer `503 suspended` for its services.
+        crate::compute::routes::changed(state).await;
+    }
+    Ok(taken)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// `Rp 320.000`.
+fn rupiah(amount: i64) -> String {
+    let digits = amount.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    format!("Rp {out}")
+}
+
+fn day(at: OffsetDateTime) -> String {
+    let local = at.to_offset(WIB);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} WIB",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute()
+    )
+}
+
+/// The renewal mail of `step` to the workspace's owners; without a sender the audit event is
+/// the only notice.
+async fn mail_owners(state: &AppState, workspace_id: Uuid, row: &Billing, step: &str, due: &Due, end: OffsetDateTime) {
+    let auth = &state.config.auth;
+    let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
+    let owners: Vec<String> = match sqlx::query_scalar(
+        "SELECT a.email FROM memberships m JOIN accounts a ON a.id = m.account_id \
+         WHERE m.workspace_id = $1 AND m.role = 'owner' ORDER BY a.email",
+    )
+    .bind(workspace_id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(owners) => owners,
+        Err(err) => {
+            tracing::warn!(error = %err, %workspace_id, "renewal mail: owners not read");
+            return;
+        }
+    };
+    let (subject, paragraphs) = renewal_text(row, step, due, end, &state.config.public_dashboard_url);
+    for to in owners {
+        let mail = crate::mailer::Mail {
+            smtp: smtp.clone(),
+            from: from.clone(),
+            to,
+            subject: subject.clone(),
+            text: paragraphs.join("\n\n"),
+            html: format!(
+                "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
+                paragraphs.iter().map(|p| format!("<p>{}</p>", escape(p))).collect::<String>()
+            ),
+        };
+        if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
+            tracing::warn!(%workspace_id, step, "renewal mail not queued");
+        }
+    }
+}
+
+/// Subject and paragraphs of a renewal mail.
+fn renewal_text(row: &Billing, step: &str, due: &Due, end: OffsetDateTime, console: &str) -> (String, Vec<String>) {
+    let plan = due.plan.as_deref().unwrap_or("pro");
+    let amount = rupiah(due.amount_idr);
+    let link = format!("{}/w/{}", console.trim_end_matches('/'), row.slug);
+    let name = &row.name;
+    match step {
+        "grace" => (
+            format!("Payment overdue for {name}"),
+            vec![
+                format!(
+                    "The {plan} plan of {name} ended on {} and the next month ({amount}) is not paid yet.",
+                    day(end)
+                ),
+                format!(
+                    "Everything keeps running until {}. After that its services stop; its data is kept.",
+                    day(end + GRACE)
+                ),
+                format!("Pay here: {link}"),
+            ],
+        ),
+        "suspended" => (
+            format!("{name} is suspended"),
+            vec![
+                format!("The {plan} plan of {name} was not paid, so its services are stopped. Its data is kept."),
+                format!("Pay {amount} to start a new month and resume it: {link}"),
+            ],
+        ),
+        _ => (
+            format!("{name}: your Oxarium plan renews on {}", day(end)),
+            vec![
+                format!("The next month of the {plan} plan of {name} costs {amount}, paid before {}.", day(end)),
+                format!("Pay here: {link}"),
+                "Plans are paid up front; nothing is charged automatically.".to_owned(),
+            ],
+        ),
+    }
 }
 
 /// Deletes pending workspaces whose time to pay is over (they hold nothing).

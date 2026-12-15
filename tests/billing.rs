@@ -1516,3 +1516,138 @@ async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
     }
     shop.close().await;
 }
+
+/// Prepaid renewals (platform-billing.md "Prepaid plans"): reminders 7 days and 1 day before
+/// the end, 3 days of grace, then suspension; paying resumes it with a new month, and paying
+/// on time continues from the current end.
+#[tokio::test]
+async fn a_renewal_is_reminded_then_graced_then_suspended() {
+    use oxarium_backend::platform::prepaid;
+    use time::{Duration, OffsetDateTime};
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+    let rfc =
+        |v: &Value| OffsetDateTime::parse(v.as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap();
+
+    let ws = paid_workspace(&shop, "Renews").await;
+    let plan_path = format!("/v1/workspaces/{ws}/plan");
+
+    // The period ends in 6 days: the renewal is due and reminded once.
+    let end = OffsetDateTime::now_utc() + Duration::days(6);
+    sqlx::query("UPDATE workspaces SET period_start = $2 - interval '1 month', period_end = $2 WHERE id = $1")
+        .bind(ws)
+        .bind(end)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let plan = app.get(&plan_path, &owner.auth).await;
+    assert_eq!(
+        (&plan.body["due"]["purpose"], &plan.body["due"]["amount_idr"]),
+        (&json!("renewal"), &json!(320_000)),
+        "{}",
+        plan.text
+    );
+    let now = OffsetDateTime::now_utc();
+    let subjects = || {
+        app.state.mailer.captured().into_iter().map(|m| m.subject).filter(|s| s.contains("Renews")).collect::<Vec<_>>()
+    };
+    assert_eq!(prepaid::advance_periods(&app.state, now).await.unwrap(), 1);
+    assert_eq!(prepaid::advance_periods(&app.state, now).await.unwrap(), 0, "once per step");
+    assert_eq!(prepaid::advance_periods(&app.state, end - Duration::hours(12)).await.unwrap(), 1, "the day before");
+    let mails = subjects();
+    assert_eq!(mails.len(), 2, "{mails:?}");
+    assert!(mails.iter().all(|s| s.contains("renews on")), "{mails:?}");
+
+    // Unpaid at the end: grace, everything still works.
+    assert_eq!(prepaid::advance_periods(&app.state, end + Duration::hours(1)).await.unwrap(), 1);
+    assert_eq!(app.get(&plan_path, &owner.auth).await.body["status"], "grace");
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "Still" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+
+    // Three days later: suspended, nothing new starts.
+    assert_eq!(prepaid::advance_periods(&app.state, end + prepaid::GRACE + Duration::hours(1)).await.unwrap(), 1);
+    assert_eq!(app.get(&plan_path, &owner.auth).await.body["status"], "suspended");
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "New" }))
+        .await
+        .assert(StatusCode::CONFLICT, "payment_required");
+    let mails = subjects();
+    assert!(mails.iter().any(|s| s.contains("overdue")) && mails.iter().any(|s| s.contains("suspended")), "{mails:?}");
+
+    // Paying resumes it with a month from today, and the notices start over.
+    pay_platform(&shop, ws).await;
+    let plan = app.get(&plan_path, &owner.auth).await;
+    assert_eq!((&plan.body["status"], &plan.body["due"]), (&json!("active"), &Value::Null), "{}", plan.text);
+    let start = rfc(&plan.body["period_start"]);
+    // Time is simulated only for the job: "the day paid" is the real now, not the old end.
+    assert!(
+        (OffsetDateTime::now_utc() - start).abs() < Duration::minutes(1),
+        "a suspended workspace starts a new month on the day paid"
+    );
+    assert_ne!(start.unix_timestamp(), end.unix_timestamp(), "not continued from the old end");
+    assert_eq!(rfc(&plan.body["period_end"]), prepaid::add_month(start));
+    let count = |action: &'static str| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = $2")
+            .bind(ws)
+            .bind(action)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        (
+            count("workspace.payment_due").await,
+            count("workspace.grace").await,
+            count("workspace.suspended").await,
+            count("workspace.resumed").await
+        ),
+        (2, 1, 1, 1)
+    );
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "New" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+
+    // On time: the next month continues from the current end.
+    let ws2 = paid_workspace(&shop, "On time").await;
+    let end2 = OffsetDateTime::now_utc() + Duration::days(3);
+    sqlx::query("UPDATE workspaces SET period_end = $2 WHERE id = $1")
+        .bind(ws2)
+        .bind(end2)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    pay_platform(&shop, ws2).await;
+    let plan = app.get(&format!("/v1/workspaces/{ws2}/plan"), &owner.auth).await;
+    assert_eq!(rfc(&plan.body["period_start"]).unix_timestamp(), end2.unix_timestamp(), "{}", plan.text);
+    assert_eq!(rfc(&plan.body["period_end"]).unix_timestamp(), prepaid::add_month(end2).unix_timestamp());
+    shop.close().await;
+}
+
+/// A pro workspace with its first month paid.
+async fn paid_workspace(shop: &Shop, name: &str) -> Uuid {
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    let r = app.post("/v1/workspaces", &owner.auth, json!({ "name": name, "plan": "pro" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    pay_platform(shop, ws).await;
+    let plan = app.get(&format!("/v1/workspaces/{ws}/plan"), &owner.auth).await;
+    assert_eq!(plan.body["status"], "active", "{}", plan.text);
+    ws
+}
+
+/// Pays what the workspace owes now: its checkout, marked paid in the platform project.
+async fn pay_platform(shop: &Shop, ws: Uuid) {
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    let r = app.post_empty(&format!("/v1/workspaces/{ws}/plan/checkout"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT payment_id FROM platform_payments WHERE workspace_id = $1 AND status = 'open' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(ws)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    shop.exec(&format!("UPDATE billing.payments SET status = 'paid', paid_at = now() WHERE id = '{id}'")).await;
+}

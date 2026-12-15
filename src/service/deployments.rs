@@ -173,6 +173,8 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     if repo::admin_console::project_suspended(&mut *conn, env.project_id).await? {
         return Err(crate::service::admin_console::project_suspended());
     }
+    // A workspace pending or suspended for its plan's payment starts nothing.
+    crate::platform::prepaid::require_running(&mut *conn, env.workspace_id).await?;
     let (status, message, detail) = match &plan.failure {
         Some((message, detail)) => (DeploymentStatus::Failed, Some(*message), Some(detail.as_str())),
         None => (DeploymentStatus::Queued, None, None),
