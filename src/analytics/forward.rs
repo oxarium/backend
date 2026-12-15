@@ -312,24 +312,41 @@ impl Forward {
 
     /// Adds counted chunks to the buffer.
     pub fn enqueue(self: &Arc<Self>, chunks: &[Chunk]) {
+        let mut lines = Vec::new();
         let mut line = Vec::new();
-        let (mut n, mut bytes) = (0, 0);
-        let mut kicked = HashMap::new();
-        let mut loose = Vec::new();
         for chunk in chunks {
             for event in &chunk.events {
                 line.clear();
                 write_line(&mut line, chunk, event);
-                let env = chunk.target(event).environment_id;
-                n += 1;
-                bytes += line.len();
-                match self.map.cached(env) {
-                    Some(shard) => {
-                        let lane = kicked.entry(shard).or_insert_with(|| self.lane(shard));
-                        lane.push(env, &line);
-                    }
-                    None => loose.push(Loose { environment_id: env, line: line.clone(), not_before: None }),
+                lines.push((chunk.target(event).environment_id, line.clone()));
+            }
+        }
+        self.enqueue_routed(lines);
+    }
+
+    /// Adds lines already in `oxa-analytics`'s wire form (one NDJSON line each, with its
+    /// newline): Oxarium's own server events (`analytics::server`). `false`: no room.
+    pub fn enqueue_lines(self: &Arc<Self>, lines: Vec<(Uuid, Vec<u8>)>) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        self.enqueue_routed(lines);
+        true
+    }
+
+    fn enqueue_routed(self: &Arc<Self>, lines: Vec<(Uuid, Vec<u8>)>) {
+        let (mut n, mut bytes) = (0, 0);
+        let mut kicked = HashMap::new();
+        let mut loose = Vec::new();
+        for (env, line) in lines {
+            n += 1;
+            bytes += line.len();
+            match self.map.cached(env) {
+                Some(shard) => {
+                    let lane = kicked.entry(shard).or_insert_with(|| self.lane(shard));
+                    lane.push(env, &line);
                 }
+                None => loose.push(Loose { environment_id: env, line, not_before: None }),
             }
         }
         if n == 0 {

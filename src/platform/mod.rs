@@ -40,6 +40,11 @@ pub struct PlatformConfig {
     pub seller: invoices::Party,
     /// The platform's Midtrans and Xendit keys (platform-billing.md "Gateways").
     pub gateways: gateways::Gateways,
+    /// `PLATFORM_ANALYTICS_ENVIRONMENT`: the operator's own site, where console sign-ins and
+    /// platform payments become events (insights.md "Payments become events"), as an
+    /// environment id or `<workspace-slug>/<project-slug>` (its production environment).
+    /// Unset: none are sent.
+    pub analytics_environment: Option<String>,
 }
 
 pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> PlatformConfig {
@@ -59,7 +64,7 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
             ok(w) && ok(p)
         });
         if uuid::Uuid::parse_str(&raw).is_err() && !slugs {
-            errors.push(format!("{name} must be a project id or <workspace-slug>/<project-slug>"));
+            errors.push(format!("{name} must be an id or <workspace-slug>/<project-slug>"));
         }
         Some(raw)
     };
@@ -71,7 +76,16 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
         address: text("PLATFORM_LEGAL_ADDRESS"),
         tax_id: text("PLATFORM_TAX_ID"),
     };
-    PlatformConfig { enabled, billing_project, billing_project_usd, free: free::parse(get, errors), seller, gateways: gateways::parse(get, errors) }
+    let analytics_environment = project("PLATFORM_ANALYTICS_ENVIRONMENT", errors);
+    PlatformConfig {
+        enabled,
+        billing_project,
+        billing_project_usd,
+        free: free::parse(get, errors),
+        seller,
+        gateways: gateways::parse(get, errors),
+        analytics_environment,
+    }
 }
 
 impl PlatformConfig {
