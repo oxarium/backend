@@ -12,6 +12,7 @@ pub mod mail_quota;
 pub mod meter;
 pub mod notify;
 pub mod prepaid;
+pub mod review;
 pub mod service;
 pub mod usage;
 

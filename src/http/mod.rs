@@ -333,6 +333,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
         .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
         .route("/v1/admin/workspaces/{workspace_id}/currency", post(platform::admin_set_currency))
+        .route("/v1/admin/platform-payments/{payment_id}/review", post(platform::admin_review))
         .route("/v1/admin/platform-invoices/{invoice_id}/void", post(platform::admin_void))
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))

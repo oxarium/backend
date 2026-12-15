@@ -112,6 +112,16 @@ pub async fn admin_set_currency(
     Ok(Json(service::admin_set_currency(&state, &op.caller, path_id(&workspace_id)?, req).await?))
 }
 
+/// `POST /v1/admin/platform-payments/{id}/review` (admin.md "Reviewing manual payments").
+pub async fn admin_review(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(payment_id): Path<String>,
+    ApiJson(req): ApiJson<crate::platform::review::ReviewRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::platform::review::review(&state, &op.caller, path_id(&payment_id)?, req).await?))
+}
+
 pub async fn admin_void(
     State(state): State<AppState>,
     op: OperatorAuth,
