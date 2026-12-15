@@ -199,6 +199,18 @@ pub async fn review(
 ) -> AppResult<Payment> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::BillingAdmin, project.id)?;
+    review_in(state, caller, &project, payment_id, req).await
+}
+
+/// The review once access is checked: the project's admins above, and the platform's
+/// operators for platform payments (admin.md "Reviewing manual payments").
+pub async fn review_in(
+    state: &AppState,
+    caller: &Caller,
+    project: &crate::repo::projects::ProjectRow,
+    payment_id: Uuid,
+    req: ReviewRequest,
+) -> AppResult<Payment> {
     ensure_ready(state)?;
     let approve = match req.decision.as_deref() {
         Some("approve") => true,
@@ -210,7 +222,7 @@ pub async fn review(
     if note.as_deref().is_some_and(|n| n.chars().count() > 500) {
         return Err(AppError::field("note", "too_long"));
     }
-    let row = payment_in(state, &project, payment_id).await?;
+    let row = payment_in(state, project, payment_id).await?;
     let not_waiting = || AppError::conflict(ErrorCode::Conflict, "This payment is not waiting for review.");
     if row.status != PaymentStatus::AwaitingReview {
         return Err(not_waiting());
@@ -355,6 +367,8 @@ pub async fn store_proof(
     drop(conn);
     // A platform payment waits for an operator (platform-billing.md "Operator notifications").
     crate::platform::notify::payment(state, &row, crate::platform::notify::PaymentEvent::AwaitingReview).await;
+    // A platform payment now waits for an operator (admin.md "Reviewing manual payments").
+    crate::platform::prepaid::awaiting_review(state, payment.id).await;
     Ok(())
 }
 
@@ -367,8 +381,18 @@ pub async fn proof(
 ) -> AppResult<(String, Bytes)> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::BillingDataRead, project.id)?;
+    proof_in(state, caller, &project, payment_id).await
+}
+
+/// The newest proof once access is checked (also the operators', for platform payments).
+pub async fn proof_in(
+    state: &AppState,
+    caller: &Caller,
+    project: &crate::repo::projects::ProjectRow,
+    payment_id: Uuid,
+) -> AppResult<(String, Bytes)> {
     ensure_ready(state)?;
-    let row = payment_in(state, &project, payment_id).await?;
+    let row = payment_in(state, project, payment_id).await?;
     let proof = row.proofs.last().ok_or_else(AppError::not_found)?;
     // Only keys this module wrote for this payment are ever fetched.
     let prefix = format!("billing/{}/proofs/{}/", project.workspace_id, row.id);

@@ -63,6 +63,20 @@ pub struct Due {
     pub due_key: String,
 }
 
+/// A platform payment's payer uploaded a transfer proof: it waits for an operator (admin.md
+/// "Reviewing manual payments"). Not a platform payment: nothing happens. Never fails.
+pub async fn awaiting_review(state: &AppState, payment_id: Uuid) {
+    let marked = sqlx::query(
+        "UPDATE platform_payments SET review_at = COALESCE(review_at, now()) WHERE payment_id = $1 AND status = 'open'",
+    )
+    .bind(payment_id)
+    .execute(&state.db)
+    .await;
+    if let Err(err) = marked {
+        tracing::warn!(error = %err, %payment_id, "marking a platform payment for review failed");
+    }
+}
+
 /// The deprecated `amount_idr` copy: the amount while the currency is IDR.
 pub fn idr(amount: i64, currency: &str) -> Option<i64> {
     (currency == "IDR").then_some(amount)
@@ -80,6 +94,7 @@ pub async fn has_paid(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) -> AppR
 
 /// Sets the workspace's currency; open checkouts in another currency no longer count (they
 /// expire here, and a late payment of one is left to operators, never applied or credited).
+/// A transfer whose proof waits for review stays open: an operator still settles it.
 pub async fn change_currency(
     tx: &mut Transaction<'_, Postgres>,
     audit: &AuditCtx,
@@ -89,11 +104,14 @@ pub async fn change_currency(
     to: &str,
 ) -> AppResult<()> {
     repo::workspaces::set_currency(&mut **tx, workspace_id, to).await?;
-    sqlx::query("UPDATE platform_payments SET status = 'expired' WHERE workspace_id = $1 AND status = 'open' AND currency <> $2")
-        .bind(workspace_id)
-        .bind(to)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "UPDATE platform_payments SET status = 'expired' \
+         WHERE workspace_id = $1 AND status = 'open' AND currency <> $2 AND review_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
     repo::audit::insert(
         &mut **tx,
         &audit
@@ -432,6 +450,15 @@ struct Platform {
 
 /// The billing project collecting `currency` (platform-billing.md "Currencies").
 async fn platform(state: &AppState, currency: &str) -> AppResult<Platform> {
+    platform_project_of(state, currency).await
+}
+
+/// The billing project that collects `currency` (for the operators' review).
+pub async fn billing_project(state: &AppState, currency: &str) -> AppResult<repo::projects::ProjectRow> {
+    Ok(platform(state, currency).await?.project)
+}
+
+async fn platform_project_of(state: &AppState, currency: &str) -> AppResult<Platform> {
     let named = state.config.platform.billing_project_for(currency).ok_or_else(|| {
         AppError::conflict(
             ErrorCode::BillingNotReady,
@@ -661,6 +688,7 @@ pub async fn refresh(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
 async fn check_links(state: &AppState, links: Vec<PaymentLink>) -> AppResult<()> {
     let mut paid = Vec::new();
     let mut closed = Vec::new();
+    let mut reviewing = Vec::new();
     // Each currency's payments live in its own billing project.
     for currency in super::CURRENCIES {
         let mine: Vec<PaymentLink> = links.iter().filter(|l| l.currency == *currency).cloned().collect();
@@ -672,6 +700,8 @@ async fn check_links(state: &AppState, links: Vec<PaymentLink>) -> AppResult<()>
         for link in mine {
             match payments::get(&mut conn, link.payment_id).await? {
                 Some(row) if row.status == PaymentStatus::Paid => paid.push(link),
+                // A transfer with its proof waits for an operator however long it takes.
+                Some(row) if row.status == PaymentStatus::AwaitingReview => reviewing.push(link.payment_id),
                 Some(row) if row.status.is_open() && link.expires_at > OffsetDateTime::now_utc() => {}
                 // Expired, failed, refunded or gone: the checkout no longer pays.
                 _ => closed.push(link.payment_id),
@@ -679,10 +709,21 @@ async fn check_links(state: &AppState, links: Vec<PaymentLink>) -> AppResult<()>
         }
     }
     if !closed.is_empty() {
-        sqlx::query("UPDATE platform_payments SET status = 'expired' WHERE payment_id = ANY($1) AND status = 'open'")
-            .bind(&closed)
-            .execute(&state.db)
-            .await?;
+        sqlx::query(
+            "UPDATE platform_payments SET status = 'expired', review_at = NULL WHERE payment_id = ANY($1) AND status = 'open'",
+        )
+        .bind(&closed)
+        .execute(&state.db)
+        .await?;
+    }
+    if !reviewing.is_empty() {
+        // The proof upload marks it at once; this catches one whose mark was lost.
+        sqlx::query(
+            "UPDATE platform_payments SET review_at = now() WHERE payment_id = ANY($1) AND status = 'open' AND review_at IS NULL",
+        )
+        .bind(&reviewing)
+        .execute(&state.db)
+        .await?;
     }
     for link in paid {
         apply(state, &link).await?;
@@ -857,7 +898,7 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
 }
 
 async fn settle(tx: &mut Transaction<'_, Postgres>, payment_id: Uuid, status: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE platform_payments SET status = $2, settled_at = now() WHERE payment_id = $1")
+    sqlx::query("UPDATE platform_payments SET status = $2, settled_at = now(), review_at = NULL WHERE payment_id = $1")
         .bind(payment_id)
         .bind(status)
         .execute(&mut **tx)
@@ -1020,6 +1061,13 @@ fn day(at: OffsetDateTime) -> String {
 /// The renewal mail of `step` to the workspace's owners; without a sender the audit event is
 /// the only notice.
 async fn mail_owners(state: &AppState, workspace_id: Uuid, row: &Billing, step: &str, due: &Due, end: OffsetDateTime) {
+    let (subject, paragraphs) = renewal_text(row, step, due, end, &state.config.public_dashboard_url);
+    mail_to_owners(state, workspace_id, &subject, &paragraphs).await;
+}
+
+/// Mails the workspace's owners (plain text and the same paragraphs as HTML). Never fails:
+/// without mail configured, or with a send refused, it logs and goes on.
+pub async fn mail_to_owners(state: &AppState, workspace_id: Uuid, subject: &str, paragraphs: &[String]) {
     let auth = &state.config.auth;
     let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
     let owners: Vec<String> = match sqlx::query_scalar(
@@ -1032,17 +1080,16 @@ async fn mail_owners(state: &AppState, workspace_id: Uuid, row: &Billing, step: 
     {
         Ok(owners) => owners,
         Err(err) => {
-            tracing::warn!(error = %err, %workspace_id, "renewal mail: owners not read");
+            tracing::warn!(error = %err, %workspace_id, "billing mail: owners not read");
             return;
         }
     };
-    let (subject, paragraphs) = renewal_text(row, step, due, end, &state.config.public_dashboard_url);
     for to in owners {
         let mail = crate::mailer::Mail {
             smtp: smtp.clone(),
             from: from.clone(),
             to,
-            subject: subject.clone(),
+            subject: subject.to_owned(),
             text: paragraphs.join("\n\n"),
             html: format!(
                 "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
@@ -1050,7 +1097,7 @@ async fn mail_owners(state: &AppState, workspace_id: Uuid, row: &Billing, step: 
             ),
         };
         if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
-            tracing::warn!(%workspace_id, step, "renewal mail not queued");
+            tracing::warn!(%workspace_id, subject, "billing mail not queued");
         }
     }
 }
@@ -1108,8 +1155,11 @@ pub async fn expire_pending(state: &AppState, now: OffsetDateTime) -> AppResult<
         refresh(state, workspace_id).await?;
         let mut tx = state.db.begin().await?;
         let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT name, slug FROM workspaces WHERE id = $1 AND status = 'pending_payment' \
-             AND pending_until <= $2 FOR UPDATE",
+            "SELECT name, slug FROM workspaces w WHERE id = $1 AND status = 'pending_payment' \
+             AND pending_until <= $2 \
+             AND NOT EXISTS (SELECT 1 FROM platform_payments pp WHERE pp.workspace_id = w.id \
+                             AND pp.status = 'open' AND pp.review_at IS NOT NULL) \
+             FOR UPDATE",
         )
         .bind(workspace_id)
         .bind(now)
