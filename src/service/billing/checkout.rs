@@ -737,6 +737,37 @@ fn receipt_mail(payment: &PaymentRow, project_name: &str, link: &str) -> (String
     (subject, body)
 }
 
+fn analytics_props(p: &PaymentRow) -> serde_json::Map<String, Value> {
+    let mut props = serde_json::Map::new();
+    props.insert("product".into(), Value::String(p.product_key.clone()));
+    props.insert("kind".into(), Value::String(p.kind.as_str().into()));
+    if let Some(method) = p.method {
+        props.insert("method".into(), Value::String(method.as_str().into()));
+    }
+    props
+}
+
+/// One billing event in the payment's environment, by its end user when billing knows one.
+async fn send_event(
+    state: &AppState,
+    p: &PaymentRow,
+    name: &'static str,
+    revenue: i64,
+    props: serde_json::Map<String, Value>,
+) {
+    let event = crate::analytics::server::ServerEvent {
+        environment_id: p.environment_id,
+        name,
+        source: "server",
+        user_id: p.user_id.map(|u| u.to_string()),
+        revenue_minor: Some(revenue),
+        currency: Some(p.currency.clone()),
+        props,
+        ..Default::default()
+    };
+    crate::analytics::server::send(state, event).await;
+}
+
 /// Whether `payment` pays for a workspace's plan (platform billing) rather than a project's
 /// own product: its seller is then the platform, and its invoice mail replaces the receipt.
 pub(crate) async fn is_platform(state: &AppState, payment: &PaymentRow) -> AppResult<bool> {
@@ -771,7 +802,8 @@ pub async fn settle(
     let link = receipt_url(state, slug, payment.id).await?;
     let (subject, body) = receipt_mail(payment, &project_name, &link);
     // A platform payment's invoice mail (platform::invoices) is its receipt: one mail, not two.
-    let mail = if is_platform(state, payment).await? { None } else { Some(Mail { subject: &subject, body: &body }) };
+    let platform = is_platform(state, payment).await?;
+    let mail = if platform { None } else { Some(Mail { subject: &subject, body: &body }) };
     let mut conn = connect(state, workspace_id).await?;
     let paid = payments::settle(&mut conn, payment.id, cause, mail.as_ref()).await?;
     drop(conn);
@@ -783,6 +815,20 @@ pub async fn settle(
     }
     if paid.as_ref().is_some_and(|p| p.kind == ProductKind::TopUp) {
         crate::billing::touch_entries(state, workspace_id).await;
+    }
+    // Analytics v2 (insights.md "Payments become events"): a platform payment is the
+    // platform's own `purchase`, sent when it is applied.
+    if let Some(p) = paid.as_ref().filter(|p| !platform && p.mode == Mode::Live) {
+        let renewal = p.metadata.get("renewal_of").is_some();
+        let name = match p.kind {
+            ProductKind::Subscription if !renewal => "subscription_started",
+            _ => "purchase",
+        };
+        let mut props = analytics_props(p);
+        if renewal {
+            props.insert("renewal".into(), Value::Bool(true));
+        }
+        send_event(state, p, name, p.amount, props).await;
     }
     Ok(paid)
 }
@@ -813,6 +859,11 @@ pub async fn refund(
     }
     if done.as_ref().is_some_and(|r| r.clawed_back > 0) {
         crate::billing::touch_entries(state, workspace_id).await;
+    }
+    if let Some(r) = done.as_ref().filter(|r| r.payment.mode == Mode::Live && r.amount > 0)
+        && !is_platform(state, &r.payment).await?
+    {
+        send_event(state, &r.payment, "refund", -r.amount, analytics_props(&r.payment)).await;
     }
     Ok(done)
 }

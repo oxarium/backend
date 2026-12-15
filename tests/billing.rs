@@ -2259,3 +2259,104 @@ async fn pay_platform(shop: &Shop, ws: Uuid) {
     .unwrap();
     shop.exec(&format!("UPDATE billing.payments SET status = 'paid', paid_at = now() WHERE id = '{id}'")).await;
 }
+
+/// A fake `oxa-analytics` shard on a Unix socket: every ingested line (insights.md "Payments
+/// become events").
+fn analytics_shard(
+    path: &std::path::Path,
+) -> (std::sync::Arc<std::sync::Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    let stored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    let keep = stored.clone();
+    let ingest = move |body: axum::body::Bytes| {
+        let keep = keep.clone();
+        async move {
+            for line in body.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                keep.lock().unwrap().push(serde_json::from_slice::<Value>(line).unwrap());
+            }
+            StatusCode::ACCEPTED
+        }
+    };
+    let router = axum::Router::new().route("/internal/v1/ingest", axum::routing::post(ingest));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (stored, task)
+}
+
+/// A live payment is a `purchase` of its end user in analytics v2, and its refund a negative
+/// `refund` (insights.md "Payments become events").
+#[tokio::test]
+async fn live_payments_and_refunds_become_analytics_events() {
+    let dir = std::env::temp_dir().join(format!("oxa-money-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("analytics.sock");
+    let shard_url = format!("unix:{}", socket.display());
+    let shop = Shop::open_with(&[
+        ("APPS_DOMAIN", "apps.example.test"),
+        ("HTTP_ROUTER_IMAGE", "registry.example/oxarium-http-router:0.4.0"),
+        ("ANALYTICS_V2", "on"),
+        ("ANALYTICS_V2_SHARD", &shard_url),
+    ])
+    .await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    let r = app
+        .patch(&format!("/v1/projects/{}/analytics/settings", shop.project), &owner.auth, json!({ "enabled": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (stored, server) = analytics_shard(&socket);
+    let worker = oxarium_backend::analytics::spawn_worker(&app.state);
+    let dave = shop.stack.user("dave@example.com").await;
+    shop.product(json!({ "key": "course", "name": "Course", "kind": "one_time", "amount": 250_000 })).await;
+    let bank = json!({ "methods": ["manual_transfer"], "bank": { "name": "BCA", "account_number": "1234567890", "account_holder": "PT Acme" } });
+    shop.connect("manual", "live", bank).await;
+    let (created, path) = shop.checkout(json!({ "product": "course", "user_id": dave }), "order-a1").await;
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(shop.form(&format!("{path}/method"), "method=manual_transfer").await.status, StatusCode::SEE_OTHER);
+    let (form_type, body) = multipart("proof.png", "image/png", b"\x89PNG\r\n\x1a\n-not-really-a-picture-");
+    let req = shop.request(Method::POST, &format!("{path}/proof"), None).header("content-type", form_type);
+    assert_eq!(shop.send(req.body(Body::from(body)).unwrap()).await.status, StatusCode::SEE_OTHER);
+    let base = format!("/v1/projects/{}/payments/{id}", shop.project);
+    let paid = app.post(&format!("{base}/review"), &owner.auth, json!({ "decision": "approve" })).await;
+    assert_eq!(paid.status, StatusCode::OK, "{}", paid.text);
+    let amount = shop.payment(&id).await["amount"].as_i64().unwrap();
+    let mut req = common::build(
+        Method::POST,
+        &format!("{base}/mark-refunded"),
+        &owner.auth,
+        Some(json!({ "amount": 100_000, "reason": "goodwill" })),
+    );
+    req.headers_mut().insert("idempotency-key", "refund-a1".parse().unwrap());
+    assert_eq!(app.send(req).await.status, StatusCode::OK);
+
+    let seen = |name: &str| stored.lock().unwrap().iter().find(|e| e["name"] == name).cloned();
+    for _ in 0..100 {
+        if seen("refund").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let purchase = seen("purchase").expect("a purchase event");
+    assert_eq!(
+        (
+            &purchase["environment_id"],
+            &purchase["source"],
+            &purchase["user_id"],
+            &purchase["revenue_minor"],
+            &purchase["currency"]
+        ),
+        (&json!(shop.environment), &json!("server"), &json!(dave.to_string()), &json!(amount), &json!("IDR")),
+        "{purchase}"
+    );
+    assert_eq!(
+        (&purchase["props"]["product"], &purchase["props"]["method"]),
+        (&json!("course"), &json!("manual_transfer"))
+    );
+    let refund = seen("refund").expect("a refund event");
+    assert_eq!(refund["revenue_minor"], json!(-100_000), "{refund}");
+    worker.abort();
+    server.abort();
+    shop.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -943,6 +943,7 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         tracing::warn!(workspace_id = %link.workspace_id, payment_id = %link.payment_id, %meta,
             "platform payment paid for nothing due: credited, operators should check");
     }
+    let bought = line.as_ref().and_then(|l| l.plan.clone());
     let invoice = match line {
         Some(line) => {
             super::invoices::issue(
@@ -962,6 +963,9 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     if let Some(invoice) = invoice {
         super::invoices::mail(state, invoice).await;
     }
+    if workspace.is_some() {
+        purchase_event(state, link, bought).await;
+    }
     // A created workspace's plan starts now (compute.md "Plan limits").
     super::limits::plan_changed(state, link.workspace_id).await;
     if resumed {
@@ -972,6 +976,36 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     resized.dedup();
     crate::compute::attention(state, &resized).await;
     Ok(())
+}
+
+/// The platform's own `purchase` in `PLATFORM_ANALYTICS_ENVIRONMENT` (insights.md "Payments
+/// become events"), by the workspace's first owner: renewals are opened by the minute job, so
+/// who opened a checkout is not what the platform knows.
+async fn purchase_event(state: &AppState, link: &PaymentLink, plan: Option<String>) {
+    let Some(environment_id) = crate::analytics::server::platform_environment(state).await else { return };
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM memberships WHERE workspace_id = $1 AND role = 'owner' ORDER BY joined_at, account_id LIMIT 1",
+    )
+    .bind(link.workspace_id)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or_default();
+    let mut props = serde_json::Map::new();
+    props.insert("purpose".into(), json!(link.purpose));
+    if let Some(plan) = plan {
+        props.insert("plan".into(), json!(plan));
+    }
+    let event = crate::analytics::server::ServerEvent {
+        environment_id,
+        name: "purchase",
+        source: "platform",
+        user_id: owner.map(crate::analytics::server::account_user),
+        revenue_minor: Some(link.amount_idr),
+        currency: Some(link.currency.clone()),
+        props,
+        ..Default::default()
+    };
+    crate::analytics::server::send(state, event).await;
 }
 
 async fn settle(tx: &mut Transaction<'_, Postgres>, payment_id: Uuid, status: &str) -> Result<(), sqlx::Error> {
