@@ -1551,7 +1551,13 @@ async fn a_renewal_is_reminded_then_graced_then_suspended() {
     );
     let now = OffsetDateTime::now_utc();
     let subjects = || {
-        app.state.mailer.captured().into_iter().map(|m| m.subject).filter(|s| s.contains("Renews")).collect::<Vec<_>>()
+        app.state
+            .mailer
+            .captured()
+            .into_iter()
+            .map(|m| m.subject)
+            .filter(|s| s.contains("Renews") && !s.starts_with("Invoice"))
+            .collect::<Vec<_>>()
     };
     assert_eq!(prepaid::advance_periods(&app.state, now).await.unwrap(), 1);
     assert_eq!(prepaid::advance_periods(&app.state, now).await.unwrap(), 0, "once per step");
@@ -1570,6 +1576,12 @@ async fn a_renewal_is_reminded_then_graced_then_suspended() {
     // Three days later: suspended, nothing new starts.
     assert_eq!(prepaid::advance_periods(&app.state, end + prepaid::GRACE + Duration::hours(1)).await.unwrap(), 1);
     assert_eq!(app.get(&plan_path, &owner.auth).await.body["status"], "suspended");
+    // Operators hear of it through the notice outbox, once.
+    let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM operator_notices WHERE kind = 'workspace_suspended'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(notices, 1);
     app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "New" }))
         .await
         .assert(StatusCode::CONFLICT, "payment_required");
@@ -1912,6 +1924,11 @@ async fn an_operator_reviews_a_manual_platform_transfer() {
 
     // Approved: paid and applied at once, like a provider's notice; never twice.
     let (ws, id) = transfer("Approved").await;
+    // A customer's bank document: the operator's billing project shows it to its admins only.
+    let proof = format!("/v1/projects/{}/payments/{id}/proof", shop.project);
+    let developer = app.add_member(&owner.auth, owner.workspace_id, "ops-dev@example.com", "developer").await;
+    app.get(&proof, &developer.auth).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(app.get(&proof, &owner.auth).await.status, StatusCode::OK);
     // A member, not an operator: the admin route is not there for them.
     let member = app.add_member(&owner.auth, owner.workspace_id, "dev@example.com", "admin").await;
     app.post(&review(id), &member.auth, json!({ "decision": "approve" }))
@@ -1980,6 +1997,120 @@ async fn an_operator_reviews_a_manual_platform_transfer() {
     .await
     .unwrap();
     assert_eq!(reason, "other_currency");
+    shop.close().await;
+}
+
+/// Every paid platform payment is a numbered invoice in its currency, printable and mailed
+/// (platform-billing.md "Prepaid plans").
+#[tokio::test]
+async fn every_prepaid_payment_is_invoiced_in_its_currency() {
+    let shop = Shop::open_with(&[
+        ("PLATFORM_BILLING", "on"),
+        ("PLATFORM_BILLING_PROJECT", "biome/acme-shop"),
+        ("PLATFORM_BILLING_PROJECT_USD", "biome/usd-billing"),
+        ("PLATFORM_LEGAL_NAME", "PT Oxarium Cloud"),
+        ("PLATFORM_LEGAL_ADDRESS", "Jl. Sudirman 1\nJakarta"),
+        ("PLATFORM_TAX_ID", "01.234.567.8-901.000"),
+    ])
+    .await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+    let (usd_project, _) = app.create_project(&owner.auth, owner.workspace_id, "USD billing").await;
+    let base = format!("/v1/projects/{usd_project}/billing");
+    let r = app
+        .patch(&format!("{base}/settings"), &owner.auth, json!({ "currency": "USD", "allow_test_in_production": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let bank = json!({ "methods": ["manual_transfer"], "bank": { "name": "Wise", "account_number": "12345678", "account_holder": "Oxarium" } });
+    assert_eq!(app.put(&format!("{base}/connections/manual/test"), &owner.auth, bank).await.status, StatusCode::OK);
+    let create = async |name: &str, currency: &str| -> Uuid {
+        let r =
+            app.post("/v1/workspaces", &owner.auth, json!({ "name": name, "plan": "pro", "currency": currency })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        r.body["id"].as_str().unwrap().parse().unwrap()
+    };
+    let invoices = async |ws: Uuid| -> Vec<Value> {
+        let r = app.get(&format!("/v1/workspaces/{ws}/invoices"), &owner.auth).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body["data"].as_array().unwrap().clone()
+    };
+
+    // The customer's details come from the workspace, set before paying.
+    let rupiah = create("Rupiah", "IDR").await;
+    let details = format!("/v1/workspaces/{rupiah}/invoice-details");
+    assert_eq!(app.get(&details, &owner.auth).await.body, json!({ "name": null, "address": null, "tax_id": null }));
+    app.put(&details, &owner.auth, json!({ "name": "x".repeat(201) }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let set = json!({ "name": "PT Toko Maju", "address": "Jl. Braga 2\nBandung", "tax_id": "99.888.777.6-555.000" });
+    let r = app.put(&details, &owner.auth, set.clone()).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &set), "{}", r.text);
+    pay_platform(&shop, rupiah).await;
+    assert_eq!(app.get(&format!("/v1/workspaces/{rupiah}/plan"), &owner.auth).await.body["status"], "active");
+    let list = invoices(rupiah).await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    let idr = &list[0];
+    let number = idr["number"].as_str().unwrap().to_owned();
+    assert!(number.starts_with("OXA-") && number.len() == "OXA-2026-12-000001".len(), "{number}");
+    assert_eq!(
+        (&idr["status"], &idr["currency"], &idr["total"], &idr["total_idr"]),
+        (&json!("paid"), &json!("IDR"), &json!(60_000), &json!(60_000)),
+        "{idr}"
+    );
+    assert!(idr["payment_id"].is_string(), "{idr}");
+    assert_eq!(
+        (&idr["customer"]["name"], &idr["customer"]["tax_id"]),
+        (&json!("PT Toko Maju"), &json!("99.888.777.6-555.000"))
+    );
+    assert_eq!(
+        (&idr["seller"]["name"], &idr["seller"]["address"]),
+        (&json!("PT Oxarium Cloud"), &json!("Jl. Sudirman 1\nJakarta"))
+    );
+    assert_eq!((&idr["lines"][0]["kind"], &idr["lines"][0]["amount"]), (&json!("plan"), &json!(60_000)), "{idr}");
+    assert!(idr["lines"][0]["description"].as_str().unwrap().starts_with("Pro plan, "), "{idr}");
+
+    // The printable page, and the same page mailed to the owners.
+    let print = format!("/v1/platform-invoices/{}/print", idr["id"].as_str().unwrap());
+    let page = app.get(&print, &owner.auth).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.headers["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert_eq!(page.headers["content-security-policy"], "default-src 'none'; style-src 'unsafe-inline'");
+    for part in [number.as_str(), "Rp 60.000", "PT Toko Maju", "Bandung", "PT Oxarium Cloud", "01.234.567.8-901.000"] {
+        assert!(page.text.contains(part), "{part}: {}", page.text);
+    }
+    let developer = app.add_member(&owner.auth, rupiah, "inv-dev@example.com", "developer").await;
+    app.get(&print, &developer.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    app.put(&details, &developer.auth, json!({})).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    let mail = app.state.mailer.captured().into_iter().find(|m| m.subject.contains(&number)).expect("the invoice mail");
+    assert_eq!(mail.to, common::OWNER_EMAIL);
+    assert!(mail.html.contains("Rp 60.000") && mail.subject.contains("PT Toko Maju"), "{}", mail.subject);
+    // Asked again, nothing is invoiced twice.
+    app.get(&format!("/v1/workspaces/{rupiah}/plan"), &owner.auth).await;
+    assert_eq!(invoices(rupiah).await.len(), 1);
+
+    // A USD workspace: US cents, no IDR copy, the workspace's name as the customer, the next number.
+    let dollar = create("Dollar", "USD").await;
+    pay_platform(&shop, dollar).await;
+    assert_eq!(app.get(&format!("/v1/workspaces/{dollar}/plan"), &owner.auth).await.body["status"], "active");
+    let list = invoices(dollar).await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    let usd = &list[0];
+    assert_eq!(
+        (&usd["currency"], &usd["total"], &usd["total_idr"], &usd["lines"][0]["amount_idr"]),
+        (&json!("USD"), &json!(2_000), &Value::Null, &Value::Null),
+        "{usd}"
+    );
+    assert_eq!(usd["customer"], json!({ "name": "Dollar", "address": null, "tax_id": null }));
+    let next = format!("{}{:06}", &number[..number.len() - 6], number[number.len() - 6..].parse::<u32>().unwrap() + 1);
+    assert_eq!(usd["number"], json!(next));
+    let page = app.get(&format!("/v1/platform-invoices/{}/print", usd["id"].as_str().unwrap()), &owner.auth).await;
+    assert!(page.text.contains("US$ 20.00") && page.text.contains("Total (USD)"), "{}", page.text);
+    let issued: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'platform.invoice_issued'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(issued, 2);
     shop.close().await;
 }
 
