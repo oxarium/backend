@@ -115,8 +115,21 @@ pub fn init_verify(key_prefix: &str, database_id: Uuid) -> Value {
     json!({ "mode": "verify", "from_prefix": node_prefix(key_prefix, database_id), "target": "latest" })
 }
 
+/// `init` of a backup download's copy (fleet-protocol "Backup download").
+/// `upload_url` is a credential: the spec is never shown to users.
+pub fn init_dump(key_prefix: &str, database_id: Uuid, backup: &str, upload_url: &str, max_bytes: i64) -> Value {
+    json!({
+        "mode": "dump",
+        "from_prefix": node_prefix(key_prefix, database_id),
+        "target": { "backup": backup },
+        "dump": { "upload_url": upload_url, "max_bytes": max_bytes },
+    })
+}
+
+/// A throwaway copy (a verification or a download): it never sleeps and
+/// takes no client traffic.
 fn verifying(init: &Value) -> bool {
-    init.get("mode").and_then(Value::as_str) == Some("verify")
+    matches!(init.get("mode").and_then(Value::as_str), Some("verify" | "dump"))
 }
 
 pub struct SpecInput<'a> {

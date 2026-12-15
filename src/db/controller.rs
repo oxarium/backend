@@ -317,6 +317,7 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<bool> {
     }
 
     more |= super::verify::run_pass(conn, state, &mut capacity, &mut effects).await?;
+    more |= super::downloads::run_pass(conn, state, &mut capacity, &mut effects).await?;
     effects.merge(sync_ingress(conn).await?);
     more |= collect_volumes(conn, &mut effects).await?;
     more |= queue_migrations(conn, &mut effects).await?;

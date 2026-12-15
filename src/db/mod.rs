@@ -6,6 +6,7 @@
 pub mod console;
 pub mod control;
 pub mod controller;
+pub mod downloads;
 pub mod migrations;
 pub mod model;
 pub mod pgwire;
