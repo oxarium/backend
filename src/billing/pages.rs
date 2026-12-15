@@ -63,7 +63,7 @@ pub fn grouped(amount: i64) -> String {
 }
 
 /// Minor units shown in their currency: `Rp 25.000`, `US$ 20.00`.
-fn money(currency: &str, amount: i64) -> String {
+pub fn money(currency: &str, amount: i64) -> String {
     match currency {
         "IDR" => format!("Rp {}", grouped(amount)),
         "USD" => format!("US$ {}.{:02}", grouped(amount / 100).replace('.', ","), amount % 100),

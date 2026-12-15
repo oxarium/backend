@@ -644,10 +644,16 @@ async fn receipt_page(State(state): State<AppState>, Extension(tenant): Host, Pa
         drop(conn);
         let project = repo::projects::get(&state.db, payment.project_id).await?.ok_or_else(AppError::not_found)?;
         let config = settings::ensure(&state, &project).await?;
-        let seller = pages::Seller {
-            name: config.legal_name.as_deref().unwrap_or(&project.name),
-            address: config.legal_address.as_deref(),
-            footer: config.receipt_footer.as_deref(),
+        // A platform payment's seller is the platform (PLATFORM_LEGAL_NAME), not the billing project.
+        let platform = &state.config.platform.seller;
+        let seller = if crate::service::billing::checkout::is_platform(&state, &payment).await? {
+            pages::Seller { name: &platform.name, address: platform.address.as_deref(), footer: None }
+        } else {
+            pages::Seller {
+                name: config.legal_name.as_deref().unwrap_or(&project.name),
+                address: config.legal_address.as_deref(),
+                footer: config.receipt_footer.as_deref(),
+            }
         };
         let notes: Vec<pages::CreditNote> = notes
             .into_iter()

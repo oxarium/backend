@@ -433,7 +433,8 @@ pub async fn page(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<P
     } else {
         Vec::new()
     };
-    Ok(Page { payment, options, project_name: project.name, token: token.to_owned() })
+    let project_name = seller_name(state, &payment, project.name).await?;
+    Ok(Page { payment, options, project_name, token: token.to_owned() })
 }
 
 /// What the page's poll answers.
@@ -728,10 +729,33 @@ fn receipt_mail(payment: &PaymentRow, project_name: &str, link: &str) -> (String
     let subject = format!("Receipt for {} ({})", payment.product_name, payment.reference);
     let body = format!(
         "Thank you. Your payment to {project_name} was received.\n\n\
-         Item: {}\nAmount: {} {}\nReference: {}\n\nYour receipt: {link}\n",
-        payment.product_name, payment.currency, payment.amount, payment.reference
+         Item: {}\nAmount: {}\nReference: {}\n\nYour receipt: {link}\n",
+        payment.product_name,
+        crate::billing::pages::money(&payment.currency, payment.amount),
+        payment.reference
     );
     (subject, body)
+}
+
+/// Whether `payment` pays for a workspace's plan (platform billing) rather than a project's
+/// own product: its seller is then the platform, and its invoice mail replaces the receipt.
+pub(crate) async fn is_platform(state: &AppState, payment: &PaymentRow) -> AppResult<bool> {
+    if !state.config.platform.enabled {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM platform_payments WHERE payment_id = $1)")
+        .bind(payment.id)
+        .fetch_one(&state.db)
+        .await?)
+}
+
+/// Who the payer sees as the seller: the platform's legal name (`PLATFORM_LEGAL_NAME`) for a
+/// platform payment, never the billing project's own name; the project's name otherwise.
+pub(crate) async fn seller_name(state: &AppState, payment: &PaymentRow, project_name: String) -> AppResult<String> {
+    if is_platform(state, payment).await? {
+        return Ok(state.config.platform.seller.name.clone());
+    }
+    Ok(project_name)
 }
 
 /// Marks `payment` paid with everything that follows (receipt email
@@ -746,8 +770,10 @@ pub async fn settle(
     let project_name = repo::projects::get(&state.db, payment.project_id).await?.map(|p| p.name).unwrap_or_default();
     let link = receipt_url(state, slug, payment.id).await?;
     let (subject, body) = receipt_mail(payment, &project_name, &link);
+    // A platform payment's invoice mail (platform::invoices) is its receipt: one mail, not two.
+    let mail = if is_platform(state, payment).await? { None } else { Some(Mail { subject: &subject, body: &body }) };
     let mut conn = connect(state, workspace_id).await?;
-    let paid = payments::settle(&mut conn, payment.id, cause, Some(&Mail { subject: &subject, body: &body })).await?;
+    let paid = payments::settle(&mut conn, payment.id, cause, mail.as_ref()).await?;
     drop(conn);
     if paid.is_some() {
         crate::billing::jobs::relay_soon(state, workspace_id);
@@ -774,10 +800,9 @@ pub async fn refund(
     let link = receipt_url(state, slug, payment.id).await?;
     let subject = format!("Refund for {} ({})", payment.product_name, payment.reference);
     let body = format!(
-        "A refund was recorded for your payment {}.\n\nRefunded in total: {} {}\n\nReceipt and credit note: {link}\n",
+        "A refund was recorded for your payment {}.\n\nRefunded in total: {}\n\nReceipt and credit note: {link}\n",
         payment.reference,
-        payment.currency,
-        total.min(payment.amount)
+        crate::billing::pages::money(&payment.currency, total.min(payment.amount))
     );
     let mut conn = connect(state, workspace_id).await?;
     let mail = Mail { subject: &subject, body: &body };
@@ -992,6 +1017,28 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn a_receipt_shows_the_amount_in_its_currency() {
+        let row = |currency: &str, amount: i64| -> PaymentRow {
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::nil(), "project_id": Uuid::nil(), "environment_id": Uuid::nil(),
+                "reference": "OXA-1", "status": "paid", "mode": "live", "amount": amount,
+                "unique_code": null, "refunded_amount": 0, "currency": currency, "method": null,
+                "provider": null, "connection_id": null, "provider_ref": null,
+                "provider_payment_ref": null, "instructions": null, "product_id": Uuid::nil(),
+                "product_key": "pro", "product_name": "Pro", "kind": "one_time", "price_version": 1,
+                "user_id": null, "customer_email": null, "customer_name": null, "success_url": null,
+                "cancel_url": null, "receipt_number": null, "review": null, "request_hash": null,
+                "created_at": "2026-12-15T00:00:00Z", "expires_at": "2026-12-16T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let (_, usd) = receipt_mail(&row("USD", 2_000), "Shop", "https://x/r");
+        assert!(usd.contains("Amount: US$ 20.00\n"), "{usd}");
+        let (_, idr) = receipt_mail(&row("IDR", 60_037), "Shop", "https://x/r");
+        assert!(idr.contains("Amount: Rp 60.037\n"), "{idr}");
     }
 
     #[test]

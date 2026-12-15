@@ -1929,6 +1929,9 @@ async fn an_operator_reviews_a_manual_platform_transfer() {
         let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
         let url = r.body["checkout"]["checkout_url"].as_str().unwrap();
         let path = url[format!("https://{HOST}").len()..].to_owned();
+        // The payer pays the platform (PLATFORM_LEGAL_NAME), not the billing project (rehearsal B2).
+        let page = shop.send(shop.request(Method::GET, &path, None).body(Body::empty()).unwrap()).await;
+        assert!(page.text.contains("Pay Oxarium") && !page.text.contains("Acme Shop"), "{}", page.text);
         assert_eq!(shop.form(&format!("{path}/method"), "method=manual_transfer").await.status, StatusCode::SEE_OTHER);
         let (form_type, body) = multipart("proof.png", "image/png", png);
         let req = shop.request(Method::POST, &format!("{path}/proof"), None).header("content-type", form_type);
@@ -1972,6 +1975,8 @@ async fn an_operator_reviews_a_manual_platform_transfer() {
         r.text
     );
     assert_eq!(status(ws).await, "active");
+    // Its invoice mail is the receipt: the billing project queues none (rehearsal N2).
+    assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE kind = 'receipt'").await, 0);
     app.post(&review(id), &owner.auth, json!({ "decision": "approve" })).await.assert(StatusCode::CONFLICT, "conflict");
     let audits: Vec<(String, Value)> = sqlx::query_as(
         "SELECT action, metadata FROM audit_events WHERE action LIKE 'admin.platform_payment.%' ORDER BY id",
