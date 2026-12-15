@@ -35,6 +35,9 @@ pub async fn create_session(conn: &mut PgConnection, account_id: uuid::Uuid, met
     let token = new_opaque_token()?;
     let ip = meta.ip.map(|ip| ip.to_string());
     let user_agent = meta.user_agent.as_deref().map(|ua| truncate(ua, 256));
+    if repo::admin_console::is_disabled(&mut *conn, account_id).await? {
+        return Err(crate::service::admin_console::account_disabled());
+    }
     repo::sessions::insert(&mut *conn, account_id, &sha256(token.as_bytes()), ip.as_deref(), user_agent.as_deref())
         .await?;
     Ok(token)

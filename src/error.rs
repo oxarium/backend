@@ -37,6 +37,9 @@ pub enum ErrorCode {
     MfaSetupRequired,
     LastOperator,
     NodeNotDrained,
+    // Admin console (admin.md).
+    AccountDisabled,
+    AccountIsOperator,
     // Databases (database.md).
     VariableManaged,
     DatabaseExists,
@@ -120,6 +123,8 @@ impl ErrorCode {
             Self::ApprovalNotPending => "approval_not_pending",
             Self::MfaSetupRequired => "mfa_setup_required",
             Self::LastOperator => "last_operator",
+            Self::AccountDisabled => "account_disabled",
+            Self::AccountIsOperator => "account_is_operator",
             Self::NodeNotDrained => "node_not_drained",
             Self::VariableManaged => "variable_managed",
             Self::DatabaseExists => "database_exists",

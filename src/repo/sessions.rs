@@ -53,7 +53,7 @@ pub async fn lookup(db: impl PgExecutor<'_>, token_hash: &[u8; 32]) -> Result<Op
                 EXISTS (SELECT 1 FROM memberships m WHERE m.account_id = a.id AND m.role IN ('owner', 'admin')) \
                     AS privileged \
          FROM sessions s JOIN accounts a ON a.id = s.account_id \
-         WHERE s.token_hash = $1 AND s.expires_at > now() \
+         WHERE s.token_hash = $1 AND s.expires_at > now() AND a.disabled_at IS NULL \
            AND s.last_seen_at > now() - make_interval(days => $2)",
     )
     .bind(&token_hash[..])

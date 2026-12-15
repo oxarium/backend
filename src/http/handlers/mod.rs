@@ -1,6 +1,7 @@
 //! Thin HTTP handlers: extract, call one service function, shape the response.
 
 pub mod admin;
+pub mod admin_console;
 pub mod alerts;
 pub mod analytics;
 pub mod approvals;

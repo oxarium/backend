@@ -136,6 +136,7 @@ pub async fn authenticate(db: impl PgExecutor<'_>, token_hash: &[u8; 32]) -> Res
                 m.role AS creator_role \
          FROM api_tokens t \
          JOIN memberships m ON m.workspace_id = t.workspace_id AND m.account_id = t.created_by \
+         JOIN accounts a ON a.id = t.created_by AND a.disabled_at IS NULL \
          WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())",
     )
     .bind(&token_hash[..])

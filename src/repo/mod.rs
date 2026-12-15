@@ -7,6 +7,7 @@
 
 pub mod accounts;
 pub mod acme;
+pub mod admin_console;
 pub mod analytics;
 pub mod approvals;
 pub mod audit;

@@ -24,7 +24,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, agents, analytics, approvals, attributes, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
+    admin, admin_console, agents, analytics, approvals, attributes, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
     system, users, webhooks, workspaces,
 };
 
@@ -207,6 +207,12 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
         .route("/v1/admin/audit", get(admin::audit))
+        // admin console (admin.md)
+        .route("/v1/admin/accounts", get(admin_console::list_accounts))
+        .route("/v1/admin/accounts/{account_id}", get(admin_console::get_account))
+        .route("/v1/admin/accounts/{account_id}/disable", post(admin_console::disable_account))
+        .route("/v1/admin/accounts/{account_id}/enable", post(admin_console::enable_account))
+        .route("/v1/admin/accounts/{account_id}/sign-out", post(admin_console::sign_out_account))
         // databases
         .route("/v1/projects/{project_id}/databases", get(databases::list_for_project))
         .route(
