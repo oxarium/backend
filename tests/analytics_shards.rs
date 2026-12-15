@@ -400,7 +400,7 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
         env.insert("ANALYTICS_V2_TOKEN_FILE".to_owned(), dir.join("a.token").display().to_string());
     })
     .await;
-    let _a = start_shard(&bin, &dir, "a", port_a, &dir.join("a.token"), &prefix);
+    let shard_a = start_shard(&bin, &dir, "a", port_a, &dir.join("a.token"), &prefix);
     let a = shard("a", port_a, &token_a);
     ready(&a).await;
     let owner = app.setup_owner().await;
@@ -431,7 +431,7 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
     let b_id = r.id_at("/shard/id");
     let token_b = r.body["token"].as_str().unwrap().to_owned();
     std::fs::write(dir.join("b.token"), &token_b).unwrap();
-    let _b = start_shard(&bin, &dir, "b", port_b, &dir.join("b.token"), &prefix);
+    let shard_b = start_shard(&bin, &dir, "b", port_b, &dir.join("b.token"), &prefix);
     let b = shard("b", port_b, &token_b);
     ready(&b).await;
 
@@ -512,7 +512,9 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
     assert_eq!(forward.stats.dropped.load(Ordering::Relaxed), 0);
 
     analytics::shutdown(&app.state, worker).await;
-    // The test's objects go.
+    // The shards stop first (they upload until then); then the objects of
+    // this test, and of any earlier run cut short, go.
+    drop((shard_a, shard_b));
     let storage = oxarium_backend::config::BackupStorage {
         endpoint: std::env::var("OXA_ANALYTICS_S3_ENDPOINT").unwrap(),
         region: std::env::var("OXA_ANALYTICS_S3_REGION").unwrap_or_else(|_| "auto".into()),
@@ -520,10 +522,10 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
         access_key_id: std::env::var("OXA_ANALYTICS_S3_ACCESS_KEY_ID").unwrap(),
         secret_access_key: std::env::var("OXA_ANALYTICS_S3_SECRET_ACCESS_KEY").unwrap(),
         force_path_style: std::env::var("OXA_ANALYTICS_S3_PATH_STYLE").is_ok_and(|v| v == "true" || v == "1"),
-        prefix: prefix.clone(),
+        prefix: base.clone(),
     };
     let s3 = oxarium_backend::db::s3::S3Client::new(&storage, oxarium_backend::fleet::tls::provider()).unwrap();
-    let deleted = s3.delete_prefix("").await.unwrap();
-    eprintln!("deleted {deleted} test objects under the test prefix");
+    let deleted = s3.delete_prefix("shard-move-").await.unwrap();
+    eprintln!("deleted {deleted} test objects under {base}shard-move-");
     let _ = std::fs::remove_dir_all(&dir);
 }
