@@ -351,7 +351,7 @@ async fn operators_see_workspaces_and_money() {
         .execute(&app.owner_db)
         .await
         .unwrap();
-    let usd = app.get(&format!("/v1/admin/workspaces?q=acme"), &owner.auth).await;
+    let usd = app.get("/v1/admin/workspaces?q=acme", &owner.auth).await;
     assert_eq!((&usd.body["data"][0]["currency"], &usd.body["data"][0]["credit_idr"]), (&json!("USD"), &Value::Null));
     let one = app.get(&format!("/v1/admin/platform-payments/{renewal}"), &owner.auth).await;
     assert_eq!((&one.body["currency"], &one.body["amount_idr"]), (&json!("USD"), &Value::Null));
