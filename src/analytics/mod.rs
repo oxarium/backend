@@ -26,6 +26,7 @@ pub mod event;
 pub mod forward;
 pub mod numbers;
 pub mod salt;
+pub mod pin;
 pub mod shards;
 pub mod track;
 

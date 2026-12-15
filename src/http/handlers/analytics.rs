@@ -119,6 +119,15 @@ pub async fn shards_rebuild(
     Ok((StatusCode::ACCEPTED, Json(shards::rebuild(&state, &op.caller, path_id(&shard_id)?).await?)))
 }
 
+pub async fn shards_repin(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(shard_id): Path<String>,
+    ApiJson(body): ApiJson<shards::Repin>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(shards::repin(&state, &op.caller, path_id(&shard_id)?, body).await?))
+}
+
 pub async fn placement(
     State(state): State<AppState>,
     _op: OperatorAuth,

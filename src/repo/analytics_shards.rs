@@ -51,13 +51,15 @@ pub struct NewShard<'a> {
     pub capacity_bytes: i64,
     pub capacity_events_s: i32,
     pub token: Option<(&'a str, &'a [u8])>,
+    pub tls_sha256: Option<&'a str>,
 }
 
 /// `false`: the name or URL is taken.
 pub async fn insert(db: impl PgExecutor<'_>, s: &NewShard<'_>) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "INSERT INTO analytics_shards (id, name, url, region, capacity_bytes, capacity_events_s, token_key_id, token_sealed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+        "INSERT INTO analytics_shards (id, name, url, region, capacity_bytes, capacity_events_s, token_key_id, token_sealed, \
+           tls_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
     )
     .bind(s.id)
     .bind(s.name)
@@ -67,6 +69,7 @@ pub async fn insert(db: impl PgExecutor<'_>, s: &NewShard<'_>) -> Result<bool, s
     .bind(s.capacity_events_s)
     .bind(s.token.map(|t| t.0))
     .bind(s.token.map(|t| t.1))
+    .bind(s.tls_sha256)
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -76,10 +79,11 @@ pub async fn insert(db: impl PgExecutor<'_>, s: &NewShard<'_>) -> Result<bool, s
 /// created, or brought up to date, under its name. Returns its id.
 pub async fn upsert_configured(db: impl PgExecutor<'_>, s: &NewShard<'_>) -> Result<Uuid, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO analytics_shards (id, name, url, region, capacity_bytes, capacity_events_s, token_key_id, token_sealed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+        "INSERT INTO analytics_shards (id, name, url, region, capacity_bytes, capacity_events_s, token_key_id, token_sealed, \
+           tls_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (name) DO UPDATE SET url = EXCLUDED.url, token_key_id = EXCLUDED.token_key_id, \
-           token_sealed = EXCLUDED.token_sealed, \
+           token_sealed = EXCLUDED.token_sealed, tls_sha256 = EXCLUDED.tls_sha256, \
            state = CASE WHEN analytics_shards.state = 'retired' THEN 'active' ELSE analytics_shards.state END \
          RETURNING id",
     )
@@ -91,6 +95,7 @@ pub async fn upsert_configured(db: impl PgExecutor<'_>, s: &NewShard<'_>) -> Res
     .bind(s.capacity_events_s)
     .bind(s.token.map(|t| t.0))
     .bind(s.token.map(|t| t.1))
+    .bind(s.tls_sha256)
     .fetch_one(db)
     .await
 }
@@ -113,6 +118,46 @@ pub async fn update(
     .execute(db)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// Pins the shard's certificate (`None`: no pin, so no `https://` calls).
+pub async fn set_pin(db: impl PgExecutor<'_>, id: Uuid, pin: Option<&str>) -> Result<bool, sqlx::Error> {
+    let done =
+        sqlx::query("UPDATE analytics_shards SET tls_sha256 = $2 WHERE id = $1").bind(id).bind(pin).execute(db).await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// (environment, owner, move target) of these environments; absent ones have no placement.
+pub async fn placements_of(
+    db: impl PgExecutor<'_>,
+    environments: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid, Option<Uuid>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT environment_id, shard_id, target_shard_id FROM analytics_placements WHERE environment_id = ANY($1)",
+    )
+    .bind(environments)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends moves untouched for `after_s` seconds (their replica stopped
+/// mid-move): the source owns the environment again. Returns (environment,
+/// source, target) of each; one replica gets each.
+pub async fn abort_stale_moves(
+    db: impl PgExecutor<'_>,
+    after_s: i64,
+) -> Result<Vec<(Uuid, Uuid, Option<Uuid>)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH stale AS ( \
+           SELECT environment_id, shard_id, target_shard_id FROM analytics_placements \
+           WHERE state = 'moving' AND updated_at < now() - make_interval(secs => $1) FOR UPDATE SKIP LOCKED) \
+         UPDATE analytics_placements p SET state = 'active', target_shard_id = NULL, phase = NULL, updated_at = now() \
+         FROM stale WHERE p.environment_id = stale.environment_id \
+         RETURNING stale.environment_id, stale.shard_id, stale.target_shard_id",
+    )
+    .bind(after_s as f64)
+    .fetch_all(db)
+    .await
 }
 
 /// A health answer (`None`: no answer); a `down` shard that answers is `active` again.
@@ -238,12 +283,14 @@ pub async fn begin_move(db: impl PgExecutor<'_>, environment_id: Uuid, target: U
 }
 
 pub async fn set_phase(db: impl PgExecutor<'_>, environment_id: Uuid, phase: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE analytics_placements SET phase = $2 WHERE environment_id = $1 AND state = 'moving'")
-        .bind(environment_id)
-        .bind(phase)
-        .execute(db)
-        .await
-        .map(|_| ())
+    sqlx::query(
+        "UPDATE analytics_placements SET phase = $2, updated_at = now() WHERE environment_id = $1 AND state = 'moving'",
+    )
+    .bind(environment_id)
+    .bind(phase)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// The flip: the target owns the environment from now on.

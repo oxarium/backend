@@ -34,6 +34,12 @@ struct Fake {
     ids: HashSet<String>,
     released: HashSet<Uuid>,
     sealed: HashSet<Uuid>,
+    /// Environments it holds files of (listed for the control plane).
+    holding: HashSet<Uuid>,
+    /// Uploads started by the control plane.
+    started: bool,
+    /// `unseal` and `release` calls, in order.
+    calls: Vec<String>,
 }
 
 fn refusal(wrong: Vec<Uuid>, sealed: Vec<Uuid>) -> axum::response::Response {
@@ -92,11 +98,60 @@ fn serve(path: &Path, fake: Arc<Mutex<Fake>>) -> tokio::task::JoinHandle<()> {
             axum::Json(json!({ "shard": f.name })).into_response()
         }
     };
-    let health = || async { axum::Json(json!({ "version": "test", "disk_bytes": 0, "events_per_s": 0.0 })) };
+    let f3 = fake.clone();
+    let health = move || {
+        let fake = f3.clone();
+        async move {
+            let held = !fake.lock().unwrap().started;
+            axum::Json(json!({ "version": "test", "disk_bytes": 0, "events_per_s": 0.0, "bucket": { "held": held } }))
+        }
+    };
+    let f4 = fake.clone();
+    let environments = move || {
+        let fake = f4.clone();
+        async move {
+            let f = fake.lock().unwrap();
+            let list: Vec<Value> = f
+                .holding
+                .iter()
+                .map(|id| json!({ "id": id, "state": if f.released.contains(id) { "released" } else { "open" } }))
+                .collect();
+            axum::Json(json!({ "environments": list }))
+        }
+    };
+    let f5 = fake.clone();
+    let start = move || {
+        let fake = f5.clone();
+        async move {
+            fake.lock().unwrap().started = true;
+            axum::Json(json!({ "held": false }))
+        }
+    };
+    let f6 = fake.clone();
+    let own = move |axum::extract::Path((env, what)): axum::extract::Path<(Uuid, String)>| {
+        let fake = f6.clone();
+        async move {
+            let mut f = fake.lock().unwrap();
+            match what.as_str() {
+                "release" => {
+                    f.released.insert(env);
+                }
+                "unseal" => {
+                    f.sealed.remove(&env);
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+            f.calls.push(format!("{what} {env}"));
+            axum::Json(json!({ "environment_id": env })).into_response()
+        }
+    };
     let router = axum::Router::new()
         .route("/internal/v1/ingest", axum::routing::post(ingest))
         .route("/internal/v1/query/overview", axum::routing::post(overview))
-        .route("/internal/v1/health", axum::routing::get(health));
+        .route("/internal/v1/health", axum::routing::get(health))
+        .route("/internal/v1/environments", axum::routing::get(environments))
+        .route("/internal/v1/uploads/start", axum::routing::post(start))
+        .route("/internal/v1/environments/{env}/{what}", axum::routing::post(own));
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     })
@@ -173,7 +228,18 @@ async fn environments_are_placed_routed_and_rerouted() {
         .unwrap();
     assert!(!sealed.windows(token.len()).any(|w| w == token.as_bytes()), "the token is sealed");
     assert_eq!(app.delete(&format!("{shards}/{c}"), &owner.auth).await.status, StatusCode::NO_CONTENT);
-    for (bad, field) in [(body("Bad Name", "unix:/x".into()), "name"), (body("d", "https://x:1".into()), "url")] {
+    let mut bad_pin = body("e", "https://10.0.0.5:8700".into());
+    bad_pin["tls_sha256"] = json!("not-a-pin");
+    let mut pin_on_socket = body("f", "unix:/f.sock".into());
+    pin_on_socket["tls_sha256"] = json!("ab".repeat(32));
+    for (bad, field) in [
+        (body("Bad Name", "unix:/x".into()), "name"),
+        (body("d", "http://10.0.0.5:8700".into()), "url"),
+        (bad_pin, "tls_sha256"),
+        (pin_on_socket, "tls_sha256"),
+        // Nothing answers there: its certificate cannot be read.
+        (body("g", "https://127.0.0.1:9".into()), "url"),
+    ] {
         let r = app.post(shards, &owner.auth, bad).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {}", r.text);
     }
@@ -263,8 +329,45 @@ async fn environments_are_placed_routed_and_rerouted() {
     let r = app.post_empty(&format!("{shards}/{dst_id}/rebuild"), &owner.auth).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "only a down shard is rebuilt: {}", r.text);
 
-    // Health: answers are recorded; a shard unseen for 3 minutes is down, once noticed.
+    // Health: answers are recorded. Each shard is reconciled: what it holds
+    // but does not own is released (not what it owns or is moving to), then
+    // its held uploads start.
+    let stray = Uuid::now_v7();
+    src.lock().unwrap().holding.extend([environment, stray]);
+    // A move cut off 20 minutes ago (its replica stopped) is aborted.
+    sqlx::query(
+        "UPDATE analytics_placements SET state = 'moving', target_shard_id = $2, phase = 'sealing', \
+           updated_at = now() - interval '20 minutes' WHERE environment_id = $1",
+    )
+    .bind(environment)
+    .bind(dst_id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    dst.lock().unwrap().holding.insert(environment);
+    dst.lock().unwrap().released.remove(&environment);
     oxarium_backend::service::analytics_shards::poll_health(&app.state).await;
+    {
+        let s = src.lock().unwrap();
+        assert!(s.started && s.released.contains(&stray), "stray released, uploads started");
+        assert!(!s.released.contains(&environment), "its own environment stays");
+        assert_eq!(s.calls, [format!("release {stray}"), format!("unseal {environment}")]);
+    }
+    assert!(dst.lock().unwrap().started);
+    assert_eq!(
+        dst.lock().unwrap().calls,
+        [format!("release {environment}")],
+        "kept while it was the move's target; released after the abort"
+    );
+    let r = app.get(&placement, &owner.auth).await;
+    assert_eq!(
+        (r.body["state"].as_str(), r.body["target_shard_id"].clone(), r.id_at("/shard_id")),
+        (Some("active"), Value::Null, src_id),
+        "{}",
+        r.text
+    );
+
+    // A shard unseen for 3 minutes is down, once noticed.
     let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM analytics_shards WHERE last_seen_at IS NOT NULL")
         .fetch_one(&app.owner_db)
         .await
@@ -323,34 +426,41 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn start_shard(bin: &str, dir: &Path, name: &str, port: u16, token_file: &Path, prefix: &str) -> Child {
+/// `oxa-analytics` for shard `name` (TLS unless `plain`), with its settings.
+fn shard_command(bin: &str, dir: &Path, name: &str, port: u16, token_file: &Path, prefix: &str, plain: bool) -> std::process::Command {
     let data = dir.join(name);
     std::fs::create_dir_all(&data).unwrap();
-    let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
     let mut cmd = std::process::Command::new(bin);
     cmd.env_clear()
+        .env("OXA_ANALYTICS_TLS", if plain { "off" } else { "on" })
         .env("OXA_ANALYTICS_LISTEN", format!("tcp:127.0.0.1:{port}"))
         .env("OXA_ANALYTICS_TOKEN_FILE", token_file)
         .env("OXA_ANALYTICS_DATA_DIR", &data)
         .env("OXA_ANALYTICS_SHARD", name)
         .env("OXA_ANALYTICS_FLUSH_SECS", "1")
-        .env("OXA_ANALYTICS_S3_PREFIX", prefix)
-        .stdout(log.try_clone().unwrap())
-        .stderr(log);
+        .env("OXA_ANALYTICS_S3_PREFIX", prefix);
     for (key, value) in
         std::env::vars().filter(|(k, _)| k.starts_with("OXA_ANALYTICS_S3_") && k != "OXA_ANALYTICS_S3_PREFIX")
     {
         cmd.env(key, value);
     }
-    Child(cmd.spawn().unwrap())
+    cmd
 }
 
-fn shard(name: &str, port: u16, token: &str) -> Shard {
+fn start_shard(mut cmd: std::process::Command, dir: &Path, name: &str) -> Child {
+    let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
+    Child(cmd.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap())
+}
+
+/// The shard as the backend reaches it: plain HTTP on loopback, or TLS with `pin`.
+fn shard(name: &str, port: u16, token: &str, pin: Option<&str>) -> Shard {
+    let authority = format!("127.0.0.1:{port}");
     Shard {
         id: Uuid::nil(),
         name: name.into(),
-        addr: ShardAddr::Http(format!("127.0.0.1:{port}")),
+        addr: if pin.is_some() { ShardAddr::Https(authority) } else { ShardAddr::Http(authority) },
         token: Some(token.into()),
+        tls: pin.map(|p| oxarium_backend::analytics::pin::client(p).unwrap()),
         state: "active".into(),
     }
 }
@@ -400,8 +510,9 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
         env.insert("ANALYTICS_V2_TOKEN_FILE".to_owned(), dir.join("a.token").display().to_string());
     })
     .await;
-    let shard_a = start_shard(&bin, &dir, "a", port_a, &dir.join("a.token"), &prefix);
-    let a = shard("a", port_a, &token_a);
+    // `a`: the configured shard, plain HTTP on loopback.
+    let shard_a = start_shard(shard_command(&bin, &dir, "a", port_a, &dir.join("a.token"), &prefix, true), &dir, "a");
+    let a = shard("a", port_a, &token_a, None);
     ready(&a).await;
     let owner = app.setup_owner().await;
     let (project, environment) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
@@ -419,21 +530,38 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // The second shard: registered, then started with its token.
+    // The second shard, on TLS as between machines: its certificate's
+    // fingerprint first (no token yet), then registered with that pin, then
+    // started with its token.
+    let b_cmd = || shard_command(&bin, &dir, "b", port_b, &dir.join("b.token"), &prefix, false);
+    let printed = b_cmd().arg("fingerprint").output().unwrap();
+    assert!(printed.status.success(), "{}", String::from_utf8_lossy(&printed.stderr));
+    let pin = String::from_utf8(printed.stdout).unwrap().trim().to_owned();
+    assert!(analytics::pin::is_pin(&pin), "{pin}");
     let r = app
         .post(
             "/v1/admin/analytics/shards",
             &owner.auth,
-            json!({ "name": "b", "url": format!("http://127.0.0.1:{port_b}"), "capacity_bytes": 1_000_000_000, "capacity_events_s": 10_000 }),
+            json!({ "name": "b", "url": format!("https://127.0.0.1:{port_b}"), "tls_sha256": pin,
+                    "capacity_bytes": 1_000_000_000, "capacity_events_s": 10_000 }),
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     let b_id = r.id_at("/shard/id");
     let token_b = r.body["token"].as_str().unwrap().to_owned();
     std::fs::write(dir.join("b.token"), &token_b).unwrap();
-    let shard_b = start_shard(&bin, &dir, "b", port_b, &dir.join("b.token"), &prefix);
-    let b = shard("b", port_b, &token_b);
+    let shard_b = start_shard(b_cmd(), &dir, "b");
+    let b = shard("b", port_b, &token_b, Some(&pin));
     ready(&b).await;
+    // A wrong pin is refused before anything is sent; repin reads the same certificate.
+    let wrong = shard("b", port_b, &token_b, Some(&"0".repeat(64)));
+    let refused = forward::call(&wrong, "/internal/v1/health", "", None, None, Duration::from_secs(5)).await;
+    match refused {
+        Err(e) => assert!(e.contains("pinned"), "a wrong pin is refused: {e}"),
+        Ok(a) => panic!("a wrong pin answered {}", a.status),
+    }
+    let r = app.post(&format!("/v1/admin/analytics/shards/{b_id}/repin"), &owner.auth, json!({})).await;
+    assert_eq!((r.status, r.body["tls_sha256"].as_str()), (StatusCode::OK, Some(pin.as_str())), "{}", r.text);
 
     // Load: 20 events every 10 ms, each with its own path.
     let sent = Arc::new(AtomicUsize::new(1));

@@ -227,6 +227,7 @@ fn api_routes() -> Router<AppState> {
             axum::routing::patch(analytics::shards_update).delete(analytics::shards_delete),
         )
         .route("/v1/admin/analytics/shards/{shard_id}/rebuild", post(analytics::shards_rebuild))
+        .route("/v1/admin/analytics/shards/{shard_id}/repin", post(analytics::shards_repin))
         .route("/v1/admin/analytics/environments/{environment_id}", get(analytics::placement))
         .route("/v1/admin/analytics/environments/{environment_id}/move", post(analytics::move_environment))
         // admin console (admin.md)

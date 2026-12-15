@@ -26,6 +26,11 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// A shard unseen this long is `down`.
 const DOWN_AFTER_S: i64 = 180;
+/// A move untouched this long was cut off (its replica stopped): aborted.
+/// Longer than two steps, the most a move does between updates.
+const STALE_MOVE_S: i64 = 900;
+/// Reading a shard's certificate for its pin.
+const PIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn forwarder(state: &AppState) -> AppResult<Arc<Forward>> {
     state.analytics.forwarder(state.config.analytics_v2.as_ref()).ok_or_else(|| AppError::not_supported("analytics v2"))
@@ -41,6 +46,8 @@ pub struct ShardView {
     pub capacity_bytes: i64,
     pub capacity_events_s: i32,
     pub environments: i64,
+    /// The pinned certificate's SHA-256 (`https://` shards).
+    pub tls_sha256: Option<String>,
     /// The last health answer (version, memory, disk, staged rows, last flush and upload).
     pub health: Value,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -59,6 +66,7 @@ fn view(row: shards_repo::ShardRow, environments: i64) -> ShardView {
         capacity_bytes: row.capacity_bytes,
         capacity_events_s: row.capacity_events_s,
         environments,
+        tls_sha256: row.tls_sha256,
         health: row.health,
         last_seen_at: row.last_seen_at,
         created_at: row.created_at,
@@ -87,6 +95,9 @@ pub struct Register {
     pub region: String,
     pub capacity_bytes: i64,
     pub capacity_events_s: i32,
+    /// `https://`: the certificate to pin (`oxa-analytics fingerprint`); read
+    /// from the shard when left out.
+    pub tls_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -116,11 +127,20 @@ pub async fn register(state: &AppState, caller: &Caller, body: Register) -> AppR
     if body.capacity_events_s <= 0 {
         return Err(AppError::field("capacity_events_s", "out_of_range"));
     }
+    let pin = match (&addr, body.tls_sha256.as_deref().map(str::to_ascii_lowercase)) {
+        (forward::ShardAddr::Https(_), Some(pin)) if crate::analytics::pin::is_pin(&pin) => Some(pin),
+        (forward::ShardAddr::Https(_), Some(_)) => return Err(AppError::field("tls_sha256", "invalid")),
+        (forward::ShardAddr::Https(authority), None) => Some(read_pin(authority).await?),
+        (_, Some(_)) => return Err(AppError::field("tls_sha256", "https_only")),
+        (_, None) => None,
+    };
     let id = Uuid::now_v7();
     // A Unix socket is guarded by file permissions; TCP needs the token.
     let token = match addr {
         forward::ShardAddr::Unix(_) => None,
-        forward::ShardAddr::Http(_) => Some(data_encoding::HEXLOWER.encode(&crate::crypto::random_array::<32>()?)),
+        forward::ShardAddr::Http(_) | forward::ShardAddr::Https(_) => {
+            Some(data_encoding::HEXLOWER.encode(&crate::crypto::random_array::<32>()?))
+        }
     };
     let sealed = match &token {
         Some(t) => Some(state.keyring.seal(t.as_bytes(), Aad::AnalyticsShardToken { shard_id: id })?),
@@ -134,6 +154,7 @@ pub async fn register(state: &AppState, caller: &Caller, body: Register) -> AppR
         capacity_bytes: body.capacity_bytes,
         capacity_events_s: body.capacity_events_s,
         token: sealed.as_ref().map(|s| (s.key_id.as_str(), s.blob.as_slice())),
+        tls_sha256: pin.as_deref(),
     };
     let mut tx = state.db.begin().await?;
     if !shards_repo::insert(&mut *tx, &row).await? {
@@ -145,7 +166,7 @@ pub async fn register(state: &AppState, caller: &Caller, body: Register) -> AppR
         "analytics.shard_registered",
         id,
         &body.name,
-        json!({ "url": body.url, "region": body.region }),
+        json!({ "url": body.url, "region": body.region, "tls_sha256": pin, "pin_read_from_shard": body.tls_sha256.is_none() && pin.is_some() }),
     )
     .await?;
     tx.commit().await?;
@@ -196,6 +217,47 @@ pub async fn update(state: &AppState, caller: &Caller, id: Uuid, body: Change) -
         let (state, caller) = (state.clone(), caller.clone());
         tokio::spawn(async move { drain(&state, &caller, id).await });
     }
+    let row = shards_repo::shard(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    let n = shards_repo::environments_on(&state.db, id).await?.len();
+    Ok(view(row, i64::try_from(n).unwrap_or(i64::MAX)))
+}
+
+/// The certificate an `https://` shard presents now (a handshake, no request).
+async fn read_pin(authority: &str) -> AppResult<String> {
+    crate::analytics::pin::read_pin(authority, PIN_TIMEOUT).await.map_err(|e| {
+        tracing::warn!(%authority, error = %e, "reading an analytics shard's certificate");
+        AppError::unprocessable(
+            ErrorCode::ConnectionCheckFailed,
+            format!("The shard's certificate could not be read: {e}"),
+        )
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Repin {
+    /// The new pin; read from the shard when left out.
+    pub tls_sha256: Option<String>,
+}
+
+/// Pins the certificate the shard has now (a new disk, a new certificate).
+pub async fn repin(state: &AppState, caller: &Caller, id: Uuid, body: Repin) -> AppResult<ShardView> {
+    let forward = forwarder(state)?;
+    let row = shards_repo::shard(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    let Some(forward::ShardAddr::Https(authority)) = parse_url(&row.url) else {
+        return Err(AppError::conflict(ErrorCode::Conflict, "Only an https:// shard has a pinned certificate."));
+    };
+    let pin = match body.tls_sha256.map(|p| p.to_ascii_lowercase()) {
+        Some(pin) if crate::analytics::pin::is_pin(&pin) => pin,
+        Some(_) => return Err(AppError::field("tls_sha256", "invalid")),
+        None => read_pin(&authority).await?,
+    };
+    let mut tx = state.db.begin().await?;
+    shards_repo::set_pin(&mut *tx, id, Some(&pin)).await?;
+    audit(&mut tx, caller, "analytics.shard_repinned", id, &row.name, json!({ "from": row.tls_sha256, "to": pin }))
+        .await?;
+    tx.commit().await?;
+    forward.map.refresh(&state.db, &state.keyring, true).await?;
     let row = shards_repo::shard(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let n = shards_repo::environments_on(&state.db, id).await?.len();
     Ok(view(row, i64::try_from(n).unwrap_or(i64::MAX)))
@@ -327,6 +389,8 @@ async fn run_move(state: &AppState, caller: &Caller, env: Uuid, from: Uuid, to: 
     forward.map.refresh(&state.db, &state.keyring, true).await?;
     let result = async {
         let (source, target) = (shard_of(&forward, from)?, shard_of(&forward, to)?);
+        // A source that restarted holds its uploads until reconciled.
+        reconcile(state, &source, true).await?;
         // 1. Copying: everything flushed so far.
         step(&source, "/internal/v1/upload").await?;
         let first = step(&target, &format!("/internal/v1/environments/{env}/import")).await?;
@@ -343,16 +407,16 @@ async fn run_move(state: &AppState, caller: &Caller, env: Uuid, from: Uuid, to: 
         Err(err) => {
             // Nothing changed: the source takes the environment again.
             shards_repo::abort_move(&state.db, env).await?;
-            if let Ok(source) = shard_of(&forward, from)
-                && let Err(e) = step(&source, &format!("/internal/v1/environments/{env}/unseal")).await
-            {
-                tracing::warn!(environment = %env, error = %e, "unsealing after a failed move");
-            }
+            undo_move(&forward, env, from, Some(to)).await;
             return Err(AppError::internal(format!("moving analytics environment {env}: {err}")));
         }
     };
-    // 3. The flip: the target owns it; held batches go there.
-    shards_repo::flip(&state.db, env).await?;
+    // 3. The flip: the target owns it; held batches go there. Not flipped:
+    //    the move was aborted meanwhile (untouched for STALE_MOVE_S).
+    if !shards_repo::flip(&state.db, env).await? {
+        undo_move(&forward, env, from, Some(to)).await;
+        return Err(AppError::internal(format!("moving analytics environment {env}: aborted while it ran")));
+    }
     forward.map.forget(&[env]);
     // The source answers `wrong_shard` from now on (until then: `sealed`).
     for attempt in 1..=5u64 {
@@ -377,6 +441,80 @@ async fn run_move(state: &AppState, caller: &Caller, env: Uuid, from: Uuid, to: 
     repo::audit::insert(&state.db, &event).await?;
     tracing::info!(environment = %env, %from, %to, "moved an analytics environment");
     Ok(())
+}
+
+/// After an aborted move: the source takes the environment again; the
+/// target lets go of what it imported (its files are removed in 24 h).
+async fn undo_move(forward: &Forward, env: Uuid, from: Uuid, to: Option<Uuid>) {
+    if let Ok(source) = shard_of(forward, from)
+        && let Err(e) = step(&source, &format!("/internal/v1/environments/{env}/unseal")).await
+    {
+        tracing::warn!(environment = %env, error = %e, "unsealing after a failed move");
+    }
+    if let Some(target) = to.and_then(|id| forward.map.shard(id))
+        && let Err(e) = step(&target, &format!("/internal/v1/environments/{env}/release")).await
+    {
+        tracing::warn!(environment = %env, error = %e, "releasing on the target after a failed move");
+    }
+}
+
+/// Releases the environments the shard holds but no longer owns (moved or
+/// rebuilt elsewhere while it was away, a release that failed, a deleted
+/// environment), then lets it upload: a shard holds its uploads after each
+/// start until this runs, so it never copies files of an environment it lost.
+/// `start`: then lets it upload (no bucket: nothing to start). Returns how
+/// many environments were released.
+async fn reconcile(state: &AppState, shard: &Shard, start: bool) -> Result<usize, String> {
+    let answer = forward::call(shard, "/internal/v1/environments", "", None, None, HEALTH_TIMEOUT)
+        .await
+        .map_err(|e| format!("{} environments: {e}", shard.name))?;
+    if answer.status != hyper::StatusCode::OK {
+        return Err(format!("{} environments: HTTP {}", shard.name, answer.status));
+    }
+    #[derive(Deserialize)]
+    struct Held {
+        id: Uuid,
+        state: String,
+    }
+    #[derive(Deserialize)]
+    struct List {
+        environments: Vec<Held>,
+    }
+    let list: List = serde_json::from_slice(&answer.body).map_err(|e| format!("{} environments: {e}", shard.name))?;
+    let held: Vec<Uuid> = list.environments.iter().filter(|e| e.state != "released").map(|e| e.id).collect();
+    // Read after the shard's list: a move that ends in between is seen.
+    let places: std::collections::HashMap<Uuid, (Uuid, Option<Uuid>)> = shards_repo::placements_of(&state.db, &held)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(e, s, t)| (e, (s, t)))
+        .collect();
+    let mut released = 0;
+    for env in held {
+        let mine = places.get(&env).is_some_and(|(owner, target)| *owner == shard.id || *target == Some(shard.id));
+        if !mine {
+            step(shard, &format!("/internal/v1/environments/{env}/release")).await?;
+            tracing::info!(shard = %shard.name, environment = %env, "released an environment placed elsewhere");
+            released += 1;
+        }
+    }
+    if start {
+        let path = "/internal/v1/uploads/start";
+        let answer =
+            forward::call(shard, path, "application/json", None, Some(Bytes::from_static(b"{}")), HEALTH_TIMEOUT)
+                .await
+                .map_err(|e| format!("{} {path}: {e}", shard.name))?;
+        // 409: the shard has no bucket, so nothing to hold.
+        if !matches!(answer.status, hyper::StatusCode::OK | hyper::StatusCode::CONFLICT) {
+            return Err(format!("{} {path}: HTTP {}", shard.name, answer.status));
+        }
+    }
+    Ok(released)
+}
+
+/// [`reconcile`] after a health answer; uploads start if they are held.
+async fn reconcile_with(state: &AppState, shard: &Shard, health: &Value) -> Result<usize, String> {
+    reconcile(state, shard, health["bucket"]["held"] == Value::Bool(true)).await
 }
 
 /// The active shard with the lowest load, other than `not`.
@@ -484,6 +622,20 @@ pub async fn poll_health(state: &AppState) {
         if let Err(err) = shards_repo::record_health(&state.db, shard.id, health.as_ref()).await {
             tracing::warn!(error = %err, "recording analytics shard health");
         }
+        if let Some(health) = &health
+            && let Err(err) = reconcile_with(state, &shard, health).await
+        {
+            tracing::warn!(shard = %shard.name, error = %err, "reconciling an analytics shard");
+        }
+    }
+    match shards_repo::abort_stale_moves(&state.db, STALE_MOVE_S).await {
+        Ok(stale) => {
+            for (env, from, to) in stale {
+                tracing::warn!(environment = %env, %from, ?to, "aborted an analytics move cut off mid-way");
+                undo_move(&forward, env, from, to).await;
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "aborting stale analytics moves"),
     }
     match shards_repo::mark_down(&state.db, DOWN_AFTER_S).await {
         Ok(down) => {

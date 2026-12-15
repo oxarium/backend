@@ -56,8 +56,10 @@ pub const DEFAULT_SHARD: &str = "unix:/run/oxarium/analytics.sock";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShardAddr {
     Unix(PathBuf),
-    /// `host:port`, plain HTTP on a private network.
+    /// `host:port` on a loopback address, plain HTTP (tests, one box).
     Http(String),
+    /// `host:port`, TLS with the pinned certificate.
+    Https(String),
 }
 
 #[derive(Clone)]
@@ -65,8 +67,11 @@ pub struct ForwardConfig {
     /// The configured shard (self-host; registered as `local`). None in the
     /// cloud: shards come from `analytics_shards` only.
     pub shard: Option<ShardAddr>,
-    /// Bearer token for the configured HTTP shard; never logged.
+    /// Bearer token for the configured TCP shard; never logged.
     pub token: Option<String>,
+    /// The pinned certificate of an `https://` configured shard
+    /// (`ANALYTICS_V2_SHARD_TLS_SHA256`).
+    pub tls_sha256: Option<String>,
 }
 
 impl fmt::Debug for ForwardConfig {
@@ -74,13 +79,15 @@ impl fmt::Debug for ForwardConfig {
         f.debug_struct("ForwardConfig")
             .field("shard", &self.shard)
             .field("token", &self.token.as_ref().map(|_| "<set>"))
+            .field("tls_sha256", &self.tls_sha256)
             .finish()
     }
 }
 
-/// `ANALYTICS_V2` (`off` by default), `ANALYTICS_V2_SHARD` (`unix:<path>` or
-/// `http://<host>:<port>`; self-host defaults to the socket, the cloud to
-/// none) and `ANALYTICS_V2_TOKEN_FILE`.
+/// `ANALYTICS_V2` (`off` by default), `ANALYTICS_V2_SHARD` (`unix:<path>`,
+/// `https://<host>:<port>` with `ANALYTICS_V2_SHARD_TLS_SHA256`, or
+/// `http://` on a loopback address; self-host defaults to the socket, the
+/// cloud to none) and `ANALYTICS_V2_TOKEN_FILE`.
 pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<ForwardConfig> {
     match get("ANALYTICS_V2").as_deref().map(str::to_ascii_lowercase).as_deref() {
         None | Some("off" | "false" | "0") => return None,
@@ -93,11 +100,11 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
     let cloud = get("OXARIUM_EDITION").as_deref() == Some("cloud");
     let raw = match get("ANALYTICS_V2_SHARD") {
         Some(raw) => raw,
-        None if cloud => return Some(ForwardConfig { shard: None, token: None }),
+        None if cloud => return Some(ForwardConfig { shard: None, token: None, tls_sha256: None }),
         None => DEFAULT_SHARD.into(),
     };
     let Some(shard) = super::shards::parse_url(&raw) else {
-        errors.push("ANALYTICS_V2_SHARD must be unix:<path> or http://<host>:<port>".into());
+        errors.push("ANALYTICS_V2_SHARD must be unix:<path>, https://<host>:<port> or http://<loopback>:<port>".into());
         return None;
     };
     let token = match get("ANALYTICS_V2_TOKEN_FILE") {
@@ -114,11 +121,26 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
             }
         },
     };
-    if matches!(shard, ShardAddr::Http(_)) && token.is_none() {
-        errors.push("ANALYTICS_V2_SHARD=http://… needs ANALYTICS_V2_TOKEN_FILE".into());
+    if !matches!(shard, ShardAddr::Unix(_)) && token.is_none() {
+        errors.push("ANALYTICS_V2_SHARD=http(s)://… needs ANALYTICS_V2_TOKEN_FILE".into());
         return None;
     }
-    Some(ForwardConfig { shard: Some(shard), token })
+    let tls_sha256 = get("ANALYTICS_V2_SHARD_TLS_SHA256").map(|s| s.trim().to_ascii_lowercase());
+    match (&shard, &tls_sha256) {
+        (ShardAddr::Https(_), Some(pin)) if super::pin::is_pin(pin) => {}
+        (ShardAddr::Https(_), _) => {
+            errors.push(
+                "ANALYTICS_V2_SHARD=https://… needs ANALYTICS_V2_SHARD_TLS_SHA256 (`oxa-analytics fingerprint`)".into(),
+            );
+            return None;
+        }
+        (_, Some(_)) => {
+            errors.push("ANALYTICS_V2_SHARD_TLS_SHA256 is for an https:// shard".into());
+            return None;
+        }
+        _ => {}
+    }
+    Some(ForwardConfig { shard: Some(shard), token, tls_sha256 })
 }
 
 /// NDJSON lines with each line's environment.
@@ -539,6 +561,10 @@ pub async fn call(
                 let _ = tcp.set_nodelay(true);
                 exchange(tcp, request).await
             }
+            ShardAddr::Https(authority) => {
+                let tls = shard.tls.clone().ok_or("no pinned certificate (repin the shard)")?;
+                exchange(super::pin::connect(authority, tls).await?, request).await
+            }
         }
     };
     tokio::time::timeout(timeout, call).await.map_err(|_| "timed out".to_owned())?
@@ -730,6 +756,7 @@ mod tests {
             name: "s".into(),
             addr: ShardAddr::Unix("/nonexistent".into()),
             token: None,
+            tls: None,
             state: "active".into(),
         }
     }
@@ -764,10 +791,30 @@ mod tests {
         assert_eq!(on.unwrap().shard, Some(ShardAddr::Unix("/run/oxarium/analytics.sock".into())));
         let (cloud, _) = parse_map(&[("ANALYTICS_V2", "on"), ("OXARIUM_EDITION", "cloud")]);
         assert_eq!(cloud.unwrap().shard, None, "the cloud's shards come from the table");
-        let (_, errors) = parse_map(&[("ANALYTICS_V2", "on"), ("ANALYTICS_V2_SHARD", "http://10.0.0.5:8700")]);
+        let (_, errors) = parse_map(&[("ANALYTICS_V2", "on"), ("ANALYTICS_V2_SHARD", "https://10.0.0.5:8700")]);
         assert!(errors[0].contains("TOKEN_FILE"), "{errors:?}");
+        let (_, errors) = parse_map(&[("ANALYTICS_V2", "on"), ("ANALYTICS_V2_SHARD", "http://10.0.0.5:8700")]);
+        assert!(errors[0].contains("loopback"), "plain HTTP only on loopback: {errors:?}");
         let (_, errors) = parse_map(&[("ANALYTICS_V2", "on"), ("ANALYTICS_V2_SHARD", "https://x")]);
         assert_eq!(errors.len(), 1);
+        let token = std::env::temp_dir().join(format!("oxa-token-{}", Uuid::now_v7().simple()));
+        std::fs::write(&token, "y".repeat(40)).unwrap();
+        let tcp = |pin: Option<&str>| {
+            let mut pairs = vec![
+                ("ANALYTICS_V2", "on"),
+                ("ANALYTICS_V2_SHARD", "https://10.0.0.5:8700"),
+                ("ANALYTICS_V2_TOKEN_FILE", token.to_str().unwrap()),
+            ];
+            pairs.extend(pin.map(|p| ("ANALYTICS_V2_SHARD_TLS_SHA256", p)));
+            parse_map(&pairs)
+        };
+        assert!(tcp(None).1[0].contains("TLS_SHA256"));
+        assert!(tcp(Some("nothex")).1[0].contains("TLS_SHA256"));
+        let pin = "AB".repeat(32);
+        let (ok, errors) = tcp(Some(&pin));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ok.unwrap().tls_sha256, Some("ab".repeat(32)), "lowercased");
+        let _ = std::fs::remove_file(&token);
     }
 
     #[test]

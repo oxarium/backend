@@ -36,6 +36,8 @@ pub struct Shard {
     pub addr: ShardAddr,
     /// The bearer token; never logged.
     pub token: Option<String>,
+    /// `https://`: the client config that accepts only the pinned certificate.
+    pub tls: Option<Arc<rustls::ClientConfig>>,
     pub state: String,
 }
 
@@ -45,21 +47,35 @@ impl fmt::Debug for Shard {
     }
 }
 
-/// `unix:<path>` or `http://<host>:<port>`.
+/// `unix:<path>`, `https://<host>:<port>`, or `http://<host>:<port>` with
+/// a loopback host (TCP between machines is TLS).
 pub fn parse_url(url: &str) -> Option<ShardAddr> {
     if let Some(path) = url.strip_prefix("unix:") {
         return path.starts_with('/').then(|| ShardAddr::Unix(path.into()));
     }
-    let authority = url.strip_prefix("http://")?.trim_end_matches('/');
-    let ok = authority.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
-        && !authority.contains(['/', '@', '?', '#']);
-    ok.then(|| ShardAddr::Http(authority.to_owned()))
+    let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        _ => return None,
+    };
+    let authority = rest.trim_end_matches('/');
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().is_err() || authority.contains(['/', '@', '?', '#']) {
+        return None;
+    }
+    if tls {
+        return Some(ShardAddr::Https(authority.to_owned()));
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = bare == "localhost" || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    loopback.then(|| ShardAddr::Http(authority.to_owned()))
 }
 
 pub fn url_of(addr: &ShardAddr) -> String {
     match addr {
         ShardAddr::Unix(path) => format!("unix:{}", path.display()),
         ShardAddr::Http(authority) => format!("http://{authority}"),
+        ShardAddr::Https(authority) => format!("https://{authority}"),
     }
 }
 
@@ -136,7 +152,11 @@ impl ShardMap {
                 }
                 _ => None,
             };
-            shards.insert(row.id, Arc::new(Shard { id: row.id, name: row.name, addr, token, state: row.state }));
+            let tls = match (&addr, &row.tls_sha256) {
+                (ShardAddr::Https(_), Some(pin)) => Some(super::pin::client(pin).map_err(AppError::internal)?),
+                _ => None,
+            };
+            shards.insert(row.id, Arc::new(Shard { id: row.id, name: row.name, addr, token, tls, state: row.state }));
         }
         let since = self.read().since.map(|s| s - OVERLAP);
         let changed = repo::placements_since(db, since).await?;
@@ -197,6 +217,7 @@ impl ShardMap {
                 capacity_bytes: CONFIGURED_BYTES,
                 capacity_events_s: CONFIGURED_EVENTS_S,
                 token: sealed.as_ref().map(|s| (s.key_id.as_str(), s.blob.as_slice())),
+                tls_sha256: config.tls_sha256.as_deref(),
             };
             let got = repo::upsert_configured(db, &row).await?;
             if got == id {
@@ -232,11 +253,16 @@ mod tests {
             parse_url("unix:/run/oxarium/analytics.sock"),
             Some(ShardAddr::Unix("/run/oxarium/analytics.sock".into()))
         );
-        assert_eq!(parse_url("http://10.0.0.5:8700"), Some(ShardAddr::Http("10.0.0.5:8700".into())));
-        for bad in ["unix:relative", "http://10.0.0.5", "http://a@b:1", "https://x:1", "ftp://x:1", "http://:80"] {
+        assert_eq!(parse_url("https://10.0.0.5:8700"), Some(ShardAddr::Https("10.0.0.5:8700".into())));
+        assert_eq!(parse_url("http://127.0.0.1:8700"), Some(ShardAddr::Http("127.0.0.1:8700".into())));
+        assert_eq!(parse_url("http://[::1]:8700/"), Some(ShardAddr::Http("[::1]:8700".into())));
+        for bad in
+            ["unix:relative", "https://10.0.0.5", "https://a@b:1", "http://10.0.0.5:8700", "ftp://x:1", "https://:80"]
+        {
             assert_eq!(parse_url(bad), None, "{bad}");
         }
-        let addr = ShardAddr::Http("h:1".into());
-        assert_eq!(parse_url(&url_of(&addr)), Some(addr));
+        for addr in [ShardAddr::Https("h:1".into()), ShardAddr::Http("localhost:1".into())] {
+            assert_eq!(parse_url(&url_of(&addr)), Some(addr));
+        }
     }
 }
