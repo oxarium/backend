@@ -1030,6 +1030,27 @@ async fn brute_force_against_passwords_is_stopped() {
         }
     }
     assert!(limited, "page loads are limited per address");
+    // Fifty trips of one limit in an hour: one auth.limit_tripped event.
+    for _ in 0..60 {
+        site.get(&mut flood, &site.authorize_path("")).await;
+    }
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT metadata FROM audit_events WHERE action = 'auth.limit_tripped' AND workspace_id = $1",
+        )
+        .bind(site.stack.owner.workspace_id)
+        .fetch_all(&site.stack.app.state.db)
+        .await
+        .unwrap();
+        if !events.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let pages: Vec<_> = events.iter().filter(|m| m["limit"] == "pages").collect();
+    assert_eq!(pages.len(), 1, "{events:?}");
+    assert_eq!(pages[0]["count"], 50);
     site.stack.teardown().await;
 }
 
