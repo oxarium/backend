@@ -592,7 +592,7 @@ async fn compute_rows(state: &AppState, filter: &ComputeFilter<'_>) -> AppResult
 // ------------------------------------------------------------------ workspaces
 
 const PLANS: [&str; 5] = ["free", "pro", "team", "enterprise", "self_host"];
-const WORKSPACE_STATUSES: [&str; 4] = ["pending_payment", "active", "grace", "suspended"];
+const WORKSPACE_STATUSES: [&str; 5] = ["pending_payment", "active", "grace", "suspended", "pending_deletion"];
 
 #[derive(Debug, Deserialize)]
 pub struct WorkspaceListQuery {
@@ -626,6 +626,9 @@ pub struct AdminWorkspace {
     #[serde(with = "time::serde::rfc3339::option")]
     pub period_end: Option<OffsetDateTime>,
     pub pending_plan: Option<String>,
+    /// When a workspace pending deletion is purged (leaving.md); null otherwise.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub purge_at: Option<OffsetDateTime>,
     /// Without platform billing a workspace has no currency (platform-billing.md "Currencies").
     pub currency: Option<String>,
     /// In the workspace's currency, minor units.
@@ -653,6 +656,7 @@ fn workspace_view(state: &AppState, r: WorkspaceRow) -> AdminWorkspace {
         projects: r.projects,
         period_end: r.period_end,
         pending_plan: r.pending_plan,
+        purge_at: r.purge_at,
         // A workspace made with platform billing off has none stored and is billed as IDR.
         credit_idr: (r.currency.as_deref().unwrap_or("IDR") == "IDR").then_some(r.credit_idr),
         currency: state.config.platform.enabled.then(|| r.currency.unwrap_or_else(|| "IDR".to_owned())),

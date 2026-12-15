@@ -358,6 +358,7 @@ pub struct WorkspaceRow {
     pub projects: i64,
     pub period_end: Option<OffsetDateTime>,
     pub pending_plan: Option<String>,
+    pub purge_at: Option<OffsetDateTime>,
     /// `IDR` or `USD`; NULL for a workspace made with platform billing off (billed as IDR).
     pub currency: Option<String>,
     /// Minor units of the workspace's currency, despite the column's name.
@@ -383,7 +384,7 @@ macro_rules! workspace_columns {
         "w.id, w.name, w.slug, cp.plan, w.status, o.id AS owner_id, o.email AS owner_email, o.name AS owner_name, \
          (SELECT count(*) FROM memberships m WHERE m.workspace_id = w.id) AS members, \
          (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) AS projects, \
-         w.period_end, w.pending_plan, w.currency, w.credit_idr, w.created_at"
+         w.period_end, w.pending_plan, w.purge_at, w.currency, w.credit_idr, w.created_at"
     };
 }
 

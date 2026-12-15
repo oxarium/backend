@@ -365,4 +365,17 @@ async fn operators_see_workspaces_and_money() {
     assert!(
         app.get("/v1/admin/platform-invoices?q=nothing", &owner.auth).await.body["data"].as_array().unwrap().is_empty()
     );
+
+    // leaving.md: operators see pending deletions with their purge date, and restore them.
+    app.delete_json(&format!("/v1/workspaces/{other}"), &owner.auth, json!({ "confirm_name": "Side Project" }))
+        .await
+        .assert(StatusCode::ACCEPTED, "");
+    let pending = app.get("/v1/admin/workspaces?status=pending_deletion", &owner.auth).await;
+    assert_eq!(pending.body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(pending.body["data"][0]["id"], json!(other));
+    assert!(pending.body["data"][0]["purge_at"].is_string());
+    let restored = app.post_empty(&format!("/v1/admin/workspaces/{other}/restore"), &owner.auth).await;
+    restored.assert(StatusCode::OK, "");
+    let one = app.get(&format!("/v1/admin/workspaces/{other}"), &owner.auth).await;
+    assert_eq!((&one.body["status"], &one.body["purge_at"]), (&json!("active"), &Value::Null));
 }
