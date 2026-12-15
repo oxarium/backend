@@ -133,9 +133,12 @@ struct State {
 }
 
 /// Starts the writer thread.
-pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>), String> {
+/// Starts the writer thread; also gives a connection to the same database
+/// for readers to clone.
+pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connection), String> {
     let conn = open(&cfg)?;
     recover(&conn, &cfg.data_dir)?;
+    let readers = conn.try_clone().map_err(|e| format!("reader connection: {e}"))?;
     let geo = match &cfg.geo_db {
         Some(path) => Some(Geo::open(path)?),
         None => None,
@@ -157,7 +160,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>), Strin
         .name("writer".into())
         .spawn(move || run(state, &rx))
         .map_err(|e| format!("writer thread: {e}"))?;
-    Ok((Writer { tx, stats }, handle))
+    Ok((Writer { tx, stats }, handle, readers))
 }
 
 fn run(mut s: State, rx: &Receiver<Job>) {
@@ -353,7 +356,7 @@ mod tests {
         crate::extensions::register().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
-        let (w, handle) = start(cfg(dir.path())).unwrap();
+        let (w, handle, _) = start(cfg(dir.path())).unwrap();
         let batch = vec![
             event(a, "2026-12-14T23:59:00Z", "pageview"),
             event(a, "2026-12-15T00:01:00Z", "pageview"),
@@ -396,7 +399,7 @@ mod tests {
         std::fs::write(dir.path().join("flush.pending"), "deadbeef").unwrap();
         let stray = ev.join(format!("env={a}/day=2026-12-15/part-local-deadbeef-0.parquet"));
         std::fs::write(&stray, b"partial").unwrap();
-        let (w, handle) = start(cfg(dir.path())).unwrap();
+        let (w, handle, _) = start(cfg(dir.path())).unwrap();
         assert!(!stray.exists());
         assert!(!dir.path().join("flush.pending").exists());
         drop(w);

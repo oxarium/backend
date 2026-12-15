@@ -18,6 +18,8 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use crate::event::{Incoming, check, micros};
+use crate::query::{self, Failed};
+use crate::read::{Outcome, Readers, Refused};
 use crate::store::{Job, Writer};
 
 /// A batch id seen in the last 10 minutes is answered `202` again and not
@@ -30,14 +32,15 @@ pub const MAX_BODY: usize = 8 << 20;
 #[derive(Clone)]
 pub struct App {
     pub writer: Writer,
+    pub readers: Arc<Readers>,
     pub token: Option<Arc<str>>,
     pub shard: Arc<str>,
     seen: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl App {
-    pub fn new(writer: Writer, token: Option<String>, shard: String) -> Self {
-        Self { writer, token: token.map(Into::into), shard: shard.into(), seen: Arc::default() }
+    pub fn new(writer: Writer, readers: Arc<Readers>, token: Option<String>, shard: String) -> Self {
+        Self { writer, readers, token: token.map(Into::into), shard: shard.into(), seen: Arc::default() }
     }
 
     /// Whether `id` was seen recently; remembers it either way.
@@ -68,6 +71,9 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/ingest", post(ingest))
         .route("/internal/v1/health", get(health))
         .route("/internal/v1/flush", post(flush))
+        .route("/internal/v1/query/query", post(query_general))
+        .route("/internal/v1/query/overview", post(query_overview))
+        .route("/internal/v1/query/realtime", post(query_realtime))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app)
@@ -158,6 +164,76 @@ async fn flush(State(app): State<App>) -> Response {
         }
         Err(_) => busy(),
     }
+}
+
+fn answer(outcome: Outcome) -> Response {
+    match outcome {
+        Outcome::Done(Ok(v)) => axum::Json(v).into_response(),
+        Outcome::Done(Err(Failed::Invalid(i))) => problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid", &i.0),
+        Outcome::Done(Err(Failed::TooLong)) => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "query_too_large",
+            "the query ran over 10 seconds; narrow the range or the dimensions",
+        ),
+        Outcome::Done(Err(Failed::Internal(e))) => {
+            tracing::error!(error = %e, "query failed");
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the query failed")
+        }
+        Outcome::Refused(Refused::Environment) => {
+            problem(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "this environment already runs 2 queries")
+        }
+        Outcome::Refused(Refused::Busy) => {
+            let mut r = problem(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many queries at once; send again");
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            r
+        }
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid", &e.to_string()))
+}
+
+fn now() -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc()
+}
+
+/// The general query.
+async fn query_general(State(app): State<App>, body: Bytes) -> Response {
+    let q: query::Query = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let plan = match query::Plan::new(q, now()) {
+        Ok(p) => p,
+        Err(i) => return problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid", &i.0),
+    };
+    let env = plan.environment_id();
+    answer(app.readers.run(env, move |conn, data| query::run(conn, data, &plan)).await)
+}
+
+async fn query_overview(State(app): State<App>, body: Bytes) -> Response {
+    let q: query::Overview = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    answer(app.readers.run(env, move |conn, data| query::overview(conn, data, q, now())).await)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Realtime {
+    environment_id: uuid::Uuid,
+}
+
+async fn query_realtime(State(app): State<App>, body: Bytes) -> Response {
+    let q: Realtime = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    answer(app.readers.run(env, move |conn, data| query::realtime(conn, data, env, now())).await)
 }
 
 /// `smaps_rollup` of this process: (PSS, RSS) in KiB.

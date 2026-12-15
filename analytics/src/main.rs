@@ -6,6 +6,8 @@ mod config;
 mod event;
 mod extensions;
 mod http;
+mod query;
+mod read;
 mod schema;
 mod store;
 
@@ -28,8 +30,9 @@ fn run() -> Result<(), String> {
     }
     let cfg = Config::from_env()?;
     extensions::register()?;
-    let (writer, handle) = store::start(cfg.clone())?;
-    let app = http::App::new(writer, cfg.token.clone(), cfg.shard.clone());
+    let (writer, handle, reader) = store::start(cfg.clone())?;
+    let readers = read::Readers::new(reader, cfg.data_dir.clone());
+    let app = http::App::new(writer, readers, cfg.token.clone(), cfg.shard.clone());
     // DuckDB works on the writer thread; HTTP needs one thread.
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(serve(&cfg, app))?;
