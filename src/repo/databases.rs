@@ -67,6 +67,9 @@ pub struct DatabaseRow {
     /// "Retention by plan"); null = the tier rules.
     pub pitr_days: Option<i32>,
     pub download_days: Option<i32>,
+    /// Plan limits: the use above which a database larger than its plan's disk
+    /// is read-only (database.md "Plan limits"); null = its quota.
+    pub write_limit_bytes: Option<i64>,
     /// `{ database_id, ref, target }` of a database restored from another.
     pub restored_from: Option<Value>,
     /// Unused free databases (#44): the latest client connection, the
@@ -102,7 +105,7 @@ macro_rules! database_select {
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
-                d.size, d.pitr_days, d.download_days, \
+                d.size, d.pitr_days, d.download_days, d.write_limit_bytes, \
                 d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, d.traffic, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
@@ -339,6 +342,22 @@ pub async fn set_sizing(db: impl PgExecutor<'_>, id: Uuid, s: &Sizing) -> Result
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// The plan's size and write limit of a database (database.md "Plan limits").
+pub async fn set_plan_fields(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    size: Option<&str>,
+    write_limit_bytes: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET size = $2, write_limit_bytes = $3, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(size)
+        .bind(write_limit_bytes)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Starts a restore or move (`op`), or clears it (`None`).

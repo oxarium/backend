@@ -175,13 +175,19 @@ pub fn build(input: &SpecInput<'_>) -> Value {
             "force_path_style": s.force_path_style,
         })
     });
+    let mut volume = json!({ "id": input.volume_id, "quota_bytes": db.quota_bytes });
+    // Plan limits: a database larger than its plan's disk turns read-only above
+    // it; a throwaway copy only reads (database.md "Plan limits").
+    if let Some(limit) = db.write_limit_bytes.filter(|l| *l < db.quota_bytes && !verifying(&input.init)) {
+        volume["write_limit_bytes"] = json!(limit);
+    }
     json!({
         "database_id": db.id,
         "ref": db.db_ref,
         "kind": db.kind,
         "image": db.image,
         "resources": { "cpu_millis": db.cpu_millis, "memory_bytes": db.memory_bytes },
-        "volume": { "id": input.volume_id, "quota_bytes": db.quota_bytes },
+        "volume": volume,
         // A verification copy is not reached by routers and never sleeps.
         "sleep_after_s": if verifying(&input.init) { None } else { db.sleep_after_s },
         "settings": settings(db.tier, db.memory_bytes),
