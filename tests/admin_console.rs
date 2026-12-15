@@ -318,6 +318,9 @@ async fn operators_see_workspaces_and_money() {
     let paid = app.get("/v1/admin/platform-payments?status=paid", &owner.auth).await;
     assert_eq!(paid.body["data"][0]["id"], json!(duplicate));
     assert_eq!(paid.body["data"][0]["workspace"]["name"], "Acme");
+    assert_eq!(paid.body["data"][0]["review"], false);
+    let queue = app.get("/v1/admin/platform-payments?review=true", &owner.auth).await;
+    assert_eq!(queue.body["data"], json!([]));
     let renewals = app.get("/v1/admin/platform-payments?kind=renewal&status=pending", &owner.auth).await;
     assert_eq!(renewals.body["data"].as_array().unwrap().len(), 1);
     app.get("/v1/admin/platform-payments?status=open", &owner.auth)

@@ -832,6 +832,7 @@ pub struct PaymentListQuery {
     pub status: Option<String>,
     pub kind: Option<String>,
     pub workspace_id: Option<String>,
+    pub review: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -846,6 +847,9 @@ pub struct AdminPayment {
     pub amount_idr: i64,
     /// `pending`, `paid` or `expired`.
     pub status: &'static str,
+    /// A manual transfer with a proof, waiting for an operator. Always false until
+    /// platform_payments records the review state (asked of platform billing, 2026-12-15).
+    pub review: bool,
     /// Paid a second time for the same due: added to the workspace's credit, not applied again.
     pub duplicate: bool,
     #[serde(with = "time::serde::rfc3339")]
@@ -870,6 +874,7 @@ impl From<PaymentRow> for AdminPayment {
             amount: r.amount_idr,
             currency: CURRENCY,
             amount_idr: r.amount_idr,
+            review: false,
             duplicate: r.state == "credited",
             paid_at: if status == "paid" { r.settled_at } else { None },
             status,
@@ -887,9 +892,14 @@ pub async fn list_payments(state: &AppState, query: PaymentListQuery) -> AppResu
         "paid" => vec!["applied", "credited"],
         _ => vec!["expired"],
     });
-    let kind = one_of(&mut v, "kind", query.kind.as_deref(), &["creation", "renewal", "upgrade", "credit"]);
+    let kind = one_of(&mut v, "kind", query.kind.as_deref(), &["creation", "renewal", "upgrade", "add_on", "credit"]);
     let workspace_id = optional_uuid(&mut v, "workspace_id", query.workspace_id.as_deref());
+    let review = optional_bool(&mut v, "review", query.review.as_deref()) == Some(true);
     v.finish()?;
+    // No payment is known to wait for review yet (see `AdminPayment::review`).
+    if review {
+        return Ok(Page { data: Vec::new(), next_cursor: None });
+    }
     let rows = repo::admin_console::list_payments(
         &state.db,
         &PaymentFilter { states, kind, workspace_id, before: page.before, limit: page.fetch_limit() },
