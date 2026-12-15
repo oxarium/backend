@@ -70,6 +70,8 @@ pub enum ErrorCode {
     TierLimitExceeded,
     /// The workspace's plan does not allow this (compute.md "Compute sizes").
     PlanRequired,
+    /// The workspace is at a limit of its plan (prd.md "Cloud plans").
+    PlanLimit,
     MigrationChanged,
     MigrationLockTimeout,
     // Imports (migration.md).
@@ -157,6 +159,7 @@ impl ErrorCode {
             Self::NotSupported => "not_supported",
             Self::TierLimitExceeded => "tier_limit_exceeded",
             Self::PlanRequired => "plan_required",
+            Self::PlanLimit => "plan_limit",
             Self::MigrationChanged => "migration_changed",
             Self::MigrationLockTimeout => "migration_lock_timeout",
             Self::AuthNotReady => "auth_not_ready",
@@ -370,9 +373,20 @@ impl AppError {
         let mut err = Self::new(
             StatusCode::FORBIDDEN,
             ErrorCode::PlanRequired,
-            "The workspace's plan does not allow this; upgrade to Pro.",
+            crate::lang::pick(
+                "The workspace's plan does not allow this; upgrade to Pro.",
+                "Paket workspace ini tidak mengizinkannya; tingkatkan ke Pro.",
+            ),
         );
         err.problem.errors = vec![FieldError::new(field, "plan_required")];
+        err
+    }
+
+    /// `403 plan_limit`: the workspace is at a limit of its plan; `detail`
+    /// says which and what to do, in the caller's language.
+    pub fn plan_limit(field: &str, detail: String) -> Self {
+        let mut err = Self::new(StatusCode::FORBIDDEN, ErrorCode::PlanLimit, detail);
+        err.problem.errors = vec![FieldError::new(field, "plan_limit")];
         err
     }
 

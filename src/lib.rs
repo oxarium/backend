@@ -22,6 +22,7 @@ pub mod fleet;
 pub mod http;
 pub mod imports;
 pub mod jobs;
+pub mod lang;
 pub mod mailer;
 pub mod models;
 pub mod netutil;

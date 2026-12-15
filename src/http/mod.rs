@@ -428,6 +428,8 @@ pub fn router(state: AppState) -> Router {
         // Outside the in-flight cap: requests waiting out a hold take no slot.
         .layer(from_fn_with_state(state.hold.clone(), hold::gate))
         .layer(axum::middleware::from_fn(middleware::change_reason))
+        // Problem texts in the caller's language (`Accept-Language`: id or en).
+        .layer(axum::middleware::from_fn(crate::lang::layer))
         .layer(from_fn_with_state(state.clone(), middleware::csrf))
         .layer(cors(&state))
         .layer(CatchPanicLayer::new())
