@@ -12,4 +12,10 @@ fn main() {
         println!("cargo:rustc-link-lib=static={ext}");
     }
     println!("cargo:rustc-link-lib=stdc++");
+    // Static (musl): libduckdb-sys bundles DuckDB's objects into its rlib,
+    // which comes after this crate's libraries on the link line, so the C++
+    // runtime is named again at the end (link args go last).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        println!("cargo:rustc-link-arg=-lstdc++");
+    }
 }
