@@ -99,6 +99,8 @@ pub enum T {
     WeakPassword,
     InvalidEmail,
     MailFailed,
+    /// The app's hourly emails through the shared sender are used up (platform::mail_quota).
+    MailQuota,
     TryLater,
     BadRequest,
     BadClient,
@@ -206,6 +208,12 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, InvalidEmail) => "Masukkan alamat email yang valid.",
         (Lang::En, MailFailed) => "The email could not be sent right now. Try again in a moment.",
         (Lang::Id, MailFailed) => "Email tidak dapat dikirim saat ini. Coba lagi sebentar lagi.",
+        (Lang::En, MailQuota) => {
+            "This app has sent all the sign-in emails it may this hour, so no email was sent. Try again later."
+        }
+        (Lang::Id, MailQuota) => {
+            "Aplikasi ini sudah mengirim semua email masuk yang boleh dalam satu jam ini, jadi email tidak dikirim. Coba lagi nanti."
+        }
         (Lang::En, TryLater) => "Sign-in is not available right now. Try again in a moment.",
         (Lang::Id, TryLater) => "Masuk tidak tersedia saat ini. Coba lagi sebentar lagi.",
         (Lang::En, BadRequest) => "This sign-in request is not valid.",

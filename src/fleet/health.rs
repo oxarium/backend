@@ -69,6 +69,9 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
                     .meta(json!({ "from": change.old, "to": change.new })),
             )
             .await?;
+            // Operators hear of it (platform-billing.md "Operator notifications").
+            crate::platform::notify::node_health(&mut tx, change.id, &change.hostname, change.new == NodeHealth::Down)
+                .await?;
         }
     }
     if reschedule {

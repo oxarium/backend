@@ -76,6 +76,8 @@ pub enum ErrorCode {
     Capacity,
     /// The account already runs its active Free projects (prd.md "Cloud plans").
     FreeActiveLimit,
+    /// The workspace sent its auth emails of the hour through the instance's sender.
+    MailQuotaExceeded,
     MigrationChanged,
     MigrationLockTimeout,
     // Imports (migration.md).
@@ -166,6 +168,7 @@ impl ErrorCode {
             Self::PlanLimit => "plan_limit",
             Self::Capacity => "capacity",
             Self::FreeActiveLimit => "free_active_limit",
+            Self::MailQuotaExceeded => "mail_quota_exceeded",
             Self::MigrationChanged => "migration_changed",
             Self::MigrationLockTimeout => "migration_lock_timeout",
             Self::AuthNotReady => "auth_not_ready",
@@ -405,6 +408,11 @@ impl AppError {
     /// active ones; the detail names them.
     pub fn free_active_limit(detail: String) -> Self {
         Self::new(StatusCode::CONFLICT, ErrorCode::FreeActiveLimit, detail)
+    }
+
+    /// `429 mail_quota_exceeded`: the email was not sent (platform::mail_quota).
+    pub fn mail_quota(detail: String) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, ErrorCode::MailQuotaExceeded, detail)
     }
 
     pub fn field(field: impl Into<String>, code: &'static str) -> Self {

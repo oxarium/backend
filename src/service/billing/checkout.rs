@@ -521,7 +521,12 @@ pub async fn choose(
         let codes = unique_codes(12, &payment.currency)?;
         let mut conn = connect(state, tenant.workspace_id).await?;
         return match payments::set_unique_code(&mut conn, claimed.id, &instructions, &codes).await? {
-            Some(row) => Ok(row),
+            Some(row) => {
+                drop(conn);
+                // A platform payment now waits for the transfer (operator notifications).
+                crate::platform::notify::payment(state, &row, crate::platform::notify::PaymentEvent::Pending).await;
+                Ok(row)
+            }
             None => {
                 payments::release_method(&mut conn, claimed.id).await?;
                 Err(AppError::conflict(

@@ -501,6 +501,10 @@ async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeM
         crate::enduser::limit_tripped(state, ws, "mail");
         return Ok(None);
     }
+    // The plan's hourly quota of the instance's sender (platform::mail_quota).
+    if sender.instance {
+        crate::platform::mail_quota::take(state, ctx.tenant.workspace_id).await?;
+    }
     let code_id = Uuid::now_v7();
     let code = crate::enduser::signin::six_digits()?;
     let hex = data_encoding::HEXLOWER;

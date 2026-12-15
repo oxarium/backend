@@ -114,6 +114,10 @@ impl Error {
 impl From<AppError> for Error {
     fn from(err: AppError) -> Self {
         match err.status() {
+            // GoTrue's answer when its sender's limit is reached.
+            _ if err.code() == crate::error::ErrorCode::MailQuotaExceeded => {
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "over_email_send_rate_limit", "Email rate limit exceeded")
+            }
             StatusCode::TOO_MANY_REQUESTS => Self::rate_limited(),
             StatusCode::SERVICE_UNAVAILABLE => Self::unavailable(),
             _ => {

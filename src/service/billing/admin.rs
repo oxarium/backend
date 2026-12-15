@@ -232,6 +232,12 @@ pub async fn review(
         payments::close(&mut conn, row.id, PaymentStatus::Failed, &cause).await?
     };
     let done = done.ok_or_else(not_waiting)?;
+    let event = if approve {
+        crate::platform::notify::PaymentEvent::Approved
+    } else {
+        crate::platform::notify::PaymentEvent::Rejected
+    };
+    crate::platform::notify::payment(state, &done, event).await;
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &state.db,
@@ -345,7 +351,10 @@ pub async fn store_proof(
         at: OffsetDateTime::now_utc(),
     };
     let mut conn = connect(state, tenant.workspace_id).await?;
-    payments::add_proof(&mut conn, payment.id, &proof).await?.ok_or_else(full)?;
+    let row = payments::add_proof(&mut conn, payment.id, &proof).await?.ok_or_else(full)?;
+    drop(conn);
+    // A platform payment waits for an operator (platform-billing.md "Operator notifications").
+    crate::platform::notify::payment(state, &row, crate::platform::notify::PaymentEvent::AwaitingReview).await;
     Ok(())
 }
 

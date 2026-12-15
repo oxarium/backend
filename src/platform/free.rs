@@ -224,6 +224,7 @@ pub async fn ensure_capacity(conn: &mut PgConnection, state: &AppState, pool: Po
     match free {
         Some(share) if share * 100.0 < f64::from(min) => {
             tracing::warn!(pool = pool.as_str(), free_percent = share * 100.0, "free tier at capacity");
+            crate::platform::notify::capacity_tripped(state, pool.as_str(), share * 100.0).await;
             Err(AppError::capacity(capacity_text()))
         }
         _ => Ok(()),

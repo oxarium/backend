@@ -534,6 +534,9 @@ pub async fn email_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) ->
         Err(CodeError::Mail) => {
             render_signin(&ctx, &c, &pre, view, raw_email, Some((T::MailFailed, StatusCode::SERVICE_UNAVAILABLE)), &[])
         }
+        Err(CodeError::App(err)) if err.code() == crate::error::ErrorCode::MailQuotaExceeded => {
+            render_signin(&ctx, &c, &pre, view, raw_email, Some((T::MailQuota, StatusCode::TOO_MANY_REQUESTS)), &[])
+        }
         Err(CodeError::App(err)) => failure_page(&ctx, c.lang, err),
     }
 }
@@ -610,6 +613,10 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
             crate::enduser::limit_tripped(state, ws, "mail");
             return Ok(false);
         }
+    }
+    // The plan's hourly quota of the instance's sender (platform::mail_quota).
+    if sender.instance {
+        crate::platform::mail_quota::take(state, ctx.tenant.workspace_id).await?;
     }
     let code = six_digits()?;
     let secret = random_array::<32>()?;

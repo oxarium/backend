@@ -8,7 +8,9 @@
 
 pub mod free;
 pub mod limits;
+pub mod mail_quota;
 pub mod meter;
+pub mod notify;
 pub mod prepaid;
 pub mod service;
 pub mod usage;
@@ -175,6 +177,12 @@ pub async fn maintenance(state: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!(services = n, "idle free services paused"),
         Err(err) => tracing::warn!(error = %err, "idle pause failed"),
+    }
+    if let Err(err) = notify::cleanup(&state.db).await {
+        tracing::warn!(error = %err, "operator notices cleanup failed");
+    }
+    if let Err(err) = mail_quota::cleanup(&state.db).await {
+        tracing::warn!(error = %err, "instance mail hours cleanup failed");
     }
 }
 
