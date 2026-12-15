@@ -2396,9 +2396,22 @@ pub async fn admin_update(
     };
     repo::databases::set_sizing(&mut *tx, row.id, &sizing).await?;
     let mut effects = Effects::default();
-    if tier_changed {
-        // A tier lives in its pool: move (stop, archive, restore elsewhere).
-        let params = json!({ "reason": "tier", "node_id": null, "force": false, "phase": "stopping" });
+    let resize = if !tier_changed {
+        controller::Resize::InPlace
+    } else if row.status == "archived" {
+        // No instance: the move restores it in the new tier's pool.
+        controller::Resize::Move
+    } else {
+        let resize = controller::plan_resize(&mut tx, &row, &resized(&row, &sizing)).await?;
+        if resize == controller::Resize::NoTarget {
+            return Err(no_node_for(&row, new_tier));
+        }
+        resize
+    };
+    if resize == controller::Resize::Move {
+        // The new tier's pool is elsewhere: move (stop, archive, restore there).
+        let params = json!({ "reason": "tier", "node_id": null, "force": false, "phase": "stopping",
+                             "revert": controller::revert_params(&row) });
         repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
         repo::fleet::notify_scheduler(&mut tx).await?;
         effects.kick = true;
@@ -2423,6 +2436,26 @@ pub async fn admin_update(
     effects.commit(state, tx).await?;
     admin_get(state, row.id).await
 }
+
+/// `row` with the tier, CPU and memory of `sizing`, for [`controller::plan_resize`].
+fn resized(row: &DatabaseRow, sizing: &repo::databases::Sizing) -> DatabaseRow {
+    DatabaseRow { tier: sizing.tier, cpu_millis: sizing.cpu_millis, memory_bytes: sizing.memory_bytes, ..row.clone() }
+}
+
+/// `503 capacity` for a tier change no node has room for, logged for the operator.
+fn no_node_for(row: &DatabaseRow, tier: DatabaseTier) -> AppError {
+    tracing::warn!(database_id = %row.id, from = row.tier.as_str(), to = tier.as_str(), node = ?row.inst_node_id,
+        "tier change refused: no node of the new tier's pool has room for this database");
+    AppError::capacity(format!(
+        "No node of the {} pool has room for this database, so it stays where it is. Add a node to that pool, \
+         then try again.",
+        tier.pool().as_str()
+    ))
+}
+
+/// Databases whose plan's tier waits for a node, so the sweep logs each once.
+static WAITING_FOR_NODE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Puts a database on its workspace's plan (database.md "Plan limits",
 /// [`crate::platform::limits`]): the plan's tier, which lives in its pool (a
@@ -2474,6 +2507,24 @@ pub(crate) async fn apply_plan(
         quota_bytes,
         sleep_after_s: defaults.sleep_after_s,
     };
+    let resize = if archived {
+        controller::Resize::InPlace
+    } else {
+        controller::plan_resize(conn, row, &resized(row, &sizing)).await?
+    };
+    {
+        let mut waiting = WAITING_FOR_NODE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if resize == controller::Resize::NoTarget {
+            // Never stop a database that has nowhere to go: it keeps its tier and
+            // serves; the sweep comes back once a node has room.
+            if waiting.insert(row.id) {
+                tracing::warn!(database_id = %row.id, plan = %limits.plan, from = row.tier.as_str(), to = tier.as_str(),
+                    "the plan's database tier waits: no node of its pool has room; the database keeps serving");
+            }
+            return Ok(None);
+        }
+        waiting.remove(&row.id);
+    }
     repo::databases::set_sizing(&mut *conn, row.id, &sizing).await?;
     repo::databases::set_plan_fields(&mut *conn, row.id, Some(&size.name), write_limit).await?;
     if archived {
@@ -2487,25 +2538,28 @@ pub(crate) async fn apply_plan(
         .await?;
         return Ok(Some((true, Effects::default())));
     }
-    // A tier lives in its pool: move (stop, archive, restore elsewhere). A
+    let applied = json!({
+        "plan": limits.plan,
+        "tier": { "from": row.tier, "to": tier },
+        "size": size.name,
+        "quota_bytes": quota_bytes,
+        "write_limit_bytes": write_limit,
+        "in_place": resize == controller::Resize::InPlace,
+    });
+    if resize == controller::Resize::InPlace {
+        // Its node serves the new tier too: new limits and settings on the same node
+        // and volume, no move (G1).
+        let bumped = controller::respec(conn, state, row.id).await?;
+        audit_db(conn, audit, row, "database.plan_applied", applied).await?;
+        return Ok(Some((true, Effects { bumped, routes_changed: true, ..Effects::default() })));
+    }
+    // The new tier's pool is elsewhere: move (stop, archive, restore there). A
     // sleeping database comes back awake on a paid node.
-    let params = json!({ "reason": "plan", "node_id": null, "force": false, "phase": "stopping" });
+    let params = json!({ "reason": "plan", "node_id": null, "force": false, "phase": "stopping",
+                         "revert": controller::revert_params(row) });
     repo::databases::set_op(&mut *conn, row.id, "moving", Some("move"), Some(&params)).await?;
     repo::fleet::notify_scheduler(conn).await?;
-    audit_db(
-        conn,
-        audit,
-        row,
-        "database.plan_applied",
-        json!({
-            "plan": limits.plan,
-            "tier": { "from": row.tier, "to": tier },
-            "size": size.name,
-            "quota_bytes": quota_bytes,
-            "write_limit_bytes": write_limit,
-        }),
-    )
-    .await?;
+    audit_db(conn, audit, row, "database.plan_applied", applied).await?;
     Ok(Some((true, Effects { kick: true, routes_changed: true, ..Effects::default() })))
 }
 
@@ -2642,6 +2696,12 @@ pub async fn admin_move(
                 ),
             ));
         }
+    }
+    if !req.force && row.inst_node_id.is_some() && !controller::move_fits(&mut tx, &row, req.node_id).await? {
+        tracing::warn!(database_id = %row.id, node = ?req.node_id, "move refused: no other node has room for this database");
+        return Err(AppError::capacity(
+            "No other node of this database's pool has room for it, so it stays where it is.".to_owned(),
+        ));
     }
     let params = json!({ "reason": "operator", "node_id": req.node_id, "force": req.force, "phase": "stopping" });
     repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;

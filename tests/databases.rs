@@ -1498,6 +1498,115 @@ async fn move_drain_node_down_force_and_tier_change() {
     c.drop_test_databases().await;
 }
 
+/// G1 (claude2-30 rehearsal): a tier change never stops a database that has nowhere to
+/// go, and on a node that serves the new tier too (a one-node install's `system` node)
+/// it is a resize in place, not a move.
+#[tokio::test]
+async fn tier_change_resizes_in_place_and_never_stops_a_database_with_nowhere_to_go() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "one").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let old = uuid_at(&c.admin_db(id).await, "/instance_id");
+
+    // Only db-free nodes: free → paid has no target. Refused up front; nothing stops.
+    let r = app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await;
+    r.assert(StatusCode::SERVICE_UNAVAILABLE, "capacity");
+    assert!(r.body["detail"].as_str().unwrap().contains("db-paid"), "{}", r.text);
+    c.pass().await;
+    let kept = c.admin_db(id).await;
+    assert_eq!((kept["status"].as_str(), kept["tier"].as_str()), (Some("ready"), Some("free")), "{kept}");
+    let desired = postgres_instances(&c.db_node.desired(0, 0).await.body);
+    assert!(desired.iter().all(|i| i["desired_state"] != "stopped"), "the source never stops: {desired:?}");
+    // An operator's move with no other node: refused up front too.
+    app.post(&format!("/v1/admin/databases/{id}/move"), auth, json!({}))
+        .await
+        .assert(StatusCode::SERVICE_UNAVAILABLE, "capacity");
+    assert_eq!(c.admin_db(id).await["status"], "ready");
+
+    // With a db-paid node it is a move. One that fails (here: times out after the
+    // source stopped) puts the old sizing back with the old instance: the row says
+    // what runs (claude2-30 saw `paid` on a Free instance after such a timeout).
+    let before = c.admin_db(id).await;
+    let paid_node = c.node("db-paid", "paid-1").await;
+    let r = app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "moving", "{}", r.text);
+    c.pass().await;
+    c.converge(&c.db_node).await; // the source stops
+    sqlx::query("UPDATE databases SET op_started_at = now() - interval '31 minutes' WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    c.pass().await;
+    let back = c.admin_db(id).await;
+    assert_eq!((back["status"].as_str(), back["tier"].as_str()), (Some("ready"), Some("free")), "{back}");
+    assert_eq!(back["memory_bytes"], before["memory_bytes"]);
+    assert_eq!(uuid_at(&back, "/instance_id"), old);
+    c.converge(&c.db_node).await; // runs again
+    c.pass().await;
+    assert!(postgres_instances(&paid_node.desired(0, 0).await.body).is_empty(), "the target is gone");
+
+    // A `system` node (it serves every pool); the database moves there.
+    let system = c.node("system", "box-1").await;
+    let box1 = system.node_id.unwrap();
+    app.post(&format!("/v1/admin/databases/{id}/move"), auth, json!({ "node_id": box1 }))
+        .await
+        .assert(StatusCode::OK, "");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&system).await;
+    c.pass().await;
+    let on_box = c.admin_db(id).await;
+    assert_eq!(
+        (on_box["status"].as_str(), on_box["node_id"].as_str()),
+        (Some("ready"), Some(box1.to_string().as_str()))
+    );
+    let instance = uuid_at(&on_box, "/instance_id");
+    assert_ne!(instance, old);
+    // The db-free node goes away: the box is the only node, as on a one-node install.
+    app.post_empty(&format!("/v1/admin/nodes/{}/drain", c.db_node.node_id.unwrap()), auth).await.ok();
+
+    // free → paid on the box: in place. Same instance, never stopped, paid spec.
+    let r = app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((r.body["tier"].as_str(), r.body["status"].as_str()), (Some("paid"), Some("ready")), "{}", r.text);
+    c.pass().await;
+    let paid = c.admin_db(id).await;
+    assert_eq!(paid["status"], "ready", "{paid}");
+    assert_eq!(uuid_at(&paid, "/instance_id"), instance, "no new instance: not a move");
+    let spec = postgres_instances(&system.desired(0, 0).await.body);
+    assert_eq!(spec.len(), 1, "{spec:?}");
+    assert_ne!(spec[0]["desired_state"], "stopped");
+    assert_eq!(spec[0]["spec"]["backup"]["mode"], "pitr");
+    assert_eq!(spec[0]["spec"]["sleep_after_s"], Value::Null);
+    assert_eq!(spec[0]["spec"]["resources"]["memory_bytes"], paid["memory_bytes"]);
+    c.converge(&system).await;
+    c.pass().await;
+    assert_eq!(c.admin_db(id).await["status"], "ready");
+    assert_eq!(route(&c.sync_routes().await, &db_ref)["pool"]["size"], 15, "the paid router pool");
+
+    // paid → free: in place as well.
+    let r = app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "free" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["status"], "ready");
+    c.pass().await;
+    let free = c.admin_db(id).await;
+    assert_eq!((free["tier"].as_str(), free["status"].as_str()), (Some("free"), Some("ready")));
+    assert_eq!(uuid_at(&free, "/instance_id"), instance);
+    assert_eq!(postgres_instances(&system.desired(0, 0).await.body)[0]["spec"]["backup"]["mode"], "daily");
+    // Only the failed move above was a tier move: the in-place changes moved nothing.
+    assert!(c.audit_actions("database.moved").await.iter().all(|e| e["metadata"]["reason"] != "tier"));
+    let failed = c.audit_actions("database.move_failed").await;
+    assert_eq!(failed.iter().filter(|e| e["metadata"]["reason"] == "tier").count(), 1, "{failed:?}");
+    c.drop_test_databases().await;
+}
+
 // ====================================================================== delete
 
 /// The kernel's OOM killer hit Postgres (PlanetScale notes, action 31): the

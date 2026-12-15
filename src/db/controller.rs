@@ -234,6 +234,99 @@ impl Capacity {
         entry.1 += memory;
         Ok(node)
     }
+
+    /// Whether [`Capacity::place`] would find a node now, without taking the room.
+    fn fits(&self, row: &DatabaseRow, preferred: Option<Uuid>, exclude: &[Uuid]) -> bool {
+        let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+        let mut exclude = exclude.to_vec();
+        exclude.extend(&self.disk_full);
+        let nodes: Vec<SchedNode> =
+            self.nodes.iter().filter(|n| preferred.is_none_or(|id| n.id == id)).cloned().collect();
+        place_database(&nodes, &self.used, row.tier.pool(), cpu, memory, &exclude).is_ok()
+    }
+
+    /// Whether `row`, sized as `new`, still fits on `node`, where it runs: its own
+    /// share is given back first. Its disk does not grow, so a full disk is no reason
+    /// to leave.
+    fn fits_in_place(&self, row: &DatabaseRow, new: &DatabaseRow, node: Uuid) -> bool {
+        let mut used = self.used.clone();
+        let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+        if let Some(entry) = used.get_mut(&node) {
+            entry.0 -= cpu;
+            entry.1 -= memory;
+        }
+        let (cpu, memory) = accounted(new.tier, new.cpu_millis, new.memory_bytes);
+        let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == node).cloned().collect();
+        place_database(&only, &used, new.tier.pool(), cpu, memory, &[]).is_ok()
+    }
+}
+
+/// How a database changes to another tier or size (G1, database.md "Tiers, placement
+/// and sizing").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resize {
+    /// The node serving it also serves the new tier's pool and has room: new limits
+    /// and settings on the same node and volume (a restart the routers hold clients
+    /// through), no move.
+    InPlace,
+    /// Another node fits: a move.
+    Move,
+    /// No node fits: refuse before anything stops.
+    NoTarget,
+}
+
+/// What a tier move came from (`revert` in its params): a move that fails or has
+/// nowhere to go puts it back, so the row says what the instance still runs and the
+/// plan sweep sees the difference and comes back (G1; claude2-30 saw `paid` on a Free
+/// instance after a timed-out move).
+pub fn revert_params(row: &DatabaseRow) -> Value {
+    json!({
+        "tier": row.tier.as_str(),
+        "cpu_millis": row.cpu_millis,
+        "memory_bytes": row.memory_bytes,
+        "quota_bytes": row.quota_bytes,
+        "sleep_after_s": row.sleep_after_s,
+        "size": row.size,
+        "write_limit_bytes": row.write_limit_bytes,
+    })
+}
+
+async fn revert_sizing(conn: &mut PgConnection, id: Uuid, params: &Value) -> AppResult<()> {
+    let Some(r) = params.get("revert") else { return Ok(()) };
+    let Some(tier) = r["tier"].as_str().and_then(DatabaseTier::parse) else { return Ok(()) };
+    let num = |k: &str| r[k].as_i64().unwrap_or_default();
+    let sizing = repo::databases::Sizing {
+        tier,
+        cpu_millis: num("cpu_millis"),
+        memory_bytes: num("memory_bytes"),
+        quota_bytes: num("quota_bytes"),
+        sleep_after_s: r["sleep_after_s"].as_i64().and_then(|s| i32::try_from(s).ok()),
+    };
+    repo::databases::set_sizing(&mut *conn, id, &sizing).await?;
+    repo::databases::set_plan_fields(&mut *conn, id, r["size"].as_str(), r["write_limit_bytes"].as_i64()).await?;
+    Ok(())
+}
+
+/// Whether a move of `row` (to `preferred`, or anywhere) finds a node other than
+/// the one serving it now.
+pub async fn move_fits(conn: &mut PgConnection, row: &DatabaseRow, preferred: Option<Uuid>) -> AppResult<bool> {
+    let cap = Capacity::load(conn).await?;
+    let mut exclude: Vec<Uuid> = row.inst_node_id.into_iter().collect();
+    exclude.extend(cap.other_arch(row.inst_node_id));
+    Ok(cap.fits(row, preferred, &exclude))
+}
+
+/// Where `row` goes when it becomes `new` (its tier, CPU and memory).
+pub async fn plan_resize(conn: &mut PgConnection, row: &DatabaseRow, new: &DatabaseRow) -> AppResult<Resize> {
+    let cap = Capacity::load(conn).await?;
+    if let Some(node) = row.inst_node_id.filter(|n| !cap.is_down(*n))
+        && cap.fits_in_place(row, new, node)
+    {
+        return Ok(Resize::InPlace);
+    }
+    let mut exclude: Vec<Uuid> = row.inst_node_id.into_iter().collect();
+    exclude.extend(cap.other_arch(row.inst_node_id));
+    Ok(if cap.fits(new, None, &exclude) { Resize::Move } else { Resize::NoTarget })
 }
 
 fn other_arch(arch: &HashMap<Uuid, String>, source: Option<Uuid>) -> Vec<Uuid> {
@@ -509,6 +602,13 @@ async fn plain_step(
                 {
                     return Ok(false);
                 }
+                // Never stop a database that has nowhere to go: the drain waits for a node.
+                let mut exclude = vec![inst.node_id];
+                exclude.extend(cap.other_arch(Some(inst.node_id)));
+                if !cap.fits(row, None, &exclude) {
+                    tracing::debug!(database_id = %row.id, "drain waits: no other node has room for this database");
+                    return Ok(false);
+                }
                 window::move_started(conn, row, &mut p).await?;
                 let params = json!({ "reason": "drain", "node_id": null, "force": false, "phase": "stopping" });
                 repo::databases::set_op(&mut *conn, row.id, "moving", Some("move"), Some(&params)).await?;
@@ -668,6 +768,7 @@ async fn move_step(
             *routes = true;
             return Ok(());
         }
+        revert_sizing(conn, row.id, &params).await?;
         match serving {
             Some(s) if !cap.is_down(s.node_id) => {
                 // Bring the old instance back.
@@ -688,6 +789,26 @@ async fn move_step(
         .await?;
         *routes = true;
         return Ok(());
+    }
+
+    // Never stop the source of a move that has nowhere to go (G1): with no node that
+    // fits, the move ends at once and the database keeps serving where it is.
+    if phase == "stopping"
+        && target.is_none()
+        && !force
+        && let Some(s) = serving.filter(|s| !source_down && s.desired_state != "stopped")
+    {
+        let mut exclude = vec![s.node_id];
+        exclude.extend(cap.other_arch(Some(s.node_id)));
+        if !cap.fits(row, preferred, &exclude) {
+            tracing::warn!(database_id = %row.id, %reason, tier = row.tier.as_str(), from = %s.node_id,
+                "move cancelled before the source stopped: no other node has room for this database");
+            revert_sizing(conn, row.id, &params).await?;
+            finish_op(conn, row.id, "ready", None).await?;
+            audit(conn, row, "database.move_failed", json!({ "reason": reason, "detail": "no_target" })).await?;
+            *routes = true;
+            return Ok(());
+        }
     }
 
     if phase == "stopping" {
