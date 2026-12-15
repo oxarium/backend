@@ -23,7 +23,7 @@ use crate::state::AppState;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The answers asked with `POST`.
-pub const POST_KINDS: [&str; 6] = ["query", "overview", "funnel", "retention", "paths", "sql"];
+pub const POST_KINDS: [&str; 7] = ["query", "overview", "funnel", "retention", "paths", "sql", "attribution"];
 
 /// `kind`: one of [`POST_KINDS`], or `realtime`.
 pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: &str, body: Value) -> AppResult<Bytes> {
