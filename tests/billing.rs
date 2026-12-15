@@ -637,6 +637,42 @@ async fn stripe_subscription_renews_reminds_and_ends() {
     oxarium_backend::billing::jobs::send_mail(state, ws).await.unwrap();
     assert_eq!(shop.count("SELECT count(*) FROM billing.mail_queue WHERE recipient = 'late@example.com'").await, 0);
     assert!(!state.mailer.captured().iter().any(|m| m.to == "late@example.com"));
+    // The reminder carries the current price and a renewal link: GET makes
+    // nothing, the button's POST makes one payment, the same on every click.
+    let reminder = state
+        .mailer
+        .captured()
+        .into_iter()
+        .rev()
+        .find(|m| m.subject.contains("subscription ends on"))
+        .expect("a reminder was sent");
+    assert!(reminder.text.contains("(the current price)"), "{}", reminder.text);
+    let renew = format!(
+        "/renew/{}",
+        reminder.text.split("/renew/").nth(1).unwrap().split_whitespace().next().unwrap().trim_end_matches('.')
+    );
+    let payments_before = shop.count("SELECT count(*) FROM billing.payments").await;
+    let page = shop.send(shop.request(Method::GET, &renew, None).body(Body::empty()).unwrap()).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text.contains("Continue to payment"), "{}", page.text);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, payments_before, "a GET creates nothing");
+    let mut locations = Vec::new();
+    for _ in 0..2 {
+        let r = shop.send(shop.request(Method::POST, &renew, None).body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        locations.push(r.headers["location"].to_str().unwrap().to_owned());
+    }
+    assert!(locations[0].starts_with("/pay/"), "{locations:?}");
+    assert_eq!(locations[0], locations[1], "one payment per period");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, payments_before + 1);
+    let forged = shop
+        .send(
+            shop.request(Method::GET, "/renew/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", None)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(forged.status, StatusCode::NOT_FOUND);
     let list = app.get(&format!("/v1/projects/{}/subscriptions?status=ending", shop.project), &owner.auth).await;
     assert_eq!(list.body["data"].as_array().unwrap().len(), 1, "{}", list.text);
     assert!(list.body["data"][0]["reminder_sent_at"].is_string());
