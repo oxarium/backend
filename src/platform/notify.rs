@@ -180,9 +180,7 @@ fn payment_notice(row: &PaymentRow, event: PaymentEvent, f: &PaymentFacts<'_>) -
             money(row.amount.saturating_add(i64::from(code)), &row.currency)
         ));
     }
-    if let Some(email) = &row.customer_email {
-        lines.push(format!("Payer: {email}"));
-    }
+    // No payer email: Telegram is a third party, and the console page shows it (claude4-22 S5).
     lines.push(format!("Reference: {}", row.reference));
     Notice {
         kind,
@@ -478,6 +476,7 @@ mod tests {
         let n = payment_notice(&row("IDR", 60_000, Some(417)), PaymentEvent::AwaitingReview, &facts);
         assert_eq!(n.kind, "payment_review");
         assert!(n.review, "Approve and Reject only while it waits for review");
+        assert!(!n.text.contains("payer@example.test"), "no personal data beyond the owner's list");
         assert_eq!(n.link.as_deref(), Some("/admin/payments/0190a000-0000-7000-8000-000000000001"));
         assert_eq!(n.dedupe_key.as_deref(), Some("payment_review:0190a000-0000-7000-8000-000000000001"));
         assert_eq!(
@@ -487,7 +486,6 @@ mod tests {
              For: upgrade (pro)\n\
              Amount: Rp60.000\n\
              Transfer: Rp60.417 (unique code 417)\n\
-             Payer: payer@example.test\n\
              Reference: pay_ABC123"
         );
 
