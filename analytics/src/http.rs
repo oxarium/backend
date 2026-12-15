@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +21,8 @@ use crate::event::{Incoming, check, micros};
 use crate::journeys;
 use crate::query::{self, Failed};
 use crate::read::{Outcome, Readers, Refused};
-use crate::store::{Job, Writer};
+use crate::store::{Job, Own, Refused as Unstored, Writer};
+use crate::sync::Sync;
 
 /// A batch id seen in the last 10 minutes is answered `202` again and not
 /// stored twice (a retry after a lost answer).
@@ -36,12 +37,20 @@ pub struct App {
     pub readers: Arc<Readers>,
     pub token: Option<Arc<str>>,
     pub shard: Arc<str>,
+    /// The bucket copy; none: this shard cannot hand environments over.
+    pub sync: Option<Arc<Sync>>,
     seen: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl App {
-    pub fn new(writer: Writer, readers: Arc<Readers>, token: Option<String>, shard: String) -> Self {
-        Self { writer, readers, token: token.map(Into::into), shard: shard.into(), seen: Arc::default() }
+    pub fn new(
+        writer: Writer,
+        readers: Arc<Readers>,
+        token: Option<String>,
+        shard: String,
+        sync: Option<Arc<Sync>>,
+    ) -> Self {
+        Self { writer, readers, token: token.map(Into::into), shard: shard.into(), sync, seen: Arc::default() }
     }
 
     /// Whether `id` was seen recently; remembers it either way.
@@ -79,6 +88,11 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/query/retention", post(query_retention))
         .route("/internal/v1/query/paths", post(query_paths))
         .route("/internal/v1/query/sql", post(query_sql))
+        .route("/internal/v1/upload", post(upload))
+        .route("/internal/v1/environments/{environment_id}/seal", post(seal))
+        .route("/internal/v1/environments/{environment_id}/unseal", post(unseal))
+        .route("/internal/v1/environments/{environment_id}/release", post(release))
+        .route("/internal/v1/environments/{environment_id}/import", post(import))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app)
@@ -143,7 +157,11 @@ async fn ingest(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
     }
     match rx.await {
         Ok(Ok(stored)) => (StatusCode::ACCEPTED, axum::Json(json!({ "stored": stored }))).into_response(),
-        Ok(Err(err)) => {
+        Ok(Err(Unstored::Elsewhere { wrong_shard, sealed })) => {
+            app.forget(batch);
+            elsewhere(&wrong_shard, &sealed)
+        }
+        Ok(Err(Unstored::Failed(err))) => {
             app.forget(batch);
             tracing::error!(error = %err, "storing a batch failed");
             busy()
@@ -168,6 +186,100 @@ async fn flush(State(app): State<App>) -> Response {
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the flush failed")
         }
         Err(_) => busy(),
+    }
+}
+
+/// Nothing of the batch was stored: `409` when an environment belongs to
+/// another shard (the sender reloads its map), else `503` while sealed.
+fn elsewhere(wrong_shard: &[uuid::Uuid], sealed: &[uuid::Uuid]) -> Response {
+    let body = json!({ "wrong_shard": wrong_shard, "sealed": sealed });
+    if wrong_shard.is_empty() {
+        let mut r = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(
+                json!({ "code": "sealed", "detail": "an environment is moving; send again", "environments": body }),
+            ),
+        )
+            .into_response();
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        r
+    } else {
+        (StatusCode::CONFLICT, axum::Json(json!({ "code": "wrong_shard", "detail": "an environment is owned by another shard", "environments": body }))).into_response()
+    }
+}
+
+/// `409 wrong_shard` for a query about an environment that moved away.
+fn moved(app: &App, env: uuid::Uuid) -> Option<Response> {
+    (app.writer.own(env) == Own::Released).then(|| elsewhere(&[env], &[]))
+}
+
+fn no_bucket() -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "no_bucket",
+        "this shard has no bucket (OXA_ANALYTICS_S3_*); it cannot hand environments over",
+    )
+}
+
+fn failed(what: &str, err: &str) -> Response {
+    tracing::error!(error = %err, "{what} failed");
+    problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", &format!("{what} failed; send again"))
+}
+
+/// Flushes, then copies every flush not yet in the bucket (a move's first copy).
+async fn upload(State(app): State<App>) -> Response {
+    let Some(sync) = app.sync.clone() else { return no_bucket() };
+    let flushed = match app.writer.ask(Job::Flush).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) | Err(e) => return failed("the flush", &e),
+    };
+    match sync.upload().await {
+        Ok(files) => axum::Json(json!({ "flushed_rows": flushed, "uploaded_files": files })).into_response(),
+        Err(e) => failed("the upload", &e),
+    }
+}
+
+/// Seals or releases (ingest refused from now on), flushes, then uploads.
+async fn hand_over(app: App, env: uuid::Uuid, own: Own) -> Response {
+    let Some(sync) = app.sync.clone() else { return no_bucket() };
+    let flushed = match app.writer.ask(|tx| Job::Own(env, own, tx)).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) | Err(e) => return failed("the flush", &e),
+    };
+    match sync.upload().await {
+        Ok(files) => axum::Json(
+            json!({ "environment_id": env, "state": own.as_str(), "flushed_rows": flushed, "uploaded_files": files }),
+        )
+        .into_response(),
+        Err(e) => failed("the upload", &e),
+    }
+}
+
+async fn seal(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
+    hand_over(app, env, Own::Sealed).await
+}
+
+async fn release(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
+    hand_over(app, env, Own::Released).await
+}
+
+/// Takes ingest for the environment again (a move that failed before its flip).
+async fn unseal(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
+    match app.writer.ask(|tx| Job::Own(env, Own::Open, tx)).await {
+        Ok(Ok(_)) => axum::Json(json!({ "environment_id": env, "state": "open" })).into_response(),
+        Ok(Err(e)) | Err(e) => failed("unsealing", &e),
+    }
+}
+
+/// Downloads the environment's files from the bucket and takes it.
+async fn import(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
+    let Some(sync) = app.sync.clone() else { return no_bucket() };
+    match sync.import(env).await {
+        Ok((files, downloaded)) => axum::Json(
+            json!({ "environment_id": env, "state": "open", "files": files, "downloaded_files": downloaded }),
+        )
+        .into_response(),
+        Err(e) => failed("the import", &e),
     }
 }
 
@@ -214,6 +326,9 @@ async fn query_general(State(app): State<App>, body: Bytes) -> Response {
         Err(i) => return problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid", &i.0),
     };
     let env = plan.environment_id();
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(app.readers.run(env, move |conn, data| query::run(conn, data, &plan)).await)
 }
 
@@ -223,6 +338,9 @@ async fn query_overview(State(app): State<App>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(app.readers.run(env, move |conn, data| query::overview(conn, data, q, now())).await)
 }
 
@@ -232,6 +350,9 @@ async fn query_funnel(State(app): State<App>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(app.readers.run(env, move |conn, data| journeys::funnel(conn, data, q, now())).await)
 }
 
@@ -241,6 +362,9 @@ async fn query_retention(State(app): State<App>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(app.readers.run(env, move |conn, data| journeys::retention(conn, data, q, now())).await)
 }
 
@@ -250,6 +374,9 @@ async fn query_paths(State(app): State<App>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(app.readers.run(env, move |conn, data| journeys::paths(conn, data, q, now())).await)
 }
 
@@ -259,6 +386,9 @@ async fn query_sql(State(app): State<App>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(
         app.readers
             .run(env, move |conn, data| {
@@ -283,6 +413,9 @@ async fn query_realtime(State(app): State<App>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
     answer(app.readers.run(env, move |conn, data| query::realtime(conn, data, env, now())).await)
 }
 
@@ -302,14 +435,38 @@ async fn health(State(app): State<App>) -> Response {
     let s = &app.writer.stats;
     let (pss, rss) = memory_kib();
     let last = s.last_flush_at.load(Ordering::Relaxed);
+    let rfc = |unix: i64| {
+        (unix > 0)
+            .then(|| time::OffsetDateTime::from_unix_timestamp(unix).ok())
+            .flatten()
+            .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+    };
+    let (mut sealed, mut released) = (0, 0);
+    for (own, _) in app.writer.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner).values() {
+        match own {
+            Own::Sealed => sealed += 1,
+            Own::Released => released += 1,
+            Own::Open => {}
+        }
+    }
+    let bucket = app.sync.as_ref().map(|sync| {
+        let st = &sync.stats;
+        json!({
+            "pending_flushes": st.pending_flushes.load(Ordering::Relaxed),
+            "uploaded_files": st.uploaded_files.load(Ordering::Relaxed),
+            "last_upload_at": rfc(st.last_upload_at.load(Ordering::Relaxed)),
+            "last_error": st.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+        })
+    });
     axum::Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "shard": &*app.shard,
         "staged_rows": s.staged_rows.load(Ordering::Relaxed),
         "appended_rows": s.appended_rows.load(Ordering::Relaxed),
         "flushed_rows": s.flushed_rows.load(Ordering::Relaxed),
-        "last_flush_at": (last > 0).then(|| time::OffsetDateTime::from_unix_timestamp(last).ok()
-            .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())).flatten(),
+        "last_flush_at": rfc(last),
+        "bucket": bucket,
+        "environments": { "sealed": sealed, "released": released },
         "sessions": s.sessions.load(Ordering::Relaxed),
         "pss_kib": pss,
         "rss_kib": rss,

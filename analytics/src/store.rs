@@ -7,15 +7,22 @@
 //! transaction. Its id is first written to `flush.pending`: files of a flush
 //! that never committed were cut off by a crash, and are removed at start,
 //! so a restart never duplicates rows.
+//!
+//! Moves (contract insights.md "Shards"): the writer also keeps which
+//! environments it no longer takes ingest for (`sealed`, `released`). It checks
+//! every batch against them in the same order as flushes, so once a seal's
+//! flush has run, no row of that environment can be staged here again.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use duckdb::{Connection, params};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::event::{Geo, Incoming, Row, Sessions, enrich};
@@ -23,8 +30,50 @@ use crate::schema;
 
 /// Work for the writer thread.
 pub enum Job {
-    Append(Vec<(Incoming, i64)>, i64, oneshot::Sender<Result<usize, String>>),
+    Append(Vec<(Incoming, i64)>, i64, oneshot::Sender<Result<usize, Refused>>),
     Flush(oneshot::Sender<Result<u64, String>>),
+    /// Sets an environment's state here; sealing or releasing also flushes.
+    Own(Uuid, Own, oneshot::Sender<Result<u64, String>>),
+    /// Flushes whose files are not in the bucket yet.
+    Pending(oneshot::Sender<Result<Vec<String>, String>>),
+    Uploaded(Vec<String>, oneshot::Sender<Result<(), String>>),
+    /// Flushes of files downloaded from the bucket (another shard's): readers
+    /// see a file once its flush is recorded.
+    Imported(Vec<String>, oneshot::Sender<Result<(), String>>),
+}
+
+/// Whether this shard takes ingest for an environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    Open,
+    /// A move is copying the last part: ingest is answered `503`.
+    Sealed,
+    /// Another shard owns it: ingest and queries are answered `409`.
+    Released,
+}
+
+impl Own {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Sealed => "sealed",
+            Self::Released => "released",
+        }
+    }
+}
+
+/// Environments that are not `open` here, with when they changed (Unix seconds).
+pub type Owned = Arc<RwLock<HashMap<Uuid, (Own, i64)>>>;
+
+/// Why a batch was not stored.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Nothing was stored: these environments are elsewhere or sealed.
+    Elsewhere {
+        wrong_shard: Vec<Uuid>,
+        sealed: Vec<Uuid>,
+    },
+    Failed(String),
 }
 
 /// What health reports, updated by the writer.
@@ -43,6 +92,9 @@ pub struct Stats {
 pub struct Writer {
     tx: SyncSender<Job>,
     pub stats: Arc<Stats>,
+    pub owned: Owned,
+    /// Woken after each flush (the uploader).
+    pub flushed: Arc<Notify>,
 }
 
 /// The writer's queue is full: the caller answers `503`.
@@ -55,6 +107,24 @@ impl Writer {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => Err(Busy),
         }
+    }
+
+    /// Sends a job and waits for its answer, waiting up to 10 s for room.
+    pub async fn ask<T>(&self, job: impl Fn(oneshot::Sender<T>) -> Job) -> Result<T, String> {
+        for _ in 0..100 {
+            let (tx, rx) = oneshot::channel();
+            match self.tx.try_send(job(tx)) {
+                Ok(()) => return rx.await.map_err(|_| "the writer stopped".to_owned()),
+                Err(TrySendError::Full(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(TrySendError::Disconnected(_)) => return Err("the writer stopped".into()),
+            }
+        }
+        Err("the writer is busy".into())
+    }
+
+    /// This environment's state here.
+    pub fn own(&self, env: Uuid) -> Own {
+        self.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&env).map_or(Own::Open, |o| o.0)
     }
 }
 
@@ -128,11 +198,12 @@ struct State {
     geo: Option<Geo>,
     sessions: Sessions,
     stats: Arc<Stats>,
+    owned: Owned,
+    flushed: Arc<Notify>,
     last_flush: Instant,
     last_retention: Option<Instant>,
 }
 
-/// Starts the writer thread.
 /// Starts the writer thread; also gives a connection to the same database
 /// for readers to clone.
 pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connection), String> {
@@ -146,6 +217,28 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
     let staged: i64 = conn.query_row("SELECT count(*) FROM staging", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let stats = Arc::new(Stats::default());
     stats.staged_rows.store(u64::try_from(staged).unwrap_or(0), Ordering::Relaxed);
+    let owned = Owned::default();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, state, epoch(changed_at)::BIGINT FROM environments")
+            .map_err(|e| format!("environments: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+            .map_err(|e| format!("environments: {e}"))?;
+        let mut map = owned.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for row in rows {
+            let (id, state, at) = row.map_err(|e| format!("environments: {e}"))?;
+            let own = match state.as_str() {
+                "sealed" => Own::Sealed,
+                "released" => Own::Released,
+                _ => continue,
+            };
+            if let Ok(id) = id.parse() {
+                map.insert(id, (own, at));
+            }
+        }
+    }
+    let flushed = Arc::new(Notify::new());
     let (tx, rx) = sync_channel(4);
     let state = State {
         conn,
@@ -153,6 +246,8 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         geo,
         sessions: Sessions::new(100_000),
         stats: stats.clone(),
+        owned: owned.clone(),
+        flushed: flushed.clone(),
         last_flush: Instant::now(),
         last_retention: None,
     };
@@ -160,7 +255,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         .name("writer".into())
         .spawn(move || run(state, &rx))
         .map_err(|e| format!("writer thread: {e}"))?;
-    Ok((Writer { tx, stats }, handle, readers))
+    Ok((Writer { tx, stats, owned, flushed }, handle, readers))
 }
 
 fn run(mut s: State, rx: &Receiver<Job>) {
@@ -171,6 +266,19 @@ fn run(mut s: State, rx: &Receiver<Job>) {
             }
             Ok(Job::Flush(reply)) => {
                 let _ = reply.send(flush(&mut s));
+            }
+            Ok(Job::Own(env, own, reply)) => {
+                let _ = reply.send(set_own(&mut s, env, own));
+            }
+            Ok(Job::Pending(reply)) => {
+                let _ = reply.send(pending(&s.conn));
+            }
+            Ok(Job::Uploaded(ids, reply)) => {
+                let _ = reply.send(record(&s.conn, &ids, "UPDATE flushes SET uploaded_at = now() WHERE id = ?"));
+            }
+            Ok(Job::Imported(ids, reply)) => {
+                let sql = "INSERT OR IGNORE INTO flushes (id, rows, uploaded_at) VALUES (?, 0, now())";
+                let _ = reply.send(record(&s.conn, &ids, sql));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -197,6 +305,7 @@ fn run(mut s: State, rx: &Receiver<Job>) {
                 Ok(n) => tracing::info!(days = n, "deleted days past retention"),
                 Err(err) => tracing::error!(error = %err, "retention pass failed"),
             }
+            remove_released(&s);
         }
     }
 }
@@ -223,7 +332,115 @@ pub fn retention(events: &Path, today: time::Date, days: u32) -> Result<usize, S
     Ok(removed)
 }
 
-fn append(s: &mut State, events: Vec<(Incoming, i64)>, received_at_us: i64) -> Result<usize, String> {
+/// Deletes the local files of environments released over 24 hours ago (the
+/// bucket keeps them; the new owner has its copy). The state stays, so a
+/// stale sender is still told `wrong_shard`.
+fn remove_released(s: &State) {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let old: Vec<Uuid> = s
+        .owned
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(_, (own, at))| *own == Own::Released && now - at >= 24 * 3600)
+        .map(|(env, _)| *env)
+        .collect();
+    for env in old {
+        let dir = events_dir(&s.cfg.data_dir).join(format!("env={env}"));
+        if dir.exists() {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => tracing::info!(environment = %env, "removed the files of a released environment"),
+                Err(err) => tracing::error!(environment = %env, error = %err, "removing a released environment"),
+            }
+        }
+    }
+}
+
+fn set_own(s: &mut State, env: Uuid, own: Own) -> Result<u64, String> {
+    let id = env.to_string();
+    match own {
+        Own::Open => s.conn.execute("DELETE FROM environments WHERE id = ?", [&id]),
+        _ => s.conn.execute(
+            "INSERT OR REPLACE INTO environments (id, state, changed_at) VALUES (?, ?, now())",
+            params![id, own.as_str()],
+        ),
+    }
+    .map_err(|e| format!("environments: {e}"))?;
+    {
+        let mut map = s.owned.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if own == Own::Open {
+            map.remove(&env);
+        } else {
+            map.insert(env, (own, time::OffsetDateTime::now_utc().unix_timestamp()));
+        }
+    }
+    tracing::info!(environment = %env, state = own.as_str(), "environment state");
+    // Every batch before this job is staged; every batch after it is refused.
+    if own == Own::Open { Ok(0) } else { flush(s) }
+}
+
+fn pending(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM flushes WHERE uploaded_at IS NULL ORDER BY id")
+        .map_err(|e| format!("flushes: {e}"))?;
+    let ids = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("flushes: {e}"))?;
+    ids.collect::<Result<_, _>>().map_err(|e| format!("flushes: {e}"))
+}
+
+fn record(conn: &Connection, ids: &[String], sql: &str) -> Result<(), String> {
+    let e = |err: duckdb::Error| format!("flushes: {err}");
+    let tx = conn.unchecked_transaction().map_err(e)?;
+    {
+        let mut stmt = tx.prepare(sql).map_err(e)?;
+        for id in ids {
+            stmt.execute([id]).map_err(e)?;
+        }
+    }
+    tx.commit().map_err(e)
+}
+
+/// A new flush id after every recorded one: imported flushes may come from a
+/// shard whose clock is ahead, and readers hide files newer than the newest.
+pub(crate) fn next_flush_id(conn: &Connection) -> Result<String, String> {
+    let newest: Option<String> =
+        conn.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).map_err(|e| format!("flushes: {e}"))?;
+    let now = Uuid::now_v7();
+    let id = match newest.and_then(|n| Uuid::parse_str(&n).ok()) {
+        Some(n) if n >= now => {
+            let (secs, nanos) = n.get_timestamp().map_or((0, 0), |t| t.to_unix());
+            let ms = secs * 1000 + u64::from(nanos / 1_000_000) + 1;
+            let sub = u32::try_from((ms % 1000) * 1_000_000).unwrap_or(0);
+            Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, ms / 1000, sub))
+        }
+        _ => now,
+    };
+    Ok(id.simple().to_string())
+}
+
+fn append(s: &mut State, events: Vec<(Incoming, i64)>, received_at_us: i64) -> Result<usize, Refused> {
+    {
+        let owned = s.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !owned.is_empty() {
+            let (mut wrong_shard, mut sealed) = (BTreeSet::new(), BTreeSet::new());
+            for (e, _) in &events {
+                match owned.get(&e.environment_id) {
+                    Some((Own::Released, _)) => wrong_shard.insert(e.environment_id),
+                    Some((Own::Sealed, _)) => sealed.insert(e.environment_id),
+                    _ => false,
+                };
+            }
+            if !wrong_shard.is_empty() || !sealed.is_empty() {
+                return Err(Refused::Elsewhere {
+                    wrong_shard: wrong_shard.into_iter().collect(),
+                    sealed: sealed.into_iter().collect(),
+                });
+            }
+        }
+    }
+    store_rows(s, events, received_at_us).map_err(Refused::Failed)
+}
+
+fn store_rows(s: &mut State, events: Vec<(Incoming, i64)>, received_at_us: i64) -> Result<usize, String> {
     let rows: Vec<Row> = events
         .into_iter()
         .map(|(e, at_us)| enrich(e, at_us, received_at_us, s.geo.as_ref(), &mut s.sessions))
@@ -296,7 +513,7 @@ fn flush(s: &mut State) -> Result<u64, String> {
         s.stats.staged_rows.store(0, Ordering::Relaxed);
         return Ok(0);
     }
-    let id = uuid::Uuid::now_v7().simple().to_string();
+    let id = next_flush_id(&s.conn)?;
     let marker = s.cfg.data_dir.join("flush.pending");
     std::fs::write(&marker, &id).map_err(|e| format!("{}: {e}", marker.display()))?;
     let events = literal(&events_dir(&s.cfg.data_dir))?;
@@ -321,6 +538,7 @@ fn flush(s: &mut State) -> Result<u64, String> {
     s.stats.flushed_rows.fetch_add(rows, Ordering::Relaxed);
     s.stats.last_flush_at.store(time::OffsetDateTime::now_utc().unix_timestamp(), Ordering::Relaxed);
     tracing::info!(flush = %id, rows, "flushed staged events to Parquet");
+    s.flushed.notify_one();
     Ok(rows)
 }
 

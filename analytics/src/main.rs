@@ -9,9 +9,11 @@ mod http;
 mod journeys;
 mod query;
 mod read;
+mod remote;
 mod schema;
 mod sql;
 mod store;
+mod sync;
 
 use std::os::unix::fs::PermissionsExt;
 
@@ -34,10 +36,28 @@ fn run() -> Result<(), String> {
     extensions::register()?;
     let (writer, handle, reader) = store::start(cfg.clone())?;
     let readers = read::Readers::new(reader, cfg.data_dir.clone());
-    let app = http::App::new(writer, readers, cfg.token.clone(), cfg.shard.clone());
+    let sync = match &cfg.remote {
+        Some(remote) => Some(std::sync::Arc::new(sync::Sync::new(
+            remote::Remote::new(remote)?,
+            writer.clone(),
+            cfg.data_dir.clone(),
+        ))),
+        None => None,
+    };
+    let app = http::App::new(writer, readers, cfg.token.clone(), cfg.shard.clone(), sync.clone());
     // DuckDB works on the writer thread; HTTP needs one thread.
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    rt.block_on(serve(&cfg, app))?;
+    rt.block_on(async {
+        // The uploader stops with the runtime; what it had not copied is copied at the next start.
+        let uploader = sync.map(|s| tokio::spawn(s.run()));
+        let served = serve(&cfg, app).await;
+        if let Some(task) = uploader {
+            // Its writer handle must be gone before the writer can stop.
+            task.abort();
+            let _ = task.await;
+        }
+        served
+    })?;
     // Every sender is gone with the server: the writer flushes and stops.
     handle.join().map_err(|_| "the writer thread panicked".to_owned())?;
     tracing::info!("stopped");

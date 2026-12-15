@@ -26,6 +26,53 @@ pub struct Config {
     pub flush_rows: u64,
     /// Seconds between flushes otherwise.
     pub flush_secs: u64,
+    /// The bucket every flush is copied to (`OXA_ANALYTICS_S3_*`); none: no
+    /// copy, and this shard can neither hand an environment over nor take one.
+    pub remote: Option<RemoteConfig>,
+}
+
+#[derive(Clone)]
+pub struct RemoteConfig {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    /// Never logged.
+    pub secret_access_key: String,
+    pub path_style: bool,
+    /// Prepended to every key; empty or ending in `/`.
+    pub prefix: String,
+}
+
+impl std::fmt::Debug for RemoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+fn remote(get: &impl Fn(&str) -> Option<String>) -> Result<Option<RemoteConfig>, String> {
+    let Some(endpoint) = get("OXA_ANALYTICS_S3_ENDPOINT").filter(|v| !v.is_empty()) else { return Ok(None) };
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        return Err("OXA_ANALYTICS_S3_ENDPOINT: an http(s) URL".into());
+    }
+    let need = |k: &str| get(k).filter(|v| !v.is_empty()).ok_or_else(|| format!("OXA_ANALYTICS_S3_ENDPOINT needs {k}"));
+    let prefix = get("OXA_ANALYTICS_S3_PREFIX").unwrap_or_default();
+    if !(prefix.is_empty() || prefix.ends_with('/')) || prefix.starts_with('/') {
+        return Err("OXA_ANALYTICS_S3_PREFIX: empty, or ending in / (and not starting with one)".into());
+    }
+    Ok(Some(RemoteConfig {
+        endpoint,
+        region: get("OXA_ANALYTICS_S3_REGION").unwrap_or_else(|| "auto".into()),
+        bucket: need("OXA_ANALYTICS_S3_BUCKET")?,
+        access_key_id: need("OXA_ANALYTICS_S3_ACCESS_KEY_ID")?,
+        secret_access_key: need("OXA_ANALYTICS_S3_SECRET_ACCESS_KEY")?,
+        path_style: get("OXA_ANALYTICS_S3_PATH_STYLE").is_some_and(|v| v == "true" || v == "1"),
+        prefix,
+    }))
 }
 
 impl Config {
@@ -74,6 +121,7 @@ impl Config {
             shard,
             flush_rows: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_ROWS", 100_000, 1..=10_000_000)?),
             flush_secs: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_SECS", 300, 1..=3600)?),
+            remote: remote(&get)?,
         })
     }
 }
@@ -111,5 +159,18 @@ mod tests {
         assert!(cfg(&[("OXA_ANALYTICS_LISTEN", "tcp:0.0.0.0:8700")]).unwrap_err().contains("TOKEN_FILE"));
         assert!(cfg(&[("OXA_ANALYTICS_MEMORY_LIMIT", "1GB; DROP")]).is_err());
         assert!(cfg(&[("OXA_ANALYTICS_THREADS", "0")]).is_err());
+        assert!(c.remote.is_none());
+        let s3 = [
+            ("OXA_ANALYTICS_S3_ENDPOINT", "https://r2.example"),
+            ("OXA_ANALYTICS_S3_BUCKET", "b"),
+            ("OXA_ANALYTICS_S3_ACCESS_KEY_ID", "k"),
+            ("OXA_ANALYTICS_S3_SECRET_ACCESS_KEY", "very-secret"),
+            ("OXA_ANALYTICS_S3_PREFIX", "analytics/"),
+        ];
+        let r = cfg(&s3).unwrap().remote.unwrap();
+        assert_eq!((r.region.as_str(), r.prefix.as_str(), r.path_style), ("auto", "analytics/", false));
+        assert!(!format!("{r:?}").contains("very-secret"));
+        assert!(cfg(&s3[..2]).unwrap_err().contains("ACCESS_KEY_ID"));
+        assert!(cfg(&[s3[0], s3[1], s3[2], s3[3], ("OXA_ANALYTICS_S3_PREFIX", "no-slash")]).is_err());
     }
 }

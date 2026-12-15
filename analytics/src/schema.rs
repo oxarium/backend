@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS staging (
 -- One row per flush whose files are complete: files of a flush not listed here
 -- were cut off by a crash and are removed at start.
 CREATE TABLE IF NOT EXISTS flushes (id VARCHAR PRIMARY KEY, flushed_at TIMESTAMPTZ NOT NULL DEFAULT now(), rows BIGINT NOT NULL);
+-- When the flush's files were copied to the bucket (NULL: not yet).
+ALTER TABLE flushes ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
+-- Environments this shard does not take ingest for: `sealed` while a move
+-- copies the last part, `released` once another shard owns it.
+CREATE TABLE IF NOT EXISTS environments (id VARCHAR PRIMARY KEY, state VARCHAR NOT NULL, changed_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE OR REPLACE VIEW staged_events AS SELECT
     environment_id::UUID AS environment_id, project_id::UUID AS project_id, workspace_id::UUID AS workspace_id,
     event_id::UUID AS event_id, make_timestamp(at_us)::TIMESTAMPTZ AS \"at\",
