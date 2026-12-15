@@ -185,6 +185,12 @@ pub async fn ensure_custom_domain_room(
     Ok(())
 }
 
+/// The currency `workspace_id` pays in (platform-billing.md "Currencies"): IDR until
+/// workspaces carry one (claude3's `workspaces.currency`).
+pub async fn workspace_currency(_db: &sqlx::PgPool, _workspace_id: Uuid) -> AppResult<String> {
+    Ok("IDR".to_owned())
+}
+
 /// `403 plan_limit` (field `name`) when `workspace_id` holds its plan's projects. The
 /// caller holds the workspace's lock.
 pub async fn ensure_project_room(conn: &mut PgConnection, state: &AppState, workspace_id: Uuid) -> AppResult<()> {

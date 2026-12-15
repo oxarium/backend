@@ -5,12 +5,15 @@
 //! a larger one as a prepaid add-on.
 //!
 //! The catalog is configuration: `COMPUTE_SIZES` is a comma list of
-//! `name:cpu_millis:memory_mib[:monthly_price_idr]`, the first entry being the
+//! `name:cpu_millis:memory_mib[:monthly_price_idr[:monthly_price_usd_cents]]`
+//! (minor units, platform-billing.md "Currencies"), the first entry being the
 //! Free size; `COMPUTE_SIZE_INCLUDED` names Pro's included size and
 //! `COMPUTE_PRO_INCLUDED` whether Pro includes it for every service and
 //! database (`per_resource`) or for one per workspace (`per_workspace`, the
 //! default by the owner's decision of 2026-12-15: the others pay the included
-//! size's price as an add-on). The default add-on prices are placeholders.
+//! size's price as an add-on). The default add-on prices are the owner's
+//! (2026-12-15): micro Rp25.000 / US$5, small 50.000 / 10, medium 100.000 / 20,
+//! large 200.000 / 40 a month.
 
 use std::sync::OnceLock;
 
@@ -25,6 +28,8 @@ pub struct Size {
     pub memory_bytes: i64,
     /// IDR a month as an add-on (sizes above the included one).
     pub monthly_price: Option<i64>,
+    /// US cents a month as an add-on.
+    pub monthly_price_usd: Option<i64>,
 }
 
 impl Size {
@@ -50,16 +55,17 @@ pub struct Catalog {
     pub per_workspace: bool,
 }
 
-const DEFAULT: &str =
-    "nano:500:512,micro:1000:1024:75000,small:2000:2048:150000,medium:2000:4096:300000,large:4000:8192:600000";
+const DEFAULT: &str = "nano:500:512,micro:1000:1024:25000:500,small:2000:2048:50000:1000,\
+                       medium:2000:4096:100000:2000,large:4000:8192:200000:4000";
 
 impl Catalog {
     pub fn parse(list: &str, included: &str, per_workspace: bool) -> Result<Self, String> {
         let mut sizes: Vec<Size> = Vec::new();
         for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let parts: Vec<&str> = entry.split(':').collect();
-            let bad = || format!("COMPUTE_SIZES: `{entry}` is not name:cpu_millis:memory_mib[:monthly_price_idr]");
-            if !(3..=4).contains(&parts.len()) {
+            let bad =
+                || format!("COMPUTE_SIZES: `{entry}` is not name:cpu_millis:memory_mib[:price_idr[:price_usd_cents]]");
+            if !(3..=5).contains(&parts.len()) {
                 return Err(bad());
             }
             let name = parts[0];
@@ -72,17 +78,24 @@ impl Catalog {
             if !(50..=4000).contains(&cpu) || !(32..=8192).contains(&mib) {
                 return Err(format!("COMPUTE_SIZES: `{entry}` is outside 50–4000 m and 32–8192 MiB"));
             }
-            let monthly_price = match parts.get(3) {
-                Some(p) => Some(p.parse::<i64>().ok().filter(|p| *p >= 0).ok_or_else(bad)?),
-                None => None,
+            let price = |i: usize| match parts.get(i) {
+                Some(p) => p.parse::<i64>().ok().filter(|p| *p >= 0).map(Some).ok_or_else(bad),
+                None => Ok(None),
             };
+            let (monthly_price, monthly_price_usd) = (price(3)?, price(4)?);
             if sizes.iter().any(|s| s.name == name) {
                 return Err(format!("COMPUTE_SIZES: `{name}` appears twice"));
             }
             if sizes.last().is_some_and(|prev| prev.memory_bytes > mib * MIB || prev.cpu_millis > cpu) {
                 return Err(format!("COMPUTE_SIZES: list sizes smallest first (`{name}`)"));
             }
-            sizes.push(Size { name: name.to_owned(), cpu_millis: cpu, memory_bytes: mib * MIB, monthly_price });
+            sizes.push(Size {
+                name: name.to_owned(),
+                cpu_millis: cpu,
+                memory_bytes: mib * MIB,
+                monthly_price,
+                monthly_price_usd,
+            });
         }
         if sizes.len() < 2 {
             return Err("COMPUTE_SIZES needs the Free size and at least one more".to_owned());
@@ -95,27 +108,38 @@ impl Catalog {
     }
 
     pub fn defaults() -> Self {
-        let size = |name: &str, cpu_millis: i32, mib: i64, monthly_price: Option<i64>| Size {
+        let size = |name: &str, cpu_millis: i32, mib: i64, prices: Option<(i64, i64)>| Size {
             name: name.to_owned(),
             cpu_millis,
             memory_bytes: mib * MIB,
-            monthly_price,
+            monthly_price: prices.map(|p| p.0),
+            monthly_price_usd: prices.map(|p| p.1),
         };
         Self {
             sizes: vec![
                 size("nano", 500, 512, None),
-                size("micro", 1000, 1024, Some(75_000)),
-                size("small", 2000, 2048, Some(150_000)),
-                size("medium", 2000, 4096, Some(300_000)),
-                size("large", 4000, 8192, Some(600_000)),
+                size("micro", 1000, 1024, Some((25_000, 500))),
+                size("small", 2000, 2048, Some((50_000, 1000))),
+                size("medium", 2000, 4096, Some((100_000, 2000))),
+                size("large", 4000, 8192, Some((200_000, 4000))),
             ],
             included: 1,
-            per_workspace: false,
+            per_workspace: true,
         }
     }
 
     pub fn get(&self, name: &str) -> Option<&Size> {
         self.sizes.iter().find(|s| s.name == name)
+    }
+
+    /// `name`'s monthly add-on price in `currency` (`IDR` or `USD`), in minor units.
+    pub fn price(&self, name: &str, currency: &str) -> Option<i64> {
+        let size = self.get(name)?;
+        match currency {
+            "IDR" => size.monthly_price,
+            "USD" => size.monthly_price_usd,
+            _ => None,
+        }
     }
 
     /// The fixed size on Free.
@@ -145,6 +169,8 @@ impl Catalog {
             Some(0) if !selectable(plan) => Availability::Included,
             Some(_) if !selectable(plan) => Availability::NotAllowed,
             Some(0) => Availability::Included,
+            // Billed by contract: nothing is ever due, so no size waits for a payment.
+            Some(_) if plan == "enterprise" => Availability::Included,
             Some(_) if self.per_workspace && included_taken => Availability::AddOn,
             Some(rank) if rank <= self.included => Availability::Included,
             Some(_) => Availability::AddOn,
@@ -207,15 +233,34 @@ pub struct SizeView {
     pub memory_bytes: i64,
     pub label: String,
     pub availability: Option<Availability>,
+    /// In `currency` (minor units); add-ons only.
     pub monthly_price: Option<i64>,
+    pub currency: Option<String>,
+    /// The add-on price per currency; `null`: never an add-on.
+    pub monthly_prices: Option<Prices>,
 }
 
-pub fn views(catalog: &Catalog, plan: Option<&str>, included_taken: bool) -> Vec<SizeView> {
+#[derive(Debug, Serialize)]
+#[allow(clippy::upper_case_acronyms)]
+pub struct Prices {
+    #[serde(rename = "IDR", skip_serializing_if = "Option::is_none")]
+    pub idr: Option<i64>,
+    #[serde(rename = "USD", skip_serializing_if = "Option::is_none")]
+    pub usd: Option<i64>,
+}
+
+/// `currency`: the workspace's (with a plan); without one, IDR.
+pub fn views(catalog: &Catalog, plan: Option<&str>, included_taken: bool, currency: Option<&str>) -> Vec<SizeView> {
+    let currency = currency.unwrap_or("IDR");
     catalog
         .sizes
         .iter()
         .map(|s| {
             let availability = plan.map(|p| catalog.availability(p, &s.name, included_taken));
+            let may_be_add_on = catalog.rank(&s.name) > Some(catalog.included)
+                || (catalog.per_workspace && catalog.above_free(&s.name));
+            let prices = (may_be_add_on && (s.monthly_price.is_some() || s.monthly_price_usd.is_some()))
+                .then_some(Prices { idr: s.monthly_price, usd: s.monthly_price_usd });
             SizeView {
                 name: s.name.clone(),
                 cpu_millis: s.cpu_millis,
@@ -223,13 +268,12 @@ pub fn views(catalog: &Catalog, plan: Option<&str>, included_taken: bool) -> Vec
                 label: s.label(),
                 availability,
                 // A price only where the size is (or may be) an add-on.
-                monthly_price: s.monthly_price.filter(|_| match availability {
+                monthly_price: catalog.price(&s.name, currency).filter(|_| match availability {
                     Some(a) => a == Availability::AddOn,
-                    None => {
-                        catalog.rank(&s.name) > Some(catalog.included)
-                            || (catalog.per_workspace && catalog.above_free(&s.name))
-                    }
+                    None => may_be_add_on,
                 }),
+                currency: Some(currency.to_owned()),
+                monthly_prices: prices,
             }
         })
         .collect()
@@ -262,30 +306,43 @@ mod tests {
 
     #[test]
     fn the_default_list_parses_to_the_defaults() {
-        let parsed = Catalog::parse(DEFAULT, "micro", false).unwrap();
+        let parsed = Catalog::parse(DEFAULT, "micro", true).unwrap();
         assert_eq!(parsed.sizes, Catalog::defaults().sizes);
         assert_eq!(parsed.included, Catalog::defaults().included);
     }
 
     #[test]
     fn availability_by_plan() {
-        let c = Catalog::defaults();
+        let c = Catalog::parse(DEFAULT, "micro", false).unwrap();
         assert_eq!(c.availability("free", "nano", false), Availability::Included);
         assert_eq!(c.availability("free", "micro", false), Availability::NotAllowed);
         assert_eq!(c.availability("pro", "nano", false), Availability::Included);
         assert_eq!(c.availability("pro", "micro", true), Availability::Included, "per resource");
         assert_eq!(c.availability("pro", "small", false), Availability::AddOn);
         assert_eq!(c.availability("pro", "huge", false), Availability::NotAllowed);
-        let prices: Vec<Option<i64>> = views(&c, Some("pro"), false).iter().map(|v| v.monthly_price).collect();
-        assert_eq!(prices, [None, None, Some(150_000), Some(300_000), Some(600_000)]);
+        let prices: Vec<Option<i64>> = views(&c, Some("pro"), false, None).iter().map(|v| v.monthly_price).collect();
+        assert_eq!(prices, [None, None, Some(50_000), Some(100_000), Some(200_000)]);
+        let usd: Vec<Option<i64>> =
+            views(&c, Some("pro"), false, Some("USD")).iter().map(|v| v.monthly_price).collect();
+        assert_eq!(usd, [None, None, Some(1000), Some(2000), Some(4000)]);
+        // Enterprise is billed by contract: every size is included.
+        assert_eq!(c.availability("enterprise", "large", false), Availability::Included);
 
         // Per workspace: one micro is included, the next is an add-on at micro's price.
         let one = Catalog::parse(DEFAULT, "micro", true).unwrap();
         assert_eq!(one.availability("pro", "micro", false), Availability::Included);
         assert_eq!(one.availability("pro", "micro", true), Availability::AddOn);
         assert_eq!(one.availability("pro", "nano", true), Availability::Included);
-        let prices: Vec<Option<i64>> = views(&one, Some("pro"), true).iter().map(|v| v.monthly_price).collect();
-        assert_eq!(prices, [None, Some(75_000), Some(150_000), Some(300_000), Some(600_000)]);
+        let prices: Vec<Option<i64>> = views(&one, Some("pro"), true, None).iter().map(|v| v.monthly_price).collect();
+        assert_eq!(prices, [None, Some(25_000), Some(50_000), Some(100_000), Some(200_000)]);
+        assert_eq!(one.price("micro", "USD"), Some(500));
+        assert_eq!(one.price("micro", "EUR"), None);
+        let both = views(&one, None, false, None);
+        assert!(both[0].monthly_prices.is_none(), "nano is never an add-on");
+        assert_eq!(
+            serde_json::to_value(&both[1].monthly_prices).unwrap(),
+            serde_json::json!({ "IDR": 25000, "USD": 500 })
+        );
     }
 
     #[test]
@@ -297,5 +354,7 @@ mod tests {
         assert!(Catalog::parse("nano:500:512,Nano2:600:600", "nano", false).is_err(), "bad name");
         assert!(Catalog::parse("nano:500:512,micro:1000:1024:-1", "nano", false).is_err(), "negative price");
         assert!(Catalog::parse("a:100:64,b:200:128:9", "b", false).is_ok());
+        assert!(Catalog::parse("a:100:64,b:200:128:9:1", "b", false).is_ok(), "with a USD price");
+        assert!(Catalog::parse("a:100:64,b:200:128:9:1:2", "b", false).is_err(), "six parts");
     }
 }

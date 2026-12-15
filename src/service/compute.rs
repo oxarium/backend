@@ -672,7 +672,21 @@ async fn size_change(
             Ok(())
         }
         Availability::AddOn => {
-            change.size_pending = Some(size.name.clone());
+            // A size costing no more than the current add-on applies at once, without a
+            // refund (platform-billing.md "Compute add-ons"): nothing would be due.
+            let currency = crate::platform::limits::workspace_currency(&state.db, env.workspace_id).await?;
+            let current = rt
+                .size
+                .as_deref()
+                .filter(|now| catalog.availability(plan, now, taken) == Availability::AddOn)
+                .and_then(|now| catalog.price(now, &currency));
+            if current.is_some_and(|now| catalog.price(name, &currency).is_some_and(|new| new <= now)) {
+                change.size = Some(size.name.clone());
+                change.cpu_millis = Some(size.cpu_millis);
+                change.memory_bytes = Some(size.memory_bytes);
+            } else {
+                change.size_pending = Some(size.name.clone());
+            }
             Ok(())
         }
     }
@@ -681,18 +695,19 @@ async fn size_change(
 /// The size catalog, with what each size is on the workspace's plan when one is named.
 pub async fn sizes(state: &AppState, caller: &Caller, workspace_id: Option<Uuid>) -> AppResult<Vec<sizes::SizeView>> {
     let catalog = sizes::catalog();
-    let (plan, taken) = match workspace_id {
+    let (plan, taken, currency) = match workspace_id {
         Some(id) => {
             workspace_access(&state.db, &caller.principal, id).await?.require(Action::PlanRead)?;
             let periods = crate::platform::usage::periods(&state.db, id).await?;
             let plan = crate::platform::usage::plan_at(&periods, OffsetDateTime::now_utc()).to_owned();
             let taken = catalog.per_workspace
                 && repo::compute::included_size_taken(&state.db, id, &catalog.free().name, None).await?;
-            (Some(plan), taken)
+            let currency = crate::platform::limits::workspace_currency(&state.db, id).await?;
+            (Some(plan), taken, Some(currency))
         }
-        None => (None, false),
+        None => (None, false, None),
     };
-    Ok(sizes::views(catalog, plan.as_deref(), taken))
+    Ok(sizes::views(catalog, plan.as_deref(), taken, currency.as_deref()))
 }
 
 /// Whether a token must be held for approval here.

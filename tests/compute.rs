@@ -4561,7 +4561,7 @@ async fn compute_sizes_follow_the_plan() {
         .assert(StatusCode::OK, "");
     let sizes = app.get(&format!("/v1/compute/sizes?workspace_id={ws}"), owner).await;
     let large = sizes.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "large").unwrap().clone();
-    assert_eq!((&large["availability"], &large["monthly_price"]), (&json!("add_on"), &json!(600_000)));
+    assert_eq!((&large["availability"], &large["monthly_price"]), (&json!("add_on"), &json!(200_000)));
     let r = app.patch(&path, owner, json!({ "size": "micro" })).await;
     r.assert(StatusCode::OK, "");
     assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("micro"), &Value::Null));
@@ -4572,6 +4572,25 @@ async fn compute_sizes_follow_the_plan() {
     assert_eq!(r.body["resources"]["cpu_millis"], 1000, "nothing changes before the payment");
     let r = app.patch(&path, owner, json!({ "size": "micro" })).await;
     assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("micro"), &Value::Null));
+
+    // A paid add-on (large) to one costing no more (medium): at once, no refund.
+    sqlx::query("UPDATE service_runtimes SET size = 'large', cpu_millis = 4000, memory_bytes = 8589934592")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let r = app.patch(&path, owner, json!({ "size": "medium" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("medium"), &Value::Null), "{}", r.text);
+    assert_eq!(r.body["resources"], json!({ "cpu_millis": 2000, "memory_bytes": 4_i64 << 30 }));
+    let r = app.patch(&path, owner, json!({ "size": "large" })).await;
+    assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("medium"), &json!("large")), "costs more");
+
+    // Enterprise is billed by contract: any size at once.
+    app.post(&format!("/v1/admin/workspaces/{ws}/plan"), owner, json!({ "plan": "enterprise" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let r = app.patch(&path, owner, json!({ "size": "large" })).await;
+    assert_eq!((&r.body["size"], &r.body["size_pending"]), (&json!("large"), &Value::Null), "{}", r.text);
 
     // Signed in only.
     app.get("/v1/compute/sizes", &Auth::None).await.assert(StatusCode::UNAUTHORIZED, "unauthenticated");
