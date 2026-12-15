@@ -413,8 +413,16 @@ pub(crate) async fn check_password(
     // Unknown users and users without a password cost the same hashing work.
     let stored = check.user.as_ref().and(check.hash.clone());
     let verified = state.passwords.verify(password.clone(), stored).await?;
+    let known = check.user.is_some();
     let Some(user) = check.user.filter(|_| verified.valid) else {
         store::password_failed(conn, &user_key, &address_key).await?;
+        // The failure that locks the user out: one "was this you?" a day.
+        if known
+            && check.user_failures + 1 == USER_FAILURES
+            && store::lockout_notice_claim(conn, &user_key).await.unwrap_or(false)
+        {
+            crate::enduser::notices::locked_out(state, &ctx.tenant, ctx.lang(None), email);
+        }
         return Ok(PasswordOutcome::Wrong);
     };
     if !user.active() {

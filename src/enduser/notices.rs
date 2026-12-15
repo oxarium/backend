@@ -51,6 +51,25 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str)
     queue(state, tenant, to, subject, &[&body, &help], "password_changed");
 }
 
+/// "Was this you?": the password failures that just locked the user out
+/// for 15 minutes (auth.md "Limits"), at most once a day.
+pub fn locked_out(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {
+    let url = account_url(tenant);
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Was this you? Sign-in to {} paused", tenant.workspace_name),
+            "Someone entered a wrong password for your account several times, so password sign-in is paused for 15 minutes. Sign-in with an email code still works.".to_owned(),
+            format!("If this was not you, nobody got in, but consider a new password: {url}"),
+        ),
+        Lang::Id => (
+            format!("Apakah ini Anda? Masuk ke {} dijeda", tenant.workspace_name),
+            "Seseorang beberapa kali memasukkan kata sandi yang salah untuk akun Anda, jadi masuk dengan kata sandi dijeda selama 15 menit. Masuk dengan kode email tetap bisa.".to_owned(),
+            format!("Jika bukan Anda, tidak ada yang berhasil masuk, tetapi pertimbangkan kata sandi baru: {url}"),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "locked_out");
+}
+
 #[derive(Debug, Deserialize)]
 struct Seen {
     known: bool,

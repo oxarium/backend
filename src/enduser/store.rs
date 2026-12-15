@@ -71,6 +71,19 @@ pub async fn password_failed(conn: &mut Conn, user_key: &str, address_key: &str)
     .map(|_| ())
 }
 
+/// Claims the user's "was this you?" email of the day (auth.md "Limits"):
+/// `true` when none was sent in the last 24 h.
+pub async fn lockout_notice_claim(conn: &mut Conn, user_key: &str) -> DbResult<bool> {
+    conn.execute(
+        "INSERT INTO auth_private.attempts (kind, key) SELECT 'lockout_notice', decode($1, 'hex') \
+          WHERE NOT EXISTS (SELECT 1 FROM auth_private.attempts WHERE kind = 'lockout_notice' \
+                              AND key = decode($1, 'hex') AND at > now() - interval '1 day')",
+        params![user_key],
+    )
+    .await
+    .map(|n| n == 1)
+}
+
 /// Replaces an Argon2 hash that used older parameters.
 pub async fn rehash(conn: &mut Conn, user_id: Uuid, hash: &str) -> DbResult<()> {
     conn.execute(
@@ -571,7 +584,14 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let grants = purge("grants", "expires_at", "< now() - interval '1 hour'");
     let refresh = purge("refresh_tokens", "expires_at", "< now()");
     let sessions = purge("sessions", "expires_at", "< now()");
-    let attempts = purge("attempts", "at", &format!("< now() - interval '{window} minutes'"));
+    // A lockout notice's row (one email per user per day) stays its day.
+    let attempts = purge(
+        "attempts",
+        "at",
+        &format!(
+            "< now() - interval '{window} minutes' AND (kind <> 'lockout_notice' OR at < now() - interval '1 day')"
+        ),
+    );
     conn.run(&[
         statement(&codes, Vec::new()),
         statement(&grants, Vec::new()),
