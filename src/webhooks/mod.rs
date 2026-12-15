@@ -213,8 +213,11 @@ async fn attempt(state: &AppState, row: AttemptRow, retries: bool) -> AppResult<
     };
     let mut tx = state.db.begin().await?;
     let disabled = repo::webhooks::record_attempt(&mut tx, row.id, row.endpoint_id, &outcome, DISABLE_AFTER_S).await?;
+    let mut tell = None;
     if disabled {
         if let Some(env) = repo::environments::get_ref(&mut *tx, row.environment_id).await? {
+            let admins = repo::webhooks::workspace_admin_emails(&mut *tx, env.workspace_id).await?;
+            tell = Some((admins, env.name.clone()));
             let ctx = crate::service::AuditCtx::system();
             let event = ctx
                 .event(Some(env.workspace_id), "webhook.disabled")
@@ -226,7 +229,47 @@ async fn attempt(state: &AppState, row: AttemptRow, retries: bool) -> AppResult<
         tracing::warn!(webhook_id = %row.endpoint_id, "webhook endpoint disabled after 3 days of failures");
     }
     tx.commit().await?;
+    if let Some((admins, environment)) = tell {
+        let project = repo::projects::get(&state.db, row.project_id).await?.map(|p| p.name).unwrap_or_default();
+        tell_admins_disabled(state, &admins, &project, &environment, &row.url, row.endpoint_id);
+    }
     Ok(())
+}
+
+/// The text of the "endpoint disabled" email.
+pub fn disabled_text(project: &str, environment: &str, url: &str) -> (String, Vec<String>) {
+    (
+        format!("Webhook endpoint disabled: {project} ({environment})"),
+        vec![
+            format!("The webhook endpoint {url} of {project} ({environment}) failed every delivery for 3 days, so it was disabled."),
+            "Events are no longer sent to it. Fix the endpoint, then enable it again in the dashboard (Project settings, Webhooks); deliveries from the last 30 days can be sent again from there.".to_owned(),
+        ],
+    )
+}
+
+/// auth.md "Delivery": the workspace's admins are told by email, from the
+/// instance's sender; without one the audit event is the only notice.
+fn tell_admins_disabled(state: &AppState, admins: &[String], project: &str, environment: &str, url: &str, id: Uuid) {
+    let auth = &state.config.auth;
+    let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
+    let (subject, paragraphs) = disabled_text(project, environment, url);
+    let html = format!(
+        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
+        paragraphs.iter().map(|p| format!("<p>{}</p>", crate::enduser::pages::esc(p))).collect::<String>()
+    );
+    for to in admins {
+        let mail = crate::mailer::Mail {
+            smtp: smtp.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            subject: subject.clone(),
+            text: paragraphs.join("\n\n"),
+            html: html.clone(),
+        };
+        if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
+            tracing::warn!(webhook_id = %id, "webhook disabled notice not queued");
+        }
+    }
 }
 
 /// Sends a delivery at once, outside the queue (`POST …/test`): no retries.

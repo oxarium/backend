@@ -565,3 +565,15 @@ pub async fn purge(db: &sqlx::PgPool, days: i32) -> Result<u64, sqlx::Error> {
     sqlx::query("DELETE FROM webhook_signing_keys WHERE retires_at < now() - interval '1 hour'").execute(db).await?;
     Ok(events.rows_affected())
 }
+
+/// Addresses of the workspace's owners and admins (auth.md "Delivery": they
+/// are told when an endpoint is disabled).
+pub async fn workspace_admin_emails(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.email FROM memberships m JOIN accounts a ON a.id = m.account_id \
+          WHERE m.workspace_id = $1 AND m.role IN ('owner', 'admin') ORDER BY a.email LIMIT 20",
+    )
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}
