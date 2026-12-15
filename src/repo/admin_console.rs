@@ -254,6 +254,8 @@ pub struct ComputeRow {
     pub environment_name: Option<String>,
     pub cpu_millis: Option<i64>,
     pub memory_bytes: Option<i64>,
+    /// The catalog size (migration 0074), null for one sized before the catalog.
+    pub size: Option<String>,
     pub status: String,
 }
 
@@ -271,18 +273,18 @@ pub async fn list_compute(db: impl PgExecutor<'_>, f: &ComputeFilter<'_>) -> Res
     sqlx::query_as(
         "WITH items AS ( \
              SELECT 'service' AS kind, r.id, s.id AS service_id, s.name, s.workspace_id, s.project_id, \
-                    r.environment_id, r.cpu_millis, r.memory_bytes, \
+                    r.environment_id, r.cpu_millis, r.memory_bytes, r.size, \
                     CASE WHEN EXISTS (SELECT 1 FROM instances i WHERE i.service_id = s.id \
                                          AND i.environment_id = r.environment_id AND i.state = 'running') \
                          THEN 'running' ELSE 'idle' END AS status \
                FROM service_runtimes r JOIN services s ON s.id = r.service_id \
              UNION ALL \
              SELECT 'database', d.id, NULL, d.ref, d.workspace_id, d.project_id, d.environment_id, \
-                    d.cpu_millis, d.memory_bytes, d.status \
+                    d.cpu_millis, d.memory_bytes, d.size, d.status \
                FROM databases d WHERE d.status <> 'deleting' AND d.workspace_id IS NOT NULL) \
          SELECT it.kind, it.id, it.service_id, it.name, it.workspace_id, w.name AS workspace_name, \
                 it.project_id, p.name AS project_name, p.ref AS project_ref, \
-                it.environment_id, e.name AS environment_name, it.cpu_millis, it.memory_bytes, it.status \
+                it.environment_id, e.name AS environment_name, it.cpu_millis, it.memory_bytes, it.size, it.status \
            FROM items it JOIN workspaces w ON w.id = it.workspace_id \
            LEFT JOIN projects p ON p.id = it.project_id LEFT JOIN environments e ON e.id = it.environment_id \
           WHERE ($1::uuid IS NULL OR it.id < $1) \

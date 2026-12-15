@@ -507,7 +507,7 @@ pub struct AdminCompute {
     pub workspace: AdminRef,
     pub project: Option<AdminComputeProject>,
     pub environment: Option<AdminRef>,
-    /// The catalog size (prd.md "Cloud plans"); null until sizes exist.
+    /// The catalog size (prd.md "Cloud plans"); null for one sized before the catalog.
     pub size: Option<String>,
     pub cpu_millis: Option<i64>,
     pub memory_bytes: Option<i64>,
@@ -577,7 +577,7 @@ async fn compute_rows(state: &AppState, filter: &ComputeFilter<'_>) -> AppResult
                     _ => None,
                 },
                 environment: r.environment_id.zip(r.environment_name).map(|(id, name)| AdminRef { id, name }),
-                size: None,
+                size: r.size,
                 cpu_millis: r.cpu_millis,
                 memory_bytes: r.memory_bytes,
                 status: r.status,

@@ -4608,6 +4608,12 @@ async fn operators_see_compute_and_suspend_projects() {
     let web = rows.iter().find(|r| r["name"] == "web").expect("the web service");
     assert_eq!((&web["project"]["ref"], &web["environment"]["id"]), (&json!(r#ref), &json!(prod)), "{web}");
     assert_eq!(web["status"], "running", "{web}");
+    let size: Option<String> = sqlx::query_scalar("SELECT size FROM service_runtimes WHERE environment_id = $1")
+        .bind(prod)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(web["size"], json!(size), "the size the service bought: {web}");
     let node = &web["instances"][0]["node"];
     assert_eq!(node["hostname"], "compute-1", "{web}");
     let on_node = app.get(&format!("/v1/admin/compute?node_id={}", node["id"].as_str().unwrap()), owner).await;
