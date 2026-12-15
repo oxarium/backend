@@ -11,11 +11,13 @@ fn main() {
     for ext in ["parquet_extension", "json_extension", "core_functions_extension", "icu_extension"] {
         println!("cargo:rustc-link-lib=static={ext}");
     }
-    println!("cargo:rustc-link-lib=stdc++");
-    // Static (musl): libduckdb-sys bundles DuckDB's objects into its rlib,
-    // which comes after this crate's libraries on the link line, so the C++
-    // runtime is named again at the end (link args go last).
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
-        println!("cargo:rustc-link-arg=-lstdc++");
+        // Static (musl): the archive itself, at the end of the link line
+        // (link args go last): libduckdb-sys bundles DuckDB's objects into its
+        // rlib, which follows this crate's libraries, and a `dylib` library
+        // would make rustc pass -Bdynamic, so libstdc++.so would be linked.
+        println!("cargo:rustc-link-arg=-l:libstdc++.a");
+    } else {
+        println!("cargo:rustc-link-lib=stdc++");
     }
 }
