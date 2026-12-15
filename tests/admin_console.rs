@@ -6,8 +6,9 @@
 mod common;
 
 use common::{Auth, PASSWORD, TestApp};
-use http::StatusCode;
+use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 fn emails(body: &Value) -> Vec<&str> {
     body["data"].as_array().unwrap().iter().map(|a| a["email"].as_str().unwrap()).collect()
@@ -128,5 +129,203 @@ async fn operators_manage_console_accounts() {
             ("admin.account.enabled", &json!("appeal")),
             ("admin.account.disabled", &json!("abuse")),
         ]
+    );
+}
+
+/// Every `/v1/admin/*` route, read from the router's source so a new route is covered without
+/// editing this list: (method, path with sample ids).
+fn admin_routes() -> Vec<(Method, String)> {
+    let source = include_str!("../src/http/mod.rs");
+    let mut routes = Vec::new();
+    for chunk in source.split(".route(").skip(1) {
+        let chunk = chunk.split(".route(").next().unwrap_or(chunk);
+        let Some(start) = chunk.find('"') else { continue };
+        let Some(len) = chunk[start + 1..].find('"') else { continue };
+        let path = &chunk[start + 1..start + 1 + len];
+        if !path.starts_with("/v1/admin") {
+            continue;
+        }
+        // Path parameters as fresh ids: the check must answer before any lookup.
+        let sample: String = path
+            .split('/')
+            .map(|part| if part.starts_with('{') { Uuid::now_v7().to_string() } else { part.to_owned() })
+            .collect::<Vec<_>>()
+            .join("/");
+        let handlers = &chunk[start + 1 + len..];
+        for (name, method) in [
+            ("get(", Method::GET),
+            ("post(", Method::POST),
+            ("put(", Method::PUT),
+            ("patch(", Method::PATCH),
+            ("delete(", Method::DELETE),
+        ] {
+            let routed = handlers.match_indices(name).any(|(at, _)| {
+                // `get(` as a method router, not the end of a handler's name (`admin_get(`).
+                at == 0 || !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
+            });
+            if routed {
+                routes.push((method, sample.clone()));
+            }
+        }
+    }
+    routes
+}
+
+const MANIFEST: &str = "/v1/admin/github/app/manifest";
+
+/// OWASP (broken access control): the operator check is on the server, for every admin route
+/// and method. A non-operator's session and any API token (an operator's too) get `404`; no
+/// session gets `401`. Nothing is answered or changed for them.
+#[tokio::test]
+async fn every_admin_route_refuses_non_operators() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let member = app.add_member(&owner.auth, ws, "member@example.com", "admin").await;
+    let (_, member_token) = app.create_token(&member.auth, ws, &["projects:read"], None).await;
+    let (_, operator_token) = app.create_token(&owner.auth, ws, &["projects:read"], None).await;
+
+    let routes = admin_routes();
+    assert!(routes.len() >= 50, "found only {} admin routes: is the router parsed?", routes.len());
+    for path in ["/v1/admin/workspaces", "/v1/admin/platform-payments", "/v1/admin/compute"] {
+        assert!(routes.iter().any(|(m, p)| *m == Method::GET && p == path), "{path} missing");
+    }
+    let audit_before = app.get("/v1/admin/audit", &owner.auth).await.body["data"].as_array().unwrap().len();
+    for (method, path) in &routes {
+        let body = (*method != Method::GET).then(|| json!({}));
+        for (who, auth, status, code) in [
+            ("a non-operator", &member.auth, StatusCode::NOT_FOUND, "not_found"),
+            ("a non-operator's token", &member_token, StatusCode::NOT_FOUND, "not_found"),
+            ("an operator's token", &operator_token, StatusCode::NOT_FOUND, "not_found"),
+            ("no session", &Auth::None, StatusCode::UNAUTHORIZED, "unauthenticated"),
+        ] {
+            // The GitHub manifest hand-off is a same-origin form post: its origin check comes
+            // before any credential, so API tokens (no browser origin) are refused there.
+            let (status, code) = if path == MANIFEST && matches!(auth, Auth::Bearer(_)) {
+                (StatusCode::FORBIDDEN, "csrf_rejected")
+            } else {
+                (status, code)
+            };
+            let r = app.call(method.clone(), path, auth, body.clone()).await;
+            assert_eq!((r.status, r.code()), (status, code), "{method} {path} for {who}: {}", r.text);
+        }
+    }
+    let audit_after = app.get("/v1/admin/audit", &owner.auth).await.body["data"].as_array().unwrap().len();
+    assert_eq!(audit_before, audit_after, "refused calls change nothing");
+}
+
+/// Admin console Money (admin.md): workspaces with plan, state, owner and credit; the
+/// subscriptions, renewals due and credit views; platform payments and invoices.
+#[tokio::test]
+async fn operators_see_workspaces_and_money() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("PLATFORM_BILLING".into(), "on".into());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let member = app.add_member(&owner.auth, ws, "dev@example.com", "developer").await;
+    let (project, _) = app.create_project(&owner.auth, ws, "Shop").await;
+    let created = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Side Project", "plan": "free" })).await;
+    created.assert(StatusCode::CREATED, "");
+    let other = Uuid::parse_str(created.body["id"].as_str().unwrap()).unwrap();
+
+    // Not an operator: 404.
+    for path in ["/v1/admin/workspaces".to_owned(), format!("/v1/admin/workspaces/{ws}")] {
+        app.get(&path, &member.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+    }
+
+    // Pro through the operators' plan change, a period ending in 3 days and some credit.
+    app.post(&format!("/v1/admin/workspaces/{ws}/plan"), &owner.auth, json!({ "plan": "pro" }))
+        .await
+        .assert(StatusCode::OK, "");
+    sqlx::query(
+        "UPDATE workspaces SET status = 'active', period_start = now() - interval '27 days', \
+                period_end = now() + interval '3 days', credit_idr = 50000 WHERE id = $1",
+    )
+    .bind(ws)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    let (renewal, duplicate) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO platform_payments (payment_id, workspace_id, purpose, plan, due_key, amount_idr, expires_at, status, settled_at) VALUES \
+           ($1, $3, 'renewal', 'pro', 'renewal-2', 320000, now() + interval '1 day', 'open', NULL), \
+           ($2, $3, 'credit', NULL, 'credit-1', 50000, now() - interval '1 day', 'credited', now())",
+    )
+    .bind(renewal)
+    .bind(duplicate)
+    .bind(ws)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO platform_invoices (id, workspace_id, workspace_name, number, month, status, total_idr, lines) \
+         VALUES ($1, $2, 'Acme', 'OXA-2026-12-0001', '2026-11', 'paid', 320000, '[]')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ws)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+
+    let names = |r: &common::Resp| -> Vec<String> {
+        r.body["data"].as_array().unwrap().iter().map(|w| w["id"].as_str().unwrap().to_owned()).collect()
+    };
+    let all = app.get("/v1/admin/workspaces", &owner.auth).await;
+    all.assert(StatusCode::OK, "");
+    assert_eq!(names(&all), [other.to_string(), ws.to_string()], "newest first");
+    let acme = &all.body["data"][1];
+    assert_eq!((&acme["plan"], &acme["status"], &acme["credit"]), (&json!("pro"), &json!("active"), &json!(50000)));
+    assert_eq!((&acme["currency"], &acme["credit_idr"]), (&json!("IDR"), &json!(50000)));
+    assert_eq!(acme["owner"]["email"], json!(owner.email));
+    assert_eq!((&acme["members"], &acme["projects"]), (&json!(2), &json!(1)));
+    assert_eq!(all.body["data"][0]["plan"], "free");
+    for (query, expected) in [
+        ("plan=pro", vec![ws]),
+        ("plan=free", vec![other]),
+        ("paid=true", vec![ws]),
+        ("renewal_due=true", vec![ws]),
+        ("credit=true", vec![ws]),
+        ("status=grace", vec![]),
+        ("q=SIDE", vec![other]),
+        (&format!("q={}", owner.email.to_uppercase()), vec![other, ws]),
+    ] {
+        let r = app.get(&format!("/v1/admin/workspaces?{query}"), &owner.auth).await;
+        let want: Vec<String> = expected.iter().map(Uuid::to_string).collect();
+        assert_eq!(names(&r), want, "{query}");
+    }
+    app.get("/v1/admin/workspaces?plan=gold", &owner.auth)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Detail: members, projects, payments and invoices; audited as viewed.
+    let detail = app.get(&format!("/v1/admin/workspaces/{ws}"), &owner.auth).await;
+    detail.assert(StatusCode::OK, "");
+    assert_eq!(detail.body["members_list"][0]["role"], "owner");
+    assert_eq!(detail.body["members_list"][1]["disabled"], false);
+    assert_eq!(detail.body["projects_list"][0]["id"], json!(project));
+    assert_eq!(detail.body["invoices"][0]["number"], "OXA-2026-12-0001");
+    let payments = detail.body["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 2);
+    assert_eq!((&payments[0]["status"], &payments[0]["duplicate"]), (&json!("paid"), &json!(true)));
+    assert_eq!((&payments[0]["amount"], &payments[0]["currency"]), (&json!(50000), &json!("IDR")));
+    assert_eq!((&payments[1]["status"], &payments[1]["paid_at"]), (&json!("pending"), &Value::Null));
+    let audit = app.get("/v1/admin/audit?action=admin.viewed", &owner.auth).await;
+    assert_eq!(audit.body["data"][0]["resource"]["id"], json!(ws));
+
+    // Money: payments by status and kind, invoices by number.
+    let paid = app.get("/v1/admin/platform-payments?status=paid", &owner.auth).await;
+    assert_eq!(paid.body["data"][0]["id"], json!(duplicate));
+    assert_eq!(paid.body["data"][0]["workspace"]["name"], "Acme");
+    let renewals = app.get("/v1/admin/platform-payments?kind=renewal&status=pending", &owner.auth).await;
+    assert_eq!(renewals.body["data"].as_array().unwrap().len(), 1);
+    app.get("/v1/admin/platform-payments?status=open", &owner.auth)
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let invoices = app.get("/v1/admin/platform-invoices?q=0001", &owner.auth).await;
+    assert_eq!(invoices.body["data"][0]["workspace"]["id"], json!(ws));
+    assert!(
+        app.get("/v1/admin/platform-invoices?q=nothing", &owner.auth).await.body["data"].as_array().unwrap().is_empty()
     );
 }

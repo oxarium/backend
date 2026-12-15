@@ -340,6 +340,203 @@ pub async fn compute_instances(
     .await
 }
 
+// ------------------------------------------------------------------ workspaces and money
+
+#[derive(Debug, Clone, FromRow)]
+pub struct WorkspaceRow {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    /// The plan in effect now (`free` without a period); the service says `self_host` when
+    /// platform billing is off.
+    pub plan: String,
+    pub status: String,
+    pub owner_id: Option<Uuid>,
+    pub owner_email: Option<String>,
+    pub owner_name: Option<String>,
+    pub members: i64,
+    pub projects: i64,
+    pub period_end: Option<OffsetDateTime>,
+    pub pending_plan: Option<String>,
+    pub credit_idr: i64,
+    pub created_at: OffsetDateTime,
+}
+
+/// One workspace row with its current plan (`cp.plan`) and oldest owner (`o`) joined in.
+macro_rules! workspace_from {
+    () => {
+        " FROM workspaces w \
+          CROSS JOIN LATERAL (SELECT COALESCE((SELECT wp.plan FROM workspace_plans wp \
+                WHERE wp.workspace_id = w.id AND wp.starts_at <= now() \
+                  AND (wp.ends_at IS NULL OR wp.ends_at > now()) \
+                ORDER BY wp.starts_at DESC LIMIT 1), 'free') AS plan) cp \
+          LEFT JOIN LATERAL (SELECT a.id, a.email, a.name FROM memberships m JOIN accounts a ON a.id = m.account_id \
+                WHERE m.workspace_id = w.id AND m.role = 'owner' ORDER BY m.joined_at, a.id LIMIT 1) o ON true"
+    };
+}
+
+macro_rules! workspace_columns {
+    () => {
+        "w.id, w.name, w.slug, cp.plan, w.status, o.id AS owner_id, o.email AS owner_email, o.name AS owner_name, \
+         (SELECT count(*) FROM memberships m WHERE m.workspace_id = w.id) AS members, \
+         (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) AS projects, \
+         w.period_end, w.pending_plan, w.credit_idr, w.created_at"
+    };
+}
+
+pub struct WorkspaceFilter<'a> {
+    pub pattern: Option<&'a str>,
+    pub plan: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub paid: bool,
+    pub renewal_due: bool,
+    pub credit: bool,
+    pub before: Option<Uuid>,
+    pub limit: i64,
+}
+
+pub async fn list_workspaces(
+    db: impl PgExecutor<'_>,
+    f: &WorkspaceFilter<'_>,
+) -> Result<Vec<WorkspaceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        workspace_columns!(),
+        workspace_from!(),
+        " WHERE ($1::uuid IS NULL OR w.id < $1) \
+            AND ($2::text IS NULL OR w.name ILIKE $2 ESCAPE '\\' OR w.slug ILIKE $2 ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM memberships m JOIN accounts a ON a.id = m.account_id \
+                            WHERE m.workspace_id = w.id AND m.role = 'owner' AND a.email ILIKE $2 ESCAPE '\\')) \
+            AND ($3::text IS NULL OR cp.plan = $3) \
+            AND ($4::text IS NULL OR w.status = $4) \
+            AND (NOT $5 OR cp.plan IN ('pro', 'team', 'enterprise')) \
+            AND (NOT $6 OR w.status = 'grace' \
+                 OR (w.status = 'active' AND w.period_end IS NOT NULL AND w.period_end <= now() + interval '7 days')) \
+            AND (NOT $7 OR w.credit_idr > 0) \
+          ORDER BY w.id DESC LIMIT $8"
+    ))
+    .bind(f.before)
+    .bind(f.pattern)
+    .bind(f.plan)
+    .bind(f.status)
+    .bind(f.paid)
+    .bind(f.renewal_due)
+    .bind(f.credit)
+    .bind(f.limit)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn get_workspace(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<WorkspaceRow>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT ", workspace_columns!(), workspace_from!(), " WHERE w.id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct MemberRow {
+    pub account_id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub role: String,
+    pub disabled: bool,
+}
+
+pub async fn workspace_members(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<MemberRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id AS account_id, a.email, a.name, m.role, a.disabled_at IS NOT NULL AS disabled \
+           FROM memberships m JOIN accounts a ON a.id = m.account_id \
+          WHERE m.workspace_id = $1 \
+          ORDER BY array_position(ARRAY['owner','admin','developer','viewer'], m.role), a.name, a.id",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await
+}
+
+macro_rules! invoice_columns {
+    () => {
+        "i.id, i.workspace_id, i.number, i.month, i.status, i.total_idr, i.lines, i.issued_at, i.paid_at, \
+         i.voided_at, i.void_reason"
+    };
+}
+
+#[derive(Debug, FromRow)]
+pub struct InvoiceRow {
+    #[sqlx(flatten)]
+    pub invoice: crate::platform::service::Invoice,
+    pub workspace_name: String,
+}
+
+pub struct InvoiceFilter<'a> {
+    pub pattern: Option<&'a str>,
+    pub workspace_id: Option<Uuid>,
+    pub before: Option<Uuid>,
+    pub limit: i64,
+}
+
+pub async fn list_invoices(db: impl PgExecutor<'_>, f: &InvoiceFilter<'_>) -> Result<Vec<InvoiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invoice_columns!(),
+        ", i.workspace_name FROM platform_invoices i \
+          WHERE ($1::uuid IS NULL OR i.id < $1) \
+            AND ($2::text IS NULL OR i.number ILIKE $2 ESCAPE '\\' OR i.workspace_name ILIKE $2 ESCAPE '\\') \
+            AND ($3::uuid IS NULL OR i.workspace_id = $3) \
+          ORDER BY i.id DESC LIMIT $4"
+    ))
+    .bind(f.before)
+    .bind(f.pattern)
+    .bind(f.workspace_id)
+    .bind(f.limit)
+    .fetch_all(db)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct PaymentRow {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub kind: String,
+    pub amount_idr: i64,
+    /// The stored state: `open`, `applied`, `credited` (paid twice: added to credit) or `expired`.
+    pub state: String,
+    pub created_at: OffsetDateTime,
+    pub settled_at: Option<OffsetDateTime>,
+    pub expires_at: OffsetDateTime,
+}
+
+pub struct PaymentFilter {
+    /// Stored states that match the asked status.
+    pub states: Option<Vec<&'static str>>,
+    pub kind: Option<&'static str>,
+    pub workspace_id: Option<Uuid>,
+    pub before: Option<Uuid>,
+    pub limit: i64,
+}
+
+pub async fn list_payments(db: impl PgExecutor<'_>, f: &PaymentFilter) -> Result<Vec<PaymentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT pp.payment_id AS id, pp.workspace_id, COALESCE(w.name, '') AS workspace_name, pp.purpose AS kind, \
+                pp.amount_idr, pp.status AS state, pp.created_at, pp.settled_at, pp.expires_at \
+           FROM platform_payments pp LEFT JOIN workspaces w ON w.id = pp.workspace_id \
+          WHERE ($1::uuid IS NULL OR pp.payment_id < $1) \
+            AND ($2::text[] IS NULL OR pp.status = ANY($2)) \
+            AND ($3::text IS NULL OR pp.purpose = $3) \
+            AND ($4::uuid IS NULL OR pp.workspace_id = $4) \
+          ORDER BY pp.payment_id DESC LIMIT $5",
+    )
+    .bind(f.before)
+    .bind(f.states.as_deref())
+    .bind(f.kind)
+    .bind(f.workspace_id)
+    .bind(f.limit)
+    .fetch_all(db)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::contains_pattern;

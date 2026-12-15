@@ -9,10 +9,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::platform::service::Invoice;
 use crate::principal::Caller;
 use crate::repo;
 use crate::repo::admin_console::{
-    AccountFilter, AccountRow, ComputeFilter, ComputeInstance, ProjectFilter, ProjectRow, contains_pattern,
+    AccountFilter, AccountRow, ComputeFilter, ComputeInstance, InvoiceFilter, PaymentFilter, PaymentRow, ProjectFilter,
+    ProjectRow, WorkspaceFilter, WorkspaceRow, contains_pattern,
 };
 use crate::repo::audit::Resource;
 use crate::service::AuditCtx;
@@ -584,4 +586,315 @@ async fn compute_rows(state: &AppState, filter: &ComputeFilter<'_>) -> AppResult
             }
         })
         .collect())
+}
+
+// ------------------------------------------------------------------ workspaces
+
+const PLANS: [&str; 5] = ["free", "pro", "team", "enterprise", "self_host"];
+const WORKSPACE_STATUSES: [&str; 4] = ["pending_payment", "active", "grace", "suspended"];
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceListQuery {
+    pub limit: Option<String>,
+    pub cursor: Option<String>,
+    pub q: Option<String>,
+    pub plan: Option<String>,
+    pub status: Option<String>,
+    pub paid: Option<String>,
+    pub renewal_due: Option<String>,
+    pub credit: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminOwner {
+    pub id: Uuid,
+    pub email: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminWorkspace {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub plan: String,
+    pub status: String,
+    pub owner: Option<AdminOwner>,
+    pub members: i64,
+    pub projects: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub period_end: Option<OffsetDateTime>,
+    pub pending_plan: Option<String>,
+    /// Without platform billing a workspace has no currency (platform-billing.md "Currencies").
+    pub currency: Option<&'static str>,
+    /// In the workspace's currency, minor units.
+    pub credit: i64,
+    /// Deprecated copy of `credit` while the currency is IDR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_idr: Option<i64>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// Every platform amount is in IDR until workspaces carry their own currency.
+const CURRENCY: &str = "IDR";
+
+fn workspace_view(state: &AppState, r: WorkspaceRow) -> AdminWorkspace {
+    AdminWorkspace {
+        id: r.id,
+        name: r.name,
+        slug: r.slug,
+        // Without platform billing every workspace is on `self_host` (platform-billing.md).
+        plan: if state.config.platform.enabled { r.plan } else { "self_host".to_owned() },
+        status: r.status,
+        owner: match (r.owner_id, r.owner_email, r.owner_name) {
+            (Some(id), Some(email), Some(name)) => Some(AdminOwner { id, email, name }),
+            _ => None,
+        },
+        members: r.members,
+        projects: r.projects,
+        period_end: r.period_end,
+        pending_plan: r.pending_plan,
+        currency: state.config.platform.enabled.then_some(CURRENCY),
+        credit: r.credit_idr,
+        credit_idr: Some(r.credit_idr),
+        created_at: r.created_at,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminMember {
+    pub account_id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub role: String,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminWorkspaceDetail {
+    #[serde(flatten)]
+    pub workspace: AdminWorkspace,
+    pub members_list: Vec<AdminMember>,
+    pub projects_list: Vec<AdminProject>,
+    pub invoices: Vec<Invoice>,
+    pub payments: Vec<AdminPayment>,
+    pub compute: Vec<AdminCompute>,
+}
+
+fn one_of(v: &mut Validator, field: &str, raw: Option<&str>, allowed: &[&'static str]) -> Option<&'static str> {
+    let raw = raw?;
+    let found = allowed.iter().find(|a| **a == raw).copied();
+    if found.is_none() {
+        v.error(field, "invalid_value");
+    }
+    found
+}
+
+pub async fn list_workspaces(state: &AppState, query: WorkspaceListQuery) -> AppResult<Page<AdminWorkspace>> {
+    let mut v = Validator::new();
+    let page = PageRequest::parse(&mut v, query.limit.as_deref(), query.cursor.as_deref());
+    let pattern = search(&mut v, query.q.as_deref());
+    let plan = one_of(&mut v, "plan", query.plan.as_deref(), &PLANS);
+    let status = one_of(&mut v, "status", query.status.as_deref(), &WORKSPACE_STATUSES);
+    let paid = optional_bool(&mut v, "paid", query.paid.as_deref()) == Some(true);
+    let renewal_due = optional_bool(&mut v, "renewal_due", query.renewal_due.as_deref()) == Some(true);
+    let credit = optional_bool(&mut v, "credit", query.credit.as_deref()) == Some(true);
+    v.finish()?;
+    // Platform billing off: every workspace is `self_host`, none is on another plan.
+    let plan = match (state.config.platform.enabled, plan) {
+        (false, Some("self_host")) | (_, None) => None,
+        (false, Some(_)) | (true, Some("self_host")) => return Ok(Page { data: Vec::new(), next_cursor: None }),
+        (true, Some(plan)) => Some(plan),
+    };
+    if paid && !state.config.platform.enabled {
+        return Ok(Page { data: Vec::new(), next_cursor: None });
+    }
+    let rows = repo::admin_console::list_workspaces(
+        &state.db,
+        &WorkspaceFilter {
+            pattern: pattern.as_deref(),
+            plan,
+            status,
+            paid,
+            renewal_due,
+            credit,
+            before: page.before,
+            limit: page.fetch_limit(),
+        },
+    )
+    .await?;
+    let page = Page::from_rows(rows, page, |r| r.id);
+    Ok(Page { data: page.data.into_iter().map(|r| workspace_view(state, r)).collect(), next_cursor: page.next_cursor })
+}
+
+/// Rows shown inside a workspace's detail (projects, invoices, payments).
+const DETAIL_ROWS: i64 = 100;
+const DETAIL_MONEY: i64 = 10;
+
+pub async fn get_workspace(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<AdminWorkspaceDetail> {
+    let row = repo::admin_console::get_workspace(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    audit_viewed(state, caller, "workspace", id, &row.name).await?;
+    let members = repo::admin_console::workspace_members(&state.db, id).await?;
+    let projects = repo::admin_console::list_projects(
+        &state.db,
+        &ProjectFilter { pattern: None, workspace_id: Some(id), suspended: None, before: None, limit: DETAIL_ROWS },
+    )
+    .await?;
+    let invoices = repo::admin_console::list_invoices(
+        &state.db,
+        &InvoiceFilter { pattern: None, workspace_id: Some(id), before: None, limit: DETAIL_MONEY },
+    )
+    .await?;
+    let payments = repo::admin_console::list_payments(
+        &state.db,
+        &PaymentFilter { states: None, kind: None, workspace_id: Some(id), before: None, limit: DETAIL_MONEY },
+    )
+    .await?;
+    let compute = compute_rows(
+        state,
+        &ComputeFilter {
+            pattern: None,
+            kind: None,
+            workspace_id: Some(id),
+            project_id: None,
+            node_id: None,
+            before: None,
+            limit: DETAIL_COMPUTE,
+        },
+    )
+    .await?;
+    Ok(AdminWorkspaceDetail {
+        workspace: workspace_view(state, row),
+        members_list: members
+            .into_iter()
+            .map(|m| AdminMember {
+                account_id: m.account_id,
+                email: m.email,
+                name: m.name,
+                role: m.role,
+                disabled: m.disabled,
+            })
+            .collect(),
+        projects_list: projects.into_iter().map(AdminProject::from).collect(),
+        invoices: invoices.into_iter().map(|i| i.invoice).collect(),
+        payments: payments.into_iter().map(AdminPayment::from).collect(),
+        compute,
+    })
+}
+
+// ------------------------------------------------------------------ money
+
+#[derive(Debug, Deserialize)]
+pub struct InvoiceListQuery {
+    pub limit: Option<String>,
+    pub cursor: Option<String>,
+    pub q: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminInvoice {
+    #[serde(flatten)]
+    pub invoice: Invoice,
+    pub workspace: AdminRef,
+}
+
+pub async fn list_invoices(state: &AppState, query: InvoiceListQuery) -> AppResult<Page<AdminInvoice>> {
+    let mut v = Validator::new();
+    let page = PageRequest::parse(&mut v, query.limit.as_deref(), query.cursor.as_deref());
+    let pattern = search(&mut v, query.q.as_deref());
+    let workspace_id = optional_uuid(&mut v, "workspace_id", query.workspace_id.as_deref());
+    v.finish()?;
+    let rows = repo::admin_console::list_invoices(
+        &state.db,
+        &InvoiceFilter { pattern: pattern.as_deref(), workspace_id, before: page.before, limit: page.fetch_limit() },
+    )
+    .await?;
+    let page = Page::from_rows(rows, page, |r| r.invoice.id);
+    Ok(Page {
+        data: page
+            .data
+            .into_iter()
+            .map(|r| AdminInvoice {
+                workspace: AdminRef { id: r.invoice.workspace_id, name: r.workspace_name },
+                invoice: r.invoice,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PaymentListQuery {
+    pub limit: Option<String>,
+    pub cursor: Option<String>,
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminPayment {
+    pub id: Uuid,
+    pub workspace: AdminRef,
+    pub kind: String,
+    /// Minor units of `currency`.
+    pub amount: i64,
+    pub currency: &'static str,
+    /// Deprecated copy of `amount` while the currency is IDR.
+    pub amount_idr: i64,
+    /// `pending`, `paid` or `expired`.
+    pub status: &'static str,
+    /// Paid a second time for the same due: added to the workspace's credit, not applied again.
+    pub duplicate: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub paid_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+impl From<PaymentRow> for AdminPayment {
+    fn from(r: PaymentRow) -> Self {
+        let status = match r.state.as_str() {
+            "open" => "pending",
+            "applied" | "credited" => "paid",
+            _ => "expired",
+        };
+        Self {
+            id: r.id,
+            workspace: AdminRef { id: r.workspace_id, name: r.workspace_name },
+            kind: r.kind,
+            amount: r.amount_idr,
+            currency: CURRENCY,
+            amount_idr: r.amount_idr,
+            duplicate: r.state == "credited",
+            paid_at: if status == "paid" { r.settled_at } else { None },
+            status,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+        }
+    }
+}
+
+pub async fn list_payments(state: &AppState, query: PaymentListQuery) -> AppResult<Page<AdminPayment>> {
+    let mut v = Validator::new();
+    let page = PageRequest::parse(&mut v, query.limit.as_deref(), query.cursor.as_deref());
+    let states = one_of(&mut v, "status", query.status.as_deref(), &["pending", "paid", "expired"]).map(|s| match s {
+        "pending" => vec!["open"],
+        "paid" => vec!["applied", "credited"],
+        _ => vec!["expired"],
+    });
+    let kind = one_of(&mut v, "kind", query.kind.as_deref(), &["creation", "renewal", "upgrade", "credit"]);
+    let workspace_id = optional_uuid(&mut v, "workspace_id", query.workspace_id.as_deref());
+    v.finish()?;
+    let rows = repo::admin_console::list_payments(
+        &state.db,
+        &PaymentFilter { states, kind, workspace_id, before: page.before, limit: page.fetch_limit() },
+    )
+    .await?;
+    let page = Page::from_rows(rows, page, |r| r.id);
+    Ok(Page { data: page.data.into_iter().map(AdminPayment::from).collect(), next_cursor: page.next_cursor })
 }

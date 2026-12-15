@@ -10,7 +10,8 @@ use crate::error::AppResult;
 use crate::http::extract::{ApiJson, OperatorAuth};
 use crate::http::handlers::path_id;
 use crate::service::admin_console::{
-    self, AccountListQuery, ComputeListQuery, ConfirmReasonRequest, ProjectListQuery, ReasonRequest,
+    self, AccountListQuery, ComputeListQuery, ConfirmReasonRequest, InvoiceListQuery, PaymentListQuery,
+    ProjectListQuery, ReasonRequest, WorkspaceListQuery,
 };
 use crate::state::AppState;
 
@@ -97,4 +98,36 @@ pub async fn list_compute(
     Query(query): Query<ComputeListQuery>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(admin_console::list_compute(&state, query).await?))
+}
+
+pub async fn list_workspaces(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Query(query): Query<WorkspaceListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::list_workspaces(&state, query).await?))
+}
+
+pub async fn get_workspace(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::get_workspace(&state, &op.caller, path_id(&workspace_id)?).await?))
+}
+
+pub async fn list_invoices(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Query(query): Query<InvoiceListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::list_invoices(&state, query).await?))
+}
+
+pub async fn list_payments(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Query(query): Query<PaymentListQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::list_payments(&state, query).await?))
 }
