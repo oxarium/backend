@@ -47,6 +47,8 @@ pub enum ErrorCode {
     DatabaseBusy,
     DatabaseNotReady,
     QueryFailed,
+    /// An analytics query over its time or size limit (insights.md "Answers").
+    QueryTooLarge,
     ExtensionNotAllowed,
     ExtensionInUse,
     RestoreTargetOutOfRange,
@@ -194,6 +196,7 @@ impl ErrorCode {
             Self::RateLimited => "rate_limited",
             Self::PayloadTooLarge => "payload_too_large",
             Self::Overloaded => "overloaded",
+            Self::QueryTooLarge => "query_too_large",
             Self::Internal => "internal",
         }
     }
@@ -513,6 +516,17 @@ impl AppError {
             "The server is busy; retry after the delay in Retry-After.",
         );
         err.retry_after = Some(2 + jitter);
+        err
+    }
+
+    /// `503` while `oxa-analytics` cannot answer (down, or busy).
+    pub fn analytics_unavailable(retry_after_secs: u64) -> Self {
+        let mut err = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Overloaded,
+            "Analytics cannot answer right now; retry after the delay in Retry-After.",
+        );
+        err.retry_after = Some(retry_after_secs.max(1));
         err
     }
 

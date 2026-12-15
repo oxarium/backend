@@ -267,34 +267,57 @@ impl Forward {
     }
 
     async fn send(&self, id: &str, body: Bytes) -> Result<(hyper::StatusCode, Option<u64>), String> {
-        let mut request = hyper::Request::post("/internal/v1/ingest")
-            .header(hyper::header::HOST, "oxa-analytics")
-            .header(hyper::header::CONTENT_TYPE, "application/x-ndjson")
-            .header("x-batch-id", id);
-        if let Some(token) = &self.config.token {
-            request = request.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        let request = request.body(Full::new(body)).map_err(|e| e.to_string())?;
-        let call = async {
-            match &self.config.shard {
-                ShardAddr::Unix(path) => {
-                    exchange(tokio::net::UnixStream::connect(path).await.map_err(|e| e.to_string())?, request).await
-                }
-                ShardAddr::Http(authority) => {
-                    let tcp = tokio::net::TcpStream::connect(authority.as_str()).await.map_err(|e| e.to_string())?;
-                    let _ = tcp.set_nodelay(true);
-                    exchange(tcp, request).await
-                }
-            }
-        };
-        tokio::time::timeout(REQUEST_TIMEOUT, call).await.map_err(|_| "timed out".to_owned())?
+        let answer =
+            call(&self.config, "/internal/v1/ingest", "application/x-ndjson", Some(id), body, REQUEST_TIMEOUT).await?;
+        Ok((answer.status, answer.retry_after))
     }
 }
 
-async fn exchange<S>(
-    stream: S,
-    request: hyper::Request<Full<Bytes>>,
-) -> Result<(hyper::StatusCode, Option<u64>), String>
+/// An answer of the shard.
+pub struct ShardAnswer {
+    pub status: hyper::StatusCode,
+    pub retry_after: Option<u64>,
+    pub body: Bytes,
+}
+
+/// The largest answer read from a shard (query answers are at most 5 MiB).
+const ANSWER_MAX: usize = 6 << 20;
+
+/// `POST path` to the shard.
+pub async fn call(
+    config: &ForwardConfig,
+    path: &str,
+    content_type: &str,
+    batch_id: Option<&str>,
+    body: Bytes,
+    timeout: Duration,
+) -> Result<ShardAnswer, String> {
+    let mut request = hyper::Request::post(path)
+        .header(hyper::header::HOST, "oxa-analytics")
+        .header(hyper::header::CONTENT_TYPE, content_type);
+    if let Some(id) = batch_id {
+        request = request.header("x-batch-id", id);
+    }
+    if let Some(token) = &config.token {
+        request = request.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = request.body(Full::new(body)).map_err(|e| e.to_string())?;
+    let call = async {
+        match &config.shard {
+            ShardAddr::Unix(path) => {
+                exchange(tokio::net::UnixStream::connect(path).await.map_err(|e| e.to_string())?, request).await
+            }
+            ShardAddr::Http(authority) => {
+                let tcp = tokio::net::TcpStream::connect(authority.as_str()).await.map_err(|e| e.to_string())?;
+                let _ = tcp.set_nodelay(true);
+                exchange(tcp, request).await
+            }
+        }
+    };
+    tokio::time::timeout(timeout, call).await.map_err(|_| "timed out".to_owned())?
+}
+
+async fn exchange<S>(stream: S, request: hyper::Request<Full<Bytes>>) -> Result<ShardAnswer, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -311,9 +334,12 @@ where
             .get(hyper::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        // Read the (small) answer so the connection ends cleanly.
-        let _ = http_body_util::Limited::new(response.into_body(), 64 << 10).collect().await;
-        Ok((status, retry))
+        let body = http_body_util::Limited::new(response.into_body(), ANSWER_MAX)
+            .collect()
+            .await
+            .map_err(|e| format!("answer: {e}"))?
+            .to_bytes();
+        Ok(ShardAnswer { status, retry_after: retry, body })
     }
     .await;
     driver.abort();

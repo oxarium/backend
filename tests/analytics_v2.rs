@@ -119,9 +119,20 @@ async fn events_are_forwarded_once_through_busy_and_down_shards() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     {
-        let f = app.state.analytics.forward.get().map(|f| (f.buffered(), f.stats.retries.load(std::sync::atomic::Ordering::Relaxed)));
+        let f = app
+            .state
+            .analytics
+            .forward
+            .get()
+            .map(|f| (f.buffered(), f.stats.retries.load(std::sync::atomic::Ordering::Relaxed)));
         let s = shard.lock().unwrap();
-        assert_eq!(s.stored.len(), 3, "tries {:?}, forward (buffered, retries) {f:?}, socket exists {}", s.tries, socket.exists());
+        assert_eq!(
+            s.stored.len(),
+            3,
+            "tries {:?}, forward (buffered, retries) {f:?}, socket exists {}",
+            s.tries,
+            socket.exists()
+        );
     }
     {
         let s = shard.lock().unwrap();
@@ -165,5 +176,105 @@ async fn events_are_forwarded_once_through_busy_and_down_shards() {
     assert_eq!(forward.buffered(), 0);
 
     analytics::shutdown(&app.state, worker).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fake shard's query routes: echoes what it was asked, or a problem.
+fn serve_queries(path: &Path) -> tokio::task::JoinHandle<()> {
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    let answer = |axum::extract::Path(kind): axum::extract::Path<String>, axum::Json(body): axum::Json<Value>| async move {
+        match body["metrics"][0].as_str() {
+            Some("bad") => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({ "code": "invalid", "detail": "unknown metric \"bad\"" })),
+            )
+                .into_response(),
+            Some("slow") => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({ "code": "query_too_large", "detail": "over 10 s" })),
+            )
+                .into_response(),
+            Some("busy") => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "3")]).into_response(),
+            _ => axum::Json(json!({ "kind": kind, "got": body })).into_response(),
+        }
+    };
+    let router = axum::Router::new().route("/internal/v1/query/{kind}", axum::routing::post(answer));
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    })
+}
+
+#[tokio::test]
+async fn v2_answers_check_access_and_ask_the_shard() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("oxa-an2-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("analytics.sock");
+    let app = TestApp::spawn_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
+        env.insert("ANALYTICS_V2".to_owned(), "on".to_owned());
+        env.insert("ANALYTICS_V2_SHARD".to_owned(), format!("unix:{}", socket.display()));
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, environment) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let r = app
+        .patch(
+            &format!("/v1/projects/{project}/analytics/settings"),
+            &owner.auth,
+            json!({ "enabled": true, "time_zone": "Asia/Jakarta" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let base = format!("/v1/environments/{environment}/analytics/v2");
+
+    // Down: 503 with Retry-After.
+    let r = app.post(&format!("{base}/query"), &owner.auth, json!({ "metrics": ["visitors"] })).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+
+    let _shard = serve_queries(&socket);
+    let query = json!({ "range": { "last": "7d" }, "metrics": ["visitors"] });
+    let r = app.post(&format!("{base}/query"), &owner.auth, query.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["kind"], "query");
+    assert_eq!(r.body["got"]["environment_id"], json!(environment), "the backend names the environment");
+    assert_eq!(r.body["got"]["time_zone"], "Asia/Jakarta", "the project's time zone by default");
+    assert_eq!(r.body["got"]["metrics"], json!(["visitors"]));
+    let r = app
+        .post(&format!("{base}/overview"), &owner.auth, json!({ "range": { "last": "7d" }, "time_zone": "UTC" }))
+        .await;
+    assert_eq!((r.body["kind"].as_str(), r.body["got"]["time_zone"].as_str()), (Some("overview"), Some("UTC")));
+    let r = app.get(&format!("{base}/realtime"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["got"], json!({ "environment_id": environment }));
+
+    // The caller cannot pick another environment through the body.
+    let r = app
+        .post(&format!("{base}/query"), &owner.auth, json!({ "environment_id": Uuid::nil(), "metrics": ["visitors"] }))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    // The shard's refusals keep their meaning.
+    let r = app.post(&format!("{base}/query"), &owner.auth, json!({ "metrics": ["bad"] })).await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("validation_failed")),
+        "{}",
+        r.text
+    );
+    assert!(r.body["detail"].as_str().unwrap().contains("unknown metric"));
+    let r = app.post(&format!("{base}/query"), &owner.auth, json!({ "metrics": ["slow"] })).await;
+    assert_eq!(r.body["code"], "query_too_large", "{}", r.text);
+    let r = app.post(&format!("{base}/query"), &owner.auth, json!({ "metrics": ["busy"] })).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Viewers read; an unknown environment is 404; a token needs metrics:read.
+    let viewer = app.add_member(&owner.auth, owner.workspace_id, "viewer@example.test", "viewer").await;
+    assert_eq!(app.post(&format!("{base}/query"), &viewer.auth, query.clone()).await.status, StatusCode::OK);
+    let r =
+        app.post(&format!("/v1/environments/{}/analytics/v2/query", Uuid::now_v7()), &owner.auth, query.clone()).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let meta = app.get("/v1/meta", &owner.auth).await;
+    assert!(meta.text.contains("analytics_v2"), "{}", meta.text);
     let _ = std::fs::remove_dir_all(&dir);
 }

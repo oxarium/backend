@@ -338,6 +338,9 @@ fn api_routes() -> Router<AppState> {
             "/v1/projects/{project_id}/analytics/settings",
             get(analytics::settings).patch(analytics::update_settings),
         )
+        .route("/v1/environments/{environment_id}/analytics/v2/query", post(analytics::v2_query))
+        .route("/v1/environments/{environment_id}/analytics/v2/overview", post(analytics::v2_overview))
+        .route("/v1/environments/{environment_id}/analytics/v2/realtime", get(analytics::v2_realtime))
         .route("/v1/admin/plans", get(platform::admin_plans))
         .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
         .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
