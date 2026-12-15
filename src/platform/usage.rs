@@ -31,20 +31,59 @@ const NOT_PER_UNIT: &[&str] = &["projects", "payment_volume"];
 pub struct PlanRow {
     pub plan: String,
     pub tier: String,
+    /// Deprecated copy of `prices.IDR`.
     pub price_idr: i64,
+    #[serde(skip)]
+    pub price_usd: i64,
+    /// The price per currency, minor units (platform-billing.md "Currencies").
+    #[sqlx(skip)]
+    pub prices: Prices,
+    /// In a workspace's plan view: the price in its currency.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<i64>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
     pub price_per: String,
     pub included: Value,
     pub unit_prices: Value,
     pub fee_rate: f64,
 }
 
+/// A plan's price per currency (openapi `PlatformPlan.prices`).
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Prices {
+    #[serde(rename = "IDR")]
+    pub idr: i64,
+    #[serde(rename = "USD")]
+    pub usd: i64,
+}
+
 impl PlanRow {
+    /// Fills `prices` from the row's price columns.
+    pub fn priced(mut self) -> Self {
+        self.prices = Prices { idr: self.price_idr, usd: self.price_usd };
+        self
+    }
+
+    /// The plan as a workspace paying in `currency` sees it.
+    pub fn in_currency(mut self, currency: &str) -> Self {
+        self.price = Some(if currency == "USD" { self.price_usd } else { self.price_idr });
+        self.currency = Some(currency.to_owned());
+        self
+    }
+
     /// Platform billing off: no price, no limits beyond the tiers.
     pub fn self_host() -> Self {
         Self {
             plan: "self_host".into(),
             tier: "paid".into(),
             price_idr: 0,
+            price_usd: 0,
+            prices: Prices::default(),
+            price: None,
+            currency: None,
             price_per: "workspace".into(),
             included: Value::Object(Map::new()),
             unit_prices: Value::Object(Map::new()),
@@ -241,12 +280,13 @@ pub fn plan_at(periods: &[Period], at: OffsetDateTime) -> &str {
 }
 
 pub async fn plans(db: &PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT plan, tier, price_idr, price_per, included, unit_prices, fee_rate::float8 AS fee_rate \
+    let rows: Vec<PlanRow> = sqlx::query_as(
+        "SELECT plan, tier, price_idr, price_usd, price_per, included, unit_prices, fee_rate::float8 AS fee_rate \
          FROM platform_plans ORDER BY array_position(ARRAY['free','pro','team','enterprise'], plan)",
     )
     .fetch_all(db)
-    .await
+    .await?;
+    Ok(rows.into_iter().map(PlanRow::priced).collect())
 }
 
 pub async fn periods(db: &PgPool, workspace_id: Uuid) -> Result<Vec<Period>, sqlx::Error> {
@@ -382,6 +422,10 @@ mod tests {
             plan: name.into(),
             tier: "paid".into(),
             price_idr: price,
+            price_usd: 0,
+            prices: Prices::default(),
+            price: None,
+            currency: None,
             price_per: per.into(),
             included: json!({ "compute": 100, "egress": 10 }),
             unit_prices: json!({ "compute": 250, "egress": 1500, "projects": 999 }),

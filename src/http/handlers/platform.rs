@@ -103,6 +103,15 @@ pub async fn admin_set_plan(
     Ok(Json(service::admin_set_plan(&state, &op.caller, path_id(&workspace_id)?, req).await?))
 }
 
+pub async fn admin_set_currency(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(workspace_id): Path<String>,
+    ApiJson(req): ApiJson<service::AdminCurrencyRequest>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::admin_set_currency(&state, &op.caller, path_id(&workspace_id)?, req).await?))
+}
+
 pub async fn admin_void(
     State(state): State<AppState>,
     op: OperatorAuth,

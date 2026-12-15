@@ -15,6 +15,8 @@ pub struct WorkspaceRow {
     pub created_at: OffsetDateTime,
     /// `active`, `pending_payment`, `grace` or `suspended` (platform-billing.md "Prepaid plans").
     pub status: String,
+    /// `IDR` or `USD`; none when made with platform billing off (platform-billing.md "Currencies").
+    pub currency: Option<String>,
 }
 
 impl WorkspaceRow {
@@ -26,6 +28,7 @@ impl WorkspaceRow {
             role,
             created_at: self.created_at,
             status: self.status,
+            currency: self.currency,
             checkout: None,
         }
     }
@@ -38,8 +41,19 @@ struct WorkspaceWithRole {
     slug: String,
     created_at: OffsetDateTime,
     status: String,
+    currency: Option<String>,
     #[sqlx(try_from = "String")]
     role: Role,
+}
+
+/// Sets the currency a workspace pays in (platform-billing.md "Currencies").
+pub async fn set_currency(db: impl sqlx::PgExecutor<'_>, id: Uuid, currency: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE workspaces SET currency = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(currency)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Workspace slugs are globally unique; collisions get a random suffix.
@@ -49,7 +63,7 @@ pub async fn insert(conn: &mut PgConnection, name: &str, base_slug: &str) -> App
         let slug = if attempt == 0 { base.to_owned() } else { format!("{base}-{}", random_suffix()?) };
         let row: Option<WorkspaceRow> = sqlx::query_as(
             "INSERT INTO workspaces (id, name, slug) VALUES ($1, $2, $3) \
-             ON CONFLICT (slug) DO NOTHING RETURNING id, name, slug, created_at, status",
+             ON CONFLICT (slug) DO NOTHING RETURNING id, name, slug, created_at, status, currency",
         )
         .bind(Uuid::now_v7())
         .bind(name)
@@ -72,7 +86,7 @@ fn random_suffix() -> AppResult<String> {
 
 pub async fn list_for_account(db: impl PgExecutor<'_>, account_id: Uuid) -> Result<Vec<Workspace>, sqlx::Error> {
     let rows: Vec<WorkspaceWithRole> = sqlx::query_as(
-        "SELECT w.id, w.name, w.slug, w.created_at, w.status, m.role \
+        "SELECT w.id, w.name, w.slug, w.created_at, w.status, w.currency, m.role \
          FROM memberships m JOIN workspaces w ON w.id = m.workspace_id \
          WHERE m.account_id = $1 ORDER BY w.created_at, w.id",
     )
@@ -88,13 +102,14 @@ pub async fn list_for_account(db: impl PgExecutor<'_>, account_id: Uuid) -> Resu
             role: r.role,
             created_at: r.created_at,
             status: r.status,
+            currency: r.currency,
             checkout: None,
         })
         .collect())
 }
 
 pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<WorkspaceRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, slug, created_at, status FROM workspaces WHERE id = $1")
+    sqlx::query_as("SELECT id, name, slug, created_at, status, currency FROM workspaces WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
@@ -102,7 +117,7 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<WorkspaceRo
 
 /// Row-locks the workspace: serialises membership changes (last-owner rule).
 pub async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<WorkspaceRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, slug, created_at, status FROM workspaces WHERE id = $1 FOR UPDATE")
+    sqlx::query_as("SELECT id, name, slug, created_at, status, currency FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(conn)
         .await
@@ -110,7 +125,7 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<WorkspaceR
 
 pub async fn rename(db: impl PgExecutor<'_>, id: Uuid, name: &str) -> Result<Option<WorkspaceRow>, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, name, slug, created_at, status",
+        "UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, name, slug, created_at, status, currency",
     )
     .bind(id)
     .bind(name)

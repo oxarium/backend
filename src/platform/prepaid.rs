@@ -35,7 +35,12 @@ const LATE_PAY_WINDOW: Duration = Duration::days(7);
 pub struct PlatformCheckout {
     pub purpose: String,
     pub checkout_url: String,
-    pub amount_idr: i64,
+    /// Minor units of `currency` (platform-billing.md "Currencies").
+    pub amount: i64,
+    pub currency: String,
+    /// Deprecated copy of `amount` while the currency is IDR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_idr: Option<i64>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,10 +52,57 @@ pub struct PlatformCheckout {
 pub struct Due {
     pub purpose: String,
     pub plan: Option<String>,
-    pub amount_idr: i64,
+    /// Minor units of `currency`.
+    pub amount: i64,
+    pub currency: String,
+    /// Deprecated copy of `amount` while the currency is IDR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_idr: Option<i64>,
     pub checkout: Option<PlatformCheckout>,
     #[serde(skip)]
     pub due_key: String,
+}
+
+/// The deprecated `amount_idr` copy: the amount while the currency is IDR.
+pub fn idr(amount: i64, currency: &str) -> Option<i64> {
+    (currency == "IDR").then_some(amount)
+}
+
+/// Whether any platform payment of the workspace was paid (its currency is then fixed).
+pub async fn has_paid(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM platform_payments WHERE workspace_id = $1 AND status IN ('applied', 'credited'))",
+    )
+    .bind(workspace_id)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Sets the workspace's currency; open checkouts in another currency no longer count (they
+/// expire here, and a late payment of one is left to operators, never applied or credited).
+pub async fn change_currency(
+    tx: &mut Transaction<'_, Postgres>,
+    audit: &AuditCtx,
+    workspace_id: Uuid,
+    name: &str,
+    from: Option<&str>,
+    to: &str,
+) -> AppResult<()> {
+    repo::workspaces::set_currency(&mut **tx, workspace_id, to).await?;
+    sqlx::query("UPDATE platform_payments SET status = 'expired' WHERE workspace_id = $1 AND status = 'open' AND currency <> $2")
+        .bind(workspace_id)
+        .bind(to)
+        .execute(&mut **tx)
+        .await?;
+    repo::audit::insert(
+        &mut **tx,
+        &audit
+            .event(Some(workspace_id), "workspace.currency_changed")
+            .resource(Resource::new("workspace", workspace_id, name))
+            .meta(json!({ "from": from, "to": to })),
+    )
+    .await?;
+    Ok(())
 }
 
 /// `409 payment_required` unless the workspace is paid for (pending workspaces hold nothing).
@@ -96,7 +148,7 @@ struct SizePrice {
 /// Every sized service of the workspace, oldest first, priced on `plan` (platform-billing.md
 /// "Compute add-ons"). With `per_workspace`, a database above the Free size is the included
 /// one, else the oldest such service.
-async fn add_on_prices(db: &sqlx::PgPool, workspace_id: Uuid, plan: &str) -> AppResult<Vec<SizePrice>> {
+async fn add_on_prices(db: &sqlx::PgPool, workspace_id: Uuid, plan: &str, currency: &str) -> AppResult<Vec<SizePrice>> {
     use crate::compute::sizes::{self, Availability};
     let catalog = sizes::catalog();
     let free = catalog.free().name.as_str();
@@ -119,7 +171,7 @@ async fn add_on_prices(db: &sqlx::PgPool, workspace_id: Uuid, plan: &str) -> App
         .fetch_one(db)
         .await?;
     let price = |name: &str, taken: bool| match catalog.availability(plan, name, taken) {
-        Availability::AddOn => catalog.get(name).and_then(|s| s.monthly_price).unwrap_or(0),
+        Availability::AddOn => catalog.price(name, currency).unwrap_or(0),
         Availability::Included | Availability::NotAllowed => 0,
     };
     let mut out = Vec::with_capacity(rows.len());
@@ -168,11 +220,14 @@ pub fn add_month(at: OffsetDateTime) -> OffsetDateTime {
     local.replace_date(date).to_offset(time::UtcOffset::UTC)
 }
 
-async fn plan_price(db: &sqlx::PgPool, plan: &str) -> AppResult<i64> {
-    let price: Option<i64> = sqlx::query_scalar("SELECT price_idr FROM platform_plans WHERE plan = $1")
-        .bind(plan)
-        .fetch_optional(db)
-        .await?;
+async fn plan_price(db: &sqlx::PgPool, plan: &str, currency: &str) -> AppResult<i64> {
+    let price: Option<i64> = sqlx::query_scalar(
+        "SELECT CASE WHEN $2 = 'USD' THEN price_usd ELSE price_idr END FROM platform_plans WHERE plan = $1",
+    )
+    .bind(plan)
+    .bind(currency)
+    .fetch_optional(db)
+    .await?;
     price.ok_or_else(|| AppError::internal("plan without a price row"))
 }
 
@@ -191,11 +246,12 @@ struct Billing {
     period_start: Option<OffsetDateTime>,
     period_end: Option<OffsetDateTime>,
     renewal_notice: Option<String>,
+    currency: String,
 }
 
 macro_rules! billing_columns {
     () => {
-        "name, slug, status, pending_plan, period_start, period_end, renewal_notice"
+        "name, slug, status, pending_plan, period_start, period_end, renewal_notice, COALESCE(currency, 'IDR') AS currency"
     };
 }
 
@@ -216,12 +272,14 @@ fn renewal_key(workspace_id: Uuid, period_end: OffsetDateTime) -> String {
 async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: OffsetDateTime) -> AppResult<Option<Due>> {
     if row.status == "pending_payment" {
         let Some(plan) = row.pending_plan.clone() else { return Ok(None) };
-        let amount = plan_price(db, &plan).await?;
+        let amount = plan_price(db, &plan, &row.currency).await?;
         return Ok(Some(Due {
             purpose: "creation".into(),
             due_key: format!("creation:{workspace_id}"),
             plan: Some(plan),
-            amount_idr: amount,
+            amount,
+            amount_idr: idr(amount, &row.currency),
+            currency: row.currency.clone(),
             checkout: None,
         }));
     }
@@ -242,10 +300,10 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
     if let Some(wanted) = row.pending_plan.clone() {
         // An upgrade, paid first: the price difference for the days left in the paid period,
         // or a full first month from a plan without one (free).
-        let new_price = plan_price(db, &wanted).await?;
+        let new_price = plan_price(db, &wanted, &row.currency).await?;
         let amount = match (row.period_start, row.period_end) {
             (Some(start), Some(end)) if end > now => {
-                let old_price = plan_price(db, &current).await.unwrap_or(0);
+                let old_price = plan_price(db, &current, &row.currency).await.unwrap_or(0);
                 prorated(new_price - old_price, start, end, now)
             }
             _ => new_price,
@@ -255,7 +313,9 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
                 purpose: "upgrade".into(),
                 due_key: format!("upgrade:{workspace_id}:{wanted}:{period}"),
                 plan: Some(wanted),
-                amount_idr: amount,
+                amount,
+                amount_idr: idr(amount, &row.currency),
+                currency: row.currency.clone(),
                 checkout: None,
             }));
         }
@@ -263,7 +323,7 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
     // Compute add-ons waiting for their payment: one payment for all of them.
     let mut amount = 0;
     let mut items = Vec::new();
-    for size in add_on_prices(db, workspace_id, &current).await? {
+    for size in add_on_prices(db, workspace_id, &current, &row.currency).await? {
         if let (Some(pending), Some(price)) = (&size.pending, size.pending_price)
             && price > size.price
         {
@@ -280,7 +340,9 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
                 &data_encoding::HEXLOWER.encode(&sha256(items.join(",").as_bytes()))[..16]
             ),
             plan: None,
-            amount_idr: amount,
+            amount,
+            amount_idr: idr(amount, &row.currency),
+            currency: row.currency.clone(),
             checkout: None,
         }));
     }
@@ -303,9 +365,9 @@ async fn renewal_due(
     if plan == "enterprise" {
         return Ok(None);
     }
-    let mut amount = plan_price(db, &plan).await.unwrap_or(0);
+    let mut amount = plan_price(db, &plan, &row.currency).await.unwrap_or(0);
     if amount > 0 {
-        amount += add_on_prices(db, workspace_id, &plan).await?.iter().map(|s| s.price).sum::<i64>();
+        amount += add_on_prices(db, workspace_id, &plan, &row.currency).await?.iter().map(|s| s.price).sum::<i64>();
     }
     if amount <= 0 {
         return Ok(None);
@@ -314,7 +376,9 @@ async fn renewal_due(
         purpose: "renewal".into(),
         due_key: renewal_key(workspace_id, end),
         plan: Some(plan),
-        amount_idr: amount,
+        amount,
+        amount_idr: idr(amount, &row.currency),
+        currency: row.currency.clone(),
         checkout: None,
     }))
 }
@@ -338,16 +402,19 @@ pub async fn due(state: &AppState, workspace_id: Uuid) -> AppResult<Option<Due>>
     let Some(mut due) = due_item(state, workspace_id).await? else { return Ok(None) };
     let open: Option<(Uuid, i64, OffsetDateTime)> = sqlx::query_as(
         "SELECT payment_id, amount_idr, expires_at FROM platform_payments \
-         WHERE due_key = $1 AND status = 'open' AND expires_at > now()",
+         WHERE due_key = $1 AND status = 'open' AND expires_at > now() AND currency = $2",
     )
     .bind(&due.due_key)
+    .bind(&due.currency)
     .fetch_optional(&state.db)
     .await?;
     if let Some((payment_id, amount, expires_at)) = open {
         due.checkout = Some(PlatformCheckout {
             purpose: due.purpose.clone(),
-            checkout_url: platform_checkout_url(state, payment_id).await?,
-            amount_idr: amount,
+            checkout_url: platform_checkout_url(state, &due.currency, payment_id).await?,
+            amount,
+            amount_idr: idr(amount, &due.currency),
+            currency: due.currency.clone(),
             expires_at,
             plan: due.plan.clone(),
         });
@@ -363,9 +430,13 @@ struct Platform {
     slug: String,
 }
 
-async fn platform(state: &AppState) -> AppResult<Platform> {
-    let named = state.config.platform.billing_project.as_deref().ok_or_else(|| {
-        AppError::conflict(ErrorCode::BillingNotReady, "Paid plans are not available yet: no platform billing project.")
+/// The billing project collecting `currency` (platform-billing.md "Currencies").
+async fn platform(state: &AppState, currency: &str) -> AppResult<Platform> {
+    let named = state.config.platform.billing_project_for(currency).ok_or_else(|| {
+        AppError::conflict(
+            ErrorCode::BillingNotReady,
+            format!("Paid plans are not available in {currency} yet: no platform billing project."),
+        )
     })?;
     let project_id: Option<Uuid> = match Uuid::parse_str(named) {
         Ok(id) => Some(id),
@@ -403,8 +474,8 @@ async fn platform(state: &AppState) -> AppResult<Platform> {
     })
 }
 
-async fn platform_checkout_url(state: &AppState, payment_id: Uuid) -> AppResult<String> {
-    let platform = platform(state).await?;
+async fn platform_checkout_url(state: &AppState, currency: &str, payment_id: Uuid) -> AppResult<String> {
+    let platform = platform(state, currency).await?;
     checkout::checkout_url(state, &platform.slug, payment_id).await
 }
 
@@ -468,9 +539,17 @@ async fn create_payment(
     due: &Due,
     payer_email: &str,
 ) -> AppResult<PlatformCheckout> {
-    let platform = platform(state).await?;
+    let platform = platform(state, &due.currency).await?;
     let product = product(state, &platform).await?;
     let config = settings::ensure(state, &platform.project).await?;
+    if config.currency != due.currency {
+        tracing::error!(project_id = %platform.project.id, billing = %config.currency, wanted = %due.currency,
+            "the platform billing project of a currency bills another one");
+        return Err(AppError::conflict(
+            ErrorCode::BillingNotReady,
+            format!("Paid plans are not available in {} yet.", due.currency),
+        ));
+    }
     let rows = connections::in_effect(state, platform.project.workspace_id, platform.project.id).await?;
     let mode: Mode = checkout::mode_for(&platform.environment_kind, config.allow_test_in_production, &rows)
         .ok_or_else(AppError::no_payment_connection)?;
@@ -485,7 +564,7 @@ async fn create_payment(
     let key = format!("platform-{}-{attempts}", due.due_key);
     let metadata = json!({ "platform": { "workspace_id": workspace_id, "purpose": due.purpose, "plan": due.plan } });
     let success_url = format!("{}/w/{slug}", state.config.public_dashboard_url.trim_end_matches('/'));
-    let hash_text = format!("{key}\n{}\n{}", due.amount_idr, payer_email);
+    let hash_text = format!("{key}\n{}\n{}\n{}", due.amount, due.currency, payer_email);
     let request_hash = data_encoding::HEXLOWER.encode(&sha256(hash_text.as_bytes()));
     let grants =
         Grants { entitlement: None, access_days: None, interval: None, grace_days: 0, ledger: None, credit: None };
@@ -497,7 +576,7 @@ async fn create_payment(
             environment_id: platform.environment_id,
             reference_prefix: &config.reference_prefix,
             mode,
-            amount: due.amount_idr,
+            amount: due.amount,
             currency: &config.currency,
             product_id: product.id,
             product_key: &product.key,
@@ -519,8 +598,8 @@ async fn create_payment(
     .await?;
     drop(conn);
     sqlx::query(
-        "INSERT INTO platform_payments (payment_id, workspace_id, purpose, plan, due_key, amount_idr, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+        "INSERT INTO platform_payments (payment_id, workspace_id, purpose, plan, due_key, amount_idr, expires_at, currency) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
     )
     .bind(row.id)
     .bind(workspace_id)
@@ -529,20 +608,23 @@ async fn create_payment(
     .bind(&due.due_key)
     .bind(row.amount)
     .bind(row.expires_at)
+    .bind(&due.currency)
     .execute(&state.db)
     .await?;
     crate::billing::touch_open(state, platform.project.workspace_id).await;
     Ok(PlatformCheckout {
         purpose: due.purpose.clone(),
         checkout_url: checkout::checkout_url(state, &platform.slug, row.id).await?,
-        amount_idr: row.amount,
+        amount: row.amount,
+        amount_idr: idr(row.amount, &due.currency),
+        currency: due.currency.clone(),
         expires_at: row.expires_at,
         plan: due.plan.clone(),
     })
 }
 
 /// A platform payment row.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct PaymentLink {
     payment_id: Uuid,
     workspace_id: Uuid,
@@ -550,11 +632,13 @@ struct PaymentLink {
     due_key: String,
     amount_idr: i64,
     expires_at: OffsetDateTime,
+    /// The currency of `amount_idr` (the column keeps its first name).
+    currency: String,
 }
 
 macro_rules! link_columns {
     () => {
-        "payment_id, workspace_id, purpose, due_key, amount_idr, expires_at"
+        "payment_id, workspace_id, purpose, due_key, amount_idr, expires_at, currency"
     };
 }
 
@@ -575,22 +659,25 @@ pub async fn refresh(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
 }
 
 async fn check_links(state: &AppState, links: Vec<PaymentLink>) -> AppResult<()> {
-    if links.is_empty() || state.config.platform.billing_project.is_none() {
-        return Ok(());
-    }
-    let platform = platform(state).await?;
-    let mut conn = crate::billing::connect(state, platform.project.workspace_id).await?;
     let mut paid = Vec::new();
     let mut closed = Vec::new();
-    for link in links {
-        match payments::get(&mut conn, link.payment_id).await? {
-            Some(row) if row.status == PaymentStatus::Paid => paid.push(link),
-            Some(row) if row.status.is_open() && link.expires_at > OffsetDateTime::now_utc() => {}
-            // Expired, failed, refunded or gone: the checkout no longer pays.
-            _ => closed.push(link.payment_id),
+    // Each currency's payments live in its own billing project.
+    for currency in super::CURRENCIES {
+        let mine: Vec<PaymentLink> = links.iter().filter(|l| l.currency == *currency).cloned().collect();
+        if mine.is_empty() || state.config.platform.billing_project_for(currency).is_none() {
+            continue;
+        }
+        let platform = platform(state, currency).await?;
+        let mut conn = crate::billing::connect(state, platform.project.workspace_id).await?;
+        for link in mine {
+            match payments::get(&mut conn, link.payment_id).await? {
+                Some(row) if row.status == PaymentStatus::Paid => paid.push(link),
+                Some(row) if row.status.is_open() && link.expires_at > OffsetDateTime::now_utc() => {}
+                // Expired, failed, refunded or gone: the checkout no longer pays.
+                _ => closed.push(link.payment_id),
+            }
         }
     }
-    drop(conn);
     if !closed.is_empty() {
         sqlx::query("UPDATE platform_payments SET status = 'expired' WHERE payment_id = ANY($1) AND status = 'open'")
             .bind(&closed)
@@ -635,13 +722,14 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     };
     let mut resumed = false;
     let mut resized = Vec::new();
-    let due = due.filter(|d| d.due_key == link.due_key);
+    // The same item in the workspace's present currency (an operator may have changed it).
+    let due = due.filter(|d| d.due_key == link.due_key && d.currency == link.currency);
     if let (Some(row), Some(due)) = (&workspace, due.as_ref().filter(|d| d.purpose == "add_on")) {
         // Each pending size it paid for applies; the controller replaces the instances.
         let catalog = crate::compute::sizes::catalog();
         let current = plan_after(&state.db, link.workspace_id, now).await?;
         let mut applied = Vec::new();
-        for size in add_on_prices(&state.db, link.workspace_id, &current).await? {
+        for size in add_on_prices(&state.db, link.workspace_id, &current, &row.currency).await? {
             let (Some(pending), Some(price)) = (&size.pending, size.pending_price) else { continue };
             let Some(spec) = catalog.get(pending).filter(|_| price > size.price) else { continue };
             sqlx::query(
@@ -665,7 +753,8 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
                 .resource(Resource::new("workspace", link.workspace_id, &row.name))
                 .meta(json!({
                     "purpose": due.purpose,
-                    "amount_idr": link.amount_idr,
+                    "amount": link.amount_idr,
+                    "currency": link.currency,
                     "payment_id": link.payment_id,
                     "sizes": applied,
                 })),
@@ -703,7 +792,8 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
                 .meta(json!({
                     "purpose": due.purpose,
                     "plan": plan,
-                    "amount_idr": link.amount_idr,
+                    "amount": link.amount_idr,
+                    "currency": link.currency,
                     "payment_id": link.payment_id,
                     "period_start": start.unix_timestamp(),
                     "period_end": period_end.unix_timestamp(),
@@ -724,7 +814,9 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     } else {
         // Paid twice, or for something no longer due: never applied twice. The money is the
         // workspace's credit (when it still exists); operators see it in the log and audit.
-        if workspace.is_some() {
+        // Credit is in the workspace's currency: a payment in another one is left to operators.
+        let same_currency = workspace.as_ref().is_some_and(|w| w.currency == link.currency);
+        if same_currency {
             sqlx::query("UPDATE workspaces SET credit_idr = credit_idr + $2, updated_at = now() WHERE id = $1")
                 .bind(link.workspace_id)
                 .bind(link.amount_idr)
@@ -733,9 +825,14 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         }
         settle(&mut tx, link.payment_id, "credited").await?;
         let meta = json!({
-            "reason": if workspace.is_some() { "not_due" } else { "workspace_gone" },
+            "reason": match (&workspace, same_currency) {
+                (None, _) => "workspace_gone",
+                (Some(_), false) => "other_currency",
+                (Some(_), true) => "not_due",
+            },
             "purpose": link.purpose,
-            "amount_idr": link.amount_idr,
+            "amount": link.amount_idr,
+            "currency": link.currency,
             "payment_id": link.payment_id,
         });
         repo::audit::insert(
@@ -867,7 +964,8 @@ pub async fn advance_periods(state: &AppState, now: OffsetDateTime) -> AppResult
                 .meta(json!({
                     "step": step,
                     "plan": due.plan,
-                    "amount_idr": due.amount_idr,
+                    "amount": due.amount,
+                    "currency": due.currency,
                     "period_end": end.unix_timestamp(),
                 })),
         )
@@ -888,17 +986,23 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// `Rp 320.000`.
-fn rupiah(amount: i64) -> String {
-    let digits = amount.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('.');
+/// `Rp 60.000` or `US$ 20.00`: minor units shown in their currency.
+pub fn money(amount: i64, currency: &str) -> String {
+    let group = |whole: i64, sep: char| {
+        let digits = whole.to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(sep);
+            }
+            out.push(c);
         }
-        out.push(c);
+        out
+    };
+    match currency {
+        "USD" => format!("US$ {}.{:02}", group(amount / 100, ','), amount % 100),
+        _ => format!("Rp {}", group(amount, '.')),
     }
-    format!("Rp {out}")
 }
 
 fn day(at: OffsetDateTime) -> String {
@@ -954,7 +1058,7 @@ async fn mail_owners(state: &AppState, workspace_id: Uuid, row: &Billing, step: 
 /// Subject and paragraphs of a renewal mail.
 fn renewal_text(row: &Billing, step: &str, due: &Due, end: OffsetDateTime, console: &str) -> (String, Vec<String>) {
     let plan = due.plan.as_deref().unwrap_or("pro");
-    let amount = rupiah(due.amount_idr);
+    let amount = money(due.amount, &due.currency);
     let link = format!("{}/w/{}", console.trim_end_matches('/'), row.slug);
     let name = &row.name;
     match step {

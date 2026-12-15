@@ -27,9 +27,11 @@ pub async fn list(State(state): State<AppState>, Auth(caller): Auth) -> AppResul
 pub async fn create(
     State(state): State<AppState>,
     human: Human,
+    headers: axum::http::HeaderMap,
     ApiJson(req): ApiJson<workspaces::CreateRequest>,
 ) -> AppResult<impl IntoResponse> {
-    Ok((StatusCode::CREATED, Json(workspaces::create(&state, &human.account, &human.caller, req).await?)))
+    let language = headers.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok());
+    Ok((StatusCode::CREATED, Json(workspaces::create(&state, &human.account, &human.caller, req, language).await?)))
 }
 
 pub async fn get(

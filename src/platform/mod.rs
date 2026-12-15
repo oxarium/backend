@@ -25,6 +25,9 @@ pub struct PlatformConfig {
     /// payments (platform-billing.md "Prepaid plans"), as its id or `<workspace>/<project>`
     /// slugs. Without it paid plans cannot be bought.
     pub billing_project: Option<String>,
+    /// `PLATFORM_BILLING_PROJECT_USD`: the same for workspaces paying in USD
+    /// (platform-billing.md "Currencies"; a billing project has one currency).
+    pub billing_project_usd: Option<String>,
     /// Free-tier safety (prd.md "Cloud plans"), with platform billing on.
     pub free: free::FreeTier,
 }
@@ -38,19 +41,35 @@ pub fn parse_config(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Stri
             false
         }
     };
-    let billing_project = get("PLATFORM_BILLING_PROJECT").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    if let Some(raw) = &billing_project {
+    let project = |name: &str, errors: &mut Vec<String>| {
+        let raw = get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())?;
         let slugs = raw.split_once('/').is_some_and(|(w, p)| {
             let ok =
                 |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
             ok(w) && ok(p)
         });
-        if uuid::Uuid::parse_str(raw).is_err() && !slugs {
-            errors.push("PLATFORM_BILLING_PROJECT must be a project id or <workspace-slug>/<project-slug>".into());
+        if uuid::Uuid::parse_str(&raw).is_err() && !slugs {
+            errors.push(format!("{name} must be a project id or <workspace-slug>/<project-slug>"));
+        }
+        Some(raw)
+    };
+    let billing_project = project("PLATFORM_BILLING_PROJECT", errors);
+    let billing_project_usd = project("PLATFORM_BILLING_PROJECT_USD", errors);
+    PlatformConfig { enabled, billing_project, billing_project_usd, free: free::parse(get, errors) }
+}
+
+impl PlatformConfig {
+    /// The billing project that collects `currency` (`IDR` or `USD`).
+    pub fn billing_project_for(&self, currency: &str) -> Option<&str> {
+        match currency {
+            "USD" => self.billing_project_usd.as_deref(),
+            _ => self.billing_project.as_deref(),
         }
     }
-    PlatformConfig { enabled, billing_project, free: free::parse(get, errors) }
 }
+
+/// The currencies a workspace may pay in (platform-billing.md "Currencies").
+pub const CURRENCIES: &[&str] = &["IDR", "USD"];
 
 /// Days and months of platform billing are in WIB (UTC+7, no daylight saving).
 pub const WIB: UtcOffset = match UtcOffset::from_hms(7, 0, 0) {

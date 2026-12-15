@@ -97,19 +97,27 @@ pub struct WorkspacePlan {
     pub period_start: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub period_end: Option<OffsetDateTime>,
-    pub credit_idr: i64,
+    /// `IDR` or `USD` (platform-billing.md "Currencies"); none with platform billing off.
+    pub currency: Option<String>,
+    /// Prepaid credit in the workspace's currency, minor units.
+    pub credit: i64,
+    /// Deprecated copy of `credit` while the currency is IDR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_idr: Option<i64>,
     /// What must be paid now, with its open checkout.
     pub due: Option<super::prepaid::Due>,
 }
 
 async fn plan_view(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) -> AppResult<WorkspacePlan> {
     let enabled = state.config.platform.enabled;
-    let (status, period_start, period_end, credit_idr): (String, Option<OffsetDateTime>, Option<OffsetDateTime>, i64) =
-        sqlx::query_as("SELECT status, period_start, period_end, credit_idr FROM workspaces WHERE id = $1")
-            .bind(workspace_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(AppError::not_found)?;
+    type Row = (String, Option<OffsetDateTime>, Option<OffsetDateTime>, i64, String);
+    let (status, period_start, period_end, credit, currency): Row = sqlx::query_as(
+        "SELECT status, period_start, period_end, credit_idr, COALESCE(currency, 'IDR') FROM workspaces WHERE id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
     let due = if enabled { super::prepaid::due(state, workspace_id).await? } else { None };
     let periods = usage::periods(&state.db, workspace_id).await?;
     let current_name = usage::plan_at(&periods, now);
@@ -123,8 +131,12 @@ async fn plan_view(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) ->
             .ok_or_else(AppError::not_found)?,
     };
     let all = if enabled { usage::plans(&state.db).await? } else { Vec::new() };
-    let plan = all.iter().find(|p| p.plan == current_name).cloned().unwrap_or_else(PlanRow::self_host);
-    let choices = all.into_iter().filter(|p| SELF_SERVE.contains(&p.plan.as_str())).collect();
+    let plan = match all.iter().find(|p| p.plan == current_name) {
+        Some(plan) => plan.clone().in_currency(&currency),
+        None => PlanRow::self_host(),
+    };
+    let choices =
+        all.into_iter().filter(|p| SELF_SERVE.contains(&p.plan.as_str())).map(|p| p.in_currency(&currency)).collect();
     let pending = if enabled {
         periods.iter().find(|p| p.starts_at > now).map(|p| Pending { plan: p.plan.clone(), at: p.starts_at })
     } else {
@@ -141,7 +153,9 @@ async fn plan_view(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) ->
         status,
         period_start,
         period_end,
-        credit_idr,
+        credit_idr: super::prepaid::idr(credit, &currency).filter(|_| enabled),
+        currency: enabled.then_some(currency),
+        credit,
         due,
     })
 }
@@ -305,8 +319,14 @@ pub async fn change_plan(
             .meta(json!({ "plan": current, "withdrawn": true }))
     } else if rank(wanted) > rank(&current) {
         // Paid first: the upgrade waits for its payment ("Prepaid plans").
-        if state.config.platform.billing_project.is_none() {
-            return Err(AppError::billing_not_ready().with_detail("Paid plans are not available yet."));
+        let currency: String = sqlx::query_scalar("SELECT COALESCE(currency, 'IDR') FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if state.config.platform.billing_project_for(&currency).is_none() {
+            return Err(
+                AppError::billing_not_ready().with_detail(format!("Paid plans are not available in {currency} yet."))
+            );
         }
         withdraw_pending(&mut tx, workspace_id, now).await?;
         sqlx::query("UPDATE workspaces SET pending_plan = $2 WHERE id = $1")
@@ -430,11 +450,22 @@ pub async fn admin_plans(state: &AppState) -> AppResult<Vec<PlanRow>> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanUpdate {
-    pub price_idr: i64,
+    /// The price per currency; without it, `price_idr` (deprecated) changes only IDR.
+    pub prices: Option<PricesUpdate>,
+    pub price_idr: Option<i64>,
     pub price_per: String,
     pub included: serde_json::Map<String, Value>,
     pub unit_prices: serde_json::Map<String, Value>,
     pub fee_rate: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricesUpdate {
+    #[serde(rename = "IDR")]
+    pub idr: Option<i64>,
+    #[serde(rename = "USD")]
+    pub usd: Option<i64>,
 }
 
 fn valid_amounts(map: &serde_json::Map<String, Value>, field: &str) -> AppResult<()> {
@@ -451,8 +482,16 @@ pub async fn admin_update_plan(state: &AppState, caller: &Caller, plan: &str, re
     if !RANK.contains(&plan) {
         return Err(AppError::not_found());
     }
-    if req.price_idr < 0 {
-        return Err(AppError::field("price_idr", "invalid"));
+    let (idr, usd) = match (&req.prices, req.price_idr) {
+        (Some(p), _) => (p.idr, p.usd),
+        (None, Some(idr)) => (Some(idr), None),
+        (None, None) => return Err(AppError::field("prices", "required")),
+    };
+    if idr.is_some_and(|v| v < 0) {
+        return Err(AppError::field("prices.IDR", "invalid"));
+    }
+    if usd.is_some_and(|v| v < 0) {
+        return Err(AppError::field("prices.USD", "invalid"));
     }
     if req.price_per != "workspace" && req.price_per != "project" {
         return Err(AppError::field("price_per", "invalid"));
@@ -464,18 +503,21 @@ pub async fn admin_update_plan(state: &AppState, caller: &Caller, plan: &str, re
     valid_amounts(&req.unit_prices, "unit_prices")?;
     let mut tx = state.db.begin().await?;
     let row: PlanRow = sqlx::query_as(
-        "UPDATE platform_plans SET price_idr = $2, price_per = $3, included = $4, unit_prices = $5, \
-                fee_rate = $6, updated_at = now() WHERE plan = $1 \
-         RETURNING plan, tier, price_idr, price_per, included, unit_prices, fee_rate::float8 AS fee_rate",
+        "UPDATE platform_plans SET price_idr = COALESCE($2, price_idr), price_per = $3, included = $4, \
+                unit_prices = $5, fee_rate = $6, price_usd = COALESCE($7, price_usd), updated_at = now() \
+         WHERE plan = $1 \
+         RETURNING plan, tier, price_idr, price_usd, price_per, included, unit_prices, fee_rate::float8 AS fee_rate",
     )
     .bind(plan)
-    .bind(req.price_idr)
+    .bind(idr)
     .bind(&req.price_per)
     .bind(Value::Object(req.included.clone()))
     .bind(Value::Object(req.unit_prices.clone()))
     .bind(req.fee_rate)
+    .bind(usd)
     .fetch_one(&mut *tx)
     .await?;
+    let row = row.priced();
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
@@ -484,6 +526,38 @@ pub async fn admin_update_plan(state: &AppState, caller: &Caller, plan: &str, re
     .await?;
     tx.commit().await?;
     Ok(row)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminCurrencyRequest {
+    pub currency: Option<String>,
+}
+
+/// Operators change a workspace's currency at any time (platform-billing.md "Currencies").
+pub async fn admin_set_currency(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    req: AdminCurrencyRequest,
+) -> AppResult<WorkspacePlan> {
+    if !state.config.platform.enabled {
+        return Err(AppError::not_supported("platform billing"));
+    }
+    let asked = req.currency.as_deref().ok_or_else(|| AppError::field("currency", "required"))?;
+    let currency = crate::service::workspaces::pick_currency(Some(asked), None)?;
+    let mut tx = state.db.begin().await?;
+    let name = lock_workspace(&mut tx, workspace_id).await?;
+    let from: Option<String> = sqlx::query_scalar("SELECT currency FROM workspaces WHERE id = $1")
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if from.as_deref() != Some(currency) {
+        let audit = AuditCtx::from_caller(caller);
+        super::prepaid::change_currency(&mut tx, &audit, workspace_id, &name, from.as_deref(), currency).await?;
+    }
+    tx.commit().await?;
+    plan_view(state, workspace_id, OffsetDateTime::now_utc()).await
 }
 
 #[derive(Debug, Deserialize)]

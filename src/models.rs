@@ -45,6 +45,8 @@ pub struct Workspace {
     pub created_at: OffsetDateTime,
     /// `active`, `pending_payment`, `grace` or `suspended` (platform-billing.md "Prepaid plans").
     pub status: String,
+    /// `IDR` or `USD`, the currency it pays in; null with platform billing off.
+    pub currency: Option<String>,
     /// Only when a workspace was just created on a paid plan: its first period's payment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout: Option<crate::platform::prepaid::PlatformCheckout>,
