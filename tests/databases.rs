@@ -1428,7 +1428,15 @@ async fn move_drain_node_down_force_and_tier_change() {
     let after = c.admin_db(id2).await;
     assert_eq!(after["status"], "ready", "{after}");
     assert_eq!(after["node_id"], node2.to_string());
-    assert!(c.audit_actions("database.moved").await.iter().any(|e| e["metadata"]["reason"] == "drain"));
+    let moved = c.audit_actions("database.moved").await;
+    assert!(moved.iter().any(|e| e["metadata"]["reason"] == "drain"));
+    // Users never see servers: no node of the move in the workspace's audit.
+    for e in moved.iter().chain(c.audit_actions("database.move_started").await.iter()) {
+        let meta = &e["metadata"];
+        assert!(meta.get("from").is_none() && meta.get("to").is_none() && meta.get("node_id").is_none(), "{e}");
+    }
+    let text = c.app.get(&format!("/v1/databases/{id2}/annotations"), &c.owner.auth).await.text;
+    assert!(!text.contains(&node2.to_string()), "annotations name no node: {text}");
 
     // Node down: databases on it fail with node_down (not moved automatically).
     let r = sqlx::query("UPDATE nodes SET last_report_at = now() - interval '10 minutes' WHERE id = $1")
@@ -1523,6 +1531,7 @@ async fn postgres_oom_kills_become_events() {
     assert_eq!(event["resource"]["id"], db["id"]);
     assert_eq!(event["project_id"], project_id.to_string());
     let meta = &event["metadata"];
+    assert!(meta.get("node_id").is_none(), "no node in the workspace's audit: {meta}");
     assert_eq!((meta["kills"].as_i64(), meta["total"].as_i64()), (Some(2), Some(2)), "{meta}");
     assert_eq!(meta["at"], "2026-12-13T05:00:00Z");
     assert_eq!(
@@ -3048,22 +3057,16 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     let listed = |name: &str| schemas.iter().find(|s| s["name"] == name);
     let auth_schema = listed("auth").expect("auth is listed");
     assert_eq!(auth_schema["locked"], true);
-    let tables: Vec<&str> = auth_schema["tables"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let tables: Vec<&str> =
+        auth_schema["tables"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tables, ["users_view"]);
     for hidden in ["billing", "ledger", "auth_private"] {
         assert!(listed(hidden).is_none(), "{hidden} is not readable, so not listed");
     }
-    let r = c
-        .query(auth, id, json!({ "sql": "SELECT id, email FROM auth.users_view LIMIT 10", "read_only": true }))
-        .await;
+    let r =
+        c.query(auth, id, json!({ "sql": "SELECT id, email FROM auth.users_view LIMIT 10", "read_only": true })).await;
     r.assert(StatusCode::OK, "");
-    let r = c
-        .query(
-            auth,
-            id,
-            json!({ "sql": "CREATE TABLE auth.intruder (id int)", "read_only": false }),
-        )
-        .await;
+    let r = c.query(auth, id, json!({ "sql": "CREATE TABLE auth.intruder (id int)", "read_only": false })).await;
     assert!(r.text.contains("42501"), "writing to auth stays denied: {}", r.text);
 
     // Sign-in turned on (what `PUT /v1/workspaces/{id}/auth` stores): the
@@ -3862,10 +3865,7 @@ async fn the_wal_tail_ends_the_pitr_window_and_late_targets_use_the_last_commit(
     // Stopped right after that commit by its xid (a time target equal to the
     // last commit is never reached: PITR drill 2, P2b); the time chooses the
     // base backup.
-    assert_eq!(
-        init(&paid.desired(0, 0).await.body),
-        json!({ "time": "2026-12-01T10:00:30.123456Z", "xid": "760" })
-    );
+    assert_eq!(init(&paid.desired(0, 0).await.body), json!({ "time": "2026-12-01T10:00:30.123456Z", "xid": "760" }));
     let started = c.audit_actions("database.restore_started").await;
     assert!(started[0]["metadata"].get("effective_xid").is_none(), "the xid is for the agent only");
     assert_eq!(started[0]["metadata"]["target"], json!({ "time": "2026-12-01T10:00:45Z" }));

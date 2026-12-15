@@ -422,8 +422,9 @@ async fn annotation_list(state: &AppState, row: &DatabaseRow, since: OffsetDateT
         i64::try_from(LIMIT).unwrap_or(500),
     )
     .await?;
-    for (at, action, meta) in events {
+    for (at, action, mut meta) in events {
         let Some((kind, summary)) = annotation_of(&action, &meta) else { continue };
+        crate::service::audit::tenant_metadata(&action, &mut meta);
         push(at, kind, summary, meta);
     }
     for at in repo::databases::wake_events(&state.db, row.id, since, 500).await? {

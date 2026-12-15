@@ -47,7 +47,8 @@ fn build_view(row: &DeploymentServiceRow) -> DeploymentBuild {
         service_id: row.service_id,
         service_name: row.service_name.clone(),
         state: row.state.clone(),
-        location: row.location.clone(),
+        // Which servers built it is the operators' business (README "Operators and fleet").
+        location: if row.location == "external" { "external" } else { "platform" }.to_owned(),
         builder: row.builder.clone(),
         runtime: row.runtime.clone(),
         start: row.start.clone(),

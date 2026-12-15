@@ -3633,7 +3633,7 @@ async fn uploads_are_built_and_released() {
     assert_eq!(d["status"], "ready", "{d}");
     let built = &d["builds"][0];
     assert_eq!(built["service_name"], "web");
-    assert_eq!(built["location"], "builder");
+    assert_eq!(built["location"], "platform", "not which pool");
     assert_eq!(built["builder"], "node");
     assert_eq!(built["state"], "succeeded");
     assert_eq!(built["start"], "node server.js");
