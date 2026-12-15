@@ -1,0 +1,115 @@
+//! Settings from the environment (contract/insights.md "Two deployments, one binary").
+
+use std::path::PathBuf;
+
+/// Where the internal API listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listen {
+    Unix(PathBuf),
+    Tcp(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub listen: Listen,
+    pub data_dir: PathBuf,
+    /// DuckDB `memory_limit`, as DuckDB writes it (`128MB`).
+    pub memory_limit: String,
+    pub threads: u32,
+    pub geo_db: Option<PathBuf>,
+    pub retention_days: u32,
+    /// The bearer token for TCP (from `OXA_ANALYTICS_TOKEN_FILE`); never logged.
+    pub token: Option<String>,
+    /// This shard's id in file names (`part-<shard>-…`); `local` for self-host.
+    pub shard: String,
+    /// Staged rows that trigger a flush to Parquet.
+    pub flush_rows: u64,
+    /// Seconds between flushes otherwise.
+    pub flush_secs: u64,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from(|k| std::env::var(k).ok())
+    }
+
+    pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let listen = match get("OXA_ANALYTICS_LISTEN").as_deref().unwrap_or("unix:/run/oxarium/analytics.sock") {
+            l if l.starts_with("unix:") => Listen::Unix(PathBuf::from(&l[5..])),
+            l if l.starts_with("tcp:") => Listen::Tcp(l[4..].to_owned()),
+            l => return Err(format!("OXA_ANALYTICS_LISTEN must start with unix: or tcp: (got {l:?})")),
+        };
+        let token = match get("OXA_ANALYTICS_TOKEN_FILE") {
+            Some(path) => {
+                let raw = std::fs::read_to_string(&path).map_err(|e| format!("OXA_ANALYTICS_TOKEN_FILE: {e}"))?;
+                let token = raw.trim().to_owned();
+                if token.len() < 32 {
+                    return Err("OXA_ANALYTICS_TOKEN_FILE: the token must be at least 32 characters".into());
+                }
+                Some(token)
+            }
+            None => None,
+        };
+        if matches!(listen, Listen::Tcp(_)) && token.is_none() {
+            return Err("OXA_ANALYTICS_LISTEN=tcp:… needs OXA_ANALYTICS_TOKEN_FILE".into());
+        }
+        let memory_limit = get("OXA_ANALYTICS_MEMORY_LIMIT").unwrap_or_else(|| "128MB".into());
+        if !memory_limit.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("OXA_ANALYTICS_MEMORY_LIMIT: a size such as 128MB".into());
+        }
+        let shard = get("OXA_ANALYTICS_SHARD").unwrap_or_else(|| "local".into());
+        if shard.is_empty() || shard.len() > 40 || !shard.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("OXA_ANALYTICS_SHARD: letters, digits and '-', at most 40".into());
+        }
+        Ok(Self {
+            listen,
+            data_dir: PathBuf::from(
+                get("OXA_ANALYTICS_DATA_DIR").unwrap_or_else(|| "/var/lib/oxarium/analytics".into()),
+            ),
+            memory_limit,
+            threads: num(&get, "OXA_ANALYTICS_THREADS", 1, 1..=16)?,
+            geo_db: get("OXA_ANALYTICS_GEO_DB").map(PathBuf::from),
+            retention_days: num(&get, "OXA_ANALYTICS_RETENTION_DAYS", 760, 1..=3650)?,
+            token,
+            shard,
+            flush_rows: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_ROWS", 100_000, 1..=10_000_000)?),
+            flush_secs: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_SECS", 300, 1..=3600)?),
+        })
+    }
+}
+
+fn num(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: u32,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<u32, String> {
+    match get(key) {
+        None => Ok(default),
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if range.contains(&n) => Ok(n),
+            _ => Err(format!("{key} must be a number in {}..={}", range.start(), range.end())),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(pairs: &[(&str, &str)]) -> Result<Config, String> {
+        let map: std::collections::HashMap<String, String> =
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        Config::from(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults_and_tcp_needs_a_token() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(c.listen, Listen::Unix("/run/oxarium/analytics.sock".into()));
+        assert_eq!((c.memory_limit.as_str(), c.threads, c.retention_days), ("128MB", 1, 760));
+        assert!(cfg(&[("OXA_ANALYTICS_LISTEN", "tcp:0.0.0.0:8700")]).unwrap_err().contains("TOKEN_FILE"));
+        assert!(cfg(&[("OXA_ANALYTICS_MEMORY_LIMIT", "1GB; DROP")]).is_err());
+        assert!(cfg(&[("OXA_ANALYTICS_THREADS", "0")]).is_err());
+    }
+}

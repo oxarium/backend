@@ -1,0 +1,3 @@
+/target
+# DuckDB static libraries, fetched by scripts/duckdb-lib.sh
+/.duckdb

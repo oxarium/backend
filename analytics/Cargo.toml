@@ -1,0 +1,39 @@
+[package]
+name = "oxa-analytics"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "Web analytics v2: raw events in embedded DuckDB, one shard (contract/insights.md)"
+
+# Not a member of the backend's build: the backend never links DuckDB.
+[workspace]
+
+[[bin]]
+name = "oxa-analytics"
+path = "src/main.rs"
+
+[dependencies]
+# Linked against DuckDB's released static library (scripts/duckdb-lib.sh), never built from source.
+duckdb = { version = "=1.20001.0", default-features = false }
+
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+time = { version = "0.3", default-features = false, features = ["std", "parsing", "formatting", "macros"] }
+uuid = { version = "1", default-features = false, features = ["std", "v7", "serde"] }
+# User-Agent → device, browser, OS (the string is never stored).
+woothee = "0.13"
+# Country, region and city from a MaxMind-format file (DB-IP Lite), memory-mapped.
+maxminddb = { version = "0.26", default-features = false, features = ["mmap"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
