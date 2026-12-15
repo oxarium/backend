@@ -100,13 +100,6 @@ pub async fn review(
         )
         .await;
     }
-    let row: repo::admin_console::PaymentRow = sqlx::query_as(
-        "SELECT pp.payment_id AS id, pp.workspace_id, COALESCE(w.name, '') AS workspace_name, pp.purpose AS kind, \
-                pp.amount_idr, pp.status AS state, pp.created_at, pp.settled_at, pp.expires_at \
-           FROM platform_payments pp LEFT JOIN workspaces w ON w.id = pp.workspace_id WHERE pp.payment_id = $1",
-    )
-    .bind(payment_id)
-    .fetch_one(&state.db)
-    .await?;
+    let row = repo::admin_console::get_payment(&state.db, payment_id).await?.ok_or_else(AppError::not_found)?;
     Ok(AdminPayment::from(row))
 }
