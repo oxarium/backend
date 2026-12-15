@@ -8,9 +8,9 @@
 //! `name:cpu_millis:memory_mib[:monthly_price_idr]`, the first entry being the
 //! Free size; `COMPUTE_SIZE_INCLUDED` names Pro's included size and
 //! `COMPUTE_PRO_INCLUDED` whether Pro includes it for every service and
-//! database (`per_resource`, the default) or for one per workspace
-//! (`per_workspace`; the others pay the included size's price as an add-on).
-//! The owner decides which; the default add-on prices are placeholders.
+//! database (`per_resource`) or for one per workspace (`per_workspace`, the
+//! default by the owner's decision of 2026-12-15: the others pay the included
+//! size's price as an add-on). The default add-on prices are placeholders.
 
 use std::sync::OnceLock;
 
@@ -178,14 +178,14 @@ pub fn catalog() -> &'static Catalog {
         let list = std::env::var("COMPUTE_SIZES").ok().filter(|v| !v.trim().is_empty());
         let included = std::env::var("COMPUTE_SIZE_INCLUDED").ok().filter(|v| !v.trim().is_empty());
         let per_workspace = match std::env::var("COMPUTE_PRO_INCLUDED").ok().as_deref().map(str::trim) {
-            None | Some("" | "per_resource") => false,
-            Some("per_workspace") => true,
+            None | Some("" | "per_workspace") => true,
+            Some("per_resource") => false,
             Some(other) => {
                 tracing::error!(
                     value = other,
-                    "COMPUTE_PRO_INCLUDED is per_resource or per_workspace; using per_resource"
+                    "COMPUTE_PRO_INCLUDED is per_resource or per_workspace; using per_workspace"
                 );
-                false
+                true
             }
         };
         match Catalog::parse(list.as_deref().unwrap_or(DEFAULT), included.as_deref().unwrap_or("micro"), per_workspace)
