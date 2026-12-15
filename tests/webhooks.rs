@@ -35,6 +35,7 @@ async fn spawn(web: &FakeWeb) -> TestApp {
             ("AUTH_DOMAIN", AUTH_DOMAIN),
             ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none"),
             ("MAIL_FROM", "Oxarium <login@example.test>"),
+            ("MAIL_CAPTURE", "on"),
         ] {
             env.insert(k.to_owned(), v.to_owned());
         }
@@ -382,6 +383,17 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
         .await
         .unwrap();
     assert_eq!(disabled, 1);
+    // The workspace's admins are told by email, once.
+    let told: Vec<_> = app
+        .state
+        .mailer
+        .captured()
+        .into_iter()
+        .filter(|m| m.subject.starts_with("Webhook endpoint disabled"))
+        .collect();
+    assert_eq!(told.len(), 1, "{:?}", told.iter().map(|m| (&m.to, &m.subject)).collect::<Vec<_>>());
+    assert_eq!(told[0].to, common::OWNER_EMAIL);
+    assert!(told[0].text.contains("failed every delivery for 3 days"), "{}", told[0].text);
     let queued: i64 =
         sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries WHERE endpoint_id = $1 AND status = 'retrying'")
             .bind(all)
