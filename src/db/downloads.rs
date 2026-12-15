@@ -16,8 +16,10 @@ use crate::error::{AppError, AppResult};
 use crate::repo;
 use crate::state::AppState;
 
-/// How long a ready dump is kept.
+/// How long a ready dump is kept (an export's: [`EXPORT_KEEP`]).
 pub const KEEP: Duration = Duration::hours(24);
+/// How long an export's dump is kept: as long as its links last (leaving.md "Data export").
+pub const EXPORT_KEEP: Duration = Duration::days(7);
 /// How long a download link is valid.
 pub const LINK: Duration = Duration::hours(1);
 /// A copy that has not reported by then failed (the upload URL's validity too).
@@ -127,9 +129,33 @@ pub async fn insert(
 }
 
 /// Downloads asked for in the last day, and whether one is preparing.
+/// A dump for a workspace export: kept [`EXPORT_KEEP`], not one of the database's daily
+/// downloads. `None` when one of the database is already being prepared.
+pub async fn insert_for_export(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    database_id: Uuid,
+    backup: &str,
+    export_id: Uuid,
+) -> Result<Option<DownloadRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "INSERT INTO backup_downloads (id, database_id, backup, object_key, requested_by, keep, export_id) \
+         VALUES ($1, $2, $3, $4, 'export', $5, $6) ON CONFLICT DO NOTHING RETURNING ",
+        columns!()
+    ))
+    .bind(id)
+    .bind(database_id)
+    .bind(backup)
+    .bind(object_key(database_id, id))
+    .bind(EXPORT_KEEP)
+    .bind(export_id)
+    .fetch_optional(db)
+    .await
+}
+
 pub async fn recent(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<(i64, bool), sqlx::Error> {
     sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE requested_at > now() - interval '1 day'), \
+        "SELECT count(*) FILTER (WHERE requested_at > now() - interval '1 day' AND export_id IS NULL), \
                 coalesce(bool_or(status = 'preparing'), false) \
            FROM backup_downloads WHERE database_id = $1",
     )
@@ -237,11 +263,10 @@ async fn step(
             Ok(size) => {
                 sqlx::query(
                     "UPDATE backup_downloads SET status = 'ready', size_bytes = $2, ready_at = now(), \
-                            expires_at = now() + $3 WHERE id = $1 AND status = 'preparing'",
+                            expires_at = now() + keep WHERE id = $1 AND status = 'preparing'",
                 )
                 .bind(d.id)
                 .bind(size)
-                .bind(KEEP)
                 .execute(&mut *conn)
                 .await?;
             }

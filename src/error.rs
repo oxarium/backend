@@ -54,6 +54,8 @@ pub enum ErrorCode {
     ApprovalInvalid,
     /// A workspace waiting for (or overdue on) its prepaid plan (platform-billing.md).
     PaymentRequired,
+    /// A workspace scheduled for deletion (leaving.md): nothing new starts.
+    WorkspacePendingDeletion,
     // Compute (compute.md).
     ComputeNotReady,
     BuildsUnavailable,
@@ -151,6 +153,7 @@ impl ErrorCode {
             Self::RestoreArchMismatch => "restore_arch_mismatch",
             Self::ApprovalInvalid => "approval_invalid",
             Self::PaymentRequired => "payment_required",
+            Self::WorkspacePendingDeletion => "workspace_pending_deletion",
             Self::ComputeNotReady => "compute_not_ready",
             Self::BuildsUnavailable => "builds_unavailable",
             Self::DeploymentInProgress => "deployment_in_progress",
