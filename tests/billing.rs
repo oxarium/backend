@@ -1359,7 +1359,7 @@ async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
     assert_eq!(names, ["free", "pro"], "team is hidden, enterprise is the operators'");
     assert_eq!(
         (&plans.body["data"][1]["price_idr"], &plans.body["data"][1]["price_per"]),
-        (&json!(320_000), &json!("workspace"))
+        (&json!(60_000), &json!("workspace"))
     );
 
     // The plan is required; enterprise is refused, team is not offered.
@@ -1386,7 +1386,7 @@ async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
     let checkout = &paid.body["checkout"];
     assert_eq!(
         (&checkout["purpose"], &checkout["amount_idr"], &checkout["plan"]),
-        (&json!("creation"), &json!(320_000), &json!("pro"))
+        (&json!("creation"), &json!(60_000), &json!("pro"))
     );
     let url = checkout["checkout_url"].as_str().unwrap();
     assert!(url.starts_with(&format!("https://{HOST}/pay/")), "{url}");
@@ -1477,7 +1477,7 @@ async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
         shop.exec(&mark_paid(*id)).await;
     }
     let plan = app.get(&format!("/v1/workspaces/{ws2}/plan"), &owner.auth).await;
-    assert_eq!((&plan.body["status"], &plan.body["credit_idr"]), (&json!("active"), &json!(320_000)), "{}", plan.text);
+    assert_eq!((&plan.body["status"], &plan.body["credit_idr"]), (&json!("active"), &json!(60_000)), "{}", plan.text);
     let statuses: Vec<String> =
         sqlx::query_scalar("SELECT status FROM platform_payments WHERE workspace_id = $1 ORDER BY status")
             .bind(ws2)
@@ -1545,7 +1545,7 @@ async fn a_renewal_is_reminded_then_graced_then_suspended() {
     let plan = app.get(&plan_path, &owner.auth).await;
     assert_eq!(
         (&plan.body["due"]["purpose"], &plan.body["due"]["amount_idr"]),
-        (&json!("renewal"), &json!(320_000)),
+        (&json!("renewal"), &json!(60_000)),
         "{}",
         plan.text
     );
@@ -1645,7 +1645,7 @@ async fn a_plan_change_is_paid_first_or_waits_for_the_period_end() {
     let up = app.post(&path, &owner.auth, json!({ "plan": "pro" })).await;
     assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text);
     assert_eq!((&up.body["plan"]["plan"], &up.body["status"]), (&json!("free"), &json!("active")));
-    assert_eq!((&up.body["due"]["purpose"], &up.body["due"]["amount_idr"]), (&json!("upgrade"), &json!(320_000)));
+    assert_eq!((&up.body["due"]["purpose"], &up.body["due"]["amount_idr"]), (&json!("upgrade"), &json!(60_000)));
     assert!(up.body["due"]["checkout"]["checkout_url"].is_string(), "{}", up.text);
     app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "Web" }))
         .await
@@ -1717,7 +1717,7 @@ async fn a_compute_add_on_is_paid_first_then_renewed_with_the_plan() {
     .execute(&app.owner_db)
     .await
     .unwrap();
-    let large = 600_000; // the default catalog's placeholder price for large
+    let large = 200_000; // the default catalog's IDR price for large (platform-billing.md "Currencies")
 
     // Due: the add-on for the whole period left (the period started just now).
     let plan = app.get(&path, &owner.auth).await;
@@ -1759,13 +1759,120 @@ async fn a_compute_add_on_is_paid_first_then_renewed_with_the_plan() {
     .unwrap();
     assert_eq!(prepaid::advance_periods(&app.state, end - Duration::days(6)).await.unwrap(), 1);
     let due: i64 = sqlx::query_scalar(
-        "SELECT (metadata->>'amount_idr')::bigint FROM audit_events WHERE action = 'workspace.payment_due' AND workspace_id = $1",
+        "SELECT (metadata->>'amount')::bigint FROM audit_events WHERE action = 'workspace.payment_due' AND workspace_id = $1",
     )
     .bind(ws)
     .fetch_one(&app.owner_db)
     .await
     .unwrap();
-    assert_eq!(due, 320_000 + large);
+    assert_eq!(due, 60_000 + large);
+    shop.close().await;
+}
+
+/// A workspace pays in IDR or USD, chosen at creation and fixed once paid; operators can
+/// still change it (platform-billing.md "Currencies").
+#[tokio::test]
+async fn a_workspace_pays_in_its_own_currency() {
+    use common::build;
+    let shop = Shop::open_with(&[
+        ("PLATFORM_BILLING", "on"),
+        ("PLATFORM_BILLING_PROJECT", "biome/acme-shop"),
+        ("PLATFORM_BILLING_PROJECT_USD", "biome/usd-billing"),
+    ])
+    .await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+    // The price book: Pro in both currencies (minor units).
+    let plans = app.get("/v1/plans", &owner.auth).await;
+    let pro = plans.body["data"].as_array().unwrap().iter().find(|p| p["plan"] == "pro").unwrap().clone();
+    assert_eq!((&pro["prices"], &pro["price_idr"]), (&json!({ "IDR": 60_000, "USD": 2_000 }), &json!(60_000)), "{pro}");
+    let create = async |body: Value, language: &str| -> Resp {
+        let mut req = build(Method::POST, "/v1/workspaces", &owner.auth, Some(body));
+        req.headers_mut().insert(http::header::ACCEPT_LANGUAGE, language.parse().unwrap());
+        app.send(req).await
+    };
+
+    // The default follows Accept-Language; an explicit one wins; an unknown one is refused.
+    let id = create(json!({ "name": "Toko", "plan": "free" }), "id-ID,id;q=0.9,en;q=0.8").await;
+    assert_eq!((id.status, &id.body["currency"]), (StatusCode::CREATED, &json!("IDR")), "{}", id.text);
+    // Two Free workspaces per account (biome is one): make room for the next.
+    let gone = format!("/v1/workspaces/{}", id.body["id"].as_str().unwrap());
+    let r = app.call(Method::DELETE, &gone, &owner.auth, Some(json!({ "confirm_name": "Toko" }))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    let en = create(json!({ "name": "Shop", "plan": "free" }), "en-US,en;q=0.9").await;
+    assert_eq!(en.body["currency"], "USD", "{}", en.text);
+    create(json!({ "name": "Euro", "plan": "free", "currency": "EUR" }), "en")
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    // Before any payment the owner may switch it.
+    let ws_en = en.body["id"].as_str().unwrap().to_owned();
+    let r = app.patch(&format!("/v1/workspaces/{ws_en}"), &owner.auth, json!({ "currency": "IDR" })).await;
+    assert_eq!(
+        (r.status, &r.body["currency"], &r.body["name"]),
+        (StatusCode::OK, &json!("IDR"), &json!("Shop")),
+        "{}",
+        r.text
+    );
+
+    // The USD billing project is named but does not exist yet: the workspace waits for its
+    // payment without a checkout (the owner pays later from the workspaces list).
+    let r = create(json!({ "name": "Early", "plan": "pro", "currency": "USD" }), "en").await;
+    assert_eq!(
+        (r.status, &r.body["status"], &r.body["checkout"]),
+        (StatusCode::CREATED, &json!("pending_payment"), &Value::Null),
+        "{}",
+        r.text
+    );
+    // The USD billing project: manual transfers, reviewed by an operator.
+    let biome = owner.workspace_id;
+    let (usd_project, _) = app.create_project(&owner.auth, biome, "USD billing").await;
+    let base = format!("/v1/projects/{usd_project}/billing");
+    let r = app
+        .patch(&format!("{base}/settings"), &owner.auth, json!({ "currency": "USD", "allow_test_in_production": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let bank = json!({ "methods": ["manual_transfer"], "bank": { "name": "Wise", "account_number": "12345678", "account_holder": "Oxarium" } });
+    assert_eq!(app.put(&format!("{base}/connections/manual/test"), &owner.auth, bank).await.status, StatusCode::OK);
+
+    // A USD Pro workspace: US$20.00 first, no amount_idr.
+    let r = create(json!({ "name": "Dollar", "plan": "pro", "currency": "USD" }), "en").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let checkout = &r.body["checkout"];
+    assert_eq!(
+        (&checkout["amount"], &checkout["currency"], &checkout["amount_idr"]),
+        (&json!(2_000), &json!("USD"), &Value::Null),
+        "{checkout}"
+    );
+    let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    pay_platform(&shop, ws).await;
+    let plan = app.get(&format!("/v1/workspaces/{ws}/plan"), &owner.auth).await;
+    assert_eq!((&plan.body["status"], &plan.body["currency"]), (&json!("active"), &json!("USD")), "{}", plan.text);
+    assert_eq!((&plan.body["plan"]["price"], &plan.body["plan"]["currency"]), (&json!(2_000), &json!("USD")));
+    assert_eq!((&plan.body["credit"], &plan.body["credit_idr"]), (&json!(0), &Value::Null));
+    let paid_in: String = sqlx::query_scalar("SELECT currency FROM platform_payments WHERE workspace_id = $1")
+        .bind(ws)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(paid_in, "USD");
+
+    // Paid: fixed for the owner; operators may change it (audited), from the next payment.
+    let r = app.patch(&format!("/v1/workspaces/{ws}"), &owner.auth, json!({ "currency": "IDR" })).await;
+    r.assert(StatusCode::CONFLICT, "conflict");
+    let r = app.post(&format!("/v1/admin/workspaces/{ws}/currency"), &owner.auth, json!({ "currency": "IDR" })).await;
+    assert_eq!(
+        (r.status, &r.body["currency"], &r.body["plan"]["price"]),
+        (StatusCode::OK, &json!("IDR"), &json!(60_000)),
+        "{}",
+        r.text
+    );
+    let changed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'workspace.currency_changed'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(changed, 2, "the owner's switch and the operator's");
     shop.close().await;
 }
 

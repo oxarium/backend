@@ -84,7 +84,7 @@ async fn plans_change_up_at_once_and_down_next_month() {
     let pro = app.post(&format!("/v1/admin/workspaces/{ws}/plan"), &owner.auth, json!({ "plan": "pro" })).await;
     assert_eq!(pro.status, StatusCode::OK, "{}", pro.text);
     assert_eq!(pro.body["plan"]["plan"], "pro");
-    assert_eq!(pro.body["plan"]["price_idr"], 320_000, "the per-workspace placeholder");
+    assert_eq!(pro.body["plan"]["price_idr"], 60_000, "the per-workspace placeholder");
     assert_eq!(pro.body["limits"]["database"]["backup"], "pitr");
 
     let down = app.post(&path, &owner.auth, json!({ "plan": "free" })).await;
