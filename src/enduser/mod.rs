@@ -392,6 +392,31 @@ pub async fn maintenance(state: &AppState) {
     }
 }
 
+/// Counts a tripped limit of the workspace and, on the 50th of the hour,
+/// writes `auth.limit_tripped` (auth.md "Limits"), off the request.
+pub fn limit_tripped(state: &AppState, workspace_id: Uuid, limit: &'static str) {
+    let hour = time::OffsetDateTime::now_utc().unix_timestamp() / 3600;
+    if !state.enduser.limits.tripped(workspace_id, limit, hour) {
+        return;
+    }
+    tracing::warn!(%workspace_id, limit, "auth limit tripped 50 times this hour");
+    let state = state.clone();
+    tokio::spawn(async move {
+        let at = time::OffsetDateTime::from_unix_timestamp(hour * 3600)
+            .ok()
+            .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok());
+        let ctx = crate::service::AuditCtx::system();
+        let event = ctx.event(Some(workspace_id), "auth.limit_tripped").meta(serde_json::json!({
+            "limit": limit,
+            "count": limits::TRIP_THRESHOLD,
+            "hour": at,
+        }));
+        if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
+            tracing::warn!(%workspace_id, error = %err, "auth.limit_tripped not recorded");
+        }
+    });
+}
+
 /// auth.md "Restore": deletes the SSO sessions and refresh tokens a PITR
 /// restore brought back, then lets sign-in serve again. Returns how many
 /// Workspace DBs were done; one that cannot be reached yet waits for the

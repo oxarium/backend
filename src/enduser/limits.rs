@@ -68,7 +68,15 @@ pub struct Limits {
     /// Emails per workspace on the instance's sender: 100 a minute, 2 000 a day.
     pub mail_minute: Limiter<Uuid>,
     pub mail_day: Limiter<Uuid>,
+    /// Trips per (workspace, limit) in the current clock hour.
+    trips: std::sync::Mutex<Trips>,
 }
+
+/// (workspace, limit) → (clock hour, trips in it).
+type Trips = std::collections::HashMap<(Uuid, &'static str), (i64, u32)>;
+
+/// The trip of one limit within a clock hour that writes `auth.limit_tripped`.
+pub const TRIP_THRESHOLD: u32 = 50;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -81,11 +89,27 @@ impl Default for Limits {
             workspace: Limiter::new(200, Duration::from_millis(5)),
             mail_minute: Limiter::new(100, Duration::from_millis(600)),
             mail_day: Limiter::new(2_000, Duration::from_millis(43_200)),
+            trips: std::sync::Mutex::default(),
         }
     }
 }
 
 impl Limits {
+    /// Counts a trip of `limit` for the workspace: `true` on exactly the
+    /// [`TRIP_THRESHOLD`]th of the clock hour (auth.md "Limits").
+    pub fn tripped(&self, workspace_id: Uuid, limit: &'static str, hour: i64) -> bool {
+        let mut trips = self.trips.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if trips.len() >= 100_000 {
+            trips.retain(|_, (h, _)| *h == hour);
+        }
+        let entry = trips.entry((workspace_id, limit)).or_insert((hour, 0));
+        if entry.0 != hour {
+            *entry = (hour, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1 == TRIP_THRESHOLD
+    }
+
     /// Whether the address is cooling off after too many `/token` failures.
     pub fn token_blocked(&self, ip: IpAddr) -> bool {
         self.token_blocked.get(&ip).is_some()
@@ -100,6 +124,8 @@ impl Limits {
     }
 
     pub fn prune(&self) {
+        let hour = time::OffsetDateTime::now_utc().unix_timestamp() / 3600;
+        self.trips.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, (h, _)| *h == hour);
         self.pages.prune();
         self.token_client.prune();
         self.token_failures.prune();
@@ -137,5 +163,17 @@ mod tests {
         assert!(!limits.token_blocked(ip));
         limits.token_failed(ip);
         assert!(limits.token_blocked(ip));
+    }
+
+    #[test]
+    fn the_fiftieth_trip_of_an_hour_is_raised_once() {
+        let limits = Limits::default();
+        let ws = Uuid::from_u128(7);
+        let raised: Vec<bool> = (0..120).map(|_| limits.tripped(ws, "pages", 10)).collect();
+        assert_eq!(raised.iter().filter(|r| **r).count(), 1);
+        assert!(raised[TRIP_THRESHOLD as usize - 1]);
+        assert!(!limits.tripped(ws, "signups", 10), "per limit");
+        let next: Vec<bool> = (0..TRIP_THRESHOLD).map(|_| limits.tripped(ws, "pages", 11)).collect();
+        assert_eq!(next.last(), Some(&true), "a new hour counts again");
     }
 }
