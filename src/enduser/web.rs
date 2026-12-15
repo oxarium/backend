@@ -43,7 +43,10 @@ impl FromRequestParts<AppState> for Ctx {
         let tenant =
             parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(|| AppError::not_found().into_response())?;
         // Every auth request of a workspace (auth.md: protects its database).
-        state.enduser.limits.workspace.check(&tenant.workspace_id).map_err(IntoResponse::into_response)?;
+        if let Err(err) = state.enduser.limits.workspace.check(&tenant.workspace_id) {
+            crate::enduser::limit_tripped(state, tenant.workspace_id, "workspace");
+            return Err(err.into_response());
+        }
         let key = flow::runtime_key(state).await.map_err(IntoResponse::into_response)?;
         let raw_ip = crate::http::extract::client_ip(parts, state);
         Ok(Self {
@@ -85,6 +88,7 @@ impl Ctx {
     /// Page loads and form posts of the address: 60 a minute.
     pub fn page_limit(&self, state: &AppState) -> Result<(), Response> {
         state.enduser.limits.pages.check(&(self.tenant.workspace_id, self.ip)).map_err(|_| {
+            crate::enduser::limit_tripped(state, self.tenant.workspace_id, "pages");
             let lang = self.lang(None);
             message_page(self, None, lang, StatusCode::TOO_MANY_REQUESTS, T::TooMany)
         })

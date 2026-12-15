@@ -207,7 +207,10 @@ async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
         "invalid_api_key",
         "Invalid API key",
     ))?;
-    state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, key.to_owned()))?;
+    if let Err(err) = state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, key.to_owned())) {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_client");
+        return Err(err.into());
+    }
     Ok(client)
 }
 
@@ -381,6 +384,7 @@ struct TokenBody {
 /// `POST /auth/v1/token?grant_type=password|refresh_token|pkce`.
 async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
     if state.enduser.limits.token_blocked(ctx.ip) {
+        crate::enduser::limit_tripped(&state, ctx.tenant.workspace_id, "token_failures");
         return Error::rate_limited().into_response();
     }
     let grant = query(raw.as_deref()).remove("grant_type").unwrap_or_default();

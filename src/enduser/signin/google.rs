@@ -382,6 +382,7 @@ async fn send_code(
     if sender.instance
         && (state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err())
     {
+        crate::enduser::limit_tripped(state, ws, "mail");
         return Ok(());
     }
     let code = six_digits()?;

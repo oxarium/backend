@@ -254,7 +254,10 @@ async fn authenticate(
         return Err(fail());
     }
     let client = web::client_of(state, ctx, &client_id).await?.ok_or_else(fail)?;
-    state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, client_id.clone())).map_err(OAuthError::from)?;
+    if let Err(err) = state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, client_id.clone())) {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_client");
+        return Err(OAuthError::from(err));
+    }
     let Some(secret) = secret else { return Ok(Caller { client, confidential: false }) };
     if !looks_like_secret_key(&secret) {
         return Err(fail());
@@ -293,6 +296,7 @@ fn success(answer: Value) -> Response {
 pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let started = Instant::now();
     if state.enduser.limits.token_blocked(ctx.ip) {
+        crate::enduser::limit_tripped(&state, ctx.tenant.workspace_id, "token_failures");
         return OAuthError::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many failed requests").into_response();
     }
     match token_inner(&state, &ctx, &body).await {

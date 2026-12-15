@@ -404,9 +404,11 @@ pub(crate) async fn check_password(
     let address_key = failure_key("password_address", &address_bytes(ctx.ip));
     let check = store::password_check(conn, email, &user_key, &address_key).await?;
     if check.address_failures >= ADDRESS_FAILURES {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_address");
         return Ok(PasswordOutcome::TooMany);
     }
     if check.user_failures >= USER_FAILURES {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_user");
         // auth.md: further attempts for that user fail without hashing.
         return Ok(PasswordOutcome::Wrong);
     }
@@ -523,6 +525,7 @@ pub async fn email_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) ->
         return render_signin(&ctx, &c, &pre, view, raw_email, Some((T::InvalidEmail, StatusCode::BAD_REQUEST)), &[]);
     };
     if purpose == Purpose::SignUp && state.enduser.limits.signups.check(&ctx.ip).is_err() {
+        crate::enduser::limit_tripped(&state, ctx.tenant.workspace_id, "signups");
         return render_signin(&ctx, &c, &pre, view, raw_email, Some((T::TooMany, StatusCode::TOO_MANY_REQUESTS)), &[]);
     }
     let code_id = Uuid::now_v7();
@@ -604,6 +607,7 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
     if sender.instance {
         let ws = ctx.tenant.workspace_id;
         if state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err() {
+            crate::enduser::limit_tripped(state, ws, "mail");
             return Ok(false);
         }
     }
