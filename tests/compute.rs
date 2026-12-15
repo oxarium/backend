@@ -4471,3 +4471,38 @@ async fn one_sweep_takes_a_certificate_through_its_steps() {
     assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(2));
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
 }
+
+/// The status page's app routing reading: a router rolling to a new generation (its previous one
+/// serves meanwhile) is no outage for 3 minutes; a failed one, or a stuck rollout, is.
+#[tokio::test]
+async fn a_router_rollout_is_not_an_outage_on_the_status_page() {
+    let c = Cluster::start().await;
+    let db = &c.app.owner_db;
+    let reading = || async {
+        let mut conn = db.acquire().await.unwrap();
+        oxarium_backend::status::check(&mut conn, "app_routing").await.unwrap()
+    };
+    assert_eq!(reading().await, "operational");
+    let roll = |state: &'static str, ago_s: i64| async move {
+        sqlx::query(
+            "UPDATE instances i SET state = $1, generation = i.generation + 1, \
+                    generation_since = now() - make_interval(secs => $2) \
+               FROM system_workloads w WHERE w.id = i.workload_id AND w.name = 'http-router'",
+        )
+        .bind(state)
+        .bind(ago_s as f64)
+        .execute(db)
+        .await
+        .unwrap();
+    };
+    // Placed long ago (the rollout comes after the placement).
+    sqlx::query("UPDATE instances SET created_at = now() - interval '1 hour'").execute(db).await.unwrap();
+    for state in ["pending", "pulling", "starting"] {
+        roll(state, 5).await;
+        assert_eq!(reading().await, "operational", "{state}: the previous generation serves");
+    }
+    roll("pulling", 200).await;
+    assert_eq!(reading().await, "outage", "a rollout stuck for over 3 minutes");
+    roll("failed", 5).await;
+    assert_eq!(reading().await, "outage", "a failed instance is down at once");
+}

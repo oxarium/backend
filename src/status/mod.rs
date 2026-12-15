@@ -36,6 +36,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(30);
 const PUBLISH_EVERY: Duration = Duration::from_secs(60);
 const HISTORY_DAYS: i64 = 90;
 const LOCK: i64 = 0x0A1E_0B03;
+/// How long a router rolling to a new generation still counts as serving.
+const ROLLOUT_GRACE: Duration = Duration::from_secs(180);
 
 /// `STATUS_S3_BUCKET`, `STATUS_S3_PREFIX`.
 #[derive(Clone, Debug, Default)]
@@ -106,15 +108,21 @@ fn by_age(age_s: Option<i64>, degraded_s: i64, outage_s: i64) -> &'static str {
     }
 }
 
-/// Running, healthy instances of a router workload on healthy nodes.
+/// Running, healthy instances of a router workload on healthy nodes. An instance rolling to a
+/// new generation (assigned after it was placed, under `ROLLOUT_GRACE` ago) counts too: its
+/// previous generation serves until the new one is ready, so an upgrade is no outage.
 async fn routers(conn: &mut PgConnection, workload: &str) -> Result<&'static str, sqlx::Error> {
     let (good, total): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE i.state = 'running' AND i.healthy IS NOT FALSE AND n.health = 'healthy'), \
+        "SELECT count(*) FILTER (WHERE n.health = 'healthy' AND ( \
+                    (i.state = 'running' AND i.healthy IS NOT FALSE) \
+                 OR (i.state IN ('pending', 'pulling', 'starting') AND i.created_at < i.generation_since \
+                     AND i.generation_since > now() - make_interval(secs => $2)))), \
                 count(*) \
            FROM instances i JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
           WHERE w.name = $1 AND i.desired_state = 'running'",
     )
     .bind(workload)
+    .bind(ROLLOUT_GRACE.as_secs_f64())
     .fetch_one(conn)
     .await?;
     Ok(by_share(good, total))
