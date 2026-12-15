@@ -17,6 +17,13 @@ pub struct NameRequest {
     pub name: Option<String>,
 }
 
+/// `POST /v1/workspaces`: a name and, with platform billing on, the plan to start on.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateRequest {
+    pub name: Option<String>,
+    pub plan: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct ConfirmNameRequest {
     pub confirm_name: Option<String>,
@@ -46,25 +53,60 @@ pub async fn create(
     state: &AppState,
     account: &AccountPrincipal,
     caller: &Caller,
-    req: NameRequest,
+    req: CreateRequest,
 ) -> AppResult<Workspace> {
     let name = validate_name(req.name.as_deref())?;
+    // Platform billing on: the plan is chosen now; a paid one is paid before the workspace
+    // can hold anything (platform-billing.md "Prepaid plans").
+    let paid_plan = if state.config.platform.enabled {
+        let plan = req.plan.as_deref().ok_or_else(|| AppError::field("plan", "required"))?;
+        if plan == "enterprise" {
+            return Err(AppError::new(
+                http::StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                "An enterprise plan is set by the platform's operators.",
+            ));
+        }
+        if !crate::platform::service::SELF_SERVE.contains(&plan) {
+            return Err(AppError::field("plan", "invalid"));
+        }
+        if state.config.platform.billing_project.is_none() && plan != "free" {
+            return Err(AppError::billing_not_ready().with_detail("Paid plans are not available yet."));
+        }
+        (plan != "free").then(|| plan.to_owned())
+    } else {
+        None
+    };
     let mut tx = state.db.begin().await?;
-    let row = repo::workspaces::insert(&mut tx, &name, &slugify(&name)).await?;
+    let mut row = repo::workspaces::insert(&mut tx, &name, &slugify(&name)).await?;
     repo::members::insert(&mut *tx, row.id, account.account_id, Role::Owner).await?;
+    if let Some(plan) = &paid_plan {
+        crate::platform::prepaid::mark_pending(&mut tx, row.id, plan, time::OffsetDateTime::now_utc()).await?;
+        row.status = "pending_payment".into();
+    }
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(row.id), "workspace.created")
             .resource(Resource::new("workspace", row.id, &row.name))
-            .meta(json!({ "slug": row.slug })),
+            .meta(json!({ "slug": row.slug, "plan": req.plan.filter(|_| state.config.platform.enabled) })),
     )
     .await?;
     tx.commit().await?;
     // Owners must have TOTP (WS-04): the cached `mfa_required` may change.
     state.forget_account_sessions(account.account_id);
-    Ok(row.with_role(Role::Owner))
+    let workspace_id = row.id;
+    let mut workspace = row.with_role(Role::Owner);
+    if paid_plan.is_some() {
+        // The workspace exists either way; when the checkout cannot be made now, the owner
+        // pays from the workspaces list (`POST …/plan/checkout`).
+        match crate::platform::prepaid::checkout_due(state, workspace_id, &account.email).await {
+            Ok(checkout) => workspace.checkout = Some(checkout),
+            Err(err) => tracing::error!(error = %err, %workspace_id, "first checkout of a paid workspace failed"),
+        }
+    }
+    Ok(workspace)
 }
 
 pub async fn get(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Workspace> {

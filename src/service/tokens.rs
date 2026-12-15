@@ -64,6 +64,7 @@ pub async fn create(
 ) -> AppResult<ApiTokenCreated> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::TokensManage)?;
+    crate::platform::prepaid::require_active(&state.db, workspace_id).await?;
 
     let mut v = Validator::new();
     let name = v.name("name", req.name.as_deref(), NAME_MAX);

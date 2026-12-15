@@ -27,7 +27,7 @@ pub async fn list(State(state): State<AppState>, Auth(caller): Auth) -> AppResul
 pub async fn create(
     State(state): State<AppState>,
     human: Human,
-    ApiJson(req): ApiJson<NameRequest>,
+    ApiJson(req): ApiJson<workspaces::CreateRequest>,
 ) -> AppResult<impl IntoResponse> {
     Ok((StatusCode::CREATED, Json(workspaces::create(&state, &human.account, &human.caller, req).await?)))
 }

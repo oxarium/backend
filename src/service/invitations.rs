@@ -43,6 +43,7 @@ pub async fn create(
 ) -> AppResult<InvitationCreated> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::MembersManage)?;
+    crate::platform::prepaid::require_active(&state.db, workspace_id).await?;
     let mut v = Validator::new();
     let email = v.email("email", req.email.as_deref());
     let role = parse_role(&mut v, req.role.as_deref());

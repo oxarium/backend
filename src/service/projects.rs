@@ -51,6 +51,7 @@ pub async fn list(
 pub async fn create(state: &AppState, caller: &Caller, workspace_id: Uuid, req: NameRequest) -> AppResult<Project> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::ProjectCreate)?;
+    crate::platform::prepaid::require_active(&state.db, workspace_id).await?;
     let (name, slug) = name_and_slug(req.name.as_deref())?;
     let mut tx = state.db.begin().await?;
     let project_ref = crate::crypto::new_project_ref()?;

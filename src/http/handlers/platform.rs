@@ -30,6 +30,20 @@ pub async fn change_plan(
     Ok(Json(service::change_plan(&state, &human.caller, path_id(&workspace_id)?, req).await?))
 }
 
+/// `GET /v1/plans`: the plans a new workspace may start on.
+pub async fn plans(State(state): State<AppState>, Auth(_caller): Auth) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::plan_choices(&state).await?))
+}
+
+/// `POST /v1/workspaces/{id}/plan/checkout`: the checkout of what is due now.
+pub async fn plan_checkout(
+    State(state): State<AppState>,
+    human: Human,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::plan_checkout(&state, &human.caller, path_id(&workspace_id)?).await?))
+}
+
 pub async fn usage(
     State(state): State<AppState>,
     Auth(caller): Auth,
