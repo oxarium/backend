@@ -27,6 +27,10 @@ struct Shop {
 
 impl Shop {
     async fn open() -> Self {
+        Self::open_with(&[]).await
+    }
+
+    async fn open_with(extra: &[(&str, &str)]) -> Self {
         let providers = Providers::start().await;
         let env = providers.env();
         let stack = Stack::start_with(|vars| {
@@ -34,6 +38,9 @@ impl Shop {
                 vars.insert(k.to_owned(), v);
             }
             vars.insert("MAIL_CAPTURE".to_owned(), "on".to_owned());
+            for (k, v) in extra {
+                vars.insert((*k).to_owned(), (*v).to_owned());
+            }
         })
         .await;
         let (project, environment) =
@@ -1329,5 +1336,183 @@ async fn measure_checkout_and_debit_latency() {
     .await;
     assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, 500);
     assert_eq!(shop.count("SELECT sum(balance)::bigint FROM ledger.accounts").await, 50 * 1_000_000 - 2000);
+    shop.close().await;
+}
+
+/// Prepaid plans (platform-billing.md "Prepaid plans"): the shop's own project collects the
+/// platform's payments (dogfood). A paid workspace waits for its first payment, a double
+/// click makes one payment, a second paid payment becomes credit, and an unpaid one is
+/// deleted after 72 h.
+#[tokio::test]
+async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
+    use oxarium_backend::platform::prepaid;
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+
+    // The picker: free and pro, pro per workspace.
+    let plans = app.get("/v1/plans", &owner.auth).await;
+    assert_eq!(plans.status, StatusCode::OK, "{}", plans.text);
+    assert_eq!(plans.body["enabled"], true);
+    let names: Vec<&str> = plans.body["data"].as_array().unwrap().iter().map(|p| p["plan"].as_str().unwrap()).collect();
+    assert_eq!(names, ["free", "pro"], "team is hidden, enterprise is the operators'");
+    assert_eq!(
+        (&plans.body["data"][1]["price_idr"], &plans.body["data"][1]["price_per"]),
+        (&json!(320_000), &json!("workspace"))
+    );
+
+    // The plan is required; enterprise is refused, team is not offered.
+    let create = |body: Value| async move { app.post("/v1/workspaces", &owner.auth, body).await };
+    create(json!({ "name": "No plan" })).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    create(json!({ "name": "Big", "plan": "enterprise" })).await.assert(StatusCode::FORBIDDEN, "forbidden");
+    create(json!({ "name": "Team", "plan": "team" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let free = create(json!({ "name": "Free one", "plan": "free" })).await;
+    assert_eq!((free.status, &free.body["status"]), (StatusCode::CREATED, &json!("active")), "{}", free.text);
+    assert!(free.body.get("checkout").is_none(), "{}", free.text);
+
+    // A paid plan: pending, with the first period's checkout on the shop's own host.
+    let paid = create(json!({ "name": "Paid one", "plan": "pro" })).await;
+    assert_eq!(paid.status, StatusCode::CREATED, "{}", paid.text);
+    if !paid.body["checkout"].is_object() {
+        let why = app
+            .post_empty(&format!("/v1/workspaces/{}/plan/checkout", paid.body["id"].as_str().unwrap()), &owner.auth)
+            .await;
+        panic!("no first checkout: {} / {}", paid.text, why.text);
+    }
+    assert_eq!(paid.body["status"], "pending_payment");
+    let checkout = &paid.body["checkout"];
+    assert_eq!(
+        (&checkout["purpose"], &checkout["amount_idr"], &checkout["plan"]),
+        (&json!("creation"), &json!(320_000), &json!("pro"))
+    );
+    let url = checkout["checkout_url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("https://{HOST}/pay/")), "{url}");
+    let ws: Uuid = paid.body["id"].as_str().unwrap().parse().unwrap();
+
+    // It holds nothing until paid.
+    let project = app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "Web" })).await;
+    project.assert(StatusCode::CONFLICT, "payment_required");
+    let invite = json!({ "email": "dev@example.com", "role": "developer" });
+    app.post(&format!("/v1/workspaces/{ws}/invitations"), &owner.auth, invite)
+        .await
+        .assert(StatusCode::CONFLICT, "payment_required");
+
+    // Pay again from the list: the same checkout, one payment, however often asked.
+    let pay = format!("/v1/workspaces/{ws}/plan/checkout");
+    for _ in 0..3 {
+        let again = app.post_empty(&pay, &owner.auth).await;
+        assert_eq!((again.status, again.body["checkout_url"].as_str()), (StatusCode::OK, Some(url)), "{}", again.text);
+    }
+    let count = |sql: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(sql).bind(ws).fetch_one(&app.owner_db).await.unwrap()
+    };
+    assert_eq!(count("SELECT count(*) FROM platform_payments WHERE workspace_id = $1").await, 1);
+    let plan = app.get(&format!("/v1/workspaces/{ws}/plan"), &owner.auth).await;
+    assert_eq!(
+        (&plan.body["status"], &plan.body["due"]["purpose"]),
+        (&json!("pending_payment"), &json!("creation")),
+        "{}",
+        plan.text
+    );
+    assert_eq!(plan.body["due"]["checkout"]["checkout_url"].as_str(), Some(url));
+
+    // Paid: active on pro at once, the period a month from today, nothing due.
+    let payment_of = |ws: Uuid| async move {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT payment_id FROM platform_payments WHERE workspace_id = $1 ORDER BY created_at",
+        )
+        .bind(ws)
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    let mark_paid =
+        |id: Uuid| format!("UPDATE billing.payments SET status = 'paid', paid_at = now() WHERE id = '{id}'");
+    shop.exec(&mark_paid(payment_of(ws).await[0])).await;
+    let plan = app.get(&format!("/v1/workspaces/{ws}/plan"), &owner.auth).await;
+    assert_eq!(
+        (&plan.body["status"], &plan.body["plan"]["plan"], &plan.body["due"]),
+        (&json!("active"), &json!("pro"), &Value::Null),
+        "{}",
+        plan.text
+    );
+    let end = time::OffsetDateTime::parse(
+        plan.body["period_end"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(
+        end,
+        prepaid::add_month(
+            time::OffsetDateTime::parse(
+                plan.body["period_start"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339
+            )
+            .unwrap()
+        )
+    );
+    app.post(&format!("/v1/workspaces/{ws}/projects"), &owner.auth, json!({ "name": "Web" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    app.post_empty(&pay, &owner.auth).await.assert(StatusCode::CONFLICT, "conflict");
+
+    // Paid twice (an expired checkout paid late, and its replacement): applied once, the
+    // other is credit.
+    let twice = create(json!({ "name": "Twice", "plan": "pro" })).await;
+    let ws2: Uuid = twice.body["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE platform_payments SET expires_at = now() - interval '1 minute' WHERE workspace_id = $1")
+        .bind(ws2)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let second = app.post_empty(&format!("/v1/workspaces/{ws2}/plan/checkout"), &owner.auth).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_ne!(second.body["checkout_url"], twice.body["checkout"]["checkout_url"], "the expired one is replaced");
+    let both = payment_of(ws2).await;
+    assert_eq!(both.len(), 2);
+    for id in &both {
+        shop.exec(&mark_paid(*id)).await;
+    }
+    let plan = app.get(&format!("/v1/workspaces/{ws2}/plan"), &owner.auth).await;
+    assert_eq!((&plan.body["status"], &plan.body["credit_idr"]), (&json!("active"), &json!(320_000)), "{}", plan.text);
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM platform_payments WHERE workspace_id = $1 ORDER BY status")
+            .bind(ws2)
+            .fetch_all(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(statuses, ["applied", "credited"]);
+    prepaid::tick(&app.state).await.unwrap();
+    let audits = |ws: Uuid, action: &'static str| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = $2")
+            .bind(ws)
+            .bind(action)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        (audits(ws2, "workspace.paid").await, audits(ws2, "workspace.credit_added").await),
+        (1, 1),
+        "never twice"
+    );
+
+    // Unpaid after 72 h: deleted, with an audit event; a paid one is never touched.
+    let late = create(json!({ "name": "Late", "plan": "pro" })).await;
+    let ws3: Uuid = late.body["id"].as_str().unwrap().parse().unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(prepaid::expire_pending(&app.state, now).await.unwrap(), 0, "not yet");
+    assert_eq!(
+        prepaid::expire_pending(&app.state, now + prepaid::PENDING_FOR + time::Duration::seconds(1)).await.unwrap(),
+        1
+    );
+    app.get(&format!("/v1/workspaces/{ws3}"), &owner.auth).await.assert(StatusCode::NOT_FOUND, "");
+    assert_eq!(audits(ws3, "workspace.expired_unpaid").await, 1);
+    for kept in [ws, ws2] {
+        app.get(&format!("/v1/workspaces/{kept}"), &owner.auth).await.assert(StatusCode::OK, "");
+    }
     shop.close().await;
 }

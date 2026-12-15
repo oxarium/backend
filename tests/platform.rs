@@ -66,7 +66,7 @@ async fn plans_change_up_at_once_and_down_next_month() {
     assert_eq!(free.body["pending"], Value::Null);
     let choices: Vec<&str> =
         free.body["choices"].as_array().unwrap().iter().map(|p| p["plan"].as_str().unwrap()).collect();
-    assert_eq!(choices, ["free", "pro", "team"], "with their prices; enterprise is not self-serve");
+    assert_eq!(choices, ["free", "pro"], "with their prices; enterprise is not self-serve, team is hidden");
 
     // Only the owner changes the plan; enterprise and unknown plans are refused.
     assert_eq!(app.post(&path, &dev.auth, json!({ "plan": "pro" })).await.status, StatusCode::FORBIDDEN);
@@ -81,7 +81,7 @@ async fn plans_change_up_at_once_and_down_next_month() {
     let pro = app.post(&path, &owner.auth, json!({ "plan": "pro" })).await;
     assert_eq!(pro.status, StatusCode::OK, "{}", pro.text);
     assert_eq!(pro.body["plan"]["plan"], "pro", "an upgrade applies at once");
-    assert_eq!(pro.body["plan"]["price_idr"], 300_000);
+    assert_eq!(pro.body["plan"]["price_idr"], 320_000, "the per-workspace placeholder");
     assert_eq!(pro.body["limits"]["database"]["backup"], "pitr");
 
     let down = app.post(&path, &owner.auth, json!({ "plan": "free" })).await;
@@ -113,7 +113,7 @@ async fn plans_change_up_at_once_and_down_next_month() {
     // Operators set enterprise; the owner cannot leave it on their own.
     let ent = app.post(&format!("/v1/admin/workspaces/{ws}/plan"), &owner.auth, json!({ "plan": "enterprise" })).await;
     assert_eq!(ent.body["plan"]["plan"], "enterprise", "{}", ent.text);
-    assert_eq!(app.post(&path, &owner.auth, json!({ "plan": "team" })).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.post(&path, &owner.auth, json!({ "plan": "pro" })).await.status, StatusCode::FORBIDDEN);
 }
 
 /// A web service with a runtime in the project's first environment and its HTTP counters.
