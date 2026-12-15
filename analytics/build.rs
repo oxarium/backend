@@ -16,7 +16,10 @@ fn main() {
         // (link args go last): libduckdb-sys bundles DuckDB's objects into its
         // rlib, which follows this crate's libraries, and a `dylib` library
         // would make rustc pass -Bdynamic, so libstdc++.so would be linked.
+        // libc again after it: rustc links with -nodefaultlibs, and libc came
+        // earlier, so what libstdc++ needs from it would stay unresolved.
         println!("cargo:rustc-link-arg=-l:libstdc++.a");
+        println!("cargo:rustc-link-arg=-lc");
     } else {
         println!("cargo:rustc-link-lib=stdc++");
     }
