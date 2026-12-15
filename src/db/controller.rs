@@ -64,10 +64,44 @@ pub fn accounted(_tier: DatabaseTier, cpu_millis: i64, memory_bytes: i64) -> (i6
     (cpu_millis, memory_bytes)
 }
 
+/// The backup windows of a database: its workspace's plan with platform
+/// billing on (database.md "Retention by plan"), else none (the tier rules).
+pub async fn plan_windows(state: &AppState, row: &DatabaseRow) -> AppResult<Option<super::windows::Windows>> {
+    let Some(workspace_id) = row.workspace_id.filter(|_| state.config.platform.enabled) else { return Ok(None) };
+    let periods = crate::platform::usage::periods(&state.db, workspace_id).await?;
+    Ok(Some(super::windows::at(&periods, time::OffsetDateTime::now_utc())))
+}
+
+fn retain_full_of(windows: Option<super::windows::Windows>) -> u32 {
+    windows.and_then(|w| u32::try_from(w.download_days).ok()).unwrap_or(spec::RETAIN_FULL)
+}
+
+/// A workspace's plan changed: its databases' specs follow the new backup
+/// windows at once (a wider one keeps more from now on). Called by platform
+/// billing when a plan period starts.
+pub async fn plan_changed(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM databases WHERE workspace_id = $1 AND deleted_at IS NULL ORDER BY id")
+            .bind(workspace_id)
+            .fetch_all(&state.db)
+            .await?;
+    for id in ids {
+        let mut tx = state.db.begin().await?;
+        if repo::databases::lock_one(&mut tx, id).await?.is_none() {
+            continue;
+        }
+        let bumped = respec(&mut tx, state, id).await?;
+        crate::effects::Effects { bumped, ..crate::effects::Effects::default() }.commit(state, tx).await?;
+    }
+    Ok(())
+}
+
 /// Rebuilds the specs of a database's instances (its row locked by the
 /// caller); returns the bumped node generations.
 pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid) -> AppResult<Vec<(Uuid, i64)>> {
     let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    let windows = plan_windows(state, &row).await?;
+    repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let instances = repo::databases::instances_of(conn, database_id).await?;
     if instances.is_empty() {
         return Ok(Vec::new());
@@ -78,6 +112,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
     // Read after the node locks: an ingress refresh holds them until it commits.
     let ingress = repo::databases::stored_ingress(&mut *conn).await?;
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+    let retain_full = retain_full_of(windows);
     let mut changed = BTreeSet::new();
     for inst in &instances {
         let spec = spec::build(&spec::SpecInput {
@@ -87,6 +122,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
             ingress_from: &ingress,
             storage: state.config.databases.backup.as_ref(),
             init: spec::stored_init(&inst.spec),
+            retain_full,
         });
         if repo::databases::set_instance_spec(conn, inst.id, &spec, cpu, memory).await? {
             changed.insert(inst.node_id);
@@ -108,6 +144,8 @@ pub(super) async fn create_instance(
     let ingress = repo::databases::stored_ingress(&mut *conn).await?;
     let id = Uuid::now_v7();
     let volume_id = Uuid::now_v7();
+    let windows = plan_windows(state, row).await?;
+    repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
@@ -115,6 +153,7 @@ pub(super) async fn create_instance(
         ingress_from: &ingress,
         storage: state.config.databases.backup.as_ref(),
         init,
+        retain_full: retain_full_of(windows),
     });
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     repo::databases::insert_instance(

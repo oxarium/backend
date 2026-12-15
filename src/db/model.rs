@@ -24,6 +24,10 @@ pub struct Connection {
 pub struct BackupInfo {
     pub mode: &'static str,
     pub retention_days: i32,
+    /// The plan's windows (database.md "Retention by plan"); null with
+    /// platform billing off.
+    pub pitr_days: Option<i32>,
+    pub download_days: Option<i32>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub earliest_restore_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -49,6 +53,8 @@ pub struct Database {
     pub workspace_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
     pub environment_id: Option<Uuid>,
+    /// The compute size (database.md "Compute sizes"); null with platform billing off.
+    pub size: Option<String>,
     pub tier: DatabaseTier,
     pub status: String,
     pub status_message: Option<String>,
@@ -135,15 +141,27 @@ fn reported(row: &DatabaseRow) -> ReportedPostgres {
 /// `earliest_restore_at` / `latest_restore_at` of a database: pitr ends at
 /// the later of the last archived WAL and the agent's WAL tail time
 /// (database.md "WAL tail time").
+///
+/// With the plan's windows (platform billing on), every database restores to
+/// a point in time (Free archives its WAL every 300 s) and the window starts
+/// no earlier than `pitr_days` ago (database.md "Retention by plan").
 pub fn restore_window(row: &DatabaseRow) -> (Option<OffsetDateTime>, Option<OffsetDateTime>) {
-    let latest = match row.tier {
-        DatabaseTier::Paid => {
-            let r = reported(row);
+    let r = reported(row);
+    let latest = match (row.tier, row.pitr_days) {
+        (DatabaseTier::Paid, _) | (DatabaseTier::Free, Some(_)) => {
             r.last_archived_wal_at.max(r.wal_tail_at).or(row.last_backup_at)
         }
-        DatabaseTier::Free => row.last_backup_at,
+        (DatabaseTier::Free, None) => row.last_backup_at,
     };
-    (row.earliest_backup_at, latest)
+    let earliest = match row.pitr_days {
+        Some(days) => crate::db::windows::earliest(
+            row.earliest_backup_at,
+            crate::db::windows::Windows { pitr_days: i64::from(days), download_days: 0 },
+            OffsetDateTime::now_utc(),
+        ),
+        None => row.earliest_backup_at,
+    };
+    (earliest, latest)
 }
 
 /// The time a point-in-time restore to `at` replays to, when it is not `at`:
@@ -224,6 +242,7 @@ pub fn present(row: &DatabaseRow) -> Database {
         workspace_id: row.workspace_id,
         project_id: row.project_id,
         environment_id: row.environment_id,
+        size: row.size.clone(),
         tier: row.tier,
         status,
         status_message,
@@ -245,7 +264,9 @@ pub fn present(row: &DatabaseRow) -> Database {
         },
         backup: BackupInfo {
             mode: spec::backup_mode(row.tier),
-            retention_days: spec::RETENTION_DAYS,
+            retention_days: row.download_days.unwrap_or(spec::RETENTION_DAYS),
+            pitr_days: row.pitr_days,
+            download_days: row.download_days,
             earliest_restore_at: earliest,
             latest_restore_at: latest,
             last_backup_at: row.last_backup_at,

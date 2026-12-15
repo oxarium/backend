@@ -61,6 +61,12 @@ pub struct DatabaseRow {
     pub earliest_backup_at: Option<OffsetDateTime>,
     pub last_backup_at: Option<OffsetDateTime>,
     pub backup_storage_bytes: Option<i64>,
+    /// The compute size (database.md "Compute sizes"); null with platform billing off.
+    pub size: Option<String>,
+    /// The plan's backup windows, as last written by the controller (database.md
+    /// "Retention by plan"); null = the tier rules.
+    pub pitr_days: Option<i32>,
+    pub download_days: Option<i32>,
     /// `{ database_id, ref, target }` of a database restored from another.
     pub restored_from: Option<Value>,
     /// Unused free databases (#44): the latest client connection, the
@@ -96,6 +102,7 @@ macro_rules! database_select {
                 d.status_message, d.postgres_version, d.image, d.cpu_millis, d.memory_bytes, d.quota_bytes, \
                 d.sleep_after_s, d.statement_timeout_ms, d.extensions, d.instance_id, d.target_instance_id, d.op, \
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
+                d.size, d.pitr_days, d.download_days, \
                 d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, d.traffic, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
@@ -2275,4 +2282,23 @@ pub async fn state_events(
     .bind(since)
     .fetch_all(db)
     .await
+}
+
+/// The plan's backup windows (database.md "Retention by plan"); `None` = the tier rules.
+pub async fn set_windows(
+    conn: &mut PgConnection,
+    id: Uuid,
+    windows: Option<crate::db::windows::Windows>,
+) -> Result<(), sqlx::Error> {
+    let days = |d: i64| i32::try_from(d).ok();
+    sqlx::query(
+        "UPDATE databases SET pitr_days = $2, download_days = $3 WHERE id = $1 AND pitr_days IS DISTINCT FROM $2 \
+                 OR id = $1 AND download_days IS DISTINCT FROM $3",
+    )
+    .bind(id)
+    .bind(windows.and_then(|w| days(w.pitr_days)))
+    .bind(windows.and_then(|w| days(w.download_days)))
+    .execute(conn)
+    .await
+    .map(|_| ())
 }

@@ -20,6 +20,7 @@ pub mod tunnel;
 pub mod user_migrations;
 pub mod verify;
 pub mod window;
+pub mod windows;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

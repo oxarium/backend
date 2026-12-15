@@ -126,6 +126,9 @@ pub struct SpecInput<'a> {
     pub ingress_from: &'a [String],
     pub storage: Option<&'a BackupStorage>,
     pub init: Value,
+    /// Full backups the agent keeps: [`RETAIN_FULL`], or the plan's
+    /// `download_days` with platform billing on (database.md "Retention by plan").
+    pub retain_full: u32,
 }
 
 /// Builds a spec (without the storage secrets).
@@ -177,7 +180,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         "backup": {
             "mode": backup_mode(db.tier),
             "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,
-            "retain_full": RETAIN_FULL,
+            "retain_full": input.retain_full,
             "storage": storage,
         },
         "init": input.init,

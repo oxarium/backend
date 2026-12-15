@@ -1023,7 +1023,8 @@ fn restore_target(
             .as_str()
             .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
             .ok_or_else(|| AppError::field("target.time", "invalid_format"))?;
-        if row.tier == DatabaseTier::Free {
+        // Free restores to a point in time within its plan's window (platform billing on).
+        if row.tier == DatabaseTier::Free && row.pitr_days.is_none() {
             return Err(out_of_range("Daily backups restore to a backup, not to a point in time."));
         }
         let (earliest, latest) = restore_window(row);
