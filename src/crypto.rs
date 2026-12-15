@@ -302,6 +302,10 @@ pub enum Aad<'a> {
     ConsoleOAuthFlow {
         state_hash: &'a [u8],
     },
+    /// The bearer token of an analytics shard (insights.md "Shards").
+    AnalyticsShardToken {
+        shard_id: Uuid,
+    },
 }
 
 impl Aad<'_> {
@@ -410,6 +414,10 @@ impl Aad<'_> {
             Self::ConsoleOAuthFlow { state_hash } => {
                 out.extend_from_slice(b"console-oauth-flow/v1/");
                 out.extend_from_slice(state_hash);
+            }
+            Self::AnalyticsShardToken { shard_id } => {
+                out.extend_from_slice(b"analytics-shard-token/v1/");
+                out.extend_from_slice(shard_id.as_bytes());
             }
         }
         out

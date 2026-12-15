@@ -221,6 +221,14 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
         .route("/v1/admin/audit", get(admin::audit))
+        .route("/v1/admin/analytics/shards", get(analytics::shards_list).post(analytics::shards_register))
+        .route(
+            "/v1/admin/analytics/shards/{shard_id}",
+            axum::routing::patch(analytics::shards_update).delete(analytics::shards_delete),
+        )
+        .route("/v1/admin/analytics/shards/{shard_id}/rebuild", post(analytics::shards_rebuild))
+        .route("/v1/admin/analytics/environments/{environment_id}", get(analytics::placement))
+        .route("/v1/admin/analytics/environments/{environment_id}/move", post(analytics::move_environment))
         // admin console (admin.md)
         .route("/v1/admin/accounts", get(admin_console::list_accounts))
         .route("/v1/admin/accounts/{account_id}", get(admin_console::get_account))

@@ -1,23 +1,28 @@
-//! Analytics v2: forwarding counted events to `oxa-analytics` (insights.md
-//! "Web analytics v2", "Backend → `oxa-analytics`").
+//! Analytics v2: forwarding counted events to the `oxa-analytics` shards
+//! (insights.md "Web analytics v2", "Backend → `oxa-analytics`", "Shards").
 //!
 //! The analytics writer counts a batch for v1, then hands it here
-//! ([`Forward::enqueue`]). Events become NDJSON lines in a bounded buffer
-//! (20 000 events, 8 MiB per replica), grouped in batches of at most 5 000
-//! events or 2 seconds. One task sends the oldest batch with its
-//! `X-Batch-Id` until the shard answers `202`; the id never changes, so a
-//! retry after a lost answer is not stored twice.
+//! ([`Forward::enqueue`]). Each event becomes an NDJSON line in the lane of
+//! the shard that owns its environment ([`ShardMap`]); events of an
+//! environment not in the map wait for the router, which asks the database
+//! (and places the environment). The buffer is bounded per replica (20 000
+//! events, 8 MiB). In a lane, lines form batches of at most 5 000 events or
+//! 2 seconds; one task per lane sends the oldest batch with its
+//! `X-Batch-Id` until the shard answers `202`. A batch's lines and id are
+//! fixed when it is first sent, so a retry after a lost answer is never
+//! stored twice.
 //!
 //! - Shard busy (`503`): the batch waits and the buffer fills; a full
 //!   buffer makes the ingest routes answer `503` ([`Forward::has_room`]),
 //!   as v1 does, so the routers send their reports again.
-//! - Shard unreachable: batches wait; when the buffer is full the oldest
+//! - Shard unreachable: its batches wait; when the buffer is full the oldest
 //!   are dropped and counted. v1 keeps counting.
-//!
-//! Self-host has a shard map of one (`ANALYTICS_V2_SHARD`); cloud shards
-//! come with the `analytics_shards` table.
+//! - `409 wrong_shard` or `503 sealed`, naming environments: the shard stored
+//!   nothing and forgot the id. Those environments' lines go back to the
+//!   router (sealed ones after `Retry-After`); the rest is sent again under
+//!   a new id.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -32,6 +37,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::event::Chunk;
+use super::shards::{Shard, ShardMap};
+use crate::state::AppState;
 
 /// Events the buffer holds at most, per replica.
 pub const BUFFER_EVENTS: usize = 20_000;
@@ -45,19 +52,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub const DEFAULT_SHARD: &str = "unix:/run/oxarium/analytics.sock";
 
-/// Where the one shard listens.
+/// Where a shard listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShardAddr {
     Unix(PathBuf),
-    /// `host:port`, plain HTTP on a private network (TLS pinning comes with
-    /// cloud shards).
+    /// `host:port`, plain HTTP on a private network.
     Http(String),
 }
 
 #[derive(Clone)]
 pub struct ForwardConfig {
-    pub shard: ShardAddr,
-    /// Bearer token for an HTTP shard; never logged.
+    /// The configured shard (self-host; registered as `local`). None in the
+    /// cloud: shards come from `analytics_shards` only.
+    pub shard: Option<ShardAddr>,
+    /// Bearer token for the configured HTTP shard; never logged.
     pub token: Option<String>,
 }
 
@@ -70,8 +78,9 @@ impl fmt::Debug for ForwardConfig {
     }
 }
 
-/// `ANALYTICS_V2` (`off` by default), `ANALYTICS_V2_SHARD`
-/// (`unix:<path>` or `http://<host>:<port>`) and `ANALYTICS_V2_TOKEN_FILE`.
+/// `ANALYTICS_V2` (`off` by default), `ANALYTICS_V2_SHARD` (`unix:<path>` or
+/// `http://<host>:<port>`; self-host defaults to the socket, the cloud to
+/// none) and `ANALYTICS_V2_TOKEN_FILE`.
 pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<ForwardConfig> {
     match get("ANALYTICS_V2").as_deref().map(str::to_ascii_lowercase).as_deref() {
         None | Some("off" | "false" | "0") => return None,
@@ -81,15 +90,13 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
             return None;
         }
     }
-    let raw = get("ANALYTICS_V2_SHARD").unwrap_or_else(|| DEFAULT_SHARD.into());
-    let shard = if let Some(path) = raw.strip_prefix("unix:") {
-        ShardAddr::Unix(PathBuf::from(path))
-    } else if let Some(authority) = raw.strip_prefix("http://").map(|a| a.trim_end_matches('/'))
-        && authority.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
-        && !authority.contains(['/', '@'])
-    {
-        ShardAddr::Http(authority.to_owned())
-    } else {
+    let cloud = get("OXARIUM_EDITION").as_deref() == Some("cloud");
+    let raw = match get("ANALYTICS_V2_SHARD") {
+        Some(raw) => raw,
+        None if cloud => return Some(ForwardConfig { shard: None, token: None }),
+        None => DEFAULT_SHARD.into(),
+    };
+    let Some(shard) = super::shards::parse_url(&raw) else {
         errors.push("ANALYTICS_V2_SHARD must be unix:<path> or http://<host>:<port>".into());
         return None;
     };
@@ -111,64 +118,160 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
         errors.push("ANALYTICS_V2_SHARD=http://… needs ANALYTICS_V2_TOKEN_FILE".into());
         return None;
     }
-    Some(ForwardConfig { shard, token })
+    Some(ForwardConfig { shard: Some(shard), token })
 }
 
+/// NDJSON lines with each line's environment.
 struct Batch {
     id: String,
-    /// NDJSON while open; taken into `sealed` when first sent.
+    /// Open: lines are added. Sealed (sent once): fixed.
     body: Vec<u8>,
     sealed: Option<Bytes>,
-    events: usize,
+    /// Each line's environment and where it starts.
+    marks: Vec<(Uuid, usize)>,
     since: Instant,
 }
 
 impl Batch {
-    fn len(&self) -> usize {
-        self.sealed.as_ref().map_or(self.body.len(), Bytes::len)
+    fn new() -> Self {
+        Self {
+            id: Uuid::now_v7().simple().to_string(),
+            body: Vec::new(),
+            sealed: None,
+            marks: Vec::new(),
+            since: Instant::now(),
+        }
     }
+
+    fn events(&self) -> usize {
+        self.marks.len()
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.sealed.as_deref().unwrap_or(&self.body)
+    }
+
+    fn len(&self) -> usize {
+        self.bytes().len()
+    }
+
+    fn push(&mut self, environment_id: Uuid, line: &[u8]) {
+        self.marks.push((environment_id, self.body.len()));
+        self.body.extend_from_slice(line);
+    }
+
+    /// Every line with its environment.
+    fn lines(&self) -> impl Iterator<Item = (Uuid, &[u8])> {
+        let bytes = self.bytes();
+        self.marks.iter().enumerate().map(move |(i, (env, start))| {
+            let end = self.marks.get(i + 1).map_or(bytes.len(), |m| m.1);
+            (*env, &bytes[*start..end])
+        })
+    }
+}
+
+/// A line waiting for the router.
+struct Loose {
+    environment_id: Uuid,
+    line: Vec<u8>,
+    not_before: Option<Instant>,
 }
 
 /// Counters for health and tests.
 #[derive(Default)]
 pub struct ForwardStats {
-    /// Events the shard acknowledged.
+    /// Events a shard acknowledged.
     pub forwarded: AtomicU64,
-    /// Events dropped: buffer full while the shard was unreachable, or a
-    /// batch the shard refused as malformed.
+    /// Events dropped: buffer full while their shard was unreachable (or no
+    /// shard was active), or a batch the shard refused as malformed.
     pub dropped: AtomicU64,
     /// Batches sent again (busy shard, lost answer, unreachable).
     pub retries: AtomicU64,
+    /// Events sent back to the router (`wrong_shard`, `sealed`, a dead shard).
+    pub rerouted: AtomicU64,
+}
+
+/// The batches bound for one shard.
+struct Lane {
+    shard: Uuid,
+    queue: Mutex<VecDeque<Batch>>,
+    /// The last attempt reached the shard (any HTTP answer).
+    reachable: AtomicBool,
+    kick: Notify,
+}
+
+impl Lane {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Batch>> {
+        self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, environment_id: Uuid, line: &[u8]) {
+        let mut queue = self.lock();
+        match queue.back_mut() {
+            Some(back) if back.sealed.is_none() && back.events() < BATCH_EVENTS => back.push(environment_id, line),
+            _ => {
+                let mut batch = Batch::new();
+                batch.push(environment_id, line);
+                queue.push_back(batch);
+            }
+        }
+    }
 }
 
 pub struct Forward {
-    config: ForwardConfig,
-    queue: Mutex<VecDeque<Batch>>,
+    pub map: ShardMap,
+    lanes: Mutex<HashMap<Uuid, Arc<Lane>>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    loose: Mutex<VecDeque<Loose>>,
     events: AtomicUsize,
     bytes: AtomicUsize,
-    /// The last attempt reached the shard (any HTTP answer).
-    reachable: AtomicBool,
+    /// The router could not place some environment (no active shard, or
+    /// the database failed): ingest is not refused for it, its lines are
+    /// dropped when the buffer is full.
+    stuck: AtomicBool,
     closed: AtomicBool,
     kick: Notify,
     pub stats: ForwardStats,
 }
 
 impl Forward {
-    pub fn new(config: ForwardConfig) -> Self {
+    pub fn new(map: ShardMap) -> Self {
         Self {
-            config,
-            queue: Mutex::default(),
+            map,
+            lanes: Mutex::default(),
+            tasks: Mutex::default(),
+            loose: Mutex::default(),
             events: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
-            reachable: AtomicBool::new(true),
+            stuck: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             kick: Notify::new(),
             stats: ForwardStats::default(),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Batch>> {
-        self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lanes(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Arc<Lane>>> {
+        self.lanes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn loose(&self) -> std::sync::MutexGuard<'_, VecDeque<Loose>> {
+        self.loose.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The shard's lane, created (with its sender) on first use.
+    fn lane(self: &Arc<Self>, shard: Uuid) -> Arc<Lane> {
+        let mut lanes = self.lanes();
+        if let Some(lane) = lanes.get(&shard) {
+            return lane.clone();
+        }
+        let lane =
+            Arc::new(Lane { shard, queue: Mutex::default(), reachable: AtomicBool::new(true), kick: Notify::new() });
+        lanes.insert(shard, lane.clone());
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let task = tokio::spawn(run_lane(self.clone(), lane.clone()));
+            self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(task);
+        }
+        lane
     }
 
     /// Events waiting to be forwarded.
@@ -177,133 +280,257 @@ impl Forward {
     }
 
     /// Whether ingest may take more: `false` while the buffer is full and
-    /// the shard is answering (busy). An unreachable shard never refuses
-    /// ingest: its oldest batches are dropped instead.
+    /// every shard holding it is answering (busy). Lines bound for an
+    /// unreachable shard, or for none, are dropped instead.
     pub fn has_room(&self) -> bool {
-        !self.reachable.load(Ordering::Relaxed)
-            || (self.events.load(Ordering::Relaxed) < BUFFER_EVENTS
-                && self.bytes.load(Ordering::Relaxed) < BUFFER_BYTES)
+        (self.events.load(Ordering::Relaxed) < BUFFER_EVENTS && self.bytes.load(Ordering::Relaxed) < BUFFER_BYTES)
+            || self.stuck.load(Ordering::Relaxed)
+            || self.lanes().values().any(|l| !l.reachable.load(Ordering::Relaxed) && !l.lock().is_empty())
     }
 
     /// Adds counted chunks to the buffer.
-    pub fn enqueue(&self, chunks: &[Chunk]) {
-        let mut lines = Vec::new();
-        let mut n = 0;
+    pub fn enqueue(self: &Arc<Self>, chunks: &[Chunk]) {
+        let mut line = Vec::new();
+        let (mut n, mut bytes) = (0, 0);
+        let mut kicked = HashMap::new();
+        let mut loose = Vec::new();
         for chunk in chunks {
             for event in &chunk.events {
-                write_line(&mut lines, chunk, event);
+                line.clear();
+                write_line(&mut line, chunk, event);
+                let env = chunk.target(event).environment_id;
                 n += 1;
+                bytes += line.len();
+                match self.map.cached(env) {
+                    Some(shard) => {
+                        let lane = kicked.entry(shard).or_insert_with(|| self.lane(shard));
+                        lane.push(env, &line);
+                    }
+                    None => loose.push(Loose { environment_id: env, line: line.clone(), not_before: None }),
+                }
             }
         }
         if n == 0 {
             return;
         }
-        let mut queue = self.lock();
-        match queue.back_mut() {
-            Some(back) if back.sealed.is_none() && back.events + n <= BATCH_EVENTS => {
-                back.body.extend_from_slice(&lines);
-                back.events += n;
-            }
-            _ => queue.push_back(Batch {
-                id: Uuid::now_v7().simple().to_string(),
-                body: lines.clone(),
-                sealed: None,
-                events: n,
-                since: Instant::now(),
-            }),
-        }
+        let routed = loose.is_empty();
+        self.loose().extend(loose);
         self.events.fetch_add(n, Ordering::Relaxed);
-        self.bytes.fetch_add(lines.len(), Ordering::Relaxed);
-        // Over the limit (the shard is unreachable, or ingest raced past
-        // has_room): drop the oldest batches not being sent.
-        while self.events.load(Ordering::Relaxed) > BUFFER_EVENTS || self.bytes.load(Ordering::Relaxed) > BUFFER_BYTES {
-            // Never the batch being sent, nor the newest.
-            let index = usize::from(queue.front().is_some_and(|b| b.sealed.is_some()));
-            if index + 1 >= queue.len() {
-                break;
-            }
-            let Some(dropped) = queue.remove(index) else { break };
-            self.events.fetch_sub(dropped.events, Ordering::Relaxed);
-            self.bytes.fetch_sub(dropped.len(), Ordering::Relaxed);
-            self.stats.dropped.fetch_add(dropped.events as u64, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.trim();
+        for lane in kicked.values() {
+            lane.kick.notify_one();
         }
-        drop(queue);
-        self.kick.notify_one();
+        if !routed {
+            self.kick.notify_one();
+        }
     }
 
-    /// The oldest batch, sealed, when it is due (full, 2 s old, or closing).
-    fn due(&self) -> Option<(String, Bytes)> {
+    /// Over the limit: drops the oldest lines with nowhere to go, then the
+    /// oldest batches of unreachable shards (never one being sent, nor a
+    /// lane's newest).
+    fn trim(&self) {
+        let over =
+            || self.events.load(Ordering::Relaxed) > BUFFER_EVENTS || self.bytes.load(Ordering::Relaxed) > BUFFER_BYTES;
+        if !over() {
+            return;
+        }
+        if self.stuck.load(Ordering::Relaxed) {
+            let mut loose = self.loose();
+            while over() {
+                let Some(l) = loose.pop_front() else { break };
+                self.forget_events(1, l.line.len(), false);
+            }
+        }
+        let lanes: Vec<Arc<Lane>> = self.lanes().values().cloned().collect();
+        for lane in lanes.iter().filter(|l| !l.reachable.load(Ordering::Relaxed)) {
+            let mut queue = lane.lock();
+            while over() {
+                let index = usize::from(queue.front().is_some_and(|b| b.sealed.is_some()));
+                if index + 1 >= queue.len() {
+                    break;
+                }
+                let Some(dropped) = queue.remove(index) else { break };
+                self.forget_events(dropped.events(), dropped.len(), false);
+            }
+        }
+    }
+
+    /// Takes events out of the count: stored, or dropped.
+    fn forget_events(&self, events: usize, bytes: usize, stored: bool) {
+        self.events.fetch_sub(events, Ordering::Relaxed);
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let counter = if stored { &self.stats.forwarded } else { &self.stats.dropped };
+        counter.fetch_add(events as u64, Ordering::Relaxed);
+    }
+
+    /// The lane's oldest batch, sealed, when it is due (full, 2 s old, or closing).
+    fn due(&self, lane: &Lane) -> Option<(String, Bytes, usize)> {
         let closing = self.closed.load(Ordering::Acquire);
-        let mut queue = self.lock();
+        let mut queue = lane.lock();
         let front = queue.front_mut()?;
-        if front.sealed.is_none() && front.events < BATCH_EVENTS && front.since.elapsed() < BATCH_AGE && !closing {
+        if front.sealed.is_none() && front.events() < BATCH_EVENTS && front.since.elapsed() < BATCH_AGE && !closing {
             return None;
         }
         let body = front.sealed.get_or_insert_with(|| Bytes::from(std::mem::take(&mut front.body))).clone();
-        Some((front.id.clone(), body))
+        Some((front.id.clone(), body, front.events()))
     }
 
-    fn done(&self, id: &str, stored: bool) {
-        let mut queue = self.lock();
+    fn done(&self, lane: &Lane, id: &str, stored: bool) {
+        let mut queue = lane.lock();
         if queue.front().is_some_and(|b| b.id == id)
             && let Some(batch) = queue.pop_front()
         {
-            self.events.fetch_sub(batch.events, Ordering::Relaxed);
-            self.bytes.fetch_sub(batch.len(), Ordering::Relaxed);
-            let counter = if stored { &self.stats.forwarded } else { &self.stats.dropped };
-            counter.fetch_add(batch.events as u64, Ordering::Relaxed);
+            self.forget_events(batch.events(), batch.len(), stored);
         }
     }
 
-    fn set_reachable(&self, now: bool) {
-        let was = self.reachable.swap(now, Ordering::Relaxed);
-        match (was, now) {
-            (true, false) => {
-                tracing::warn!(shard = ?self.config.shard, "oxa-analytics unreachable; v2 events wait in the buffer")
+    /// Nothing of the front batch was stored: the lines whose environment
+    /// `away` names go back to the router (`Some(not_before)`); the rest
+    /// stays at the front under a new id. Returns how many lines went back.
+    fn split(&self, lane: &Lane, id: &str, away: &dyn Fn(Uuid) -> Option<Option<Instant>>) -> usize {
+        let mut queue = lane.lock();
+        if !queue.front().is_some_and(|b| b.id == id) {
+            return 0;
+        }
+        let Some(old) = queue.pop_front() else { return 0 };
+        let mut rest = Batch::new();
+        let mut back = Vec::new();
+        for (env, line) in old.lines() {
+            if let Some(not_before) = away(env) {
+                back.push(Loose { environment_id: env, line: line.to_vec(), not_before });
+            } else {
+                rest.push(env, line);
             }
-            (false, true) => tracing::info!(shard = ?self.config.shard, "oxa-analytics reachable again"),
-            _ => {}
         }
+        // The rest is due at once.
+        rest.sealed = Some(Bytes::from(std::mem::take(&mut rest.body)));
+        let moved = back.len();
+        // Sizes: the old batch's bytes are replaced by the rest and the loose lines.
+        let old_len = old.len();
+        let new_len = rest.len() + back.iter().map(|l| l.line.len()).sum::<usize>();
+        if rest.events() > 0 {
+            queue.push_front(rest);
+        }
+        drop(queue);
+        self.bytes.fetch_add(new_len, Ordering::Relaxed);
+        self.bytes.fetch_sub(old_len, Ordering::Relaxed);
+        self.stats.rerouted.fetch_add(moved as u64, Ordering::Relaxed);
+        self.loose().extend(back);
+        self.kick.notify_one();
+        moved
     }
 
-    async fn send(&self, id: &str, body: Bytes) -> Result<(hyper::StatusCode, Option<u64>), String> {
-        let answer =
-            call(&self.config, "/internal/v1/ingest", "application/x-ndjson", Some(id), body, REQUEST_TIMEOUT).await?;
-        Ok((answer.status, answer.retry_after))
+    /// Routes waiting lines whose time has come; returns how many stayed.
+    async fn route(self: &Arc<Self>, state: &AppState) -> usize {
+        let now = Instant::now();
+        let ready: Vec<Loose> = {
+            let mut loose = self.loose();
+            let (ready, wait): (Vec<Loose>, Vec<Loose>) =
+                loose.drain(..).partition(|l| l.not_before.is_none_or(|t| t <= now));
+            loose.extend(wait);
+            ready
+        };
+        if ready.is_empty() {
+            self.stuck.store(false, Ordering::Relaxed);
+            return self.loose().len();
+        }
+        let mut by_env: HashMap<Uuid, Vec<Loose>> = HashMap::new();
+        for l in ready {
+            by_env.entry(l.environment_id).or_default().push(l);
+        }
+        let mut unplaced = Vec::new();
+        for (env, lines) in by_env {
+            match self.map.resolve(&state.db, &state.keyring, env).await {
+                Ok(Some(shard)) => {
+                    let lane = self.lane(shard.id);
+                    for l in &lines {
+                        lane.push(env, &l.line);
+                    }
+                    lane.kick.notify_one();
+                }
+                Ok(None) => unplaced.extend(lines),
+                Err(err) => {
+                    tracing::warn!(error = %err, environment = %env, "placing an environment for analytics v2 failed");
+                    unplaced.extend(lines);
+                }
+            }
+        }
+        self.stuck.store(!unplaced.is_empty(), Ordering::Relaxed);
+        self.loose().extend(unplaced.into_iter().map(|mut l| {
+            l.not_before = Some(now + Duration::from_secs(1));
+            l
+        }));
+        self.trim();
+        self.loose().len()
+    }
+
+    /// The lines of a dead shard's front batch whose environments the map
+    /// now places elsewhere (a rebuild) go back to the router.
+    fn reroute_if_moved(&self, lane: &Lane, id: &str) {
+        let shard = lane.shard;
+        let moved = |env: Uuid| self.map.cached(env).is_some_and(|s| s != shard);
+        let any = lane.lock().front().is_some_and(|b| b.id == id && b.marks.iter().any(|(env, _)| moved(*env)));
+        if any {
+            self.split(lane, id, &|env| moved(env).then_some(None));
+        }
     }
 }
 
-/// An answer of the shard.
+/// An answer of a shard.
 pub struct ShardAnswer {
     pub status: hyper::StatusCode,
     pub retry_after: Option<u64>,
     pub body: Bytes,
 }
 
+impl ShardAnswer {
+    /// The environments a `409`/`503` names: (`wrong_shard`, `sealed`).
+    pub fn elsewhere(&self) -> Option<(Vec<Uuid>, Vec<Uuid>)> {
+        #[derive(serde::Deserialize)]
+        struct Envs {
+            #[serde(default)]
+            wrong_shard: Vec<Uuid>,
+            #[serde(default)]
+            sealed: Vec<Uuid>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Problem {
+            code: String,
+            environments: Option<Envs>,
+        }
+        let p: Problem = serde_json::from_slice(&self.body).ok()?;
+        let envs = p.environments?;
+        matches!(p.code.as_str(), "wrong_shard" | "sealed").then_some((envs.wrong_shard, envs.sealed))
+    }
+}
+
 /// The largest answer read from a shard (query answers are at most 5 MiB).
 const ANSWER_MAX: usize = 6 << 20;
 
-/// `POST path` to the shard.
+/// `method path` to the shard (`body`: `None` for a `GET`).
 pub async fn call(
-    config: &ForwardConfig,
+    shard: &Shard,
     path: &str,
     content_type: &str,
     batch_id: Option<&str>,
-    body: Bytes,
+    body: Option<Bytes>,
     timeout: Duration,
 ) -> Result<ShardAnswer, String> {
-    let mut request = hyper::Request::post(path)
-        .header(hyper::header::HOST, "oxa-analytics")
-        .header(hyper::header::CONTENT_TYPE, content_type);
+    let method = if body.is_some() { hyper::Method::POST } else { hyper::Method::GET };
+    let mut request = hyper::Request::builder().method(method).uri(path).header(hyper::header::HOST, "oxa-analytics");
+    if body.is_some() {
+        request = request.header(hyper::header::CONTENT_TYPE, content_type);
+    }
     if let Some(id) = batch_id {
         request = request.header("x-batch-id", id);
     }
-    if let Some(token) = &config.token {
+    if let Some(token) = &shard.token {
         request = request.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
     }
-    let request = request.body(Full::new(body)).map_err(|e| e.to_string())?;
+    let request = request.body(Full::new(body.unwrap_or_default())).map_err(|e| e.to_string())?;
     let call = async {
-        match &config.shard {
+        match &shard.addr {
             ShardAddr::Unix(path) => {
                 exchange(tokio::net::UnixStream::connect(path).await.map_err(|e| e.to_string())?, request).await
             }
@@ -369,45 +596,78 @@ fn write_line(out: &mut Vec<u8>, chunk: &Chunk, event: &super::event::Event) {
     }
 }
 
-/// Sends batches until closed and empty.
-async fn run(forward: Arc<Forward>) {
+fn set_reachable(lane: &Lane, now: bool) {
+    let was = lane.reachable.swap(now, Ordering::Relaxed);
+    match (was, now) {
+        (true, false) => tracing::warn!(shard = %lane.shard, "oxa-analytics unreachable; v2 events wait in the buffer"),
+        (false, true) => tracing::info!(shard = %lane.shard, "oxa-analytics reachable again"),
+        _ => {}
+    }
+}
+
+/// Sends a lane's batches until closed and empty.
+async fn run_lane(forward: Arc<Forward>, lane: Arc<Lane>) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        let Some((id, body)) = forward.due() else {
-            if forward.closed.load(Ordering::Acquire) && forward.buffered() == 0 {
+        let Some((id, body, events)) = forward.due(&lane) else {
+            if forward.closed.load(Ordering::Acquire) && lane.lock().is_empty() {
                 return;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(500), forward.kick.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), lane.kick.notified()).await;
             continue;
         };
-        let events_hint = forward.lock().front().map_or(0, |b| b.events);
-        match forward.send(&id, body).await {
-            Ok((status, _)) if status == hyper::StatusCode::ACCEPTED => {
-                forward.set_reachable(true);
-                forward.done(&id, true);
+        let answer = match forward.map.shard(lane.shard) {
+            Some(shard) => {
+                call(&shard, "/internal/v1/ingest", "application/x-ndjson", Some(&id), Some(body), REQUEST_TIMEOUT)
+                    .await
+            }
+            None => Err("the shard is not in the map".to_owned()),
+        };
+        let status = answer.as_ref().map(|a| a.status).ok();
+        match (status, &answer) {
+            (Some(hyper::StatusCode::ACCEPTED), _) => {
+                set_reachable(&lane, true);
+                forward.done(&lane, &id, true);
                 backoff = Duration::from_secs(1);
             }
-            Ok((status, _)) if status == hyper::StatusCode::BAD_REQUEST => {
-                forward.set_reachable(true);
-                tracing::error!(batch = %id, events = events_hint, "oxa-analytics refused a batch as malformed; dropped");
-                forward.done(&id, false);
+            (Some(hyper::StatusCode::BAD_REQUEST), _) => {
+                set_reachable(&lane, true);
+                tracing::error!(batch = %id, events, "oxa-analytics refused a batch as malformed; dropped");
+                forward.done(&lane, &id, false);
             }
-            Ok((status, retry)) if status == hyper::StatusCode::SERVICE_UNAVAILABLE => {
-                forward.set_reachable(true);
+            (Some(hyper::StatusCode::CONFLICT | hyper::StatusCode::SERVICE_UNAVAILABLE), Ok(a))
+                if a.elsewhere().is_some() =>
+            {
+                set_reachable(&lane, true);
+                let (wrong, sealed) = a.elsewhere().unwrap_or_default();
+                forward.map.forget(&wrong);
+                forward.map.forget(&sealed);
+                // Sealed lines wait before they are routed again.
+                let wait = Instant::now() + Duration::from_secs(a.retry_after.unwrap_or(1).clamp(1, 30));
+                forward.split(&lane, &id, &|env| {
+                    if wrong.contains(&env) { Some(None) } else { sealed.contains(&env).then_some(Some(wait)) }
+                });
+            }
+            (Some(hyper::StatusCode::SERVICE_UNAVAILABLE), Ok(a)) => {
+                set_reachable(&lane, true);
                 forward.stats.retries.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_secs(retry.unwrap_or(1).clamp(1, 30))).await;
+                tokio::time::sleep(Duration::from_secs(a.retry_after.unwrap_or(1).clamp(1, 30))).await;
             }
-            other => {
-                match &other {
-                    Ok((status, _)) => {
-                        tracing::warn!(batch = %id, %status, "oxa-analytics answered unexpectedly; retrying")
+            _ => {
+                match &answer {
+                    Ok(a) => {
+                        tracing::warn!(batch = %id, status = %a.status, "oxa-analytics answered unexpectedly; retrying")
                     }
                     Err(err) => tracing::debug!(batch = %id, error = %err, "forwarding failed; retrying"),
                 }
-                forward.set_reachable(other.is_ok());
+                set_reachable(&lane, answer.is_ok());
                 forward.stats.retries.fetch_add(1, Ordering::Relaxed);
+                if answer.is_err() {
+                    forward.reroute_if_moved(&lane, &id);
+                }
                 if forward.closed.load(Ordering::Acquire) {
-                    tracing::warn!(events = forward.buffered(), "stopping with v2 events not forwarded");
+                    tracing::warn!(shard = %lane.shard, events = lane.lock().iter().map(Batch::events).sum::<usize>(),
+                        "stopping with v2 events not forwarded");
                     return;
                 }
                 tokio::time::sleep(backoff).await;
@@ -417,16 +677,43 @@ async fn run(forward: Arc<Forward>) {
     }
 }
 
-pub fn spawn(forward: Arc<Forward>) -> JoinHandle<()> {
-    tokio::spawn(run(forward))
+/// Routes waiting lines and keeps the map fresh until closed and empty.
+async fn run_router(forward: Arc<Forward>, state: AppState) {
+    loop {
+        if let Err(err) = forward.map.refresh(&state.db, &state.keyring, false).await {
+            tracing::warn!(error = %err, "refreshing the analytics shard map failed");
+        }
+        let left = forward.route(&state).await;
+        if forward.closed.load(Ordering::Acquire) && left == 0 {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(500), forward.kick.notified()).await;
+    }
+}
+
+pub fn spawn(forward: Arc<Forward>, state: AppState) -> JoinHandle<()> {
+    tokio::spawn(run_router(forward, state))
 }
 
 /// Sends what is left, for at most `wait`.
-pub async fn shutdown(forward: &Forward, mut task: JoinHandle<()>, wait: Duration) {
+pub async fn shutdown(forward: &Forward, mut router: JoinHandle<()>, wait: Duration) {
     forward.closed.store(true, Ordering::Release);
     forward.kick.notify_one();
-    if tokio::time::timeout(wait, &mut task).await.is_err() {
+    for lane in forward.lanes().values() {
+        lane.kick.notify_one();
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    let drained = async {
+        let _ = (&mut router).await;
+        while forward.buffered() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    if tokio::time::timeout_at(deadline, drained).await.is_err() {
         tracing::warn!(events = forward.buffered(), "v2 forward buffer not sent in time; dropping the rest");
+    }
+    router.abort();
+    for task in forward.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..) {
         task.abort();
     }
 }
@@ -437,14 +724,20 @@ mod tests {
     use super::*;
     use crate::analytics::event::{Target, WireEvent};
 
-    fn config() -> ForwardConfig {
-        ForwardConfig { shard: ShardAddr::Unix("/nonexistent".into()), token: None }
+    fn shard(id: Uuid) -> Shard {
+        Shard {
+            id,
+            name: "s".into(),
+            addr: ShardAddr::Unix("/nonexistent".into()),
+            token: None,
+            state: "active".into(),
+        }
     }
 
-    fn chunk(events: usize) -> Chunk {
+    fn chunk(env: Uuid, events: usize) -> Chunk {
         let mut chunk = Chunk::with_capacity(events);
         let t = chunk.add_target(Arc::new(Target {
-            environment_id: Uuid::nil(),
+            environment_id: env,
             project_id: Uuid::nil(),
             offset_s: 0,
             excluded_paths: vec![],
@@ -468,7 +761,9 @@ mod tests {
         assert!(parse_map(&[]).0.is_none());
         let (on, errors) = parse_map(&[("ANALYTICS_V2", "on")]);
         assert!(errors.is_empty());
-        assert_eq!(on.unwrap().shard, ShardAddr::Unix("/run/oxarium/analytics.sock".into()));
+        assert_eq!(on.unwrap().shard, Some(ShardAddr::Unix("/run/oxarium/analytics.sock".into())));
+        let (cloud, _) = parse_map(&[("ANALYTICS_V2", "on"), ("OXARIUM_EDITION", "cloud")]);
+        assert_eq!(cloud.unwrap().shard, None, "the cloud's shards come from the table");
         let (_, errors) = parse_map(&[("ANALYTICS_V2", "on"), ("ANALYTICS_V2_SHARD", "http://10.0.0.5:8700")]);
         assert!(errors[0].contains("TOKEN_FILE"), "{errors:?}");
         let (_, errors) = parse_map(&[("ANALYTICS_V2", "on"), ("ANALYTICS_V2_SHARD", "https://x")]);
@@ -477,35 +772,88 @@ mod tests {
 
     #[test]
     fn batches_merge_until_sent_and_the_oldest_go_when_full() {
-        let f = Forward::new(config());
-        f.enqueue(&[chunk(3)]);
-        f.enqueue(&[chunk(2)]);
-        assert_eq!((f.lock().len(), f.buffered()), (1, 5), "one open batch");
+        let (s, env) = (Uuid::now_v7(), Uuid::now_v7());
+        let f = Arc::new(Forward::new(ShardMap::with(vec![shard(s)], &[(env, s)])));
+        f.enqueue(&[chunk(env, 3)]);
+        f.enqueue(&[chunk(env, 2)]);
+        let lane = f.lane(s);
+        assert_eq!((lane.lock().len(), f.buffered()), (1, 5), "one open batch");
         // Not due yet; closing makes it due.
-        assert!(f.due().is_none());
+        assert!(f.due(&lane).is_none());
         f.closed.store(true, Ordering::Release);
-        let (id, body) = f.due().unwrap();
+        let (id, body, events) = f.due(&lane).unwrap();
+        assert_eq!(events, 5);
         assert_eq!(body.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count(), 5);
         let line: serde_json::Value = serde_json::from_slice(body.split(|b| *b == b'\n').next().unwrap()).unwrap();
         assert_eq!((line["name"].as_str(), line["visitor"].as_str()), (Some("pageview"), Some("00000000000000ff")));
         // A sealed batch takes no more events and keeps its id and body.
-        f.enqueue(&[chunk(1)]);
-        assert_eq!(f.lock().len(), 2);
-        assert_eq!(f.due().unwrap(), (id.clone(), body));
-        f.done(&id, true);
+        f.enqueue(&[chunk(env, 1)]);
+        assert_eq!(lane.lock().len(), 2);
+        assert_eq!(f.due(&lane).unwrap(), (id.clone(), body, 5));
+        f.done(&lane, &id, true);
         assert_eq!((f.buffered(), f.stats.forwarded.load(Ordering::Relaxed)), (1, 5));
 
         // Unreachable: ingest is never refused; past the limit the oldest go.
-        let f = Forward::new(config());
-        f.reachable.store(false, Ordering::Relaxed);
+        let f = Arc::new(Forward::new(ShardMap::with(vec![shard(s)], &[(env, s)])));
+        f.lane(s).reachable.store(false, Ordering::Relaxed);
         for _ in 0..5 {
-            f.enqueue(&[chunk(BATCH_EVENTS)]);
+            f.enqueue(&[chunk(env, BATCH_EVENTS)]);
         }
         assert!(f.has_room());
         assert_eq!(f.buffered(), BUFFER_EVENTS);
         assert_eq!(f.stats.dropped.load(Ordering::Relaxed), BATCH_EVENTS as u64);
         // Reachable and full: ingest waits.
-        f.reachable.store(true, Ordering::Relaxed);
+        f.lane(s).reachable.store(true, Ordering::Relaxed);
         assert!(!f.has_room());
+    }
+
+    #[test]
+    fn refused_environments_go_back_and_the_rest_gets_a_new_id() {
+        let (s, a, b) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let f = Arc::new(Forward::new(ShardMap::with(vec![shard(s)], &[(a, s), (b, s)])));
+        // A place nobody knows yet waits for the router.
+        let c = Uuid::now_v7();
+        f.enqueue(&[chunk(a, 2), chunk(b, 3), chunk(c, 1)]);
+        assert_eq!((f.buffered(), f.loose().len()), (6, 1));
+        let lane = f.lane(s);
+        f.closed.store(true, Ordering::Release);
+        let (id, _, events) = f.due(&lane).unwrap();
+        assert_eq!(events, 5);
+        let bytes_before = f.bytes.load(Ordering::Relaxed);
+
+        // `b` is elsewhere: its 3 lines go back; `a`'s 2 lines stay under a new id.
+        assert_eq!(f.split(&lane, &id, &|env| (env == b).then_some(None)), 3);
+        let (new_id, body, events) = f.due(&lane).unwrap();
+        assert_ne!(new_id, id);
+        assert_eq!(events, 2);
+        assert!(body.split(|x| *x == b'\n').filter(|l| !l.is_empty()).all(|l| {
+            let v: serde_json::Value = serde_json::from_slice(l).unwrap();
+            v["environment_id"] == serde_json::json!(a)
+        }));
+        assert_eq!((f.buffered(), f.loose().len()), (6, 4), "nothing lost, nothing counted twice");
+        assert_eq!(f.bytes.load(Ordering::Relaxed), bytes_before);
+        assert_eq!(f.stats.rerouted.load(Ordering::Relaxed), 3);
+
+        // All of a batch going back leaves the lane empty.
+        assert_eq!(f.split(&lane, &new_id, &|_| Some(None)), 2);
+        assert!(lane.lock().is_empty());
+        assert_eq!(f.buffered(), 6);
+    }
+
+    #[test]
+    fn answers_name_the_environments() {
+        let env = Uuid::now_v7();
+        let answer = |status, body: serde_json::Value| ShardAnswer {
+            status,
+            retry_after: None,
+            body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+        };
+        let conflict = answer(
+            hyper::StatusCode::CONFLICT,
+            serde_json::json!({ "code": "wrong_shard", "environments": { "wrong_shard": [env], "sealed": [] } }),
+        );
+        assert_eq!(conflict.elsewhere(), Some((vec![env], vec![])));
+        let busy = answer(hyper::StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({ "code": "busy" }));
+        assert_eq!(busy.elsewhere(), None);
     }
 }

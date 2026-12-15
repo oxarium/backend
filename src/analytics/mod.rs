@@ -26,6 +26,7 @@ pub mod event;
 pub mod forward;
 pub mod numbers;
 pub mod salt;
+pub mod shards;
 pub mod track;
 
 use std::collections::VecDeque;
@@ -172,6 +173,16 @@ impl Analytics {
 
     /// Whether `events` more fit. An empty queue takes any batch, so one
     /// larger than the queue is not refused forever.
+    /// The v2 forwarder (and shard map), made on first use when v2 is on.
+    pub fn forwarder(&self, config: Option<&forward::ForwardConfig>) -> Option<Arc<forward::Forward>> {
+        let config = config?;
+        Some(
+            self.forward
+                .get_or_init(|| Arc::new(forward::Forward::new(shards::ShardMap::new(Some(config.clone())))))
+                .clone(),
+        )
+    }
+
     pub fn has_room(&self, events: usize) -> bool {
         let queued = self.queued();
         let room = (queued == 0 || queued + events <= self.capacity)
@@ -311,10 +322,9 @@ async fn write(state: &AppState, batch: &[Chunk]) {
 
 async fn run(state: AppState) {
     let analytics = &state.analytics;
-    let forwarder = state.config.analytics_v2.clone().map(|config| {
-        let forward = analytics.forward.get_or_init(|| Arc::new(forward::Forward::new(config))).clone();
-        (forward.clone(), forward::spawn(forward))
-    });
+    let forwarder = analytics
+        .forwarder(state.config.analytics_v2.as_ref())
+        .map(|forward| (forward.clone(), forward::spawn(forward, state.clone())));
     loop {
         analytics.busy.store(true, Ordering::Release);
         loop {
@@ -364,6 +374,7 @@ pub async fn maintenance(state: &AppState) {
     state.analytics.answers.purge_expired();
     salt::rotate(state).await;
     numbers::maintenance(state).await;
+    crate::service::analytics_shards::poll_health(state).await;
     if !state.analytics.passes.fetch_add(1, Ordering::Relaxed).is_multiple_of(PURGE_EVERY) {
         return;
     }

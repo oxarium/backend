@@ -7,6 +7,7 @@ pub mod admin_console;
 pub mod agents_md;
 pub mod alerts;
 pub mod analytics;
+pub mod analytics_shards;
 pub mod analytics_v2;
 pub mod approvals;
 pub mod attributes;

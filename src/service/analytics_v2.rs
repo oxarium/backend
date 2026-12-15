@@ -28,7 +28,7 @@ pub const POST_KINDS: [&str; 6] = ["query", "overview", "funnel", "retention", "
 /// `kind`: one of [`POST_KINDS`], or `realtime`.
 pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: &str, body: Value) -> AppResult<Bytes> {
     ensure_enabled(state)?;
-    let Some(config) = &state.config.analytics_v2 else {
+    let Some(forward) = state.analytics.forwarder(state.config.analytics_v2.as_ref()) else {
         return Err(AppError::not_supported("analytics v2"));
     };
     let environment = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
@@ -55,13 +55,32 @@ pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: 
     body.insert("environment_id".into(), Value::String(environment.id.to_string()));
     let request = Bytes::from(serde_json::to_vec(&Value::Object(body)).map_err(AppError::internal)?);
     let path = format!("/internal/v1/query/{kind}");
-    let answer = match forward::call(config, &path, "application/json", None, request, QUERY_TIMEOUT).await {
-        Ok(answer) => answer,
-        Err(err) => {
-            tracing::warn!(error = %err, "oxa-analytics did not answer a query");
+    // A shard that no longer owns the environment says so (`409`): ask the
+    // database where it went, once.
+    let mut answer = None;
+    for _ in 0..2 {
+        let Some(shard) = forward.map.resolve(&state.db, &state.keyring, environment.id).await? else {
             return Err(AppError::analytics_unavailable(5));
+        };
+        if shard.state == "down" {
+            return Err(AppError::analytics_unavailable(30));
         }
-    };
+        let got =
+            match forward::call(&shard, &path, "application/json", None, Some(request.clone()), QUERY_TIMEOUT).await {
+                Ok(got) => got,
+                Err(err) => {
+                    tracing::warn!(error = %err, shard = %shard.name, "oxa-analytics did not answer a query");
+                    return Err(AppError::analytics_unavailable(5));
+                }
+            };
+        if got.status == hyper::StatusCode::CONFLICT && got.elsewhere().is_some() {
+            forward.map.forget(&[environment.id]);
+            continue;
+        }
+        answer = Some(got);
+        break;
+    }
+    let Some(answer) = answer else { return Err(AppError::analytics_unavailable(1)) };
     if let Some(hash) = statement_hash {
         let duration_ms = serde_json::from_slice::<Value>(&answer.body).ok().and_then(|a| a["duration_ms"].as_u64());
         let audit = AuditCtx::from_caller(caller);

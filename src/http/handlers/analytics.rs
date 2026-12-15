@@ -6,9 +6,11 @@ use axum::response::IntoResponse;
 use http::StatusCode;
 
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, OperatorAuth};
 use crate::http::handlers::path_id;
+use crate::models::DataList;
 use crate::service::analytics::{self as service, AnalyticsQuery, SettingsUpdate};
+use crate::service::analytics_shards as shards;
 use crate::service::workspaces::ConfirmNameRequest;
 use crate::state::AppState;
 
@@ -75,4 +77,61 @@ pub async fn update_settings(
     ApiJson(req): ApiJson<SettingsUpdate>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::update_settings(&state, &caller, path_id(&project_id)?, req).await?))
+}
+
+// ------------------------------------------------- analytics v2 shards (operators)
+
+pub async fn shards_list(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: shards::list(&state).await? }))
+}
+
+pub async fn shards_register(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    ApiJson(body): ApiJson<shards::Register>,
+) -> AppResult<impl IntoResponse> {
+    Ok((StatusCode::CREATED, Json(shards::register(&state, &op.caller, body).await?)))
+}
+
+pub async fn shards_update(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(shard_id): Path<String>,
+    ApiJson(body): ApiJson<shards::Change>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(shards::update(&state, &op.caller, path_id(&shard_id)?, body).await?))
+}
+
+pub async fn shards_delete(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(shard_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    shards::delete(&state, &op.caller, path_id(&shard_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn shards_rebuild(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(shard_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok((StatusCode::ACCEPTED, Json(shards::rebuild(&state, &op.caller, path_id(&shard_id)?).await?)))
+}
+
+pub async fn placement(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Path(environment_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(shards::placement(&state, path_id(&environment_id)?).await?))
+}
+
+pub async fn move_environment(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(environment_id): Path<String>,
+    ApiJson(body): ApiJson<shards::MoveTo>,
+) -> AppResult<impl IntoResponse> {
+    Ok((StatusCode::ACCEPTED, Json(shards::start_move(&state, &op.caller, path_id(&environment_id)?, body).await?)))
 }
