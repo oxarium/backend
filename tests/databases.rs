@@ -4011,3 +4011,105 @@ async fn restore_elsewhere_says_when_backup_storage_is_not_configured() {
     r.assert(StatusCode::CONFLICT, "database_not_ready");
     assert!(r.text.contains("Backup storage is not configured"), "{}", r.text);
 }
+
+/// Backup downloads (database.md "Retention by plan"): a throwaway restore of
+/// the backup dumps it to a presigned URL; the link is handed out only from
+/// the download itself, admin+ only, one at a time and three a day.
+#[tokio::test]
+async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "dumped").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let spare = c.node("db-free", "db-2").await;
+    let name = "base_000000010000000000000002";
+    sqlx::query(
+        "INSERT INTO database_backups (database_id, name, started_at, finished_at, size_bytes) \
+         VALUES ($1, $2, now() - interval '2 days', now() - interval '2 days', 8192)",
+    )
+    .bind(id)
+    .bind(name)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let copies = |desired: &Value| -> Vec<Value> {
+        postgres_instances(desired).into_iter().filter(|i| i["spec"]["init"]["mode"] == "dump").collect()
+    };
+
+    // Unknown backup; a viewer may not.
+    let path = |b: &str| format!("/v1/databases/{id}/backups/{b}/download");
+    app.post(&path("base_000000010000000000000009"), auth, json!({}))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+    let viewer = app.add_member(auth, c.owner.workspace_id, "viewer@example.com", "viewer").await;
+    let refused = app.post(&path(name), &viewer.auth, json!({})).await;
+    assert!(matches!(refused.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{}", refused.text);
+
+    let r = app.post(&path(name), auth, json!({})).await;
+    r.assert(StatusCode::ACCEPTED, "");
+    assert_eq!(
+        (&r.body["status"], &r.body["backup"], &r.body["url"]),
+        (&json!("preparing"), &json!(name), &Value::Null)
+    );
+    let download = uuid_at(&r.body, "/id");
+    app.post(&path(name), auth, json!({})).await.assert(StatusCode::CONFLICT, "database_busy");
+    assert_eq!(c.audit_actions("database.backup_download_requested").await.len(), 1);
+
+    // Placed on the other node, a throwaway copy with the upload URL.
+    c.pass().await;
+    let placed = copies(&spare.desired(0, 0).await.body);
+    assert_eq!(placed.len(), 1, "on the spare node");
+    let init = &placed[0]["spec"]["init"];
+    assert_eq!(init["target"], json!({ "backup": name }));
+    assert!(init["dump"]["upload_url"].as_str().unwrap().contains(&format!("dumps/{id}/{download}.dump")));
+    assert_eq!(placed[0]["spec"]["sleep_after_s"], Value::Null);
+    // Users never see the URL the node uploads to, nor a link before it is ready.
+    let one = format!("/v1/databases/{id}/downloads/{download}");
+    assert_eq!(app.get(&one, auth).await.body["url"], Value::Null);
+
+    // The agent reports the dump: ready, with a link from GET of the download only.
+    let mut report = c.instance_report(&placed[0], Some("running")).await;
+    report["postgres"]["dump"] = json!({ "result": "passed", "at": "2026-12-15T03:00:00Z", "restore_ms": 900,
+                                          "dump_ms": 40, "size_bytes": 7_340_032, "error": null });
+    let generation = spare.desired(0, 0).await.body["generation"].as_i64().unwrap();
+    spare.report(generation, json!([report]), json!([])).await.assert(200, "");
+    c.pass().await;
+    assert!(copies(&spare.desired(0, 0).await.body).is_empty(), "the copy is removed");
+    let ready = app.get(&one, auth).await;
+    ready.assert(StatusCode::OK, "");
+    assert_eq!(
+        (&ready.body["status"], &ready.body["size_bytes"]),
+        (&json!("ready"), &json!(7_340_032)),
+        "{}",
+        ready.text
+    );
+    let url = ready.body["url"].as_str().unwrap();
+    assert!(url.contains(&format!("dumps/{id}/{download}.dump")) && url.contains("X-Amz-Signature"), "{url}");
+    assert!(ready.body["expires_at"].is_string() && ready.body["url_expires_at"].is_string());
+    let list = app.get(&format!("/v1/databases/{id}/downloads"), auth).await;
+    assert_eq!(list.body["data"][0]["id"], download.to_string());
+    assert_eq!(list.body["data"][0]["url"], Value::Null, "the list hands out no links");
+
+    // A copy that cannot restore: failed, without the agent's words.
+    app.post(&path(name), auth, json!({})).await.assert(StatusCode::ACCEPTED, "");
+    c.pass().await;
+    let copy = copies(&spare.desired(0, 0).await.body).pop().expect("placed");
+    let mut report = c.instance_report(&copy, Some("failed")).await;
+    report["message"] = json!("restore failed: /var/lib/oxarium/volumes/x on node db-2");
+    let generation = spare.desired(0, 0).await.body["generation"].as_i64().unwrap();
+    spare.report(generation, json!([report]), json!([])).await.assert(200, "");
+    c.pass().await;
+    let failed = &app.get(&format!("/v1/databases/{id}/downloads"), auth).await.body["data"][0];
+    assert_eq!((&failed["status"], &failed["error"]), (&json!("failed"), &json!("the backup could not be restored")));
+
+    // Three a day.
+    app.post(&path(name), auth, json!({})).await.assert(StatusCode::ACCEPTED, "");
+    sqlx::query("UPDATE backup_downloads SET status = 'failed' WHERE status = 'preparing'")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.post(&path(name), auth, json!({})).await.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    c.drop_test_databases().await;
+}

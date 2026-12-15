@@ -117,6 +117,32 @@ pub async fn backups(
     Ok(Json(service::backups(&state, &caller, path_id(&database_id)?).await?))
 }
 
+/// `POST /v1/databases/{id}/backups/{backup}/download` (database.md "Retention by plan").
+pub async fn request_download(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((database_id, backup)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    let download = service::request_download(&state, &caller, path_id(&database_id)?, &backup).await?;
+    Ok((http::StatusCode::ACCEPTED, Json(download)))
+}
+
+pub async fn downloads(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: service::downloads(&state, &caller, path_id(&database_id)?).await? }))
+}
+
+pub async fn download(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((database_id, download_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::download(&state, &caller, path_id(&database_id)?, path_id(&download_id)?).await?))
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct AnnotationQuery {
     pub range: Option<String>,

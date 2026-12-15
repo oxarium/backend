@@ -328,6 +328,81 @@ pub async fn get(state: &AppState, caller: &Caller, database_id: Uuid) -> AppRes
     Ok(present(&row))
 }
 
+/// `POST /v1/databases/{id}/backups/{backup}/download` (database.md
+/// "Retention by plan"): a pg_dump of the backup, prepared by a throwaway
+/// restore. Admin+ humans: it hands out all the data.
+pub async fn request_download(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    backup: &str,
+) -> AppResult<crate::db::downloads::Download> {
+    use crate::db::downloads;
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Admin)?;
+    if state.config.databases.backup.is_none() {
+        return Err(AppError::not_supported("backup downloads (no backup storage)"));
+    }
+    ensure_serving(&row)?;
+    let out_of_range = |detail: &str| AppError::unprocessable(ErrorCode::RestoreTargetOutOfRange, detail);
+    let backups = repo::databases::backups(&state.db, row.id).await?;
+    let Some(b) = backups.iter().find(|b| b.name == backup) else {
+        return Err(out_of_range("No retained backup has this name."));
+    };
+    if let Some(days) = row.download_days
+        && b.finished_at < OffsetDateTime::now_utc() - time::Duration::days(i64::from(days))
+    {
+        return Err(out_of_range("The backup is older than the plan's download window."));
+    }
+    let (today, preparing) = downloads::recent(&state.db, row.id).await?;
+    if preparing {
+        return Err(AppError::conflict(ErrorCode::DatabaseBusy, "A download of this database is being prepared."));
+    }
+    if today >= downloads::PER_DAY {
+        return Err(AppError::rate_limited(3600));
+    }
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let id = Uuid::now_v7();
+    let created = downloads::insert(&mut *tx, id, row.id, &b.name, &audit.actor.name)
+        .await?
+        .ok_or_else(|| AppError::conflict(ErrorCode::DatabaseBusy, "A download of this database is being prepared."))?;
+    audit_db(
+        &mut tx,
+        &audit,
+        &row,
+        "database.backup_download_requested",
+        json!({ "backup": b.name, "download_id": id }),
+    )
+    .await?;
+    // The controller places the copy on its next pass.
+    Effects { kick: true, ..Effects::default() }.commit(state, tx).await?;
+    downloads::view(state, &created, false)
+}
+
+pub async fn downloads(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+) -> AppResult<Vec<crate::db::downloads::Download>> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Admin)?;
+    let rows = crate::db::downloads::list(&state.db, row.id).await?;
+    rows.iter().map(|d| crate::db::downloads::view(state, d, false)).collect()
+}
+
+pub async fn download(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    id: Uuid,
+) -> AppResult<crate::db::downloads::Download> {
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Admin)?;
+    let d = crate::db::downloads::get(&state.db, row.id, id).await?.ok_or_else(AppError::not_found)?;
+    crate::db::downloads::view(state, &d, true)
+}
+
 pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<BackupList> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
