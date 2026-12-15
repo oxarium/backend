@@ -125,10 +125,7 @@ const NOT_CARRIED: [(&str, &str); 8] = [
         "credentials of Biome's sign-in; users sign in once on the workspace host",
     ),
     ("the Aplikasi's client secret", "Biome keeps only its SHA-256; the project's server key replaces it"),
-    (
-        "account.wallet_topups not paid",
-        "top-ups still open at Biome; paid ones already are ledger entries",
-    ),
+    ("account.wallet_topups not paid", "top-ups still open at Biome; paid ones already are ledger entries"),
     (
         "account.platform_user_addresses, platform.tenants, tenant.*, shop.*",
         "Biome's storefront: a product's own data, not part of MG-01",
@@ -285,9 +282,12 @@ pub async fn survey(src: &mut SourceConn, prefix: &str) -> Result<BiomeReport, J
         report.payments = c.first().copied().unwrap_or(0);
     }
     if exists(src, "account.plan_grants").await? {
-        let c: Vec<u64> =
-            rows_with(src, "SELECT to_jsonb(count(*)) FROM account.plan_grants WHERE client_id = $1::uuid", vec![p(app_id)])
-                .await?;
+        let c: Vec<u64> = rows_with(
+            src,
+            "SELECT to_jsonb(count(*)) FROM account.plan_grants WHERE client_id = $1::uuid",
+            vec![p(app_id)],
+        )
+        .await?;
         report.plan_grants = c.first().copied().unwrap_or(0);
     }
 
@@ -302,10 +302,18 @@ pub async fn survey(src: &mut SourceConn, prefix: &str) -> Result<BiomeReport, J
         listed.push(("gateway_clients.allowed_ips", Some(format!("{} ranges", raw["allowed_ips"])), gateway));
     }
     if raw["manual_transfers"].as_bool() == Some(true) {
-        listed.push(("gateway_clients.manual_transfers", Some("true".to_owned()), "set up a manual payment connection"));
+        listed.push((
+            "gateway_clients.manual_transfers",
+            Some("true".to_owned()),
+            "set up a manual payment connection",
+        ));
     }
     if raw["play_packages"].as_array().is_some_and(|a| !a.is_empty()) {
-        listed.push(("gateway_clients.play_packages", Some(raw["play_packages"].to_string()), "there is no Google Play billing"));
+        listed.push((
+            "gateway_clients.play_packages",
+            Some(raw["play_packages"].to_string()),
+            "there is no Google Play billing",
+        ));
     }
     if report.wallet.grants > 0 {
         listed.push((
@@ -599,11 +607,7 @@ pub async fn write_consents(
 
 /// The Aplikasi's name, logo and redirect URIs onto the project's sign-in
 /// settings: added to what is there, never replacing a value.
-pub async fn apply_app(
-    state: &crate::state::AppState,
-    project_id: Uuid,
-    app: &AppConfig,
-) -> Result<Value, JobError> {
+pub async fn apply_app(state: &crate::state::AppState, project_id: Uuid, app: &AppConfig) -> Result<Value, JobError> {
     let mut tx = state.db.begin().await?;
     crate::repo::projects::lock(&mut tx, project_id).await?;
     let mut row = crate::repo::enduser::project_settings(&mut *tx, project_id)
@@ -753,7 +757,9 @@ pub async fn write_ledger(
             };
             let resolved: Option<Value> = ws
                 .query_opt(
-                    &format!("SELECT jsonb_build_object('id', {RESOLVE}) FROM (SELECT $1::uuid AS id, $2::text AS email) s"),
+                    &format!(
+                        "SELECT jsonb_build_object('id', {RESOLVE}) FROM (SELECT $1::uuid AS id, $2::text AS email) s"
+                    ),
                     crate::params![id, email],
                 )
                 .await
@@ -766,29 +772,25 @@ pub async fn write_ledger(
             loop {
                 lease()?;
                 let page: Vec<Entry> = match &cursor {
-                    None => {
-                        rows_with(
-                            src,
-                            "SELECT jsonb_build_object('id', id, 'amount', amount, 'kind', kind, 'reference', reference, \
+                    None => rows_with(
+                        src,
+                        "SELECT jsonb_build_object('id', id, 'amount', amount, 'kind', kind, 'reference', reference, \
                                     'description', description, 'created_at', created_at) \
                                FROM account.wallet_entries WHERE platform_user_id = $1::uuid \
                               ORDER BY created_at, id LIMIT 1000",
-                            vec![p(id)],
-                        )
-                        .await?
-                    }
-                    Some((at, last)) => {
-                        rows_with(
-                            src,
-                            "SELECT jsonb_build_object('id', id, 'amount', amount, 'kind', kind, 'reference', reference, \
+                        vec![p(id)],
+                    )
+                    .await?,
+                    Some((at, last)) => rows_with(
+                        src,
+                        "SELECT jsonb_build_object('id', id, 'amount', amount, 'kind', kind, 'reference', reference, \
                                     'description', description, 'created_at', created_at) \
                                FROM account.wallet_entries WHERE platform_user_id = $1::uuid \
                                 AND (created_at, id) > ($2::timestamptz, $3::uuid) \
                               ORDER BY created_at, id LIMIT 1000",
-                            vec![p(id), p(at), p(last)],
-                        )
-                        .await?
-                    }
+                        vec![p(id), p(at), p(last)],
+                    )
+                    .await?,
                 };
                 let Some(tail) = page.last() else { break };
                 cursor = Some((tail.created_at.clone(), tail.id));
@@ -971,16 +973,16 @@ fn mapped(map: &BTreeMap<Uuid, Uuid>, raw: &Value) -> Value {
     raw.as_str().and_then(|s| Uuid::try_parse(s).ok()).and_then(|id| map.get(&id)).map_or(Value::Null, |u| json!(u))
 }
 
-async fn run_dst<T: super::source::Stream>(dst: &mut PgConn<T>, sql: &str, params: Vec<Option<String>>) -> Result<u64, JobError> {
+async fn run_dst<T: super::source::Stream>(
+    dst: &mut PgConn<T>,
+    sql: &str,
+    params: Vec<Option<String>>,
+) -> Result<u64, JobError> {
     let results = dst.pipeline(&[Statement { sql, params }], 0).await.map_err(|e| {
         tracing::warn!(error = %e, "biome import: project database statement failed");
         JobError::new("internal", "Writing the history to the project database failed.")
     })?;
-    Ok(results
-        .first()
-        .and_then(|r| r.command_tag.rsplit(' ').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0))
+    Ok(results.first().and_then(|r| r.command_tag.rsplit(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0))
 }
 
 /// Writes `biome.payments`, `biome.plan_grants` and `biome.user_map` into a

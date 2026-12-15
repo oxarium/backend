@@ -37,7 +37,10 @@ pub async fn llms() -> Response {
 
 pub async fn llms_full(headers: HeaderMap) -> Response {
     if accepts_gzip(&headers) {
-        return ([(CONTENT_TYPE, TEXT), (CACHE_CONTROL, CACHE), (CONTENT_ENCODING, "gzip"), (VARY, "accept-encoding")], LLMS_FULL_GZ)
+        return (
+            [(CONTENT_TYPE, TEXT), (CACHE_CONTROL, CACHE), (CONTENT_ENCODING, "gzip"), (VARY, "accept-encoding")],
+            LLMS_FULL_GZ,
+        )
             .into_response();
     }
     ([(CONTENT_TYPE, TEXT), (CACHE_CONTROL, CACHE), (VARY, "accept-encoding")], LLMS_FULL).into_response()

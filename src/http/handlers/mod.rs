@@ -2,10 +2,10 @@
 
 pub mod admin;
 pub mod admin_console;
+pub mod agents;
 pub mod alerts;
 pub mod analytics;
 pub mod approvals;
-pub mod agents;
 pub mod attributes;
 pub mod auth;
 pub mod billing;

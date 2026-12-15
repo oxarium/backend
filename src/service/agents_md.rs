@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::domain::ApprovalAction;
 use crate::error::{AppError, AppResult};
 use crate::principal::Caller;
-use crate::service::{attributes, compute, databases, enduser_auth, environments, ledgers, projects, variables};
 use crate::service::billing::products;
+use crate::service::{attributes, compute, databases, enduser_auth, environments, ledgers, projects, variables};
 use crate::state::AppState;
 
 /// The lines `oxa agents-md` writes between in `AGENTS.md`.
@@ -48,12 +48,21 @@ fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().replace(['<', '>'], "")
 }
 
-pub async fn render(state: &AppState, caller: &Caller, project_id: Uuid, environment_id: Option<Uuid>) -> AppResult<String> {
+pub async fn render(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    environment_id: Option<Uuid>,
+) -> AppResult<String> {
     let project = json(&projects::get(state, caller, project_id).await?);
     let envs: Vec<Value> = environments::list(state, caller, project_id).await?.iter().map(json).collect();
     let env = match environment_id {
-        Some(id) => envs.iter().find(|e| s(e, "id") == Some(id.to_string().as_str())).ok_or_else(AppError::not_found)?,
-        None => envs.iter().find(|e| s(e, "kind") == Some("production")).or(envs.first()).ok_or_else(AppError::not_found)?,
+        Some(id) => {
+            envs.iter().find(|e| s(e, "id") == Some(id.to_string().as_str())).ok_or_else(AppError::not_found)?
+        }
+        None => {
+            envs.iter().find(|e| s(e, "kind") == Some("production")).or(envs.first()).ok_or_else(AppError::not_found)?
+        }
     };
     let env_id: Uuid = s(env, "id").and_then(|i| i.parse().ok()).ok_or_else(AppError::not_found)?;
     let env_name = s(env, "name").unwrap_or("production");
@@ -73,16 +82,20 @@ pub async fn render(state: &AppState, caller: &Caller, project_id: Uuid, environ
     let attrs: Vec<Value> = optional(attributes::list_project(state, caller, project_id).await)?
         .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
         .unwrap_or_default();
-    let products: Vec<Value> = optional(products::list(state, caller, project_id, products::ListQuery::default()).await)?
-        .map(|v| v.iter().map(json).filter(|p| p.get("active") != Some(&Value::Bool(false))).collect())
-        .unwrap_or_default();
+    let products: Vec<Value> =
+        optional(products::list(state, caller, project_id, products::ListQuery::default()).await)?
+            .map(|v| v.iter().map(json).filter(|p| p.get("active") != Some(&Value::Bool(false))).collect())
+            .unwrap_or_default();
     let workspace_id: Option<Uuid> = s(&project, "workspace_id").and_then(|i| i.parse().ok());
     let ledgers: Vec<Value> = match workspace_id {
         Some(ws) => optional(ledgers::list(state, caller, ws).await)?
             .map(|v| {
                 v.iter()
                     .map(json)
-                    .filter(|l| s(l, "scope") == Some("workspace") || s(l, "project_id") == Some(project_id.to_string().as_str()))
+                    .filter(|l| {
+                        s(l, "scope") == Some("workspace")
+                            || s(l, "project_id") == Some(project_id.to_string().as_str())
+                    })
                     .collect()
             })
             .unwrap_or_default(),
@@ -124,7 +137,9 @@ pub async fn render(state: &AppState, caller: &Caller, project_id: Uuid, environ
         if let Some(root) = s(svc, "root").filter(|r| *r != ".") {
             let _ = writeln!(md, "  - root: {}", code(root));
         }
-        for (key, label) in [("build", "build"), ("start", "start"), ("output", "output"), ("schedule", "schedule (UTC)")] {
+        for (key, label) in
+            [("build", "build"), ("start", "start"), ("output", "output"), ("schedule", "schedule (UTC)")]
+        {
             if let Some(v) = s(&cfg, key) {
                 let _ = writeln!(md, "  - {label}: {}", code(v));
             }
@@ -136,13 +151,21 @@ pub async fn render(state: &AppState, caller: &Caller, project_id: Uuid, environ
 
     if let Some(vars) = &vars {
         let _ = writeln!(md, "## Variables of {}\n", code(env_name));
-        let _ = writeln!(md, "Names only: values are write-only. Set one with `oxa vars set NAME --env {env_name}` (the value is read from stdin).\n");
+        let _ = writeln!(
+            md,
+            "Names only: values are write-only. Set one with `oxa vars set NAME --env {env_name}` (the value is read from stdin).\n"
+        );
         if vars.is_empty() {
             let _ = writeln!(md, "None.");
         }
         for v in vars {
             let managed = v.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            let _ = writeln!(md, "- {}{}", code(s(v, "key").unwrap_or("")), if managed { " (managed by the platform)" } else { "" });
+            let _ = writeln!(
+                md,
+                "- {}{}",
+                code(s(v, "key").unwrap_or("")),
+                if managed { " (managed by the platform)" } else { "" }
+            );
         }
         let _ = writeln!(md);
     }
@@ -185,10 +208,22 @@ pub async fn render(state: &AppState, caller: &Caller, project_id: Uuid, environ
     if !products.is_empty() || !ledgers.is_empty() {
         let _ = writeln!(md, "## Billing\n");
         for p in &products {
-            let _ = writeln!(md, "- product {}: {} ({})", code(s(p, "key").unwrap_or("")), plain(s(p, "name").unwrap_or("")), s(p, "kind").unwrap_or("?"));
+            let _ = writeln!(
+                md,
+                "- product {}: {} ({})",
+                code(s(p, "key").unwrap_or("")),
+                plain(s(p, "name").unwrap_or("")),
+                s(p, "kind").unwrap_or("?")
+            );
         }
         for l in &ledgers {
-            let _ = writeln!(md, "- ledger {} in {} ({})", code(s(l, "name").unwrap_or("")), plain(s(l, "unit").unwrap_or("")), s(l, "scope").unwrap_or("?"));
+            let _ = writeln!(
+                md,
+                "- ledger {} in {} ({})",
+                code(s(l, "name").unwrap_or("")),
+                plain(s(l, "unit").unwrap_or("")),
+                s(l, "scope").unwrap_or("?")
+            );
         }
         let _ = writeln!(md);
     }

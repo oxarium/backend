@@ -175,10 +175,9 @@ fn session_size(name: &str, kind: &str, rules: &Value) -> usize {
         "boolean" => 5,
         "number" => 24,
         "date" => 12,
-        "enum" => rules
-            .get("options")
-            .and_then(Value::as_array)
-            .map_or(JSON_MAX, |o| o.iter().filter_map(Value::as_str).map(|s| chars(s.chars().count())).max().unwrap_or(2)),
+        "enum" => rules.get("options").and_then(Value::as_array).map_or(JSON_MAX, |o| {
+            o.iter().filter_map(Value::as_str).map(|s| chars(s.chars().count())).max().unwrap_or(2)
+        }),
         "string" => chars(
             rules.get("max_length").and_then(Value::as_u64).and_then(|m| usize::try_from(m).ok()).unwrap_or(STRING_MAX),
         ),
@@ -315,13 +314,7 @@ fn json_text(value: Option<&Value>) -> Option<String> {
 
 /// `POST /v1/workspaces/{id}/attributes` (admin) and
 /// `POST /v1/projects/{id}/attributes` (developer+).
-async fn define(
-    state: &AppState,
-    caller: &Caller,
-    workspace_id: Uuid,
-    scope: Scope,
-    body: Value,
-) -> AppResult<Value> {
+async fn define(state: &AppState, caller: &Caller, workspace_id: Uuid, scope: Scope, body: Value) -> AppResult<Value> {
     let body = body.as_object().cloned().ok_or_else(|| AppError::bad_request("a JSON object is required"))?;
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let valid_name = name.len() <= 40
@@ -393,11 +386,23 @@ async fn define(
             if counted["n"].as_i64().unwrap_or(0) >= DEFINITIONS_MAX {
                 return Err(AppError::field("name", "limit_reached"));
             }
-            return Err(AppError::conflict(ErrorCode::NameTaken, "An attribute with this name is already defined here."));
+            return Err(AppError::conflict(
+                ErrorCode::NameTaken,
+                "An attribute with this name is already defined here.",
+            ));
         }
     };
     drop(conn);
-    audit(state, caller, workspace_id, "attribute.created", id, name, json!({ "scope": scope.name(), "project_id": scope.project(), "type": kind })).await?;
+    audit(
+        state,
+        caller,
+        workspace_id,
+        "attribute.created",
+        id,
+        name,
+        json!({ "scope": scope.name(), "project_id": scope.project(), "type": kind }),
+    )
+    .await?;
     Ok(created)
 }
 
@@ -423,8 +428,15 @@ struct Found {
     row: Value,
 }
 
-async fn find(state: &AppState, caller: &Caller, id: Uuid, project_action: Action, workspace_action: Action) -> AppResult<Found> {
-    let (workspace_id, project) = repo::enduser::attribute_home(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+async fn find(
+    state: &AppState,
+    caller: &Caller,
+    id: Uuid,
+    project_action: Action,
+    workspace_action: Action,
+) -> AppResult<Found> {
+    let (workspace_id, project) =
+        repo::enduser::attribute_home(&state.db, id).await?.ok_or_else(AppError::not_found)?;
     let access: Access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     let scope = match project {
         Some(p) => {
@@ -503,7 +515,16 @@ pub async fn delete(state: &AppState, caller: &Caller, id: Uuid, body: Value) ->
     conn.execute("DELETE FROM auth.attributes WHERE id = $1::uuid", params![id]).await?;
     drop(conn);
     repo::enduser::unindex_attribute(&state.db, id).await?;
-    audit(state, caller, workspace_id, "attribute.deleted", id, &name, json!({ "scope": scope.name(), "project_id": scope.project() })).await?;
+    audit(
+        state,
+        caller,
+        workspace_id,
+        "attribute.deleted",
+        id,
+        &name,
+        json!({ "scope": scope.name(), "project_id": scope.project() }),
+    )
+    .await?;
     Ok(())
 }
 

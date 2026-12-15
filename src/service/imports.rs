@@ -194,7 +194,9 @@ fn parse(req: ImportRequest) -> AppResult<Parsed> {
         };
         let ca = s.ca_certificate.filter(|c| !c.trim().is_empty());
         match Source::parse(&url, ca.as_deref()) {
-            Ok(source) => Some((source, Sealed { database_url: url, ca_certificate: ca, biome_app: None, biome_ledger: None })),
+            Ok(source) => {
+                Some((source, Sealed { database_url: url, ca_certificate: ca, biome_app: None, biome_ledger: None }))
+            }
             Err((field, code)) => {
                 v.error(&format!("supabase.{field}"), code);
                 None
@@ -231,7 +233,12 @@ fn parse(req: ImportRequest) -> AppResult<Parsed> {
     });
     v.finish()?;
     let is_biome = biome.is_some();
-    Ok(Parsed { supabase: supabase.or(biome), biome: is_biome, vercel, request_cutover: req.request_cutover.unwrap_or(false) })
+    Ok(Parsed {
+        supabase: supabase.or(biome),
+        biome: is_biome,
+        vercel,
+        request_cutover: req.request_cutover.unwrap_or(false),
+    })
 }
 
 /// The host must resolve to public addresses; `sslmode=disable` only for

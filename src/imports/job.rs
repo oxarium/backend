@@ -398,7 +398,8 @@ pub fn verify(report: &Report) -> Verification {
         } else {
             check("users", "warning", format!("{detail}; {skipped} skipped, see the report"))
         });
-        let detail = format!("{} balances, Rp{} in total, {} below zero", b.wallet.accounts, b.wallet.total, b.wallet.negative);
+        let detail =
+            format!("{} balances, Rp{} in total, {} below zero", b.wallet.accounts, b.wallet.total, b.wallet.negative);
         checks.push(if !b.ledger_enabled {
             check("balances", "failed", "balances are off on this instance (LEDGER=off)".to_owned())
         } else if b.wallet.left_out_entries > 0 {
