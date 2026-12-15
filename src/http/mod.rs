@@ -24,8 +24,8 @@ use tower_http::timeout::TimeoutLayer;
 use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
-    admin, admin_console, agents, analytics, approvals, attributes, auth, billing, compute, databases, enduser, imports, ledgers, me, platform, projects,
-    system, users, webhooks, workspaces,
+    admin, admin_console, agents, analytics, approvals, attributes, auth, billing, compute, databases, enduser,
+    imports, ledgers, me, platform, projects, system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -107,6 +107,7 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/workspaces/{workspace_id}/summary", get(workspaces::summary))
         .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
+        .route("/v1/workspaces/{workspace_id}/limits", get(platform::limits))
         .route("/v1/workspaces/{workspace_id}/plan/checkout", post(platform::plan_checkout))
         .route("/v1/plans", get(platform::plans))
         .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
@@ -268,7 +269,10 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/sessions/revoke", post(users::revoke_sessions))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/export", get(users::export))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/attributes", patch(users::write_attributes))
-        .route("/v1/workspaces/{workspace_id}/attributes", get(attributes::list_workspace).post(attributes::define_workspace))
+        .route(
+            "/v1/workspaces/{workspace_id}/attributes",
+            get(attributes::list_workspace).post(attributes::define_workspace),
+        )
         .route("/v1/projects/{project_id}/agents.md", get(agents::agents_md))
         .route("/v1/projects/{project_id}/attributes", get(attributes::list_project).post(attributes::define_project))
         .route("/v1/attributes/{attribute_id}", patch(attributes::update).delete(attributes::delete))

@@ -4113,3 +4113,222 @@ async fn backup_downloads_are_dumps_of_a_throwaway_restore() {
     app.post(&path(name), auth, json!({})).await.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     c.drop_test_databases().await;
 }
+
+/// A certificate issuer that never finishes (custom domains are on).
+struct PendingIssuer;
+
+impl oxarium_backend::compute::domains::Issuer for PendingIssuer {
+    fn issue<'a>(
+        &'a self,
+        _: &'a oxarium_backend::state::AppState,
+        _: &'a str,
+    ) -> oxarium_backend::compute::domains::BoxFut<'a, oxarium_backend::compute::domains::Issued> {
+        Box::pin(async { oxarium_backend::compute::domains::Issued::Pending(Vec::new()) })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        _: &'a oxarium_backend::state::AppState,
+        _: &'a str,
+    ) -> oxarium_backend::compute::domains::BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Plan limits (prd.md "Cloud plans", database.md and compute.md "Plan
+/// limits"): one workspace walks free → pro → free and every row of the PRD
+/// table follows its plan; a downgrade deletes nothing and blocks growth, in
+/// the caller's language.
+#[tokio::test]
+async fn plan_limits_follow_the_workspace_plan() {
+    let c = Cluster::start_with(|env| {
+        env.insert("PLATFORM_BILLING".to_owned(), "on".to_owned());
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.1.0".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    // Custom domains need an issuer; none is asked for here.
+    app.state.compute.domains.set_issuer(std::sync::Arc::new(PendingIssuer));
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (project, prod) = app.create_project(auth, ws, "planned").await;
+    let paid = c.node("db-paid", "paid-1").await;
+    const GIB: i64 = 1 << 30;
+    let limits = |lang: &'static str| async move {
+        let mut req = common::build(http::Method::GET, &format!("/v1/workspaces/{ws}/limits"), auth, None);
+        req.headers_mut().insert(http::header::ACCEPT_LANGUAGE, lang.parse().unwrap());
+        let r = app.send(req).await;
+        r.assert(StatusCode::OK, "");
+        r.body
+    };
+    let post_in = |lang: &'static str, path: String, body: Value| async move {
+        let mut req = common::build(http::Method::POST, &path, auth, Some(body));
+        req.headers_mut().insert(http::header::ACCEPT_LANGUAGE, lang.parse().unwrap());
+        app.send(req).await
+    };
+    let set_plan = |plan: &'static str| async move {
+        app.post(&format!("/v1/admin/workspaces/{ws}/plan"), auth, json!({ "plan": plan }))
+            .await
+            .assert(StatusCode::OK, "");
+        // Platform billing's hook applied the plan: applying again changes nothing.
+        let again = oxarium_backend::platform::limits::apply_plan_limits(&app.state, ws).await.unwrap();
+        assert_eq!((again.databases, again.services, again.databases_deferred), (0, 0, 0), "{plan}");
+    };
+    let services = |env: Uuid| async move {
+        let r = app.get(&format!("/v1/environments/{env}/services"), auth).await;
+        r.assert(StatusCode::OK, "");
+        r.body["data"][0].clone()
+    };
+
+    // ---- Free: what a new workspace gets.
+    let l = limits("en").await;
+    assert_eq!(l["plan"], "free");
+    assert_eq!(
+        l["limits"],
+        json!({ "size": "nano", "size_selectable": false, "replicas_max": 1, "concurrent_requests_per_service": 200,
+                "service_sleep_after_s": 300, "database_sleep_after_s": 600, "database_disk_bytes": GIB,
+                "database_pool": 5, "pitr_days": 1, "backup_download_days": 7,
+                "custom_domains_per_environment": 0, "previews_per_project": 2 })
+    );
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let d = c.admin_db(id).await;
+    assert_eq!(
+        (&d["tier"], &d["size"], &d["memory_bytes"], &d["quota_bytes"], &d["sleep_after_s"]),
+        (&json!("free"), &json!("nano"), &json!(512 << 20), &json!(GIB), &json!(600)),
+        "{d}"
+    );
+    assert_eq!((&d["backup"]["pitr_days"], &d["backup"]["download_days"]), (&json!(1), &json!(7)));
+    let source = json!({ "type": "images", "config": "[services.web]\nkind = \"web\"\n",
+                         "images": { "web": format!("registry.example/acme/web@sha256:{}", "ab".repeat(32)) } });
+    app.post(&format!("/v1/environments/{prod}/deployments"), auth, json!({ "source": source }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    let web = services(prod).await;
+    assert_eq!(
+        (&web["tier"], &web["size"], &web["replicas"], &web["sleep_after_s"]),
+        (&json!("free"), &json!("nano"), &json!(1), &json!(300)),
+        "{web}"
+    );
+    let service_path = format!("/v1/environments/{prod}/services/{}", web["service_id"].as_str().unwrap());
+    let domain = |host: &str| json!({ "hostname": host, "service_id": web["service_id"] });
+    let domains = format!("/v1/environments/{prod}/domains");
+    let r = post_in("en", domains.clone(), domain("shop.example.com")).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_limit");
+    assert!(r.body["detail"].as_str().unwrap().starts_with("Custom domains need the Pro plan"), "{}", r.text);
+    let r = post_in("id-ID,id;q=0.9", domains.clone(), domain("shop.example.com")).await;
+    assert!(r.body["detail"].as_str().unwrap().starts_with("Domain kustom memerlukan paket Pro"), "{}", r.text);
+    let r = app.patch(&service_path, auth, json!({ "size": "micro" })).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_required");
+    let previews = format!("/v1/projects/{project}/environments");
+    for name in ["pr-1", "pr-2"] {
+        app.post(&previews, auth, json!({ "name": name })).await.assert(StatusCode::CREATED, "");
+    }
+    let r = post_in("id", previews.clone(), json!({ "name": "pr-3" })).await;
+    r.assert(StatusCode::CONFLICT, "preview_limit");
+    assert!(r.body["detail"].as_str().unwrap().contains("2 preview environment per project"), "{}", r.text);
+    // Operators change the plan, not the tier.
+    let r = app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["code"], "follows_plan");
+
+    // ---- Pro: widened at once; the database moves to the paid pool, awake.
+    set_plan("pro").await;
+    let d = c.admin_db(id).await;
+    assert_eq!(
+        (&d["tier"], &d["status"], &d["size"], &d["memory_bytes"], &d["quota_bytes"], &d["sleep_after_s"]),
+        (&json!("paid"), &json!("moving"), &json!("nano"), &json!(512 << 20), &json!(10 * GIB), &Value::Null),
+        "sizes stay until the owner picks one: {d}"
+    );
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    c.converge(&paid).await;
+    c.pass().await;
+    let d = c.admin_db(id).await;
+    assert_eq!((&d["status"], &d["node_id"]), (&json!("ready"), &json!(paid.node_id.unwrap().to_string())), "{d}");
+    assert_eq!(
+        (&d["backup"]["mode"], &d["backup"]["pitr_days"], &d["backup"]["download_days"]),
+        (&json!("pitr"), &json!(7), &json!(14))
+    );
+    let spec = &postgres_instances(&paid.desired(0, 0).await.body)[0]["spec"];
+    assert_eq!((&spec["sleep_after_s"], &spec["volume"]["write_limit_bytes"]), (&Value::Null, &Value::Null));
+    let web = services(prod).await;
+    assert_eq!(
+        (&web["tier"], &web["size"], &web["sleep_after_s"], &web["resources"]["cpu_millis"]),
+        (&json!("paid"), &json!("nano"), &Value::Null, &json!(500)),
+        "{web}"
+    );
+    let r = app.patch(&service_path, auth, json!({ "size": "micro" })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!((&r.body["size"], &r.body["resources"]["cpu_millis"]), (&json!("micro"), &json!(1000)));
+    let l = limits("en").await;
+    assert_eq!(
+        (
+            &l["plan"],
+            &l["limits"]["concurrent_requests_per_service"],
+            &l["limits"]["database_pool"],
+            &l["limits"]["database_disk_bytes"]
+        ),
+        (&json!("pro"), &Value::Null, &json!(15), &json!(10 * GIB))
+    );
+    assert_eq!(
+        (
+            &l["limits"]["replicas_max"],
+            &l["limits"]["custom_domains_per_environment"],
+            &l["limits"]["previews_per_project"]
+        ),
+        (&json!(10), &json!(20), &json!(10))
+    );
+    app.post(&domains, auth, domain("shop.example.com")).await.assert(StatusCode::CREATED, "");
+    app.post(&previews, auth, json!({ "name": "pr-3" })).await.assert(StatusCode::CREATED, "");
+    app.patch(&service_path, auth, json!({ "replicas": 3 })).await.assert(StatusCode::OK, "");
+    assert!(limits("en").await["over_limit"].as_array().unwrap().is_empty());
+
+    // ---- Free again: narrowed, nothing deleted, growth blocked.
+    set_plan("free").await;
+    c.pass().await;
+    c.converge(&paid).await;
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let d = c.admin_db(id).await;
+    assert_eq!(
+        (&d["tier"], &d["status"], &d["size"], &d["quota_bytes"], &d["sleep_after_s"]),
+        (&json!("free"), &json!("ready"), &json!("nano"), &json!(10 * GIB), &json!(600)),
+        "the volume keeps its size: {d}"
+    );
+    let spec = &postgres_instances(&c.db_node.desired(0, 0).await.body)[0]["spec"];
+    assert_eq!(spec["volume"]["write_limit_bytes"], GIB, "read-only above the plan's disk: {spec}");
+    assert_eq!(spec["backup"]["mode"], "daily");
+    let web = services(prod).await;
+    assert_eq!(
+        (&web["tier"], &web["size"], &web["size_pending"], &web["replicas"], &web["sleep_after_s"]),
+        (&json!("free"), &json!("nano"), &Value::Null, &json!(1), &json!(300)),
+        "{web}"
+    );
+    let l = limits("id").await;
+    let over: Vec<(&str, Option<i64>)> =
+        l["over_limit"].as_array().unwrap().iter().map(|o| (o["kind"].as_str().unwrap(), o["used"].as_i64())).collect();
+    assert_eq!(over, [("custom_domains", Some(1)), ("previews", Some(3)), ("database_disk", None)], "{l}");
+    assert!(l["over_limit"][2]["message"].as_str().unwrap().contains("Tidak ada data yang dihapus"), "{l}");
+    let listed = app.get(&domains, auth).await;
+    assert!(
+        listed.body["data"].as_array().unwrap().iter().any(|d| d["hostname"] == "shop.example.com"),
+        "the domain stays: {}",
+        listed.text
+    );
+    let r = post_in("en", domains.clone(), domain("www.example.com")).await;
+    r.assert(StatusCode::FORBIDDEN, "plan_limit");
+    let r = post_in("en", previews.clone(), json!({ "name": "pr-4" })).await;
+    r.assert(StatusCode::CONFLICT, "preview_limit");
+    assert!(r.body["detail"].as_str().unwrap().contains("allows 2 preview environments"), "{}", r.text);
+    let events = c.audit_actions("workspace.plan_limits_applied").await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["metadata"]["over_limit"].as_array().map(Vec::len), Some(3), "{}", events[0]);
+    // Applying again changes nothing.
+    let again = oxarium_backend::platform::limits::apply_plan_limits(&app.state, ws).await.unwrap();
+    assert_eq!((again.databases, again.services, again.databases_deferred), (0, 0, 0));
+    c.drop_test_databases().await;
+}

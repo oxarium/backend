@@ -561,6 +561,8 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             "platform payment paid for nothing due: credited, operators should check");
     }
     tx.commit().await?;
+    // A created workspace's plan starts now (compute.md "Plan limits").
+    super::limits::plan_changed(state, link.workspace_id).await;
     if resumed {
         // Routes serve the workspace's services again.
         crate::compute::routes::changed(state).await;

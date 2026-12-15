@@ -235,13 +235,23 @@ async fn insert_new(
 /// The deployment's services with their images, and their runtime rows.
 async fn attach(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>, row: &DeploymentRow) -> AppResult<()> {
     let env = plan.env;
+    // A new service starts on the plan's tier and size (compute.md "Plan limits").
+    let limits = crate::platform::limits::of(state, &mut *conn, env.workspace_id).await?;
     for s in &plan.services {
         let cfg = ServiceConfig::from_stored(&s.config);
-        repo::compute::insert_runtime(
-            &mut *conn,
-            &crate::service::compute::new_runtime(&state.config.compute, env, s.service_id, s.kind, &cfg),
-        )
-        .await?;
+        let runtime = crate::service::compute::new_runtime(
+            &state.config.compute,
+            env,
+            s.service_id,
+            s.kind,
+            &cfg,
+            limits.as_ref(),
+        );
+        let inserted = repo::compute::insert_runtime(&mut *conn, &runtime).await?;
+        if inserted && let Some(limits) = &limits {
+            let size = crate::compute::sizes::catalog().default_for(&limits.plan);
+            repo::compute::set_runtime_size(&mut *conn, runtime.id, Some(&size.name), None).await?;
+        }
         repo::compute::insert_deployment_service(
             &mut *conn,
             &repo::compute::NewDeploymentService {

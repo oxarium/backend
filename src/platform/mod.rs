@@ -6,6 +6,7 @@
 //! With `PLATFORM_BILLING=off` (the default) usage is still metered and shown, every workspace
 //! is on `self_host`, and no invoices are made.
 
+pub mod limits;
 pub mod meter;
 pub mod prepaid;
 pub mod service;
@@ -140,6 +141,12 @@ pub async fn maintenance(state: &AppState) {
         && let Err(err) = prepaid::tick(state).await
     {
         tracing::warn!(error = %err, "prepaid plan payments failed");
+    }
+    // Resources follow the plan in force (a period that started or ended).
+    match limits::sweep(state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(workspaces = n, "plan limits applied"),
+        Err(err) => tracing::warn!(error = %err, "plan limits sweep failed"),
     }
 }
 

@@ -805,10 +805,18 @@ async fn insert_project_database(
     let tiers = &state.config.databases;
     let image = tiers.postgres_image.clone().ok_or_else(not_configured)?;
     let backup_key = state.keyring.seal(key, Aad::DbBackupKey { database_id: id })?;
-    let sizing = match tier {
+    // With platform billing the workspace's plan decides (database.md "Plan limits").
+    let limits = crate::platform::limits::of(state, &mut *conn, env.workspace_id).await?;
+    let tier = limits.as_ref().map_or(tier, |l| l.database_tier());
+    let mut sizing = match tier {
         DatabaseTier::Free => tiers.free,
         DatabaseTier::Paid => tiers.paid,
     };
+    let size = limits.as_ref().map(|l| crate::compute::sizes::catalog().default_for(&l.plan));
+    if let Some(size) = size {
+        sizing.cpu_millis = i64::from(size.cpu_millis);
+        sizing.memory_bytes = size.memory_bytes;
+    }
     repo::databases::insert(
         &mut *conn,
         &NewDatabase {
@@ -830,6 +838,9 @@ async fn insert_project_database(
     )
     .await
     .map_err(map_insert_error)?;
+    if let Some(size) = size {
+        repo::databases::set_plan_fields(&mut *conn, id, Some(&size.name), None).await?;
+    }
     let mut urls = Vec::new();
     for role in DbRole::ALL {
         let minted = mint(state, id, role.as_str())?;
@@ -1967,6 +1978,18 @@ pub(crate) async fn create_workspace_database_locked(
     let id = Uuid::now_v7();
     let db_ref = new_db_ref()?;
     let backup_key = state.keyring.seal(&random_array::<32>()?, Aad::DbBackupKey { database_id: id })?;
+    // With platform billing the workspace's plan decides (database.md "Plan limits").
+    let limits = crate::platform::limits::of(state, &mut *tx, workspace_id).await?;
+    let tier = limits.as_ref().map_or(DatabaseTier::Free, |l| l.database_tier());
+    let mut sizing = match tier {
+        DatabaseTier::Free => tiers.free,
+        DatabaseTier::Paid => tiers.paid,
+    };
+    let size = limits.as_ref().map(|l| crate::compute::sizes::catalog().default_for(&l.plan));
+    if let Some(size) = size {
+        sizing.cpu_millis = i64::from(size.cpu_millis);
+        sizing.memory_bytes = size.memory_bytes;
+    }
     repo::databases::insert(
         &mut *tx,
         &NewDatabase {
@@ -1976,12 +1999,12 @@ pub(crate) async fn create_workspace_database_locked(
             workspace_id,
             project_id: None,
             environment_id: None,
-            tier: DatabaseTier::Free,
+            tier,
             image: &image,
-            cpu_millis: tiers.free.cpu_millis,
-            memory_bytes: tiers.free.memory_bytes,
-            quota_bytes: tiers.free.quota_bytes,
-            sleep_after_s: tiers.free.sleep_after_s,
+            cpu_millis: sizing.cpu_millis,
+            memory_bytes: sizing.memory_bytes,
+            quota_bytes: sizing.quota_bytes,
+            sleep_after_s: sizing.sleep_after_s,
             backup_key: &backup_key,
             created_by: &audit.actor,
         },
@@ -1994,6 +2017,9 @@ pub(crate) async fn create_workspace_database_locked(
             err.into()
         }
     })?;
+    if let Some(size) = size {
+        repo::databases::set_plan_fields(&mut *tx, id, Some(&size.name), None).await?;
+    }
     for role in DbRole::ALL {
         store_credential(tx, id, role.as_str(), None, &mint(state, id, role.as_str())?).await?;
     }
@@ -2002,7 +2028,7 @@ pub(crate) async fn create_workspace_database_locked(
         add_project_role(tx, state, id, &db_ref, project_id).await?;
     }
     let row = repo::databases::get(&mut *tx, id).await?.ok_or_else(AppError::not_found)?;
-    audit_db(tx, audit, &row, "database.created", json!({ "tier": DatabaseTier::Free })).await?;
+    audit_db(tx, audit, &row, "database.created", json!({ "tier": tier })).await?;
     repo::fleet::notify_scheduler(tx).await?;
     Ok(id)
 }
@@ -2287,6 +2313,11 @@ pub async fn admin_update(
             if tier.is_none() {
                 v.error("tier", "invalid_value");
             }
+            // With platform billing the workspace's plan decides the tier
+            // (database.md "Plan limits"): operators change the plan.
+            if state.config.platform.enabled {
+                v.error("tier", "follows_plan");
+            }
             tier
         }
     };
@@ -2353,6 +2384,77 @@ pub async fn admin_update(
     }
     effects.commit(state, tx).await?;
     admin_get(state, row.id).await
+}
+
+/// Puts a database on its workspace's plan (database.md "Plan limits",
+/// [`crate::platform::limits`]): the plan's tier, which lives in its pool (a
+/// move, as an operator's tier change) and brings its disk, pool and sleep; its
+/// size, kept on an upgrade and `nano` after a downgrade; and, after a downgrade to a smaller disk, a write limit instead
+/// of a smaller volume, so nothing is deleted. The row is locked by the caller.
+/// `None` while the database is busy (the sweep comes back); otherwise whether
+/// anything changed, and the effects.
+pub(crate) async fn apply_plan(
+    conn: &mut PgConnection,
+    state: &AppState,
+    row: &DatabaseRow,
+    limits: &crate::platform::limits::Limits,
+    audit: &AuditCtx,
+) -> AppResult<Option<(bool, Effects)>> {
+    let tier = limits.database_tier();
+    let defaults = match tier {
+        DatabaseTier::Free => state.config.databases.free,
+        DatabaseTier::Paid => state.config.databases.paid,
+    };
+    let quota_bytes = defaults.quota_bytes.max(row.quota_bytes);
+    let write_limit =
+        (tier == DatabaseTier::Free && quota_bytes > defaults.quota_bytes).then_some(defaults.quota_bytes);
+    if tier == row.tier {
+        // The plan's windows follow at once; a write limit is set or lifted.
+        let changed = row.write_limit_bytes != write_limit;
+        if changed {
+            repo::databases::set_plan_fields(&mut *conn, row.id, row.size.as_deref(), write_limit).await?;
+        }
+        let bumped = controller::respec(conn, state, row.id).await?;
+        return Ok(Some((changed, Effects { bumped, ..Effects::default() })));
+    }
+    if row.op.is_some() || !matches!(row.status.as_str(), "ready" | "sleeping" | "failed") {
+        return Ok(None);
+    }
+    // An upgrade keeps the size (the owner picks another); a downgrade is `nano`.
+    let catalog = crate::compute::sizes::catalog();
+    let size = match row.size.as_deref().and_then(|n| catalog.get(n)) {
+        Some(size) if limits.paid => size,
+        _ => catalog.free(),
+    };
+    let sizing = repo::databases::Sizing {
+        tier,
+        cpu_millis: i64::from(size.cpu_millis),
+        memory_bytes: size.memory_bytes,
+        quota_bytes,
+        sleep_after_s: defaults.sleep_after_s,
+    };
+    repo::databases::set_sizing(&mut *conn, row.id, &sizing).await?;
+    repo::databases::set_plan_fields(&mut *conn, row.id, Some(&size.name), write_limit).await?;
+    // A tier lives in its pool: move (stop, archive, restore elsewhere). A
+    // sleeping database comes back awake on a paid node.
+    let params = json!({ "reason": "plan", "node_id": null, "force": false, "phase": "stopping" });
+    repo::databases::set_op(&mut *conn, row.id, "moving", Some("move"), Some(&params)).await?;
+    repo::fleet::notify_scheduler(conn).await?;
+    audit_db(
+        conn,
+        audit,
+        row,
+        "database.plan_applied",
+        json!({
+            "plan": limits.plan,
+            "tier": { "from": row.tier, "to": tier },
+            "size": size.name,
+            "quota_bytes": quota_bytes,
+            "write_limit_bytes": write_limit,
+        }),
+    )
+    .await?;
+    Ok(Some((true, Effects { kick: true, routes_changed: true, ..Effects::default() })))
 }
 
 /// Schedules an operator's image update or restart in the database's window

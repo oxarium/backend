@@ -226,6 +226,8 @@ pub async fn create(
             return Err(AppError::field("redirect_to", "invalid_value"));
         }
     }
+    // The plan's custom domains (compute.md "Plan limits"), then the instance's cap.
+    crate::platform::limits::ensure_custom_domain_room(&mut tx, state, env.workspace_id, env.id).await?;
     if repo::domains::count(&mut *tx, env.id).await? >= MAX_PER_ENVIRONMENT {
         return Err(AppError::conflict(
             ErrorCode::Conflict,

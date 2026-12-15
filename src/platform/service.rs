@@ -300,6 +300,8 @@ pub async fn change_plan(
     };
     repo::audit::insert(&mut *tx, &event.resource(Resource::new("workspace", workspace_id, &name))).await?;
     tx.commit().await?;
+    // An upgrade is in force now: resources follow it (compute.md "Plan limits").
+    super::limits::plan_changed(state, workspace_id).await;
     plan_view(state, workspace_id, now).await
 }
 
@@ -469,6 +471,7 @@ pub async fn admin_set_plan(
     )
     .await?;
     tx.commit().await?;
+    super::limits::plan_changed(state, workspace_id).await;
     plan_view(state, workspace_id, now).await
 }
 

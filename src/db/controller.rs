@@ -77,9 +77,14 @@ fn retain_full_of(windows: Option<super::windows::Windows>) -> u32 {
 }
 
 /// A workspace's plan changed: its databases' specs follow the new backup
-/// windows at once (a wider one keeps more from now on). Called by platform
-/// billing when a plan period starts.
+/// windows at once (a wider one keeps more from now on). Superseded by
+/// [`crate::platform::limits::apply_plan_limits`], which does this and more;
+/// kept until platform billing calls that.
 pub async fn plan_changed(state: &AppState, workspace_id: Uuid) -> AppResult<()> {
+    if state.config.platform.enabled {
+        crate::platform::limits::apply_plan_limits(state, workspace_id).await?;
+        return Ok(());
+    }
     let ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM databases WHERE workspace_id = $1 AND deleted_at IS NULL ORDER BY id")
             .bind(workspace_id)

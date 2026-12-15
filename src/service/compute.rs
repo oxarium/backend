@@ -1019,6 +1019,12 @@ pub async fn admin_update_runtime(
             errors.push(FieldError::new("tier", "invalid_format"));
             None
         }
+        // With platform billing the workspace's plan decides the tier
+        // (compute.md "Plan limits"): operators change the plan.
+        Some(Some(_)) if state.config.platform.enabled => {
+            errors.push(FieldError::new("tier", "follows_plan"));
+            None
+        }
         other => other.flatten(),
     };
     let mut cpu = None;
@@ -1310,25 +1316,94 @@ pub async fn project_summary(
     })
 }
 
-/// A runtime's defaults for a new service in an environment.
+/// A runtime's defaults for a new service in an environment: the tier and
+/// size of the workspace's plan with platform billing on (`limits`), else the
+/// free tier.
 pub fn new_runtime(
     compute: &ComputeConfig,
     env: &EnvRow,
     service_id: Uuid,
     kind: ServiceKind,
     cfg: &ServiceConfig,
+    limits: Option<&crate::platform::limits::Limits>,
 ) -> repo::compute::NewRuntime {
-    let tier = compute.tier(ServiceTier::Free);
+    let tier = limits.map_or(ServiceTier::Free, |l| l.service_tier());
+    let defaults = compute.tier(tier);
+    let size = limits.map(|l| sizes::catalog().default_for(&l.plan));
     repo::compute::NewRuntime {
         id: Uuid::now_v7(),
         service_id,
         environment_id: env.id,
         project_id: env.project_id,
-        tier: ServiceTier::Free,
+        tier,
         replicas: 1,
-        cpu_millis: tier.cpu_millis,
-        memory_bytes: tier.memory_bytes,
-        sleep_after_s: tier.sleep_after_s,
+        cpu_millis: size.map_or(defaults.cpu_millis, |s| s.cpu_millis),
+        memory_bytes: size.map_or(defaults.memory_bytes, |s| s.memory_bytes),
+        sleep_after_s: defaults.sleep_after_s,
         public: cfg.public_default(kind),
     }
+}
+
+/// Puts the services of an environment on its workspace's plan (compute.md
+/// "Plan limits", [`crate::platform::limits`]): the plan's tier (replicas,
+/// sleep, the concurrent requests of a Free service) and size. An upgrade keeps
+/// the size (the owner picks another); a downgrade puts every service on the
+/// Free size and drops a pending add-on. The controller replaces the running
+/// instances (make-before-break). Returns how many services changed.
+pub(crate) async fn apply_plan(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    limits: &crate::platform::limits::Limits,
+    audit: &AuditCtx,
+) -> AppResult<usize> {
+    let Some(env) = repo::compute::lock_environment(conn, environment_id).await? else { return Ok(0) };
+    let tier = limits.service_tier();
+    let defaults = state.config.compute.tier(tier);
+    let catalog = sizes::catalog();
+    let mut changed = 0;
+    for rt in repo::compute::runtimes_of_environment(&mut *conn, env.id).await? {
+        if rt.tier == tier {
+            continue;
+        }
+        let size = if rt.runtime.as_deref() == Some(spec::STATIC_RUNTIME) {
+            None
+        } else if limits.paid {
+            // An upgrade keeps the size: picking a larger one is the owner's
+            // (an add-on above the included one).
+            Some(rt.size.as_deref().and_then(|n| catalog.get(n)).unwrap_or_else(|| catalog.free()))
+        } else {
+            Some(catalog.free())
+        };
+        let settings = repo::compute::RuntimeSettings {
+            tier,
+            replicas: rt.replicas.min(defaults.max_replicas),
+            cpu_millis: size.map_or(rt.cpu_millis, |s| s.cpu_millis),
+            memory_bytes: size.map_or(rt.memory_bytes, |s| s.memory_bytes),
+            sleep_after_s: defaults.sleep_after_s,
+            public: rt.public,
+            sandbox: rt.sandbox.as_deref(),
+        };
+        repo::compute::set_runtime_settings(&mut *conn, rt.id, &settings).await?;
+        repo::compute::set_runtime_size(&mut *conn, rt.id, size.map(|s| s.name.as_str()), None).await?;
+        repo::audit::insert(
+            &mut *conn,
+            &audit
+                .event(Some(env.workspace_id), "service.plan_applied")
+                .resource(Resource::new("service", rt.service_id, &rt.service_name))
+                .project(env.project_id)
+                .meta(json!({
+                    "environment_id": env.id,
+                    "environment_name": env.name,
+                    "plan": limits.plan,
+                    "tier": { "from": rt.tier, "to": tier },
+                    "size": size.map(|s| s.name.as_str()),
+                    "replicas": settings.replicas,
+                    "sleep_after_s": settings.sleep_after_s,
+                })),
+        )
+        .await?;
+        changed += 1;
+    }
+    Ok(changed)
 }

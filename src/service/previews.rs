@@ -60,15 +60,26 @@ pub fn environment_name(branch: &str, hashed: bool) -> String {
     if head.is_empty() { format!("b-{hash}") } else { format!("{head}-{hash}") }
 }
 
-fn preview_limit(limit: u32) -> AppError {
-    AppError::conflict(ErrorCode::PreviewLimit, format!("A project has at most {limit} preview environments."))
-}
-
-/// `409 preview_limit` when the project is at its limit.
+/// `409 preview_limit` when the project is at its limit: its workspace's
+/// plan's with platform billing on (compute.md "Plan limits"), else the
+/// instance's `PREVIEW_LIMIT`.
 pub async fn ensure_room(conn: &mut PgConnection, state: &AppState, project_id: Uuid) -> AppResult<()> {
-    let limit = state.config.compute.preview_limit;
-    if repo::previews::count(&mut *conn, project_id).await? >= i64::from(limit) {
-        return Err(preview_limit(limit));
+    let workspace_id: Uuid = sqlx::query_scalar("SELECT workspace_id FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let (limit, by_plan) = crate::platform::limits::preview_limit(conn, state, workspace_id).await?;
+    let used = repo::previews::count(&mut *conn, project_id).await?;
+    if used >= i64::from(limit) {
+        let detail = if by_plan {
+            crate::platform::limits::previews_text(limit, used)
+        } else {
+            crate::lang::pick(
+                format!("A project has at most {limit} preview environments."),
+                format!("Satu project paling banyak punya {limit} preview environment."),
+            )
+        };
+        return Err(AppError::conflict(ErrorCode::PreviewLimit, detail));
     }
     Ok(())
 }

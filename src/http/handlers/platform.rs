@@ -21,6 +21,16 @@ pub async fn plan(
     Ok(Json(service::workspace_plan(&state, &caller, path_id(&workspace_id)?).await?))
 }
 
+/// `GET /v1/workspaces/{id}/limits` (prd.md "Cloud plans"): the plan's limits and what is
+/// over them.
+pub async fn limits(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::platform::limits::workspace_limits(&state, &caller, path_id(&workspace_id)?).await?))
+}
+
 pub async fn change_plan(
     State(state): State<AppState>,
     human: Human,
