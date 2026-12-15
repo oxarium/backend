@@ -123,6 +123,8 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/query/sql", post(query_sql))
         .route("/internal/v1/query/attribution", post(query_attribution))
         .route("/internal/v1/upload", post(upload))
+        .route("/internal/v1/uploads/start", post(start_uploads))
+        .route("/internal/v1/environments", get(environments))
         .route("/internal/v1/environments/{environment_id}/seal", post(seal))
         .route("/internal/v1/environments/{environment_id}/unseal", post(unseal))
         .route("/internal/v1/environments/{environment_id}/release", post(release))
@@ -288,7 +290,11 @@ async fn hand_over(app: App, env: uuid::Uuid, own: Own) -> Response {
         Ok(Ok(rows)) => rows,
         Ok(Err(e)) | Err(e) => return failed("the flush", &e),
     };
-    match sync.upload().await {
+    // A release while uploads are held (the control plane releasing what
+    // moved away while this shard was down) uploads nothing: those files stay local.
+    let held = sync.stats.held.load(Ordering::Relaxed);
+    let uploaded = if own == Own::Released && held { Ok(0) } else { sync.upload().await };
+    match uploaded {
         Ok(files) => axum::Json(
             json!({ "environment_id": env, "state": own.as_str(), "flushed_rows": flushed, "uploaded_files": files }),
         )
@@ -303,6 +309,30 @@ async fn seal(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
 
 async fn release(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
     hand_over(app, env, Own::Released).await
+}
+
+/// Lets uploads begin: the control plane has released what moved away.
+async fn start_uploads(State(app): State<App>) -> Response {
+    let Some(sync) = app.sync.clone() else { return no_bucket() };
+    sync.start();
+    axum::Json(json!({ "held": false })).into_response()
+}
+
+/// Every environment with files here, or a state: the control plane
+/// compares them with its placements after this shard was away.
+async fn environments(State(app): State<App>) -> Response {
+    let mut all: std::collections::BTreeMap<uuid::Uuid, &'static str> = std::collections::BTreeMap::new();
+    let events = crate::store::events_dir(app.readers.data());
+    for entry in std::fs::read_dir(events).into_iter().flatten().flatten() {
+        if let Some(id) = entry.file_name().to_str().and_then(|n| n.strip_prefix("env=")).and_then(|n| n.parse().ok()) {
+            all.insert(id, "open");
+        }
+    }
+    for (id, (own, _)) in app.writer.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        all.insert(*id, own.as_str());
+    }
+    let list: Vec<_> = all.into_iter().map(|(id, state)| json!({ "id": id, "state": state })).collect();
+    axum::Json(json!({ "environments": list })).into_response()
 }
 
 /// Takes ingest for the environment again (a move that failed before its flip).
@@ -544,6 +574,8 @@ async fn health(State(app): State<App>) -> Response {
             "uploaded_files": st.uploaded_files.load(Ordering::Relaxed),
             "last_upload_at": rfc(st.last_upload_at.load(Ordering::Relaxed)),
             "last_error": st.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            "held": st.held.load(Ordering::Relaxed),
+            "expired_days": st.expired_days.load(Ordering::Relaxed),
         })
     });
     axum::Json(json!({

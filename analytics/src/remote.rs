@@ -130,6 +130,26 @@ impl Remote {
         }
     }
 
+    /// Deletes the object at `key` (a missing one counts as deleted).
+    pub async fn delete(&self, key: &str) -> Result<(), String> {
+        match self {
+            Self::S3(s3) => {
+                let url = s3.bucket.delete_object(Some(&s3.credentials), &s3.full(key)).sign(SIGN_FOR);
+                let (status, _) = s3.send(hyper::Method::DELETE, &url, Bytes::new(), None).await?;
+                if status.is_success() || status == hyper::StatusCode::NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(format!("delete {key}: HTTP {status}"))
+                }
+            }
+            #[cfg(test)]
+            Self::Dir(dir) => match std::fs::remove_file(dir.join(key)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            },
+        }
+    }
+
     /// Writes the object at `key` to `to` (created or replaced).
     pub async fn get_file(&self, key: &str, to: &Path) -> Result<(), String> {
         match self {
@@ -152,7 +172,7 @@ impl Remote {
 /// rustls 0.23.48 deprecates it for lacking post-quantum key exchange; see
 /// the backend's SECURITY.md.
 #[allow(deprecated)]
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

@@ -5,11 +5,16 @@
 //!   bucket so holds every flushed row; failover loses at most what was staged.
 //! - **Import:** a shard taking an environment downloads the files it does not
 //!   have, then records their flushes, so readers see them.
+//! - **Held at start:** nothing is uploaded until the control plane says so
+//!   (`POST /internal/v1/uploads/start`), after it has released the
+//!   environments placed elsewhere while this shard was away (a rebuild).
+//!   Files of released environments are never uploaded.
+//! - **Retention:** days the writer removed go from the bucket too.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -25,6 +30,9 @@ pub struct SyncStats {
     /// Unix seconds of the last pass that uploaded everything (0: none yet).
     pub last_upload_at: AtomicI64,
     pub last_error: Mutex<Option<String>>,
+    /// Uploads wait for the control plane (see the module).
+    pub held: AtomicBool,
+    pub expired_days: AtomicU64,
 }
 
 pub struct Sync {
@@ -38,7 +46,8 @@ pub struct Sync {
 
 impl Sync {
     pub fn new(remote: Remote, writer: Writer, data: PathBuf) -> Self {
-        Self { remote, writer, data, lock: tokio::sync::Mutex::new(()), stats: SyncStats::default() }
+        let stats = SyncStats { held: AtomicBool::new(true), ..SyncStats::default() };
+        Self { remote, writer, data, lock: tokio::sync::Mutex::new(()), stats }
     }
 
     /// Uploads until stopped: after each flush, and every 30 s.
@@ -49,14 +58,29 @@ impl Sync {
                 () = flushed.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
+            if self.stats.held.load(Ordering::Relaxed) {
+                continue;
+            }
             if let Err(err) = self.upload().await {
                 tracing::warn!(error = %err, "copying flushes to the bucket failed; retried in 30 s");
             }
         }
     }
 
-    /// Copies the files of every flush not yet in the bucket; returns how many files.
+    /// Lets uploads begin (the control plane has released what moved away).
+    pub fn start(&self) {
+        if self.stats.held.swap(false, Ordering::Relaxed) {
+            tracing::info!("uploads to the bucket started");
+            self.writer.flushed.notify_one();
+        }
+    }
+
+    /// Copies the files of every flush not yet in the bucket and removes
+    /// expired days from it; returns how many files were copied.
     pub async fn upload(&self) -> Result<usize, String> {
+        if self.stats.held.load(Ordering::Relaxed) {
+            return Err("uploads wait for the control plane (POST /internal/v1/uploads/start)".into());
+        }
         let _one = self.lock.lock().await;
         let result = self.upload_pending().await;
         let mut last = self.stats.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -71,6 +95,7 @@ impl Sync {
     }
 
     async fn upload_pending(&self) -> Result<usize, String> {
+        self.remove_expired().await?;
         let pending = self.writer.ask(Job::Pending).await??;
         self.stats.pending_flushes.store(u64::try_from(pending.len()).unwrap_or(0), Ordering::Relaxed);
         if pending.is_empty() {
@@ -78,9 +103,20 @@ impl Sync {
         }
         let wanted: HashSet<String> = pending.iter().cloned().collect();
         let root = events_dir(&self.data);
+        // Another shard owns these now: their files stay local (deleted in 24 h).
+        let released: HashSet<String> = self
+            .writer
+            .owned
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, (own, _))| *own == Own::Released)
+            .map(|(env, _)| format!("env={env}"))
+            .collect();
         let files = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             files_of(&root, &wanted, &mut out);
+            out.retain(|(key, _)| key.split('/').next().is_none_or(|env| !released.contains(env)));
             out
         })
         .await
@@ -93,6 +129,32 @@ impl Sync {
         self.stats.pending_flushes.store(0, Ordering::Relaxed);
         tracing::info!(flushes = pending.len(), files = files.len(), "copied flushes to the bucket");
         Ok(files.len())
+    }
+
+    /// Removes the days retention removed locally from the bucket.
+    async fn remove_expired(&self) -> Result<(), String> {
+        let days: Vec<(Uuid, String)> =
+            std::mem::take(&mut *self.writer.expired.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for (i, (env, day)) in days.iter().enumerate() {
+            let done = async {
+                for key in self.remote.list(&format!("env={env}/day={day}/")).await? {
+                    self.remote.delete(&key).await?;
+                }
+                Ok::<_, String>(())
+            }
+            .await;
+            if let Err(err) = done {
+                // Kept for the next pass.
+                self.writer
+                    .expired
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(&days[i..]);
+                return Err(err);
+            }
+            self.stats.expired_days.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Downloads the environment's files this shard does not have, records
@@ -201,6 +263,9 @@ mod tests {
         let (dst, dst_handle, dst_reader) = start(cfg(b.path(), "b")).unwrap();
         let up = Sync::new(Remote::Dir(bucket.path().to_owned()), src.clone(), a.path().to_owned());
         let down = Sync::new(Remote::Dir(bucket.path().to_owned()), dst.clone(), b.path().to_owned());
+        // Held until the control plane starts uploads.
+        assert!(up.upload().await.unwrap_err().contains("uploads wait"));
+        up.start();
 
         // Copying: a first part is flushed and uploaded; ingest continues.
         assert_eq!(src.ask(|tx| Job::Append(batch(env, 30), 0, tx)).await.unwrap(), Ok(30));
@@ -234,6 +299,24 @@ mod tests {
         assert_eq!(dst.ask(|tx| Job::Append(batch(env, 5), 0, tx)).await.unwrap(), Ok(5));
         dst.ask(Job::Flush).await.unwrap().unwrap();
         assert_eq!(count(b.path(), env), 30 + 12 + 5);
+
+        // A released environment's files stay local; others' go up. Days past
+        // retention go from the bucket.
+        let gone = Uuid::now_v7();
+        assert_eq!(src.ask(|tx| Job::Append(batch(gone, 3), 0, tx)).await.unwrap(), Ok(3));
+        src.ask(Job::Flush).await.unwrap().unwrap();
+        src.ask(|tx| Job::Own(gone, Own::Released, tx)).await.unwrap().unwrap();
+        assert_eq!(up.upload().await, Ok(1), "only `other`'s file");
+        let keys = |env: Uuid| {
+            let remote = Remote::Dir(bucket.path().to_owned());
+            async move { remote.list(&format!("env={env}/")).await }
+        };
+        assert_eq!(keys(other).await.unwrap().len(), 1);
+        assert!(keys(gone).await.unwrap().is_empty(), "released: stays local");
+        src.expired.lock().unwrap().push((other, "2026-12-15".into()));
+        assert_eq!(up.upload().await, Ok(0));
+        assert!(keys(other).await.unwrap().is_empty());
+        assert_eq!(up.stats.expired_days.load(Ordering::Relaxed), 1);
 
         // The target's own flush sorts after the imported ones, so readers see all of them.
         let newest: String = dst_reader.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).unwrap();

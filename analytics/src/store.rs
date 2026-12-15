@@ -95,7 +95,12 @@ pub struct Writer {
     pub owned: Owned,
     /// Woken after each flush (the uploader).
     pub flushed: Arc<Notify>,
+    /// Days removed by retention, for the uploader to remove from the bucket.
+    pub expired: Expired,
 }
+
+/// (environment, `YYYY-MM-DD`) days past retention, not yet removed from the bucket.
+pub type Expired = Arc<std::sync::Mutex<Vec<(Uuid, String)>>>;
 
 /// The writer's queue is full: the caller answers `503`.
 #[derive(Debug)]
@@ -200,6 +205,7 @@ struct State {
     stats: Arc<Stats>,
     owned: Owned,
     flushed: Arc<Notify>,
+    expired: Expired,
     last_flush: Instant,
     last_retention: Option<Instant>,
 }
@@ -239,6 +245,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         }
     }
     let flushed = Arc::new(Notify::new());
+    let expired = Expired::default();
     let (tx, rx) = sync_channel(4);
     let state = State {
         conn,
@@ -248,6 +255,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         stats: stats.clone(),
         owned: owned.clone(),
         flushed: flushed.clone(),
+        expired: expired.clone(),
         last_flush: Instant::now(),
         last_retention: None,
     };
@@ -255,7 +263,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         .name("writer".into())
         .spawn(move || run(state, &rx))
         .map_err(|e| format!("writer thread: {e}"))?;
-    Ok((Writer { tx, stats, owned, flushed }, handle, readers))
+    Ok((Writer { tx, stats, owned, flushed, expired }, handle, readers))
 }
 
 fn run(mut s: State, rx: &Receiver<Job>) {
@@ -301,8 +309,20 @@ fn run(mut s: State, rx: &Receiver<Job>) {
             s.last_retention = Some(Instant::now());
             let today = time::OffsetDateTime::now_utc().date();
             match retention(&events_dir(&s.cfg.data_dir), today, s.cfg.retention_days) {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(days = n, "deleted days past retention"),
+                Ok(days) if days.is_empty() => {}
+                Ok(days) => {
+                    tracing::info!(days = days.len(), "deleted days past retention");
+                    // The bucket copy goes too, except for environments another
+                    // shard owns now (their owner applies retention).
+                    let owned = s.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mine: Vec<(Uuid, String)> = days
+                        .into_iter()
+                        .filter(|(env, _)| !matches!(owned.get(env), Some((Own::Released, _))))
+                        .collect();
+                    drop(owned);
+                    s.expired.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(mine);
+                    s.flushed.notify_one();
+                }
                 Err(err) => tracing::error!(error = %err, "retention pass failed"),
             }
             remove_released(&s);
@@ -310,22 +330,27 @@ fn run(mut s: State, rx: &Receiver<Job>) {
     }
 }
 
-/// Deletes `env=*/day=<d>` directories older than `days` before `today` (UTC).
+/// Deletes `env=*/day=<d>` directories older than `days` before `today`
+/// (UTC); returns the (environment, day) pairs removed.
 /// Per-environment retention from the plans comes with the backend's
 /// `/internal/v1/retention`; until then every environment has the default.
-pub fn retention(events: &Path, today: time::Date, days: u32) -> Result<usize, String> {
+pub fn retention(events: &Path, today: time::Date, days: u32) -> Result<Vec<(Uuid, String)>, String> {
     let fmt = time::macros::format_description!("[year]-[month]-[day]");
     let oldest = today - time::Duration::days(i64::from(days));
-    let mut removed = 0;
-    let Ok(envs) = std::fs::read_dir(events) else { return Ok(0) };
+    let mut removed = Vec::new();
+    let Ok(envs) = std::fs::read_dir(events) else { return Ok(removed) };
     for env in envs.flatten().filter(|e| e.path().is_dir()) {
+        let env_name = env.file_name();
+        let Some(env_id) = env_name.to_str().and_then(|n| n.strip_prefix("env=")).and_then(|n| n.parse().ok()) else {
+            continue;
+        };
         let Ok(day_dirs) = std::fs::read_dir(env.path()) else { continue };
         for day in day_dirs.flatten() {
             let name = day.file_name();
             let Some(d) = name.to_str().and_then(|n| n.strip_prefix("day=")) else { continue };
             if time::Date::parse(d, fmt).is_ok_and(|d| d < oldest) {
                 std::fs::remove_dir_all(day.path()).map_err(|e| format!("{}: {e}", day.path().display()))?;
-                removed += 1;
+                removed.push((env_id, d.to_owned()));
             }
         }
     }
@@ -609,7 +634,7 @@ mod tests {
         assert_eq!((n, sessions, kind.as_str()), (2, 1, "TIMESTAMP WITH TIME ZONE"));
 
         // Retention: whole days past it go.
-        assert_eq!(retention(&ev, time::macros::date!(2026 - 12 - 16), 1).unwrap(), 1, "2026-12-14 only");
+        assert_eq!(retention(&ev, time::macros::date!(2026 - 12 - 16), 1).unwrap(), [(a, "2026-12-14".to_owned())]);
         assert!(!ev.join(format!("env={a}/day=2026-12-14")).exists());
         assert!(ev.join(format!("env={a}/day=2026-12-15")).exists());
 

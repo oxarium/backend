@@ -15,13 +15,20 @@ mod schema;
 mod sql;
 mod store;
 mod sync;
+mod tls;
 
 use std::os::unix::fs::PermissionsExt;
 
 use config::{Config, Listen};
 
 fn main() {
-    tracing_subscriber::fmt().json().with_current_span(false).init();
+    let logs = tracing_subscriber::fmt().json().with_current_span(false);
+    if std::env::args().nth(1).as_deref() == Some("fingerprint") {
+        // stdout carries only the pin, for `PIN=$(oxa-analytics fingerprint)`.
+        logs.with_writer(std::io::stderr).init();
+    } else {
+        logs.init();
+    }
     if let Err(err) = run() {
         tracing::error!(error = %err, "oxa-analytics stopped");
         std::process::exit(1);
@@ -33,7 +40,17 @@ fn run() -> Result<(), String> {
         println!("oxa-analytics {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("fingerprint") {
+        // The SHA-256 to pin when registering this shard (makes the
+        // certificate if needed); before the shard has its token.
+        let files =
+            config::tls_from_env()?.ok_or("no TLS: OXA_ANALYTICS_LISTEN is not tcp: or OXA_ANALYTICS_TLS=off")?;
+        println!("{}", tls::load(&files)?.1);
+        return Ok(());
+    }
     let cfg = Config::from_env()?;
+    // A bad certificate stops the start before anything else.
+    let tls = cfg.tls.as_ref().map(tls::load).transpose()?;
     extensions::register()?;
     let (writer, handle, reader) = store::start(cfg.clone())?;
     let readers = read::Readers::new(reader, cfg.data_dir.clone());
@@ -51,7 +68,7 @@ fn run() -> Result<(), String> {
     rt.block_on(async {
         // The uploader stops with the runtime; what it had not copied is copied at the next start.
         let uploader = sync.map(|s| tokio::spawn(s.run()));
-        let served = serve(&cfg, app).await;
+        let served = serve(&cfg, app, tls).await;
         if let Some(task) = uploader {
             // Its writer handle must be gone before the writer can stop.
             task.abort();
@@ -73,7 +90,11 @@ async fn shutdown() {
     }
 }
 
-async fn serve(cfg: &Config, app: http::App) -> Result<(), String> {
+async fn serve(
+    cfg: &Config,
+    app: http::App,
+    tls: Option<(std::sync::Arc<rustls::ServerConfig>, String)>,
+) -> Result<(), String> {
     let router = http::router(app);
     match &cfg.listen {
         Listen::Unix(path) => {
@@ -89,8 +110,17 @@ async fn serve(cfg: &Config, app: http::App) -> Result<(), String> {
         }
         Listen::Tcp(addr) => {
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-            tracing::info!(%addr, shard = %cfg.shard, "listening");
-            axum::serve(listener, router).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+            match tls {
+                Some((config, pin)) => {
+                    tracing::info!(%addr, shard = %cfg.shard, tls_sha256 = %pin, "listening (TLS)");
+                    let listener = tls::TlsListener::new(listener, config).map_err(|e| e.to_string())?;
+                    axum::serve(listener, router).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+                }
+                None => {
+                    tracing::info!(%addr, shard = %cfg.shard, "listening (plain HTTP, loopback)");
+                    axum::serve(listener, router).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+                }
+            }
         }
     }
 }

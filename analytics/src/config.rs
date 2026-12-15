@@ -18,6 +18,8 @@ pub struct Config {
     pub threads: u32,
     pub geo_db: Option<PathBuf>,
     pub retention_days: u32,
+    /// TLS on TCP (`OXA_ANALYTICS_TLS`, on unless `off` on a loopback address).
+    pub tls: Option<crate::tls::TlsFiles>,
     /// The bearer token for TCP (from `OXA_ANALYTICS_TOKEN_FILE`); never logged.
     pub token: Option<String>,
     /// This shard's id in file names (`part-<shard>-…`); `local` for self-host.
@@ -75,17 +77,55 @@ fn remote(get: &impl Fn(&str) -> Option<String>) -> Result<Option<RemoteConfig>,
     }))
 }
 
+fn listen(get: &impl Fn(&str) -> Option<String>) -> Result<Listen, String> {
+    Ok(match get("OXA_ANALYTICS_LISTEN").as_deref().unwrap_or("unix:/run/oxarium/analytics.sock") {
+        l if l.starts_with("unix:") => Listen::Unix(PathBuf::from(&l[5..])),
+        l if l.starts_with("tcp:") => Listen::Tcp(l[4..].to_owned()),
+        l => return Err(format!("OXA_ANALYTICS_LISTEN must start with unix: or tcp: (got {l:?})")),
+    })
+}
+
+/// The data directory and TLS (`OXA_ANALYTICS_TLS`: on unless `off` on a loopback address).
+fn tls_settings(
+    get: &impl Fn(&str) -> Option<String>,
+    listen: &Listen,
+) -> Result<(PathBuf, Option<crate::tls::TlsFiles>), String> {
+    let data_dir = PathBuf::from(get("OXA_ANALYTICS_DATA_DIR").unwrap_or_else(|| "/var/lib/oxarium/analytics".into()));
+    let tls = match (listen, get("OXA_ANALYTICS_TLS").as_deref().unwrap_or("on")) {
+        (Listen::Unix(_), _) => None,
+        (Listen::Tcp(addr), "off") => {
+            let loopback =
+                addr.rsplit_once(':').map(|(host, _)| host.trim_start_matches('[').trim_end_matches(']')).is_some_and(
+                    |host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+                );
+            if !loopback {
+                return Err("OXA_ANALYTICS_TLS=off only on a loopback address".into());
+            }
+            None
+        }
+        (Listen::Tcp(_), "on") => Some(match (get("OXA_ANALYTICS_TLS_CERT_FILE"), get("OXA_ANALYTICS_TLS_KEY_FILE")) {
+            (Some(cert), Some(key)) => crate::tls::TlsFiles { cert: cert.into(), key: key.into(), generate: false },
+            (None, None) => crate::tls::TlsFiles::in_data_dir(&data_dir),
+            _ => return Err("OXA_ANALYTICS_TLS_CERT_FILE and OXA_ANALYTICS_TLS_KEY_FILE go together".into()),
+        }),
+        (_, other) => return Err(format!("OXA_ANALYTICS_TLS must be on or off (got {other:?})")),
+    };
+    Ok((data_dir, tls))
+}
+
+/// Only what `oxa-analytics fingerprint` needs (no token yet).
+pub fn tls_from_env() -> Result<Option<crate::tls::TlsFiles>, String> {
+    let get = |k: &str| std::env::var(k).ok();
+    Ok(tls_settings(&get, &listen(&get)?)?.1)
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         Self::from(|k| std::env::var(k).ok())
     }
 
     pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let listen = match get("OXA_ANALYTICS_LISTEN").as_deref().unwrap_or("unix:/run/oxarium/analytics.sock") {
-            l if l.starts_with("unix:") => Listen::Unix(PathBuf::from(&l[5..])),
-            l if l.starts_with("tcp:") => Listen::Tcp(l[4..].to_owned()),
-            l => return Err(format!("OXA_ANALYTICS_LISTEN must start with unix: or tcp: (got {l:?})")),
-        };
+        let listen = listen(&get)?;
         let token = match get("OXA_ANALYTICS_TOKEN_FILE") {
             Some(path) => {
                 let raw = std::fs::read_to_string(&path).map_err(|e| format!("OXA_ANALYTICS_TOKEN_FILE: {e}"))?;
@@ -104,15 +144,15 @@ impl Config {
         if !memory_limit.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err("OXA_ANALYTICS_MEMORY_LIMIT: a size such as 128MB".into());
         }
+        let (data_dir, tls) = tls_settings(&get, &listen)?;
         let shard = get("OXA_ANALYTICS_SHARD").unwrap_or_else(|| "local".into());
         if shard.is_empty() || shard.len() > 40 || !shard.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err("OXA_ANALYTICS_SHARD: letters, digits and '-', at most 40".into());
         }
         Ok(Self {
             listen,
-            data_dir: PathBuf::from(
-                get("OXA_ANALYTICS_DATA_DIR").unwrap_or_else(|| "/var/lib/oxarium/analytics".into()),
-            ),
+            data_dir,
+            tls,
             memory_limit,
             threads: num(&get, "OXA_ANALYTICS_THREADS", 1, 1..=16)?,
             geo_db: get("OXA_ANALYTICS_GEO_DB").map(PathBuf::from),
@@ -172,5 +212,31 @@ mod tests {
         assert!(!format!("{r:?}").contains("very-secret"));
         assert!(cfg(&s3[..2]).unwrap_err().contains("ACCESS_KEY_ID"));
         assert!(cfg(&[s3[0], s3[1], s3[2], s3[3], ("OXA_ANALYTICS_S3_PREFIX", "no-slash")]).is_err());
+    }
+    #[test]
+    fn tcp_is_tls_unless_off_on_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("t");
+        std::fs::write(&token, "x".repeat(40)).unwrap();
+        let token = token.to_str().unwrap();
+        let tcp = |addr: &str, extra: &[(&'static str, &'static str)]| {
+            let mut pairs = vec![
+                ("OXA_ANALYTICS_LISTEN", addr),
+                ("OXA_ANALYTICS_TOKEN_FILE", token),
+                ("OXA_ANALYTICS_DATA_DIR", "/d"),
+            ];
+            pairs.extend_from_slice(extra);
+            cfg(&pairs)
+        };
+        let made = tcp("tcp:0.0.0.0:8700", &[]).unwrap().tls.unwrap();
+        assert_eq!((made.cert, made.generate), (PathBuf::from("/d/tls/cert.pem"), true));
+        assert!(cfg(&[]).unwrap().tls.is_none(), "unix: needs none");
+        assert!(tcp("tcp:127.0.0.1:8700", &[("OXA_ANALYTICS_TLS", "off")]).unwrap().tls.is_none());
+        assert!(tcp("tcp:[::1]:8700", &[("OXA_ANALYTICS_TLS", "off")]).unwrap().tls.is_none());
+        assert!(tcp("tcp:10.0.0.5:8700", &[("OXA_ANALYTICS_TLS", "off")]).unwrap_err().contains("loopback"));
+        let given = [("OXA_ANALYTICS_TLS_CERT_FILE", "/c.pem"), ("OXA_ANALYTICS_TLS_KEY_FILE", "/k.pem")];
+        let files = tcp("tcp:0.0.0.0:8700", &given).unwrap().tls.unwrap();
+        assert_eq!((files.cert, files.generate), (PathBuf::from("/c.pem"), false));
+        assert!(tcp("tcp:0.0.0.0:8700", &given[..1]).unwrap_err().contains("go together"));
     }
 }
