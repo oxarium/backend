@@ -1835,7 +1835,7 @@ async fn a_workspace_pays_in_its_own_currency() {
     // Two Free workspaces per account (biome is one): make room for the next.
     let gone = format!("/v1/workspaces/{}", id.body["id"].as_str().unwrap());
     let r = app.call(Method::DELETE, &gone, &owner.auth, Some(json!({ "confirm_name": "Toko" }))).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
     let en = create(json!({ "name": "Shop", "plan": "free" }), "en-US,en;q=0.9").await;
     assert_eq!(en.body["currency"], "USD", "{}", en.text);
     create(json!({ "name": "Euro", "plan": "free", "currency": "EUR" }), "en")

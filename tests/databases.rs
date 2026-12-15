@@ -865,6 +865,74 @@ async fn permission_rows_for_humans_and_tokens() {
     c.drop_test_databases().await;
 }
 
+/// Leaving (leaving.md): an export gives the workspace's metadata behind a signed link, and
+/// a purge deletes its databases with their backups and WAL in storage, then the workspace.
+#[tokio::test]
+async fn leaving_exports_metadata_then_purges_backups() {
+    use oxarium_backend::service::leaving;
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let ws = c.owner.workspace_id;
+    let (_, prod) = app.create_project(&c.owner.auth, ws, "shop").await;
+    let id = uuid_at(&c.create_db(&c.owner.auth, prod).await, "/id");
+    c.s3.put(&format!("databases/{id}/base/0001.tar.zst"));
+    c.s3.put(&format!("databases/{id}/wal/000000010000000000000001.zst"));
+
+    // One export a day; the job writes workspace.json (no backup yet: no dump).
+    let exports = format!("/v1/workspaces/{ws}/exports");
+    let r = app.post_empty(&exports, &c.owner.auth).await;
+    assert_eq!((r.status, &r.body["status"]), (StatusCode::ACCEPTED, &json!("preparing")), "{}", r.text);
+    let export_id = r.body["id"].as_str().unwrap().to_owned();
+    app.post_empty(&exports, &c.owner.auth).await.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    leaving::run_exports(&app.state).await.unwrap();
+    leaving::run_exports(&app.state).await.unwrap();
+    let list = app.get(&exports, &c.owner.auth).await;
+    let export = &list.body["data"][0];
+    assert_eq!(
+        (&export["status"], &export["files"][0]["name"]),
+        (&json!("ready"), &json!("workspace.json")),
+        "{}",
+        list.text
+    );
+    let key = format!("exports/{ws}/{export_id}/workspace.json");
+    assert!(export["files"][0]["url"].as_str().unwrap().contains(&key), "{export}");
+    // One lock: a second one inside the same statement would wait on the first forever.
+    let stored = c.s3.bodies.lock().unwrap().iter().find(|(k, _)| k.ends_with(&key)).map(|(_, v)| v.clone());
+    let body = String::from_utf8(stored.expect("the metadata object")).unwrap();
+    assert!(
+        body.contains("oxarium.workspace-export.v1") && body.contains("\"shop\"") && body.contains("DATABASE_URL"),
+        "{body}"
+    );
+    assert!(!body.contains("postgres://"), "no variable value: {body}");
+
+    // Scheduled, then past its date: the databases go first (storage included), then the rest.
+    app.delete_json(&format!("/v1/workspaces/{ws}"), &c.owner.auth, json!({ "confirm_name": "Acme" }))
+        .await
+        .assert(StatusCode::ACCEPTED, "");
+    sqlx::query("UPDATE workspaces SET purge_at = now() - interval '1 second' WHERE id = $1")
+        .bind(ws)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(leaving::purge_due(&app.state).await.unwrap(), 0, "waits for its databases");
+    let status: String = sqlx::query_scalar("SELECT status FROM databases WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(status, "deleting");
+    oxarium_backend::db::maintenance(&app.state).await;
+    assert!(!c.s3.keys().iter().any(|k| k.contains(&format!("databases/{id}/"))), "{:?}", c.s3.keys());
+    assert_eq!(leaving::purge_due(&app.state).await.unwrap(), 1);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces WHERE id = $1")
+        .bind(ws)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert!(!c.s3.keys().iter().any(|k| k.contains(&format!("exports/{ws}/"))), "{:?}", c.s3.keys());
+}
+
 #[tokio::test]
 async fn workspace_database_is_production_and_human_only() {
     let c = Cluster::start().await;

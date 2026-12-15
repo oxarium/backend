@@ -244,10 +244,11 @@ async fn role_matrix() {
     app.delete_json(&format!("/v1/workspaces/{ws}"), &owner.auth, json!({ "confirm_name": "Acme" }))
         .await
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    // Scheduled, not removed: purged after 30 days unless restored (leaving.md).
     app.delete_json(&format!("/v1/workspaces/{ws}"), &owner.auth, json!({ "confirm_name": "Acme Inc" }))
         .await
-        .assert(StatusCode::NO_CONTENT, "");
-    app.get(&format!("/v1/workspaces/{ws}"), &owner.auth).await.assert(StatusCode::NOT_FOUND, "not_found");
+        .assert(StatusCode::ACCEPTED, "");
+    assert_eq!(app.get(&format!("/v1/workspaces/{ws}"), &owner.auth).await.body["status"], "pending_deletion");
 }
 
 #[tokio::test]
