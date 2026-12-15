@@ -321,6 +321,40 @@ async fn operators_see_workspaces_and_money() {
     assert_eq!(paid.body["data"][0]["review"], false);
     let queue = app.get("/v1/admin/platform-payments?review=true", &owner.auth).await;
     assert_eq!(queue.body["data"], json!([]));
+
+    // The review queue: an open payment whose payer uploaded a proof (review_at set).
+    sqlx::query("UPDATE platform_payments SET review_at = now() WHERE payment_id = $1")
+        .bind(renewal)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let queue = app.get("/v1/admin/platform-payments?review=true", &owner.auth).await;
+    assert_eq!(names(&queue), [renewal.to_string()]);
+    assert_eq!((&queue.body["data"][0]["review"], &queue.body["data"][0]["status"]), (&json!(true), &json!("pending")));
+    // Its page; without a billing project for its currency only platform_payments' fields.
+    let one = app.get(&format!("/v1/admin/platform-payments/{renewal}"), &owner.auth).await;
+    one.assert(StatusCode::OK, "");
+    assert_eq!(
+        (&one.body["id"], &one.body["review"], &one.body["proof"]),
+        (&json!(renewal), &json!(true), &json!(false))
+    );
+    assert_eq!((&one.body["currency"], &one.body["payer_email"]), (&json!("IDR"), &Value::Null));
+    let audit = app.get("/v1/admin/audit?action=admin.viewed", &owner.auth).await;
+    assert_eq!(audit.body["data"][0]["resource"]["id"], json!(renewal));
+    app.get(&format!("/v1/admin/platform-payments/{}", Uuid::now_v7()), &owner.auth)
+        .await
+        .assert(StatusCode::NOT_FOUND, "not_found");
+    // A workspace billed in US dollars: its amounts carry USD and no deprecated IDR copy.
+    sqlx::query("UPDATE workspaces SET currency = 'USD' WHERE id = $1").bind(ws).execute(&app.owner_db).await.unwrap();
+    sqlx::query("UPDATE platform_payments SET currency = 'USD' WHERE payment_id = $1")
+        .bind(renewal)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let usd = app.get(&format!("/v1/admin/workspaces?q=acme"), &owner.auth).await;
+    assert_eq!((&usd.body["data"][0]["currency"], &usd.body["data"][0]["credit_idr"]), (&json!("USD"), &Value::Null));
+    let one = app.get(&format!("/v1/admin/platform-payments/{renewal}"), &owner.auth).await;
+    assert_eq!((&one.body["currency"], &one.body["amount_idr"]), (&json!("USD"), &Value::Null));
     let renewals = app.get("/v1/admin/platform-payments?kind=renewal&status=pending", &owner.auth).await;
     assert_eq!(renewals.body["data"].as_array().unwrap().len(), 1);
     app.get("/v1/admin/platform-payments?status=open", &owner.auth)

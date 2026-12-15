@@ -2,6 +2,7 @@
 //! projects, money and compute. Every route is behind `OperatorAuth` (404 to anyone else);
 //! actions and opened details are audited as instance-level events.
 
+use axum::body::Bytes;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -626,7 +627,7 @@ pub struct AdminWorkspace {
     pub period_end: Option<OffsetDateTime>,
     pub pending_plan: Option<String>,
     /// Without platform billing a workspace has no currency (platform-billing.md "Currencies").
-    pub currency: Option<&'static str>,
+    pub currency: Option<String>,
     /// In the workspace's currency, minor units.
     pub credit: i64,
     /// Deprecated copy of `credit` while the currency is IDR.
@@ -635,9 +636,6 @@ pub struct AdminWorkspace {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
-
-/// Every platform amount is in IDR until workspaces carry their own currency.
-const CURRENCY: &str = "IDR";
 
 fn workspace_view(state: &AppState, r: WorkspaceRow) -> AdminWorkspace {
     AdminWorkspace {
@@ -655,9 +653,10 @@ fn workspace_view(state: &AppState, r: WorkspaceRow) -> AdminWorkspace {
         projects: r.projects,
         period_end: r.period_end,
         pending_plan: r.pending_plan,
-        currency: state.config.platform.enabled.then_some(CURRENCY),
+        // A workspace made with platform billing off has none stored and is billed as IDR.
+        credit_idr: (r.currency.as_deref().unwrap_or("IDR") == "IDR").then_some(r.credit_idr),
+        currency: state.config.platform.enabled.then(|| r.currency.unwrap_or_else(|| "IDR".to_owned())),
         credit: r.credit_idr,
-        credit_idr: Some(r.credit_idr),
         created_at: r.created_at,
     }
 }
@@ -748,7 +747,14 @@ pub async fn get_workspace(state: &AppState, caller: &Caller, id: Uuid) -> AppRe
     .await?;
     let payments = repo::admin_console::list_payments(
         &state.db,
-        &PaymentFilter { states: None, kind: None, workspace_id: Some(id), before: None, limit: DETAIL_MONEY },
+        &PaymentFilter {
+            states: None,
+            kind: None,
+            workspace_id: Some(id),
+            review: false,
+            before: None,
+            limit: DETAIL_MONEY,
+        },
     )
     .await?;
     let compute = compute_rows(
@@ -842,13 +848,13 @@ pub struct AdminPayment {
     pub kind: String,
     /// Minor units of `currency`.
     pub amount: i64,
-    pub currency: &'static str,
+    pub currency: String,
     /// Deprecated copy of `amount` while the currency is IDR.
-    pub amount_idr: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_idr: Option<i64>,
     /// `pending`, `paid` or `expired`.
     pub status: &'static str,
-    /// A manual transfer with a proof, waiting for an operator. Always false until
-    /// platform_payments records the review state (asked of platform billing, 2026-12-15).
+    /// A manual transfer with a proof, waiting for an operator.
     pub review: bool,
     /// Paid a second time for the same due: added to the workspace's credit, not applied again.
     pub duplicate: bool,
@@ -872,9 +878,9 @@ impl From<PaymentRow> for AdminPayment {
             workspace: AdminRef { id: r.workspace_id, name: r.workspace_name },
             kind: r.kind,
             amount: r.amount_idr,
-            currency: CURRENCY,
-            amount_idr: r.amount_idr,
-            review: false,
+            amount_idr: (r.currency == "IDR").then_some(r.amount_idr),
+            currency: r.currency,
+            review: r.review && status == "pending",
             duplicate: r.state == "credited",
             paid_at: if status == "paid" { r.settled_at } else { None },
             status,
@@ -896,15 +902,72 @@ pub async fn list_payments(state: &AppState, query: PaymentListQuery) -> AppResu
     let workspace_id = optional_uuid(&mut v, "workspace_id", query.workspace_id.as_deref());
     let review = optional_bool(&mut v, "review", query.review.as_deref()) == Some(true);
     v.finish()?;
-    // No payment is known to wait for review yet (see `AdminPayment::review`).
-    if review {
-        return Ok(Page { data: Vec::new(), next_cursor: None });
-    }
     let rows = repo::admin_console::list_payments(
         &state.db,
-        &PaymentFilter { states, kind, workspace_id, before: page.before, limit: page.fetch_limit() },
+        &PaymentFilter { states, kind, workspace_id, review, before: page.before, limit: page.fetch_limit() },
     )
     .await?;
     let page = Page::from_rows(rows, page, |r| r.id);
     Ok(Page { data: page.data.into_iter().map(AdminPayment::from).collect(), next_cursor: page.next_cursor })
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminPaymentDetail {
+    #[serde(flatten)]
+    pub payment: AdminPayment,
+    pub plan: Option<String>,
+    pub payer_email: Option<String>,
+    pub reference: Option<String>,
+    /// The amount plus the manual transfer's unique code; null for other providers.
+    pub transfer_amount: Option<i64>,
+    /// A transfer proof can be fetched.
+    pub proof: bool,
+}
+
+/// One platform payment, with what the billing project knows of it (the payer, the reference,
+/// the amount to transfer and whether a proof was uploaded). Audited as `admin.viewed`.
+pub async fn get_payment(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<AdminPaymentDetail> {
+    let row = repo::admin_console::get_payment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    audit_viewed(state, caller, "platform_payment", id, &row.workspace_name).await?;
+    let billing = billing_payment(state, &row.currency, id).await;
+    let plan = row.plan.clone();
+    Ok(AdminPaymentDetail {
+        plan,
+        payer_email: billing.as_ref().and_then(|b| b.customer_email.clone()),
+        reference: billing.as_ref().map(|b| b.reference.clone()),
+        transfer_amount: billing.as_ref().and_then(|b| b.unique_code.map(|_| b.payable())),
+        proof: billing.as_ref().is_some_and(|b| !b.proofs.is_empty()),
+        payment: AdminPayment::from(row),
+    })
+}
+
+/// The billing project's own record of a platform payment; None when platform billing is off
+/// or its billing project is not set up (the detail then shows what platform_payments holds).
+async fn billing_payment(state: &AppState, currency: &str, id: Uuid) -> Option<crate::billing::payments::PaymentRow> {
+    if !state.config.platform.enabled {
+        return None;
+    }
+    let project = crate::platform::prepaid::billing_project(state, currency).await.ok()?;
+    let mut conn = crate::billing::connect(state, project.workspace_id).await.ok()?;
+    crate::billing::payments::get(&mut conn, id).await.ok().flatten().filter(|p| p.project_id == project.id)
+}
+
+/// The newest transfer proof of a platform payment, from its billing project. Audited as
+/// `admin.viewed` with `metadata.proof` (the billing project also records `billing.proof_viewed`).
+pub async fn payment_proof(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<(String, Bytes)> {
+    if !state.config.platform.enabled {
+        return Err(AppError::not_found());
+    }
+    let row = repo::admin_console::get_payment(&state.db, id).await?.ok_or_else(AppError::not_found)?;
+    let project = crate::platform::prepaid::billing_project(state, &row.currency).await?;
+    let proof = crate::service::billing::admin::proof_in(state, caller, &project, id).await?;
+    repo::audit::insert(
+        &state.db,
+        &AuditCtx::from_caller(caller)
+            .event(None, "admin.viewed")
+            .resource(Resource::new("platform_payment", id, &row.workspace_name))
+            .meta(json!({ "proof": true })),
+    )
+    .await?;
+    Ok(proof)
 }

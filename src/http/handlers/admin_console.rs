@@ -131,3 +131,34 @@ pub async fn list_payments(
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(admin_console::list_payments(&state, query).await?))
 }
+
+pub async fn get_payment(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(payment_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(admin_console::get_payment(&state, &op.caller, path_id(&payment_id)?).await?))
+}
+
+/// The proof is the payer's upload: served as an attachment, never rendered as a page.
+pub async fn payment_proof(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(payment_id): Path<String>,
+) -> AppResult<axum::response::Response> {
+    use http::HeaderValue;
+    use http::header::{
+        CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+    };
+    let (content_type, bytes) = admin_console::payment_proof(&state, &op.caller, path_id(&payment_id)?).await?;
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&content_type) {
+        headers.insert(CONTENT_TYPE, value);
+    }
+    headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
+    Ok(response)
+}

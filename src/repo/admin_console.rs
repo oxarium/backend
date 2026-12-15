@@ -358,6 +358,9 @@ pub struct WorkspaceRow {
     pub projects: i64,
     pub period_end: Option<OffsetDateTime>,
     pub pending_plan: Option<String>,
+    /// `IDR` or `USD`; NULL for a workspace made with platform billing off (billed as IDR).
+    pub currency: Option<String>,
+    /// Minor units of the workspace's currency, despite the column's name.
     pub credit_idr: i64,
     pub created_at: OffsetDateTime,
 }
@@ -380,7 +383,7 @@ macro_rules! workspace_columns {
         "w.id, w.name, w.slug, cp.plan, w.status, o.id AS owner_id, o.email AS owner_email, o.name AS owner_name, \
          (SELECT count(*) FROM memberships m WHERE m.workspace_id = w.id) AS members, \
          (SELECT count(*) FROM projects p WHERE p.workspace_id = w.id) AS projects, \
-         w.period_end, w.pending_plan, w.credit_idr, w.created_at"
+         w.period_end, w.pending_plan, w.currency, w.credit_idr, w.created_at"
     };
 }
 
@@ -457,8 +460,8 @@ pub async fn workspace_members(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<
 
 macro_rules! invoice_columns {
     () => {
-        "i.id, i.workspace_id, i.number, i.month, i.status, i.total_idr, i.lines, i.issued_at, i.paid_at, \
-         i.voided_at, i.void_reason"
+        "i.id, i.workspace_id, i.number, i.month, i.status, i.currency, i.total, i.total_idr, i.payment_id, i.seller, \
+         i.customer, i.lines, i.issued_at, i.paid_at, i.voided_at, i.void_reason"
     };
 }
 
@@ -500,9 +503,15 @@ pub struct PaymentRow {
     pub workspace_id: Uuid,
     pub workspace_name: String,
     pub kind: String,
+    /// The plan it pays for (creation, renewal, upgrade), else NULL.
+    pub plan: Option<String>,
+    /// Minor units of `currency`, despite the column's name.
     pub amount_idr: i64,
+    pub currency: String,
     /// The stored state: `open`, `applied`, `credited` (paid twice: added to credit) or `expired`.
     pub state: String,
+    /// A transfer proof waits for an operator (`review_at` is set).
+    pub review: bool,
     pub created_at: OffsetDateTime,
     pub settled_at: Option<OffsetDateTime>,
     pub expires_at: OffsetDateTime,
@@ -513,25 +522,40 @@ pub struct PaymentFilter {
     pub states: Option<Vec<&'static str>>,
     pub kind: Option<&'static str>,
     pub workspace_id: Option<Uuid>,
+    /// Only open payments whose proof waits for an operator: the review queue.
+    pub review: bool,
     pub before: Option<Uuid>,
     pub limit: i64,
 }
 
-pub async fn list_payments(db: impl PgExecutor<'_>, f: &PaymentFilter) -> Result<Vec<PaymentRow>, sqlx::Error> {
-    sqlx::query_as(
+macro_rules! payment_select {
+    () => {
         "SELECT pp.payment_id AS id, pp.workspace_id, COALESCE(w.name, '') AS workspace_name, pp.purpose AS kind, \
-                pp.amount_idr, pp.status AS state, pp.created_at, pp.settled_at, pp.expires_at \
-           FROM platform_payments pp LEFT JOIN workspaces w ON w.id = pp.workspace_id \
-          WHERE ($1::uuid IS NULL OR pp.payment_id < $1) \
+                pp.plan, pp.amount_idr, pp.currency, pp.status AS state, pp.review_at IS NOT NULL AS review, \
+                pp.created_at, pp.settled_at, pp.expires_at \
+           FROM platform_payments pp LEFT JOIN workspaces w ON w.id = pp.workspace_id "
+    };
+}
+
+pub async fn get_payment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<PaymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!(payment_select!(), "WHERE pp.payment_id = $1")).bind(id).fetch_optional(db).await
+}
+
+pub async fn list_payments(db: impl PgExecutor<'_>, f: &PaymentFilter) -> Result<Vec<PaymentRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        payment_select!(),
+        "WHERE ($1::uuid IS NULL OR pp.payment_id < $1) \
             AND ($2::text[] IS NULL OR pp.status = ANY($2)) \
             AND ($3::text IS NULL OR pp.purpose = $3) \
             AND ($4::uuid IS NULL OR pp.workspace_id = $4) \
-          ORDER BY pp.payment_id DESC LIMIT $5",
-    )
+            AND (NOT $5 OR (pp.status = 'open' AND pp.review_at IS NOT NULL)) \
+          ORDER BY pp.payment_id DESC LIMIT $6"
+    ))
     .bind(f.before)
     .bind(f.states.as_deref())
     .bind(f.kind)
     .bind(f.workspace_id)
+    .bind(f.review)
     .bind(f.limit)
     .fetch_all(db)
     .await

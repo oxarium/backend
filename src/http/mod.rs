@@ -229,6 +229,8 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/workspaces/{workspace_id}", get(admin_console::get_workspace))
         .route("/v1/admin/platform-invoices", get(admin_console::list_invoices))
         .route("/v1/admin/platform-payments", get(admin_console::list_payments))
+        .route("/v1/admin/platform-payments/{payment_id}", get(admin_console::get_payment))
+        .route("/v1/admin/platform-payments/{payment_id}/proof", get(admin_console::payment_proof))
         // databases
         .route("/v1/projects/{project_id}/databases", get(databases::list_for_project))
         .route(
