@@ -91,7 +91,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/invitations/{token}", get(auth::preview_invitation))
         .route("/v1/invitations/{token}/accept", post(auth::accept_invitation))
         // me
-        .route("/v1/me", get(me::get).patch(me::update))
+        .route("/v1/me", get(me::get).patch(me::update).delete(me::delete))
         .route("/v1/me/password", post(me::change_password))
         .route("/v1/me/mfa/totp", post(me::start_totp))
         .route("/v1/me/mfa/totp/enable", post(me::enable_totp))
@@ -106,6 +106,8 @@ fn api_routes() -> Router<AppState> {
             get(workspaces::get).patch(workspaces::rename).delete(workspaces::delete),
         )
         .route("/v1/workspaces/{workspace_id}/summary", get(workspaces::summary))
+        .route("/v1/workspaces/{workspace_id}/restore", post(workspaces::restore))
+        .route("/v1/workspaces/{workspace_id}/exports", get(workspaces::exports).post(workspaces::request_export))
         .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
         .route("/v1/workspaces/{workspace_id}/limits", get(platform::limits))
         .route("/v1/workspaces/{workspace_id}/plan/checkout", post(platform::plan_checkout))
@@ -340,6 +342,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
         .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
         .route("/v1/admin/workspaces/{workspace_id}/currency", post(platform::admin_set_currency))
+        .route("/v1/admin/workspaces/{workspace_id}/restore", post(workspaces::admin_restore))
         .route("/v1/admin/platform-payments/{payment_id}/review", post(platform::admin_review))
         .route("/v1/admin/platform-invoices/{invoice_id}/void", post(platform::admin_void))
         .route("/v1/admin/databases", get(databases::admin_list))

@@ -210,39 +210,14 @@ pub async fn rename(state: &AppState, caller: &Caller, workspace_id: Uuid, req: 
     Ok(row.with_role(access.role))
 }
 
-pub async fn delete(state: &AppState, caller: &Caller, workspace_id: Uuid, req: ConfirmNameRequest) -> AppResult<()> {
-    let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
-    access.require(Action::WorkspaceDelete)?;
-    let mut tx = state.db.begin().await?;
-    let row = repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;
-    if req.confirm_name.as_deref() != Some(row.name.as_str()) {
-        return Err(AppError::unprocessable(
-            ErrorCode::ConfirmationMismatch,
-            "Type the workspace name exactly to confirm deletion.",
-        ));
-    }
-    // Its app instances leave their nodes with it.
-    let effects = crate::service::compute::on_owner_deleting(&mut tx, Some(workspace_id), None, None).await?;
-    let audit = AuditCtx::from_caller(caller);
-    // The audit log has no foreign keys: this event outlives the workspace.
-    repo::audit::insert(
-        &mut *tx,
-        &audit
-            .event(Some(workspace_id), "workspace.deleted")
-            .resource(Resource::new("workspace", row.id, &row.name))
-            .meta(json!({ "slug": row.slug })),
-    )
-    .await?;
-    if repo::databases::live_count(&mut *tx, Some(workspace_id), None, None).await? > 0 {
-        return Err(crate::service::databases::has_databases("workspace"));
-    }
-    repo::workspaces::delete(&mut *tx, workspace_id)
-        .await
-        .map_err(|err| crate::service::databases::map_owner_delete(err, "workspace"))?;
-    effects.commit(state, tx).await?;
-    crate::policy::forget_roles();
-    state.tokens.remove_where(|t| t.workspace_id == workspace_id);
-    Ok(())
+/// Schedules the workspace's deletion (leaving.md "Workspace deletion").
+pub async fn delete(
+    state: &AppState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    req: ConfirmNameRequest,
+) -> AppResult<Workspace> {
+    crate::service::leaving::request_deletion(state, caller, workspace_id, req).await
 }
 
 pub async fn summary(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<WorkspaceSummary> {

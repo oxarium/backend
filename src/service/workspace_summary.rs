@@ -58,6 +58,9 @@ pub struct Summary {
     /// The workspace's status, as `Workspace.status`: the overview shows `pending_payment`,
     /// `grace`, `suspended` and `pending_deletion` (rehearsal N1).
     pub status: String,
+    /// When a workspace `pending_deletion` is purged (leaving.md); null otherwise.
+    #[serde(with = "crate::domain::rfc3339::option")]
+    pub purge_at: Option<OffsetDateTime>,
     pub range: &'static str,
     pub firing_alerts: i64,
     pub users: Option<Users>,
@@ -119,5 +122,16 @@ pub async fn get(state: &AppState, caller: &Caller, workspace_id: Uuid, query: S
             firing_alerts: l.firing_alerts,
         })
         .collect();
-    Ok(Summary { counts, status: workspace.status, range, firing_alerts, users, revenue, traffic, as_of, by_project })
+    Ok(Summary {
+        counts,
+        status: workspace.status,
+        purge_at: workspace.purge_at,
+        range,
+        firing_alerts,
+        users,
+        revenue,
+        traffic,
+        as_of,
+        by_project,
+    })
 }

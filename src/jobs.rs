@@ -39,6 +39,8 @@ pub async fn run_once(state: &AppState) {
     state.sessions.purge_expired();
     state.tokens.purge_expired();
     state.fleet.prune();
+    // Workspaces past their deletion date, and data exports (leaving.md).
+    crate::service::leaving::tick(state).await;
     // Workspace DB connections idle past IDLE_FOR, and pools nobody uses (wsdb.rs).
     state.wsdb.prune();
 }

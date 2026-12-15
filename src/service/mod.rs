@@ -24,6 +24,7 @@ pub mod imports;
 pub mod invitations;
 pub mod ledgers;
 pub mod logs;
+pub mod leaving;
 pub mod me;
 pub mod members;
 pub mod previews;

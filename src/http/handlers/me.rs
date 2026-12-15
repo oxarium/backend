@@ -17,6 +17,19 @@ pub async fn get(State(state): State<AppState>, human: Human) -> AppResult<impl 
     Ok(Json(me::get(&state, &human.account).await?))
 }
 
+/// `DELETE /v1/me` (leaving.md "Account deletion"): clears the session cookie.
+pub async fn delete(
+    State(state): State<AppState>,
+    human: Human,
+    ApiJson(req): ApiJson<crate::service::leaving::DeleteAccountRequest>,
+) -> AppResult<axum::response::Response> {
+    crate::service::leaving::delete_account(&state, &human.account, &human.caller, req).await?;
+    Ok(crate::http::cookies::with_cookie(
+        axum::http::StatusCode::NO_CONTENT,
+        crate::http::cookies::clear_session(&state.config),
+    ))
+}
+
 pub async fn update(
     State(state): State<AppState>,
     human: Human,

@@ -56,9 +56,45 @@ pub async fn delete(
     Auth(caller): Auth,
     Path(workspace_id): Path<String>,
     ApiJson(req): ApiJson<ConfirmNameRequest>,
-) -> AppResult<StatusCode> {
-    workspaces::delete(&state, &caller, path_id(&workspace_id)?, req).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> AppResult<impl IntoResponse> {
+    let workspace = workspaces::delete(&state, &caller, path_id(&workspace_id)?, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(workspace)))
+}
+
+/// `POST /v1/workspaces/{id}/restore` (leaving.md).
+pub async fn restore(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::service::leaving::restore(&state, &caller, path_id(&workspace_id)?).await?))
+}
+
+/// `POST /v1/admin/workspaces/{id}/restore` (operators).
+pub async fn admin_restore(
+    State(state): State<AppState>,
+    op: crate::http::extract::OperatorAuth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::service::leaving::admin_restore(&state, &op.caller, path_id(&workspace_id)?).await?))
+}
+
+pub async fn exports(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let data = crate::service::leaving::exports(&state, &caller, path_id(&workspace_id)?).await?;
+    Ok(Json(serde_json::json!({ "data": data })))
+}
+
+pub async fn request_export(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(workspace_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let export = crate::service::leaving::request_export(&state, &caller, path_id(&workspace_id)?).await?;
+    Ok((StatusCode::ACCEPTED, Json(export)))
 }
 
 pub async fn summary(
