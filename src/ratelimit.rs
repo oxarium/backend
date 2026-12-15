@@ -77,6 +77,13 @@ pub struct RateLimits {
     pub sender_dns_workspace: Limiter<Uuid>,
     /// `POST /v1/events` per environment's secret key (insights.md "API").
     pub events_key: Limiter<Uuid>,
+    /// Console email links per (hashed) address: 5 an hour (auth.md
+    /// "Console accounts in the cloud edition").
+    pub email_link_address: Limiter<[u8; 32]>,
+    /// Console email links per client IP: 20 an hour.
+    pub email_link_ip: Limiter<IpAddr>,
+    /// Email-link verify and the OAuth start and callback per client IP: 20 a minute.
+    pub console_signin_ip: Limiter<IpAddr>,
 }
 
 impl RateLimits {
@@ -94,6 +101,9 @@ impl RateLimits {
             webhook_send_endpoint: Limiter::new(10, Duration::from_secs(6)),
             sender_dns_workspace: Limiter::new(10, Duration::from_secs(6)),
             events_key: Limiter::new(1000, Duration::from_millis(10)),
+            email_link_address: Limiter::new(5, Duration::from_secs(720)),
+            email_link_ip: Limiter::new(20, Duration::from_secs(180)),
+            console_signin_ip: Limiter::new(20, Duration::from_secs(3)),
         }
     }
 
@@ -111,6 +121,9 @@ impl RateLimits {
         self.sender_dns_workspace.prune();
         self.alert_message_account.prune();
         self.events_key.prune();
+        self.email_link_address.prune();
+        self.email_link_ip.prune();
+        self.console_signin_ip.prune();
     }
 }
 

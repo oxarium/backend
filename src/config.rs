@@ -337,6 +337,9 @@ pub struct Config {
     pub telegram: Option<crate::alerts::telegram::TelegramConfig>,
     /// Where the status page is published (`STATUS_S3_*`, OB-03).
     pub status: crate::status::StatusConfig,
+    /// `OXARIUM_EDITION` and the console's OAuth clients (auth.md "Console
+    /// accounts in the cloud edition").
+    pub console: ConsoleSignIn,
 }
 
 impl fmt::Debug for Config {
@@ -372,6 +375,7 @@ impl fmt::Debug for Config {
             .field("platform", &self.platform)
             .field("telegram", &self.telegram)
             .field("status", &self.status)
+            .field("console", &self.console)
             .finish()
     }
 }
@@ -594,6 +598,7 @@ impl Config {
         let platform = crate::platform::parse_config(&get, &mut errors);
         let telegram = crate::alerts::telegram::parse(&get, &mut errors);
         let status = crate::status::parse(&get, &mut errors);
+        let console = parse_console(&get, &mut errors);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
             errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
         }
@@ -635,6 +640,7 @@ impl Config {
             platform,
             telegram,
             status,
+            console,
         })
     }
 
@@ -1396,6 +1402,82 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
     }
 }
 
+/// `OXARIUM_EDITION`: the hosted Oxarium (`cloud`) or a self-hosted
+/// instance (`self_host`, the default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edition {
+    SelfHost,
+    Cloud,
+}
+
+impl Edition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfHost => "self_host",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
+/// An OAuth client of the console (`GITHUB_OAUTH_*`, `GOOGLE_OAUTH_*`).
+#[derive(Clone)]
+pub struct OAuthClient {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl fmt::Debug for OAuthClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthClient").field("client_id", &self.client_id).field("client_secret", &"<redacted>").finish()
+    }
+}
+
+/// How console accounts sign in (auth.md "Console accounts in the cloud
+/// edition"). GitHub's endpoints are `GITHUB_URL` / `GITHUB_API_URL`;
+/// Google's come from `AUTH_GOOGLE_ISSUER`'s discovery.
+#[derive(Clone, Debug)]
+pub struct ConsoleSignIn {
+    pub edition: Edition,
+    pub github: Option<OAuthClient>,
+    pub google: Option<OAuthClient>,
+}
+
+impl ConsoleSignIn {
+    pub fn cloud(&self) -> bool {
+        self.edition == Edition::Cloud
+    }
+}
+
+fn parse_console(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> ConsoleSignIn {
+    let edition = match get("OXARIUM_EDITION").as_deref() {
+        None | Some("self_host") => Edition::SelfHost,
+        Some("cloud") => Edition::Cloud,
+        Some(_) => {
+            errors.push("OXARIUM_EDITION must be `cloud` or `self_host`".into());
+            Edition::SelfHost
+        }
+    };
+    let mut client = |prefix: &str| match (get(&format!("{prefix}_CLIENT_ID")), get(&format!("{prefix}_CLIENT_SECRET")))
+    {
+        (Some(client_id), Some(client_secret)) => {
+            let ok = |v: &str| v.len() <= 512 && !v.chars().any(|c| c.is_control() || c.is_whitespace());
+            if !ok(&client_id) || !ok(&client_secret) {
+                errors.push(format!("{prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET must be single tokens"));
+                return None;
+            }
+            Some(OAuthClient { client_id, client_secret })
+        }
+        (None, None) => None,
+        _ => {
+            errors.push(format!("{prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET must be set together"));
+            None
+        }
+    };
+    let github = client("GITHUB_OAUTH");
+    let google = client("GOOGLE_OAUTH");
+    ConsoleSignIn { edition, github, google }
+}
+
 fn agent_url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
@@ -1543,6 +1625,34 @@ mod tests {
             ("OUTBOUND_ALLOW_HOSTS", "pebble:14000")
         ]));
         assert!(acme_error(&[("ACME_DIRECTORY_URL", "ftp://ca.example/dir")]));
+    }
+
+    #[test]
+    fn console_edition_and_oauth_clients() {
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("ALLOWED_ORIGINS", "https://c.example"),
+        ];
+        let Ok(plain) = config(&base) else { panic!("minimal config") };
+        assert_eq!(plain.console.edition, Edition::SelfHost);
+        assert!(plain.console.github.is_none() && plain.console.google.is_none());
+        let mut vars = base.to_vec();
+        vars.extend([
+            ("OXARIUM_EDITION", "cloud"),
+            ("GITHUB_OAUTH_CLIENT_ID", "gh-id"),
+            ("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret-value"),
+        ]);
+        let Ok(cloud) = config(&vars) else { panic!("cloud config") };
+        assert!(cloud.console.cloud());
+        assert_eq!(cloud.console.github.as_ref().map(|c| c.client_id.as_str()), Some("gh-id"));
+        let shown = format!("{cloud:?}");
+        assert!(shown.contains("gh-id") && !shown.contains("gh-secret-value"), "{shown}");
+        let mut bad = base.to_vec();
+        bad.extend([("OXARIUM_EDITION", "saas"), ("GOOGLE_OAUTH_CLIENT_ID", "only-id")]);
+        let errors = config(&bad).err().map(|e| e.0).unwrap_or_default();
+        assert!(errors.iter().any(|e| e.contains("OXARIUM_EDITION")));
+        assert!(errors.iter().any(|e| e.contains("GOOGLE_OAUTH_CLIENT_SECRET")));
     }
 
     #[test]

@@ -297,6 +297,11 @@ pub enum Aad<'a> {
         import_id: Uuid,
         key: &'a str,
     },
+    /// The PKCE verifier and nonce of a console OAuth sign-in, bound to the
+    /// SHA-256 of its `state` (auth.md "Console accounts in the cloud edition").
+    ConsoleOAuthFlow {
+        state_hash: &'a [u8],
+    },
 }
 
 impl Aad<'_> {
@@ -401,6 +406,10 @@ impl Aad<'_> {
                 out.extend_from_slice(import_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(key.as_bytes());
+            }
+            Self::ConsoleOAuthFlow { state_hash } => {
+                out.extend_from_slice(b"console-oauth-flow/v1/");
+                out.extend_from_slice(state_hash);
             }
         }
         out

@@ -97,6 +97,11 @@ fn matches_params(hash: &PasswordHash, params: &Params) -> bool {
         && get("p") == Some(params.p_cost())
 }
 
+/// The `password_hash` of an account that has no password (a console
+/// account made by a GitHub, Google or email-link sign-in): no password
+/// verifies against it, exactly like a wrong one.
+pub const NO_PASSWORD: &str = "!no-password";
+
 impl PasswordService {
     pub async fn new(concurrency: usize) -> AppResult<Self> {
         Self::with_params(concurrency, M_COST_KIB, T_COST, P_COST).await
@@ -145,9 +150,10 @@ impl PasswordService {
         .map_err(|e| AppError::internal(format_args!("argon2 task: {e}")))?
     }
 
-    /// Verifies `password` against `stored`; with `None` a dummy hash is
-    /// verified and the result is always invalid.
+    /// Verifies `password` against `stored`; with `None` (or [`NO_PASSWORD`])
+    /// a dummy hash is verified and the result is always invalid.
     pub async fn verify(&self, password: String, stored: Option<String>) -> AppResult<Verification> {
+        let stored = stored.filter(|hash| hash != NO_PASSWORD);
         let permit = self.admit().await?;
         let params = self.params.clone();
         let dummy = self.dummy_hash.clone();
@@ -197,6 +203,8 @@ mod tests {
         assert_eq!(bad.map(|v| v.valid), Some(false));
         let missing = service.verify("x".into(), None).await.ok();
         assert_eq!(missing.map(|v| v.valid), Some(false));
+        let none = service.verify(NO_PASSWORD.into(), Some(NO_PASSWORD.into())).await.ok();
+        assert_eq!(none, Some(Verification { valid: false, needs_rehash: false }));
     }
 
     #[tokio::test]
