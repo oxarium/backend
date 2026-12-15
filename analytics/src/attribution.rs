@@ -116,10 +116,8 @@ pub fn attribution(conn: &mut Connection, data: &Path, q: Attribution, now: Offs
              landing_page, country or device",
         );
     };
-    let step = q
-        .conversion
-        .unwrap_or(Step { event: Some("purchase".into()), page: None, filters: Vec::new() })
-        .check()?;
+    let step =
+        q.conversion.unwrap_or(Step { event: Some("purchase".into()), page: None, filters: Vec::new() }).check()?;
     let filters = checked_filters(q.filters)?;
     let span = Span::of(&q.range, now)?;
     let wide = widened(span, q.lookback_days);
@@ -268,12 +266,20 @@ mod tests {
             ev("2026-12-10T08:05:00Z", "sign_in", json!({ "visitor": "v1", "user_id": "u1", "source": "platform" })),
             page("2026-12-14T09:00:00Z", "v2", "/pricing", "ads"),
             ev("2026-12-14T09:01:00Z", "engagement", json!({ "visitor": "v2", "user_id": "u1" })),
-            ev("2026-12-15T10:00:00Z", "purchase", json!({ "user_id": "u1", "source": "server", "revenue_minor": 2000, "currency": "USD" })),
+            ev(
+                "2026-12-15T10:00:00Z",
+                "purchase",
+                json!({ "user_id": "u1", "source": "server", "revenue_minor": 2000, "currency": "USD" }),
+            ),
             // An anonymous buyer from a mailing.
             page("2026-12-15T10:30:00Z", "v3", "/shop", "mail"),
             ev("2026-12-15T10:40:00Z", "purchase", json!({ "visitor": "v3", "revenue_minor": 500, "currency": "IDR" })),
             // A buyer never seen before: unattributed.
-            ev("2026-12-15T11:00:00Z", "purchase", json!({ "user_id": "u9", "revenue_minor": 1000, "currency": "USD" })),
+            ev(
+                "2026-12-15T11:00:00Z",
+                "purchase",
+                json!({ "user_id": "u9", "revenue_minor": 1000, "currency": "USD" }),
+            ),
         ];
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(w.send(crate::store::Job::Append(events, 0, tx)).is_ok());
@@ -289,14 +295,22 @@ mod tests {
             attribution(&mut conn, dir.path(), serde_json::from_value(q).unwrap(), now).unwrap()
         };
         let values = |a: &Value| -> Vec<(String, f64)> {
-            a["rows"].as_array().unwrap().iter().map(|r| (r["value"].as_str().unwrap().to_owned(), r["conversions"].as_f64().unwrap())).collect()
+            a["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["value"].as_str().unwrap().to_owned(), r["conversions"].as_f64().unwrap()))
+                .collect()
         };
 
         let first = ask(json!({}));
         assert_eq!(values(&first), [("mail".to_owned(), 1.0), ("news".to_owned(), 1.0)], "{first}");
         assert_eq!(first["totals"]["conversions"], json!(3), "{first}");
         assert_eq!(first["totals"]["unattributed"], json!(1), "{first}");
-        assert_eq!(first["totals"]["revenue"], json!([{ "currency": "IDR", "minor": 500 }, { "currency": "USD", "minor": 3000 }]));
+        assert_eq!(
+            first["totals"]["revenue"],
+            json!([{ "currency": "IDR", "minor": 500 }, { "currency": "USD", "minor": 3000 }])
+        );
         let news = first["rows"].as_array().unwrap().iter().find(|r| r["value"] == "news").unwrap().clone();
         assert_eq!(news["revenue"], json!([{ "currency": "USD", "minor": 2000 }]), "{first}");
 
@@ -304,7 +318,11 @@ mod tests {
         assert_eq!(values(&last), [("ads".to_owned(), 1.0), ("mail".to_owned(), 1.0)], "{last}");
 
         let linear = ask(json!({ "model": "linear" }));
-        assert_eq!(values(&linear), [("mail".to_owned(), 1.0), ("ads".to_owned(), 0.5), ("news".to_owned(), 0.5)], "{linear}");
+        assert_eq!(
+            values(&linear),
+            [("mail".to_owned(), 1.0), ("ads".to_owned(), 0.5), ("news".to_owned(), 0.5)],
+            "{linear}"
+        );
 
         // A 3-day look-back no longer reaches the newsletter visit.
         let short = ask(json!({ "lookback_days": 3 }));
@@ -313,7 +331,15 @@ mod tests {
         let landing = ask(json!({ "dimension": "landing_page" }));
         assert_eq!(values(&landing), [("/blog".to_owned(), 1.0), ("/shop".to_owned(), 1.0)], "{landing}");
         assert!(matches!(
-            attribution(&mut conn, dir.path(), serde_json::from_value(json!({ "environment_id": env, "range": { "last": "7d" }, "dimension": "path; DROP" })).unwrap(), now),
+            attribution(
+                &mut conn,
+                dir.path(),
+                serde_json::from_value(
+                    json!({ "environment_id": env, "range": { "last": "7d" }, "dimension": "path; DROP" })
+                )
+                .unwrap(),
+                now
+            ),
             Err(Failed::Invalid(_))
         ));
     }
