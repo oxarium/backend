@@ -904,7 +904,9 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 d.traffic \
          FROM databases d LEFT JOIN instances i ON i.id = d.instance_id LEFT JOIN nodes n ON n.id = i.node_id \
          LEFT JOIN database_credentials c ON c.database_id = d.id \
-         WHERE d.status <> 'deleting' ORDER BY d.id, c.role",
+         WHERE d.status <> 'deleting' \
+           AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.status = 'pending_deletion') \
+         ORDER BY d.id, c.role",
     )
     .fetch(conn)
 }

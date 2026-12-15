@@ -132,8 +132,25 @@ pub async fn require_active(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<
             ErrorCode::PaymentRequired,
             "This workspace waits for the payment of its plan. Pay it first.",
         )),
+        Some("pending_deletion") => Err(pending_deletion()),
         _ => Ok(()),
     }
+}
+
+/// `409 workspace_pending_deletion` (leaving.md): a workspace scheduled for deletion starts
+/// nothing new until it is restored.
+pub fn pending_deletion() -> AppError {
+    AppError::conflict(
+        ErrorCode::WorkspacePendingDeletion,
+        "This workspace is scheduled for deletion. Restore it first to change anything.",
+    )
+}
+
+/// `409 workspace_pending_deletion` for a workspace scheduled for deletion; anything else passes.
+pub async fn require_not_deleting(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) -> AppResult<()> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM workspaces WHERE id = $1").bind(workspace_id).fetch_optional(db).await?;
+    if status.as_deref() == Some("pending_deletion") { Err(pending_deletion()) } else { Ok(()) }
 }
 
 /// `409 payment_required` when nothing may start: a pending workspace, or one suspended for an
@@ -150,6 +167,7 @@ pub async fn require_running(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) 
             ErrorCode::PaymentRequired,
             "This workspace is suspended until its plan is paid. Pay it to resume.",
         )),
+        Some("pending_deletion") => Err(pending_deletion()),
         _ => Ok(()),
     }
 }
@@ -288,6 +306,11 @@ fn renewal_key(workspace_id: Uuid, period_end: OffsetDateTime) -> String {
 /// or the next period from 7 days before the end (and while overdue). A renewal to a free
 /// plan (a downgrade at the period end) owes nothing.
 async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: OffsetDateTime) -> AppResult<Option<Due>> {
+    // Scheduled for deletion (leaving.md): nothing is due, and a late payment is credited
+    // rather than bringing the workspace back.
+    if row.status == "pending_deletion" {
+        return Ok(None);
+    }
     if row.status == "pending_payment" {
         let Some(plan) = row.pending_plan.clone() else { return Ok(None) };
         let amount = plan_price(db, &plan, &row.currency).await?;
@@ -550,6 +573,7 @@ async fn product(state: &AppState, platform: &Platform) -> AppResult<repo::billi
 
 /// The open checkout of what is due now, or a new one (`POST …/plan/checkout`, creation).
 pub async fn checkout_due(state: &AppState, workspace_id: Uuid, payer_email: &str) -> AppResult<PlatformCheckout> {
+    require_not_deleting(&state.db, workspace_id).await?;
     refresh(state, workspace_id).await?;
     let due = due(state, workspace_id)
         .await?

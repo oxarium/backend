@@ -694,6 +694,7 @@ pub async fn schema(state: &AppState, caller: &Caller, database_id: Uuid) -> App
 pub async fn create(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<Outcome<Database>> {
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::DatabaseWrite, env.project_id)?;
+    crate::platform::prepaid::require_not_deleting(&state.db, env.workspace_id).await?;
     let production = env.kind == EnvironmentKind::Production;
     if production && !caller.principal.is_token() {
         access.require(Action::DatabaseWriteProduction)?;
@@ -1013,6 +1014,25 @@ pub async fn delete(state: &AppState, caller: &Caller, database_id: Uuid, confir
     audit_db(&mut tx, &audit, &row, "database.deleted", json!({ "retention_days": spec::RETENTION_DAYS })).await?;
     effects.commit(state, tx).await?;
     Ok(())
+}
+
+/// Deletes a database of a workspace being purged (leaving.md): as a user's delete, but with
+/// no retention, so the purge job removes its backups and WAL from storage on its next pass.
+pub async fn delete_for_purge(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    database_id: Uuid,
+) -> AppResult<Effects> {
+    let Some(row) = repo::databases::lock_one(conn, database_id).await? else { return Ok(Effects::default()) };
+    if row.status == "deleting" {
+        return Ok(Effects::default());
+    }
+    let effects = delete_locked(conn, state, &row).await?;
+    repo::databases::mark_deleting(&mut *conn, row.id, 0).await?;
+    audit_db(conn, audit, &row, "database.deleted", json!({ "retention_days": 0, "reason": "workspace_purge" }))
+        .await?;
+    Ok(effects)
 }
 
 /// Removes instances (volumes released for 24 h), managed variables,
@@ -1986,6 +2006,7 @@ pub async fn create_workspace_database(state: &AppState, caller: &Caller, worksp
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceDatabaseAdmin)?;
     ensure_enabled(state)?;
+    crate::platform::prepaid::require_not_deleting(&state.db, workspace_id).await?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     repo::workspaces::lock(&mut tx, workspace_id).await?.ok_or_else(AppError::not_found)?;

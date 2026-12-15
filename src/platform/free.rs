@@ -110,7 +110,8 @@ fn capacity_text() -> String {
 /// Workspaces `$1` owns whose latest plan (in force or scheduled) is Free, other than `$2`.
 /// A workspace waiting for its first payment is not Free.
 const FREE_OWNED: &str = "SELECT count(*) FROM memberships m JOIN workspaces w ON w.id = m.workspace_id \
-     WHERE m.account_id = $1 AND m.role = 'owner' AND w.id IS DISTINCT FROM $2 AND w.status <> 'pending_payment' \
+     WHERE m.account_id = $1 AND m.role = 'owner' AND w.id IS DISTINCT FROM $2 \
+       AND w.status NOT IN ('pending_payment', 'pending_deletion') \
        AND COALESCE((SELECT p.tier FROM workspace_plans wp JOIN platform_plans p USING (plan) \
                       WHERE wp.workspace_id = w.id ORDER BY wp.starts_at DESC LIMIT 1), 'free') = 'free'";
 
@@ -142,7 +143,8 @@ pub async fn ensure_workspace_room(
 /// A workspace is Free by the plan in force.
 const ACTIVE_FREE: &str = "SELECT p.id, p.name, w.name FROM memberships m JOIN workspaces w ON w.id = m.workspace_id \
      JOIN projects p ON p.workspace_id = w.id \
-     WHERE m.account_id = $1 AND m.role = 'owner' AND w.status <> 'pending_payment' AND w.id IS DISTINCT FROM $2 \
+     WHERE m.account_id = $1 AND m.role = 'owner' AND w.status NOT IN ('pending_payment', 'pending_deletion') \
+       AND w.id IS DISTINCT FROM $2 \
        AND COALESCE((SELECT pl.tier FROM workspace_plans wp JOIN platform_plans pl USING (plan) \
                       WHERE wp.workspace_id = w.id AND wp.starts_at <= now() \
                       ORDER BY wp.starts_at DESC LIMIT 1), 'free') = 'free' \
