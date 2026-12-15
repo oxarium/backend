@@ -14,5 +14,5 @@
 - Approvals
 - CLI (`oxa`)
 - MCP tools (`oxa mcp`)
-- API operations: alerts, analytics, approvals, attributes, audit, auth, billing, databases, deployments, domains, enduser-auth, environments, fleet, github, imports, ledger, logs, me, members, metrics, platform-billing, projects, registry, services, system, tokens, users, variables, webhooks, workspaces
+- API operations: admin, alerts, analytics, approvals, attributes, audit, auth, billing, databases, deployments, domains, enduser-auth, environments, fleet, github, imports, ledger, logs, me, members, metrics, platform-billing, projects, registry, services, system, tokens, users, variables, webhooks, workspaces
 - Problem codes

@@ -209,6 +209,23 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 
 Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limit`.
 
+### admin
+
+- `GET /v1/admin/accounts`: Every console account; q matches email and name
+- `GET /v1/admin/accounts/{account_id}`: An account with its workspaces and sessions (audited as admin.viewed)
+- `POST /v1/admin/accounts/{account_id}/disable`: Disable an account: sessions end, tokens stop, sign-in answers 403 account_disabled (audited)
+- `POST /v1/admin/accounts/{account_id}/enable`: Enable a disabled account (audited)
+- `POST /v1/admin/accounts/{account_id}/sign-out`: End every console session of an account (audited)
+- `GET /v1/admin/compute`: Every customer service and database with its size and nodes; q matches name, project ref, workspace name
+- `GET /v1/admin/platform-invoices`: Platform invoices of every workspace; q matches number and workspace name
+- `GET /v1/admin/platform-payments`: Platform payments (prepaid periods, upgrades, credit) of every workspace
+- `GET /v1/admin/projects`: Every project; q matches name and ref
+- `GET /v1/admin/projects/{project_id}`: A project with environments and compute (audited as admin.viewed)
+- `POST /v1/admin/projects/{project_id}/resume`: Resume a suspended project (audited)
+- `POST /v1/admin/projects/{project_id}/suspend`: Suspend a project: its routes answer 503, deployments and builds 409 (audited)
+- `GET /v1/admin/workspaces`: Every workspace (admin.md); q matches name, slug, owner email
+- `GET /v1/admin/workspaces/{workspace_id}`: A workspace with members, projects, invoices and compute (audited as admin.viewed)
+
 ### alerts
 
 - `GET /alerts/confirm`: The page of the link in an alert confirmation email; changes nothing
@@ -253,9 +270,13 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### auth
 
+- `POST /v1/auth/email-link`: Email a one-time sign-in link (cloud edition); the same answer whether or not the account exists
+- `POST /v1/auth/email-link/verify`: Sign in (and sign up) with an emailed link's token; single use, 15 minutes
 - `POST /v1/auth/login`: Sign in with email and password
 - `POST /v1/auth/login/mfa`: Complete sign-in with a TOTP code or a recovery code
 - `POST /v1/auth/logout`: Sign out the current session
+- `GET /v1/auth/oauth/{provider}/callback`: The provider's redirect back; signs in (and signs up) and redirects to the console
+- `GET /v1/auth/oauth/{provider}/start`: Start a GitHub or Google sign-in or sign-up (cloud edition; auth.md "Console accounts in the cloud edition")
 - `POST /v1/auth/setup`: First-run setup. Creates the first owner account and workspace, then signs in.
 - `GET /v1/auth/token`: The calling API token (bearer only; cookie sessions get 404)
 
@@ -293,7 +314,10 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `PATCH /v1/databases/{database_id}`: Change settings (admin+, humans only)
 - `GET /v1/databases/{database_id}/backups`: Retained backups and the restore window
 - `POST /v1/databases/{database_id}/backups`: Take a full backup now
+- `POST /v1/databases/{database_id}/backups/{backup}/download`: Prepare a download of a backup as a pg_dump (admin+; database.md "Retention by plan")
 - `POST /v1/databases/{database_id}/credentials/rotate`: New password for a role; the managed variable is updated, the old password stops working
+- `GET /v1/databases/{database_id}/downloads`: The database's last 20 backup downloads (admin+), newest first; no links
+- `GET /v1/databases/{database_id}/downloads/{download_id}`: A backup download (admin+); when ready, with a link valid one hour from this read
 - `GET /v1/databases/{database_id}/extensions`: Allowed extensions and whether each is installed
 - `DELETE /v1/databases/{database_id}/extensions/{extension}`: Drop an extension (fails while objects depend on it)
 - `PUT /v1/databases/{database_id}/extensions/{extension}`: Install an allowed extension
@@ -463,10 +487,13 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `PUT /v1/admin/plans/{plan}`: Replace a plan's price, included usage, overage prices and fee rate (audited)
 - `POST /v1/admin/platform-invoices/{invoice_id}/void`: Void an open invoice (audited)
 - `POST /v1/admin/workspaces/{workspace_id}/plan`: Set a workspace's plan at once, enterprise included (audited)
+- `GET /v1/plans`: The plans a new workspace may start on (the picker of workspace creation); empty when platform billing is off
 - `GET /v1/platform-invoices/{invoice_id}`: One invoice with its lines (admin+ of its workspace)
+- `POST /v1/workspaces/{workspace_id}/credit/checkout`: A checkout that adds prepaid credit for usage above the plan (owner)
 - `GET /v1/workspaces/{workspace_id}/invoices`: The platform's invoices to this workspace, newest first (admin+)
 - `GET /v1/workspaces/{workspace_id}/plan`: The workspace's plan, its tier, price and included usage (WS-05)
 - `POST /v1/workspaces/{workspace_id}/plan`: Change the plan (owner): an upgrade at once, a downgrade at the start of next month
+- `POST /v1/workspaces/{workspace_id}/plan/checkout`: The checkout of what is due now (owner): the open one, or a new one when the last expired; 409 conflict when nothing is due
 - `GET /v1/workspaces/{workspace_id}/usage`: Usage of a month per meter and project, with what it costs on the plan
 
 ### projects
@@ -487,6 +514,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### services
 
+- `GET /v1/compute/sizes`: The compute size catalog (compute.md "Compute sizes"), with availability on a workspace's plan
 - `POST /v1/environments/{environment_id}/restart`: Rolling restart with the same images and the current variables
 - `GET /v1/environments/{environment_id}/services`: What this environment runs of each service (image, instances, URL, settings)
 - `DELETE /v1/environments/{environment_id}/services/{service_id}`: Stop running the service in this environment (admin+; the definition stays)
@@ -547,7 +575,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 ### workspaces
 
 - `GET /v1/workspaces`: Workspaces the caller belongs to (a token sees only its own workspace)
-- `POST /v1/workspaces`: Create a workspace (caller becomes owner)
+- `POST /v1/workspaces`: Create a workspace (caller becomes owner) on a plan
 - `DELETE /v1/workspaces/{workspace_id}`: Delete (owner). Requires typing the workspace name.
 - `GET /v1/workspaces/{workspace_id}`: Get a workspace
 - `PATCH /v1/workspaces/{workspace_id}`: Rename (owner). The slug does not change, so links keep working.
@@ -606,6 +634,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 - 409: `start` before the upload exists, or twice (compute)
 - 409: delete a service that still runs somewhere (compute)
 - 409: `canceled` (migration)
+- 409: `POST /v1/workspaces/{id}/plan/checkout` (platform-billing)
 
 ### already_set_up
 
@@ -649,6 +678,18 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 - See the operation's own description in the API reference.
 
 ### last_operator
+
+- See the operation's own description in the API reference.
+
+### account_disabled
+
+- See the operation's own description in the API reference.
+
+### account_is_operator
+
+- See the operation's own description in the API reference.
+
+### project_suspended
 
 - See the operation's own description in the API reference.
 
@@ -758,6 +799,10 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### github_state_invalid
 
 - 422: GitHub `state` unknown, used, expired or issued to another account (compute)
+
+### plan_required
+
+- 403: a compute `size` the workspace's plan does not allow (Free: anything but `nano`) (compute)
 
 ### tier_limit_exceeded
 
