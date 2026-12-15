@@ -1684,6 +1684,91 @@ async fn a_plan_change_is_paid_first_or_waits_for_the_period_end() {
     shop.close().await;
 }
 
+/// A size above the included one is paid first, prorated, then applied; renewals include it
+/// (platform-billing.md "Compute add-ons").
+#[tokio::test]
+async fn a_compute_add_on_is_paid_first_then_renewed_with_the_plan() {
+    use oxarium_backend::platform::prepaid;
+    use time::{Duration, OffsetDateTime};
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    shop.connect("midtrans", "test", midtrans()).await;
+    shop.allow_test().await;
+    let ws = paid_workspace(&shop, "Sized").await;
+    let path = format!("/v1/workspaces/{ws}/plan");
+    // A service on micro (included) asking for large (an add-on), as the size PATCH leaves it.
+    let (project, prod) = app.create_project(&owner.auth, ws, "Web").await;
+    let (service, runtime) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, 'web', 'web')")
+        .bind(service)
+        .bind(project)
+        .bind(ws)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, size, size_pending) \
+         VALUES ($1, $2, $3, $4, 1000, 1073741824, 'micro', 'large')",
+    )
+    .bind(runtime)
+    .bind(service)
+    .bind(prod)
+    .bind(project)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    let large = 600_000; // the default catalog's placeholder price for large
+
+    // Due: the add-on for the whole period left (the period started just now).
+    let plan = app.get(&path, &owner.auth).await;
+    assert_eq!(
+        (&plan.body["due"]["purpose"], &plan.body["due"]["amount_idr"]),
+        (&json!("add_on"), &json!(large)),
+        "{}",
+        plan.text
+    );
+    assert_eq!(plan.body["due"]["plan"], Value::Null);
+    pay_platform(&shop, ws).await;
+    let plan = app.get(&path, &owner.auth).await;
+    assert_eq!(
+        (&plan.body["due"], &plan.body["status"], &plan.body["plan"]["plan"]),
+        (&Value::Null, &json!("active"), &json!("pro")),
+        "{}",
+        plan.text
+    );
+    let row: (Option<String>, Option<String>, i32, i64) =
+        sqlx::query_as("SELECT size, size_pending, cpu_millis, memory_bytes FROM service_runtimes WHERE id = $1")
+            .bind(runtime)
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(row, (Some("large".into()), None, 4000, 8 << 30), "applied on payment");
+    let paid: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action = 'workspace.paid' AND metadata->>'purpose' = 'add_on'",
+    )
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(paid["sizes"][0]["size"], "large", "{paid}");
+
+    // The renewal is the plan plus the add-on in use.
+    let end = OffsetDateTime::parse(
+        plan.body["period_end"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(prepaid::advance_periods(&app.state, end - Duration::days(6)).await.unwrap(), 1);
+    let due: i64 = sqlx::query_scalar(
+        "SELECT (metadata->>'amount_idr')::bigint FROM audit_events WHERE action = 'workspace.payment_due' AND workspace_id = $1",
+    )
+    .bind(ws)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(due, 320_000 + large);
+    shop.close().await;
+}
+
 /// A pro workspace with its first month paid.
 async fn paid_workspace(shop: &Shop, name: &str) -> Uuid {
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
