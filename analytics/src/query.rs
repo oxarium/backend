@@ -439,6 +439,8 @@ pub struct Plan {
     interval: Option<Interval>,
     pub span: Span,
     pub compared: Option<Span>,
+    /// A temp table holding the rows of `span` ([`Base`]): read instead of the files.
+    base: Option<&'static str>,
 }
 
 const OPS: [&str; 11] =
@@ -518,6 +520,7 @@ impl Plan {
             interval: q.interval,
             compared: span.compared(q.compare),
             span,
+            base: None,
         })
     }
 
@@ -529,7 +532,13 @@ impl Plan {
     fn compile(&self, span: Span, dims: &[Dim], files: &[PathBuf], limit: Option<u32>, order_by_dims: bool) -> Sql {
         let mut sql = Sql::default();
         let windows = dims.iter().chain(self.filters.iter().map(|(d, _, _)| d)).any(Dim::window);
-        prefix(&mut sql, self.environment_id, &self.time_zone, &self.filters, span, files, windows);
+        match self.base {
+            Some(table) if span == self.span => {
+                sql.s("WITH ev AS (SELECT * FROM ").s(table).s(")");
+                filtered(&mut sql, &self.filters);
+            }
+            _ => prefix(&mut sql, self.environment_id, &self.time_zone, &self.filters, span, files, windows),
+        }
 
         let event_metrics: Vec<usize> = (0..self.metrics.len()).filter(|i| !self.metrics[*i].per_session()).collect();
         let session_metrics: Vec<usize> = (0..self.metrics.len()).filter(|i| self.metrics[*i].per_session()).collect();
@@ -673,12 +682,102 @@ pub fn prefix(
                 .s("::TIMESTAMPTZ");
         }
     }
-    sql.s("), f AS (SELECT * FROM ev WHERE true");
+    sql.s(")");
+    filtered(sql, filters);
+}
+
+/// `f`: the rows of `ev` the filters keep.
+fn filtered(sql: &mut Sql, filters: &Filters) {
+    sql.s(", f AS (SELECT * FROM ev WHERE true");
     for (dim, op, value) in filters {
         sql.s(" AND ");
         emit_filter(sql, dim, op, value);
     }
     sql.s(")");
+}
+
+/// The rows of one span, read once for the many groupings of an overview or a realtime
+/// answer: a temp table on the reader's connection, with the columns those read (and
+/// what `filters` name). [`drop_base`] removes it.
+const BASE: &str = "base_rows";
+
+const BASE_COLUMNS: [&str; 16] = [
+    "at",
+    "local",
+    "visitor_id",
+    "session_id",
+    "name",
+    "weight",
+    "engaged_ms",
+    "path",
+    "entry_page",
+    "exit_page",
+    "referrer_source",
+    "utm_campaign",
+    "country",
+    "device",
+    "browser",
+    "os",
+];
+
+fn make_base(
+    conn: &mut Connection,
+    data: &Path,
+    environment_id: Uuid,
+    time_zone: &str,
+    span: Span,
+    filters: &Filters,
+) -> Result<(), Failed> {
+    let mut columns: Vec<&str> = BASE_COLUMNS.to_vec();
+    for (dim, _, _) in filters {
+        let c = match dim {
+            Dim::Column(c) => c,
+            Dim::Prop(_) => "props",
+            _ => continue,
+        };
+        if !columns.contains(&c) {
+            columns.push(c);
+        }
+    }
+    crate::journeys::snapshot(conn, |tx, newest| {
+        let files = files(data, environment_id, span, newest);
+        let mut sql = Sql::default();
+        sql.s("CREATE OR REPLACE TEMP TABLE ").s(BASE).s(" AS ");
+        prefix(&mut sql, environment_id, time_zone, &Vec::new(), span, &files, true);
+        sql.s(" SELECT ");
+        for (i, c) in columns.iter().enumerate() {
+            sql.s(if i > 0 { ", \"" } else { "\"" }).s(c).s("\"");
+        }
+        sql.s(" FROM ev");
+        let time_zone_err = |e: duckdb::Error| {
+            let text = e.to_string();
+            if text.contains("time zone") || text.contains("Unknown TimeZone") {
+                Failed::Invalid(Invalid("time_zone: unknown".into()))
+            } else {
+                crate::journeys::db_err(e)
+            }
+        };
+        let mut stmt = tx.prepare(&sql.text).map_err(time_zone_err)?;
+        stmt.execute(duckdb::params_from_iter(sql.params.iter())).map_err(time_zone_err)?;
+        Ok(())
+    })
+}
+
+fn drop_base(conn: &Connection) {
+    let _ = conn.execute_batch(&format!("DROP TABLE IF EXISTS {BASE}"));
+}
+
+/// Runs `f` with the base rows of `span` made (see [`BASE`]), and removes them after.
+fn with_base<T>(
+    conn: &mut Connection,
+    data: &Path,
+    (environment_id, time_zone, span, filters): (Uuid, &str, Span, &Filters),
+    f: impl FnOnce(&mut Connection) -> Result<T, Failed>,
+) -> Result<T, Failed> {
+    let made = make_base(conn, data, environment_id, time_zone, span, filters);
+    let out = made.and_then(|()| f(conn));
+    drop_base(conn);
+    out
 }
 
 pub fn emit_filter(sql: &mut Sql, dim: &Dim, op: &str, value: &Value) {
@@ -888,6 +987,10 @@ pub fn overview(conn: &mut Connection, data: &Path, o: Overview, now: OffsetDate
         Span::Days { from, to } => (to - from).whole_days() <= 2,
         Span::Instants { from, to } => to - from <= Duration::days(2),
     };
+    if !time_zone_ok(&o.time_zone) {
+        return Err(Failed::Invalid(Invalid("time_zone: an IANA name such as Europe/Berlin".into())));
+    }
+    let filters = checked_filters(o.filters.clone())?;
     let ask = |conn: &mut Connection, metrics: &[&str], dims: &[&str], extra: Option<Filter>, top: bool| {
         let q = Query {
             environment_id: o.environment_id,
@@ -901,35 +1004,39 @@ pub fn overview(conn: &mut Connection, data: &Path, o: Overview, now: OffsetDate
             order_by: vec![],
             limit: Some(10),
         };
-        run(conn, data, &Plan::new(q, now)?)
+        let mut plan = Plan::new(q, now)?;
+        plan.base = Some(BASE);
+        run(conn, data, &plan)
     };
     let pageviews = || Filter { field: "name".into(), op: "eq".into(), value: json!("pageview") };
-    let mut answer = ask(
-        conn,
-        &["visitors", "sessions", "pageviews", "views_per_session", "bounce_rate", "session_seconds"],
-        &[],
-        None,
-        false,
-    )?;
-    for (key, metrics, dim, filter) in [
-        ("pages", &["visitors", "pageviews"][..], "path", Some(pageviews())),
-        ("entry_pages", &["sessions", "bounce_rate"][..], "entry_page", Some(pageviews())),
-        ("sources", &["visitors", "sessions"][..], "referrer_source", None),
-        ("campaigns", &["visitors"][..], "utm_campaign", None),
-        ("countries", &["visitors"][..], "country", None),
-        ("devices", &["visitors"][..], "device", None),
-        ("browsers", &["visitors"][..], "browser", None),
-        ("operating_systems", &["visitors"][..], "os", None),
-        (
-            "events",
-            &["events", "visitors"][..],
-            "goal",
-            Some(Filter { field: "goal".into(), op: "is_set".into(), value: Value::Null }),
-        ),
-    ] {
-        answer[key] = ask(conn, metrics, &[dim], filter, true)?["rows"].take();
-    }
-    Ok(answer)
+    with_base(conn, data, (o.environment_id, &o.time_zone, span, &filters), |conn| {
+        let mut answer = ask(
+            conn,
+            &["visitors", "sessions", "pageviews", "views_per_session", "bounce_rate", "session_seconds"],
+            &[],
+            None,
+            false,
+        )?;
+        for (key, metrics, dim, filter) in [
+            ("pages", &["visitors", "pageviews"][..], "path", Some(pageviews())),
+            ("entry_pages", &["sessions", "bounce_rate"][..], "entry_page", Some(pageviews())),
+            ("sources", &["visitors", "sessions"][..], "referrer_source", None),
+            ("campaigns", &["visitors"][..], "utm_campaign", None),
+            ("countries", &["visitors"][..], "country", None),
+            ("devices", &["visitors"][..], "device", None),
+            ("browsers", &["visitors"][..], "browser", None),
+            ("operating_systems", &["visitors"][..], "os", None),
+            (
+                "events",
+                &["events", "visitors"][..],
+                "goal",
+                Some(Filter { field: "goal".into(), op: "is_set".into(), value: Value::Null }),
+            ),
+        ] {
+            answer[key] = ask(conn, metrics, &[dim], filter, true)?["rows"].take();
+        }
+        Ok(answer)
+    })
 }
 
 /// `realtime`: visitors in the last 5 and 30 minutes, events per minute,
@@ -940,6 +1047,7 @@ pub fn realtime(
     environment_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<Value, Failed> {
+    let thirty_span = Span::of(&Range::Last { last: "30m".into() }, now)?;
     let ask = |conn: &mut Connection,
                last: &str,
                metrics: &[&str],
@@ -958,39 +1066,54 @@ pub fn realtime(
             order_by: vec![],
             limit: Some(10),
         };
-        run(conn, data, &Plan::new(q, now)?)
+        let mut plan = Plan::new(q, now)?;
+        if plan.span == thirty_span {
+            plan.base = Some(BASE);
+        }
+        run(conn, data, &plan)
     };
-    let five = ask(conn, "5m", &["visitors"], &[], None, vec![])?;
-    let thirty = ask(conn, "30m", &["visitors", "pageviews", "events"], &[], Some(Interval::Minute), vec![])?;
-    let pages = ask(
-        conn,
-        "30m",
-        &["visitors", "pageviews"],
-        &["path"],
-        None,
-        vec![Filter { field: "name".into(), op: "eq".into(), value: json!("pageview") }],
-    )?;
-    let sources = ask(conn, "30m", &["visitors"], &["referrer_source"], None, vec![])?;
-    let countries = ask(conn, "30m", &["visitors"], &["country"], None, vec![])?;
-    let events = ask(
-        conn,
-        "30m",
-        &["events", "visitors"],
-        &["goal"],
-        None,
-        vec![Filter { field: "goal".into(), op: "is_set".into(), value: Value::Null }],
-    )?;
-    Ok(json!({
-        "visitors_5m": five["totals"]["visitors"],
-        "visitors_30m": thirty["totals"]["visitors"],
-        "per_minute": thirty["series"],
-        "pages": pages["rows"],
-        "sources": sources["rows"],
-        "countries": countries["rows"],
-        "events": events["rows"],
-        "estimated": false,
-        "data_until": thirty["data_until"],
-    }))
+    with_base(conn, data, (environment_id, "UTC", thirty_span, &Vec::new()), |conn| {
+        // The last 5 minutes are part of the 30.
+        let since =
+            (now - Duration::minutes(5)).format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+        let five: i64 = conn
+            .query_row(
+                &format!("SELECT count(DISTINCT visitor_id) FROM {BASE} WHERE \"at\" >= ?::TIMESTAMPTZ"),
+                [since],
+                |r| r.get(0),
+            )
+            .map_err(crate::journeys::db_err)?;
+        let thirty = ask(conn, "30m", &["visitors", "pageviews", "events"], &[], Some(Interval::Minute), vec![])?;
+        let pages = ask(
+            conn,
+            "30m",
+            &["visitors", "pageviews"],
+            &["path"],
+            None,
+            vec![Filter { field: "name".into(), op: "eq".into(), value: json!("pageview") }],
+        )?;
+        let sources = ask(conn, "30m", &["visitors"], &["referrer_source"], None, vec![])?;
+        let countries = ask(conn, "30m", &["visitors"], &["country"], None, vec![])?;
+        let events = ask(
+            conn,
+            "30m",
+            &["events", "visitors"],
+            &["goal"],
+            None,
+            vec![Filter { field: "goal".into(), op: "is_set".into(), value: Value::Null }],
+        )?;
+        Ok(json!({
+            "visitors_5m": five,
+            "visitors_30m": thirty["totals"]["visitors"],
+            "per_minute": thirty["series"],
+            "pages": pages["rows"],
+            "sources": sources["rows"],
+            "countries": countries["rows"],
+            "events": events["rows"],
+            "estimated": false,
+            "data_until": thirty["data_until"],
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -1155,5 +1278,104 @@ mod tests {
         );
         assert_eq!(flush_of("part-local-deadbeef-0.parquet"), None);
         assert_eq!(flush_of("notes.txt"), None);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod base_tests {
+    use super::*;
+    use crate::store::{Job, start};
+
+    /// The overview's groupings read from the base rows answer what the plain queries do.
+    #[tokio::test]
+    async fn overview_from_the_base_rows_matches_the_plain_queries() {
+        crate::extensions::register().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let map = std::collections::HashMap::from([
+            ("OXA_ANALYTICS_DATA_DIR".to_owned(), dir.path().to_str().unwrap().to_owned()),
+            ("OXA_ANALYTICS_FLUSH_SECS".to_owned(), "3600".to_owned()),
+        ]);
+        let (w, handle, reader) = start(crate::config::Config::from(|k| map.get(k).cloned()).unwrap()).unwrap();
+        let env = Uuid::now_v7();
+        let now = OffsetDateTime::now_utc();
+        let paths = ["/", "/pricing", "/blog/a", "/docs"];
+        for b in 0..4_usize {
+            let events: Vec<_> = (0..300_usize)
+                .map(|i| {
+                    let n = b * 300 + i;
+                    let at = now - Duration::minutes(i64::try_from(n * 37 % (3 * 24 * 60)).unwrap());
+                    let name = ["pageview", "pageview", "pageview", "signup"][n % 4];
+                    let e: crate::event::Incoming = serde_json::from_value(json!({
+                        "environment_id": env,
+                        "at": at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                        "name": name,
+                        "visitor": format!("{:016x}", n % 97), "path": paths[n % 4],
+                        "referrer": if n % 3 == 0 { json!("https://news.example/x") } else { json!(null) },
+                        "utm_campaign": if n % 5 == 0 { json!("winter") } else { json!(null) },
+                        "weight": 1,
+                    }))
+                    .unwrap();
+                    let at = crate::event::check(&e).unwrap();
+                    (e, at)
+                })
+                .collect();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(w.send(Job::Append(events, 0, tx)).is_ok());
+            rx.await.unwrap().unwrap();
+            if b == 1 {
+                w.ask(Job::Flush).await.unwrap().unwrap();
+            }
+        }
+        let mut conn = reader.try_clone().unwrap();
+        for (range, filters) in [
+            (json!({"last": "7d"}), json!([])),
+            (json!({"last": "24h"}), json!([{"field": "path", "op": "neq", "value": "/docs"}])),
+        ] {
+            let o: Overview = serde_json::from_value(json!({
+                "environment_id": env, "range": range, "time_zone": "Asia/Jakarta", "filters": filters
+            }))
+            .unwrap();
+            let got = overview(&mut conn, Path::new(dir.path()), o, now).unwrap();
+            let plain = |metrics: &[&str], dims: &[&str], extra: Option<Value>, top: bool| {
+                let mut f: Vec<Value> = serde_json::from_value(filters.clone()).unwrap();
+                f.extend(extra);
+                let q: Query = serde_json::from_value(json!({
+                    "environment_id": env, "range": range, "time_zone": "Asia/Jakarta", "metrics": metrics,
+                    "dimensions": dims, "filters": f, "limit": 10,
+                    "interval": if top { Value::Null } else if range["last"] == "24h" { json!("hour") } else { json!("day") }
+                }))
+                .unwrap();
+                run(&mut reader.try_clone().unwrap(), dir.path(), &Plan::new(q, now).unwrap()).unwrap()
+            };
+            let main = plain(
+                &["visitors", "sessions", "pageviews", "views_per_session", "bounce_rate", "session_seconds"],
+                &[],
+                None,
+                false,
+            );
+            assert_eq!(got["totals"], main["totals"]);
+            assert_eq!(got["series"], main["series"]);
+            assert!(got["totals"]["visitors"].as_i64().unwrap() > 0, "{got}");
+            let pv = json!({"field": "name", "op": "eq", "value": "pageview"});
+            for (key, metrics, dim, extra) in [
+                ("pages", &["visitors", "pageviews"][..], "path", Some(pv.clone())),
+                ("entry_pages", &["sessions", "bounce_rate"][..], "entry_page", Some(pv.clone())),
+                ("sources", &["visitors", "sessions"][..], "referrer_source", None),
+                ("campaigns", &["visitors"][..], "utm_campaign", None),
+                ("events", &["events", "visitors"][..], "goal", Some(json!({"field": "goal", "op": "is_set"}))),
+            ] {
+                assert_eq!(got[key], plain(metrics, &[dim], extra, true)["rows"], "{key}");
+            }
+        }
+        // Realtime: the last 5 minutes come from the same rows.
+        let r = realtime(&mut conn, dir.path(), env, now).unwrap();
+        assert!(r["visitors_30m"].as_i64().unwrap() >= r["visitors_5m"].as_i64().unwrap());
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'base_rows'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tables, 0, "the base rows are dropped");
+        drop(w);
+        handle.join().unwrap();
     }
 }
