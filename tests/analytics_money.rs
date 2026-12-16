@@ -21,6 +21,10 @@ use uuid::Uuid;
 struct Shard {
     stored: Vec<Value>,
     asked: Vec<(String, Value)>,
+    /// Erase requests, and whether the next answers say `done`.
+    erased: Vec<Value>,
+    erase_done: bool,
+    dropped: Vec<Uuid>,
 }
 
 fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
@@ -36,6 +40,23 @@ fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
             StatusCode::ACCEPTED
         }
     };
+    let erase_shard = shard.clone();
+    let erase = move |body: Bytes| {
+        let shard = erase_shard.clone();
+        async move {
+            let mut s = shard.lock().unwrap();
+            s.erased.push(serde_json::from_slice(&body).unwrap());
+            axum::Json(json!({ "done": s.erase_done }))
+        }
+    };
+    let drop_shard = shard.clone();
+    let drop_env = move |axum::extract::Path(env): axum::extract::Path<Uuid>| {
+        let shard = drop_shard.clone();
+        async move {
+            shard.lock().unwrap().dropped.push(env);
+            StatusCode::NO_CONTENT
+        }
+    };
     let query = move |axum::extract::Path(kind): axum::extract::Path<String>, body: Bytes| {
         let shard = shard.clone();
         async move {
@@ -45,10 +66,16 @@ fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
     };
     let router = axum::Router::new()
         .route("/internal/v1/ingest", axum::routing::post(ingest))
-        .route("/internal/v1/query/{kind}", axum::routing::post(query));
+        .route("/internal/v1/query/{kind}", axum::routing::post(query))
+        .route("/internal/v1/erase", axum::routing::post(erase))
+        .route("/internal/v1/environments/{id}", axum::routing::delete(drop_env));
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     })
+}
+
+async fn count(app: &TestApp, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&app.state.db).await.unwrap()
 }
 
 async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -120,6 +147,77 @@ async fn console_sign_ins_link_the_site_visitor_and_attribution_reaches_the_shar
     assert_eq!((&body["environment_id"], &body["model"]), (&json!(environment), &json!("linear")), "{body}");
     assert!(body["time_zone"].is_string(), "{body}");
     worker.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn erasures_and_purges_reach_the_shards_until_done() {
+    let dir = std::env::temp_dir().join(format!("oxa-erase-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("analytics.sock");
+    let app = TestApp::spawn_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
+        env.insert("ANALYTICS_V2".to_owned(), "on".to_owned());
+        env.insert("ANALYTICS_V2_SHARD".to_owned(), format!("unix:{}", socket.display()));
+        env.insert("PLATFORM_ANALYTICS_ENVIRONMENT".to_owned(), "acme/site".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let (project, site) = app.create_project(&owner.auth, ws, "Site").await;
+    let staging = app.create_environment(&owner.auth, project, "staging").await;
+    let r =
+        app.patch(&format!("/v1/projects/{project}/analytics/settings"), &owner.auth, json!({ "enabled": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let shard = Arc::new(Mutex::new(Shard::default()));
+    let server = serve(&socket, shard.clone());
+    // Both environments are placed on the (only) shard.
+    let forward = app.state.analytics.forwarder(app.state.config.analytics_v2.as_ref()).unwrap();
+    for env in [site, staging] {
+        forward.map.resolve(&app.state.db, &app.state.keyring, env).await.unwrap().unwrap();
+    }
+
+    // An end user's erasure goes out each minute until the shard has rewritten its files.
+    oxarium_backend::analytics::erasure::request(&app.state.db, ws, "user-7").await.unwrap();
+    oxarium_backend::analytics::erasure::tick(&app.state).await;
+    {
+        let s = shard.lock().unwrap();
+        assert_eq!(s.erased.len(), 1);
+        let mut envs: Vec<String> =
+            s.erased[0]["environment_ids"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().to_owned()).collect();
+        envs.sort();
+        let mut want = vec![site.to_string(), staging.to_string()];
+        want.sort();
+        assert_eq!((s.erased[0]["user_id"].clone(), envs), (json!("user-7"), want));
+    }
+    assert_eq!(count(&app, "SELECT count(*) FROM analytics_erasures WHERE done_at IS NULL AND tries = 1").await, 1);
+    shard.lock().unwrap().erase_done = true;
+    oxarium_backend::analytics::erasure::tick(&app.state).await;
+    assert_eq!(count(&app, "SELECT count(*) FROM analytics_erasures WHERE done_at IS NOT NULL").await, 1);
+    oxarium_backend::analytics::erasure::tick(&app.state).await;
+    assert_eq!(shard.lock().unwrap().erased.len(), 2, "done: not sent again");
+
+    // A member deleting their account: `account:<id>` in the site's workspace.
+    let ann = app.add_member(&owner.auth, ws, "ann@example.com", "developer").await;
+    let r = app.delete_json("/v1/me", &ann.auth, json!({ "confirm_email": "ann@example.com" })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    let user: String = sqlx::query_scalar("SELECT user_id FROM analytics_erasures WHERE done_at IS NULL")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(user, account_user(ann.account_id));
+    oxarium_backend::analytics::erasure::tick(&app.state).await;
+    assert_eq!(shard.lock().unwrap().erased.last().unwrap()["user_id"], json!(account_user(ann.account_id)));
+
+    // Deleting an environment drops its rows on the shard, after its placement is gone.
+    let r = app.delete(&format!("/v1/environments/{staging}"), &owner.auth).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    assert_eq!(count(&app, "SELECT count(*) FROM analytics_drops").await, 1);
+    oxarium_backend::analytics::erasure::tick(&app.state).await;
+    assert_eq!(shard.lock().unwrap().dropped, [staging]);
+    assert_eq!(count(&app, "SELECT count(*) FROM analytics_drops").await, 0);
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
