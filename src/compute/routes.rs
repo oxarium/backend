@@ -239,6 +239,10 @@ struct ServiceAnalytics {
     /// prefix when the rule ends in `*` (fleet-protocol.md).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     excluded_paths: Vec<String>,
+    /// Analytics v2 (`ANALYTICS_V2=on`): the router adds the request's host,
+    /// `User-Agent` and truncated address, and the script's v2 fields.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    v2: bool,
 }
 
 /// How an instance appears among a service's upstreams (`None`: not at all).
@@ -364,7 +368,7 @@ struct Current {
     mount: Option<(String, String)>,
 }
 
-fn start(row: &RouteRow) -> Current {
+fn start(row: &RouteRow, v2: bool) -> Current {
     let tier = ServiceTier::parse(&row.tier).unwrap_or(ServiceTier::Free);
     let port = row.port.and_then(|p| u16::try_from(p).ok()).unwrap_or(DEFAULT_PORT);
     Current {
@@ -382,9 +386,11 @@ fn start(row: &RouteRow) -> Current {
                 max_body_bytes: MAX_BODY_BYTES,
                 response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
             },
-            analytics: row
-                .analytics
-                .then(|| ServiceAnalytics { project_id: row.project_id, excluded_paths: row.excluded_paths.clone() }),
+            analytics: row.analytics.then(|| ServiceAnalytics {
+                project_id: row.project_id,
+                excluded_paths: row.excluded_paths.clone(),
+                v2,
+            }),
             upstreams: Vec::new(),
         },
         serving: 0,
@@ -479,7 +485,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
                 if let Some(done) = current.take() {
                     flush(&mut out, done)?;
                 }
-                current = Some(start(&row));
+                current = Some(start(&row, state.config.analytics_v2.is_some()));
             }
             if let Some(c) = current.as_mut()
                 && let Some(upstream) = upstream_of(&row, c.service.port)
@@ -762,11 +768,21 @@ async fn analytics_chunk(state: &AppState, services: &[&ServiceStats<'_>], event
     let ids: Vec<Uuid> = sending.iter().map(|s| s.id).collect();
     let targets = crate::analytics::targets_of_runtimes(state, &ids).await?;
     let now = OffsetDateTime::now_utc();
+    let mut checked = crate::analytics::identity::Checked::default();
+    let v2 = state.config.analytics_v2.is_some();
     for (service, target) in sending.iter().zip(targets) {
         let Some(target) = target else { continue };
+        let workspace_id = target.workspace_id;
         let target = chunk.add_target(target);
         for event in &service.analytics {
-            chunk.push(target, event, now);
+            // Only v2 keeps users: v1 does not check the token at all.
+            let user = if v2 && !event.identity.is_empty() {
+                crate::analytics::identity::user_of(state, &mut checked, workspace_id, &event.identity).await
+            } else {
+                None
+            };
+            let trusted = crate::analytics::event::Trusted { user_id: user.as_deref(), ..Default::default() };
+            chunk.push_with(target, event, &trusted, now);
         }
     }
     Ok(chunk)

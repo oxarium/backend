@@ -68,6 +68,7 @@ pub struct TargetRow {
     pub key: Uuid,
     pub environment_id: Uuid,
     pub project_id: Uuid,
+    pub workspace_id: Uuid,
     pub enabled: bool,
     pub excluded_paths: Vec<String>,
     pub receiving: bool,
@@ -75,7 +76,7 @@ pub struct TargetRow {
     pub offset_s: i32,
 }
 
-const TARGET_COLUMNS: &str = "e.id AS environment_id, e.project_id, COALESCE(s.enabled, false) AS enabled, \
+const TARGET_COLUMNS: &str = "e.id AS environment_id, e.project_id, e.workspace_id, COALESCE(s.enabled, false) AS enabled, \
      COALESCE(s.excluded_paths, '{}') AS excluded_paths, COALESCE(s.first_event_at IS NOT NULL, false) AS receiving, \
      EXTRACT(epoch FROM (now() AT TIME ZONE COALESCE(s.time_zone, 'Asia/Jakarta')) - (now() AT TIME ZONE 'UTC'))::int \
        AS offset_s";

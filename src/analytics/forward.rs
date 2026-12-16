@@ -49,7 +49,9 @@ pub const BATCH_EVENTS: usize = 5_000;
 /// A batch is sent once it is this old, full or not.
 const BATCH_AGE: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Retries after a failure double up to this: at 2 000 events/s the buffer
+/// (20 000) fills in 10 s, so a shard back from a stall is tried again soon.
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
 pub const DEFAULT_SHARD: &str = "unix:/run/oxarium/analytics.sock";
 
 /// Where a shard listens.
@@ -315,7 +317,7 @@ impl Forward {
         let mut lines = Vec::new();
         let mut line = Vec::new();
         for chunk in chunks {
-            for event in &chunk.events {
+            for event in chunk.events.iter().chain(&chunk.only_v2) {
                 line.clear();
                 write_line(&mut line, chunk, event);
                 lines.push((chunk.target(event).environment_id, line.clone()));
@@ -638,6 +640,7 @@ fn write_line(out: &mut Vec<u8>, chunk: &Chunk, event: &super::event::Event) {
     let line = serde_json::json!({
         "environment_id": target.environment_id,
         "project_id": target.project_id,
+        "workspace_id": target.workspace_id,
         "at": at,
         "name": if event.is_pageview() { "pageview" } else { chunk.text(event.name) },
         "visitor": event.visitor.map(|v| format!("{v:016x}")),
@@ -647,9 +650,19 @@ fn write_line(out: &mut Vec<u8>, chunk: &Chunk, event: &super::event::Event) {
         "utm_campaign": text(event.utm_campaign),
         "weight": event.weight.min(u32::from(u16::MAX)),
     });
-    if serde_json::to_writer(&mut *out, &line).is_ok() {
-        out.push(b'\n');
+    let start = out.len();
+    if serde_json::to_writer(&mut *out, &line).is_err() {
+        out.truncate(start);
+        return;
     }
+    // The v2 fields: one JSON object, spliced in (`{…}` + `{…}` → `{…,…}`).
+    let extra = chunk.text(event.extra);
+    if extra.len() > 2 && extra.starts_with('{') && out.last() == Some(&b'}') {
+        out.pop();
+        out.push(b',');
+        out.extend_from_slice(&extra.as_bytes()[1..]);
+    }
+    out.push(b'\n');
 }
 
 fn set_reachable(lane: &Lane, now: bool) {
@@ -796,6 +809,7 @@ mod tests {
         let t = chunk.add_target(Arc::new(Target {
             environment_id: env,
             project_id: Uuid::nil(),
+            workspace_id: Uuid::nil(),
             offset_s: 0,
             excluded_paths: vec![],
             receiving: true,
@@ -915,6 +929,43 @@ mod tests {
         assert_eq!(f.split(&lane, &new_id, &|_| Some(None)), 2);
         assert!(lane.lock().is_empty());
         assert_eq!(f.buffered(), 6);
+    }
+
+    #[test]
+    fn lines_carry_the_v2_fields() {
+        let env = Uuid::now_v7();
+        let mut chunk = chunk(env, 0);
+        let now = OffsetDateTime::now_utc();
+        let wire: WireEvent<'_> = serde_json::from_str(
+            r#"{"name":"signup","visitor":"00000000000000ff","ua":"Mozilla/5.0","screen":390,"props":{"plan":"pro"},
+                "identity":"never-forwarded"}"#,
+        )
+        .unwrap();
+        let trusted = crate::analytics::event::Trusted { user_id: Some("u1"), ..Default::default() };
+        assert!(chunk.push_with(0, &wire, &trusted, now));
+        let vitals: WireEvent<'_> =
+            serde_json::from_str(r#"{"name":"vitals","path":"/","lcp_ms":1200,"cls":0.05}"#).unwrap();
+        assert!(chunk.push(0, &vitals, now));
+        assert_eq!((chunk.len(), chunk.only_v2.len()), (1, 1), "vitals are not counted by v1");
+        let mut out = Vec::new();
+        for event in chunk.events.iter().chain(&chunk.only_v2) {
+            write_line(&mut out, &chunk, event);
+        }
+        let lines: Vec<serde_json::Value> =
+            out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            (
+                lines[0]["name"].as_str(),
+                lines[0]["user_id"].as_str(),
+                lines[0]["ua"].as_str(),
+                lines[0]["screen"].as_i64()
+            ),
+            (Some("signup"), Some("u1"), Some("Mozilla/5.0"), Some(390))
+        );
+        assert_eq!(lines[0]["props"], serde_json::json!({ "plan": "pro" }));
+        assert!(lines[0].get("identity").is_none(), "the token never travels on");
+        assert_eq!((lines[1]["name"].as_str(), lines[1]["lcp_ms"].as_i64()), (Some("vitals"), Some(1200)));
     }
 
     #[test]

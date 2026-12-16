@@ -6,11 +6,18 @@
 //! "utm_campaign"?, "visitor"?: "<16 hex>", "at"?: RFC 3339, "weight"?: n }`.
 //! `name` defaults to `pageview`; `weight` (default 1) is how many events
 //! this one stands for when the router sampled.
+//!
+//! With analytics v2 the router also sends `host`, `ua`, `net`, `screen`,
+//! `language`, `title`, `utm_term`, `utm_content`, `props`, the engagement
+//! and vitals fields and `identity` (insights.md "Ingest"). v1 does not count
+//! them: they travel in the event's `extra` (a JSON object) to `oxa-analytics`
+//! only, and `engagement`/`vitals` events are not counted by v1 at all.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -26,6 +33,12 @@ const WEIGHT_MAX: u32 = 10_000;
 /// report) or in the future (clock difference); otherwise it counts as now.
 const AT_PAST_S: i64 = 3_600;
 const AT_FUTURE_S: i64 = 300;
+/// Events only analytics v2 keeps.
+pub const ENGAGEMENT: &str = "engagement";
+pub const VITALS: &str = "vitals";
+/// The v2 fields of one event, as JSON, at most.
+const EXTRA_MAX: usize = 3 * 1024;
+const PROPS_MAX: usize = 1024;
 
 /// The dimensions of the rollups (`dimension` column).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -44,6 +57,7 @@ pub enum Dimension {
 pub struct Target {
     pub environment_id: Uuid,
     pub project_id: Uuid,
+    pub workspace_id: Uuid,
     /// The project time zone's offset from UTC, in seconds.
     pub offset_s: i64,
     /// Exact paths, or prefixes ending in `*`.
@@ -83,6 +97,115 @@ pub struct WireEvent<'a> {
     pub at: Option<OffsetDateTime>,
     #[serde(default)]
     pub weight: Option<u32>,
+    // ---- v2 only (see the module's notes).
+    #[serde(borrow, default)]
+    pub host: Cow<'a, str>,
+    #[serde(borrow, default)]
+    pub ua: Cow<'a, str>,
+    #[serde(borrow, default)]
+    pub net: Cow<'a, str>,
+    #[serde(default)]
+    pub screen: Option<u32>,
+    #[serde(borrow, default)]
+    pub language: Cow<'a, str>,
+    #[serde(borrow, default)]
+    pub title: Cow<'a, str>,
+    #[serde(borrow, default)]
+    pub utm_term: Cow<'a, str>,
+    #[serde(borrow, default)]
+    pub utm_content: Cow<'a, str>,
+    #[serde(default)]
+    pub props: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub engaged_ms: Option<u64>,
+    #[serde(default)]
+    pub lcp_ms: Option<u64>,
+    #[serde(default)]
+    pub inp_ms: Option<u64>,
+    #[serde(default)]
+    pub cls: Option<f64>,
+    #[serde(default)]
+    pub ttfb_ms: Option<u64>,
+    /// The app's Oxarium auth access token (`oxarium.identify`): checked by
+    /// the receiver, which keeps only its `sub`, never the token.
+    #[serde(borrow, default)]
+    pub identity: Cow<'a, str>,
+}
+
+/// What only a trusted sender sets (`POST /v1/events` with the secret key,
+/// or the router's identity once verified).
+#[derive(Debug, Default)]
+pub struct Trusted<'a> {
+    /// `server` for `POST /v1/events`; `None`: the script.
+    pub source: Option<&'static str>,
+    pub user_id: Option<&'a str>,
+    pub revenue_minor: Option<i64>,
+    pub currency: Option<&'a str>,
+}
+
+/// The longest prefix of `s` of at most `max` bytes, on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// The v2 fields of an event as a JSON object, or `""` when there are none.
+/// Bounds only what the queue holds: `oxa-analytics` checks the values.
+pub fn extra(wire: &WireEvent<'_>, trusted: &Trusted<'_>) -> String {
+    let mut out = Map::new();
+    let mut text = |key: &str, value: &str, max: usize| {
+        let value = cut(value, max);
+        if !value.is_empty() {
+            out.insert(key.to_owned(), Value::String(value.to_owned()));
+        }
+    };
+    text("host", &wire.host, 253);
+    text("ua", &wire.ua, 256);
+    text("net", &wire.net, 64);
+    text("language", &wire.language, 35);
+    text("title", &wire.title, 800);
+    text("utm_medium", &wire.utm_medium, UTM_MAX * 4);
+    text("utm_term", &wire.utm_term, UTM_MAX * 4);
+    text("utm_content", &wire.utm_content, UTM_MAX * 4);
+    text("user_id", trusted.user_id.unwrap_or(""), 255);
+    text("currency", trusted.currency.unwrap_or(""), 3);
+    if let Some(source) = trusted.source {
+        out.insert("source".into(), Value::String(source.into()));
+    }
+    let numbers = [
+        ("screen", wire.screen.map(u64::from), 20_000),
+        ("engaged_ms", wire.engaged_ms, 86_400_000),
+        ("lcp_ms", wire.lcp_ms, 600_000),
+        ("inp_ms", wire.inp_ms, 600_000),
+        ("ttfb_ms", wire.ttfb_ms, 600_000),
+    ];
+    for (key, value, max) in numbers {
+        if let Some(v) = value.filter(|v| *v <= max) {
+            out.insert(key.into(), Value::from(v));
+        }
+    }
+    if let Some(cls) = wire.cls.filter(|c| c.is_finite() && (0.0..=100.0).contains(c)) {
+        out.insert("cls".into(), Value::from(cls));
+    }
+    if let Some(minor) = trusted.revenue_minor {
+        out.insert("revenue_minor".into(), Value::from(minor));
+    }
+    if let Some(props) = wire.props.as_ref().filter(|p| !p.is_empty())
+        && serde_json::to_string(props).is_ok_and(|t| t.len() <= PROPS_MAX)
+    {
+        out.insert("props".into(), Value::Object(props.clone()));
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let text = serde_json::to_string(&out).unwrap_or_default();
+    if text.len() <= EXTRA_MAX { text } else { String::new() }
 }
 
 /// A piece of a chunk's text; `len == 0`: absent.
@@ -107,6 +230,8 @@ pub struct Event {
     pub referrer: Span,
     pub utm_source: Span,
     pub utm_campaign: Span,
+    /// The v2 fields, a JSON object ([`extra`]); empty: none.
+    pub extra: Span,
 }
 
 impl Event {
@@ -119,7 +244,10 @@ impl Event {
 #[derive(Debug, Default)]
 pub struct Chunk {
     pub targets: Vec<Arc<Target>>,
+    /// Counted by v1, and forwarded with v2.
     pub events: Vec<Event>,
+    /// Forwarded with v2 only: `engagement` and `vitals`.
+    pub only_v2: Vec<Event>,
     text: String,
 }
 
@@ -146,15 +274,21 @@ pub fn parse_visitor(hex: &str) -> Option<u64> {
 
 impl Chunk {
     pub fn with_capacity(events: usize) -> Self {
-        Self { targets: Vec::new(), events: Vec::with_capacity(events), text: String::with_capacity(events * 24) }
+        Self {
+            targets: Vec::new(),
+            events: Vec::with_capacity(events),
+            only_v2: Vec::new(),
+            text: String::with_capacity(events * 24),
+        }
     }
 
+    /// Events v1 counts.
     pub fn len(&self) -> usize {
         self.events.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.events.is_empty() && self.only_v2.is_empty()
     }
 
     pub fn text(&self, span: Span) -> &str {
@@ -183,6 +317,11 @@ impl Chunk {
     /// Validates an event and queues it; `false` when it is not counted
     /// (malformed, or its path is excluded).
     pub fn push(&mut self, target: u32, wire: &WireEvent<'_>, now: OffsetDateTime) -> bool {
+        self.push_with(target, wire, &Trusted::default(), now)
+    }
+
+    /// [`Self::push`], with what a trusted sender adds.
+    pub fn push_with(&mut self, target: u32, wire: &WireEvent<'_>, trusted: &Trusted<'_>, now: OffsetDateTime) -> bool {
         let pageview = wire.name.is_empty() || wire.name == PAGEVIEW;
         if !pageview && !is_event_name(&wire.name) {
             return false;
@@ -216,8 +355,13 @@ impl Chunk {
             referrer: self.span(optional(&wire.referrer, REFERRER_MAX)),
             utm_source: self.span(optional(&wire.utm_source, UTM_MAX)),
             utm_campaign: self.span(optional(&wire.utm_campaign, UTM_MAX)),
+            extra: self.span(&extra(wire, trusted)),
         };
-        self.events.push(event);
+        if wire.name == ENGAGEMENT || wire.name == VITALS {
+            self.only_v2.push(event);
+        } else {
+            self.events.push(event);
+        }
         true
     }
 }
@@ -246,6 +390,7 @@ mod tests {
         Arc::new(Target {
             environment_id: Uuid::now_v7(),
             project_id: Uuid::now_v7(),
+            workspace_id: Uuid::now_v7(),
             offset_s: 7 * 3600,
             excluded_paths: excluded.iter().map(|s| (*s).to_owned()).collect(),
             receiving: false,

@@ -26,6 +26,7 @@ pub mod digest;
 pub mod erasure;
 pub mod event;
 pub mod forward;
+pub mod identity;
 pub mod numbers;
 pub mod pin;
 pub mod retention;
@@ -256,6 +257,7 @@ fn target_of(row: TargetRow) -> Option<Arc<Target>> {
         Arc::new(Target {
             environment_id: row.environment_id,
             project_id: row.project_id,
+            workspace_id: row.workspace_id,
             offset_s: i64::from(row.offset_s),
             excluded_paths: row.excluded_paths,
             receiving: row.receiving,

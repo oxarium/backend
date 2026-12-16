@@ -7,7 +7,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::event::{Chunk, WireEvent, is_event_name};
+use super::event::{Chunk, Trusted, WireEvent, is_event_name};
 use crate::crypto::{looks_like_secret_key, sha256};
 use crate::error::{AppError, AppResult};
 use crate::repo;
@@ -21,6 +21,15 @@ const USER_ID_MAX: usize = 255;
 pub struct TrackRequest {
     pub name: Option<String>,
     pub user_id: Option<String>,
+    /// Analytics v2 only (insights.md "Identified users"): custom properties,
+    /// and a payment's amount in minor units with its ISO 4217 code.
+    pub props: Option<serde_json::Map<String, serde_json::Value>>,
+    pub revenue_minor: Option<i64>,
+    pub currency: Option<String>,
+}
+
+fn currency_ok(code: &str) -> bool {
+    code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 /// The environment a secret key belongs to, if the key is valid and of
@@ -76,6 +85,13 @@ pub async fn track(state: &AppState, workspace_id: Uuid, key: Option<&str>, body
     if user_id.len() > USER_ID_MAX {
         return Err(AppError::field("user_id", "too_long"));
     }
+    if req.currency.as_deref().is_some_and(|c| !currency_ok(c)) || req.currency.is_some() != req.revenue_minor.is_some()
+    {
+        return Err(AppError::field("currency", "invalid_value"));
+    }
+    if req.revenue_minor.is_some_and(|r| !(0..=1_000_000_000_000).contains(&r)) {
+        return Err(AppError::field("revenue_minor", "out_of_range"));
+    }
     let Some(target) = super::target_of_environment(state, environment_id).await? else {
         return Ok(());
     };
@@ -85,9 +101,19 @@ pub async fn track(state: &AppState, workspace_id: Uuid, key: Option<&str>, body
     let visitor = (!user_id.is_empty()).then(|| format!("{:016x}", visitor_of(target.project_id, user_id)));
     let mut chunk = Chunk::with_capacity(1);
     let index = chunk.add_target(target);
-    let wire =
-        WireEvent { name: name.into(), visitor: visitor.as_deref().unwrap_or("").into(), ..WireEvent::default() };
-    chunk.push(index, &wire, OffsetDateTime::now_utc());
+    let wire = WireEvent {
+        name: name.into(),
+        visitor: visitor.as_deref().unwrap_or("").into(),
+        props: req.props,
+        ..WireEvent::default()
+    };
+    let trusted = Trusted {
+        source: Some("server"),
+        user_id: (!user_id.is_empty()).then_some(user_id),
+        revenue_minor: req.revenue_minor,
+        currency: req.currency.as_deref(),
+    };
+    chunk.push_with(index, &wire, &trusted, OffsetDateTime::now_utc());
     state.analytics.push(chunk);
     Ok(())
 }
