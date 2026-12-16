@@ -176,20 +176,12 @@ async fn ingest(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
     else {
         return problem(StatusCode::BAD_REQUEST, "bad_request", "X-Batch-Id (1–64 visible characters) is required");
     };
-    let mut events = Vec::new();
-    for (n, line) in body.split(|b| *b == b'\n').enumerate() {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let e: Incoming = match serde_json::from_slice(line) {
-            Ok(e) => e,
-            Err(err) => return problem(StatusCode::BAD_REQUEST, "bad_request", &format!("line {}: {err}", n + 1)),
-        };
-        match check(&e) {
-            Ok(at) => events.push((e, at)),
-            Err(why) => return problem(StatusCode::BAD_REQUEST, "bad_request", &format!("line {}: {why}", n + 1)),
-        }
-    }
+    // Parsing a batch takes the one HTTP thread for a while: queries would wait behind it.
+    let events = match tokio::task::spawn_blocking(move || parse_batch(&body)).await {
+        Ok(Ok(events)) => events,
+        Ok(Err(why)) => return problem(StatusCode::BAD_REQUEST, "bad_request", &why),
+        Err(_) => return busy(),
+    };
     match app.seen(batch) {
         Seen::Stored => {
             return (StatusCode::ACCEPTED, axum::Json(json!({ "stored": 0, "duplicate": true }))).into_response();
@@ -223,6 +215,20 @@ async fn ingest(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
             busy()
         }
     }
+}
+
+/// The events of an NDJSON batch, checked; else why not, by line.
+fn parse_batch(body: &[u8]) -> Result<Vec<(Incoming, i64)>, String> {
+    let mut events = Vec::new();
+    for (n, line) in body.split(|b| *b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let e: Incoming = serde_json::from_slice(line).map_err(|err| format!("line {}: {err}", n + 1))?;
+        let at = check(&e).map_err(|why| format!("line {}: {why}", n + 1))?;
+        events.push((e, at));
+    }
+    Ok(events)
 }
 
 /// Flushes staged rows to Parquet now (tests, and before an environment's upload).
