@@ -183,7 +183,10 @@ pub fn run(
     let parsed: Value = serde_json::from_str(&parsed).unwrap_or(Value::Null);
     if parsed["error"] == json!(true) {
         let message = parsed["error_message"].as_str().unwrap_or("not a SELECT statement");
-        return invalid("not_read_only", message);
+        // A statement DuckDB cannot parse is a mistake, not a write.
+        let parser = parsed["error_type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("parser"))
+            || message.contains("syntax error");
+        return invalid(if parser { "syntax_error" } else { "not_read_only" }, message);
     }
     if parsed["statements"].as_array().map_or(0, Vec::len) != 1 {
         return invalid("sql", "exactly one statement");
@@ -265,6 +268,8 @@ mod tests {
             other => panic!("{sql}: {other:?}"),
         };
         assert!(refused("DELETE FROM events").starts_with("not_read_only"));
+        let typo = refused("SELECT count(*) FROM events WHERE at > now()");
+        assert!(typo.starts_with("syntax_error"), "{typo}");
         assert!(refused("COPY events TO '/tmp/x.csv'").starts_with("not_read_only"));
         assert!(refused("ATTACH '/tmp/x.db'").starts_with("not_read_only"));
         assert!(refused("SET enable_external_access = true").starts_with("not_read_only"));
