@@ -67,7 +67,8 @@ def operations(spec):
     for path, item in spec.get("paths", {}).items():
         for method in ("get", "post", "put", "patch", "delete"):
             op = item.get(method)
-            if not op:
+            # The hosted cloud's own operations (x-cloud): a self-hosted install has none.
+            if not op or op.get("x-cloud"):
                 continue
             tag = (op.get("tags") or ["other"])[0]
             by_tag.setdefault(tag, []).append((path, method.upper(), op.get("summary", "").strip()))

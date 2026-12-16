@@ -163,7 +163,16 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 
 ## MCP tools (`oxa mcp`)
 
+- `analytics_attribution`: Analytics v2 attribution: purchases (or a goal) and revenue by source, campaign or landing page.
+- `analytics_funnel`: Analytics v2 funnel: conversion and time between ordered steps, per visitor or user.
+- `analytics_overview`: Analytics v2 overview: visitors, sessions, bounce rate, series, top pages, sources, events.
+- `analytics_paths`: Analytics v2 paths: the most common next or previous steps from a page or event.
+- `analytics_query`: Analytics v2 query: metrics by dimensions over a range, with filters, series, comparison.
+- `analytics_realtime`: Analytics v2 now: visitors in the last 5 and 30 minutes, top pages and events.
 - `analytics_report`: Web analytics with sign-ins and revenue for a project, or the workspace summary.
+- `analytics_retention`: Analytics v2 retention: cohorts by first event and who comes back in later periods.
+- `analytics_sql`: Analytics v2 read-only SQL: one SELECT over this environment's events view.
+- `analytics_user`: Analytics v2 users: identified users seen in a range, or with user_id one user's timeline.
 - `approvals_list`: List approval requests, newest first. Only a human can approve or reject, in the dashboard.
 - `attribute_define`: Define a user attribute for the project or the whole workspace.
 - `audit_list`: List audit events of the workspace, newest first.
@@ -209,23 +218,6 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 
 Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limit`.
 
-### admin
-
-- `GET /v1/admin/accounts`: Every console account; q matches email and name
-- `GET /v1/admin/accounts/{account_id}`: An account with its workspaces and sessions (audited as admin.viewed)
-- `POST /v1/admin/accounts/{account_id}/disable`: Disable an account: sessions end, tokens stop, sign-in answers 403 account_disabled (audited)
-- `POST /v1/admin/accounts/{account_id}/enable`: Enable a disabled account (audited)
-- `POST /v1/admin/accounts/{account_id}/sign-out`: End every console session of an account (audited)
-- `GET /v1/admin/compute`: Every customer service and database with its size and nodes; q matches name, project ref, workspace name
-- `GET /v1/admin/platform-invoices`: Platform invoices of every workspace; q matches number and workspace name
-- `GET /v1/admin/platform-payments`: Platform payments (prepaid periods, upgrades, credit) of every workspace
-- `GET /v1/admin/projects`: Every project; q matches name and ref
-- `GET /v1/admin/projects/{project_id}`: A project with environments and compute (audited as admin.viewed)
-- `POST /v1/admin/projects/{project_id}/resume`: Resume a suspended project (audited)
-- `POST /v1/admin/projects/{project_id}/suspend`: Suspend a project: its routes answer 503, deployments and builds 409 (audited)
-- `GET /v1/admin/workspaces`: Every workspace (admin.md); q matches name, slug, owner email
-- `GET /v1/admin/workspaces/{workspace_id}`: A workspace with members, projects, invoices and compute (audited as admin.viewed)
-
 ### alerts
 
 - `GET /alerts/confirm`: The page of the link in an alert confirmation email; changes nothing
@@ -243,10 +235,28 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### analytics
 
+- `POST /v1/environments/{environment_id}/analytics/v2/attribution`: Analytics v2: revenue and conversions by source (attribution)
+- `GET /v1/environments/{environment_id}/analytics/v2/exports`: Analytics v2: the environment's exports, newest first (20)
+- `POST /v1/environments/{environment_id}/analytics/v2/exports`: Analytics v2: export Parquet day files (one a day)
+- `POST /v1/environments/{environment_id}/analytics/v2/funnel`: Analytics v2: a funnel
+- `POST /v1/environments/{environment_id}/analytics/v2/overview`: Analytics v2: the overview (totals and their series, top pages, entry pages, sources, campaigns, countries, devices, browsers, systems, events)
+- `POST /v1/environments/{environment_id}/analytics/v2/paths`: Analytics v2: paths from a page or event
+- `POST /v1/environments/{environment_id}/analytics/v2/query`: Analytics v2: metrics by dimensions over a range, as a table and a series, with comparison
+- `GET /v1/environments/{environment_id}/analytics/v2/realtime`: Analytics v2: visitors in the last 5 and 30 minutes, events per minute, and what is on now
+- `POST /v1/environments/{environment_id}/analytics/v2/retention`: Analytics v2: retention cohorts
+- `POST /v1/environments/{environment_id}/analytics/v2/sql`: Analytics v2: the read-only SQL console
+- `GET /v1/environments/{environment_id}/analytics/v2/users`: Analytics v2: identified users seen in the range
+- `GET /v1/environments/{environment_id}/analytics/v2/users/{user_id}`: Analytics v2: one user's timeline, newest first
 - `DELETE /v1/projects/{project_id}/analytics`: Erase the project's analytics counts (admin; human-only)
 - `GET /v1/projects/{project_id}/analytics`: Web analytics with the numbers of auth and billing (AN-01, AN-02)
+- `GET /v1/projects/{project_id}/analytics/annotations`: Analytics annotations, with deployments to production
+- `POST /v1/projects/{project_id}/analytics/annotations`: Add a note on a date
+- `DELETE /v1/projects/{project_id}/analytics/annotations/{annotation_id}`: Remove a note
 - `GET /v1/projects/{project_id}/analytics/settings`: Analytics settings
 - `PATCH /v1/projects/{project_id}/analytics/settings`: Turn analytics on or off, set the time zone, exclude paths
+- `GET /v1/projects/{project_id}/analytics/v2/settings`: Analytics v2 settings (viewer+)
+- `PUT /v1/projects/{project_id}/analytics/v2/settings`: Analytics v2 settings (admin+); secrets are write-only
+- `POST /v1/projects/{project_id}/analytics/v2/settings/digest/test`: Send the digest now, to the caller only (admin+, humans only)
 
 ### approvals
 
@@ -270,13 +280,9 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### auth
 
-- `POST /v1/auth/email-link`: Email a one-time sign-in link (cloud edition); the same answer whether or not the account exists
-- `POST /v1/auth/email-link/verify`: Sign in (and sign up) with an emailed link's token; single use, 15 minutes
 - `POST /v1/auth/login`: Sign in with email and password
 - `POST /v1/auth/login/mfa`: Complete sign-in with a TOTP code or a recovery code
 - `POST /v1/auth/logout`: Sign out the current session
-- `GET /v1/auth/oauth/{provider}/callback`: The provider's redirect back; signs in (and signs up) and redirects to the console
-- `GET /v1/auth/oauth/{provider}/start`: Start a GitHub or Google sign-in or sign-up (cloud edition; auth.md "Console accounts in the cloud edition")
 - `POST /v1/auth/setup`: First-run setup. Creates the first owner account and workspace, then signs in.
 - `GET /v1/auth/token`: The calling API token (bearer only; cookie sessions get 404)
 
@@ -312,6 +318,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `DELETE /v1/databases/{database_id}`: Delete the database (admin+, humans only; confirm_name = ref)
 - `GET /v1/databases/{database_id}`: Get a database
 - `PATCH /v1/databases/{database_id}`: Change settings (admin+, humans only)
+- `POST /v1/databases/{database_id}/archive`: Archive (pause) a project database now; unarchive restores it (database.md)
 - `GET /v1/databases/{database_id}/backups`: Retained backups and the restore window
 - `POST /v1/databases/{database_id}/backups`: Take a full backup now
 - `POST /v1/databases/{database_id}/backups/{backup}/download`: Prepare a download of a backup as a pg_dump (admin+; database.md "Retention by plan")
@@ -384,23 +391,14 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `GET /v1/admin/audit`: Instance-level audit events (fleet, operators), newest first
 - `GET /v1/admin/databases`: Every database on the instance
 - `GET /v1/admin/databases/{database_id}`: Get a database (operator view)
-- `PATCH /v1/admin/databases/{database_id}`: Change tier or sizing; a tier change moves the database
+- `PATCH /v1/admin/databases/{database_id}`: Change tier or sizing; a tier change resizes in place or moves the database
 - `DELETE /v1/admin/databases/{database_id}/maintenance`: Cancel maintenance that has not started
 - `POST /v1/admin/databases/{database_id}/maintenance`: Schedule an image update or restart in the database's window (database.md,
-- `POST /v1/admin/databases/{database_id}/move`: Move to another node (rebuilt from backup storage)
 - `POST /v1/admin/databases/{database_id}/verify`: Verify the latest backup now (restore into a throwaway copy; database.md "Restore verification")
 - `PATCH /v1/admin/environments/{environment_id}/services/{service_id}`: Change a service's tier or its limits beyond the tier (operators)
 - `POST /v1/admin/instances/{instance_id}/restart`: Restart an instance
-- `GET /v1/admin/join-tokens`: Unused, unexpired join tokens
-- `POST /v1/admin/join-tokens`: Create a single-use join token. The secret and command are returned once.
-- `DELETE /v1/admin/join-tokens/{join_token_id}`: Revoke a join token
 - `GET /v1/admin/nodes`: List nodes
-- `DELETE /v1/admin/nodes/{node_id}`: Remove a node. Allowed when drained or down. Revokes its certificate.
 - `GET /v1/admin/nodes/{node_id}`: Get a node with its instances
-- `POST /v1/admin/nodes/{node_id}/cordon`: Stop placing new instances on this node
-- `POST /v1/admin/nodes/{node_id}/drain`: Move every instance off this node (make-before-break)
-- `POST /v1/admin/nodes/{node_id}/restore-elsewhere`: Restore every database of a lost node elsewhere, paid first, one restore at a time per target node (database.md,
-- `POST /v1/admin/nodes/{node_id}/uncordon`: Accept new instances again (also cancels a drain)
 - `GET /v1/admin/operators`: List operators
 - `POST /v1/admin/operators`: Grant operator to an existing account
 - `DELETE /v1/admin/operators/{account_id}`: Remove an operator
@@ -455,6 +453,7 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 ### me
 
+- `DELETE /v1/me`: Delete the account (type its email; leaving.md "Account deletion")
 - `GET /v1/me`: Current account and its workspaces
 - `PATCH /v1/me`: Update profile
 - `POST /v1/me/mfa/totp`: Start TOTP enrollment (not active until enabled)
@@ -481,21 +480,6 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `GET /v1/databases/{database_id}/metrics`: CPU, memory, connections, transactions and state of a database (OB-01)
 - `GET /v1/services/{service_id}/metrics`: CPU, memory, requests, errors, latency and state of a service in one environment (OB-01)
 
-### platform-billing
-
-- `GET /v1/admin/plans`: The platform's plans (operators)
-- `PUT /v1/admin/plans/{plan}`: Replace a plan's price, included usage, overage prices and fee rate (audited)
-- `POST /v1/admin/platform-invoices/{invoice_id}/void`: Void an open invoice (audited)
-- `POST /v1/admin/workspaces/{workspace_id}/plan`: Set a workspace's plan at once, enterprise included (audited)
-- `GET /v1/plans`: The plans a new workspace may start on (the picker of workspace creation); empty when platform billing is off
-- `GET /v1/platform-invoices/{invoice_id}`: One invoice with its lines (admin+ of its workspace)
-- `POST /v1/workspaces/{workspace_id}/credit/checkout`: A checkout that adds prepaid credit for usage above the plan (owner)
-- `GET /v1/workspaces/{workspace_id}/invoices`: The platform's invoices to this workspace, newest first (admin+)
-- `GET /v1/workspaces/{workspace_id}/plan`: The workspace's plan, its tier, price and included usage (WS-05)
-- `POST /v1/workspaces/{workspace_id}/plan`: Change the plan (owner): an upgrade at once, a downgrade at the start of next month
-- `POST /v1/workspaces/{workspace_id}/plan/checkout`: The checkout of what is due now (owner): the open one, or a new one when the last expired; 409 conflict when nothing is due
-- `GET /v1/workspaces/{workspace_id}/usage`: Usage of a month per meter and project, with what it costs on the plan
-
 ### projects
 
 - `DELETE /v1/projects/{project_id}`: Delete (admin+). Requires typing the project name.
@@ -520,6 +504,8 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `DELETE /v1/environments/{environment_id}/services/{service_id}`: Stop running the service in this environment (admin+; the definition stays)
 - `GET /v1/environments/{environment_id}/services/{service_id}`: Get what an environment runs of a service
 - `PATCH /v1/environments/{environment_id}/services/{service_id}`: Change replicas, resources, sleep or public exposure in this environment
+- `POST /v1/environments/{environment_id}/services/{service_id}/pause`: Pause a deployed service; visits do not wake it (compute.md "Plan limits")
+- `POST /v1/environments/{environment_id}/services/{service_id}/resume`: Resume a paused service, or end a pause notice (compute.md "Plan limits")
 - `GET /v1/environments/{environment_id}/services/{service_id}/runs`: Recent runs of a cron service (newest first, at most 100)
 - `POST /v1/environments/{environment_id}/services/{service_id}/runs`: Run a cron service now
 - `GET /v1/projects/{project_id}/services`: Service definitions of the project
@@ -576,9 +562,12 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 
 - `GET /v1/workspaces`: Workspaces the caller belongs to (a token sees only its own workspace)
 - `POST /v1/workspaces`: Create a workspace (caller becomes owner) on a plan
-- `DELETE /v1/workspaces/{workspace_id}`: Delete (owner). Requires typing the workspace name.
+- `DELETE /v1/workspaces/{workspace_id}`: Schedule deletion (owner; type the workspace name). Purged after 30 days (leaving.md)
 - `GET /v1/workspaces/{workspace_id}`: Get a workspace
-- `PATCH /v1/workspaces/{workspace_id}`: Rename (owner). The slug does not change, so links keep working.
+- `PATCH /v1/workspaces/{workspace_id}`: Rename (owner), or change the billing currency until the first platform payment. The slug does not change, so links keep working.
+- `GET /v1/workspaces/{workspace_id}/exports`: The workspace's data exports, newest first (owner)
+- `POST /v1/workspaces/{workspace_id}/exports`: Export the workspace's data (owner; one a day; leaving.md "Data export")
+- `POST /v1/workspaces/{workspace_id}/restore`: Cancel a scheduled deletion (owner), before purge_at
 - `GET /v1/workspaces/{workspace_id}/summary`: Workspace overview — counts, users, revenue, traffic, per project (WS-06)
 
 ## Problem codes
@@ -634,7 +623,10 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 - 409: `start` before the upload exists, or twice (compute)
 - 409: delete a service that still runs somewhere (compute)
 - 409: `canceled` (migration)
-- 409: `POST /v1/workspaces/{id}/plan/checkout` (platform-billing)
+
+### workspace_pending_deletion
+
+- See the operation's own description in the API reference.
 
 ### already_set_up
 
@@ -716,6 +708,10 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 - 409: Workspace DB or its billing schema not there yet (auth.md "One answer for the wait") (billing)
 
 ### query_failed
+
+- See the operation's own description in the API reference.
+
+### query_too_large
 
 - See the operation's own description in the API reference.
 
@@ -804,6 +800,26 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 - 403: a compute `size` the workspace's plan does not allow (Free: anything but `nano`) (compute)
 
+### plan_limit
+
+- See the operation's own description in the API reference.
+
+### credit_exhausted
+
+- See the operation's own description in the API reference.
+
+### free_active_limit
+
+- See the operation's own description in the API reference.
+
+### capacity
+
+- See the operation's own description in the API reference.
+
+### mail_quota_exceeded
+
+- See the operation's own description in the API reference.
+
 ### tier_limit_exceeded
 
 - 422: replicas, resources or `sleep_after_s` beyond the service's tier (compute)
@@ -811,7 +827,6 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### not_supported
 
 - 501: domains without a certificate issuer, logs without object storage, deploy settings or registry credentials without compute (compute)
-- 501: `POST /v1/workspaces/{id}/plan` (platform-billing)
 
 ### auth_not_ready
 
