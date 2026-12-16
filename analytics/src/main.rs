@@ -20,6 +20,7 @@ mod journeys;
 mod query;
 mod read;
 mod remote;
+mod rollup;
 mod schema;
 mod sql;
 mod store;

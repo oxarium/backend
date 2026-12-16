@@ -190,6 +190,7 @@ pub fn open(cfg: &Config) -> Result<Connection, String> {
     conn.execute_batch(crate::erase::SCHEMA).map_err(e("schema"))?;
     conn.execute_batch(crate::counts::SCHEMA).map_err(e("schema"))?;
     conn.execute_batch(crate::compact::SCHEMA).map_err(e("schema"))?;
+    conn.execute_batch(crate::rollup::SCHEMA).map_err(e("schema"))?;
     Ok(conn)
 }
 
@@ -247,6 +248,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
     recover(&conn, &cfg.data_dir)?;
     crate::erase::recover(&conn, &cfg.data_dir)?;
     crate::compact::recover(&conn, &cfg.data_dir)?;
+    crate::rollup::build_once(&conn, &cfg.data_dir)?;
     let readers = conn.try_clone().map_err(|e| format!("reader connection: {e}"))?;
     let geo = match &cfg.geo_db {
         Some(path) => Some(Geo::open(path)?),
@@ -399,6 +401,9 @@ fn apply_retention(s: &State) -> Result<usize, String> {
         return Ok(0);
     }
     tracing::info!(days = days.len(), "deleted days past retention");
+    for (env, day) in &days {
+        crate::rollup::delete(&s.conn, *env, Some(day))?;
+    }
     let owned = s.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mine: Vec<(Uuid, String)> =
         days.iter().filter(|(env, _)| !matches!(owned.get(env), Some((Own::Released, _)))).cloned().collect();
@@ -426,6 +431,9 @@ fn rewrite(s: &mut State, only: Option<Uuid>) -> Result<usize, String> {
     }
     flush(s)?;
     let touched = crate::erase::rewrite(&s.conn, &s.cfg.data_dir, &s.cfg.shard, &envs)?;
+    for (env, day) in &touched {
+        crate::rollup::rebuild(&s.conn, &s.cfg.data_dir, *env, Some(day))?;
+    }
     if !touched.is_empty() {
         let prefixes = touched.iter().map(|(env, day)| format!("env={env}/day={day}/"));
         s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(prefixes);
@@ -436,6 +444,7 @@ fn rewrite(s: &mut State, only: Option<Uuid>) -> Result<usize, String> {
 
 fn drop_environment(s: &State, env: Uuid) -> Result<(), String> {
     crate::erase::drop_environment(&s.conn, &s.cfg.data_dir, env)?;
+    crate::rollup::delete(&s.conn, env, None)?;
     if !released(s, env) {
         s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("env={env}/"));
         s.flushed.notify_one();
@@ -489,6 +498,9 @@ fn remove_released(s: &State) {
         .collect();
     for env in old {
         let dir = events_dir(&s.cfg.data_dir).join(format!("env={env}"));
+        if let Err(err) = crate::rollup::delete(&s.conn, env, None) {
+            tracing::error!(environment = %env, error = %err, "removing a released environment's rollups");
+        }
         if dir.exists() {
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => tracing::info!(environment = %env, "removed the files of a released environment"),
@@ -517,6 +529,10 @@ fn set_own(s: &mut State, env: Uuid, own: Own) -> Result<u64, String> {
         }
     }
     tracing::info!(environment = %env, state = own.as_str(), "environment state");
+    // Opened here after an import: its rollups follow its files.
+    if own == Own::Open {
+        crate::rollup::rebuild(&s.conn, &s.cfg.data_dir, env, None)?;
+    }
     // Every batch before this job is staged; every batch after it is refused.
     if own == Own::Open { Ok(0) } else { flush(s) }
 }
@@ -760,6 +776,8 @@ fn flush_on(conn: &Connection, data: &Path, shard: &str, stats: &Stats, flushed:
             tx.execute("INSERT INTO flushes (id, rows) VALUES (?, ?)", params![id, staged])
                 .map_err(|e| e.to_string())?;
             crate::counts::record(&tx, &id)?;
+            // The same rows, in the same snapshot (rollup.rs).
+            crate::rollup::add(&tx, "staged_events")?;
             tx.execute("DELETE FROM staging", []).map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM flushes WHERE flushed_at < now() - INTERVAL 7 DAY", [])
                 .map_err(|e| e.to_string())?;

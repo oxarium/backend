@@ -993,6 +993,19 @@ pub struct Overview {
     pub compare: Compare,
     #[serde(default)]
     pub filters: Vec<Filter>,
+    /// Read every event, not the rollups (rollup.rs): exact visitors.
+    #[serde(default)]
+    pub exact: bool,
+}
+
+/// An unknown time zone named in DuckDB's error: `422`.
+fn time_zone_failed(f: Failed) -> Failed {
+    match f {
+        Failed::Internal(t) if t.contains("time zone") || t.contains("Unknown TimeZone") => {
+            Failed::Invalid(Invalid("time_zone: unknown".into()))
+        }
+        other => other,
+    }
 }
 
 pub fn overview(conn: &mut Connection, data: &Path, o: Overview, now: OffsetDateTime) -> Result<Value, Failed> {
@@ -1005,6 +1018,12 @@ pub fn overview(conn: &mut Connection, data: &Path, o: Overview, now: OffsetDate
         return Err(Failed::Invalid(Invalid("time_zone: an IANA name such as Europe/Berlin".into())));
     }
     let filters = checked_filters(o.filters.clone())?;
+    // Estimated, from the rollups, unless filtered or asked exact (contract D4).
+    if !o.exact && filters.is_empty() && crate::rollup::usable(conn, o.environment_id)? {
+        let unit = if short { Interval::Hour } else { Interval::Day }.unit();
+        return crate::rollup::overview(conn, o.environment_id, &o.time_zone, span, span.compared(o.compare), unit)
+            .map_err(time_zone_failed);
+    }
     let ask = |conn: &mut Connection, metrics: &[&str], dims: &[&str], extra: Option<Filter>, top: bool| {
         let q = Query {
             environment_id: o.environment_id,
@@ -1061,6 +1080,9 @@ pub fn realtime(
     environment_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<Value, Failed> {
+    if crate::rollup::usable(conn, environment_id)? {
+        return crate::rollup::realtime(conn, environment_id, now);
+    }
     let thirty_span = Span::of(&Range::Last { last: "30m".into() }, now)?;
     let ask = |conn: &mut Connection,
                last: &str,
@@ -1347,7 +1369,8 @@ mod base_tests {
             (json!({"last": "24h"}), json!([{"field": "path", "op": "neq", "value": "/docs"}])),
         ] {
             let o: Overview = serde_json::from_value(json!({
-                "environment_id": env, "range": range, "time_zone": "Asia/Jakarta", "filters": filters
+                "environment_id": env, "range": range, "time_zone": "Asia/Jakarta", "filters": filters,
+                "exact": true
             }))
             .unwrap();
             let got = overview(&mut conn, Path::new(dir.path()), o, now).unwrap();
