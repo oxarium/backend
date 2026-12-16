@@ -278,6 +278,8 @@ pub async fn purge_due(state: &AppState) -> AppResult<usize> {
                 .meta(json!({ "slug": row.slug })),
         )
         .await?;
+        crate::analytics::erasure::record_drops(&mut tx, crate::analytics::erasure::Scope::Workspace(workspace_id))
+            .await?;
         repo::workspaces::delete(&mut *tx, workspace_id).await?;
         effects.commit(state, tx).await?;
         crate::policy::forget_roles();
@@ -327,6 +329,7 @@ pub async fn delete_account(
             "Type your account's email exactly to confirm deletion.",
         ));
     }
+    let site = crate::analytics::erasure::platform_workspace(state).await;
     let mut tx = state.db.begin().await?;
     sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
     let operator: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM operators WHERE account_id = $1)")
@@ -370,6 +373,10 @@ pub async fn delete_account(
         sqlx::query(sql).bind(id).execute(&mut *tx).await?;
     }
     sqlx::query("DELETE FROM console_email_links WHERE email = $1").bind(&account.email).execute(&mut *tx).await?;
+    // Their sign-ins and payments on the operator's site (insights.md "Erasure tombstones").
+    if let Some(workspace_id) = site {
+        crate::analytics::erasure::request(&mut *tx, workspace_id, &crate::analytics::server::account_user(id)).await?;
+    }
     sqlx::query(
         "UPDATE accounts SET email = 'deleted-' || id::text || '@deleted.invalid', name = 'Deleted user', \
              password_hash = '!deleted', mfa_enabled = false, totp_key_id = NULL, totp_secret = NULL, \

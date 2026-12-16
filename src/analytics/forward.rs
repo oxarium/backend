@@ -557,6 +557,19 @@ pub async fn call(
     timeout: Duration,
 ) -> Result<ShardAnswer, String> {
     let method = if body.is_some() { hyper::Method::POST } else { hyper::Method::GET };
+    call_as(shard, method, path, content_type, batch_id, body, timeout).await
+}
+
+/// [`call`] with another method (`DELETE`).
+pub async fn call_as(
+    shard: &Shard,
+    method: hyper::Method,
+    path: &str,
+    content_type: &str,
+    batch_id: Option<&str>,
+    body: Option<Bytes>,
+    timeout: Duration,
+) -> Result<ShardAnswer, String> {
     let mut request = hyper::Request::builder().method(method).uri(path).header(hyper::header::HOST, "oxa-analytics");
     if body.is_some() {
         request = request.header(hyper::header::CONTENT_TYPE, content_type);

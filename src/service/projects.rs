@@ -144,6 +144,7 @@ pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: Co
             .meta(json!({ "slug": project.slug })),
     )
     .await?;
+    crate::analytics::erasure::record_drops(&mut tx, crate::analytics::erasure::Scope::Project(project.id)).await?;
     repo::projects::delete(&mut *tx, project.id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "project"))?;

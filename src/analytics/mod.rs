@@ -22,12 +22,14 @@
 //! ([`maintenance`]).
 
 pub mod count;
+pub mod erasure;
 pub mod event;
 pub mod forward;
 pub mod numbers;
-pub mod server;
-pub mod salt;
 pub mod pin;
+pub mod retention;
+pub mod salt;
+pub mod server;
 pub mod shards;
 pub mod track;
 

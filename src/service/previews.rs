@@ -176,6 +176,7 @@ pub async fn remove(state: &AppState, audit: &AuditCtx, environment_id: Uuid, re
     let mut tx = state.db.begin().await?;
     let mut effects = crate::service::compute::on_owner_deleting(&mut tx, None, None, Some(env.id)).await?;
     effects.merge(crate::service::databases::delete_for_environment(&mut tx, state, audit, env.id).await?);
+    crate::analytics::erasure::record_drops(&mut tx, crate::analytics::erasure::Scope::Environment(env.id)).await?;
     repo::environments::delete(&mut *tx, env.id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "environment"))?;

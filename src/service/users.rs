@@ -267,6 +267,8 @@ pub async fn erase(
     }
     let projects = users::erase(&mut conn, user_id).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
+    // Their analytics too (insights.md "Erasure tombstones").
+    crate::analytics::erasure::request(&state.db, workspace_id, &user_id.to_string()).await?;
     relay::relay_soon(state, workspace_id);
     audit(state, caller, workspace_id, "user.deleted", user_id, json!({ "projects_told": projects })).await
 }
