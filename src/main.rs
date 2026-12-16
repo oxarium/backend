@@ -288,8 +288,10 @@ async fn run(config: Config) -> Result<(), String> {
     background.extend(oxarium_backend::http::hold::spawn_signals(state.hold.clone()));
     background.extend(oxarium_backend::alerts::spawn(&state));
     background.push(oxarium_backend::status::spawn(&state));
-    // Operator notices on Telegram (outbox, leased: any replica sends).
-    background.push(oxarium_backend::platform::notify::spawn_worker(&state));
+    // Operator notices on Telegram (outbox, leased: any replica sends), only when a bot is set.
+    if state.config.operator_telegram.is_some() {
+        background.push(oxarium_backend::platform::notify::spawn_worker(&state));
+    }
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
