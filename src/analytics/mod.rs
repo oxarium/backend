@@ -52,9 +52,11 @@ use crate::state::AppState;
 
 pub use event::{Chunk, Target};
 
-/// Events waiting for the writer, per replica (about 60 bytes each plus
-/// their text: roughly 10 MB when full).
-pub const QUEUE_EVENTS: usize = 50_000;
+/// Events waiting for the writer, per replica (10 s at 2 000 a second), and
+/// their bytes at most ([`Chunk::bytes`]; v2 fields make events larger): the
+/// backend stays under its memory budget (order 27).
+pub const QUEUE_EVENTS: usize = 20_000;
+pub const QUEUE_BYTES: usize = 6 << 20;
 /// Events one transaction counts.
 pub const BATCH_EVENTS: usize = 5_000;
 /// Hourly rows are kept this long.
@@ -116,6 +118,7 @@ pub struct Stats {
 pub struct Analytics {
     queue: Mutex<VecDeque<Chunk>>,
     queued: AtomicUsize,
+    queued_bytes: AtomicUsize,
     capacity: usize,
     kick: Notify,
     idle: Notify,
@@ -149,6 +152,7 @@ impl Analytics {
         Self {
             queue: Mutex::new(VecDeque::new()),
             queued: AtomicUsize::new(0),
+            queued_bytes: AtomicUsize::new(0),
             capacity,
             kick: Notify::new(),
             idle: Notify::new(),
@@ -191,7 +195,8 @@ impl Analytics {
 
     pub fn has_room(&self, events: usize) -> bool {
         let queued = self.queued();
-        let room = (queued == 0 || queued + events <= self.capacity)
+        let room = (queued == 0
+            || (queued + events <= self.capacity && self.queued_bytes.load(Ordering::Relaxed) < QUEUE_BYTES))
             && self.forward.get().is_none_or(|forward| forward.has_room());
         if !room {
             self.stats.refused.fetch_add(1, Ordering::Relaxed);
@@ -205,6 +210,7 @@ impl Analytics {
             return;
         }
         self.queued.fetch_add(chunk.len(), Ordering::Relaxed);
+        self.queued_bytes.fetch_add(chunk.bytes(), Ordering::Relaxed);
         self.lock().push_back(chunk);
         self.kick.notify_one();
     }
@@ -332,6 +338,8 @@ async fn run(state: AppState) {
     let forwarder = analytics
         .forwarder(state.config.analytics_v2.as_ref())
         .map(|forward| (forward.clone(), forward::spawn(forward, state.clone())));
+    let mut last_log = tokio::time::Instant::now();
+    let mut logged = [0_u64; 5];
     loop {
         analytics.busy.store(true, Ordering::Release);
         loop {
@@ -344,10 +352,20 @@ async fn run(state: AppState) {
                 forward.enqueue(&batch);
             }
             let events: usize = batch.iter().map(Chunk::len).sum();
+            let bytes: usize = batch.iter().map(Chunk::bytes).sum();
+            analytics.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
             analytics.queued.fetch_sub(events, Ordering::Relaxed);
+            if last_log.elapsed() >= STATS_EVERY {
+                last_log = tokio::time::Instant::now();
+                log_stats(analytics, &mut logged);
+            }
         }
         analytics.busy.store(false, Ordering::Release);
         analytics.idle.notify_waiters();
+        if last_log.elapsed() >= STATS_EVERY {
+            last_log = tokio::time::Instant::now();
+            log_stats(analytics, &mut logged);
+        }
         if analytics.closed.load(Ordering::Acquire) && analytics.queued() == 0 {
             if let Some((forward, task)) = forwarder {
                 forward::shutdown(&forward, task, FORWARD_DRAIN_TIMEOUT).await;
@@ -356,6 +374,36 @@ async fn run(state: AppState) {
         }
         let _ = tokio::time::timeout(IDLE_WAKE, analytics.kick.notified()).await;
     }
+}
+
+/// How often the writer logs its counters (when they moved).
+const STATS_EVERY: Duration = Duration::from_secs(30);
+
+/// One line with the queue and the forwarder's counters, if any moved since the last.
+fn log_stats(analytics: &Analytics, logged: &mut [u64; 5]) {
+    let forward = analytics.forward.get();
+    let now = [
+        analytics.stats.counted.load(Ordering::Relaxed),
+        analytics.stats.refused.load(Ordering::Relaxed),
+        analytics.stats.lost.load(Ordering::Relaxed),
+        forward.map_or(0, |f| f.stats.forwarded.load(Ordering::Relaxed)),
+        forward.map_or(0, |f| f.stats.dropped.load(Ordering::Relaxed)),
+    ];
+    if now == *logged {
+        return;
+    }
+    *logged = now;
+    tracing::info!(
+        queued = analytics.queued(),
+        queued_bytes = analytics.queued_bytes.load(Ordering::Relaxed),
+        counted = now[0],
+        refused = now[1],
+        lost = now[2],
+        forward_buffered = forward.map_or(0, |f| f.buffered()),
+        forwarded = now[3],
+        forward_dropped = now[4],
+        "analytics ingest counters"
+    );
 }
 
 /// Starts this replica's writer.

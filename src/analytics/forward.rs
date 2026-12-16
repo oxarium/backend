@@ -41,9 +41,9 @@ use super::shards::{Shard, ShardMap};
 use crate::state::AppState;
 
 /// Events the buffer holds at most, per replica.
-pub const BUFFER_EVENTS: usize = 20_000;
+pub const BUFFER_EVENTS: usize = 10_000;
 /// Bytes the buffer holds at most, per replica.
-pub const BUFFER_BYTES: usize = 8 << 20;
+pub const BUFFER_BYTES: usize = 4 << 20;
 /// Events in one batch at most.
 pub const BATCH_EVENTS: usize = 5_000;
 /// A batch is sent once it is this old, full or not.
@@ -887,7 +887,7 @@ mod tests {
         // Unreachable: ingest is never refused; past the limit the oldest go.
         let f = Arc::new(Forward::new(ShardMap::with(vec![shard(s)], &[(env, s)])));
         f.lane(s).reachable.store(false, Ordering::Relaxed);
-        for _ in 0..5 {
+        for _ in 0..=BUFFER_EVENTS / BATCH_EVENTS {
             f.enqueue(&[chunk(env, BATCH_EVENTS)]);
         }
         assert!(f.has_room());

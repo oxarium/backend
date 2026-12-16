@@ -291,6 +291,13 @@ impl Chunk {
         self.events.is_empty() && self.only_v2.is_empty()
     }
 
+    /// Memory the chunk holds, about: its events and their text.
+    pub fn bytes(&self) -> usize {
+        (self.events.capacity() + self.only_v2.capacity()) * std::mem::size_of::<Event>()
+            + self.text.capacity()
+            + self.targets.capacity() * std::mem::size_of::<Arc<Target>>()
+    }
+
     pub fn text(&self, span: Span) -> &str {
         let start = span.start as usize;
         self.text.get(start..start + usize::from(span.len)).unwrap_or("")
