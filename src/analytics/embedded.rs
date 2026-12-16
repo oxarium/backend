@@ -1,6 +1,5 @@
-//! Embedded analytics: the self-host default (lead 14:15Z, plan
-//! reports/claude4-selfhost-analytics-plan.md; insights.md "Self-host
-//! modes"). With no `oxa-analytics` shard, the backend answers `overview`
+//! Embedded analytics: the self-host default (contract insights.md
+//! "Self-host modes"). With no `oxa-analytics` shard, the backend answers `overview`
 //! and `realtime` itself, within a few MiB.
 //!
 //! - **Realtime:** oxa-rollup's in-memory ring, fed here as events are written.
