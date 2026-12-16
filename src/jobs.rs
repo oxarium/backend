@@ -26,8 +26,11 @@ pub async fn run_once(state: &AppState) {
         tracing::warn!(error = %err, "console sign-in flow purge failed");
     }
     crate::db::maintenance(state).await;
-    crate::fleet::autoscale::maintenance(state).await;
-    crate::fleet::prefetch::maintenance(state).await;
+    // Multi-server: only in cloud mode (a self-hosted install is one server).
+    if state.config.cloud() {
+        crate::fleet::autoscale::maintenance(state).await;
+        crate::fleet::prefetch::maintenance(state).await;
+    }
     crate::compute::maintenance(state).await;
     crate::enduser::maintenance(state).await;
     crate::webhooks::maintenance(state).await;
@@ -35,7 +38,10 @@ pub async fn run_once(state: &AppState) {
     crate::analytics::maintenance(state).await;
     // Analytics erasures and purges to the shards (insights.md "Erasure tombstones").
     crate::analytics::erasure::tick(state).await;
-    crate::analytics::meter::tick(state).await;
+    // Counts for the analytics_events meter: platform billing only.
+    if state.config.platform.enabled {
+        crate::analytics::meter::tick(state).await;
+    }
     crate::analytics::retention::tick(state).await;
     crate::analytics::digest::tick(state).await;
     crate::service::analytics_delivery::tick(state).await;

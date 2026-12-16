@@ -411,6 +411,13 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl Config {
+    /// Cloud mode (`OXARIUM_EDITION=cloud`; off by default): the admin console, plans and
+    /// billing of workspaces, multi-server management and shard administration exist only
+    /// then. A self-hosted install has none of them.
+    pub fn cloud(&self) -> bool {
+        self.console.cloud()
+    }
+
     /// End-user sign-in is usable: `AUTH_DOMAIN` is set and databases and
     /// compute are available (auth.md "Hosts").
     pub fn auth_enabled(&self) -> bool {
@@ -615,6 +622,10 @@ impl Config {
         let instance_mail = crate::platform::mail_quota::parse(&get, &mut errors);
         let status = crate::status::parse(&get, &mut errors);
         let console = parse_console(&get, &mut errors);
+        // One switch: everything of the hosted cloud follows OXARIUM_EDITION=cloud (off by default).
+        if platform.enabled && !console.cloud() {
+            errors.push("PLATFORM_BILLING=on needs OXARIUM_EDITION=cloud".into());
+        }
         let analytics_v2 = crate::analytics::forward::parse(&get, &mut errors);
         let analytics_embedded = analytics_v2.is_none() && crate::analytics::embedded::enabled(&get);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {

@@ -181,10 +181,13 @@ impl std::fmt::Display for BillingMonth {
 /// the month's invoices, and prepaid payments (applied when paid; unpaid pending workspaces
 /// deleted after 72 h). Errors are logged; the next minute tries again.
 pub async fn maintenance(state: &AppState) {
-    match meter::sample(&state.db, OffsetDateTime::now_utc()).await {
-        Ok(Some(hours)) => tracing::debug!(hours, "platform usage sampled"),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(error = %err, "platform usage sample failed"),
+    // Usage is sampled for billing only: a self-hosted install has none.
+    if state.config.platform.enabled {
+        match meter::sample(&state.db, OffsetDateTime::now_utc()).await {
+            Ok(Some(hours)) => tracing::debug!(hours, "platform usage sampled"),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "platform usage sample failed"),
+        }
     }
     if state.config.platform.enabled
         && let Err(err) = service::invoice_due(state, OffsetDateTime::now_utc()).await
