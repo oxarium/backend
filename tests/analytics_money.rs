@@ -61,14 +61,29 @@ fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
         let shard = shard.clone();
         async move {
             shard.lock().unwrap().asked.push((kind, serde_json::from_slice(&body).unwrap()));
-            axum::Json(json!({ "rows": [], "totals": { "conversions": 0 } }))
+            axum::Json(json!({
+                "rows": [{ "currency": "IDR", "purchases": 2, "revenue": 150000 }],
+                "totals": { "conversions": 0, "visitors": 12, "pageviews": 30, "lcp_p75": 3000 },
+                "compare": { "totals": { "visitors": 10, "lcp_p75": 2000 } },
+                "pages": [{ "path": "/pricing", "visitors": 7 }],
+            }))
         }
+    };
+    let files = move |axum::extract::Path(env): axum::extract::Path<Uuid>| async move {
+        let path = format!("env={env}/day=2026-12-14/part-local-01a27a0ad8b677278b974d4c1a1b75c0-0.parquet");
+        axum::Json(json!({ "environment_id": env, "files": [{ "day": "2026-12-14", "path": path, "size_bytes": 4 }] }))
+    };
+    let file = |axum::extract::Path(path): axum::extract::Path<String>| async move {
+        assert!(path.ends_with(".parquet"), "{path}");
+        Bytes::from_static(b"PAR1")
     };
     let router = axum::Router::new()
         .route("/internal/v1/ingest", axum::routing::post(ingest))
         .route("/internal/v1/query/{kind}", axum::routing::post(query))
         .route("/internal/v1/erase", axum::routing::post(erase))
-        .route("/internal/v1/environments/{id}", axum::routing::delete(drop_env));
+        .route("/internal/v1/environments/{id}", axum::routing::delete(drop_env))
+        .route("/internal/v1/environments/{id}/files", axum::routing::get(files))
+        .route("/internal/v1/files/{*path}", axum::routing::get(file));
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     })
@@ -218,6 +233,132 @@ async fn erasures_and_purges_reach_the_shards_until_done() {
     oxarium_backend::analytics::erasure::tick(&app.state).await;
     assert_eq!(shard.lock().unwrap().dropped, [staging]);
     assert_eq!(count(&app, "SELECT count(*) FROM analytics_drops").await, 0);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn settings_exports_and_digests() {
+    let dir = std::env::temp_dir().join(format!("oxa-deliver-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("analytics.sock");
+    let s3 = common::s3::FakeS3::start().await;
+    let s3_host = s3.endpoint.trim_start_matches("http://").to_owned();
+    let app = TestApp::spawn_with(|env| {
+        for (k, v) in [
+            ("APPS_DOMAIN", "apps.example.test".to_owned()),
+            ("HTTP_ROUTER_IMAGE", "registry.example/oxarium-http-router:0.4.0".to_owned()),
+            ("ANALYTICS_V2", "on".to_owned()),
+            ("ANALYTICS_V2_SHARD", format!("unix:{}", socket.display())),
+            ("BACKUP_S3_ENDPOINT", s3.endpoint.clone()),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+            ("OUTBOUND_ALLOW_HOSTS", s3_host.clone()),
+            ("MAIL_CAPTURE", "on".to_owned()),
+            ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none".to_owned()),
+            ("MAIL_FROM", "Oxarium <login@example.test>".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let (project, production) = app.create_project(&owner.auth, ws, "Shop").await;
+    let staging = app.create_environment(&owner.auth, project, "staging").await;
+    let r =
+        app.patch(&format!("/v1/projects/{project}/analytics/settings"), &owner.auth, json!({ "enabled": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let shard = Arc::new(Mutex::new(Shard::default()));
+    let server = serve(&socket, shard.clone());
+    let dev = app.add_member(&owner.auth, ws, "dev@example.com", "developer").await;
+    let settings = format!("/v1/projects/{project}/analytics/v2/settings");
+
+    // Settings: viewers read; only admins (humans) change digests and destinations.
+    let r = app.get(&settings, &dev.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["digest"]["schedule"], "off");
+    assert_eq!(r.body["environments"].as_array().unwrap().len(), 2, "{}", r.text);
+    app.put(&settings, &dev.auth, json!({ "digest": { "schedule": "weekly" } }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    let stranger = Uuid::now_v7();
+    let r = app
+        .put(&settings, &owner.auth, json!({ "digest": { "email_member_ids": [owner.account_id, stranger] } }))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    let r = app
+        .put(&settings, &owner.auth, json!({ "digest": { "telegram": { "bot_token": "nope", "chat_id": "-100" } } }))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    let bot = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
+    let secret = "export-secret-key-9876543210";
+    let r = app
+        .put(
+            &settings,
+            &owner.auth,
+            json!({
+                "digest": { "schedule": "weekly", "email_member_ids": [owner.account_id, dev.account_id],
+                            "telegram": { "bot_token": bot, "chat_id": "-100123" } },
+                "export": { "destination": { "endpoint": s3.endpoint, "bucket": common::s3::BUCKET, "prefix": "acme",
+                                             "access_key_id": "test-access-key", "secret_access_key": secret } },
+            }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["digest"]["telegram"], json!({ "chat_id": "-100123", "bot_token": { "set": true } }));
+    assert_eq!(r.body["export"]["destination"]["secret_access_key"], json!({ "set": true }));
+    assert_eq!(r.body["export"]["destination"]["prefix"], "acme/");
+    assert!(!r.text.contains(bot) && !r.text.contains(secret), "secrets never come back");
+    // A blocked endpoint (not https, not allowed) is refused.
+    let r = app
+        .put(
+            &settings,
+            &owner.auth,
+            json!({ "export": { "destination": { "endpoint": "http://10.0.0.1:9000", "bucket": "b-1", "access_key_id": "k" } } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    // Exports: to Oxarium's storage with signed links, one a day; to the workspace's bucket.
+    let exports = format!("/v1/environments/{production}/analytics/v2/exports");
+    let body = json!({ "from": "2026-12-14", "to": "2026-12-14" });
+    app.post(&exports, &dev.auth, body.clone()).await.assert(StatusCode::FORBIDDEN, "");
+    let r = app.post(&exports, &owner.auth, body.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    assert_eq!(r.body["status"], "preparing");
+    let id = r.body["id"].as_str().unwrap().to_owned();
+    let r = app.post(&exports, &owner.auth, body.clone()).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    let staged = format!("/v1/environments/{staging}/analytics/v2/exports");
+    let r = app
+        .post(&staged, &owner.auth, json!({ "from": "2026-12-14", "to": "2026-12-14", "destination": "bucket" }))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    oxarium_backend::service::analytics_delivery::tick(&app.state).await;
+    let r = app.get(&exports, &owner.auth).await;
+    let first = &r.body["data"][0];
+    assert_eq!((first["id"].as_str(), first["status"].as_str()), (Some(id.as_str()), Some("ready")), "{}", r.text);
+    assert!(first["files"][0]["url"].as_str().unwrap().contains("X-Amz-Signature"), "{}", r.text);
+    assert_eq!(first["files"][0]["size_bytes"], 4);
+    // The fake keeps keys as sent (percent-encoded); S3 decodes them.
+    let keys: Vec<String> = s3.keys().iter().map(|k| k.replace("%3D", "=")).collect();
+    assert!(keys.iter().any(|k| k.starts_with(&format!("exports/{ws}/analytics/{id}/env={production}/"))), "{keys:?}");
+    assert!(keys.iter().any(|k| k.starts_with(&format!("acme/env={staging}/day=2026-12-14/"))), "{keys:?}");
+    let r = app.get(&staged, &owner.auth).await;
+    assert_eq!(r.body["data"][0]["status"], "ready", "{}", r.text);
+    assert_eq!(r.body["data"][0]["files"][0]["url"], Value::Null, "the workspace's bucket: no link");
+    let subjects: Vec<String> = app.state.mailer.captured().into_iter().map(|m| m.subject).collect();
+    assert_eq!(subjects.iter().filter(|s| s.as_str() == "Your analytics export is ready").count(), 2, "{subjects:?}");
+
+    // The digest test goes to the caller only, with the shard's numbers.
+    let r = app.post_empty(&format!("{settings}/digest/test"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let digest = app.state.mailer.captured().into_iter().find(|m| m.subject.contains("analytics for")).unwrap();
+    assert_eq!(digest.to, common::OWNER_EMAIL);
+    assert!(digest.text.contains("Visitors: 12 (+20%)") && digest.text.contains("/pricing"), "{}", digest.text);
+    assert!(digest.text.contains("LCP p75 got worse"), "{}", digest.text);
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
