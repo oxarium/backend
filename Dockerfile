@@ -29,7 +29,10 @@ COPY --from=builder /out/oxarium-backend /oxarium-backend
 USER 65532:65532
 ENV BIND_ADDR=0.0.0.0:8080 \
     AGENT_BIND_ADDR=0.0.0.0:8443 \
-    LOG_FORMAT=json
+    LOG_FORMAT=json \
+    MIMALLOC_PURGE_DELAY=0
+# MIMALLOC_PURGE_DELAY=0: freed memory goes back to the system at once; under
+# 2 000 ev/s the first minute peaked at 41.6 MiB PSS instead of 51 (order 27).
 # 8080: public API (HTTP; terminate TLS in front). 8443: agent listener (TLS 1.3, mTLS).
 EXPOSE 8080 8443
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 CMD ["/oxarium-backend", "healthcheck"]
