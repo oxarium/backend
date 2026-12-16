@@ -15,6 +15,8 @@ name = "oxa-analytics"
 path = "src/main.rs"
 
 [dependencies]
+# Sketches, answers and the realtime ring, shared with the backend's embedded mode.
+oxa-rollup = { path = "rollup" }
 # Linked against DuckDB's released static library (scripts/duckdb-lib.sh), never built from source.
 duckdb = { version = "=1.20001.0", default-features = false }
 

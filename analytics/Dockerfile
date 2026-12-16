@@ -18,6 +18,7 @@ COPY scripts scripts
 RUN scripts/duckdb-lib.sh musl > duckdb.env
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
+COPY rollup rollup
 RUN set -a && . ./duckdb.env && set +a \
  && cargo build --release --locked --bin oxa-analytics \
  && mkdir -p /out \

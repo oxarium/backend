@@ -1303,6 +1303,7 @@ dependencies = [
  "hyper-util",
  "maxminddb",
  "mimalloc",
+ "oxa-rollup",
  "rcgen",
  "rustls",
  "rusty-s3",
@@ -1319,6 +1320,15 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "woothee",
+]
+
+[[package]]
+name = "oxa-rollup"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "time",
 ]
 
 [[package]]

@@ -1,0 +1,20 @@
+[package]
+name = "oxa-rollup"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.94"
+publish = false
+description = "Analytics rollups shared by oxa-analytics and the backend's embedded mode: HyperLogLog sketches, overview/realtime answers, the realtime ring"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
