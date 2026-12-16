@@ -465,6 +465,8 @@ pub struct PlanUpdate {
     pub price_per: String,
     pub included: serde_json::Map<String, Value>,
     pub unit_prices: serde_json::Map<String, Value>,
+    /// US cents per unit; left out: unchanged.
+    pub unit_prices_usd: Option<serde_json::Map<String, Value>>,
     pub fee_rate: f64,
 }
 
@@ -510,12 +512,17 @@ pub async fn admin_update_plan(state: &AppState, caller: &Caller, plan: &str, re
     }
     valid_amounts(&req.included, "included")?;
     valid_amounts(&req.unit_prices, "unit_prices")?;
+    if let Some(usd) = &req.unit_prices_usd {
+        valid_amounts(usd, "unit_prices_usd")?;
+    }
     let mut tx = state.db.begin().await?;
     let row: PlanRow = sqlx::query_as(
         "UPDATE platform_plans SET price_idr = COALESCE($2, price_idr), price_per = $3, included = $4, \
-                unit_prices = $5, fee_rate = $6, price_usd = COALESCE($7, price_usd), updated_at = now() \
+                unit_prices = $5, fee_rate = $6, price_usd = COALESCE($7, price_usd), \
+                unit_prices_usd = COALESCE($8, unit_prices_usd), updated_at = now() \
          WHERE plan = $1 \
-         RETURNING plan, tier, price_idr, price_usd, price_per, included, unit_prices, fee_rate::float8 AS fee_rate",
+         RETURNING plan, tier, price_idr, price_usd, price_per, included, unit_prices, unit_prices_usd, \
+                   fee_rate::float8 AS fee_rate",
     )
     .bind(plan)
     .bind(idr)
@@ -524,6 +531,7 @@ pub async fn admin_update_plan(state: &AppState, caller: &Caller, plan: &str, re
     .bind(Value::Object(req.unit_prices.clone()))
     .bind(req.fee_rate)
     .bind(usd)
+    .bind(req.unit_prices_usd.clone().map(Value::Object))
     .fetch_one(&mut *tx)
     .await?;
     let row = row.priced();

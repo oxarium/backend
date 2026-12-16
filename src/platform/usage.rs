@@ -47,7 +47,10 @@ pub struct PlanRow {
     pub currency: Option<String>,
     pub price_per: String,
     pub included: Value,
+    /// Rupiah per unit above the included amount.
     pub unit_prices: Value,
+    /// US cents per unit above the included amount (platform-billing.md "Usage above the plan").
+    pub unit_prices_usd: Value,
     pub fee_rate: f64,
 }
 
@@ -87,6 +90,7 @@ impl PlanRow {
             price_per: "workspace".into(),
             included: Value::Object(Map::new()),
             unit_prices: Value::Object(Map::new()),
+            unit_prices_usd: Value::Object(Map::new()),
             fee_rate: 0.0,
         }
     }
@@ -101,6 +105,15 @@ impl PlanRow {
 
     pub fn unit_price_of(&self, meter: &str) -> Option<f64> {
         if NOT_PER_UNIT.contains(&meter) { None } else { Self::number(&self.unit_prices, meter) }
+    }
+
+    /// The unit price in `currency`'s minor units (Rupiah, US cents).
+    pub fn unit_price_in(&self, meter: &str, currency: &str) -> Option<f64> {
+        match currency {
+            "USD" if !NOT_PER_UNIT.contains(&meter) => Self::number(&self.unit_prices_usd, meter),
+            "USD" => None,
+            _ => self.unit_price_of(meter),
+        }
     }
 }
 
@@ -126,6 +139,8 @@ pub struct MeterView {
     pub billable: f64,
     pub unit_price: Option<f64>,
     pub charge_idr: i64,
+    /// What the billable quantity costs in the workspace's currency (minor units).
+    pub charge: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,7 +161,23 @@ pub struct WorkspaceUsage {
     pub projects: Vec<ProjectView>,
     pub lines: Vec<Line>,
     pub total_idr: i64,
+    /// The workspace's currency (`charge` and `credit` are in it).
+    pub currency: String,
+    /// Prepaid credit (platform billing on): the balance and the month's draws.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit: Option<CreditView>,
 }
+
+/// The balance, the last top-up and what the month drew per meter (minor units).
+#[derive(Debug, Serialize)]
+pub struct CreditView {
+    pub balance: i64,
+    pub last_topup: Option<i64>,
+    pub drawn: BTreeMap<String, i64>,
+}
+
+/// The meters drawn from credit; compute is sold as prepaid sizes.
+pub const DRAWN: &[&str] = &["egress", "database_storage", "analytics_events", "build_minutes"];
 
 /// Half up to whole Rupiah (amounts are never negative).
 pub fn rupiah(amount: f64) -> i64 {
@@ -203,7 +234,11 @@ pub fn plan_lines(days: &[(&PlanRow, f64)], month_days: u8) -> Vec<Line> {
 
 /// Usage above the plan's included amount, per meter that has a unit price, and the fee on
 /// payment volume.
-pub fn usage_lines(plan: &PlanRow, quantities: &BTreeMap<&str, f64>) -> (Vec<MeterView>, Vec<Line>) {
+pub fn usage_lines(
+    plan: &PlanRow,
+    quantities: &BTreeMap<&str, f64>,
+    currency: &str,
+) -> (Vec<MeterView>, Vec<Line>) {
     let mut views = Vec::new();
     let mut lines = Vec::new();
     for &(meter, unit) in METERS {
@@ -241,7 +276,17 @@ pub fn usage_lines(plan: &PlanRow, quantities: &BTreeMap<&str, f64>) -> (Vec<Met
                 amount_idr: charge,
             });
         }
-        views.push(MeterView { meter, unit, quantity, included, billable, unit_price, charge_idr: charge });
+        let in_currency = plan.unit_price_in(meter, currency).map_or(0, |price| rupiah(billable * price));
+        views.push(MeterView {
+            meter,
+            unit,
+            quantity,
+            included,
+            billable,
+            unit_price,
+            charge_idr: charge,
+            charge: if meter == "payment_volume" { charge } else { in_currency },
+        });
     }
     (views, lines)
 }
@@ -281,7 +326,8 @@ pub fn plan_at(periods: &[Period], at: OffsetDateTime) -> &str {
 
 pub async fn plans(db: &PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
     let rows: Vec<PlanRow> = sqlx::query_as(
-        "SELECT plan, tier, price_idr, price_usd, price_per, included, unit_prices, fee_rate::float8 AS fee_rate \
+        "SELECT plan, tier, price_idr, price_usd, price_per, included, unit_prices, unit_prices_usd, \
+                fee_rate::float8 AS fee_rate \
          FROM platform_plans ORDER BY array_position(ARRAY['free','pro','team','enterprise'], plan)",
     )
     .fetch_all(db)
@@ -308,6 +354,11 @@ pub async fn month(
     let first = month.first_day();
     let today = now.to_offset(WIB).date();
     let estimate = today <= month.last_day();
+    let currency: String = sqlx::query_scalar("SELECT COALESCE(currency, 'IDR') FROM workspaces WHERE id = $1")
+        .bind(workspace_id)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or_else(|| "IDR".to_owned());
     let last = if estimate { today } else { month.last_day() };
 
     // Stored meters per project and day; derived ones per project.
@@ -402,18 +453,51 @@ pub async fn month(
                 None => break,
             };
         }
-        let closing = days.last().map_or(&free, |(plan, _)| *plan);
+        // Meters are priced by the plan at the month's end, or for the current month by the plan
+        // now (a day is otherwise priced by the plan at its start).
+        let closing = if estimate {
+            find(plan_at(&periods, now)).unwrap_or(&free)
+        } else {
+            days.last().map_or(&free, |(plan, _)| *plan)
+        };
         let mut lines = plan_lines(&days, month.days());
-        let (meters, usage) = usage_lines(closing, &totals);
+        let (meters, usage) = usage_lines(closing, &totals, &currency);
         lines.extend(usage);
         let total = lines.iter().map(|l| l.amount_idr).sum();
         (meters, lines, total)
     } else {
-        let (meters, _) = usage_lines(&PlanRow::self_host(), &totals);
+        let (meters, _) = usage_lines(&PlanRow::self_host(), &totals, &currency);
         (meters, Vec::new(), 0)
     };
 
-    Ok(WorkspaceUsage { workspace_id, month: month.to_string(), estimate, as_of, meters, projects, lines, total_idr })
+    let credit = if enabled { Some(credit_view(db, workspace_id, &month.to_string()).await?) } else { None };
+    Ok(WorkspaceUsage {
+        workspace_id,
+        month: month.to_string(),
+        estimate,
+        as_of,
+        meters,
+        projects,
+        lines,
+        total_idr,
+        currency,
+        credit,
+    })
+}
+
+async fn credit_view(db: &PgPool, workspace_id: Uuid, month: &str) -> Result<CreditView, sqlx::Error> {
+    let (balance, last_topup): (i64, Option<i64>) =
+        sqlx::query_as("SELECT credit_idr, credit_last_topup FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_one(db)
+            .await?;
+    let drawn: Vec<(String, i64)> =
+        sqlx::query_as("SELECT meter, amount FROM credit_draws WHERE workspace_id = $1 AND month = $2")
+            .bind(workspace_id)
+            .bind(month)
+            .fetch_all(db)
+            .await?;
+    Ok(CreditView { balance, last_topup, drawn: drawn.into_iter().collect() })
 }
 
 #[cfg(test)]
@@ -435,6 +519,7 @@ mod tests {
             price_per: per.into(),
             included: json!({ "compute": 100, "egress": 10 }),
             unit_prices: json!({ "compute": 250, "egress": 1500, "projects": 999 }),
+            unit_prices_usd: json!({ "egress": 5 }),
             fee_rate: 0.007,
         }
     }
@@ -466,7 +551,7 @@ mod tests {
             ("payment_volume", 12_345_678.0),
             ("build_minutes", 50.0),
         ]);
-        let (views, lines) = usage_lines(&pro, &quantities);
+        let (views, lines) = usage_lines(&pro, &quantities, "IDR");
         let compute = views.iter().find(|v| v.meter == "compute").unwrap();
         assert_eq!((compute.billable, compute.charge_idr), (30.4, 7600));
         let egress = views.iter().find(|v| v.meter == "egress").unwrap();
