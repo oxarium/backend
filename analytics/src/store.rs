@@ -15,6 +15,9 @@
 //! meanwhile wait for the next flush. Every other job, and every flush asked
 //! for (seals, shutdown), first waits for a running one.
 //!
+//! Between flushes the same thread starts compactions (compact.rs), one at a
+//! time and never beside a flush.
+//!
 //! Moves (contract insights.md "Shards"): the writer also keeps which
 //! environments it no longer takes ingest for (`sealed`, `released`). It checks
 //! every batch against them in the same order as flushes, so once a seal's
@@ -185,6 +188,7 @@ pub fn open(cfg: &Config) -> Result<Connection, String> {
     .map_err(e("settings"))?;
     conn.execute_batch(schema::STAGING).map_err(e("schema"))?;
     conn.execute_batch(crate::erase::SCHEMA).map_err(e("schema"))?;
+    conn.execute_batch(crate::compact::SCHEMA).map_err(e("schema"))?;
     Ok(conn)
 }
 
@@ -230,8 +234,9 @@ struct State {
     stale: Stale,
     last_flush: Instant,
     last_retention: Option<Instant>,
-    /// A flush running on its own thread.
+    /// A flush or a compaction running on its own thread.
     flushing: Option<std::thread::JoinHandle<()>>,
+    last_compaction_check: Instant,
 }
 
 /// Starts the writer thread; also gives a connection to the same database
@@ -240,6 +245,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
     let conn = open(&cfg)?;
     recover(&conn, &cfg.data_dir)?;
     crate::erase::recover(&conn, &cfg.data_dir)?;
+    crate::compact::recover(&conn, &cfg.data_dir)?;
     let readers = conn.try_clone().map_err(|e| format!("reader connection: {e}"))?;
     let geo = match &cfg.geo_db {
         Some(path) => Some(Geo::open(path)?),
@@ -286,6 +292,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         last_flush: Instant::now(),
         last_retention: None,
         flushing: None,
+        last_compaction_check: Instant::now(),
     };
     let handle = std::thread::Builder::new()
         .name("writer".into())
@@ -300,6 +307,13 @@ fn run(mut s: State, rx: &Receiver<Job>) {
         // Appends and the uploader's read go on beside a running flush.
         if !matches!(job, Ok(Job::Append(..) | Job::Pending(..)) | Err(RecvTimeoutError::Timeout)) {
             wait_flush(&mut s);
+        }
+        // These change or move files: retired ones go first (compact.rs).
+        if matches!(
+            job,
+            Ok(Job::Rewrite(..) | Job::Retention(..) | Job::Drop(..) | Job::Own(_, Own::Sealed | Own::Released, _))
+        ) {
+            finish_compactions(&s, Duration::ZERO);
         }
         match job {
             Ok(Job::Append(events, received_at_us, reply)) => {
@@ -351,8 +365,16 @@ fn run(mut s: State, rx: &Receiver<Job>) {
         } else if due && staged == 0 {
             s.last_flush = Instant::now();
         }
+        if s.last_compaction_check.elapsed() >= COMPACTION_CHECK {
+            s.last_compaction_check = Instant::now();
+            finish_compactions(&s, crate::compact::GRACE);
+            if s.flushing.is_none() {
+                compact_in_background(&mut s);
+            }
+        }
         if s.last_retention.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
             wait_flush(&mut s);
+            finish_compactions(&s, Duration::ZERO);
             s.last_retention = Some(Instant::now());
             if let Err(err) = apply_retention(&s) {
                 tracing::error!(error = %err, "retention pass failed");
@@ -498,9 +520,12 @@ fn set_own(s: &mut State, env: Uuid, own: Own) -> Result<u64, String> {
     if own == Own::Open { Ok(0) } else { flush(s) }
 }
 
+/// Flushes not uploaded yet; a compaction's waits until its old files are gone (compact.rs).
 fn pending(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
-        .prepare("SELECT id FROM flushes WHERE uploaded_at IS NULL ORDER BY id")
+        .prepare(
+            "SELECT id FROM flushes WHERE uploaded_at IS NULL AND id NOT IN (SELECT flush FROM retired) ORDER BY id",
+        )
         .map_err(|e| format!("flushes: {e}"))?;
     let ids = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("flushes: {e}"))?;
     ids.collect::<Result<_, _>>().map_err(|e| format!("flushes: {e}"))
@@ -632,7 +657,54 @@ fn flush(s: &mut State) -> Result<u64, String> {
     flush_on(&s.conn, &s.cfg.data_dir, &s.cfg.shard, &s.stats, &s.flushed)
 }
 
-/// Waits for the background flush, if one runs.
+/// How often the writer looks for a partition to compact.
+const COMPACTION_CHECK: Duration = Duration::from_secs(30);
+
+/// Deletes retired files older than `grace`; the uploader then reconciles their days.
+fn finish_compactions(s: &State, grace: Duration) {
+    match crate::compact::finish(&s.conn, &s.cfg.data_dir, grace) {
+        Ok(prefixes) if prefixes.is_empty() => {}
+        Ok(prefixes) => {
+            s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(prefixes);
+            s.flushed.notify_one();
+        }
+        Err(err) => tracing::error!(error = %err, "removing compacted files failed; retried later"),
+    }
+}
+
+/// Starts a compaction on its own thread if a partition needs one (compact.rs).
+fn compact_in_background(s: &mut State) {
+    let newest: Option<String> = match s.conn.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)) {
+        Ok(n) => n,
+        Err(err) => {
+            tracing::error!(error = %err, "flushes");
+            return;
+        }
+    };
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    let owned = s.owned.clone();
+    let skip = |env: Uuid| owned.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&env);
+    let Some(plan) = crate::compact::pick(&s.cfg.data_dir, &today, newest.as_deref(), &skip) else { return };
+    let conn = match s.conn.try_clone() {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::error!(error = %err, "no connection for a compaction");
+            return;
+        }
+    };
+    let (data, shard) = (s.cfg.data_dir.clone(), s.cfg.shard.clone());
+    let started = std::thread::Builder::new().name("compact".into()).spawn(move || {
+        if let Err(err) = crate::compact::compact(&conn, &data, &shard, &plan) {
+            tracing::error!(error = %err, "compaction failed; retried later");
+        }
+    });
+    match started {
+        Ok(handle) => s.flushing = Some(handle),
+        Err(err) => tracing::error!(error = %err, "no compaction thread"),
+    }
+}
+
+/// Waits for the background flush or compaction, if one runs.
 fn wait_flush(s: &mut State) {
     if let Some(handle) = s.flushing.take()
         && handle.join().is_err()

@@ -748,7 +748,10 @@ pub fn files(data: &Path, environment: Uuid, span: Span, newest_flush: Option<&s
             let path = part.path();
             let Some(file) = path.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(flush) = flush_of(file) else { continue };
-            if newest_flush.is_none_or(|newest| flush > newest) || path.to_string_lossy().contains('\'') {
+            if newest_flush.is_none_or(|newest| flush > newest)
+                || path.to_string_lossy().contains('\'')
+                || crate::compact::hidden(&path, newest_flush)
+            {
                 continue;
             }
             out.push(path);

@@ -54,7 +54,7 @@ pub fn list(data: &Path, env: Uuid, from: Date, to: Date, newest_flush: Option<&
             let file = f.file_name();
             let Some(file) = file.to_str() else { continue };
             let Some(flush) = flush_of(file) else { continue };
-            if newest_flush.is_none_or(|newest| flush > newest) {
+            if newest_flush.is_none_or(|newest| flush > newest) || crate::compact::hidden(&f.path(), newest_flush) {
                 continue;
             }
             let size = f.metadata().map_or(0, |m| m.len());

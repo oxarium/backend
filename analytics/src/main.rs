@@ -3,6 +3,7 @@
 //! Parquet per environment and day; the backend is its only client.
 
 mod attribution;
+mod compact;
 mod config;
 mod erase;
 mod event;
