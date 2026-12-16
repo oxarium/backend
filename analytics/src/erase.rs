@@ -1,0 +1,470 @@
+//! Erasure, per-environment retention and purge (contract/insights.md "Erasure tombstones",
+//! "Retention per environment").
+//!
+//! - **Tombstones** `(environment_id, user_id)` live in the staging database, so a crash keeps
+//!   them. From the moment one is written, every answer drops the user's rows and every row of
+//!   the sessions they were identified in (`query::prefix` and the SQL console's view).
+//! - **Rewrite:** the writer then rewrites each file holding such rows under a new flush id
+//!   and deletes the old one. `rewrite.pending` names both while it works, so a crash keeps
+//!   exactly one of them. The bucket copy uploads the new file; the old object goes once the
+//!   uploader reconciles the day (`Writer::stale`).
+//! - A tombstone stays after its rewrite (`done_at`), for 30 days: rows still arriving for the
+//!   user are stored but never shown.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use duckdb::{Connection, params};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::query::flush_of;
+use crate::store::{events_dir, next_flush_id};
+
+/// Created with the staging tables.
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS tombstones (environment_id VARCHAR NOT NULL, user_id VARCHAR NOT NULL,
+    requested_at TIMESTAMPTZ NOT NULL DEFAULT now(), done_at TIMESTAMPTZ, PRIMARY KEY (environment_id, user_id));
+CREATE TABLE IF NOT EXISTS retention_days (environment_id VARCHAR PRIMARY KEY, days INTEGER NOT NULL,
+    set_at TIMESTAMPTZ NOT NULL DEFAULT now());
+";
+
+const MAX_USER_ID: usize = 256;
+const MAX_ENVIRONMENTS: usize = 1000;
+
+/// `POST /internal/v1/erase`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Erase {
+    /// For the log only: the workspace whose environments these are.
+    pub workspace_id: Option<Uuid>,
+    pub user_id: String,
+    pub environment_ids: Vec<Uuid>,
+}
+
+impl Erase {
+    pub fn check(&self) -> Result<(), String> {
+        if self.user_id.is_empty() || self.user_id.len() > MAX_USER_ID {
+            return Err(format!("user_id: 1 to {MAX_USER_ID} characters"));
+        }
+        if self.environment_ids.is_empty() || self.environment_ids.len() > MAX_ENVIRONMENTS {
+            return Err(format!("environment_ids: 1 to {MAX_ENVIRONMENTS}"));
+        }
+        Ok(())
+    }
+}
+
+fn e(what: &'static str) -> impl Fn(duckdb::Error) -> String {
+    move |err| format!("{what}: {err}")
+}
+
+/// Writes the tombstones and drops the user's staged rows; `true` once every environment's
+/// files were rewritten without them.
+pub fn request(conn: &Connection, r: &Erase) -> Result<bool, String> {
+    r.check()?;
+    let tx = conn.unchecked_transaction().map_err(e("tombstones"))?;
+    let mut done = true;
+    for env in &r.environment_ids {
+        let env = env.to_string();
+        tx.execute(
+            "INSERT INTO tombstones (environment_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            params![env, r.user_id],
+        )
+        .map_err(e("tombstones"))?;
+        let at: Option<String> = tx
+            .query_row(
+                "SELECT done_at::VARCHAR FROM tombstones WHERE environment_id = ? AND user_id = ?",
+                params![env, r.user_id],
+                |row| row.get(0),
+            )
+            .map_err(e("tombstones"))?;
+        done &= at.is_some();
+        tx.execute(
+            "DELETE FROM staging WHERE environment_id = ?1 AND (user_id = ?2 OR session_id IN \
+             (SELECT session_id FROM staging WHERE environment_id = ?1 AND user_id = ?2 AND session_id IS NOT NULL))",
+            params![env, r.user_id],
+        )
+        .map_err(e("staging"))?;
+    }
+    tx.commit().map_err(e("tombstones"))?;
+    tracing::info!(
+        workspace = ?r.workspace_id,
+        environments = r.environment_ids.len(),
+        done,
+        "erasure requested"
+    );
+    Ok(done)
+}
+
+/// The users erased in an environment (for the SQL console's view).
+pub fn erased(conn: &Connection, env: Uuid) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT user_id FROM tombstones WHERE environment_id = ? ORDER BY user_id")
+        .map_err(e("tombstones"))?;
+    let rows = stmt.query_map([env.to_string()], |r| r.get(0)).map_err(e("tombstones"))?;
+    rows.collect::<Result<_, _>>().map_err(e("tombstones"))
+}
+
+/// Environments with a tombstone not yet rewritten.
+pub fn pending(conn: &Connection) -> Result<Vec<Uuid>, String> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT environment_id FROM tombstones WHERE done_at IS NULL")
+        .map_err(e("tombstones"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(e("tombstones"))?;
+    let ids: Vec<String> = rows.collect::<Result<_, _>>().map_err(e("tombstones"))?;
+    Ok(ids.iter().filter_map(|i| i.parse().ok()).collect())
+}
+
+fn quote(path: &Path) -> Result<String, String> {
+    let s = path.to_str().ok_or("the data directory is not UTF-8")?;
+    if s.contains('\'') {
+        return Err("the data directory must not contain a quote".into());
+    }
+    Ok(format!("'{s}'"))
+}
+
+/// The environment's event files, by day.
+fn files_by_day(data: &Path, env: Uuid) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let dir = events_dir(data).join(format!("env={env}"));
+    for day in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = day.file_name();
+        let Some(d) = name.to_str().and_then(|n| n.strip_prefix("day=")) else { continue };
+        for f in std::fs::read_dir(day.path()).into_iter().flatten().flatten() {
+            let file = f.file_name();
+            if file.to_str().is_some_and(|n| flush_of(n).is_some()) {
+                out.push((d.to_owned(), f.path()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+const MARKER: &str = "rewrite.pending";
+
+/// A rewrite cut off by a crash: keeps the new file if its flush was recorded, else the old.
+pub fn recover(conn: &Connection, data: &Path) -> Result<(), String> {
+    let marker = data.join(MARKER);
+    let Ok(text) = std::fs::read_to_string(&marker) else { return Ok(()) };
+    let mut lines = text.lines();
+    if let (Some(id), Some(old), Some(new)) = (lines.next(), lines.next(), lines.next()) {
+        let recorded: i64 =
+            conn.query_row("SELECT count(*) FROM flushes WHERE id = ?", [id], |r| r.get(0)).map_err(e("flushes"))?;
+        let gone = if recorded > 0 { old } else { new };
+        if Path::new(gone).exists() {
+            std::fs::remove_file(gone).map_err(|err| format!("{gone}: {err}"))?;
+        }
+        tracing::warn!(
+            flush = id,
+            kept = if recorded > 0 { new } else { old },
+            "finished a rewrite cut off by a crash"
+        );
+    }
+    std::fs::remove_file(&marker).map_err(|err| format!("{}: {err}", marker.display()))
+}
+
+/// Rewrites the files of `envs` without erased rows; marks their tombstones done. Returns the
+/// (environment, day) pairs whose files changed. Runs on the writer thread, after a flush.
+pub fn rewrite(conn: &Connection, data: &Path, shard: &str, envs: &[Uuid]) -> Result<Vec<(Uuid, String)>, String> {
+    let mut touched = Vec::new();
+    for env in envs {
+        let id = env.to_string();
+        // Tombstones written from here on wait for the next pass.
+        let started: String = conn.query_row("SELECT now()::VARCHAR", [], |r| r.get(0)).map_err(e("tombstones"))?;
+        conn.execute_batch(
+            "CREATE OR REPLACE TEMP TABLE erase_users (user_id VARCHAR);
+             CREATE OR REPLACE TEMP TABLE erase_sessions (session_id UBIGINT);",
+        )
+        .map_err(e("rewrite"))?;
+        conn.execute("INSERT INTO erase_users SELECT user_id FROM tombstones WHERE environment_id = ?", [&id])
+            .map_err(e("rewrite"))?;
+        let users: i64 = conn.query_row("SELECT count(*) FROM erase_users", [], |r| r.get(0)).map_err(e("rewrite"))?;
+        if users == 0 {
+            continue;
+        }
+        let files = files_by_day(data, *env);
+        if !files.is_empty() {
+            let list: Vec<String> = files.iter().map(|(_, p)| quote(p)).collect::<Result<_, _>>()?;
+            conn.execute_batch(&format!(
+                "INSERT INTO erase_sessions SELECT DISTINCT session_id FROM read_parquet([{}], union_by_name = true, \
+                 hive_partitioning = false) WHERE session_id IS NOT NULL AND user_id IN (SELECT user_id FROM erase_users)",
+                list.join(", ")
+            ))
+            .map_err(e("rewrite"))?;
+        }
+        for (day, path) in &files {
+            if rewrite_file(conn, data, shard, path)? {
+                touched.push((*env, day.clone()));
+            }
+        }
+        conn.execute(
+            "UPDATE tombstones SET done_at = now() WHERE environment_id = ? AND done_at IS NULL AND requested_at <= ?::TIMESTAMPTZ",
+            params![id, started],
+        )
+        .map_err(e("tombstones"))?;
+    }
+    conn.execute("DELETE FROM tombstones WHERE done_at < now() - INTERVAL 30 DAY", []).map_err(e("tombstones"))?;
+    touched.dedup();
+    if !touched.is_empty() {
+        tracing::info!(days = touched.len(), "rewrote event files without erased rows");
+    }
+    Ok(touched)
+}
+
+const ERASED: &str =
+    "user_id IN (SELECT user_id FROM erase_users) OR session_id IN (SELECT session_id FROM erase_sessions)";
+
+/// One file: `true` if it held erased rows (and was replaced, or removed when nothing stayed).
+fn rewrite_file(conn: &Connection, data: &Path, shard: &str, old: &Path) -> Result<bool, String> {
+    let src = quote(old)?;
+    let (erased, all): (i64, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT count(*) FILTER (WHERE {ERASED}), count(*) FROM read_parquet({src}, hive_partitioning = false)"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(e("rewrite"))?;
+    if erased == 0 {
+        return Ok(false);
+    }
+    let id = next_flush_id(conn)?;
+    let dir = old.parent().ok_or("a file without a directory")?;
+    let new = dir.join(format!("part-{shard}-{id}-0.parquet"));
+    let marker = data.join(MARKER);
+    std::fs::write(&marker, format!("{id}\n{}\n{}\n", old.display(), new.display()))
+        .map_err(|err| format!("{}: {err}", marker.display()))?;
+    let kept = all - erased;
+    if kept > 0 {
+        conn.execute_batch(&format!(
+            "COPY (SELECT * FROM read_parquet({src}, hive_partitioning = false) WHERE NOT coalesce({ERASED}, false)) \
+             TO {} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 100000)",
+            quote(&new)?
+        ))
+        .map_err(e("rewrite"))?;
+    }
+    conn.execute("INSERT INTO flushes (id, rows) VALUES (?, ?)", params![id, kept]).map_err(e("flushes"))?;
+    std::fs::remove_file(old).map_err(|err| format!("{}: {err}", old.display()))?;
+    std::fs::remove_file(&marker).map_err(|err| format!("{}: {err}", marker.display()))?;
+    Ok(true)
+}
+
+/// `POST /internal/v1/retention`: stores each environment's days (0: back to the default).
+pub fn set_retention(conn: &Connection, envs: &[(Uuid, u32)]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(e("retention_days"))?;
+    for (env, days) in envs {
+        if *days == 0 {
+            tx.execute("DELETE FROM retention_days WHERE environment_id = ?", [env.to_string()])
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO retention_days (environment_id, days) VALUES (?, ?)",
+                params![env.to_string(), days],
+            )
+        }
+        .map_err(e("retention_days"))?;
+    }
+    tx.commit().map_err(e("retention_days"))
+}
+
+/// Each environment's own retention.
+pub fn retention_days(conn: &Connection) -> Result<HashMap<Uuid, u32>, String> {
+    let mut stmt = conn.prepare("SELECT environment_id, days FROM retention_days").map_err(e("retention_days"))?;
+    let rows =
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))).map_err(e("retention_days"))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, days) = row.map_err(e("retention_days"))?;
+        if let Ok(id) = id.parse() {
+            out.insert(id, days);
+        }
+    }
+    Ok(out)
+}
+
+/// `DELETE /internal/v1/environments/{id}`: the environment's staged rows, settings and files.
+pub fn drop_environment(conn: &Connection, data: &Path, env: Uuid) -> Result<(), String> {
+    let id = env.to_string();
+    let tx = conn.unchecked_transaction().map_err(e("drop"))?;
+    for table in ["staging", "tombstones", "retention_days"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE environment_id = ?"), [&id]).map_err(e("drop"))?;
+    }
+    tx.commit().map_err(e("drop"))?;
+    let dir = events_dir(data).join(format!("env={env}"));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    }
+    tracing::info!(environment = %env, "dropped an environment's analytics");
+    Ok(())
+}
+
+/// Bucket keys under `prefix` with no local file: what a rewrite or a drop left behind.
+pub fn stale_keys(data: &Path, keys: Vec<String>) -> Vec<String> {
+    let root = events_dir(data);
+    keys.into_iter().filter(|k| crate::remote::parse_key(k).is_some() && !root.join(k).exists()).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::store::{Job, Writer};
+    use serde_json::{Value, json};
+
+    async fn ask<T>(w: &Writer, job: impl Fn(tokio::sync::oneshot::Sender<T>) -> Job) -> T {
+        w.ask(job).await.unwrap()
+    }
+
+    async fn append(w: &Writer, events: Vec<(crate::event::Incoming, i64)>) -> usize {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(w.send(Job::Append(events, 0, tx)).is_ok());
+        rx.await.unwrap().unwrap()
+    }
+
+    #[test]
+    fn stale_keys_are_event_files_without_a_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Uuid::now_v7();
+        let kept = format!("env={env}/day=2026-12-14/part-a-01a27a0ad8b677278b974d4c1a1b75c0-0.parquet");
+        let gone = format!("env={env}/day=2026-12-14/part-a-01a27a0ad8b677278b974d4c1a1b75c1-0.parquet");
+        let local = events_dir(dir.path()).join(&kept);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"x").unwrap();
+        let keys = vec![kept, gone.clone(), format!("env={env}/day=2026-12-14/notes.txt"), "../x".to_owned()];
+        assert_eq!(stale_keys(dir.path(), keys), [gone]);
+    }
+
+    #[tokio::test]
+    async fn erased_rows_never_come_back() {
+        crate::extensions::register().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let map = std::collections::HashMap::from([
+            ("OXA_ANALYTICS_DATA_DIR".to_owned(), dir.path().to_str().unwrap().to_owned()),
+            ("OXA_ANALYTICS_FLUSH_SECS".to_owned(), "3600".to_owned()),
+        ]);
+        let cfg = crate::config::Config::from(|k| map.get(k).cloned()).unwrap();
+        let data = cfg.data_dir.clone();
+        let (w, handle, reader) = crate::store::start(cfg.clone()).unwrap();
+        let (env, other_env) = (Uuid::now_v7(), Uuid::now_v7());
+        let ev = |env: Uuid, at: &str, name: &str, visitor: &str, user: Option<&str>| {
+            let e: crate::event::Incoming = serde_json::from_value(json!({
+                "environment_id": env, "at": at, "name": name, "visitor": visitor, "user_id": user, "path": "/"
+            }))
+            .unwrap();
+            let at = crate::event::check(&e).unwrap();
+            (e, at)
+        };
+        // Visitor a: an anonymous page view, then identified as u1 in the same session; the
+        // next day, an anonymous visit (another session) that stays. u2 and the other
+        // environment's u1 stay too.
+        let flushed = vec![
+            ev(env, "2026-12-14T10:00:00Z", "pageview", "a", None),
+            ev(env, "2026-12-14T10:01:00Z", "signup", "a", Some("u1")),
+            ev(env, "2026-12-14T11:00:00Z", "pageview", "b", Some("u2")),
+            ev(env, "2026-12-15T09:00:00Z", "pageview", "a", None),
+            ev(other_env, "2026-12-14T10:00:00Z", "pageview", "a", Some("u1")),
+        ];
+        assert_eq!(append(&w, flushed).await, 5);
+        assert_eq!(ask(&w, Job::Flush).await, Ok(5));
+        // Staged, not flushed: u1 again, and an anonymous row of a later u1 session.
+        let staged = vec![
+            ev(env, "2026-12-15T10:00:00Z", "pageview", "c", None),
+            ev(env, "2026-12-15T10:02:00Z", "purchase", "c", Some("u1")),
+        ];
+        assert_eq!(append(&w, staged).await, 2);
+
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let mut conn = reader;
+        let count = |conn: &mut Connection, env: Uuid| -> Value {
+            let q = json!({ "environment_id": env, "range": { "from": "2026-12-14", "to": "2026-12-15" },
+                            "metrics": ["pageviews", "events", "visitors"] });
+            let plan = crate::query::Plan::new(serde_json::from_value(q).unwrap(), now).unwrap();
+            crate::query::run(conn, &data, &plan).unwrap()["totals"].clone()
+        };
+        let console = |conn: &Connection, sql: &str| -> Value {
+            let newest: Option<String> = conn.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).unwrap();
+            let erased = erased(conn, env).unwrap();
+            let q = crate::sql::Console { environment_id: env, sql: sql.into() };
+            crate::sql::run(&data, newest.as_deref(), &erased, &q, std::time::Duration::from_secs(10)).unwrap()["rows"]
+                .clone()
+        };
+        assert_eq!(count(&mut conn, env), json!({ "pageviews": 4, "events": 2, "visitors": 3 }));
+
+        let request = Erase { workspace_id: None, user_id: "u1".into(), environment_ids: vec![env] };
+        assert_eq!(ask(&w, |tx| Job::Erase(request.clone(), tx)).await, Ok(false));
+        // At once: u1's rows and their identified session are gone from every answer.
+        assert_eq!(count(&mut conn, env), json!({ "pageviews": 2, "events": 0, "visitors": 2 }));
+        assert_eq!(console(&conn, "SELECT count(*) FROM events"), json!([[2]]));
+        assert_eq!(console(&conn, "SELECT count(*) FROM events WHERE user_id = 'u1'"), json!([[0]]));
+        assert_eq!(count(&mut conn, other_env)["pageviews"], json!(1), "another environment keeps its u1");
+        let staged_left: i64 = conn.query_row("SELECT count(*) FROM staging", [], |r| r.get(0)).unwrap();
+        assert_eq!(staged_left, 0, "staged rows of u1 and their session are deleted");
+
+        // The rewrite takes them out of the files under new flush ids, and queues the day.
+        let before = files_by_day(&data, env);
+        assert_eq!(ask(&w, |tx| Job::Rewrite(None, tx)).await, Ok(1));
+        let after = files_by_day(&data, env);
+        assert_eq!(after.len(), before.len());
+        assert_ne!(after, before, "the 14th's file was replaced");
+        let raw = |files: &[(String, PathBuf)]| -> i64 {
+            let list: Vec<String> = files.iter().map(|(_, p)| quote(p).unwrap()).collect();
+            Connection::open_in_memory()
+                .unwrap()
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM read_parquet([{}]) WHERE user_id = 'u1' OR session_id IN \
+                              (SELECT session_id FROM read_parquet([{0}]) WHERE user_id = 'u1')",
+                        list.join(", ")
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(raw(&after), 0);
+        assert_eq!(w.stale.lock().unwrap().clone(), [format!("env={env}/day=2026-12-14/")]);
+        assert_eq!(
+            count(&mut conn, env),
+            json!({ "pageviews": 2, "events": 0, "visitors": 2 }),
+            "the new file is read"
+        );
+        assert_eq!(ask(&w, |tx| Job::Erase(request.clone(), tx)).await, Ok(true), "a re-send learns it is done");
+        // Rows still arriving for u1 are stored and never shown.
+        let late = vec![ev(env, "2026-12-15T11:00:00Z", "pageview", "d", Some("u1"))];
+        assert_eq!(append(&w, late).await, 1);
+        assert_eq!(count(&mut conn, env)["pageviews"], json!(2));
+
+        // Retention for this environment only, then a purge.
+        let old_day = (time::OffsetDateTime::now_utc().date() - time::Duration::days(500)).to_string();
+        for e in [env, other_env] {
+            std::fs::create_dir_all(data.join(format!("events/env={e}/day={old_day}"))).unwrap();
+        }
+        assert_eq!(ask(&w, |tx| Job::Retention(vec![(env, 400)], tx)).await, Ok(1));
+        assert!(!data.join(format!("events/env={env}/day={old_day}")).exists());
+        assert!(data.join(format!("events/env={other_env}/day={old_day}")).exists(), "the default (760) for others");
+        assert_eq!(w.expired.lock().unwrap().clone(), [(env, old_day.clone())]);
+        assert_eq!(ask(&w, |tx| Job::Drop(env, tx)).await, Ok(()));
+        assert!(!data.join(format!("events/env={env}")).exists());
+        assert_eq!(w.stale.lock().unwrap().last().cloned(), Some(format!("env={env}/")));
+        assert_eq!(count(&mut conn, env)["pageviews"], json!(0));
+        drop(w);
+        handle.join().unwrap();
+
+        // A rewrite cut off by a crash keeps exactly one copy.
+        let day = data.join(format!("events/env={other_env}/day=2026-12-14"));
+        let old = std::fs::read_dir(&day).unwrap().flatten().next().unwrap().path();
+        let new = day.join("part-local-01ffffffffffffffffffffffffffffff-0.parquet");
+        std::fs::copy(&old, &new).unwrap();
+        std::fs::write(
+            data.join(MARKER),
+            format!("01ffffffffffffffffffffffffffffff\n{}\n{}\n", old.display(), new.display()),
+        )
+        .unwrap();
+        let (w, handle, _) = crate::store::start(cfg).unwrap();
+        assert!(old.exists() && !new.exists(), "the unrecorded new file goes");
+        assert!(!data.join(MARKER).exists());
+        drop(w);
+        handle.join().unwrap();
+    }
+}

@@ -122,6 +122,11 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/query/paths", post(query_paths))
         .route("/internal/v1/query/sql", post(query_sql))
         .route("/internal/v1/query/attribution", post(query_attribution))
+        .route("/internal/v1/erase", post(erase))
+        .route("/internal/v1/retention", post(set_retention))
+        .route("/internal/v1/environments/{environment_id}", axum::routing::delete(drop_environment))
+        .route("/internal/v1/environments/{environment_id}/files", get(export_files))
+        .route("/internal/v1/files/{*path}", get(export_file))
         .route("/internal/v1/upload", post(upload))
         .route("/internal/v1/uploads/start", post(start_uploads))
         .route("/internal/v1/environments", get(environments))
@@ -404,6 +409,102 @@ async fn query_general(State(app): State<App>, body: Bytes) -> Response {
     answer(app.readers.run(env, move |conn, data| query::run(conn, data, &plan)).await)
 }
 
+/// Erasure (insights.md "Erasure tombstones"): `200 { done }`, `done` once the user's rows
+/// are out of every file. The control plane sends it again until then.
+async fn erase(State(app): State<App>, body: Bytes) -> Response {
+    let r: crate::erase::Erase = match parse(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if let Err(why) = r.check() {
+        return problem(StatusCode::BAD_REQUEST, "bad_request", &why);
+    }
+    match app.writer.ask(|tx| Job::Erase(r.clone(), tx)).await {
+        Ok(Ok(done)) => axum::Json(json!({ "done": done })).into_response(),
+        Ok(Err(e)) | Err(e) => failed("the erasure", &e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionBody {
+    environments: Vec<RetentionOf>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionOf {
+    id: uuid::Uuid,
+    days: u32,
+}
+
+/// Per-environment retention (insights.md "Retention per environment"), applied at once.
+async fn set_retention(State(app): State<App>, body: Bytes) -> Response {
+    let r: RetentionBody = match parse(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if r.environments.len() > 10_000 || r.environments.iter().any(|e| e.days > 3650) {
+        return problem(StatusCode::BAD_REQUEST, "bad_request", "at most 10000 environments, days 0 to 3650");
+    }
+    let envs: Vec<(uuid::Uuid, u32)> = r.environments.iter().map(|e| (e.id, e.days)).collect();
+    match app.writer.ask(|tx| Job::Retention(envs.clone(), tx)).await {
+        Ok(Ok(days)) => axum::Json(json!({ "environments": envs.len(), "deleted_days": days })).into_response(),
+        Ok(Err(e)) | Err(e) => failed("retention", &e),
+    }
+}
+
+/// Purge (insights.md "Erasure tombstones"): the environment's rows here and in the bucket.
+async fn drop_environment(State(app): State<App>, Path(env): Path<uuid::Uuid>) -> Response {
+    match app.writer.ask(|tx| Job::Drop(env, tx)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) | Err(e) => failed("the purge", &e),
+    }
+}
+
+/// Exports: the environment's files on some days, after the erasure rewrite.
+async fn export_files(
+    State(app): State<App>,
+    Path(env): Path<uuid::Uuid>,
+    axum::extract::RawQuery(q): axum::extract::RawQuery,
+) -> Response {
+    let (from, to) = match crate::export::days(q.as_deref()) {
+        Ok(d) => d,
+        Err(why) => return problem(StatusCode::BAD_REQUEST, "bad_request", &why),
+    };
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
+    if let Err(e) = app.writer.ask(|tx| Job::Rewrite(Some(env), tx)).await.and_then(|r| r) {
+        return failed("the rewrite", &e);
+    }
+    answer(
+        app.readers
+            .run(env, move |conn, data| {
+                let newest: Option<String> = conn
+                    .query_row("SELECT max(id) FROM flushes", [], |r| r.get(0))
+                    .map_err(|e| Failed::Internal(e.to_string()))?;
+                Ok(crate::export::list(data, env, from, to, newest.as_deref()))
+            })
+            .await,
+    )
+}
+
+/// One listed file, streamed.
+async fn export_file(State(app): State<App>, Path(path): Path<String>) -> Response {
+    let Some(local) = crate::export::local(app.readers.data(), &path) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", "no such event file here");
+    };
+    match tokio::fs::File::open(&local).await {
+        Ok(file) => (
+            [(header::CONTENT_TYPE, "application/vnd.apache.parquet")],
+            axum::body::Body::new(crate::export::FileBody::new(file)),
+        )
+            .into_response(),
+        Err(_) => problem(StatusCode::NOT_FOUND, "not_found", "no such event file here"),
+    }
+}
+
 /// Attribution (contract/insights.md "Attribution").
 async fn query_attribution(State(app): State<App>, body: Bytes) -> Response {
     let q: crate::attribution::Attribution = match parse(&body) {
@@ -480,7 +581,8 @@ async fn query_sql(State(app): State<App>, body: Bytes) -> Response {
                 let newest: Option<String> = conn
                     .query_row("SELECT max(id) FROM flushes", [], |r| r.get(0))
                     .map_err(|e| Failed::Internal(e.to_string()))?;
-                crate::sql::run(data, newest.as_deref(), &q, crate::read::TIME_LIMIT)
+                let erased = crate::erase::erased(conn, env).map_err(Failed::Internal)?;
+                crate::sql::run(data, newest.as_deref(), &erased, &q, crate::read::TIME_LIMIT)
             })
             .await,
     )

@@ -625,8 +625,9 @@ pub fn prefix(
     files: &[PathBuf],
     windows: bool,
 ) {
-    // base: committed files and staged rows of the environment.
-    sql.s("WITH base AS (");
+    // raw: committed files and staged rows of the environment; base: without erased users
+    // and the sessions they were identified in (erase.rs).
+    sql.s("WITH raw AS (");
     if !files.is_empty() {
         sql.s("SELECT * FROM read_parquet([");
         for (i, f) in files.iter().enumerate() {
@@ -638,11 +639,13 @@ pub fn prefix(
         }
         sql.s("], union_by_name = true, hive_partitioning = false) UNION ALL BY NAME ");
     }
-    sql.s("SELECT * FROM staged_events WHERE environment_id = ")
-        .text_param(&environment_id.to_string())
-        .s("::UUID), ev AS (SELECT *, timezone(")
-        .text_param(time_zone)
-        .s("::VARCHAR, \"at\") AS local");
+    let env = environment_id.to_string();
+    sql.s("SELECT * FROM staged_events WHERE environment_id = ").text_param(&env).s("::UUID)");
+    sql.s(", erased AS (SELECT user_id FROM tombstones WHERE environment_id = ").text_param(&env).s(")");
+    sql.s(", base AS (SELECT * FROM raw WHERE NOT EXISTS (SELECT 1 FROM erased WHERE erased.user_id = raw.user_id) ");
+    sql.s("AND (session_id IS NULL OR session_id NOT IN (SELECT r.session_id FROM raw r JOIN erased USING (user_id) ");
+    sql.s("WHERE r.session_id IS NOT NULL)))");
+    sql.s(", ev AS (SELECT *, timezone(").text_param(time_zone).s("::VARCHAR, \"at\") AS local");
     if windows {
         let w =
             " OVER (PARTITION BY session_id ORDER BY \"at\" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";

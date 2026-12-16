@@ -40,6 +40,14 @@ pub enum Job {
     /// Flushes of files downloaded from the bucket (another shard's): readers
     /// see a file once its flush is recorded.
     Imported(Vec<String>, oneshot::Sender<Result<(), String>>),
+    /// Tombstones a user (erase.rs); `true` once their rows are out of every file.
+    Erase(crate::erase::Erase, oneshot::Sender<Result<bool, String>>),
+    /// Rewrites files holding erased rows now (one environment, or all pending).
+    Rewrite(Option<Uuid>, oneshot::Sender<Result<usize, String>>),
+    /// Per-environment retention in days (0: the default); applied at once.
+    Retention(Vec<(Uuid, u32)>, oneshot::Sender<Result<usize, String>>),
+    /// Deletes an environment's rows, here and (if it is ours) in the bucket.
+    Drop(Uuid, oneshot::Sender<Result<(), String>>),
 }
 
 /// Whether this shard takes ingest for an environment.
@@ -97,10 +105,15 @@ pub struct Writer {
     pub flushed: Arc<Notify>,
     /// Days removed by retention, for the uploader to remove from the bucket.
     pub expired: Expired,
+    /// Bucket prefixes whose objects without a local file go (erase.rs: rewrites, drops).
+    pub stale: Stale,
 }
 
 /// (environment, `YYYY-MM-DD`) days past retention, not yet removed from the bucket.
 pub type Expired = Arc<std::sync::Mutex<Vec<(Uuid, String)>>>;
+
+/// Bucket prefixes to reconcile with the local files.
+pub type Stale = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// The writer's queue is full: the caller answers `503`.
 #[derive(Debug)]
@@ -164,6 +177,7 @@ pub fn open(cfg: &Config) -> Result<Connection, String> {
     ))
     .map_err(e("settings"))?;
     conn.execute_batch(schema::STAGING).map_err(e("schema"))?;
+    conn.execute_batch(crate::erase::SCHEMA).map_err(e("schema"))?;
     Ok(conn)
 }
 
@@ -206,6 +220,7 @@ struct State {
     owned: Owned,
     flushed: Arc<Notify>,
     expired: Expired,
+    stale: Stale,
     last_flush: Instant,
     last_retention: Option<Instant>,
 }
@@ -215,6 +230,7 @@ struct State {
 pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connection), String> {
     let conn = open(&cfg)?;
     recover(&conn, &cfg.data_dir)?;
+    crate::erase::recover(&conn, &cfg.data_dir)?;
     let readers = conn.try_clone().map_err(|e| format!("reader connection: {e}"))?;
     let geo = match &cfg.geo_db {
         Some(path) => Some(Geo::open(path)?),
@@ -246,6 +262,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
     }
     let flushed = Arc::new(Notify::new());
     let expired = Expired::default();
+    let stale = Stale::default();
     let (tx, rx) = sync_channel(4);
     let state = State {
         conn,
@@ -256,6 +273,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         owned: owned.clone(),
         flushed: flushed.clone(),
         expired: expired.clone(),
+        stale: stale.clone(),
         last_flush: Instant::now(),
         last_retention: None,
     };
@@ -263,7 +281,7 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
         .name("writer".into())
         .spawn(move || run(state, &rx))
         .map_err(|e| format!("writer thread: {e}"))?;
-    Ok((Writer { tx, stats, owned, flushed, expired }, handle, readers))
+    Ok((Writer { tx, stats, owned, flushed, expired, stale }, handle, readers))
 }
 
 fn run(mut s: State, rx: &Receiver<Job>) {
@@ -288,6 +306,18 @@ fn run(mut s: State, rx: &Receiver<Job>) {
                 let sql = "INSERT OR IGNORE INTO flushes (id, rows, uploaded_at) VALUES (?, 0, now())";
                 let _ = reply.send(record(&s.conn, &ids, sql));
             }
+            Ok(Job::Erase(request, reply)) => {
+                let _ = reply.send(crate::erase::request(&s.conn, &request));
+            }
+            Ok(Job::Rewrite(only, reply)) => {
+                let _ = reply.send(rewrite(&mut s, only));
+            }
+            Ok(Job::Retention(envs, reply)) => {
+                let _ = reply.send(crate::erase::set_retention(&s.conn, &envs).and_then(|()| apply_retention(&s)));
+            }
+            Ok(Job::Drop(env, reply)) => {
+                let _ = reply.send(drop_environment(&s, env));
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if let Err(err) = flush(&mut s) {
@@ -307,36 +337,81 @@ fn run(mut s: State, rx: &Receiver<Job>) {
         }
         if s.last_retention.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
             s.last_retention = Some(Instant::now());
-            let today = time::OffsetDateTime::now_utc().date();
-            match retention(&events_dir(&s.cfg.data_dir), today, s.cfg.retention_days) {
-                Ok(days) if days.is_empty() => {}
-                Ok(days) => {
-                    tracing::info!(days = days.len(), "deleted days past retention");
-                    // The bucket copy goes too, except for environments another
-                    // shard owns now (their owner applies retention).
-                    let owned = s.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mine: Vec<(Uuid, String)> = days
-                        .into_iter()
-                        .filter(|(env, _)| !matches!(owned.get(env), Some((Own::Released, _))))
-                        .collect();
-                    drop(owned);
-                    s.expired.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(mine);
-                    s.flushed.notify_one();
-                }
-                Err(err) => tracing::error!(error = %err, "retention pass failed"),
+            if let Err(err) = apply_retention(&s) {
+                tracing::error!(error = %err, "retention pass failed");
             }
             remove_released(&s);
+            if let Err(err) = rewrite(&mut s, None) {
+                tracing::error!(error = %err, "rewriting erased rows failed; retried in an hour");
+            }
         }
     }
 }
 
-/// Deletes `env=*/day=<d>` directories older than `days` before `today`
-/// (UTC); returns the (environment, day) pairs removed.
-/// Per-environment retention from the plans comes with the backend's
-/// `/internal/v1/retention`; until then every environment has the default.
-pub fn retention(events: &Path, today: time::Date, days: u32) -> Result<Vec<(Uuid, String)>, String> {
+/// Deletes days past retention (the default, or the environment's own) and queues the
+/// bucket copy's removal, except for environments another shard owns now (their owner
+/// applies retention). Returns how many days went.
+fn apply_retention(s: &State) -> Result<usize, String> {
+    let today = time::OffsetDateTime::now_utc().date();
+    let own_days = crate::erase::retention_days(&s.conn)?;
+    let days = retention(&events_dir(&s.cfg.data_dir), today, s.cfg.retention_days, &own_days)?;
+    if days.is_empty() {
+        return Ok(0);
+    }
+    tracing::info!(days = days.len(), "deleted days past retention");
+    let owned = s.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mine: Vec<(Uuid, String)> =
+        days.iter().filter(|(env, _)| !matches!(owned.get(env), Some((Own::Released, _)))).cloned().collect();
+    drop(owned);
+    s.expired.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(mine);
+    s.flushed.notify_one();
+    Ok(days.len())
+}
+
+fn released(s: &State, env: Uuid) -> bool {
+    matches!(s.owned.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&env), Some((Own::Released, _)))
+}
+
+/// Flushes, then rewrites the files of environments with erased rows (erase.rs). A
+/// released environment is its new owner's to rewrite.
+fn rewrite(s: &mut State, only: Option<Uuid>) -> Result<usize, String> {
+    let pending = crate::erase::pending(&s.conn)?;
+    let envs: Vec<Uuid> = match only {
+        Some(env) => vec![env],
+        None => pending,
+    };
+    let envs: Vec<Uuid> = envs.into_iter().filter(|env| !released(s, *env)).collect();
+    if envs.is_empty() {
+        return Ok(0);
+    }
+    flush(s)?;
+    let touched = crate::erase::rewrite(&s.conn, &s.cfg.data_dir, &s.cfg.shard, &envs)?;
+    if !touched.is_empty() {
+        let prefixes = touched.iter().map(|(env, day)| format!("env={env}/day={day}/"));
+        s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(prefixes);
+        s.flushed.notify_one();
+    }
+    Ok(touched.len())
+}
+
+fn drop_environment(s: &State, env: Uuid) -> Result<(), String> {
+    crate::erase::drop_environment(&s.conn, &s.cfg.data_dir, env)?;
+    if !released(s, env) {
+        s.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("env={env}/"));
+        s.flushed.notify_one();
+    }
+    Ok(())
+}
+
+/// Deletes `env=*/day=<d>` directories older than `days` (or the environment's own entry in
+/// `own_days`) before `today` (UTC); returns the (environment, day) pairs removed.
+pub fn retention(
+    events: &Path,
+    today: time::Date,
+    days: u32,
+    own_days: &HashMap<Uuid, u32>,
+) -> Result<Vec<(Uuid, String)>, String> {
     let fmt = time::macros::format_description!("[year]-[month]-[day]");
-    let oldest = today - time::Duration::days(i64::from(days));
     let mut removed = Vec::new();
     let Ok(envs) = std::fs::read_dir(events) else { return Ok(removed) };
     for env in envs.flatten().filter(|e| e.path().is_dir()) {
@@ -344,6 +419,8 @@ pub fn retention(events: &Path, today: time::Date, days: u32) -> Result<Vec<(Uui
         let Some(env_id) = env_name.to_str().and_then(|n| n.strip_prefix("env=")).and_then(|n| n.parse().ok()) else {
             continue;
         };
+        let keep = own_days.get(&env_id).copied().unwrap_or(days);
+        let oldest = today - time::Duration::days(i64::from(keep));
         let Ok(day_dirs) = std::fs::read_dir(env.path()) else { continue };
         for day in day_dirs.flatten() {
             let name = day.file_name();
@@ -634,7 +711,10 @@ mod tests {
         assert_eq!((n, sessions, kind.as_str()), (2, 1, "TIMESTAMP WITH TIME ZONE"));
 
         // Retention: whole days past it go.
-        assert_eq!(retention(&ev, time::macros::date!(2026 - 12 - 16), 1).unwrap(), [(a, "2026-12-14".to_owned())]);
+        assert_eq!(
+            retention(&ev, time::macros::date!(2026 - 12 - 16), 1, &HashMap::new()).unwrap(),
+            [(a, "2026-12-14".to_owned())]
+        );
         assert!(!ev.join(format!("env={a}/day=2026-12-14")).exists());
         assert!(ev.join(format!("env={a}/day=2026-12-15")).exists());
 

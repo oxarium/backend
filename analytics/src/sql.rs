@@ -47,8 +47,67 @@ fn literal(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy())
 }
 
+/// A SQL string literal.
+fn text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Without erased users and the sessions they were identified in (erase.rs).
+fn without_erased(scan: &str, erased: &[String]) -> String {
+    if erased.is_empty() {
+        return format!("SELECT * FROM {scan}");
+    }
+    let users: Vec<String> = erased.iter().map(|u| text(u)).collect();
+    let users = users.join(", ");
+    format!(
+        "SELECT * FROM {scan} WHERE (user_id IS NULL OR user_id NOT IN ({users})) AND (session_id IS NULL OR \
+         session_id NOT IN (SELECT session_id FROM {scan} WHERE user_id IN ({users}) AND session_id IS NOT NULL))"
+    )
+}
+
+/// Table functions a statement may call: none reads a file, so the view is the only way to
+/// the rows (and erased rows stay out).
+const TABLE_FUNCTIONS: [&str; 3] = ["range", "generate_series", "unnest"];
+
+/// Refuses file reads in the parsed statement: table functions other than
+/// [`TABLE_FUNCTIONS`], and tables named like a path (`FROM 'x.parquet'`).
+fn reads_files(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            match map.get("type").and_then(Value::as_str) {
+                Some("TABLE_FUNCTION") => {
+                    let name = map
+                        .get("function")
+                        .and_then(|f| f.get("function_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if !TABLE_FUNCTIONS.contains(&name.as_str()) {
+                        return Some(format!("{name}()"));
+                    }
+                }
+                Some("BASE_TABLE") => {
+                    let name = map.get("table_name").and_then(Value::as_str).unwrap_or_default();
+                    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        return Some(name.to_owned());
+                    }
+                }
+                _ => {}
+            }
+            map.values().find_map(reads_files)
+        }
+        Value::Array(items) => items.iter().find_map(reads_files),
+        _ => None,
+    }
+}
+
 /// The fresh, closed database for one statement.
-fn sandbox(data: &Path, environment: Uuid, newest_flush: Option<&str>) -> Result<Connection, Failed> {
+fn sandbox(
+    data: &Path,
+    environment: Uuid,
+    newest_flush: Option<&str>,
+    erased: &[String],
+) -> Result<Connection, Failed> {
     let internal = |e: duckdb::Error| Failed::Internal(format!("console sandbox: {e}"));
     let conn = Connection::open_in_memory().map_err(internal)?;
     // Every file the environment has (the widest span: retention bounds it).
@@ -59,10 +118,8 @@ fn sandbox(data: &Path, environment: Uuid, newest_flush: Option<&str>) -> Result
         format!("CREATE VIEW events AS {EMPTY}")
     } else {
         let names: Vec<String> = list.iter().map(|p| literal(p)).collect();
-        format!(
-            "CREATE VIEW events AS SELECT * FROM read_parquet([{}], union_by_name = true, hive_partitioning = false)",
-            names.join(", ")
-        )
+        let scan = format!("read_parquet([{}], union_by_name = true, hive_partitioning = false)", names.join(", "));
+        format!("CREATE VIEW events AS {}", without_erased(&scan, erased))
     };
     conn.execute_batch(&format!(
         "SET memory_limit = '64MB'; SET threads = 1; SET TimeZone = 'UTC';
@@ -98,12 +155,18 @@ fn json_value(v: Db) -> Value {
 }
 
 /// Runs one statement, interrupted after `limit`.
-pub fn run(data: &Path, newest_flush: Option<&str>, q: &Console, limit: std::time::Duration) -> Result<Value, Failed> {
+pub fn run(
+    data: &Path,
+    newest_flush: Option<&str>,
+    erased: &[String],
+    q: &Console,
+    limit: std::time::Duration,
+) -> Result<Value, Failed> {
     let text = q.sql.trim();
     if text.is_empty() || text.len() > MAX_SQL {
         return invalid("sql", format!("one statement of at most {MAX_SQL} characters"));
     }
-    let conn = sandbox(data, q.environment_id, newest_flush)?;
+    let conn = sandbox(data, q.environment_id, newest_flush, erased)?;
     // The time limit: a watcher interrupts the statement unless it ended.
     let handle = conn.interrupt_handle();
     let (done, ended) = std::sync::mpsc::channel::<()>();
@@ -124,6 +187,9 @@ pub fn run(data: &Path, newest_flush: Option<&str>, q: &Console, limit: std::tim
     }
     if parsed["statements"].as_array().map_or(0, Vec::len) != 1 {
         return invalid("sql", "exactly one statement");
+    }
+    if let Some(what) = reads_files(&parsed["statements"]) {
+        return invalid("sql", format!("{what}: only the events view can be read"));
     }
     let started = Instant::now();
     let fail = |e: duckdb::Error| {
@@ -189,7 +255,7 @@ mod tests {
         }
         let flush = Some("01a27a0ad8b677278b974d4c1a1b75c0");
         let ten = std::time::Duration::from_secs(10);
-        let ask = |sql: &str| run(dir.path(), flush, &Console { environment_id: env, sql: sql.into() }, ten);
+        let ask = |sql: &str| run(dir.path(), flush, &[], &Console { environment_id: env, sql: sql.into() }, ten);
         let a = ask("SELECT count(*) AS n, min(name) AS name FROM events").unwrap();
         assert_eq!(a["columns"], json!(["n", "name"]));
         assert_eq!(a["rows"], json!([[3, "pageview"]]));
@@ -208,11 +274,24 @@ mod tests {
             .join(format!("events/env={other}/day=2026-12-15/part-local-01a27a0ad8b677278b974d4c1a1b75c0-0.parquet"));
         assert!(refused(&format!("SELECT count(*) FROM read_parquet('{}')", other_file.display())).starts_with("sql"));
         assert!(refused("SELECT * FROM read_csv('/etc/passwd')").starts_with("sql"));
+        // Not even this environment's own files: only through the view (erased rows stay out).
+        let own_file = dir
+            .path()
+            .join(format!("events/env={env}/day=2026-12-15/part-local-01a27a0ad8b677278b974d4c1a1b75c0-0.parquet"));
+        assert!(refused(&format!("SELECT count(*) FROM read_parquet('{}')", own_file.display())).starts_with("sql"));
+        assert!(refused(&format!("SELECT count(*) FROM '{}'", own_file.display())).starts_with("sql"));
+        assert!(
+            refused(&format!("SELECT * FROM query('SELECT * FROM read_parquet(''{}'')')", own_file.display()))
+                .starts_with("sql")
+        );
+        let a = ask("WITH t AS (SELECT * FROM events) SELECT count(*) FROM t, range(2)").unwrap();
+        assert_eq!(a["rows"], json!([[6]]), "CTEs and range() still work");
         assert!(refused("SELECT * FROM range(20000)").starts_with("query_too_large"));
         // The time limit interrupts a long statement.
         let slow = run(
             dir.path(),
             flush,
+            &[],
             &Console { environment_id: env, sql: "SELECT count(*) FROM range(10000000000)".into() },
             std::time::Duration::from_millis(200),
         );
@@ -221,6 +300,7 @@ mod tests {
         let empty = run(
             dir.path(),
             flush,
+            &[],
             &Console { environment_id: Uuid::now_v7(), sql: "SELECT count(*) FROM events".into() },
             ten,
         )

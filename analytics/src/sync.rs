@@ -82,7 +82,10 @@ impl Sync {
             return Err("uploads wait for the control plane (POST /internal/v1/uploads/start)".into());
         }
         let _one = self.lock.lock().await;
-        let result = self.upload_pending().await;
+        let mut result = self.upload_pending().await;
+        if let Ok(files) = result {
+            result = self.remove_stale().await.map(|()| files);
+        }
         let mut last = self.stats.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match &result {
             Ok(_) => {
@@ -153,6 +156,33 @@ impl Sync {
                 return Err(err);
             }
             self.stats.expired_days.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Deletes the objects a rewrite or a drop left without a local file (erase.rs), after
+    /// the new files are up.
+    async fn remove_stale(&self) -> Result<(), String> {
+        let prefixes: Vec<String> =
+            std::mem::take(&mut *self.writer.stale.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for (i, prefix) in prefixes.iter().enumerate() {
+            let done = async {
+                let keys = self.remote.list(prefix).await?;
+                for key in crate::erase::stale_keys(&self.data, keys) {
+                    self.remote.delete(&key).await?;
+                }
+                Ok::<_, String>(())
+            }
+            .await;
+            if let Err(err) = done {
+                // Kept for the next pass.
+                self.writer
+                    .stale
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(&prefixes[i..]);
+                return Err(err);
+            }
         }
         Ok(())
     }

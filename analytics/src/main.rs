@@ -4,7 +4,9 @@
 
 mod attribution;
 mod config;
+mod erase;
 mod event;
+mod export;
 mod extensions;
 mod http;
 mod journeys;
