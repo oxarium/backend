@@ -32,6 +32,7 @@ RUN mkdir -p /out/data /out/run/oxarium && chown -R 65532:65532 /out/data /out/r
 FROM scratch
 COPY --from=dirs /out/ /
 COPY --from=builder /out/oxa-analytics /oxa-analytics
+COPY THIRD-PARTY-NOTICES.md /THIRD-PARTY-NOTICES.md
 USER 65532:65532
 # TCP needs the shard's token: mount it at OXA_ANALYTICS_TOKEN_FILE.
 ENV OXA_ANALYTICS_LISTEN=tcp:0.0.0.0:8700 \
