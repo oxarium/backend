@@ -114,6 +114,7 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/ingest", post(ingest))
         .route("/internal/v1/health", get(health))
         .route("/internal/v1/flush", post(flush))
+        .route("/internal/v1/counts", get(counts))
         .route("/internal/v1/query/query", post(query_general))
         .route("/internal/v1/query/overview", post(query_overview))
         .route("/internal/v1/query/realtime", post(query_realtime))
@@ -327,6 +328,15 @@ async fn start_uploads(State(app): State<App>) -> Response {
 
 /// Every environment with files here, or a state: the control plane
 /// compares them with its placements after this shard was away.
+/// Events each ingest flush stored, for the platform meter (counts.rs).
+async fn counts(State(app): State<App>, axum::extract::RawQuery(q): axum::extract::RawQuery) -> Response {
+    let ask = match crate::counts::Ask::parse(q.as_deref()) {
+        Ok(ask) => ask,
+        Err(why) => return problem(StatusCode::BAD_REQUEST, "bad_request", &why),
+    };
+    answer(app.readers.run(uuid::Uuid::nil(), move |conn, _| crate::counts::read(conn, &ask)).await)
+}
+
 async fn environments(State(app): State<App>) -> Response {
     let mut all: std::collections::BTreeMap<uuid::Uuid, &'static str> = std::collections::BTreeMap::new();
     let events = crate::store::events_dir(app.readers.data());

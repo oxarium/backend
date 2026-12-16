@@ -10,6 +10,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod attribution;
 mod compact;
 mod config;
+mod counts;
 mod erase;
 mod event;
 mod export;

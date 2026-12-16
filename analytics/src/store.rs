@@ -188,6 +188,7 @@ pub fn open(cfg: &Config) -> Result<Connection, String> {
     .map_err(e("settings"))?;
     conn.execute_batch(schema::STAGING).map_err(e("schema"))?;
     conn.execute_batch(crate::erase::SCHEMA).map_err(e("schema"))?;
+    conn.execute_batch(crate::counts::SCHEMA).map_err(e("schema"))?;
     conn.execute_batch(crate::compact::SCHEMA).map_err(e("schema"))?;
     Ok(conn)
 }
@@ -758,6 +759,7 @@ fn flush_on(conn: &Connection, data: &Path, shard: &str, stats: &Stats, flushed:
         .and_then(|()| {
             tx.execute("INSERT INTO flushes (id, rows) VALUES (?, ?)", params![id, staged])
                 .map_err(|e| e.to_string())?;
+            crate::counts::record(&tx, &id)?;
             tx.execute("DELETE FROM staging", []).map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM flushes WHERE flushed_at < now() - INTERVAL 7 DAY", [])
                 .map_err(|e| e.to_string())?;
