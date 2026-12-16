@@ -133,6 +133,7 @@ impl Cluster {
     /// `node_cpu`: CPU capacity of the compute node (CPU is never overcommitted).
     async fn build(customize: impl FnOnce(&mut HashMap<String, String>), node_cpu: i64) -> Self {
         let app = TestApp::spawn_with(|env| {
+            common::cloud(env);
             env.insert("APPS_DOMAIN".to_owned(), APPS_DOMAIN.to_owned());
             env.insert("HTTP_ROUTER_IMAGE".to_owned(), ROUTER_IMAGE.to_owned());
             customize(env);
@@ -1626,7 +1627,7 @@ async fn permissions() {
 /// and nothing else changes.
 #[tokio::test]
 async fn compute_not_ready_without_configuration() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let (project, prod) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
     let meta = app.get("/v1/meta", &Auth::None).await;

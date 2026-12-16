@@ -27,7 +27,8 @@ fn features(meta: &Value) -> Vec<String> {
 
 #[tokio::test]
 async fn off_by_default_shows_usage_without_prices() {
-    let app = TestApp::spawn().await;
+    // Cloud mode with billing off (a self-hosted install has no plan routes: cloud_mode.rs).
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
     assert!(!features(&app.get("/v1/meta", &Auth::None).await.body).contains(&"platform_billing".to_owned()));

@@ -396,6 +396,8 @@ async fn stored_events_feed_the_usage_meter_once() {
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("analytics.sock");
     let app = TestApp::spawn_with(|env| {
+        // The usage view is a cloud route.
+        common::cloud(env);
         env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
         env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
         env.insert("ANALYTICS_V2".to_owned(), "on".to_owned());

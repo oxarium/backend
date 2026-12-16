@@ -195,6 +195,7 @@ async fn environments_are_placed_routed_and_rerouted() {
     std::fs::create_dir_all(&dir).unwrap();
     let (sock_a, sock_b) = (dir.join("a.sock"), dir.join("b.sock"));
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
         env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
         env.insert("ANALYTICS_V2".to_owned(), "on".to_owned());
@@ -503,6 +504,7 @@ async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event(
     std::fs::write(dir.join("a.token"), &token_a).unwrap();
 
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
         env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
         env.insert("ANALYTICS_V2".to_owned(), "on".to_owned());

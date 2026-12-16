@@ -12,7 +12,17 @@ use serde_json::json;
 use uuid::Uuid;
 
 async fn app() -> TestApp {
+    app_with(|_| {}).await
+}
+
+/// In cloud mode: operators restore workspaces from the admin console.
+async fn cloud_app() -> TestApp {
+    app_with(common::cloud).await
+}
+
+async fn app_with(customize: impl FnOnce(&mut std::collections::HashMap<String, String>)) -> TestApp {
     TestApp::spawn_with(|env| {
+        customize(env);
         env.insert("MAIL_CAPTURE".into(), "on".into());
         env.insert("MAIL_SMTP_URL".into(), "smtp://mail.example.test:1025?tls=none".into());
         env.insert("MAIL_FROM".into(), "Oxarium <login@example.test>".into());
@@ -111,7 +121,7 @@ async fn a_workspace_waits_thirty_days_then_is_purged() {
 
 #[tokio::test]
 async fn an_operator_restores_and_a_transfer_under_review_blocks_deletion() {
-    let app = app().await;
+    let app = cloud_app().await;
     let owner = app.setup_owner().await;
     let r = app.post("/v1/workspaces", &owner.auth, json!({ "name": "Paid" })).await;
     let ws: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();

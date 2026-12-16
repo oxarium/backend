@@ -16,7 +16,7 @@ fn emails(body: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn operators_manage_console_accounts() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
     let ann = app.add_member(&owner.auth, ws, "ann.lee@example.com", "admin").await;
@@ -178,7 +178,7 @@ const MANIFEST: &str = "/v1/admin/github/app/manifest";
 /// session gets `401`. Nothing is answered or changed for them.
 #[tokio::test]
 async fn every_admin_route_refuses_non_operators() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
     let member = app.add_member(&owner.auth, ws, "member@example.com", "admin").await;
@@ -219,6 +219,7 @@ async fn every_admin_route_refuses_non_operators() {
 #[tokio::test]
 async fn operators_see_workspaces_and_money() {
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("PLATFORM_BILLING".into(), "on".into());
     })
     .await;

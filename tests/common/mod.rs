@@ -204,9 +204,20 @@ pub fn base_env(database_url: &str) -> HashMap<String, String> {
     ])
 }
 
+/// Cloud mode (`OXARIUM_EDITION=cloud`): for tests of the hosted cloud's routes (admin
+/// console, plans, multi-server management, shards).
+pub fn cloud(env: &mut HashMap<String, String>) {
+    env.insert("OXARIUM_EDITION".to_owned(), "cloud".to_owned());
+}
+
 impl TestApp {
     pub async fn spawn() -> Self {
         Self::spawn_with(|_| {}).await
+    }
+
+    /// A test app in cloud mode.
+    pub async fn spawn_cloud() -> Self {
+        Self::spawn_with(cloud).await
     }
 
     pub async fn spawn_with(customize: impl FnOnce(&mut HashMap<String, String>)) -> Self {
@@ -233,6 +244,10 @@ impl TestApp {
         let mut env = base_env(&runtime_url(&admin, &name));
         env.insert("MIGRATION_DATABASE_URL".to_owned(), database_url(&admin, &name));
         customize(&mut env);
+        // Platform billing exists only in cloud mode; a test that turns it on is a cloud test.
+        if env.get("PLATFORM_BILLING").is_some_and(|v| v == "on") {
+            env.entry("OXARIUM_EDITION".to_owned()).or_insert_with(|| "cloud".to_owned());
+        }
         let config = Config::from_lookup(|k| env.get(k).cloned()).expect("test config");
         // Generous: a busy shared host can stall new connections for seconds.
         let wait = std::time::Duration::from_secs(30);
@@ -263,8 +278,27 @@ impl TestApp {
         agent::SimAgent::new(fleet.addr, fleet.ca.clone())
     }
 
-    /// Creates a join token for `pool`; returns the full response.
+    /// Creates a join token for `pool`; returns the full response. In cloud mode through the
+    /// API; a self-hosted install has no join-token API, so the token is made the way the
+    /// `join-token` command makes it (body: `token`).
     pub async fn join_token(&self, operator: &Auth, pool: &str) -> Resp {
+        if !self.state.config.cloud() {
+            let id = Uuid::now_v7();
+            let (token, hash) = oxarium_backend::crypto::new_join_token(id).expect("join token");
+            let pool = oxarium_backend::domain::Pool::parse(pool).expect("pool");
+            oxarium_backend::repo::fleet::insert_join_token(
+                &self.db,
+                id,
+                &hash,
+                pool,
+                30,
+                &oxarium_backend::domain::Actor::system(),
+            )
+            .await
+            .expect("insert join token");
+            let body = json!({ "id": id, "token": token });
+            return Resp { status: StatusCode::CREATED, headers: http::HeaderMap::new(), text: body.to_string(), body };
+        }
         let r = self.post("/v1/admin/join-tokens", operator, json!({ "pool": pool })).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         r

@@ -26,7 +26,7 @@ fn with_reason(method: Method, path: &str, auth: &Auth, body: Value, reason: &st
 
 #[tokio::test]
 async fn admin_area_is_for_signed_in_operators_only() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
     let me = app.get("/v1/me", &owner.auth).await;
@@ -105,6 +105,7 @@ async fn admin_area_is_for_signed_in_operators_only() {
 #[tokio::test]
 async fn mfa_is_required_for_changes_by_operators_owners_and_admins() {
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("REQUIRE_MFA".into(), "true".into());
     })
     .await;
@@ -182,7 +183,7 @@ async fn mfa_is_required_for_changes_by_operators_owners_and_admins() {
 
 #[tokio::test]
 async fn change_reasons_reach_the_audit_log_and_approvals() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
 
@@ -267,7 +268,7 @@ async fn change_reasons_reach_the_audit_log_and_approvals() {
 
 #[tokio::test]
 async fn the_api_runs_as_a_dml_only_database_role() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let _owner = app.setup_owner().await;
     let role: String = sqlx::query_scalar("SELECT current_user::text").fetch_one(&app.db).await.unwrap();
     assert_eq!(role, RUNTIME_ROLE);
@@ -297,7 +298,7 @@ async fn the_api_runs_as_a_dml_only_database_role() {
 
 #[tokio::test]
 async fn tokens_describe_themselves_and_imply_the_narrowest_role() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
 

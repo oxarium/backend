@@ -89,6 +89,7 @@ impl Cluster {
         let s3 = FakeS3::start().await;
         let (port, endpoint) = (router.port, s3.endpoint.clone());
         let app = TestApp::spawn_with(|env| {
+            common::cloud(env);
             for (k, v) in [
                 ("POSTGRES_IMAGE", POSTGRES_IMAGE.to_owned()),
                 ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0".to_owned()),

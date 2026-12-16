@@ -55,6 +55,7 @@ async fn age(app: &TestApp, sql: &str) {
 #[tokio::test]
 async fn the_autoscaler_requests_and_releases_compute_nodes_through_its_driver() {
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("AUTOSCALE_DRIVER".into(), "fake".into());
         env.insert("AUTOSCALE_COMPUTE".into(), "min=1,max=2,size=cx22".into());
         env.insert("AUTOSCALE_DB_PAID".into(), "min=0,max=0".into());
@@ -172,6 +173,7 @@ async fn the_autoscaler_requests_and_releases_compute_nodes_through_its_driver()
 #[tokio::test]
 async fn a_driver_failure_is_audited_and_its_token_revoked() {
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("AUTOSCALE_DRIVER".into(), "fake".into());
         env.insert("AUTOSCALE_BUILDER".into(), "min=1,max=1,size=fail,spot".into());
     })
@@ -196,6 +198,7 @@ async fn a_driver_failure_is_audited_and_its_token_revoked() {
 #[tokio::test]
 async fn without_a_driver_nothing_is_requested() {
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("AUTOSCALE_COMPUTE".into(), "min=2,max=3,size=cx22".into());
     })
     .await;

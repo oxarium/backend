@@ -268,6 +268,8 @@ async fn serves_the_dashboard_with_spa_fallback() {
 #[tokio::test]
 async fn overload_is_shed_with_503_overloaded_instead_of_queueing() {
     let app = TestApp::spawn_with(|env| {
+        // The audited write below is a node cordon (cloud mode).
+        common::cloud(env);
         env.insert("API_MAX_IN_FLIGHT".into(), "1".into());
         env.insert("DB_MAX_CONNECTIONS".into(), "1".into());
     })

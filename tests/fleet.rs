@@ -80,7 +80,7 @@ async fn admin_audit(app: &TestApp, owner: &User, prefix: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn join_tokens_are_single_use_expiring_and_pool_bound() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
 
@@ -166,7 +166,7 @@ async fn join_tokens_are_single_use_expiring_and_pool_bound() {
 
 #[tokio::test]
 async fn concurrent_joins_redeem_a_token_once_and_never_share_addresses() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
 
@@ -211,7 +211,7 @@ async fn concurrent_joins_redeem_a_token_once_and_never_share_addresses() {
 
 #[tokio::test]
 async fn certificates_pin_identity_and_renewal() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let token = app.join_token(&owner.auth, "edge").await.body["token"].as_str().unwrap().to_owned();
@@ -299,7 +299,7 @@ async fn certificates_pin_identity_and_renewal() {
 
 #[tokio::test]
 async fn long_poll_answers_newer_generations_waits_and_wakes_fast() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let agent = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
@@ -348,7 +348,7 @@ async fn long_poll_answers_newer_generations_waits_and_wakes_fast() {
 
 #[tokio::test]
 async fn long_poll_wakes_across_replicas() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let mut agent = app.ready_node(&fleet, &owner.auth, "edge", "edge-1").await;
@@ -387,7 +387,7 @@ async fn long_poll_wakes_across_replicas() {
 
 #[tokio::test]
 async fn reports_drive_readiness_and_health_with_audited_transitions() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let token = app.join_token(&owner.auth, "edge").await.body["token"].as_str().unwrap().to_owned();
@@ -439,7 +439,7 @@ async fn reports_drive_readiness_and_health_with_audited_transitions() {
 
 #[tokio::test]
 async fn scheduler_spreads_fits_memory_and_explains_what_it_cannot_place() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let mut edges = Vec::new();
@@ -521,7 +521,7 @@ async fn scheduler_spreads_fits_memory_and_explains_what_it_cannot_place() {
 
 #[tokio::test]
 async fn down_nodes_lose_their_instances_to_healthy_ones() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
@@ -559,7 +559,7 @@ async fn down_nodes_lose_their_instances_to_healthy_ones() {
 
 #[tokio::test]
 async fn drain_is_make_before_break_and_removal_fences_the_node() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
@@ -651,7 +651,7 @@ async fn drain_is_make_before_break_and_removal_fences_the_node() {
 /// first, so the pass waits on the node and the report goes through.
 #[tokio::test]
 async fn scheduler_passes_lock_nodes_before_instances_like_reports() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
@@ -708,7 +708,7 @@ async fn scheduler_passes_lock_nodes_before_instances_like_reports() {
 
 #[tokio::test]
 async fn cordoned_nodes_keep_instances_but_get_no_new_ones() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "compute", "c-a").await;
@@ -730,7 +730,7 @@ async fn cordoned_nodes_keep_instances_but_get_no_new_ones() {
 
 #[tokio::test]
 async fn nodes_only_see_and_report_their_own_state() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
@@ -770,7 +770,7 @@ async fn nodes_only_see_and_report_their_own_state() {
 
 #[tokio::test]
 async fn restart_operations_run_at_most_once() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
@@ -846,7 +846,7 @@ async fn restart_operations_run_at_most_once() {
 
 #[tokio::test]
 async fn spec_changes_roll_out_as_new_generations() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let mut nodes = Vec::new();
@@ -892,6 +892,7 @@ async fn spec_changes_roll_out_as_new_generations() {
 #[tokio::test]
 async fn join_rate_is_limited_per_address() {
     let app = TestApp::spawn_with(|env| {
+        common::cloud(env);
         env.insert("AGENT_JOIN_RATE_PER_MINUTE".into(), "3".into());
     })
     .await;
@@ -913,7 +914,7 @@ async fn fleet_counters(app: &TestApp) -> (i64, i64, i64) {
 
 #[tokio::test]
 async fn peer_set_changes_bump_after_commit_and_propagate_once() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let owner = app.setup_owner().await;
     let fleet = app.start_fleet().await;
     let a = app.ready_node(&fleet, &owner.auth, "edge", "edge-a").await;
@@ -954,7 +955,7 @@ async fn peer_set_changes_bump_after_commit_and_propagate_once() {
 
 #[tokio::test]
 async fn a_request_cancelled_mid_commit_still_bumps_routes_and_peers() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_cloud().await;
     let (peers, _, routes) = fleet_counters(&app).await;
     let probe = Uuid::now_v7();
     let mut tx = app.state.db.begin().await.unwrap();
