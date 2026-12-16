@@ -108,19 +108,6 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/summary", get(workspaces::summary))
         .route("/v1/workspaces/{workspace_id}/restore", post(workspaces::restore))
         .route("/v1/workspaces/{workspace_id}/exports", get(workspaces::exports).post(workspaces::request_export))
-        .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
-        .route("/v1/workspaces/{workspace_id}/limits", get(platform::limits))
-        .route("/v1/workspaces/{workspace_id}/plan/checkout", post(platform::plan_checkout))
-        .route("/v1/workspaces/{workspace_id}/credit/checkout", post(platform::credit_checkout))
-        .route("/v1/plans", get(platform::plans))
-        .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
-        .route("/v1/workspaces/{workspace_id}/invoices", get(platform::invoices))
-        .route("/v1/platform-invoices/{invoice_id}", get(platform::invoice))
-        .route("/v1/platform-invoices/{invoice_id}/print", get(platform::invoice_print))
-        .route(
-            "/v1/workspaces/{workspace_id}/invoice-details",
-            get(platform::invoice_details).put(platform::set_invoice_details),
-        )
         .route("/v1/workspaces/{workspace_id}/members", get(workspaces::list_members))
         .route(
             "/v1/workspaces/{workspace_id}/members/{account_id}",
@@ -205,14 +192,8 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/v1/admin/overview", get(admin::overview))
         .route("/v1/admin/nodes", get(admin::list_nodes))
-        .route("/v1/admin/nodes/{node_id}", get(admin::get_node).delete(admin::remove_node))
-        .route("/v1/admin/nodes/{node_id}/cordon", post(admin::cordon))
-        .route("/v1/admin/nodes/{node_id}/uncordon", post(admin::uncordon))
-        .route("/v1/admin/nodes/{node_id}/drain", post(admin::drain))
-        .route("/v1/admin/nodes/{node_id}/restore-elsewhere", post(databases::admin_restore_elsewhere))
+        .route("/v1/admin/nodes/{node_id}", get(admin::get_node))
         .route("/v1/admin/databases/{database_id}/verify", post(databases::admin_verify))
-        .route("/v1/admin/join-tokens", get(admin::list_join_tokens).post(admin::create_join_token))
-        .route("/v1/admin/join-tokens/{join_token_id}", delete(admin::revoke_join_token))
         .route("/v1/admin/workloads", get(admin::list_workloads).post(admin::create_workload))
         .route(
             "/v1/admin/workloads/{workload_id}",
@@ -222,32 +203,6 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
         .route("/v1/admin/audit", get(admin::audit))
-        .route("/v1/admin/analytics/shards", get(analytics::shards_list).post(analytics::shards_register))
-        .route(
-            "/v1/admin/analytics/shards/{shard_id}",
-            axum::routing::patch(analytics::shards_update).delete(analytics::shards_delete),
-        )
-        .route("/v1/admin/analytics/shards/{shard_id}/rebuild", post(analytics::shards_rebuild))
-        .route("/v1/admin/analytics/shards/{shard_id}/repin", post(analytics::shards_repin))
-        .route("/v1/admin/analytics/environments/{environment_id}", get(analytics::placement))
-        .route("/v1/admin/analytics/environments/{environment_id}/move", post(analytics::move_environment))
-        // admin console (admin.md)
-        .route("/v1/admin/accounts", get(admin_console::list_accounts))
-        .route("/v1/admin/accounts/{account_id}", get(admin_console::get_account))
-        .route("/v1/admin/accounts/{account_id}/disable", post(admin_console::disable_account))
-        .route("/v1/admin/accounts/{account_id}/enable", post(admin_console::enable_account))
-        .route("/v1/admin/accounts/{account_id}/sign-out", post(admin_console::sign_out_account))
-        .route("/v1/admin/projects", get(admin_console::list_projects))
-        .route("/v1/admin/projects/{project_id}", get(admin_console::get_project))
-        .route("/v1/admin/projects/{project_id}/suspend", post(admin_console::suspend_project))
-        .route("/v1/admin/projects/{project_id}/resume", post(admin_console::resume_project))
-        .route("/v1/admin/compute", get(admin_console::list_compute))
-        .route("/v1/admin/workspaces", get(admin_console::list_workspaces))
-        .route("/v1/admin/workspaces/{workspace_id}", get(admin_console::get_workspace))
-        .route("/v1/admin/platform-invoices", get(admin_console::list_invoices))
-        .route("/v1/admin/platform-payments", get(admin_console::list_payments))
-        .route("/v1/admin/platform-payments/{payment_id}", get(admin_console::get_payment))
-        .route("/v1/admin/platform-payments/{payment_id}/proof", get(admin_console::payment_proof))
         // databases
         .route("/v1/projects/{project_id}/databases", get(databases::list_for_project))
         .route(
@@ -372,16 +327,8 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/environments/{environment_id}/analytics/v2/realtime", get(analytics::v2_realtime))
         .route("/v1/environments/{environment_id}/analytics/v2/users", get(analytics::v2_users))
         .route("/v1/environments/{environment_id}/analytics/v2/users/{user_id}", get(analytics::v2_user))
-        .route("/v1/admin/plans", get(platform::admin_plans))
-        .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
-        .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
-        .route("/v1/admin/workspaces/{workspace_id}/currency", post(platform::admin_set_currency))
-        .route("/v1/admin/workspaces/{workspace_id}/restore", post(workspaces::admin_restore))
-        .route("/v1/admin/platform-payments/{payment_id}/review", post(platform::admin_review))
-        .route("/v1/admin/platform-invoices/{invoice_id}/void", post(platform::admin_void))
         .route("/v1/admin/databases", get(databases::admin_list))
         .route("/v1/admin/databases/{database_id}", get(databases::admin_get).patch(databases::admin_update))
-        .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
         .route(
             "/v1/admin/databases/{database_id}/maintenance",
             post(databases::admin_maintenance).delete(databases::admin_cancel_maintenance),
@@ -439,6 +386,66 @@ fn api_routes() -> Router<AppState> {
 /// Routes that run longer than the request timeout: console queries (up to
 /// 60 s plus connection setup) and the tunnel upgrade (which itself
 /// answers at once; the relay runs on the upgraded connection).
+/// Routes of the hosted cloud, served only in cloud mode (`OXARIUM_EDITION=cloud`): plans and
+/// billing of workspaces, the admin console of every customer, shard administration and
+/// multi-server management. A self-hosted install is one server and answers 404 for them.
+fn cloud_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
+        .route("/v1/workspaces/{workspace_id}/limits", get(platform::limits))
+        .route("/v1/workspaces/{workspace_id}/plan/checkout", post(platform::plan_checkout))
+        .route("/v1/workspaces/{workspace_id}/credit/checkout", post(platform::credit_checkout))
+        .route("/v1/plans", get(platform::plans))
+        .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
+        .route("/v1/workspaces/{workspace_id}/invoices", get(platform::invoices))
+        .route("/v1/platform-invoices/{invoice_id}", get(platform::invoice))
+        .route("/v1/platform-invoices/{invoice_id}/print", get(platform::invoice_print))
+        .route(
+            "/v1/workspaces/{workspace_id}/invoice-details",
+            get(platform::invoice_details).put(platform::set_invoice_details),
+        )
+        .route("/v1/admin/nodes/{node_id}/cordon", post(admin::cordon))
+        .route("/v1/admin/nodes/{node_id}/uncordon", post(admin::uncordon))
+        .route("/v1/admin/nodes/{node_id}/drain", post(admin::drain))
+        .route("/v1/admin/nodes/{node_id}/restore-elsewhere", post(databases::admin_restore_elsewhere))
+        .route("/v1/admin/join-tokens", get(admin::list_join_tokens).post(admin::create_join_token))
+        .route("/v1/admin/join-tokens/{join_token_id}", delete(admin::revoke_join_token))
+        .route("/v1/admin/analytics/shards", get(analytics::shards_list).post(analytics::shards_register))
+        .route(
+            "/v1/admin/analytics/shards/{shard_id}",
+            axum::routing::patch(analytics::shards_update).delete(analytics::shards_delete),
+        )
+        .route("/v1/admin/analytics/shards/{shard_id}/rebuild", post(analytics::shards_rebuild))
+        .route("/v1/admin/analytics/shards/{shard_id}/repin", post(analytics::shards_repin))
+        .route("/v1/admin/analytics/environments/{environment_id}", get(analytics::placement))
+        .route("/v1/admin/analytics/environments/{environment_id}/move", post(analytics::move_environment))
+        .route("/v1/admin/accounts", get(admin_console::list_accounts))
+        .route("/v1/admin/accounts/{account_id}", get(admin_console::get_account))
+        .route("/v1/admin/accounts/{account_id}/disable", post(admin_console::disable_account))
+        .route("/v1/admin/accounts/{account_id}/enable", post(admin_console::enable_account))
+        .route("/v1/admin/accounts/{account_id}/sign-out", post(admin_console::sign_out_account))
+        .route("/v1/admin/projects", get(admin_console::list_projects))
+        .route("/v1/admin/projects/{project_id}", get(admin_console::get_project))
+        .route("/v1/admin/projects/{project_id}/suspend", post(admin_console::suspend_project))
+        .route("/v1/admin/projects/{project_id}/resume", post(admin_console::resume_project))
+        .route("/v1/admin/compute", get(admin_console::list_compute))
+        .route("/v1/admin/workspaces", get(admin_console::list_workspaces))
+        .route("/v1/admin/workspaces/{workspace_id}", get(admin_console::get_workspace))
+        .route("/v1/admin/platform-invoices", get(admin_console::list_invoices))
+        .route("/v1/admin/platform-payments", get(admin_console::list_payments))
+        .route("/v1/admin/platform-payments/{payment_id}", get(admin_console::get_payment))
+        .route("/v1/admin/platform-payments/{payment_id}/proof", get(admin_console::payment_proof))
+        .route("/v1/admin/plans", get(platform::admin_plans))
+        .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
+        .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
+        .route("/v1/admin/workspaces/{workspace_id}/currency", post(platform::admin_set_currency))
+        .route("/v1/admin/workspaces/{workspace_id}/restore", post(workspaces::admin_restore))
+        .route("/v1/admin/platform-payments/{payment_id}/review", post(platform::admin_review))
+        .route("/v1/admin/platform-invoices/{invoice_id}/void", post(platform::admin_void))
+        .route("/v1/admin/databases/{database_id}/move", post(databases::admin_move))
+        .route("/v1/admin/nodes/{node_id}", delete(admin::remove_node))
+}
+
 fn long_routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -468,7 +475,14 @@ fn long_routes() -> Router<AppState> {
 pub fn router(state: AppState) -> Router {
     let api = state.config.compute.public_api_url.as_deref().unwrap_or(&state.config.public_dashboard_url);
     crate::error::set_doc_base(api);
-    let routes = api_routes()
+    let api_routes = if state.config.cloud() {
+        api_routes().merge(cloud_routes())
+    } else {
+        // The one cloud method on a path a self-hosted install keeps (reading a node): 404 as
+        // the other cloud routes, not 405.
+        api_routes().route("/v1/admin/nodes/{node_id}", delete(|| async { AppError::not_found() }))
+    };
+    let routes = api_routes
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, state.config.request_timeout))
         .merge(long_routes().layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, LONG_TIMEOUT)));
     let routes = match state.config.dashboard_dir.as_deref() {
