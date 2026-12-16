@@ -117,7 +117,7 @@ static SWEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// (their names carry a v7 UUID, so their creation time). Test binaries run
 /// one after another and few drop their databases, so without this a full
 /// suite fills the test Postgres' 2 GB tmpfs (~16 MB each) and every test
-/// after that point fails to create or connect (order claude4-06). A plain
+/// after that point fails to create or connect. A plain
 /// DROP leaves a database that still has sessions alone.
 async fn sweep_earlier_databases(conn: &mut PgConnection) {
     let start = *PROCESS_START_MS;

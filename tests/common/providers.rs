@@ -1,5 +1,5 @@
 //! Simulators of the payment providers' APIs, written from their public
-//! documentation (`briefs/reports/claude3-providers-notes.md`): Midtrans
+//! documentation: Midtrans
 //! Core API, Xendit Payments API v3 and Stripe Checkout Sessions, on one
 //! plain-HTTP listener on 127.0.0.1 (their paths do not overlap). No real
 //! provider is ever contacted by a test.

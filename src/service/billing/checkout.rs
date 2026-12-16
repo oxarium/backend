@@ -876,7 +876,7 @@ fn mismatch(payment: &PaymentRow, remote: &RemoteState) -> Option<String> {
 
 /// Why the provider's record is not this payment (amount, currency and reference must all
 /// match), or `None`. A record without a currency is taken as Rupiah, the only currency of the
-/// providers that leave it out: for any other payment it is a mismatch (claude4-22 S4).
+/// providers that leave it out: for any other payment it is a mismatch.
 fn differs(amount: i64, currency: &str, reference: &str, remote: &RemoteState) -> Option<String> {
     match remote.amount {
         None => return Some(format!("the provider reports no amount paid, the payment is {amount}")),

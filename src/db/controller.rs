@@ -277,8 +277,8 @@ pub enum Resize {
 
 /// What a tier move came from (`revert` in its params): a move that fails or has
 /// nowhere to go puts it back, so the row says what the instance still runs and the
-/// plan sweep sees the difference and comes back (G1; claude2-30 saw `paid` on a Free
-/// instance after a timed-out move).
+/// plan sweep sees the difference and comes back (otherwise a timed-out move left a Free
+/// instance recorded as `paid`).
 pub fn revert_params(row: &DatabaseRow) -> Value {
     json!({
         "tier": row.tier.as_str(),

@@ -493,7 +493,7 @@ async fn ready(s: &Shard) {
 #[ignore = "needs OXA_ANALYTICS_BIN and a bucket (OXA_ANALYTICS_S3_*); run by hand"]
 async fn an_environment_moves_between_real_shards_under_load_with_no_lost_event() {
     let bin = std::env::var("OXA_ANALYTICS_BIN").expect("OXA_ANALYTICS_BIN");
-    let base = std::env::var("OXA_TEST_S3_PREFIX").unwrap_or_else(|_| "dev/claude4/".into());
+    let base = std::env::var("OXA_TEST_S3_PREFIX").unwrap_or_else(|_| "dev/test/".into());
     assert!(base.ends_with('/') && base.len() > 1);
     let prefix = format!("{base}shard-move-{}/", Uuid::now_v7().simple());
     let dir: PathBuf = std::env::temp_dir().join(format!("oxa-move-{}", Uuid::now_v7().simple()));

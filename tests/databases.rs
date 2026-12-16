@@ -1566,7 +1566,7 @@ async fn move_drain_node_down_force_and_tier_change() {
     c.drop_test_databases().await;
 }
 
-/// G1 (claude2-30 rehearsal): a tier change never stops a database that has nowhere to
+/// A tier change never stops a database that has nowhere to
 /// go, and on a node that serves the new tier too (a one-node install's `system` node)
 /// it is a resize in place, not a move.
 #[tokio::test]
@@ -1597,7 +1597,7 @@ async fn tier_change_resizes_in_place_and_never_stops_a_database_with_nowhere_to
 
     // With a db-paid node it is a move. One that fails (here: times out after the
     // source stopped) puts the old sizing back with the old instance: the row says
-    // what runs (claude2-30 saw `paid` on a Free instance after such a timeout).
+    // what runs (not `paid` on a Free instance after such a timeout).
     let before = c.admin_db(id).await;
     let paid_node = c.node("db-paid", "paid-1").await;
     let r = app.patch(&format!("/v1/admin/databases/{id}"), auth, json!({ "tier": "paid" })).await;

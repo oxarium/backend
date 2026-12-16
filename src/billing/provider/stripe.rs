@@ -1,5 +1,5 @@
 //! Stripe Checkout Sessions (cards on Stripe's page), notifications signed
-//! with `Stripe-Signature` (`briefs/reports/claude3-providers-notes.md` §3).
+//! with `Stripe-Signature` (https://docs.stripe.com/webhooks).
 
 use hmac::{Hmac, KeyInit, Mac};
 use http::HeaderMap;

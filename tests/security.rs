@@ -1,4 +1,4 @@
-//! Security regressions from the order-22 pass (briefs/reports/claude4-22-security.md):
+//! Security regressions from a security review:
 //! every `/v1/admin/*` route of the router table is the operators' alone, a manual transfer
 //! can't be both rejected and paid, and concurrent proof uploads store no orphans.
 
@@ -175,7 +175,7 @@ impl Shop {
     }
 }
 
-// claude4-22 finding S1: a rejection that lands first leaves the payment `failed`; the racing
+// A rejection that lands first leaves the payment `failed`; the racing
 // approval must not mark it paid (a reviewed settle takes only `awaiting_review`).
 #[tokio::test]
 async fn an_approval_racing_a_rejection_never_pays_a_rejected_transfer() {
@@ -202,7 +202,7 @@ async fn an_approval_racing_a_rejection_never_pays_a_rejected_transfer() {
     shop.stack.teardown().await;
 }
 
-// claude4-22 finding S3: an upload whose proof add_proof refuses deletes its stored object.
+// An upload whose proof add_proof refuses deletes its stored object.
 #[tokio::test]
 async fn concurrent_proof_uploads_store_no_orphans() {
     let shop = Shop::open().await;

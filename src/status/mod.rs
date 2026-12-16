@@ -251,7 +251,7 @@ pub async fn document(state: &AppState) -> Result<Value, sqlx::Error> {
 /// The served document, serialized once per refresh. It is ~22 KB (90 days
 /// per component): cloning and serializing it per request took the whole CPU
 /// of a debug backend at ~350 req/s, and requests holding pool connections
-/// starved behind it (claude4-07 #19).
+/// starved behind it.
 static LATEST: LazyLock<Mutex<Option<(Instant, Bytes)>>> = LazyLock::new(|| Mutex::new(None));
 /// One refresh at a time: requests arriving while it runs wait for its result
 /// instead of each reading the tables.

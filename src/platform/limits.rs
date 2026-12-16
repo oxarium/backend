@@ -186,7 +186,7 @@ pub async fn ensure_custom_domain_room(
 }
 
 /// The currency `workspace_id` pays in (platform-billing.md "Currencies"): IDR until
-/// workspaces carry one (claude3's `workspaces.currency`).
+/// workspaces carry one (`workspaces.currency`).
 pub async fn workspace_currency(_db: &sqlx::PgPool, _workspace_id: Uuid) -> AppResult<String> {
     Ok("IDR".to_owned())
 }

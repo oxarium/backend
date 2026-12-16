@@ -168,7 +168,7 @@ fn midtrans() -> Value {
 }
 
 /// A gateway's notice settles only a payment of its currency: a Rp2.000 record never pays a
-/// US$20.00 payment of 2 000 cents (claude4-22 S4).
+/// US$20.00 payment of 2 000 cents.
 #[tokio::test]
 async fn a_rupiah_notice_never_settles_a_dollar_payment() {
     let shop = Shop::open().await;

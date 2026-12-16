@@ -180,7 +180,7 @@ fn payment_notice(row: &PaymentRow, event: PaymentEvent, f: &PaymentFacts<'_>) -
             money(row.amount.saturating_add(i64::from(code)), &row.currency)
         ));
     }
-    // No payer email: Telegram is a third party, and the console page shows it (claude4-22 S5).
+    // No payer email: Telegram is a third party, and the console page shows it.
     lines.push(format!("Reference: {}", row.reference));
     Notice {
         kind,

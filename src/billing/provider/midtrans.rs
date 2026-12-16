@@ -1,6 +1,6 @@
 //! Midtrans Core API: `POST /v2/charge`, `GET /v2/{order_id}/status`,
 //! notifications signed with `signature_key`
-//! (`briefs/reports/claude3-providers-notes.md` §1).
+//! (https://docs.midtrans.com/).
 
 use http::HeaderMap;
 use serde_json::{Value, json};

@@ -353,11 +353,11 @@ mod tests {
         assert!(text.starts_with("http://127.0.0.1:9000/oxarium-backups/?"), "{text}");
         assert!(text.contains("list-type=2") && text.contains("prefix=databases%2Fx%2F"), "{text}");
         let shared =
-            S3Client::new(&BackupStorage { prefix: "dev/claude4/".into(), ..storage }, crate::fleet::tls::provider())
+            S3Client::new(&BackupStorage { prefix: "dev/alice/".into(), ..storage }, crate::fleet::tls::provider())
                 .expect("client");
         let get = shared.presign_get("databases/x/base", SIGN_FOR);
-        assert!(get.path().ends_with("/oxarium-backups/dev/claude4/databases/x/base"), "{get}");
-        assert_eq!(shared.full("logs/a"), "dev/claude4/logs/a", "every key under BACKUP_S3_PREFIX");
+        assert!(get.path().ends_with("/oxarium-backups/dev/alice/databases/x/base"), "{get}");
+        assert_eq!(shared.full("logs/a"), "dev/alice/logs/a", "every key under BACKUP_S3_PREFIX");
         assert!(text.contains("X-Amz-Signature="), "{text}");
     }
 }

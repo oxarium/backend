@@ -1,6 +1,6 @@
 //! Xendit Payments API v3: `POST /v3/payment_requests`, lookups, refunds
 //! by `GET /v3/refunds`, notifications checked by the static
-//! `x-callback-token` (`briefs/reports/claude3-providers-notes.md` §2).
+//! `x-callback-token` (https://docs.xendit.co/).
 
 use http::HeaderMap;
 use serde_json::{Value, json};

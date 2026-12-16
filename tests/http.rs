@@ -333,7 +333,7 @@ async fn startup_accepts_migrations_of_a_newer_release() {
 
 /// A write whose audit event never reached the database (the pool timed out
 /// on the audit insert itself) recorded nothing: retryable `503 overloaded`,
-/// not `500` (claude2's demo run: 174 such 500s on console queries). One whose
+/// not `500` (under load, console queries otherwise failed with 500s). One whose
 /// audit event was written stays `500` when a later step times out: it may
 /// have committed.
 #[tokio::test]

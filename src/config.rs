@@ -67,7 +67,7 @@ pub struct BackupStorage {
     pub secret_access_key: String,
     pub force_path_style: bool,
     /// Prepended to every key the installation writes (`BACKUP_S3_PREFIX`,
-    /// e.g. `dev/claude4/`; empty by default): several installations or
+    /// e.g. `dev/alice/`; empty by default): several installations or
     /// test sessions can share one bucket. Ends with `/` when set.
     pub prefix: String,
 }
@@ -873,7 +873,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
             ok = false;
         }
         if !is_key_prefix(&key_prefix) {
-            errors.push("BACKUP_S3_PREFIX must be path segments of [A-Za-z0-9._-] such as dev/claude4/".into());
+            errors.push("BACKUP_S3_PREFIX must be path segments of [A-Za-z0-9._-] such as dev/alice/".into());
             ok = false;
         }
         ok.then(|| BackupStorage {
@@ -1622,7 +1622,7 @@ mod tests {
 
     #[test]
     fn key_prefixes() {
-        for ok in ["", "dev", "dev/claude4", "a.b_c-1/x"] {
+        for ok in ["", "dev", "dev/alice", "a.b_c-1/x"] {
             assert!(is_key_prefix(ok), "{ok}");
         }
         for bad in ["dev//x", "../x", "dev/./x", "dev x", "dév", &"a".repeat(201)] {
