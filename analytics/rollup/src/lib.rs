@@ -57,11 +57,21 @@ impl Sketch {
         match &mut self.dense {
             Some(d) => d[idx] = d[idx].max(rho),
             None => {
+                // Full: drop repeats before growing, so a visitor seen often
+                // costs one pair. Under half freed: room for as many again,
+                // which keeps the sorting amortised.
+                if self.sparse.len() == self.sparse.capacity() && !self.sparse.is_empty() {
+                    self.normalize();
+                    if let Some(d) = &mut self.dense {
+                        d[idx] = d[idx].max(rho);
+                        return;
+                    }
+                    if 2 * self.sparse.len() > self.sparse.capacity() {
+                        self.sparse.reserve(self.sparse.len());
+                    }
+                }
                 #[allow(clippy::cast_possible_truncation)]
                 self.sparse.push((idx as u16, rho));
-                if self.sparse.len() > 2 * SPARSE_MAX {
-                    self.normalize();
-                }
             }
         }
     }
@@ -467,6 +477,33 @@ pub fn hours((start, end): (i64, i64)) -> (i64, i64) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sketch_of_few_visitors_stays_small_however_many_hits() {
+        let regs: Vec<(u16, u8)> = (1..=3_u64).map(|v| register(v.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
+        let mut many = Sketch::default();
+        for i in 0..10_000 {
+            let (idx, rho) = regs[i % 3];
+            many.add(idx, rho);
+        }
+        assert!(many.sparse.capacity() <= 16, "capacity {}", many.sparse.capacity());
+        let mut once = Sketch::default();
+        for &(idx, rho) in &regs {
+            once.add(idx, rho);
+        }
+        assert_eq!(many.blob(), once.blob());
+        // Many distinct visitors still go dense, and count close.
+        let mut wide = Sketch::default();
+        for v in 0..50_000_u64 {
+            let mut x = v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let (idx, rho) = register(x ^ (x >> 31));
+            wide.add(idx, rho);
+        }
+        let n = wide.estimate();
+        assert!(wide.dense.is_some() && (45_000.0..55_000.0).contains(&n), "{n}");
+    }
 
     fn splitmix(mut x: u64) -> u64 {
         x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
