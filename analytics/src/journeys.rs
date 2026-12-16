@@ -107,15 +107,16 @@ pub(crate) fn snapshot<T>(
     conn: &mut Connection,
     f: impl FnOnce(&Connection, Option<&str>) -> Result<T, Failed>,
 ) -> Result<T, Failed> {
-    let tx = conn.transaction().map_err(|e| Failed::Internal(e.to_string()))?;
+    let tx = conn.transaction().map_err(crate::journeys::db_err)?;
     let newest: Option<String> =
-        tx.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).map_err(|e| Failed::Internal(e.to_string()))?;
+        tx.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).map_err(crate::journeys::db_err)?;
     let out = f(&tx, newest.as_deref())?;
-    tx.commit().map_err(|e| Failed::Internal(e.to_string()))?;
+    tx.commit().map_err(crate::journeys::db_err)?;
     Ok(out)
 }
 
-fn db_err(e: duckdb::Error) -> Failed {
+/// A DuckDB error as an answer: an interrupted query (the time limit) is `TooLong`.
+pub(crate) fn db_err(e: duckdb::Error) -> Failed {
     let text = e.to_string();
     if text.contains("INTERRUPT") || text.contains("nterrupted") { Failed::TooLong } else { Failed::Internal(text) }
 }

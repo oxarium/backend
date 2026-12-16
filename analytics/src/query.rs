@@ -835,9 +835,9 @@ fn run_one(
 
 /// Runs a plan: rows, totals, series, and the compared period.
 pub fn run(conn: &mut Connection, data: &Path, plan: &Plan) -> Result<Value, Failed> {
-    let tx = conn.transaction().map_err(|e| Failed::Internal(e.to_string()))?;
+    let tx = conn.transaction().map_err(crate::journeys::db_err)?;
     let newest_flush: Option<String> =
-        tx.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).map_err(|e| Failed::Internal(e.to_string()))?;
+        tx.query_row("SELECT max(id) FROM flushes", [], |r| r.get(0)).map_err(crate::journeys::db_err)?;
     let mut newest = None;
     let period = |span: Span, newest: &mut Option<String>| -> Result<Value, Failed> {
         let files = files(data, plan.environment_id, span, newest_flush.as_deref());
@@ -858,7 +858,7 @@ pub fn run(conn: &mut Connection, data: &Path, plan: &Plan) -> Result<Value, Fai
         let mut ignored = None;
         answer["compare"] = period(compared, &mut ignored)?;
     }
-    tx.commit().map_err(|e| Failed::Internal(e.to_string()))?;
+    tx.commit().map_err(crate::journeys::db_err)?;
     answer["estimated"] = json!(false);
     answer["data_until"] = newest.map_or(Value::Null, Value::String);
     Ok(answer)
