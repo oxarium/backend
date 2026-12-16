@@ -92,7 +92,8 @@ impl fmt::Debug for ForwardConfig {
 /// cloud to none) and `ANALYTICS_V2_TOKEN_FILE`.
 pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<ForwardConfig> {
     match get("ANALYTICS_V2").as_deref().map(str::to_ascii_lowercase).as_deref() {
-        None | Some("off" | "false" | "0") => return None,
+        // `embedded`: no shard (embedded.rs).
+        None | Some("off" | "false" | "0" | "embedded") => return None,
         Some("on" | "true" | "1") => {}
         Some(_) => {
             errors.push("ANALYTICS_V2 must be on or off".into());

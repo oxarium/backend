@@ -25,6 +25,10 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
         features.push("analytics");
         if config.analytics_v2.is_some() {
             features.push("analytics_v2");
+        } else if config.analytics_embedded {
+            // Embedded (self-host default): overview and realtime only.
+            features.push("analytics_v2");
+            features.push("analytics_v2_embedded");
         }
     }
     if config.auth_enabled() {

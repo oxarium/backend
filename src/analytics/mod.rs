@@ -23,6 +23,7 @@
 
 pub mod count;
 pub mod digest;
+pub mod embedded;
 pub mod erasure;
 pub mod event;
 pub mod forward;
@@ -140,6 +141,9 @@ pub struct Analytics {
     /// Analytics v2: the forwarder to `oxa-analytics`, set when the writer
     /// starts with `ANALYTICS_V2=on`.
     pub forward: std::sync::OnceLock<Arc<forward::Forward>>,
+    /// Embedded analytics (self-host default, `embedded.rs`), set when the
+    /// writer starts without a shard.
+    pub embedded: std::sync::OnceLock<Arc<embedded::Embedded>>,
 }
 
 impl Default for Analytics {
@@ -168,6 +172,7 @@ impl Analytics {
             stats: Stats::default(),
             salt: salt::Salts::default(),
             forward: std::sync::OnceLock::new(),
+            embedded: std::sync::OnceLock::new(),
         }
     }
 
@@ -338,6 +343,10 @@ async fn run(state: AppState) {
     let forwarder = analytics
         .forwarder(state.config.analytics_v2.as_ref())
         .map(|forward| (forward.clone(), forward::spawn(forward, state.clone())));
+    if forwarder.is_none() && state.config.analytics_embedded {
+        let _ = analytics.embedded.set(Arc::new(embedded::Embedded::default()));
+    }
+    let mut last_embedded = tokio::time::Instant::now();
     let mut last_log = tokio::time::Instant::now();
     let mut logged = [0_u64; 5];
     loop {
@@ -351,6 +360,9 @@ async fn run(state: AppState) {
             if let Some(forward) = analytics.forward.get() {
                 forward.enqueue(&batch);
             }
+            if let Some(embedded) = analytics.embedded.get() {
+                embedded.add(&batch, time::OffsetDateTime::now_utc());
+            }
             let events: usize = batch.iter().map(Chunk::len).sum();
             let bytes: usize = batch.iter().map(Chunk::bytes).sum();
             analytics.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -358,6 +370,15 @@ async fn run(state: AppState) {
             if last_log.elapsed() >= STATS_EVERY {
                 last_log = tokio::time::Instant::now();
                 log_stats(analytics, &mut logged);
+            }
+        }
+        let closing = analytics.closed.load(Ordering::Acquire) && analytics.queued() == 0;
+        if let Some(embedded) = analytics.embedded.get()
+            && (closing || last_embedded.elapsed() >= embedded::WRITE_EVERY)
+        {
+            last_embedded = tokio::time::Instant::now();
+            if let Err(err) = embedded.write(&state.db, time::OffsetDateTime::now_utc()).await {
+                tracing::warn!(error = %err, "embedded analytics: writing the rollups failed; retried");
             }
         }
         analytics.busy.store(false, Ordering::Release);

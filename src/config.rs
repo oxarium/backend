@@ -347,6 +347,9 @@ pub struct Config {
     pub console: ConsoleSignIn,
     /// `ANALYTICS_V2` and its shard (insights.md "Web analytics v2"); `None`: off.
     pub analytics_v2: Option<crate::analytics::forward::ForwardConfig>,
+    /// `ANALYTICS_V2=embedded`, the default without a shard outside the cloud
+    /// edition: overview and realtime answered by the backend itself.
+    pub analytics_embedded: bool,
 }
 
 impl fmt::Debug for Config {
@@ -386,6 +389,7 @@ impl fmt::Debug for Config {
             .field("status", &self.status)
             .field("console", &self.console)
             .field("analytics_v2", &self.analytics_v2)
+            .field("analytics_embedded", &self.analytics_embedded)
             .finish()
     }
 }
@@ -623,6 +627,7 @@ impl Config {
         Ok(Self {
             database_url,
             migration_database_url,
+        let analytics_embedded = analytics_v2.is_none() && crate::analytics::embedded::enabled(&get);
             db_max_connections,
             encryption_key,
             previous_encryption_keys,
@@ -668,6 +673,7 @@ impl Config {
             && !origins.contains(&own)
         {
             origins.push(own);
+            analytics_embedded,
         }
         origins
     }

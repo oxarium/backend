@@ -28,9 +28,11 @@ pub const POST_KINDS: [&str; 7] = ["query", "overview", "funnel", "retention", "
 /// `kind`: one of [`POST_KINDS`], `realtime`, `users` or `user`.
 pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: &str, body: Value) -> AppResult<Bytes> {
     ensure_enabled(state)?;
-    let Some(forward) = state.analytics.forwarder(state.config.analytics_v2.as_ref()) else {
+    let embedded = state.analytics.embedded.get().cloned();
+    let forward = state.analytics.forwarder(state.config.analytics_v2.as_ref());
+    if forward.is_none() && embedded.is_none() {
         return Err(AppError::not_supported("analytics v2"));
-    };
+    }
     let environment = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
     let (project, access) = project_access(state, caller, environment.project_id).await?;
     let sql = kind == "sql";
@@ -52,6 +54,12 @@ pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: 
         let settings = repo::analytics::settings(&state.db, project.id).await?;
         body.insert("time_zone".into(), Value::String(settings.time_zone));
     }
+    // Embedded (self-host without a shard): answered here (embedded.rs).
+    let Some(forward) = forward else {
+        let Some(embedded) = embedded else { return Err(AppError::not_supported("analytics v2")) };
+        let answer = embedded.answer(&state.db, environment.id, kind, Value::Object(body)).await?;
+        return Ok(Bytes::from(serde_json::to_vec(&answer).map_err(AppError::internal)?));
+    };
     body.insert("environment_id".into(), Value::String(environment.id.to_string()));
     let request = Bytes::from(serde_json::to_vec(&Value::Object(body)).map_err(AppError::internal)?);
     let path = format!("/internal/v1/query/{kind}");

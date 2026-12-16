@@ -28,6 +28,10 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-th
 # Database
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "derive", "macros", "migrate", "uuid", "time", "json"] }
 
+# Analytics rollups shared with oxa-analytics (sketches, answers, the realtime ring):
+# the embedded mode answers with the shard's code.
+oxa-rollup = { path = "analytics/rollup" }
+
 # Serialisation & observability
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
