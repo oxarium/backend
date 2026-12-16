@@ -25,6 +25,8 @@ struct Shard {
     erased: Vec<Value>,
     erase_done: bool,
     dropped: Vec<Uuid>,
+    /// Flush counts the shard serves, in flush order (insights.md `GET /internal/v1/counts`).
+    counts: Vec<Value>,
 }
 
 fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
@@ -57,6 +59,7 @@ fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
             StatusCode::NO_CONTENT
         }
     };
+    let counts_shard = shard.clone();
     let query = move |axum::extract::Path(kind): axum::extract::Path<String>, body: Bytes| {
         let shard = shard.clone();
         async move {
@@ -67,6 +70,26 @@ fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
                 "compare": { "totals": { "visitors": 10, "lcp_p75": 2000 } },
                 "pages": [{ "path": "/pricing", "visitors": 7 }],
             }))
+        }
+    };
+    let counts = move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+        let shard = counts_shard.clone();
+        async move {
+            let after = q
+                .unwrap_or_default()
+                .split('&')
+                .find_map(|p| p.strip_prefix("after=").map(str::to_owned))
+                .unwrap_or_default();
+            let rows: Vec<Value> = shard
+                .lock()
+                .unwrap()
+                .counts
+                .iter()
+                .filter(|c| c["flush_id"].as_str().unwrap() > after.as_str())
+                .cloned()
+                .collect();
+            let next = rows.last().map_or(after, |c| c["flush_id"].as_str().unwrap().to_owned());
+            axum::Json(json!({ "counts": rows, "next": next }))
         }
     };
     let files = move |axum::extract::Path(env): axum::extract::Path<Uuid>| async move {
@@ -81,6 +104,7 @@ fn serve(path: &Path, shard: Arc<Mutex<Shard>>) -> tokio::task::JoinHandle<()> {
         .route("/internal/v1/ingest", axum::routing::post(ingest))
         .route("/internal/v1/query/{kind}", axum::routing::post(query))
         .route("/internal/v1/erase", axum::routing::post(erase))
+        .route("/internal/v1/counts", axum::routing::get(counts))
         .route("/internal/v1/environments/{id}", axum::routing::delete(drop_env))
         .route("/internal/v1/environments/{id}/files", axum::routing::get(files))
         .route("/internal/v1/files/{*path}", axum::routing::get(file));
@@ -359,6 +383,86 @@ async fn settings_exports_and_digests() {
     assert_eq!(digest.to, common::OWNER_EMAIL);
     assert!(digest.text.contains("Visitors: 12 (+20%)") && digest.text.contains("/pricing"), "{}", digest.text);
     assert!(digest.text.contains("LCP p75 got worse"), "{}", digest.text);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stored v2 events feed the `analytics_events` meter once per shard and flush; an environment
+/// without v2 counts keeps its v1 page views (platform-billing.md "Meters").
+#[tokio::test]
+async fn stored_events_feed_the_usage_meter_once() {
+    use oxarium_backend::analytics::meter;
+    let dir = std::env::temp_dir().join(format!("oxa-meter-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("analytics.sock");
+    let app = TestApp::spawn_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
+        env.insert("ANALYTICS_V2".to_owned(), "on".to_owned());
+        env.insert("ANALYTICS_V2_SHARD".to_owned(), format!("unix:{}", socket.display()));
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let (project, site) = app.create_project(&owner.auth, ws, "Site").await;
+    let staging = app.create_environment(&owner.auth, project, "staging").await;
+    let legacy = app.create_environment(&owner.auth, project, "legacy").await;
+    let shard = Arc::new(Mutex::new(Shard::default()));
+    let server = serve(&socket, shard.clone());
+    let forward = app.state.analytics.forwarder(app.state.config.analytics_v2.as_ref()).unwrap();
+    forward.map.resolve(&app.state.db, &app.state.keyring, site).await.unwrap().unwrap();
+
+    // Today in WIB, the meter's day.
+    let today = (time::OffsetDateTime::now_utc() + time::Duration::hours(7)).date().to_string();
+    let row = |flush: &str, env: Uuid, events: i64| {
+        json!({ "flush_id": flush, "environment_id": env, "workspace_id": null, "project_id": null,
+                "day": today, "events": events })
+    };
+    shard.lock().unwrap().counts = vec![
+        row("01a", site, 40),
+        row("01b", site, 2),
+        row("01b", staging, 5),
+        // An environment the control plane doesn't know, and the shard knows no owner of: skipped.
+        row("01b", Uuid::now_v7(), 9),
+    ];
+    // v1 page views: staging has v2 counts, so they are not counted; legacy has none.
+    for (env, views) in [(staging, 100), (legacy, 30)] {
+        sqlx::query(
+            "INSERT INTO analytics_daily (environment_id, day, dimension, key, pageviews) VALUES ($1, $2::date, 0, '', $3)",
+        )
+        .bind(env)
+        .bind(&today)
+        .bind(views)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    }
+    let events = async || -> f64 {
+        let r = app.get(&format!("/v1/workspaces/{ws}/usage"), &owner.auth).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let meters = r.body["meters"].as_array().unwrap();
+        let m = meters.iter().find(|m| m["meter"] == "analytics_events").expect("the meter");
+        m["quantity"].as_f64().unwrap()
+    };
+    assert_eq!(events().await, 130.0, "v1 only before the first read");
+
+    meter::tick(&app.state).await;
+    assert_eq!(count(&app, "SELECT count(*) FROM analytics_event_counts").await, 3);
+    assert_eq!(events().await, 40.0 + 2.0 + 5.0 + 30.0);
+    // Read again: nothing new after the cursor.
+    meter::tick(&app.state).await;
+    assert_eq!(events().await, 77.0);
+    // A shard answering the same flushes again (a lost cursor): stored once.
+    sqlx::query("DELETE FROM analytics_count_cursors").execute(&app.owner_db).await.unwrap();
+    meter::tick(&app.state).await;
+    assert_eq!(events().await, 77.0);
+    // A later flush moves the meter.
+    shard.lock().unwrap().counts.push(row("01c", site, 3));
+    meter::tick(&app.state).await;
+    assert_eq!(events().await, 80.0);
+    let cursor: String =
+        sqlx::query_scalar("SELECT flush_id FROM analytics_count_cursors").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(cursor, "01c");
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

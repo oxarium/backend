@@ -321,9 +321,15 @@ pub async fn month(
     .fetch_all(db)
     .await?;
     let derived: Vec<(Uuid, String, f64)> = sqlx::query_as(
-        "SELECT e.project_id, 'analytics_events', sum(a.pageviews)::float8 \
+        "SELECT c.project_id, 'analytics_events', sum(c.events)::float8 \
+         FROM analytics_event_counts c WHERE c.workspace_id = $1 AND c.day BETWEEN $2 AND $3 GROUP BY c.project_id \
+         UNION ALL \
+         SELECT e.project_id, 'analytics_events', sum(a.pageviews)::float8 \
          FROM analytics_daily a JOIN environments e ON e.id = a.environment_id JOIN projects p ON p.id = e.project_id \
-         WHERE p.workspace_id = $1 AND a.day BETWEEN $2 AND $3 AND a.dimension IN (0, 5) GROUP BY e.project_id \
+         WHERE p.workspace_id = $1 AND a.day BETWEEN $2 AND $3 AND a.dimension IN (0, 5) \
+           AND NOT EXISTS (SELECT 1 FROM analytics_event_counts c WHERE c.environment_id = a.environment_id \
+                             AND c.day BETWEEN $2 AND $3) \
+         GROUP BY e.project_id \
          UNION ALL \
          SELECT b.project_id, 'build_minutes', sum(extract(epoch FROM b.finished_at - b.started_at))::float8 / 60 \
          FROM builds b WHERE b.workspace_id = $1 AND b.finished_at IS NOT NULL AND b.started_at IS NOT NULL \

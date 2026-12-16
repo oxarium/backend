@@ -27,6 +27,7 @@ pub mod erasure;
 pub mod event;
 pub mod forward;
 pub mod identity;
+pub mod meter;
 pub mod numbers;
 pub mod pin;
 pub mod retention;

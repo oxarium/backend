@@ -35,6 +35,7 @@ pub async fn run_once(state: &AppState) {
     crate::analytics::maintenance(state).await;
     // Analytics erasures and purges to the shards (insights.md "Erasure tombstones").
     crate::analytics::erasure::tick(state).await;
+    crate::analytics::meter::tick(state).await;
     crate::analytics::retention::tick(state).await;
     crate::analytics::digest::tick(state).await;
     crate::service::analytics_delivery::tick(state).await;
