@@ -105,8 +105,15 @@ pub async fn resync(state: &AppState) {
 pub async fn run_listener(state: AppState) {
     let mut ticker = tokio::time::interval(RESYNC_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Its own connection: from the shared pool it would hold one of the
+    // `DB_MAX_CONNECTIONS` for good (the same one Postgres process either way).
+    let listen_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .acquire_timeout(Duration::from_secs(15))
+        .connect_lazy_with((*state.db.connect_options()).clone());
     loop {
-        let mut listener = match PgListener::connect_with(&state.db).await {
+        let mut listener = match PgListener::connect_with(&listen_pool).await {
             Ok(listener) => listener,
             Err(err) => {
                 tracing::warn!(error = %err, "cannot open the LISTEN connection; retrying");
