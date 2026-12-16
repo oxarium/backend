@@ -18,6 +18,7 @@ mod sql;
 mod store;
 mod sync;
 mod tls;
+mod users;
 
 use std::os::unix::fs::PermissionsExt;
 

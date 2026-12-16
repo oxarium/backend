@@ -120,6 +120,8 @@ pub fn router(app: App) -> Router {
         .route("/internal/v1/query/funnel", post(query_funnel))
         .route("/internal/v1/query/retention", post(query_retention))
         .route("/internal/v1/query/paths", post(query_paths))
+        .route("/internal/v1/query/users", post(query_users))
+        .route("/internal/v1/query/user", post(query_user))
         .route("/internal/v1/query/sql", post(query_sql))
         .route("/internal/v1/query/attribution", post(query_attribution))
         .route("/internal/v1/erase", post(erase))
@@ -564,6 +566,32 @@ async fn query_paths(State(app): State<App>, body: Bytes) -> Response {
         return r;
     }
     answer(app.readers.run(env, move |conn, data| journeys::paths(conn, data, q, now())).await)
+}
+
+/// Identified users (users.rs).
+async fn query_users(State(app): State<App>, body: Bytes) -> Response {
+    let q: crate::users::Users = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
+    answer(app.readers.run(env, move |conn, data| crate::users::users(conn, data, q, now())).await)
+}
+
+/// One user's timeline (users.rs).
+async fn query_user(State(app): State<App>, body: Bytes) -> Response {
+    let q: crate::users::User = match parse(&body) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let env = q.environment_id;
+    if let Some(r) = moved(&app, env) {
+        return r;
+    }
+    answer(app.readers.run(env, move |conn, data| crate::users::user(conn, data, q, now())).await)
 }
 
 async fn query_sql(State(app): State<App>, body: Bytes) -> Response {
