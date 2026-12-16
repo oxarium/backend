@@ -61,6 +61,9 @@ pub struct Due {
     pub checkout: Option<PlatformCheckout>,
     #[serde(skip)]
     pub due_key: String,
+    /// The part of `amount` that pays a negative credit balance (usage above the plan).
+    #[serde(skip)]
+    pub deficit: i64,
 }
 
 /// A platform payment's payer uploaded a transfer proof: it waits for an operator (admin.md
@@ -256,7 +259,7 @@ pub fn add_month(at: OffsetDateTime) -> OffsetDateTime {
     local.replace_date(date).to_offset(time::UtcOffset::UTC)
 }
 
-async fn plan_price(db: &sqlx::PgPool, plan: &str, currency: &str) -> AppResult<i64> {
+pub(super) async fn plan_price(db: &sqlx::PgPool, plan: &str, currency: &str) -> AppResult<i64> {
     let price: Option<i64> = sqlx::query_scalar(
         "SELECT CASE WHEN $2 = 'USD' THEN price_usd ELSE price_idr END FROM platform_plans WHERE plan = $1",
     )
@@ -283,11 +286,14 @@ struct Billing {
     period_end: Option<OffsetDateTime>,
     renewal_notice: Option<String>,
     currency: String,
+    credit_idr: i64,
+    credit_due_since: Option<OffsetDateTime>,
 }
 
 macro_rules! billing_columns {
     () => {
-        "name, slug, status, pending_plan, period_start, period_end, renewal_notice, COALESCE(currency, 'IDR') AS currency"
+        "name, slug, status, pending_plan, period_start, period_end, renewal_notice, COALESCE(currency, 'IDR') AS currency, \
+         credit_idr, credit_due_since"
     };
 }
 
@@ -322,6 +328,7 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
             amount_idr: idr(amount, &row.currency),
             currency: row.currency.clone(),
             checkout: None,
+            deficit: 0,
         }));
     }
     let current = plan_after(db, workspace_id, now).await?;
@@ -332,6 +339,22 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
     // Once the period is overdue only its renewal is due; upgrades and add-ons wait for it.
     if row.period_end.is_some_and(|end| end <= now) {
         return renewal_due(db, workspace_id, row, now).await;
+    }
+    // Usage drawn below zero as large as the plan's price is due at once (platform-billing.md
+    // "Usage above the plan"); smaller deficits are owed with the renewal.
+    let deficit = (-row.credit_idr).max(0);
+    if deficit > 0 && deficit >= plan_price(db, &current, &row.currency).await.unwrap_or(0) {
+        let since = row.credit_due_since.map_or_else(|| "now".to_owned(), |at| at.unix_timestamp().to_string());
+        return Ok(Some(Due {
+            purpose: "usage".into(),
+            due_key: format!("usage:{workspace_id}:{since}"),
+            plan: None,
+            amount: deficit,
+            amount_idr: idr(deficit, &row.currency),
+            currency: row.currency.clone(),
+            checkout: None,
+            deficit,
+        }));
     }
     let period = row.period_end.map(|e| e.unix_timestamp().to_string()).unwrap_or_else(|| "none".into());
     let left = |difference: i64| match (row.period_start, row.period_end) {
@@ -358,6 +381,7 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
                 amount_idr: idr(amount, &row.currency),
                 currency: row.currency.clone(),
                 checkout: None,
+                deficit: 0,
             }));
         }
     }
@@ -385,6 +409,7 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
             amount_idr: idr(amount, &row.currency),
             currency: row.currency.clone(),
             checkout: None,
+            deficit: 0,
         }));
     }
     renewal_due(db, workspace_id, row, now).await
@@ -413,6 +438,8 @@ async fn renewal_due(
     if amount <= 0 {
         return Ok(None);
     }
+    let deficit = (-row.credit_idr).max(0);
+    amount += deficit;
     Ok(Some(Due {
         purpose: "renewal".into(),
         due_key: renewal_key(workspace_id, end),
@@ -421,6 +448,7 @@ async fn renewal_due(
         amount_idr: idr(amount, &row.currency),
         currency: row.currency.clone(),
         checkout: None,
+        deficit,
     }))
 }
 
@@ -584,7 +612,7 @@ pub async fn checkout_due(state: &AppState, workspace_id: Uuid, payer_email: &st
     create_payment(state, workspace_id, &due, payer_email).await
 }
 
-async fn create_payment(
+pub(super) async fn create_payment(
     state: &AppState,
     workspace_id: Uuid,
     due: &Due,
@@ -790,7 +818,9 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
     // What it bought, for its invoice (platform-billing.md "Prepaid plans").
     let mut line = None;
     // The same item in the workspace's present currency (an operator may have changed it).
-    let due = due.filter(|d| d.due_key == link.due_key && d.currency == link.currency);
+    // Credit and usage payments add to the balance whatever is due (the else branch below).
+    let due = due.filter(|d| d.due_key == link.due_key && d.currency == link.currency && d.purpose != "usage");
+    let topup = matches!(link.purpose.as_str(), "credit" | "usage");
     if let (Some(row), Some(due)) = (&workspace, due.as_ref().filter(|d| d.purpose == "add_on")) {
         // Each pending size it paid for applies; the controller replaces the instances.
         let catalog = crate::compute::sizes::catalog();
@@ -858,6 +888,15 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         if due.purpose != "renewal" {
             super::service::start_plan_at(&mut tx, link.workspace_id, plan, now).await?;
         }
+        // What the renewal paid above the plan pays the negative balance it carried.
+        let paid_above = (link.amount_idr - (due.amount - due.deficit)).max(0);
+        if paid_above > 0 {
+            sqlx::query("UPDATE workspaces SET credit_idr = credit_idr + $2 WHERE id = $1")
+                .bind(link.workspace_id)
+                .bind(paid_above)
+                .execute(&mut *tx)
+                .await?;
+        }
         settle(&mut tx, link.payment_id, "applied").await?;
         let name = plan_name(plan);
         line = Some(if due.purpose == "upgrade" {
@@ -906,11 +945,39 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
         // Credit is in the workspace's currency: a payment in another one is left to operators.
         let same_currency = workspace.as_ref().is_some_and(|w| w.currency == link.currency);
         if same_currency {
-            sqlx::query("UPDATE workspaces SET credit_idr = credit_idr + $2, updated_at = now() WHERE id = $1")
-                .bind(link.workspace_id)
-                .bind(link.amount_idr)
-                .execute(&mut *tx)
+            // A top-up is the size `credit_low` measures against.
+            sqlx::query(
+                "UPDATE workspaces SET credit_idr = credit_idr + $2, \
+                     credit_last_topup = CASE WHEN $3 THEN $2 ELSE credit_last_topup END, updated_at = now() \
+                 WHERE id = $1",
+            )
+            .bind(link.workspace_id)
+            .bind(link.amount_idr)
+            .bind(link.purpose == "credit")
+            .execute(&mut *tx)
+            .await?;
+            // Suspended for unpaid usage (its period still runs): back once nothing is owed.
+            if let Some(row) = &workspace
+                && row.status == "suspended"
+                && row.credit_due_since.is_some()
+                && row.period_end.is_none_or(|end| end > now)
+                && row.credit_idr + link.amount_idr >= 0
+            {
+                sqlx::query("UPDATE workspaces SET status = 'active', credit_due_since = NULL WHERE id = $1")
+                    .bind(link.workspace_id)
+                    .execute(&mut *tx)
+                    .await?;
+                resumed = true;
+                repo::audit::insert(
+                    &mut *tx,
+                    &audit.event(Some(link.workspace_id), "workspace.resumed").resource(Resource::new(
+                        "workspace",
+                        link.workspace_id,
+                        &row.name,
+                    )),
+                )
                 .await?;
+            }
         }
         settle(&mut tx, link.payment_id, "credited").await?;
         if workspace.is_some() {
@@ -920,6 +987,7 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
                 description: match (link.purpose.as_str(), same_currency) {
                     (_, false) => format!("Payment in {}, settled by the operators", link.currency),
                     ("credit", true) => "Prepaid credit".to_owned(),
+                    ("usage", true) => "Usage above the plan".to_owned(),
                     (_, true) => "Prepaid credit (paid for something no longer due)".to_owned(),
                 },
             });
@@ -928,6 +996,7 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             "reason": match (&workspace, same_currency) {
                 (None, _) => "workspace_gone",
                 (Some(_), false) => "other_currency",
+                (Some(_), true) if topup => "topup",
                 (Some(_), true) => "not_due",
             },
             "purpose": link.purpose,
@@ -940,8 +1009,10 @@ async fn apply(state: &AppState, link: &PaymentLink) -> AppResult<()> {
             &audit.event(workspace.as_ref().map(|_| link.workspace_id), "workspace.credit_added").meta(meta.clone()),
         )
         .await?;
-        tracing::warn!(workspace_id = %link.workspace_id, payment_id = %link.payment_id, %meta,
-            "platform payment paid for nothing due: credited, operators should check");
+        if !(topup && same_currency) {
+            tracing::warn!(workspace_id = %link.workspace_id, payment_id = %link.payment_id, %meta,
+                "platform payment paid for nothing due: credited, operators should check");
+        }
     }
     let bought = line.as_ref().and_then(|l| l.plan.clone());
     let invoice = match line {

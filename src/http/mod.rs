@@ -111,6 +111,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/plan", get(platform::plan).post(platform::change_plan))
         .route("/v1/workspaces/{workspace_id}/limits", get(platform::limits))
         .route("/v1/workspaces/{workspace_id}/plan/checkout", post(platform::plan_checkout))
+        .route("/v1/workspaces/{workspace_id}/credit/checkout", post(platform::credit_checkout))
         .route("/v1/plans", get(platform::plans))
         .route("/v1/workspaces/{workspace_id}/usage", get(platform::usage))
         .route("/v1/workspaces/{workspace_id}/invoices", get(platform::invoices))

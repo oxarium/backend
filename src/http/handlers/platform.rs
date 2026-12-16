@@ -56,6 +56,16 @@ pub async fn plan_checkout(
     Ok(Json(service::plan_checkout(&state, &human.caller, path_id(&workspace_id)?).await?))
 }
 
+/// `POST /v1/workspaces/{id}/credit/checkout`: a checkout that tops up the prepaid credit.
+pub async fn credit_checkout(
+    State(state): State<AppState>,
+    human: Human,
+    Path(workspace_id): Path<String>,
+    ApiJson(req): ApiJson<crate::platform::credit::TopUp>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(crate::platform::credit::topup_checkout(&state, &human.caller, path_id(&workspace_id)?, req).await?))
+}
+
 pub async fn usage(
     State(state): State<AppState>,
     Auth(caller): Auth,

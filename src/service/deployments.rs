@@ -175,6 +175,10 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
     }
     // A workspace pending or suspended for its plan's payment starts nothing.
     crate::platform::prepaid::require_running(&mut *conn, env.workspace_id).await?;
+    // A new build waits for credit once it is used up (platform-billing.md "Usage above the plan").
+    if plan.fill.is_none() && plan.source_deployment_id.is_none() && state.config.platform.enabled {
+        crate::platform::credit::require_credit(&mut *conn, env.workspace_id).await?;
+    }
     // A deploy starts the project: the account's active Free projects (prd.md "Cloud plans").
     if plan.failure.is_none() {
         crate::platform::free::ensure_active_room(&mut *conn, state, env.workspace_id, env.project_id).await?;

@@ -7,6 +7,7 @@
 //! is on `self_host`, and no invoices are made.
 
 pub mod cloud_switch;
+pub mod credit;
 pub mod free;
 pub mod gateways;
 pub mod invoices;
@@ -194,6 +195,12 @@ pub async fn maintenance(state: &AppState) {
         && let Err(err) = prepaid::tick(state).await
     {
         tracing::warn!(error = %err, "prepaid plan payments failed");
+    }
+    // Usage above the plan is drawn from prepaid credit once an hour.
+    match credit::draw(state, OffsetDateTime::now_utc()).await {
+        Ok(0) => {}
+        Ok(n) => tracing::debug!(workspaces = n, "credit drawn"),
+        Err(err) => tracing::warn!(error = %err, "credit draw failed"),
     }
     // Resources follow the plan in force (a period that started or ended).
     match limits::sweep(state).await {
