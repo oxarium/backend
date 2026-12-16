@@ -42,7 +42,7 @@ pub struct Rule {
 
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
-pub static RULES: [Rule; 8] = [
+pub static RULES: [Rule; 9] = [
     Rule { name: "deploy_failed", locked: false, thresholds: &[], quiet: None, manual: false, sql: DEPLOY_FAILED },
     Rule {
         name: "error_spike",
@@ -86,6 +86,7 @@ pub static RULES: [Rule; 8] = [
         manual: true,
         sql: LEDGER_INTEGRITY,
     },
+    Rule { name: "credit_low", locked: false, thresholds: &[], quiet: None, manual: false, sql: CREDIT_LOW },
 ];
 
 pub fn rule(name: &str) -> Option<&'static Rule> {
@@ -206,6 +207,19 @@ SELECT c.workspace_id, c.id::text AS key, 'payment_connection' AS target_type, c
        jsonb_build_object('provider', c.provider, 'mode', c.mode, 'message', c.status_message) AS details
   FROM billing_connections c
  WHERE c.status = 'error' AND c.enabled";
+
+/// Prepaid credit at or below 20 % of the last top-up (platform-billing.md "Usage above the
+/// plan"); a top-up resolves it. Amounts are minor units of the workspace's currency.
+const CREDIT_LOW: &str = "\
+SELECT w.id AS workspace_id, w.id::text AS key, 'workspace' AS target_type, w.id::text AS target_id,
+       w.name AS target_name, NULL::uuid AS project_id, NULL::uuid AS environment_id,
+       CASE WHEN w.credit_idr <= 0 THEN format('The credit of %s is used up', w.name)
+            ELSE format('The credit of %s is low', w.name) END AS summary,
+       jsonb_build_object('balance', w.credit_idr, 'last_topup', w.credit_last_topup,
+                          'currency', COALESCE(w.currency, 'IDR')) AS details
+  FROM workspaces w
+ WHERE w.credit_last_topup IS NOT NULL AND w.status <> 'pending_deletion'
+   AND w.credit_idr <= w.credit_last_topup / 5";
 
 /// Fewer than 10 days left (renewal starts at 30, so this means renewals
 /// have been failing for weeks).
@@ -686,8 +700,9 @@ mod tests {
 
     #[test]
     fn defaults_fill_in_and_locked_rules_stay_on() {
-        let [_, spike, _, crash, _, _, _, ledger] = &RULES;
+        let [_, spike, _, crash, _, _, _, ledger, credit] = &RULES;
         assert_eq!((spike.name, crash.name, ledger.name), ("error_spike", "crash_loop", "ledger_integrity_failed"));
+        assert_eq!(credit.name, "credit_low");
         let s = Setting::of(spike, Some((true, json!({ "min_errors": 5 }))));
         assert_eq!(Value::Object(s.thresholds), json!({ "error_rate": 0.05, "min_errors": 5.0 }));
         assert!(Setting::of(ledger, Some((false, json!({})))).enabled);

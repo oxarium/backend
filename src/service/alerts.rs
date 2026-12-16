@@ -163,9 +163,11 @@ async fn stored_settings(state: &AppState, workspace_id: Uuid) -> AppResult<Vec<
         .await?)
 }
 
-fn rules_view(stored: &[(String, bool, Value)]) -> Vec<Value> {
+/// The rules a workspace sees: `credit_low` only with platform billing on (cloud mode).
+fn rules_view(state: &AppState, stored: &[(String, bool, Value)]) -> Vec<Value> {
     RULES
         .iter()
+        .filter(|rule| state.config.platform.enabled || rule.name != "credit_low")
         .map(|rule| {
             let s = stored.iter().find(|(name, _, _)| name == rule.name).map(|(_, e, t)| (*e, t.clone()));
             let setting = Setting::of(rule, s);
@@ -178,7 +180,7 @@ fn rules_view(stored: &[(String, bool, Value)]) -> Vec<Value> {
 pub async fn rules(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Vec<Value>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::AlertRead)?;
-    Ok(rules_view(&stored_settings(state, workspace_id).await?))
+    Ok(rules_view(state, &stored_settings(state, workspace_id).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,7 +269,7 @@ pub async fn put_rules(
     .await?;
     tx.commit().await?;
     alerts::poke();
-    Ok(rules_view(&stored_settings(state, workspace_id).await?))
+    Ok(rules_view(state, &stored_settings(state, workspace_id).await?))
 }
 
 // ------------------------------------------------------------------ channels
