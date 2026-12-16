@@ -244,6 +244,10 @@ impl TestApp {
         let mut env = base_env(&runtime_url(&admin, &name));
         env.insert("MIGRATION_DATABASE_URL".to_owned(), database_url(&admin, &name));
         customize(&mut env);
+        // A pool size for the whole run (e.g. the self-host default), over each test's own.
+        if let Ok(n) = std::env::var("OXA_TEST_DB_MAX_CONNECTIONS") {
+            env.insert("DB_MAX_CONNECTIONS".to_owned(), n);
+        }
         // Platform billing exists only in cloud mode; a test that turns it on is a cloud test.
         if env.get("PLATFORM_BILLING").is_some_and(|v| v == "on") {
             env.entry("OXARIUM_EDITION".to_owned()).or_insert_with(|| "cloud".to_owned());

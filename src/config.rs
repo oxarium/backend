@@ -291,6 +291,9 @@ pub struct Config {
     /// Owner connection used for migrations; `None` = use `database_url`.
     pub migration_database_url: Option<String>,
     pub db_max_connections: u32,
+    /// `DB_CONNECTION_LIFETIME_SECS`: a pool connection is replaced after this long, so the
+    /// server process's caches start over (a small server sets it low).
+    pub db_connection_lifetime: Duration,
     pub encryption_key: KeyMaterial,
     pub previous_encryption_keys: Vec<KeyMaterial>,
     pub bind_addr: SocketAddr,
@@ -358,6 +361,7 @@ impl fmt::Debug for Config {
             .field("database_url", &"<redacted>")
             .field("migration_database_url", &self.migration_database_url.as_ref().map(|_| "<redacted>"))
             .field("db_max_connections", &self.db_max_connections)
+            .field("db_connection_lifetime", &self.db_connection_lifetime)
             .field("encryption_key", &self.encryption_key)
             .field("previous_encryption_keys", &self.previous_encryption_keys)
             .field("bind_addr", &self.bind_addr)
@@ -562,6 +566,13 @@ impl Config {
         let log_level = get("LOG_LEVEL").or_else(|| get("RUST_LOG")).unwrap_or_else(|| "info".into());
 
         let db_max_connections = parse_num(get("DB_MAX_CONNECTIONS"), 5, 1..=500, "DB_MAX_CONNECTIONS", &mut errors);
+        let db_connection_lifetime = Duration::from_secs(parse_num(
+            get("DB_CONNECTION_LIFETIME_SECS"),
+            1800,
+            60..=86_400,
+            "DB_CONNECTION_LIFETIME_SECS",
+            &mut errors,
+        ));
         let request_timeout_secs =
             parse_num(get("REQUEST_TIMEOUT_SECS"), 30, 1..=300, "REQUEST_TIMEOUT_SECS", &mut errors);
         let password_hash_concurrency =
@@ -640,6 +651,7 @@ impl Config {
             database_url,
             migration_database_url,
             db_max_connections,
+            db_connection_lifetime,
             encryption_key,
             previous_encryption_keys,
             bind_addr,
@@ -1827,11 +1839,12 @@ mod tests {
             ("COOKIE_SECURE", "maybe"),
             ("SETUP_TOKEN", "short"),
             ("DB_MAX_CONNECTIONS", "0"),
+            ("DB_CONNECTION_LIFETIME_SECS", "5"),
         ])
         .err()
         .map(|e| e.0)
         .unwrap_or_default();
-        assert_eq!(err.len(), 6, "{err:?}");
+        assert_eq!(err.len(), 7, "{err:?}");
     }
 
     #[test]
@@ -1845,6 +1858,7 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         assert!(cfg.require_mfa);
+        assert_eq!(cfg.db_connection_lifetime, Duration::from_secs(1800));
         assert_eq!(cfg.fleet.public_url, "https://localhost:8443");
         assert_eq!(cfg.fleet.overlay_cidr.to_string(), "10.90.0.0/16");
         assert_eq!(cfg.fleet.instance_cidr.to_string(), "10.96.0.0/12");

@@ -66,7 +66,8 @@ fn startup_migrator() -> sqlx::migrate::Migrator {
 /// Opens the connection pool, retrying for up to `wait` while the database
 /// comes up.
 pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Error> {
-    let pool = connect_url(&config.database_url, config.db_max_connections, wait).await?;
+    let pool =
+        connect_url(&config.database_url, config.db_max_connections, config.db_connection_lifetime, wait).await?;
     tokio::spawn(shrink_idle(pool.clone(), Duration::from_secs(10), 6));
     Ok(pool)
 }
@@ -104,7 +105,12 @@ pub async fn shrink_idle(pool: PgPool, every: Duration, samples: u32) {
     }
 }
 
-async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<PgPool, sqlx::Error> {
+async fn connect_url(
+    url: &str,
+    max_connections: u32,
+    lifetime: Duration,
+    wait: Duration,
+) -> Result<PgPool, sqlx::Error> {
     let options: PgConnectOptions = url.parse()?;
     let options = options.application_name("oxarium-backend");
     let deadline = tokio::time::Instant::now() + wait;
@@ -119,6 +125,9 @@ async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<
             // pool shrinks back to one within a minute (1 GB servers). Under
             // light periodic work `shrink_idle` does it (see there).
             .idle_timeout(Duration::from_secs(60))
+            // A busy connection's server process keeps every relation and plan it has seen
+            // cached (several MB): replacing it after `lifetime` starts those over.
+            .max_lifetime(lifetime)
             .connect_with(options.clone())
             .await;
         match attempt {
@@ -141,7 +150,7 @@ async fn connect_url(url: &str, max_connections: u32, wait: Duration) -> Result<
 pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> Result<(), String> {
     match config.migration_database_url.as_deref() {
         Some(url) => {
-            let owner = connect_url(url, 2, wait).await.map_err(|e| format!("migration database: {e}"))?;
+            let owner = connect_url(url, 2, Duration::from_secs(1800), wait).await.map_err(|e| format!("migration database: {e}"))?;
             startup_migrator().run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
             let (owner_role,): (String,) =
                 sqlx::query_as("SELECT current_user::text").fetch_one(&owner).await.map_err(|e| e.to_string())?;
