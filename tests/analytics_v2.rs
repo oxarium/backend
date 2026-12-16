@@ -254,6 +254,22 @@ async fn v2_answers_check_access_and_ask_the_shard() {
     let r = app.get(&format!("{base}/realtime"), &owner.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["got"], json!({ "environment_id": environment }));
+    // Identified users and a timeline: GET with query parameters.
+    let r = app.get(&format!("{base}/users?last=30d&search=u&sort=revenue&limit=20"), &owner.auth).await;
+    assert_eq!((r.status, r.body["kind"].as_str()), (StatusCode::OK, Some("users")), "{}", r.text);
+    assert_eq!(
+        r.body["got"],
+        json!({ "environment_id": environment, "range": { "last": "30d" }, "search": "u", "sort": "revenue",
+                "limit": 20, "time_zone": "Asia/Jakarta" })
+    );
+    let r = app.get(&format!("{base}/users/u%201?before=2026-12-01T00:00:00Z&limit=5"), &owner.auth).await;
+    assert_eq!((r.status, r.body["kind"].as_str()), (StatusCode::OK, Some("user")), "{}", r.text);
+    assert_eq!((r.body["got"]["user_id"].as_str(), r.body["got"]["limit"].as_i64()), (Some("u 1"), Some(5)));
+    assert_eq!(
+        app.get(&format!("{base}/users?last=7d&from=2026-12-01"), &owner.auth).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(app.get(&format!("{base}/users/u1?sort=events"), &owner.auth).await.status, StatusCode::BAD_REQUEST);
 
     // The caller cannot pick another environment through the body.
     let r = app
@@ -298,4 +314,90 @@ async fn v2_answers_check_access_and_ask_the_shard() {
     let meta = app.get("/v1/meta", &owner.auth).await;
     assert!(meta.text.contains("analytics_v2"), "{}", meta.text);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn annotations_are_notes_and_production_deployments() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+        env.insert("HTTP_ROUTER_IMAGE".to_owned(), "registry.example/oxarium-http-router:0.4.0".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, environment) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let r = app
+        .patch(
+            &format!("/v1/projects/{project}/analytics/settings"),
+            &owner.auth,
+            json!({ "time_zone": "Asia/Jakarta" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let base = format!("/v1/projects/{project}/analytics/annotations");
+
+    let r = app.post(&base, &owner.auth, json!({ "date": "2026-12-01", "text": "Black Friday email" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let note = r.body["id"].as_str().unwrap().to_owned();
+    assert_eq!((r.body["kind"].as_str(), r.body["date"].as_str()), (Some("note"), Some("2026-12-01")));
+    for bad in [json!({ "date": "2026-13-01", "text": "x" }), json!({ "date": "2026-12-01", "text": " " })] {
+        assert_eq!(app.post(&base, &owner.auth, bad).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    // A release that went live at 18:30 UTC is on the next day in Jakarta;
+    // a failed one and a preview are not annotations.
+    let preview: Uuid = sqlx::query_scalar(
+        "INSERT INTO environments (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, 'pr-1', 'preview') RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .bind(owner.workspace_id)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    for (number, env, status) in [(1, environment, "ready"), (2, environment, "failed"), (1, preview, "ready")] {
+        sqlx::query(
+            "INSERT INTO deployments (id, number, workspace_id, project_id, environment_id, status, source_type, git, \
+             created_by_type, created_by_name, switched_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'git', $7, 'system', 'github', '2026-12-01T18:30:00Z')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(number)
+        .bind(owner.workspace_id)
+        .bind(project)
+        .bind(env)
+        .bind(status)
+        .bind(json!({ "sha": "0123456789abcdef0123456789abcdef01234567", "message": "Faster checkout" }))
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    }
+    let r = app.get(&format!("{base}?from=2026-11-25&to=2026-12-05"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let data = r.body["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2, "{}", r.text);
+    assert_eq!((data[0]["kind"].as_str(), data[0]["text"].as_str()), (Some("note"), Some("Black Friday email")));
+    assert_eq!(
+        (data[1]["kind"].as_str(), data[1]["date"].as_str(), data[1]["text"].as_str()),
+        (Some("deployment"), Some("2026-12-02"), Some("Deployment #1: Faster checkout"))
+    );
+    assert_eq!(
+        app.get(&format!("{base}?from=2026-12-05&to=2026-12-01"), &owner.auth).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Viewers read; developers and up write.
+    let viewer = app.add_member(&owner.auth, owner.workspace_id, "viewer@example.test", "viewer").await;
+    assert_eq!(app.get(&format!("{base}?from=2026-11-25&to=2026-12-05"), &viewer.auth).await.status, StatusCode::OK);
+    let r = app.post(&base, &viewer.auth, json!({ "date": "2026-12-01", "text": "mine" })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(app.delete(&format!("{base}/{note}"), &viewer.auth).await.status, StatusCode::FORBIDDEN);
+
+    assert_eq!(app.delete(&format!("{base}/{note}"), &owner.auth).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(app.delete(&format!("{base}/{note}"), &owner.auth).await.status, StatusCode::NOT_FOUND);
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE action LIKE 'analytics.annotation_%' ORDER BY occurred_at",
+    )
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(audit, ["analytics.annotation_created", "analytics.annotation_deleted"]);
 }

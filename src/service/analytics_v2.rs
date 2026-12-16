@@ -25,7 +25,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 /// The answers asked with `POST`.
 pub const POST_KINDS: [&str; 7] = ["query", "overview", "funnel", "retention", "paths", "sql", "attribution"];
 
-/// `kind`: one of [`POST_KINDS`], or `realtime`.
+/// `kind`: one of [`POST_KINDS`], `realtime`, `users` or `user`.
 pub async fn ask(state: &AppState, caller: &Caller, environment_id: Uuid, kind: &str, body: Value) -> AppResult<Bytes> {
     ensure_enabled(state)?;
     let Some(forward) = state.analytics.forwarder(state.config.analytics_v2.as_ref()) else {

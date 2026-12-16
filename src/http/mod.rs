@@ -359,8 +359,18 @@ fn api_routes() -> Router<AppState> {
             "/v1/projects/{project_id}/analytics/settings",
             get(analytics::settings).patch(analytics::update_settings),
         )
+        .route(
+            "/v1/projects/{project_id}/analytics/annotations",
+            get(analytics::annotations).post(analytics::create_annotation),
+        )
+        .route(
+            "/v1/projects/{project_id}/analytics/annotations/{annotation_id}",
+            delete(analytics::delete_annotation),
+        )
         .route("/v1/environments/{environment_id}/analytics/v2/{kind}", post(analytics::v2_post))
         .route("/v1/environments/{environment_id}/analytics/v2/realtime", get(analytics::v2_realtime))
+        .route("/v1/environments/{environment_id}/analytics/v2/users", get(analytics::v2_users))
+        .route("/v1/environments/{environment_id}/analytics/v2/users/{user_id}", get(analytics::v2_user))
         .route("/v1/admin/plans", get(platform::admin_plans))
         .route("/v1/admin/plans/{plan}", put(platform::admin_update_plan))
         .route("/v1/admin/workspaces/{workspace_id}/plan", post(platform::admin_set_plan))
