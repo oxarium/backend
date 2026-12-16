@@ -40,18 +40,14 @@ async fn environment_of(state: &AppState, workspace_id: Uuid, key: &str) -> AppR
         return Ok(None);
     }
     let hash = sha256(key.as_bytes());
-    let cache = &state.analytics.keys;
-    let owner = match cache.get(&hash) {
-        Some(hit) => hit,
-        None => {
-            let epoch = cache.epoch();
-            let owner = repo::enduser::secret_key_owner(&state.db, &hash)
-                .await?
-                .map(|owner| (owner.workspace_id, owner.environment_id));
-            cache.insert_if_epoch(epoch, hash, owner);
-            owner
-        }
-    };
+    let owner = state
+        .analytics
+        .keys
+        .get_or_load(hash, || async {
+            let owner = repo::enduser::secret_key_owner(&state.db, &hash).await?;
+            Ok::<_, crate::error::AppError>(owner.map(|owner| (owner.workspace_id, owner.environment_id)))
+        })
+        .await?;
     Ok(owner.filter(|(workspace, _)| *workspace == workspace_id).map(|(_, environment)| environment))
 }
 

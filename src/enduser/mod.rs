@@ -334,11 +334,10 @@ pub(crate) fn wake_for_schema(state: &AppState, workspace_id: Uuid, db_ref: Stri
 
 /// The workspace a sign-in host label names, with sign-in enabled.
 pub async fn tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenant>>> {
-    let key = slug.to_owned();
-    if let Some(cached) = state.enduser.tenants.get(&key) {
-        return Ok(cached);
-    }
-    let epoch = state.enduser.tenants.epoch();
+    state.enduser.tenants.get_or_load(slug.to_owned(), || load_tenant(state, slug)).await
+}
+
+async fn load_tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenant>>> {
     let found = match crate::repo::enduser::host(&state.db, slug).await? {
         Some(host) => {
             let settings = crate::repo::enduser::settings(&state.db, host.workspace_id).await?;
@@ -355,7 +354,6 @@ pub async fn tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenant
         }
         None => None,
     };
-    state.enduser.tenants.insert_if_epoch(epoch, key, found.clone());
     Ok(found)
 }
 

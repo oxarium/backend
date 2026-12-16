@@ -297,14 +297,13 @@ pub async fn targets_of_runtimes(state: &AppState, ids: &[Uuid]) -> AppResult<Ve
 
 /// The same for one environment (`POST /v1/events`).
 pub async fn target_of_environment(state: &AppState, id: Uuid) -> AppResult<Option<Arc<Target>>> {
-    let cache = &state.analytics.targets;
-    if let Some(hit) = cache.get(&id) {
-        return Ok(hit);
-    }
-    let epoch = cache.epoch();
-    let target = repo::analytics::target_of_environment(&state.db, id).await?.and_then(target_of);
-    cache.insert_if_epoch(epoch, id, target.clone());
-    Ok(target)
+    state
+        .analytics
+        .targets
+        .get_or_load(id, || async {
+            Ok(repo::analytics::target_of_environment(&state.db, id).await?.and_then(target_of))
+        })
+        .await
 }
 
 async fn write(state: &AppState, batch: &[Chunk]) {
