@@ -316,8 +316,9 @@ impl Dim {
             Self::Goal => {
                 sql.s("CASE WHEN name NOT IN ('pageview', 'engagement', 'vitals') THEN name END");
             }
+            // A timestamp: the answer's text is made per bucket, not per row (`Plan::compile`).
             Self::Bucket(interval) => {
-                sql.s("strftime(date_trunc('").s(interval.unit()).s("', local), '%Y-%m-%dT%H:%M:%S')");
+                sql.s("date_trunc('").s(interval.unit()).s("', local)");
             }
         }
     }
@@ -576,11 +577,13 @@ impl Plan {
             sql.s("1 AS one FROM s0 GROUP BY ALL)");
         }
         sql.s(" SELECT ");
-        for i in 0..dims.len() {
-            if session_metrics.is_empty() {
-                sql.s(&format!("e.d{i}, "));
+        for (i, d) in dims.iter().enumerate() {
+            let value =
+                if session_metrics.is_empty() { format!("e.d{i}") } else { format!("coalesce(e.d{i}, s.d{i})") };
+            if matches!(d, Dim::Bucket(_)) {
+                sql.s(&format!("strftime({value}, '%Y-%m-%dT%H:%M:%S') AS d{i}, "));
             } else {
-                sql.s(&format!("coalesce(e.d{i}, s.d{i}) AS d{i}, "));
+                sql.s(&format!("{value} AS d{i}, "));
             }
         }
         for (i, metric) in self.metrics.iter().enumerate() {
@@ -654,14 +657,12 @@ pub fn prefix(
     sql.s(", base AS (SELECT * FROM raw WHERE NOT EXISTS (SELECT 1 FROM erased WHERE erased.user_id = raw.user_id) ");
     sql.s("AND (session_id IS NULL OR session_id NOT IN (SELECT r.session_id FROM raw r JOIN erased USING (user_id) ");
     sql.s("WHERE r.session_id IS NOT NULL)))");
-    sql.s(", ev AS (SELECT *, timezone(").text_param(time_zone).s("::VARCHAR, \"at\") AS local");
-    if windows {
-        let w =
-            " OVER (PARTITION BY session_id ORDER BY \"at\" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
-        sql.s(", first_value(CASE WHEN name = 'pageview' THEN path END IGNORE NULLS)").s(w).s(" AS entry_page");
-        sql.s(", last_value(CASE WHEN name = 'pageview' THEN path END IGNORE NULLS)").s(w).s(" AS exit_page");
-    }
-    sql.s(" FROM base WHERE ");
+    // Read twice when windows are wanted: once.
+    sql.s(if windows {
+        ", spanned AS MATERIALIZED (SELECT * FROM base WHERE "
+    } else {
+        ", spanned AS (SELECT * FROM base WHERE "
+    });
     match span {
         Span::Days { from, to } => {
             for (i, d) in [from, to].into_iter().enumerate() {
@@ -683,6 +684,19 @@ pub fn prefix(
         }
     }
     sql.s(")");
+    // The session's first and last page view of the span: a join on an aggregate (a window
+    // over every row sorts them all); rows without a session form one group, as in a window.
+    sql.s(", ev AS (SELECT spanned.*, timezone(").text_param(time_zone).s("::VARCHAR, \"at\") AS local");
+    if windows {
+        sql.s(
+            ", pages.entry_page, pages.exit_page FROM spanned LEFT JOIN (SELECT session_id, \
+             arg_min(path, \"at\") FILTER (WHERE name = 'pageview') AS entry_page, \
+             arg_max(path, \"at\") FILTER (WHERE name = 'pageview') AS exit_page FROM spanned GROUP BY session_id) pages \
+             ON spanned.session_id IS NOT DISTINCT FROM pages.session_id)",
+        );
+    } else {
+        sql.s(" FROM spanned)");
+    }
     filtered(sql, filters);
 }
 
