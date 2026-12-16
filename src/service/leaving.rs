@@ -34,7 +34,7 @@ fn console(state: &AppState) -> String {
 }
 
 /// Mails one address (plain text and the same paragraphs as HTML). Never fails.
-fn mail(state: &AppState, to: &str, subject: &str, paragraphs: &[String]) {
+pub(crate) fn mail(state: &AppState, to: &str, subject: &str, paragraphs: &[String]) {
     let auth = &state.config.auth;
     let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
     let mail = crate::mailer::Mail {

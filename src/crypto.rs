@@ -306,6 +306,12 @@ pub enum Aad<'a> {
     AnalyticsShardToken {
         shard_id: Uuid,
     },
+    /// A project's analytics delivery secret: `telegram_token`, `export_secret`
+    /// (insights.md "Settings route").
+    AnalyticsSecret {
+        project_id: Uuid,
+        name: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -418,6 +424,12 @@ impl Aad<'_> {
             Self::AnalyticsShardToken { shard_id } => {
                 out.extend_from_slice(b"analytics-shard-token/v1/");
                 out.extend_from_slice(shard_id.as_bytes());
+            }
+            Self::AnalyticsSecret { project_id, name } => {
+                out.extend_from_slice(b"analytics-secret/v1/");
+                out.extend_from_slice(project_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(name.as_bytes());
             }
         }
         out

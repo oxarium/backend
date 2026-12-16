@@ -175,6 +175,9 @@ pub enum Action {
     AnalyticsSettingsWrite,
     /// Erase a project's analytics counts: humans only.
     AnalyticsErase,
+    /// Analytics digests, export destinations and exports (insights.md "Exports"): admins,
+    /// humans only.
+    AnalyticsDelivery,
     /// List and read a project's imports (migration.md "Permissions").
     ImportRead,
     /// Start or cancel an import, ask for its cutover (always held for
@@ -306,6 +309,7 @@ fn rule(action: Action) -> Rule {
         AlertAdmin => r(Admin, Denied, Workspace),
         AnalyticsSettingsWrite => r(Developer, TokenRule::Scope(Scope::ProjectsWrite), Project),
         AnalyticsErase => r(Admin, Denied, Project),
+        AnalyticsDelivery => r(Admin, Denied, Project),
         ImportRead => r(Viewer, TokenRule::Scope(Scope::ProjectsRead), Project),
         ImportWrite => r(Developer, TokenRule::Scope(Scope::DatabasesWrite), Project),
     }

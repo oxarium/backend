@@ -5,6 +5,7 @@ pub mod admin_console;
 pub mod agents;
 pub mod alerts;
 pub mod analytics;
+pub mod analytics_delivery;
 pub mod approvals;
 pub mod attributes;
 pub mod auth;

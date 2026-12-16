@@ -22,6 +22,7 @@
 //! ([`maintenance`]).
 
 pub mod count;
+pub mod digest;
 pub mod erasure;
 pub mod event;
 pub mod forward;

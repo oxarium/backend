@@ -344,6 +344,18 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/balances", get(ledgers::user_balances))
         .route("/v1/projects/{project_id}/analytics", get(analytics::get).delete(analytics::erase))
         .route(
+            "/v1/projects/{project_id}/analytics/v2/settings",
+            get(handlers::analytics_delivery::settings).put(handlers::analytics_delivery::update_settings),
+        )
+        .route(
+            "/v1/projects/{project_id}/analytics/v2/settings/digest/test",
+            post(handlers::analytics_delivery::digest_test),
+        )
+        .route(
+            "/v1/environments/{environment_id}/analytics/v2/exports",
+            get(handlers::analytics_delivery::exports).post(handlers::analytics_delivery::request_export),
+        )
+        .route(
             "/v1/projects/{project_id}/analytics/settings",
             get(analytics::settings).patch(analytics::update_settings),
         )
