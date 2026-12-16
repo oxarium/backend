@@ -630,6 +630,9 @@ async fn query_sql(State(app): State<App>, body: Bytes) -> Response {
 #[serde(deny_unknown_fields)]
 struct Realtime {
     environment_id: uuid::Uuid,
+    /// Read the events of the 30 minutes, not the counts in memory (live.rs).
+    #[serde(default)]
+    exact: bool,
 }
 
 async fn query_realtime(State(app): State<App>, body: Bytes) -> Response {
@@ -640,6 +643,9 @@ async fn query_realtime(State(app): State<App>, body: Bytes) -> Response {
     let env = q.environment_id;
     if let Some(r) = moved(&app, env) {
         return r;
+    }
+    if !q.exact {
+        return axum::Json(crate::live::realtime(env, now())).into_response();
     }
     answer(app.readers.run(env, move |conn, data| query::realtime(conn, data, env, now())).await)
 }

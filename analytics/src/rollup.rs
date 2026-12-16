@@ -1,29 +1,28 @@
-//! Rollups (order 27, D4 = A): what overview and realtime read instead of
-//! every event. Their answers say `estimated: true`.
+//! Rollups (order 27; owner: the overview may lag 5–10 minutes): what the
+//! overview reads instead of every event. Realtime is answered from memory
+//! (live.rs). Overview answers say `estimated: true` and `refreshed_at`.
 //!
 //! - **`rollup_hours`**, per environment, UTC hour, dimension and value: a
 //!   HyperLogLog sketch of the visitors ([`Sketch`], about ±1.6 %), and the
 //!   page views, events and newest event, exact. Dimension `''` is every row;
 //!   `path` only page views; `goal` only goal events; the others every row by
 //!   the event's own value, as the general query groups events.
-//! - **`rollup_minutes`**: the same per minute for realtime, for the last
-//!   hour only, and only the dimensions realtime groups by.
 //! - **`rollup_sessions`**: sessions by the hour of their first event, and by
 //!   their first source and entry page, exact: sessions, bounces, page views
 //!   and seconds. A session gets here once it is idle for [`SESSION_IDLE`];
 //!   until then its parts per flush wait in **`rollup_session_parts`**, and
-//!   answers merge them with the staged rows.
+//!   answers merge them.
 //!
-//! Written in the flush's transaction, from the rows it writes: a reader's
-//! snapshot has each row either staged or rolled up, never both. An hour's
-//! rows of several flushes are merged once the hour is over.
+//! Written in the flush's transaction, from the rows it writes, so the
+//! overview is as of the last flush (`OXA_ANALYTICS_FLUSH_SECS`, 5 minutes):
+//! it reads no staged row and no event, and its answers are kept until the
+//! next flush. An hour's rows of several flushes are merged once it is over.
 //!
 //! **What is estimated:** visitors (the sketch), and the edges: a span takes
-//! the buckets whose middle lies inside it (spans of whole days in a time
-//! zone a whole number of hours from UTC are exact), and a session counts
-//! whole, in the hour it started; an event arriving after its session was
-//! over (late, out of order) counts as another session. The staged rows are
-//! read as they are.
+//! the hours whose middle lies inside it (spans of whole days in a time zone
+//! a whole number of hours from UTC are exact), and a session counts whole,
+//! in the hour it started; an event arriving after its session was over
+//! (late, out of order) counts as another session.
 //!
 //! **Kept in step:** a rewrite (erasure) builds the days it touched again,
 //! an environment opened here (an import) is built again from its files,
@@ -47,9 +46,7 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rollup_hours (environment_id VARCHAR NOT NULL, bucket BIGINT NOT NULL,
   dim VARCHAR NOT NULL, value VARCHAR, visitors BLOB NOT NULL, pageviews BIGINT NOT NULL, events BIGINT NOT NULL,
   newest BIGINT);
-CREATE TABLE IF NOT EXISTS rollup_minutes (environment_id VARCHAR NOT NULL, bucket BIGINT NOT NULL,
-  dim VARCHAR NOT NULL, value VARCHAR, visitors BLOB NOT NULL, pageviews BIGINT NOT NULL, events BIGINT NOT NULL,
-  newest BIGINT);
+DROP TABLE IF EXISTS rollup_minutes;
 CREATE TABLE IF NOT EXISTS rollup_session_parts (environment_id VARCHAR NOT NULL, session_id UBIGINT NOT NULL,
   first_at TIMESTAMPTZ NOT NULL, last_at TIMESTAMPTZ NOT NULL, pv BIGINT NOT NULL, eng BIGINT NOT NULL,
   source VARCHAR, source_at TIMESTAMPTZ, first_pv_at TIMESTAMPTZ, pv_eng BIGINT NOT NULL, entry_page VARCHAR,
@@ -61,22 +58,18 @@ CREATE TABLE IF NOT EXISTS rollup_built (version INTEGER NOT NULL, duckdb VARCHA
 ";
 
 /// Bumped when what the rollups hold changes: everything is built again at start.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 const HOUR_DIMS: [&str; 9] =
     ["", "path", "referrer_source", "utm_campaign", "country", "device", "browser", "os", "goal"];
-const MINUTE_DIMS: [&str; 5] = ["", "path", "referrer_source", "country", "goal"];
 /// Session dimensions: every session, its first source, its entry page.
 const SESSION_DIMS: [&str; 3] = ["", "referrer_source", "entry_page"];
 /// Goal events: not page views, engagement or vitals (query.rs `Dim::Goal`).
 const GOAL: &str = "name NOT IN ('pageview', 'engagement', 'vitals')";
-/// Minute rollups are kept this long.
-const MINUTES_KEPT: &str = "INTERVAL 1 HOUR";
 /// A session idle this long is over (a new event starts another, event.rs).
 const SESSION_IDLE: &str = "INTERVAL 31 MINUTE";
 
 const HOUR_US: i64 = 3_600_000_000;
-const MINUTE_US: i64 = 60_000_000;
 
 // ---------------------------------------------------------------------------
 // The sketch
@@ -99,8 +92,8 @@ pub struct Sketch {
 }
 
 /// The register index and value of a hash, as the SQL of [`REGISTERS`] computes them.
-#[cfg(test)]
-fn register(hash: u64) -> (u16, u8) {
+#[must_use]
+pub fn register(hash: u64) -> (u16, u8) {
     let rest = hash & ((1 << Q) - 1);
     #[allow(clippy::cast_possible_truncation)]
     let rho = if rest == 0 { Q as u8 + 1 } else { (rest.leading_zeros() - P) as u8 + 1 };
@@ -114,6 +107,11 @@ const REGISTERS: &str = "(h >> 52)::INTEGER AS idx, max(CASE WHEN (h & 450359962
      ELSE 52 - floor(log2((h & 4503599627370495)::DOUBLE))::INTEGER END) AS rho";
 
 impl Sketch {
+    pub fn clear(&mut self) {
+        self.sparse.clear();
+        self.dense = None;
+    }
+
     pub fn add(&mut self, idx: u16, rho: u8) {
         let idx = usize::from(idx) & (M - 1);
         match &mut self.dense {
@@ -418,12 +416,9 @@ fn session_dims(sessions: &str, bucket: &str) -> String {
 pub fn add(conn: &Connection, src: &str) -> Result<(), String> {
     let e = |err: duckdb::Error| format!("rollups: {err}");
     insert(conn, "rollup_hours", sketch_rows(conn, src, "hour", &HOUR_DIMS)?)?;
-    let recent = format!("(SELECT * FROM {src} WHERE \"at\" >= now() - {MINUTES_KEPT})");
-    insert(conn, "rollup_minutes", sketch_rows(conn, &recent, "minute", &MINUTE_DIMS)?)?;
     conn.execute(&format!("INSERT INTO rollup_session_parts BY NAME {}", session_parts(src)), []).map_err(e)?;
     conn.execute_batch(&format!(
-        "DELETE FROM rollup_minutes WHERE bucket < epoch_us(now() - {MINUTES_KEPT}) - {MINUTE_US};
-         CREATE OR REPLACE TEMP TABLE rollup_over AS SELECT environment_id, session_id FROM rollup_session_parts
+        "CREATE OR REPLACE TEMP TABLE rollup_over AS SELECT environment_id, session_id FROM rollup_session_parts
            GROUP BY ALL HAVING max(last_at) < now() - {SESSION_IDLE};
          INSERT INTO rollup_sessions SELECT environment_id, bucket, dim, value, count(*), count(*) FILTER (WHERE bounced),
            sum(pv), sum(dur) FROM ({}) GROUP BY ALL;
@@ -483,7 +478,7 @@ fn merge_hours(conn: &Connection) -> Result<(), String> {
 pub fn delete(conn: &Connection, env: Uuid, day: Option<&str>) -> Result<(), String> {
     let e = |err: duckdb::Error| format!("rollups: {err}");
     let id = env.to_string();
-    for table in ["rollup_hours", "rollup_minutes", "rollup_sessions", "rollup_session_parts"] {
+    for table in ["rollup_hours", "rollup_sessions", "rollup_session_parts"] {
         let at = if table == "rollup_session_parts" { "epoch_us(first_at)" } else { "bucket" };
         match day {
             Some(d) => conn.execute(
@@ -557,7 +552,7 @@ pub fn build_once(conn: &Connection, data: &Path) -> Result<(), String> {
     let started = std::time::Instant::now();
     let tx = conn.unchecked_transaction().map_err(e)?;
     tx.execute_batch(
-        "DELETE FROM rollup_hours; DELETE FROM rollup_minutes; DELETE FROM rollup_sessions;
+        "DELETE FROM rollup_hours; DELETE FROM rollup_sessions;
          DELETE FROM rollup_session_parts;",
     )
     .map_err(e)?;
@@ -592,47 +587,13 @@ pub fn usable(conn: &Connection, env: Uuid) -> Result<bool, Failed> {
 // ---------------------------------------------------------------------------
 // Reading
 
-/// The grain an answer reads.
-#[derive(Clone, Copy)]
-enum Grain {
-    Hour,
-    Minute,
-}
-
-impl Grain {
-    fn table(self) -> &'static str {
-        match self {
-            Self::Hour => "rollup_hours",
-            Self::Minute => "rollup_minutes",
-        }
-    }
-    fn unit(self) -> &'static str {
-        match self {
-            Self::Hour => "hour",
-            Self::Minute => "minute",
-        }
-    }
-    fn dims(self) -> &'static [&'static str] {
-        match self {
-            Self::Hour => &HOUR_DIMS,
-            Self::Minute => &MINUTE_DIMS,
-        }
-    }
-    /// Half a bucket: a bucket is in a span when its middle is.
-    fn half_us(self) -> i64 {
-        match self {
-            Self::Hour => HOUR_US / 2,
-            Self::Minute => MINUTE_US / 2,
-        }
-    }
-}
-
+/// Rolled-up numbers of events: a sketch of the visitors and exact sums.
 #[derive(Default)]
-struct Events {
-    sketch: Sketch,
-    pageviews: i64,
-    events: i64,
-    newest: Option<i64>,
+pub struct Events {
+    pub sketch: Sketch,
+    pub pageviews: i64,
+    pub events: i64,
+    pub newest: Option<i64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -645,11 +606,42 @@ struct Sessions {
 
 /// One period's numbers: per (dimension, value), and per series bucket (dimension `''`).
 #[derive(Default)]
-struct Period {
+pub struct Period {
     by_value: HashMap<(String, Option<String>), Events>,
     by_bucket: HashMap<String, Events>,
     sessions_by_value: HashMap<(String, Option<String>), Sessions>,
     sessions_by_bucket: HashMap<String, Sessions>,
+}
+
+impl Period {
+    /// Adds numbers of events of a dimension value; `bucket`: their series bucket (dimension `''`).
+    pub fn add(
+        &mut self,
+        dim: &str,
+        value: Option<&str>,
+        bucket: Option<String>,
+        sketch: &Sketch,
+        sums: [i64; 2],
+        newest: Option<i64>,
+    ) {
+        let put = |at: &mut Events| {
+            at.sketch.merge(sketch);
+            at.pageviews += sums[0];
+            at.events += sums[1];
+            at.newest = at.newest.max(newest);
+        };
+        if dim.is_empty()
+            && let Some(b) = bucket
+        {
+            put(self.by_bucket.entry(b).or_default());
+        }
+        put(self.by_value.entry((dim.to_owned(), value.map(str::to_owned))).or_default());
+    }
+
+    /// The visitors of dimension `''`, estimated.
+    pub fn visitors(&mut self) -> Value {
+        self.by_value.get_mut(&(String::new(), None)).map_or(json!(0), |e| number(e.sketch.estimate().round()))
+    }
 }
 
 fn us(t: OffsetDateTime) -> i64 {
@@ -670,146 +662,92 @@ fn bounds(conn: &Connection, tz: &str, span: Span) -> Result<(i64, i64), Failed>
     }
 }
 
-/// Text of the series bucket (`unit`, in `tz`) of a UTC instant expression.
-fn local_bucket(instant: &str, unit: &str) -> String {
-    format!("strftime(date_trunc('{unit}', timezone(?::VARCHAR, {instant})), '%Y-%m-%dT%H:%M:%S')")
+/// The hours a span reads, `[first, last]` (hour numbers): those whose middle lies inside it.
+fn hours((start, end): (i64, i64)) -> (i64, i64) {
+    let half = HOUR_US / 2;
+    (
+        (start - half).div_euclid(HOUR_US) + i64::from((start - half).rem_euclid(HOUR_US) != 0),
+        (end - half - 1).div_euclid(HOUR_US),
+    )
 }
 
-/// Reads one period: rolled-up buckets inside `[start, end)`, and the staged rows.
-#[allow(clippy::too_many_arguments)]
+/// Text of the series bucket (`unit`, in `tz`) of an hour (µs) column.
+fn local_bucket(unit: &str) -> String {
+    format!(
+        "strftime(date_trunc('{unit}', timezone(?::VARCHAR, timezone('UTC', make_timestamp(bucket)))), '%Y-%m-%dT%H:%M:%S')"
+    )
+}
+
+/// Reads one period from the rollups: the hours `[first, last]`, and the sessions that
+/// started in them, over or still open (their parts).
 fn read_period(
     conn: &Connection,
     env: Uuid,
     tz: &str,
-    grain: Grain,
     series_unit: &str,
-    (start, end): (i64, i64),
-    sessions: bool,
+    (first, last): (i64, i64),
 ) -> Result<Period, Failed> {
     let id = env.to_string();
-    let half = grain.half_us();
+    let (start, end) = (first * HOUR_US, (last + 1) * HOUR_US);
     let mut p = Period::default();
-    let add_events = |p: &mut Period, dim: String, value: Option<String>, bucket: Option<String>, ev: Events| {
+    let sql = format!(
+        "SELECT dim, value, CASE WHEN dim = '' THEN {} END, visitors, pageviews, events, newest FROM rollup_hours \
+         WHERE environment_id = ? AND bucket >= ? AND bucket < ?",
+        local_bucket(series_unit)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut rows = stmt.query(params![tz, id, start, end]).map_err(db_err)?;
+    let mut sketch = Sketch::default();
+    while let Some(r) = rows.next().map_err(db_err)? {
+        sketch.clear();
+        sketch.merge_blob(&r.get::<_, Vec<u8>>(3).map_err(db_err)?).map_err(Failed::Internal)?;
+        let (dim, value, bucket): (String, Option<String>, Option<String>) =
+            (r.get(0).map_err(db_err)?, r.get(1).map_err(db_err)?, r.get(2).map_err(db_err)?);
+        let sums = [r.get(4).map_err(db_err)?, r.get(5).map_err(db_err)?];
+        p.add(&dim, value.as_deref(), bucket, &sketch, sums, r.get(6).map_err(db_err)?);
+    }
+
+    // Sessions over, by their first hour; open ones from their parts.
+    let open_rows = session_dims(
+        &format!(
+            "SELECT * FROM ({}) WHERE epoch_us(first_at) >= ? AND epoch_us(first_at) < ?",
+            merged_sessions("(SELECT * FROM rollup_session_parts WHERE environment_id = ?)")
+        ),
+        "epoch_us(date_trunc('hour', first_at))",
+    );
+    let sql = format!(
+        "SELECT dim, value, CASE WHEN dim = '' THEN {} END, sum(n)::BIGINT, sum(b)::BIGINT, sum(pv)::BIGINT, \
+         sum(dur)::DOUBLE FROM ( \
+           SELECT dim, value, bucket, sessions AS n, bounced AS b, pv, dur FROM rollup_sessions \
+             WHERE environment_id = ? AND bucket >= ? AND bucket < ? \
+           UNION ALL SELECT dim, value, bucket, 1, bounced::INTEGER, pv, dur FROM ({open_rows})) \
+         GROUP BY ALL",
+        local_bucket(series_unit),
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut rows = stmt.query(params![tz, id, start, end, id, start, end]).map_err(db_err)?;
+    while let Some(r) = rows.next().map_err(db_err)? {
+        let dim: String = r.get(0).map_err(db_err)?;
+        let value: Option<String> = r.get(1).map_err(db_err)?;
+        let bucket: Option<String> = r.get(2).map_err(db_err)?;
+        let s = Sessions {
+            sessions: r.get(3).map_err(db_err)?,
+            bounced: r.get(4).map_err(db_err)?,
+            pv: r.get(5).map_err(db_err)?,
+            dur: r.get(6).map_err(db_err)?,
+        };
+        let add = |at: &mut Sessions| {
+            at.sessions += s.sessions;
+            at.bounced += s.bounced;
+            at.pv += s.pv;
+            at.dur += s.dur;
+        };
         if dim.is_empty()
             && let Some(b) = bucket
         {
-            let at = p.by_bucket.entry(b).or_default();
-            at.sketch.merge(&ev.sketch);
-            at.pageviews += ev.pageviews;
-            at.events += ev.events;
-            at.newest = at.newest.max(ev.newest);
+            add(p.sessions_by_bucket.entry(b).or_default());
         }
-        let at = p.by_value.entry((dim, value)).or_default();
-        at.sketch.merge(&ev.sketch);
-        at.pageviews += ev.pageviews;
-        at.events += ev.events;
-        at.newest = at.newest.max(ev.newest);
-    };
-
-    // Rolled up.
-    let rolled = format!(
-        "SELECT dim, value, CASE WHEN dim = '' THEN {} END, visitors, pageviews, events, newest FROM {} \
-         WHERE environment_id = ? AND bucket + {half} >= ? AND bucket + {half} < ?",
-        local_bucket("timezone('UTC', make_timestamp(bucket))", series_unit),
-        grain.table()
-    );
-    let mut stmt = conn.prepare(&rolled).map_err(db_err)?;
-    let mut rows = stmt.query(params![tz, id, start, end]).map_err(db_err)?;
-    while let Some(r) = rows.next().map_err(db_err)? {
-        let mut ev = Events::default();
-        ev.sketch.merge_blob(&r.get::<_, Vec<u8>>(3).map_err(db_err)?).map_err(Failed::Internal)?;
-        ev.pageviews = r.get(4).map_err(db_err)?;
-        ev.events = r.get(5).map_err(db_err)?;
-        ev.newest = r.get(6).map_err(db_err)?;
-        add_events(&mut p, r.get(0).map_err(db_err)?, r.get(1).map_err(db_err)?, r.get(2).map_err(db_err)?, ev);
-    }
-
-    // Staged: the same grains, from the rows themselves.
-    let staged = "(SELECT * FROM staged_events WHERE environment_id = ?::UUID AND epoch_us(\"at\") >= ? AND epoch_us(\"at\") < ?)";
-    let x = grains(staged, grain.unit(), grain.dims());
-    let lb = local_bucket("\"at\"", series_unit);
-    let sums = format!(
-        "{x} SELECT dim, value, CASE WHEN dim = '' THEN {lb} END AS lb, \
-         coalesce(sum(weight) FILTER (WHERE name = 'pageview'), 0)::BIGINT, \
-         coalesce(sum(weight) FILTER (WHERE {GOAL}), 0)::BIGINT, epoch_us(max(\"at\")) FROM x GROUP BY ALL"
-    );
-    let mut stmt = conn.prepare(&sums).map_err(db_err)?;
-    let mut rows = stmt.query(params![id, start, end, tz]).map_err(db_err)?;
-    while let Some(r) = rows.next().map_err(db_err)? {
-        let ev = Events {
-            sketch: Sketch::default(),
-            pageviews: r.get(3).map_err(db_err)?,
-            events: r.get(4).map_err(db_err)?,
-            newest: r.get(5).map_err(db_err)?,
-        };
-        add_events(&mut p, r.get(0).map_err(db_err)?, r.get(1).map_err(db_err)?, r.get(2).map_err(db_err)?, ev);
-    }
-    let regs = format!(
-        "{x}, h AS (SELECT dim, value, CASE WHEN dim = '' THEN {lb} END AS lb, hash(visitor_id) AS h FROM x \
-         WHERE visitor_id IS NOT NULL) SELECT dim, value, lb, {REGISTERS} FROM h GROUP BY ALL"
-    );
-    let mut stmt = conn.prepare(&regs).map_err(db_err)?;
-    let mut rows = stmt.query(params![id, start, end, tz]).map_err(db_err)?;
-    while let Some(r) = rows.next().map_err(db_err)? {
-        let (idx, rho): (i32, i32) = (r.get(3).map_err(db_err)?, r.get(4).map_err(db_err)?);
-        let mut ev = Events::default();
-        ev.sketch.add(
-            u16::try_from(idx).map_err(|_| Failed::Internal("rollups: register index".into()))?,
-            u8::try_from(rho).map_err(|_| Failed::Internal("rollups: register value".into()))?,
-        );
-        add_events(&mut p, r.get(0).map_err(db_err)?, r.get(1).map_err(db_err)?, r.get(2).map_err(db_err)?, ev);
-    }
-
-    if sessions {
-        // Sessions over, by their first hour; open ones from their parts and the staged rows.
-        let open = format!(
-            "(SELECT * FROM rollup_session_parts WHERE environment_id = ? UNION ALL BY NAME \
-             {})",
-            session_parts("(SELECT * FROM staged_events WHERE environment_id = ?::UUID)")
-        );
-        let open_rows = session_dims(
-            &format!(
-                "SELECT * FROM ({}) WHERE epoch_us(first_at) >= ? AND epoch_us(first_at) < ?",
-                merged_sessions(&open)
-            ),
-            &local_bucket("first_at", series_unit),
-        );
-        let sql = format!(
-            "SELECT dim, value, CASE WHEN dim = '' THEN lb END, sum(n)::BIGINT, sum(b)::BIGINT, sum(pv)::BIGINT, \
-             sum(dur)::DOUBLE FROM ( \
-               SELECT dim, value, {} AS lb, sessions AS n, bounced AS b, pv, dur FROM rollup_sessions \
-                 WHERE environment_id = ? AND bucket + {} >= ? AND bucket + {} < ? \
-               UNION ALL SELECT dim, value, bucket AS lb, 1, bounced::INTEGER, pv, dur FROM ({open_rows})) \
-             GROUP BY ALL",
-            local_bucket("timezone('UTC', make_timestamp(bucket))", series_unit),
-            HOUR_US / 2,
-            HOUR_US / 2,
-        );
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-        let mut rows = stmt.query(params![tz, id, start, end, tz, id, id, start, end]).map_err(db_err)?;
-        while let Some(r) = rows.next().map_err(db_err)? {
-            let dim: String = r.get(0).map_err(db_err)?;
-            let value: Option<String> = r.get(1).map_err(db_err)?;
-            let bucket: Option<String> = r.get(2).map_err(db_err)?;
-            let s = Sessions {
-                sessions: r.get(3).map_err(db_err)?,
-                bounced: r.get(4).map_err(db_err)?,
-                pv: r.get(5).map_err(db_err)?,
-                dur: r.get(6).map_err(db_err)?,
-            };
-            let add = |at: &mut Sessions| {
-                at.sessions += s.sessions;
-                at.bounced += s.bounced;
-                at.pv += s.pv;
-                at.dur += s.dur;
-            };
-            if dim.is_empty()
-                && let Some(b) = bucket
-            {
-                add(p.sessions_by_bucket.entry(b).or_default());
-            }
-            add(p.sessions_by_value.entry((dim, value)).or_default());
-        }
+        add(p.sessions_by_value.entry((dim, value)).or_default());
     }
     Ok(p)
 }
@@ -834,7 +772,8 @@ fn metric(name: &str, ev: Option<&mut Events>, s: Option<&Sessions>) -> Value {
     }
 }
 
-fn newest_text(us: Option<i64>) -> Value {
+/// An instant (µs) as answers write it.
+pub fn instant_text(us: Option<i64>) -> Value {
     us.and_then(|us| OffsetDateTime::from_unix_timestamp_nanos(i128::from(us) * 1000).ok())
         .and_then(|t| {
             t.format(time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z")).ok()
@@ -843,7 +782,7 @@ fn newest_text(us: Option<i64>) -> Value {
 }
 
 /// Totals and series of a period, as the general query answers them; and its newest event.
-fn totals_and_series(p: &mut Period, metrics: &[&str]) -> (Value, Value, Option<i64>) {
+pub fn totals_and_series(p: &mut Period, metrics: &[&str]) -> (Value, Value, Option<i64>) {
     let mut all = p.by_value.remove(&(String::new(), None)).unwrap_or_default();
     let sessions = p.sessions_by_value.get(&(String::new(), None)).copied().unwrap_or_default();
     let newest = all.newest;
@@ -872,7 +811,7 @@ fn totals_and_series(p: &mut Period, metrics: &[&str]) -> (Value, Value, Option<
 }
 
 /// The top 10 values of `dim` by the first metric, as the general query orders them.
-fn top(p: &mut Period, dim: &str, metrics: &[&str]) -> Value {
+pub fn top(p: &mut Period, dim: &str, metrics: &[&str]) -> Value {
     let mut values: Vec<Option<String>> =
         p.by_value.keys().chain(p.sessions_by_value.keys()).filter(|(d, _)| d == dim).map(|(_, v)| v.clone()).collect();
     values.sort();
@@ -912,7 +851,14 @@ fn top(p: &mut Period, dim: &str, metrics: &[&str]) -> Value {
 
 const TOTALS: [&str; 6] = ["visitors", "sessions", "pageviews", "views_per_session", "bounce_rate", "session_seconds"];
 
-/// `overview` from the rollups (query.rs `overview` decides when).
+/// Answers per request and rollup state: the rollups change at a flush only.
+static ANSWERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Value>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Answers kept at most (all go past it).
+const ANSWERS_MAX: usize = 500;
+
+/// `overview` from the rollups (query.rs `overview` decides when): as of the last
+/// flush (`refreshed_at`), cached until the next.
 pub fn overview(
     conn: &mut Connection,
     env: Uuid,
@@ -922,8 +868,18 @@ pub fn overview(
     series_unit: &str,
 ) -> Result<Value, Failed> {
     let tx = conn.transaction().map_err(db_err)?;
-    let mut p = read_period(&tx, env, tz, Grain::Hour, series_unit, bounds(&tx, tz, span)?, true)?;
-    let mut lists = Map::new();
+    let (flush, refreshed): (Option<String>, Option<i64>) = tx
+        .query_row("SELECT max(id), epoch_us(max(flushed_at)) FROM flushes", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?;
+    let main = hours(bounds(&tx, tz, span)?);
+    let other = compared.map(|c| bounds(&tx, tz, c)).transpose()?.map(hours);
+    let key = format!("{env} {tz} {series_unit} {main:?} {other:?} {flush:?}");
+    let cached = ANSWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
+    if let Some(answer) = cached {
+        return Ok(answer);
+    }
+    let mut p = read_period(&tx, env, tz, series_unit, main)?;
+    let mut answer = json!({});
     for (key, metrics, dim) in [
         ("pages", &["visitors", "pageviews"][..], "path"),
         ("entry_pages", &["sessions", "bounce_rate"][..], "entry_page"),
@@ -935,51 +891,26 @@ pub fn overview(
         ("operating_systems", &["visitors"][..], "os"),
         ("events", &["events", "visitors"][..], "goal"),
     ] {
-        lists.insert(key.into(), top(&mut p, dim, metrics));
+        answer[key] = top(&mut p, dim, metrics);
     }
     let (totals, series, newest) = totals_and_series(&mut p, &TOTALS);
-    let mut answer = json!({ "totals": totals, "series": series });
-    if let Some(c) = compared {
-        let mut q = read_period(&tx, env, tz, Grain::Hour, series_unit, bounds(&tx, tz, c)?, true)?;
+    answer["totals"] = totals;
+    answer["series"] = series;
+    if let Some(other) = other {
+        let mut q = read_period(&tx, env, tz, series_unit, other)?;
         let (totals, series, _) = totals_and_series(&mut q, &TOTALS);
         answer["compare"] = json!({ "totals": totals, "series": series });
     }
     tx.commit().map_err(db_err)?;
-    for (k, v) in lists {
-        answer[k] = v;
-    }
     answer["estimated"] = json!(true);
-    answer["data_until"] = newest_text(newest);
+    answer["data_until"] = instant_text(newest);
+    answer["refreshed_at"] = instant_text(refreshed);
+    let mut answers = ANSWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if answers.len() >= ANSWERS_MAX {
+        answers.clear();
+    }
+    answers.insert(key, answer.clone());
     Ok(answer)
-}
-
-/// `realtime` from the minute rollups: the last 30 and 5 minutes.
-pub fn realtime(conn: &mut Connection, env: Uuid, now: OffsetDateTime) -> Result<Value, Failed> {
-    let tx = conn.transaction().map_err(db_err)?;
-    let end = us(now + time::Duration::minutes(1));
-    let mut p =
-        read_period(&tx, env, "UTC", Grain::Minute, "minute", (us(now - time::Duration::minutes(30)), end), false)?;
-    let mut five =
-        read_period(&tx, env, "UTC", Grain::Minute, "minute", (us(now - time::Duration::minutes(5)), end), false)?;
-    tx.commit().map_err(db_err)?;
-    let visitors_5m =
-        five.by_value.get_mut(&(String::new(), None)).map_or(json!(0), |e| number(e.sketch.estimate().round()));
-    let pages = top(&mut p, "path", &["visitors", "pageviews"]);
-    let sources = top(&mut p, "referrer_source", &["visitors"]);
-    let countries = top(&mut p, "country", &["visitors"]);
-    let events = top(&mut p, "goal", &["events", "visitors"]);
-    let (totals, series, newest) = totals_and_series(&mut p, &["visitors", "pageviews", "events"]);
-    Ok(json!({
-        "visitors_5m": visitors_5m,
-        "visitors_30m": totals["visitors"],
-        "per_minute": series,
-        "pages": pages,
-        "sources": sources,
-        "countries": countries,
-        "events": events,
-        "estimated": true,
-        "data_until": newest_text(newest),
-    }))
 }
 
 #[cfg(test)]
@@ -1063,10 +994,10 @@ mod tests {
     }
 
     /// Overview and realtime from the rollups answer what the exact path does:
-    /// sessions over (rolled up), open (parts) and staged; hours merged.
+    /// sessions over (rolled up) and open (parts); hours merged; realtime from memory.
     #[tokio::test]
     async fn rollups_answer_as_the_events_do() {
-        use crate::query::{Overview, Plan, Query, overview, realtime, run};
+        use crate::query::{Overview, Plan, Query, overview, run};
         use crate::store::{Job, start};
         use time::Duration;
         crate::extensions::register().unwrap();
@@ -1105,9 +1036,7 @@ mod tests {
                 })
                 .collect()
         };
-        for (ns, part, flush) in
-            [(0..1200, Some(0), true), (0..1200, Some(1), true), (1200..1350, None, true), (1350..1500, None, false)]
-        {
+        for (ns, part, flush) in [(0..1200, Some(0), true), (0..1200, Some(1), true), (1200..1350, None, true)] {
             let (tx, rx) = tokio::sync::oneshot::channel();
             assert!(w.send(Job::Append(batch(ns, part), 0, tx)).is_ok());
             rx.await.unwrap().unwrap();
@@ -1116,7 +1045,7 @@ mod tests {
             }
         }
 
-        let mut conn = reader.try_clone().unwrap();
+        let conn = reader.try_clone().unwrap();
         let counts: (i64, i64, i64) = conn
             .query_row(
                 "SELECT (SELECT count(*) FROM rollup_sessions), (SELECT count(*) FROM rollup_session_parts), \
@@ -1159,8 +1088,11 @@ mod tests {
             close(&Value::Array(by_value(&got[key], dim)), &Value::Array(by_value(&want[key], dim)), key);
         }
 
-        // Realtime: the minute rollups and the staged rows, against the plain queries.
-        let r = realtime(&mut conn, dir.path(), env, now).unwrap();
+        // Realtime: from memory, with rows still staged, against the plain queries.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(w.send(Job::Append(batch(1350..1500, None), 0, tx)).is_ok());
+        rx.await.unwrap().unwrap();
+        let r = crate::live::realtime(env, now);
         assert_eq!(r["estimated"], json!(true));
         let plain = |last: &str, metrics: &[&str], dims: &[&str], filters: Value, interval: Value| {
             let q: Query = serde_json::from_value(json!({

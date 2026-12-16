@@ -249,6 +249,8 @@ pub fn start(cfg: Config) -> Result<(Writer, std::thread::JoinHandle<()>, Connec
     crate::erase::recover(&conn, &cfg.data_dir)?;
     crate::compact::recover(&conn, &cfg.data_dir)?;
     crate::rollup::build_once(&conn, &cfg.data_dir)?;
+    let seeded = crate::live::seed(&conn, &cfg.data_dir)?;
+    tracing::info!(events = seeded, "realtime filled from the last 31 minutes");
     let readers = conn.try_clone().map_err(|e| format!("reader connection: {e}"))?;
     let geo = match &cfg.geo_db {
         Some(path) => Some(Geo::open(path)?),
@@ -339,6 +341,9 @@ fn run(mut s: State, rx: &Receiver<Job>) {
                 let _ = reply.send(record(&s.conn, &ids, sql));
             }
             Ok(Job::Erase(request, reply)) => {
+                for env in &request.environment_ids {
+                    crate::live::forget(*env);
+                }
                 let _ = reply.send(crate::erase::request(&s.conn, &request));
             }
             Ok(Job::Rewrite(only, reply)) => {
@@ -348,6 +353,7 @@ fn run(mut s: State, rx: &Receiver<Job>) {
                 let _ = reply.send(crate::erase::set_retention(&s.conn, &envs).and_then(|()| apply_retention(&s)));
             }
             Ok(Job::Drop(env, reply)) => {
+                crate::live::forget(env);
                 let _ = reply.send(drop_environment(&s, env));
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -529,6 +535,9 @@ fn set_own(s: &mut State, env: Uuid, own: Own) -> Result<u64, String> {
         }
     }
     tracing::info!(environment = %env, state = own.as_str(), "environment state");
+    if own != Own::Open {
+        crate::live::forget(env);
+    }
     // Opened here after an import: its rollups follow its files.
     if own == Own::Open {
         crate::rollup::rebuild(&s.conn, &s.cfg.data_dir, env, None)?;
@@ -659,6 +668,19 @@ fn store_rows(s: &mut State, events: Vec<(Incoming, i64)>, received_at_us: i64) 
         app.flush().map_err(e)?;
     }
     tx.commit().map_err(e)?;
+    crate::live::record(
+        rows.iter().map(|r| crate::live::Hit {
+            environment_id: &r.environment_id,
+            at_us: r.at_us,
+            name: &r.name,
+            weight: r.weight,
+            visitor: r.visitor_id.as_deref(),
+            path: r.path.as_deref(),
+            source: r.referrer_source.as_deref(),
+            country: r.country.as_deref(),
+        }),
+        time::OffsetDateTime::now_utc(),
+    );
     let n64 = u64::try_from(n).unwrap_or(u64::MAX);
     s.stats.staged_rows.fetch_add(n64, Ordering::Relaxed);
     s.stats.appended_rows.fetch_add(n64, Ordering::Relaxed);
@@ -803,6 +825,7 @@ fn flush_on(conn: &Connection, data: &Path, shard: &str, stats: &Stats, flushed:
     stats.flushed_rows.fetch_add(rows, Ordering::Relaxed);
     stats.last_flush_at.store(time::OffsetDateTime::now_utc().unix_timestamp(), Ordering::Relaxed);
     tracing::info!(flush = %id, rows, "flushed staged events to Parquet");
+    crate::live::sweep(time::OffsetDateTime::now_utc());
     flushed.notify_one();
     Ok(rows)
 }

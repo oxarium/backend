@@ -1072,17 +1072,14 @@ pub fn overview(conn: &mut Connection, data: &Path, o: Overview, now: OffsetDate
     })
 }
 
-/// `realtime`: visitors in the last 5 and 30 minutes, events per minute,
-/// and what is on now.
+/// `realtime`, exact: from the events of the last 30 minutes (live.rs answers
+/// from memory unless `exact` is asked).
 pub fn realtime(
     conn: &mut Connection,
     data: &Path,
     environment_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<Value, Failed> {
-    if crate::rollup::usable(conn, environment_id)? {
-        return crate::rollup::realtime(conn, environment_id, now);
-    }
     let thirty_span = Span::of(&Range::Last { last: "30m".into() }, now)?;
     let ask = |conn: &mut Connection,
                last: &str,
@@ -1291,7 +1288,7 @@ mod tests {
         let o = overview(
             &mut conn,
             dir.path(),
-            serde_json::from_value(json!({ "environment_id": env, "range": { "last": "7d" } })).unwrap(),
+            serde_json::from_value(json!({ "environment_id": env, "range": { "last": "7d" }, "exact": true })).unwrap(),
             now,
         )
         .unwrap();
