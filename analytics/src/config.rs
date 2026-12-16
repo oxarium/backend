@@ -126,7 +126,10 @@ impl Config {
 
     pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let listen = listen(&get)?;
-        let token = match get("OXA_ANALYTICS_TOKEN_FILE") {
+        // Only TCP takes a token: a unix socket is guarded by its file mode, and the
+        // image sets the file for TCP, so a unix listener ignores it (as an empty value).
+        let token_file = get("OXA_ANALYTICS_TOKEN_FILE").filter(|p| !p.is_empty() && matches!(listen, Listen::Tcp(_)));
+        let token = match token_file {
             Some(path) => {
                 let raw = std::fs::read_to_string(&path).map_err(|e| format!("OXA_ANALYTICS_TOKEN_FILE: {e}"))?;
                 let token = raw.trim().to_owned();
@@ -197,6 +200,11 @@ mod tests {
         assert_eq!(c.listen, Listen::Unix("/run/oxarium/analytics.sock".into()));
         assert_eq!((c.memory_limit.as_str(), c.threads, c.retention_days), ("128MB", 1, 760));
         assert!(cfg(&[("OXA_ANALYTICS_LISTEN", "tcp:0.0.0.0:8700")]).unwrap_err().contains("TOKEN_FILE"));
+        // The image's token file, absent, does not stop a unix listener (compose's local shard).
+        let unix =
+            cfg(&[("OXA_ANALYTICS_TOKEN_FILE", "/run/secrets/none"), ("OXA_ANALYTICS_LISTEN", "unix:/tmp/a.sock")]);
+        assert!(unix.unwrap().token.is_none());
+        assert!(cfg(&[("OXA_ANALYTICS_TOKEN_FILE", ""), ("OXA_ANALYTICS_LISTEN", "tcp:0.0.0.0:8700")]).is_err());
         assert!(cfg(&[("OXA_ANALYTICS_MEMORY_LIMIT", "1GB; DROP")]).is_err());
         assert!(cfg(&[("OXA_ANALYTICS_THREADS", "0")]).is_err());
         assert!(c.remote.is_none());

@@ -23,13 +23,19 @@ RUN set -a && . ./duckdb.env && set +a \
  && mkdir -p /out \
  && cp target/release/oxa-analytics /out/oxa-analytics
 
+# The volumes' directories, owned by the image's user: an empty named volume takes
+# its owner from the image, so /data and the socket directory are writable.
+FROM ${RUST_IMAGE} AS dirs
+RUN mkdir -p /out/data /out/run/oxarium && chown -R 65532:65532 /out/data /out/run
+
 FROM scratch
+COPY --from=dirs /out/ /
 COPY --from=builder /out/oxa-analytics /oxa-analytics
 USER 65532:65532
 # TCP needs the shard's token: mount it at OXA_ANALYTICS_TOKEN_FILE.
 ENV OXA_ANALYTICS_LISTEN=tcp:0.0.0.0:8700 \
     OXA_ANALYTICS_TOKEN_FILE=/run/secrets/oxa-analytics-token \
     OXA_ANALYTICS_DATA_DIR=/data
-VOLUME /data
+VOLUME /data /run/oxarium
 EXPOSE 8700
 ENTRYPOINT ["/oxa-analytics"]
