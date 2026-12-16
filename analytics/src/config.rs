@@ -13,7 +13,8 @@ pub enum Listen {
 pub struct Config {
     pub listen: Listen,
     pub data_dir: PathBuf,
-    /// DuckDB `memory_limit`, as DuckDB writes it (`128MB`).
+    /// DuckDB `memory_limit`, as DuckDB writes it (`64MB`). With the image's
+    /// `MIMALLOC_PURGE_DELAY=0` the shard peaked at 141 MiB under 2 000 ev/s (order 27).
     pub memory_limit: String,
     pub threads: u32,
     pub geo_db: Option<PathBuf>,
@@ -143,7 +144,7 @@ impl Config {
         if matches!(listen, Listen::Tcp(_)) && token.is_none() {
             return Err("OXA_ANALYTICS_LISTEN=tcp:… needs OXA_ANALYTICS_TOKEN_FILE".into());
         }
-        let memory_limit = get("OXA_ANALYTICS_MEMORY_LIMIT").unwrap_or_else(|| "128MB".into());
+        let memory_limit = get("OXA_ANALYTICS_MEMORY_LIMIT").unwrap_or_else(|| "64MB".into());
         if !memory_limit.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err("OXA_ANALYTICS_MEMORY_LIMIT: a size such as 128MB".into());
         }
@@ -198,7 +199,7 @@ mod tests {
     fn defaults_and_tcp_needs_a_token() {
         let c = cfg(&[]).unwrap();
         assert_eq!(c.listen, Listen::Unix("/run/oxarium/analytics.sock".into()));
-        assert_eq!((c.memory_limit.as_str(), c.threads, c.retention_days), ("128MB", 1, 760));
+        assert_eq!((c.memory_limit.as_str(), c.threads, c.retention_days), ("64MB", 1, 760));
         assert!(cfg(&[("OXA_ANALYTICS_LISTEN", "tcp:0.0.0.0:8700")]).unwrap_err().contains("TOKEN_FILE"));
         // The image's token file, absent, does not stop a unix listener (compose's local shard).
         let unix =

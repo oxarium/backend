@@ -35,7 +35,8 @@ USER 65532:65532
 # TCP needs the shard's token: mount it at OXA_ANALYTICS_TOKEN_FILE.
 ENV OXA_ANALYTICS_LISTEN=tcp:0.0.0.0:8700 \
     OXA_ANALYTICS_TOKEN_FILE=/run/secrets/oxa-analytics-token \
-    OXA_ANALYTICS_DATA_DIR=/data
+    OXA_ANALYTICS_DATA_DIR=/data \
+    MIMALLOC_PURGE_DELAY=0
 VOLUME /data /run/oxarium
 EXPOSE 8700
 ENTRYPOINT ["/oxa-analytics"]
