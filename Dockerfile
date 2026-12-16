@@ -28,6 +28,7 @@ RUN cargo build --release --locked --bin oxarium-backend \
 
 FROM scratch
 COPY --from=builder /out/oxarium-backend /oxarium-backend
+COPY LICENSE THIRD-PARTY-NOTICES.md /
 USER 65532:65532
 ENV BIND_ADDR=0.0.0.0:8080 \
     AGENT_BIND_ADDR=0.0.0.0:8443 \
