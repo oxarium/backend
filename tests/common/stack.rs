@@ -22,9 +22,9 @@ use super::s3::{BUCKET, FakeS3};
 use super::{Fleet, TestApp, User};
 
 pub const AUTH_DOMAIN: &str = "auth.example.test";
-pub const SLUG: &str = "biome";
+pub const SLUG: &str = "kopi";
 /// The workspace host of the stack's workspace.
-pub const HOST: &str = "biome.auth.example.test";
+pub const HOST: &str = "kopi.auth.example.test";
 
 pub struct Stack {
     pub app: TestApp,

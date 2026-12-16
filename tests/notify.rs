@@ -198,7 +198,7 @@ async fn the_instance_sender_is_limited_per_workspace_and_plan() {
     let (app, owner) = (&stack.app, &stack.owner);
     let ws = owner.workspace_id;
     let auth_path = format!("/v1/workspaces/{ws}/auth");
-    let methods = json!({ "enabled": true, "slug": "biome", "methods": { "email_code": true, "password": true } });
+    let methods = json!({ "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true } });
     app.put(&auth_path, &owner.auth, methods.clone()).await.assert(StatusCode::OK, "");
     let (project, _) = app.create_project(&owner.auth, ws, "Shop").await;
     let r = app

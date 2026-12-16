@@ -50,7 +50,7 @@ fn auth_path(ws: Uuid) -> String {
 }
 
 async fn enable(app: &TestApp, owner: &User) -> Value {
-    let r = app.put(&auth_path(owner.workspace_id), &owner.auth, json!({ "enabled": true, "slug": "biome" })).await;
+    let r = app.put(&auth_path(owner.workspace_id), &owner.auth, json!({ "enabled": true, "slug": "kopi" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     r.body
 }
@@ -134,7 +134,7 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!((&r.body["state"], &r.body["state_reason"]), (&Value::Null, &Value::Null), "no state while off");
 
     // Codes need a sender: the instance has none, the workspace gives none.
-    let r = app.put(&auth_path(ws), &owner.auth, json!({ "enabled": true, "slug": "biome" })).await;
+    let r = app.put(&auth_path(ws), &owner.auth, json!({ "enabled": true, "slug": "kopi" })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert!(r.text.contains("\"sender\""), "{}", r.text);
     // Turning a method that mails on fails as well, even with sign-in off.
@@ -149,13 +149,13 @@ async fn workspace_settings_enable_and_replace() {
     let smtp_password = "smtp-password-value-456";
     let full = json!({
         "enabled": true,
-        "slug": "biome",
+        "slug": "kopi",
         "signup": "invite_only",
         "methods": { "google": true, "email_code": true, "password": true },
         "google": { "client_id": "123.apps.googleusercontent.com", "client_secret": secret },
         "sender": {
-            "from": "Biome <login@biome.example>",
-            "smtp_host": "smtp.biome.example",
+            "from": "Kopi <login@kopi.example>",
+            "smtp_host": "smtp.kopi.example",
             "smtp_port": 587,
             "smtp_username": "login",
             "smtp_password": smtp_password,
@@ -164,8 +164,8 @@ async fn workspace_settings_enable_and_replace() {
     let r = app.put(&auth_path(ws), &owner.auth, full.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(!r.text.contains(secret) && !r.text.contains(smtp_password), "secrets are write-only: {}", r.text);
-    let issuer = format!("https://biome.{AUTH_DOMAIN}");
-    assert_eq!(r.body["slug"], "biome");
+    let issuer = format!("https://kopi.{AUTH_DOMAIN}");
+    assert_eq!(r.body["slug"], "kopi");
     assert_eq!(r.body["issuer"], issuer.as_str());
     assert_eq!(r.body["login_url"], format!("{issuer}/signin").as_str());
     assert_eq!(r.body["signup"], "invite_only");
@@ -205,7 +205,7 @@ async fn workspace_settings_enable_and_replace() {
     assert_eq!(r.body["sender"]["source"], "workspace");
     assert_eq!(r.body["sender"]["has_smtp_password"], true);
     let workspace = app.get(&format!("/v1/workspaces/{ws}"), &owner.auth).await;
-    assert_eq!(workspace.body["slug"], "biome", "{}", workspace.text);
+    assert_eq!(workspace.body["slug"], "kopi", "{}", workspace.text);
 
     // Sealed at rest: neither secret is stored in clear.
     let sealed: (Vec<u8>, Vec<u8>) =
@@ -263,13 +263,13 @@ async fn workspace_settings_enable_and_replace() {
                 "enabled": true,
                 "methods": { "google": true },
                 "google": { "client_id": "123.apps.googleusercontent.com" },
-                "sender": { "from": "Biome <login@biome.example>", "smtp_host": "smtp.biome.example", "smtp_port": 465 },
+                "sender": { "from": "Kopi <login@kopi.example>", "smtp_host": "smtp.kopi.example", "smtp_port": 465 },
             }),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["signup"], "open");
-    assert_eq!(r.body["slug"], "biome");
+    assert_eq!(r.body["slug"], "kopi");
     assert_eq!(r.body["methods"], json!({ "google": true, "email_code": true, "password": false }));
     assert_eq!(r.body["google"]["has_client_secret"], true);
     assert_eq!(r.body["sender"]["has_smtp_password"], true);
@@ -325,11 +325,11 @@ async fn workspace_settings_are_validated() {
         (json!({ "enabled": true, "methods": { "email_code": false } }), "methods"),
         (json!({ "enabled": true, "methods": { "google": true } }), "google"),
         (json!({ "enabled": true, "methods": { "google": true }, "google": { "client_id": "x" } }), "google"),
-        (json!({ "enabled": true, "slug": "Biome" }), "slug"),
+        (json!({ "enabled": true, "slug": "Kopi" }), "slug"),
         (json!({ "enabled": true, "slug": "www" }), "slug"),
         (json!({ "enabled": true, "slug": "team-" }), "slug"),
         (json!({ "enabled": true, "signup": "closed" }), "signup"),
-        (json!({ "enabled": true, "custom_domain": "login.biome.example" }), "custom_domain"),
+        (json!({ "enabled": true, "custom_domain": "login.kopi.example" }), "custom_domain"),
         (
             json!({ "enabled": true, "sender": { "from": "x", "smtp_host": "smtp.x.example", "smtp_port": 587 } }),
             "sender.from",
@@ -366,17 +366,17 @@ async fn workspace_settings_are_validated() {
     assert_eq!(body["sender"]["from"], "Oxarium <login@example.test>");
 
     // The slug may change while there are no users, never afterwards.
-    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "biome-two" })).await;
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-two" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     sqlx::query("UPDATE workspace_auth SET users_total = 1 WHERE workspace_id = $1")
         .bind(ws)
         .execute(&app.owner_db)
         .await
         .unwrap();
-    app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "biome-three" }))
+    app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-three" }))
         .await
         .assert(StatusCode::CONFLICT, "issuer_in_use");
-    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "biome-two" })).await;
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi-two" })).await;
     assert_eq!(r.status, StatusCode::OK, "the same slug is no change: {}", r.text);
 }
 
@@ -448,7 +448,7 @@ async fn permissions() {
 
     // Workspace settings: read viewer+, write admin+ and humans only.
     app.put(&path, &developer.auth, json!({ "enabled": true })).await.assert(StatusCode::FORBIDDEN, "forbidden");
-    let r = app.put(&path, &admin.auth, json!({ "enabled": true, "slug": "biome" })).await;
+    let r = app.put(&path, &admin.auth, json!({ "enabled": true, "slug": "kopi" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let r = app.get(&path, &viewer.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -510,7 +510,7 @@ async fn project_settings_and_secret_keys() {
 
     enable(&app, &owner).await;
     let r = app.get(&path, &owner.auth).await;
-    let issuer = format!("https://biome.{AUTH_DOMAIN}");
+    let issuer = format!("https://kopi.{AUTH_DOMAIN}");
     assert_eq!(r.body["enabled"], true);
     assert_eq!(r.body["oidc"]["issuer"], issuer.as_str());
     assert_eq!(r.body["login_url"], format!("{issuer}/signin?client_id={project_ref}").as_str());
@@ -621,10 +621,10 @@ async fn signing_keys_rotate_and_the_jwks_lists_them() {
     let app = spawn(true).await;
     let owner = app.setup_owner().await;
     let ws = owner.workspace_id;
-    let host = format!("biome.{AUTH_DOMAIN}");
+    let host = format!("kopi.{AUTH_DOMAIN}");
 
     // No such host yet (and never another workspace's or a bare domain).
-    for h in [host.as_str(), AUTH_DOMAIN, "acme.apps.example.test", "x.biome.auth.example.test"] {
+    for h in [host.as_str(), AUTH_DOMAIN, "acme.apps.example.test", "x.kopi.auth.example.test"] {
         let (status, headers, body) = runtime_get(&app, h, "/.well-known/jwks.json").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{h}");
         assert_eq!(body["code"], "not_found");
@@ -632,7 +632,7 @@ async fn signing_keys_rotate_and_the_jwks_lists_them() {
     }
     enable(&app, &owner).await;
     let (status, headers, body) =
-        runtime_get(&app, &format!("Biome.{AUTH_DOMAIN}:8081"), "/.well-known/jwks.json").await;
+        runtime_get(&app, &format!("Kopi.{AUTH_DOMAIN}:8081"), "/.well-known/jwks.json").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=600");
     assert!(headers[http::header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
@@ -761,22 +761,22 @@ async fn sender_domain_records_are_checked() {
         .put(
             &auth_path(ws),
             &owner.auth,
-            json!({ "sender": { "from": "Biome <login@Biome.example>", "smtp_host": "smtp.biome.example", "smtp_port": 587 } }),
+            json!({ "sender": { "from": "Kopi <login@Kopi.example>", "smtp_host": "smtp.kopi.example", "smtp_port": 587 } }),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     // Seven SPF records (and one `v=spf10`, not SPF): invalid, and at most 5 returned (S2, S3).
     records.lock().unwrap().insert(
-        "biome.example".to_owned(),
+        "kopi.example".to_owned(),
         vec!["v=spf1 -all", "v=spf1 mx -all", "v=spf1 a", "v=spf1 b", "v=spf1 c", "v=spf1 d", "v=spf1 e", "v=spf10 x"],
     );
     records
         .lock()
         .unwrap()
-        .insert("_dmarc.biome.example".to_owned(), vec!["v=DMARC1; p=Reject; rua=mailto:d@biome.example"]);
+        .insert("_dmarc.kopi.example".to_owned(), vec!["v=DMARC1; p=Reject; rua=mailto:d@kopi.example"]);
     let r = app.get(&path, &owner.auth).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["domain"], "biome.example");
+    assert_eq!(r.body["domain"], "kopi.example");
     assert_eq!(r.body["spf"]["status"], "invalid");
     assert_eq!(r.body["spf"]["records"].as_array().unwrap().len(), 5);
     assert!(!r.text.contains("spf10"), "{}", r.text);

@@ -360,7 +360,7 @@ mod tests {
             channel: None,
             description: "Pro & more",
             expires_at: now + time::Duration::minutes(10),
-            return_url: "https://biome.auth.example.test/pay/t?x=1",
+            return_url: "https://kopi.auth.example.test/pay/t?x=1",
             now,
         };
         let body = session_form(&new).unwrap_or_default();
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(get("line_items[0][price_data][currency]"), Some("idr"));
         assert_eq!(get("line_items[0][price_data][product_data][name]"), Some("Pro & more"));
         assert_eq!(get("client_reference_id"), Some("OX-3"));
-        assert_eq!(get("success_url"), Some("https://biome.auth.example.test/pay/t?x=1"));
+        assert_eq!(get("success_url"), Some("https://kopi.auth.example.test/pay/t?x=1"));
         // Ten minutes is below Stripe's minimum: 31 minutes.
         assert_eq!(get("expires_at"), Some((now.unix_timestamp() + 31 * 60).to_string().as_str()));
         new.amount = i64::MAX / 2;

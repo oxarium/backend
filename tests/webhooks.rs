@@ -457,7 +457,7 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
 
     // The well-known document on the sign-in host.
     let r = app
-        .put(&format!("/v1/workspaces/{}/auth", owner.workspace_id), auth, json!({ "enabled": true, "slug": "biome" }))
+        .put(&format!("/v1/workspaces/{}/auth", owner.workspace_id), auth, json!({ "enabled": true, "slug": "kopi" }))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let project_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
@@ -465,7 +465,7 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
         .fetch_one(&app.owner_db)
         .await
         .unwrap();
-    let host = format!("biome.{AUTH_DOMAIN}");
+    let host = format!("kopi.{AUTH_DOMAIN}");
     let (status, headers, body) =
         runtime_get(&app, &host, &format!("/.well-known/oxarium-webhook-keys/{project_ref}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");

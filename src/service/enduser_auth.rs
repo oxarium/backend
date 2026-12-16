@@ -359,8 +359,8 @@ mod sender_dns_tests {
 
     #[test]
     fn the_domain_comes_from_the_address() {
-        assert_eq!(mail_domain("Biome <login@Biome.example>").as_deref(), Some("biome.example"));
-        assert_eq!(mail_domain("login@biome.example").as_deref(), Some("biome.example"));
+        assert_eq!(mail_domain("Kopi <login@Kopi.example>").as_deref(), Some("kopi.example"));
+        assert_eq!(mail_domain("login@kopi.example").as_deref(), Some("kopi.example"));
         assert_eq!(mail_domain("nobody"), None);
     }
 }

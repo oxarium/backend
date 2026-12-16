@@ -2073,7 +2073,7 @@ mod tests {
         for bad in ["http://mail.test", "smtp://mail.test/x", "smtps://mail.test?tls=none", "smtp://"] {
             assert!(parse_mail_url(bad).is_none(), "{bad}");
         }
-        assert!(is_mail_from("login@example.test") && is_mail_from("Biome <login@biome.id>"));
+        assert!(is_mail_from("login@example.test") && is_mail_from("Kopi <login@kopi.example>"));
         for bad in ["login", "a <b@c.d", "x\r\n<a@b.cd>", "<>@b.cd", "\"q\" <a@b.cd>"] {
             assert!(!is_mail_from(bad), "{bad}");
         }

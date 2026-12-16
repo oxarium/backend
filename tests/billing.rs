@@ -1367,7 +1367,7 @@ async fn measure_checkout_and_debit_latency() {
 #[tokio::test]
 async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
     use oxarium_backend::platform::prepaid;
-    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop")]).await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
     shop.connect("midtrans", "test", midtrans()).await;
     shop.allow_test().await;
@@ -1545,7 +1545,7 @@ async fn a_paid_plan_is_paid_first_once_and_expires_unpaid() {
 async fn a_renewal_is_reminded_then_graced_then_suspended() {
     use oxarium_backend::platform::prepaid;
     use time::{Duration, OffsetDateTime};
-    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop")]).await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
     shop.connect("midtrans", "test", midtrans()).await;
     shop.allow_test().await;
@@ -1667,7 +1667,7 @@ async fn a_renewal_is_reminded_then_graced_then_suspended() {
 async fn a_plan_change_is_paid_first_or_waits_for_the_period_end() {
     use oxarium_backend::platform::prepaid;
     use time::{Duration, OffsetDateTime};
-    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop")]).await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
     shop.connect("midtrans", "test", midtrans()).await;
     shop.allow_test().await;
@@ -1726,7 +1726,7 @@ async fn a_plan_change_is_paid_first_or_waits_for_the_period_end() {
 async fn a_compute_add_on_is_paid_first_then_renewed_with_the_plan() {
     use oxarium_backend::platform::prepaid;
     use time::{Duration, OffsetDateTime};
-    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop")]).await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
     shop.connect("midtrans", "test", midtrans()).await;
     shop.allow_test().await;
@@ -1812,8 +1812,8 @@ async fn a_workspace_pays_in_its_own_currency() {
     use common::build;
     let shop = Shop::open_with(&[
         ("PLATFORM_BILLING", "on"),
-        ("PLATFORM_BILLING_PROJECT", "biome/acme-shop"),
-        ("PLATFORM_BILLING_PROJECT_USD", "biome/usd-billing"),
+        ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop"),
+        ("PLATFORM_BILLING_PROJECT_USD", "kopi/usd-billing"),
     ])
     .await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
@@ -1832,7 +1832,7 @@ async fn a_workspace_pays_in_its_own_currency() {
     // The default follows Accept-Language; an explicit one wins; an unknown one is refused.
     let id = create(json!({ "name": "Toko", "plan": "free" }), "id-ID,id;q=0.9,en;q=0.8").await;
     assert_eq!((id.status, &id.body["currency"]), (StatusCode::CREATED, &json!("IDR")), "{}", id.text);
-    // Two Free workspaces per account (biome is one): make room for the next.
+    // Two Free workspaces per account (kopi is one): make room for the next.
     let gone = format!("/v1/workspaces/{}", id.body["id"].as_str().unwrap());
     let r = app.call(Method::DELETE, &gone, &owner.auth, Some(json!({ "confirm_name": "Toko" }))).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
@@ -1861,8 +1861,8 @@ async fn a_workspace_pays_in_its_own_currency() {
         r.text
     );
     // The USD billing project: manual transfers, reviewed by an operator.
-    let biome = owner.workspace_id;
-    let (usd_project, _) = app.create_project(&owner.auth, biome, "USD billing").await;
+    let kopi = owner.workspace_id;
+    let (usd_project, _) = app.create_project(&owner.auth, kopi, "USD billing").await;
     let base = format!("/v1/projects/{usd_project}/billing");
     let r = app
         .patch(&format!("{base}/settings"), &owner.auth, json!({ "currency": "USD", "allow_test_in_production": true }))
@@ -1916,7 +1916,7 @@ async fn a_workspace_pays_in_its_own_currency() {
 /// provider's paid notice (admin.md "Reviewing manual payments").
 #[tokio::test]
 async fn an_operator_reviews_a_manual_platform_transfer() {
-    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "biome/acme-shop")]).await;
+    let shop = Shop::open_with(&[("PLATFORM_BILLING", "on"), ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop")]).await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
     let bank = json!({ "methods": ["manual_transfer"], "bank": { "name": "BCA", "account_number": "1234567890", "account_holder": "PT Oxarium" } });
     shop.connect("manual", "test", bank).await;
@@ -2035,8 +2035,8 @@ async fn an_operator_reviews_a_manual_platform_transfer() {
 async fn every_prepaid_payment_is_invoiced_in_its_currency() {
     let shop = Shop::open_with(&[
         ("PLATFORM_BILLING", "on"),
-        ("PLATFORM_BILLING_PROJECT", "biome/acme-shop"),
-        ("PLATFORM_BILLING_PROJECT_USD", "biome/usd-billing"),
+        ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop"),
+        ("PLATFORM_BILLING_PROJECT_USD", "kopi/usd-billing"),
         ("PLATFORM_LEGAL_NAME", "PT Oxarium Cloud"),
         ("PLATFORM_LEGAL_ADDRESS", "Jl. Sudirman 1\nJakarta"),
         ("PLATFORM_TAX_ID", "01.234.567.8-901.000"),
@@ -2151,7 +2151,7 @@ async fn the_platform_takes_gateway_payments_with_keys_from_the_environment() {
     use oxarium_backend::platform::prepaid;
     let shop = Shop::open_with(&[
         ("PLATFORM_BILLING", "on"),
-        ("PLATFORM_BILLING_PROJECT", "biome/acme-shop"),
+        ("PLATFORM_BILLING_PROJECT", "kopi/acme-shop"),
         ("MIDTRANS_SERVER_KEY", providers::MIDTRANS_KEY),
         ("XENDIT_SECRET_KEY", providers::XENDIT_KEY),
         ("XENDIT_CALLBACK_TOKEN", providers::XENDIT_TOKEN),

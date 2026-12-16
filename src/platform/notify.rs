@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_payment_notice_has_what_the_operator_checks() {
-        let facts = PaymentFacts { purpose: "upgrade", plan: Some("pro"), name: "Toko Biome", slug: "biome" };
+        let facts = PaymentFacts { purpose: "upgrade", plan: Some("pro"), name: "Toko Kopi", slug: "kopi" };
         let n = payment_notice(&row("IDR", 60_000, Some(417)), PaymentEvent::AwaitingReview, &facts);
         assert_eq!(n.kind, "payment_review");
         assert!(n.review, "Approve and Reject only while it waits for review");
@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(
             n.text,
             "Payment waiting for review: a transfer proof was uploaded\n\
-             Workspace: Toko Biome (biome)\n\
+             Workspace: Toko Kopi (kopi)\n\
              For: upgrade (pro)\n\
              Amount: Rp60.000\n\
              Transfer: Rp60.417 (unique code 417)\n\

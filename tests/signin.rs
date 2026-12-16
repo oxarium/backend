@@ -104,7 +104,7 @@ impl Site {
             .put(
                 &format!("/v1/workspaces/{ws}/auth"),
                 &stack.owner.auth,
-                json!({ "enabled": true, "slug": "biome", "methods": { "email_code": true, "password": true } }),
+                json!({ "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true } }),
             )
             .await;
         r.assert(StatusCode::OK, "");
@@ -800,7 +800,7 @@ async fn email_codes_and_magic_links_work_in_the_asking_browser_only() {
         .put(
             &format!("/v1/workspaces/{ws}/auth"),
             &site.stack.owner.auth,
-            json!({ "enabled": true, "slug": "biome", "signup": "invite_only", "methods": { "email_code": true, "password": true } }),
+            json!({ "enabled": true, "slug": "kopi", "signup": "invite_only", "methods": { "email_code": true, "password": true } }),
         )
         .await
         .assert(StatusCode::OK, "");
@@ -1617,7 +1617,7 @@ async fn new_browsers_and_password_changes_are_mailed() {
         .put(
             &format!("/v1/workspaces/{ws}/auth"),
             &site.stack.owner.auth,
-            json!({ "enabled": true, "slug": "biome", "methods": { "email_code": true, "password": true }, "notify_new_device": true }),
+            json!({ "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true }, "notify_new_device": true }),
         )
         .await;
     r.assert(StatusCode::OK, "");
@@ -1631,7 +1631,7 @@ async fn new_browsers_and_password_changes_are_mailed() {
     let mail =
         site.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.subject.contains("New sign-in")).unwrap();
     assert!(
-        mail.text.contains("198.51.100.0/24") && mail.text.contains("https://biome.auth.example.test/account"),
+        mail.text.contains("198.51.100.0/24") && mail.text.contains("https://kopi.auth.example.test/account"),
         "{}",
         mail.text
     );
@@ -1680,7 +1680,7 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     let ws = site.stack.owner.workspace_id;
     let settings = |signup: &str| {
         json!({
-            "enabled": true, "slug": "biome", "signup": signup,
+            "enabled": true, "slug": "kopi", "signup": signup,
             "methods": { "google": true, "email_code": true, "password": true },
             "google": { "client_id": "cid.apps.googleusercontent.com", "client_secret": "google-secret-value" },
         })

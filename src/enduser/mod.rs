@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn sign_in_labels() {
-        for ok in ["biome", "a1", "my-team", "x234567890123456789012345678901"] {
+        for ok in ["kopi", "a1", "my-team", "x234567890123456789012345678901"] {
             assert!(is_sign_in_label(ok), "{ok}");
         }
         for bad in [
@@ -505,22 +505,22 @@ mod tests {
     #[test]
     fn hosts_select_a_workspace_by_exactly_one_label() {
         let config = config("auth.example.test");
-        assert_eq!(slug_of_host(&config, "biome.auth.example.test").as_deref(), Some("biome"));
-        assert_eq!(slug_of_host(&config, "Biome.Auth.Example.Test:8443").as_deref(), Some("biome"));
-        assert_eq!(slug_of_host(&config, "biome.auth.example.test.").as_deref(), Some("biome"));
+        assert_eq!(slug_of_host(&config, "kopi.auth.example.test").as_deref(), Some("kopi"));
+        assert_eq!(slug_of_host(&config, "Kopi.Auth.Example.Test:8443").as_deref(), Some("kopi"));
+        assert_eq!(slug_of_host(&config, "kopi.auth.example.test.").as_deref(), Some("kopi"));
         for bad in [
             "auth.example.test",
-            "a.biome.auth.example.test",
-            "biome.auth.example.test.evil.test",
-            "biomeauth.example.test",
-            "biome.xauth.example.test",
+            "a.kopi.auth.example.test",
+            "kopi.auth.example.test.evil.test",
+            "kopiauth.example.test",
+            "kopi.xauth.example.test",
             "www.auth.example.test",
-            "biome.auth.example.test:x",
+            "kopi.auth.example.test:x",
             "",
         ] {
             assert_eq!(slug_of_host(&config, bad), None, "{bad}");
         }
-        assert_eq!(issuer(&config, "biome").as_deref(), Some("https://biome.auth.example.test"));
+        assert_eq!(issuer(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test"));
     }
 
     /// self-host.md "The edge's public port": behind a port forward the issuer
@@ -529,7 +529,7 @@ mod tests {
     fn the_issuer_carries_a_forwarded_edge_port() {
         let mut config = config("auth.example.test");
         config.public_edge_port = 5191;
-        assert_eq!(issuer(&config, "biome").as_deref(), Some("https://biome.auth.example.test:5191"));
-        assert_eq!(slug_of_host(&config, "biome.auth.example.test:5191").as_deref(), Some("biome"));
+        assert_eq!(issuer(&config, "kopi").as_deref(), Some("https://kopi.auth.example.test:5191"));
+        assert_eq!(slug_of_host(&config, "kopi.auth.example.test:5191").as_deref(), Some("kopi"));
     }
 }

@@ -322,7 +322,7 @@ mod tests {
             channel: None,
             description: "Pro",
             expires_at: now + time::Duration::minutes(30),
-            return_url: "https://biome.auth.example.test/pay/t",
+            return_url: "https://kopi.auth.example.test/pay/t",
             now,
         };
         let body = charge_body(&new).unwrap_or_default();

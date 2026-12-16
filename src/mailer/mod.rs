@@ -297,7 +297,7 @@ mod tests {
                 password: None,
                 public_only: false,
             },
-            from: "Biome Masuk <login@biome.test>".into(),
+            from: "Kopi Masuk <login@kopi.test>".into(),
             to: "ana@example.test".into(),
             subject: "Kode masuk: 123456".into(),
             text: "Kode Anda 123456".into(),
@@ -309,7 +309,7 @@ mod tests {
     fn messages_have_both_parts_and_safe_headers() {
         let Some(message) = render(&mail()) else { panic!("render") };
         let text = String::from_utf8(message).unwrap_or_default();
-        assert!(text.contains("From: Biome Masuk <login@biome.test>\r\n"), "{text}");
+        assert!(text.contains("From: Kopi Masuk <login@kopi.test>\r\n"), "{text}");
         assert!(text.contains("Subject: Kode masuk: 123456\r\n"));
         assert!(text.contains("Content-Type: text/plain; charset=utf-8"));
         assert!(text.contains("Content-Type: text/html; charset=utf-8"));

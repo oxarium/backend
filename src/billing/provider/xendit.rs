@@ -314,7 +314,7 @@ mod tests {
             channel: None,
             description: "Pro plan (1 month)",
             expires_at: now + time::Duration::hours(1),
-            return_url: "https://biome.auth.example.test/pay/t",
+            return_url: "https://kopi.auth.example.test/pay/t",
             now,
         };
         let body = request_body(&new).unwrap_or_default();
@@ -332,7 +332,7 @@ mod tests {
         new.channel = Some("ovo");
         let body = request_body(&new).unwrap_or_default();
         assert_eq!(body["channel_code"], "DANA");
-        assert_eq!(body["channel_properties"]["success_return_url"], "https://biome.auth.example.test/pay/t");
+        assert_eq!(body["channel_properties"]["success_return_url"], "https://kopi.auth.example.test/pay/t");
         new.method = Method::Card;
         assert!(request_body(&new).is_err());
     }

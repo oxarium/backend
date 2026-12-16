@@ -301,7 +301,7 @@ impl World {
             .put(
                 &format!("/v1/workspaces/{ws}/auth"),
                 &stack.owner.auth,
-                json!({ "enabled": true, "slug": "biome", "methods": { "email_code": true, "password": true } }),
+                json!({ "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true } }),
             )
             .await;
         r.assert(StatusCode::OK, "");

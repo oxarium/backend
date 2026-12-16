@@ -379,8 +379,8 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(address_of("Biome <login@biome.id>"), "login@biome.id");
-        assert_eq!(address_of("login@biome.id"), "login@biome.id");
+        assert_eq!(address_of("Kopi <login@kopi.example>"), "login@kopi.example");
+        assert_eq!(address_of("login@kopi.example"), "login@kopi.example");
         assert!(safe_address("ana@example.test"));
         for bad in ["", "ana", "ana@x>\r\nRCPT TO:<b@c", "a b@c", "a<b@c"] {
             assert!(!safe_address(bad), "{bad:?}");

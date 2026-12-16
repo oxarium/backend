@@ -123,7 +123,7 @@ async fn prepaid_credit_pays_usage_above_pro() {
             ("OXARIUM_EDITION", "cloud"),
             ("MAIL_CAPTURE", "on"),
             ("PLATFORM_BILLING", "on"),
-            ("PLATFORM_BILLING_PROJECT", "biome/billing"),
+            ("PLATFORM_BILLING_PROJECT", "kopi/billing"),
             ("PLATFORM_LEGAL_NAME", "PT Oxarium Cloud"),
             ("PLATFORM_LEGAL_ADDRESS", "Jakarta"),
         ] {

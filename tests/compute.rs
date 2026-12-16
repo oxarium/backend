@@ -4177,7 +4177,7 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
     })
     .await;
     let (app, owner) = (&c.app, &c.owner.auth);
-    let sign_in = format!("biome.{AUTH_DOMAIN}");
+    let sign_in = format!("kopi.{AUTH_DOMAIN}");
 
     // The auth runtime is a platform service; no sign-in host before it is enabled.
     let before = c.router.snapshot().await;
@@ -4209,7 +4209,7 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
         .put(
             &format!("/v1/workspaces/{}/auth", c.owner.workspace_id),
             owner,
-            json!({ "enabled": true, "slug": "biome" }),
+            json!({ "enabled": true, "slug": "kopi" }),
         )
         .await;
     r.assert(StatusCode::OK, "");

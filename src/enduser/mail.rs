@@ -173,7 +173,7 @@ mod tests {
                 password: None,
                 public_only: false,
             },
-            from: "Biome <login@biome.test>".into(),
+            from: "Kopi <login@kopi.test>".into(),
             instance: true,
         };
         let mail = code_mail(
@@ -183,13 +183,13 @@ mod tests {
                 lang: Lang::Id,
                 purpose: Purpose::SignIn,
                 app: "<App>",
-                workspace: "Biome",
+                workspace: "Kopi",
                 code: "123456",
-                link: "https://biome.auth.test/signin/link?token=a&b",
+                link: "https://kopi.auth.test/signin/link?token=a&b",
             },
         );
         assert!(mail.subject.contains("123456"));
-        assert!(mail.text.contains("https://biome.auth.test/signin/link?token=a&b"));
+        assert!(mail.text.contains("https://kopi.auth.test/signin/link?token=a&b"));
         assert!(mail.html.contains("&lt;App&gt;") && !mail.html.contains("<App>"));
         assert!(mail.html.contains("token=a&amp;b"));
     }
