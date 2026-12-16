@@ -26,15 +26,111 @@ fn main() -> ExitCode {
         None | Some("serve") => serve(),
         Some("healthcheck") => healthcheck(),
         Some("join-token") => join_token(),
+        Some("cloud-switch") => cloud_switch(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|version]");
+            eprintln!("unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|cloud-switch|version]");
             ExitCode::from(2)
         }
     }
+}
+
+/// `oxarium-backend cloud-switch [--dry-run]` (cloud-operations.md section 6): checks the
+/// cloud edition's settings in this environment (the new `backend.env`, before the restart)
+/// and prints what is missing; without `--dry-run`, then puts the workspaces made with
+/// platform billing off on `enterprise`, once. Exit 0: nothing missing; 1: something is;
+/// 2: the command couldn't run.
+fn cloud_switch() -> ExitCode {
+    use oxarium_backend::platform::cloud_switch::{self, Switched};
+    let dry_run = match std::env::args().skip(2).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--dry-run" => true,
+        _ => {
+            eprintln!("usage: oxarium-backend cloud-switch [--dry-run]");
+            return ExitCode::from(2);
+        }
+    };
+    let print = |lines: &[cloud_switch::Line]| {
+        for l in lines {
+            println!("{:<8} {}: {}", l.status.label(), l.check, l.text);
+        }
+    };
+    let (config, mut lines) = cloud_switch::settings(&|name| std::env::var(name).ok());
+    let Some(config) = config else {
+        print(&lines);
+        println!("\nThe backend would not start with these settings; fix the lines above first.");
+        return ExitCode::from(1);
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    print(&lines);
+    runtime.block_on(async {
+        let db = match connect(&config, Duration::from_secs(10)).await {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("database: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        match cloud_switch::database(&db, &config).await {
+            Ok(more) => {
+                print(&more);
+                lines.extend(more);
+            }
+            Err(err) => {
+                eprintln!("database: {err}");
+                return ExitCode::from(2);
+            }
+        }
+        if cloud_switch::blocked(&lines) {
+            println!("\nNot ready: set what is missing, then run this again.");
+            return ExitCode::from(1);
+        }
+        if dry_run {
+            println!("\nReady. Run `oxarium-backend cloud-switch` without --dry-run, then restart the backend.");
+            return ExitCode::SUCCESS;
+        }
+        match cloud_switch::migrated(&db).await {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("This database predates the command: start this version of the backend once, then run it again.");
+                return ExitCode::from(2);
+            }
+            Err(err) => {
+                eprintln!("database: {err}");
+                return ExitCode::from(2);
+            }
+        }
+        match cloud_switch::switch(&db).await {
+            Ok(Switched::Already(at)) => {
+                println!("\nAlready switched at {at}; nothing changed. Workspaces made since keep their own plan.");
+            }
+            Ok(Switched::Now { enterprise, kept }) => {
+                println!("\nSwitched. On enterprise from now: {}", list(&enterprise));
+                for (slug, why) in &kept {
+                    println!("  left as it is: {slug} ({why})");
+                }
+            }
+            Err(err) => {
+                eprintln!("database: {err}; nothing changed");
+                return ExitCode::from(2);
+            }
+        }
+        println!("Now restart the backend (systemctl restart oxarium-backend).");
+        ExitCode::SUCCESS
+    })
+}
+
+fn list(slugs: &[String]) -> String {
+    if slugs.is_empty() { "none".to_owned() } else { slugs.join(", ") }
 }
 
 /// `oxarium-backend join-token [--pool system] [--minutes 30]`: makes a join

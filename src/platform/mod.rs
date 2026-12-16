@@ -6,6 +6,7 @@
 //! With `PLATFORM_BILLING=off` (the default) usage is still metered and shown, every workspace
 //! is on `self_host`, and no invoices are made.
 
+pub mod cloud_switch;
 pub mod free;
 pub mod gateways;
 pub mod invoices;
