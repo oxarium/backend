@@ -17,6 +17,8 @@ FROM chef AS builder
 ENV CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0
 COPY --from=planner /build/recipe.json recipe.json
+# oxa-rollup is a path dependency outside this workspace, so chef's recipe lacks it.
+COPY analytics/rollup analytics/rollup
 # Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
 RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
