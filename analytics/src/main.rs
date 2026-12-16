@@ -2,6 +2,11 @@
 //! analytics v2"). Embedded DuckDB stages forwarded events and writes them to
 //! Parquet per environment and day; the backend is its only client.
 
+// Linked for its malloc override (Cargo.toml); Rust's allocations go through it as well.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod attribution;
 mod compact;
 mod config;
