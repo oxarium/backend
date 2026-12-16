@@ -347,6 +347,8 @@ async fn run(state: AppState) {
         let _ = analytics.embedded.set(Arc::new(embedded::Embedded::default()));
     }
     let mut last_embedded = tokio::time::Instant::now();
+    // One rollup write at a time, in its own task: the writer never waits on the pool for it.
+    let mut embedded_write: Option<tokio::task::JoinHandle<()>> = None;
     let mut last_log = tokio::time::Instant::now();
     let mut logged = [0_u64; 5];
     loop {
@@ -372,14 +374,17 @@ async fn run(state: AppState) {
                 log_stats(analytics, &mut logged);
             }
         }
-        let closing = analytics.closed.load(Ordering::Acquire) && analytics.queued() == 0;
         if let Some(embedded) = analytics.embedded.get()
-            && (closing || last_embedded.elapsed() >= embedded::WRITE_EVERY)
+            && last_embedded.elapsed() >= embedded::WRITE_EVERY
+            && embedded_write.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
         {
             last_embedded = tokio::time::Instant::now();
-            if let Err(err) = embedded.write(&state.db, time::OffsetDateTime::now_utc()).await {
-                tracing::warn!(error = %err, "embedded analytics: writing the rollups failed; retried");
-            }
+            let (embedded, db) = (embedded.clone(), state.db.clone());
+            embedded_write = Some(tokio::spawn(async move {
+                if let Err(err) = embedded.write(&db, time::OffsetDateTime::now_utc()).await {
+                    tracing::warn!(error = %err, "embedded analytics: writing the rollups failed; retried");
+                }
+            }));
         }
         analytics.busy.store(false, Ordering::Release);
         analytics.idle.notify_waiters();
@@ -388,6 +393,15 @@ async fn run(state: AppState) {
             log_stats(analytics, &mut logged);
         }
         if analytics.closed.load(Ordering::Acquire) && analytics.queued() == 0 {
+            if let Some(embedded) = analytics.embedded.get() {
+                // The last rollup write: after the one in flight, and awaited.
+                if let Some(running) = embedded_write.take() {
+                    let _ = running.await;
+                }
+                if let Err(err) = embedded.write(&state.db, time::OffsetDateTime::now_utc()).await {
+                    tracing::warn!(error = %err, "embedded analytics: writing the rollups failed");
+                }
+            }
             if let Some((forward, task)) = forwarder {
                 forward::shutdown(&forward, task, FORWARD_DRAIN_TIMEOUT).await;
             }

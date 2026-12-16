@@ -25,7 +25,7 @@
 //! hold yet, the backend reads its row back and merges (a restart, a late
 //! event). One replica writes (self-host runs one backend).
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -87,8 +87,9 @@ struct Cell {
 
 #[derive(Default)]
 struct Hour {
-    cells: HashMap<(u8, Option<Box<str>>), Cell>,
-    values: [usize; DIMS.len()],
+    /// Per dimension, by value (`""` for none: a value is never empty), so a
+    /// lookup borrows and only a new value allocates.
+    cells: [HashMap<Box<str>, Cell>; DIMS.len()],
     /// Changed since the last write.
     dirty: bool,
     /// Its stored row was merged in.
@@ -132,9 +133,19 @@ fn micros(t: OffsetDateTime) -> i64 {
 }
 
 /// At most `max` characters; `None` when empty.
-fn cut(s: &str, max: usize) -> Option<Box<str>> {
+fn cut(s: &str, max: usize) -> Option<&str> {
     let end = s.char_indices().nth(max).map_or(s.len(), |(i, _)| i);
-    Some(&s[..end]).filter(|s| !s.is_empty()).map(Into::into)
+    Some(&s[..end]).filter(|s| !s.is_empty())
+}
+
+/// A visitor hash as the shard keys it (`{v:016x}`), without allocating.
+fn hex16(v: u64) -> [u8; 16] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = DIGITS[usize::try_from((v >> (60 - 4 * i)) & 0xf).unwrap_or(0)];
+    }
+    out
 }
 
 /// Spreads the bits of a visitor hash (splitmix64's finaliser).
@@ -171,7 +182,6 @@ impl Embedded {
 
     /// Counts a written batch (the writer, after v1 counted it).
     pub fn add(&self, batch: &[Chunk], now: OffsetDateTime) {
-        let mut hits = Vec::new();
         {
             let mut st = self.lock();
             let st = &mut *st;
@@ -197,27 +207,21 @@ impl Embedded {
                     // The hour.
                     let hour = st.hours.entry((env, at.div_euclid(HOUR_US) * HOUR_US)).or_default();
                     hour.dirty = true;
-                    let values = [
-                        (true, None),
-                        (pageview, path.clone()),
-                        (true, source.clone()),
-                        (true, campaign),
-                        (goal, cut(name, 40)),
-                    ];
+                    let values =
+                        [(true, None), (pageview, path), (true, source), (true, campaign), (goal, cut(name, 40))];
                     for (dim, (counts, value)) in values.into_iter().enumerate() {
                         if !counts {
                             continue;
                         }
-                        #[allow(clippy::cast_possible_truncation)]
-                        let key = (dim as u8, value);
-                        let cell = match hour.cells.entry(key) {
-                            Entry::Occupied(e) => e.into_mut(),
-                            Entry::Vacant(e) if dim == 0 || hour.values[dim] < MAX_VALUES => {
-                                hour.values[dim] += 1;
-                                e.insert(Cell::default())
+                        let cells = &mut hour.cells[dim];
+                        let value = value.unwrap_or("");
+                        if !cells.contains_key(value) {
+                            if dim != 0 && cells.len() >= MAX_VALUES {
+                                continue;
                             }
-                            Entry::Vacant(_) => continue,
-                        };
+                            cells.insert(value.into(), Cell::default());
+                        }
+                        let Some(cell) = cells.get_mut(value) else { continue };
                         if pageview {
                             cell.pageviews += weight;
                         }
@@ -257,41 +261,43 @@ impl Embedded {
                             if pageview {
                                 open.pv += weight;
                                 open.pv_eng += engaged;
-                                if let Some(p) = &path
+                                if let Some(p) = path
                                     && open.entry.as_ref().is_none_or(|(t, _)| at < *t)
                                 {
-                                    open.entry = Some((at, p.clone()));
+                                    open.entry = Some((at, p.into()));
                                 }
                             }
-                            if let Some(s) = &source
+                            if let Some(s) = source
                                 && open.source.as_ref().is_none_or(|(t, _)| at < *t)
                             {
-                                open.source = Some((at, s.clone()));
+                                open.source = Some((at, s.into()));
                             }
                         }
                     }
-
-                    hits.push((
-                        env.to_string(),
-                        at,
-                        name.to_owned(),
-                        u16::try_from(weight).unwrap_or(u16::MAX),
-                        event.visitor.map(|v| format!("{v:016x}")),
-                        path,
-                        source,
-                    ));
                 }
             }
         }
+        // The realtime ring, from the batch itself: one id text per environment
+        // and one 16-byte visitor per event, nothing else allocated.
+        let mut ids: HashMap<Uuid, String> = HashMap::new();
+        let mut visitors = Vec::new();
+        for chunk in batch {
+            for event in chunk.events.iter().chain(&chunk.only_v2) {
+                let env = chunk.target(event).environment_id;
+                ids.entry(env).or_insert_with(|| env.to_string());
+                visitors.push(event.visitor.map(hex16));
+            }
+        }
+        let events = batch.iter().flat_map(|chunk| chunk.events.iter().chain(&chunk.only_v2).map(move |e| (chunk, e)));
         live::record(
-            hits.iter().map(|(env, at, name, weight, visitor, path, source)| live::Hit {
-                environment_id: env,
-                at_us: *at,
-                name,
-                weight: *weight,
-                visitor: visitor.as_deref(),
-                path: path.as_deref(),
-                source: source.as_deref(),
+            events.zip(&visitors).map(|((chunk, event), visitor)| live::Hit {
+                environment_id: ids.get(&chunk.target(event).environment_id).map_or("", String::as_str),
+                at_us: event.at.saturating_mul(1_000_000),
+                name: if event.is_pageview() { "pageview" } else { chunk.text(event.name) },
+                weight: u16::try_from(event.weight.clamp(1, u32::from(u16::MAX))).unwrap_or(u16::MAX),
+                visitor: visitor.as_ref().and_then(|v| std::str::from_utf8(v).ok()),
+                path: cut(chunk.text(event.path), 200),
+                source: cut(chunk.text(event.referrer), 100),
                 country: None,
             }),
             now,
@@ -328,15 +334,7 @@ impl Embedded {
             let Some(h) = st.hours.get_mut(&(env, hour)) else { continue };
             for (dim, value, blob, pageviews, events, newest) in stored {
                 let Some(dim) = DIMS.iter().position(|d| *d == dim) else { continue };
-                #[allow(clippy::cast_possible_truncation)]
-                let key = (dim as u8, value.map(Into::into));
-                let cell = match h.cells.entry(key) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        h.values[dim] += 1;
-                        e.insert(Cell::default())
-                    }
-                };
+                let cell = h.cells[dim].entry(value.unwrap_or_default().into_boxed_str()).or_default();
                 if cell.sketch.merge_blob(&blob).is_err() {
                     tracing::warn!(environment = %env, hour, "embedded analytics: a stored sketch of another format");
                 }
@@ -357,11 +355,13 @@ impl Embedded {
                     continue;
                 }
                 h.dirty = false;
-                for ((dim, value), cell) in &mut h.cells {
+                for (dim, (value, cell)) in
+                    h.cells.iter_mut().enumerate().flat_map(|(d, m)| m.iter_mut().map(move |c| (d, c)))
+                {
                     hrs.env.push(*env);
                     hrs.hour.push(*hour);
-                    hrs.dim.push(DIMS[usize::from(*dim)].to_owned());
-                    hrs.value.push(value.as_deref().map(str::to_owned));
+                    hrs.dim.push(DIMS[dim].to_owned());
+                    hrs.value.push(Some(value.as_ref()).filter(|v| !v.is_empty()).map(str::to_owned));
                     hrs.visitors.push(cell.sketch.blob());
                     hrs.pageviews.push(cell.pageviews);
                     hrs.events.push(cell.events);
@@ -645,8 +645,15 @@ mod tests {
     }
 
     #[test]
+    fn visitors_are_keyed_as_the_shard_keys_them() {
+        for v in [0, 1, 0xaa, u64::MAX, 0x0123_4567_89ab_cdef] {
+            assert_eq!(std::str::from_utf8(&hex16(v)).ok(), Some(format!("{v:016x}").as_str()));
+        }
+    }
+
+    #[test]
     fn text_is_cut_by_characters() {
         assert_eq!(cut("", 5), None);
-        assert_eq!(cut("héllo wörld", 5).as_deref(), Some("héllo"));
+        assert_eq!(cut("héllo wörld", 5), Some("héllo"));
     }
 }
