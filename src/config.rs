@@ -616,6 +616,7 @@ impl Config {
         let status = crate::status::parse(&get, &mut errors);
         let console = parse_console(&get, &mut errors);
         let analytics_v2 = crate::analytics::forward::parse(&get, &mut errors);
+        let analytics_embedded = analytics_v2.is_none() && crate::analytics::embedded::enabled(&get);
         if auth.configured() && [bind_addr.port(), fleet.bind_addr.port()].contains(&auth.bind_addr.port()) {
             errors.push("AUTH_BIND_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
         }
@@ -627,7 +628,6 @@ impl Config {
         Ok(Self {
             database_url,
             migration_database_url,
-        let analytics_embedded = analytics_v2.is_none() && crate::analytics::embedded::enabled(&get);
             db_max_connections,
             encryption_key,
             previous_encryption_keys,
@@ -662,6 +662,7 @@ impl Config {
             status,
             console,
             analytics_v2,
+            analytics_embedded,
         })
     }
 
@@ -673,7 +674,6 @@ impl Config {
             && !origins.contains(&own)
         {
             origins.push(own);
-            analytics_embedded,
         }
         origins
     }
