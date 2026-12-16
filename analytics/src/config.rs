@@ -25,7 +25,9 @@ pub struct Config {
     pub token: Option<String>,
     /// This shard's id in file names (`part-<shard>-…`); `local` for self-host.
     pub shard: String,
-    /// Staged rows that trigger a flush to Parquet.
+    /// Staged rows that trigger a flush to Parquet. Appends wait while a flush
+    /// writes: at 2 000 ev/s, 100 000-row flushes held a batch up to 3.7 s, 25 000-row
+    /// ones 1.3 s (order 27); compaction merges the files.
     pub flush_rows: u64,
     /// Seconds between flushes otherwise.
     pub flush_secs: u64,
@@ -163,7 +165,7 @@ impl Config {
             retention_days: num(&get, "OXA_ANALYTICS_RETENTION_DAYS", 760, 1..=3650)?,
             token,
             shard,
-            flush_rows: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_ROWS", 100_000, 1..=10_000_000)?),
+            flush_rows: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_ROWS", 25_000, 1..=10_000_000)?),
             flush_secs: u64::from(num(&get, "OXA_ANALYTICS_FLUSH_SECS", 300, 1..=3600)?),
             remote: remote(&get)?,
         })
