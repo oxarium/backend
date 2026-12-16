@@ -29,7 +29,7 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
-# The workspace crate itself is `publish = false` (no license chosen yet).
+# The crate itself is ours (AGPL-3.0-only, `publish = false`).
 private = { ignore = true }
 
 [bans]
