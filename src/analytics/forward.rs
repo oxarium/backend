@@ -110,9 +110,19 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
         errors.push("ANALYTICS_V2_SHARD must be unix:<path>, https://<host>:<port> or http://<loopback>:<port>".into());
         return None;
     };
-    let token = match get("ANALYTICS_V2_TOKEN_FILE") {
-        None => None,
-        Some(path) => match std::fs::read_to_string(&path) {
+    // `ANALYTICS_V2_TOKEN`: the token itself (instance settings store it sealed); or a file.
+    let token = match (get("ANALYTICS_V2_TOKEN"), get("ANALYTICS_V2_TOKEN_FILE")) {
+        (Some(_), Some(_)) => {
+            errors.push("set ANALYTICS_V2_TOKEN or ANALYTICS_V2_TOKEN_FILE, not both".into());
+            return None;
+        }
+        (Some(raw), None) if raw.len() >= 32 => Some(raw),
+        (Some(_), None) => {
+            errors.push("ANALYTICS_V2_TOKEN must be at least 32 characters".into());
+            return None;
+        }
+        (None, None) => None,
+        (None, Some(path)) => match std::fs::read_to_string(&path) {
             Ok(raw) if raw.trim().len() >= 32 => Some(raw.trim().to_owned()),
             Ok(_) => {
                 errors.push("ANALYTICS_V2_TOKEN_FILE must hold a token of at least 32 characters".into());
@@ -125,7 +135,7 @@ pub fn parse(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) ->
         },
     };
     if !matches!(shard, ShardAddr::Unix(_)) && token.is_none() {
-        errors.push("ANALYTICS_V2_SHARD=http(s)://… needs ANALYTICS_V2_TOKEN_FILE".into());
+        errors.push("ANALYTICS_V2_SHARD=http(s)://… needs ANALYTICS_V2_TOKEN_FILE (or ANALYTICS_V2_TOKEN)".into());
         return None;
     }
     let tls_sha256 = get("ANALYTICS_V2_SHARD_TLS_SHA256").map(|s| s.trim().to_ascii_lowercase());
