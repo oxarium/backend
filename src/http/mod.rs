@@ -25,7 +25,7 @@ use crate::error::AppError;
 use crate::state::AppState;
 use handlers::{
     admin, admin_console, agents, analytics, approvals, attributes, auth, billing, compute, databases, enduser,
-    imports, ledgers, me, platform, projects, system, users, webhooks, workspaces,
+    imports, instance, ledgers, me, platform, projects, system, users, webhooks, workspaces,
 };
 
 /// Default request body limit.
@@ -200,6 +200,9 @@ fn api_routes() -> Router<AppState> {
             get(admin::get_workload).patch(admin::update_workload).delete(admin::delete_workload),
         )
         .route("/v1/admin/instances/{instance_id}/restart", post(admin::restart_instance))
+        .route("/v1/instance/settings", get(instance::list))
+        .route("/v1/instance/settings/{group}", get(instance::get).put(instance::put).delete(instance::delete))
+        .route("/v1/instance/settings/{group}/test", post(instance::test))
         .route("/v1/admin/operators", get(admin::list_operators).post(admin::grant_operator))
         .route("/v1/admin/operators/{account_id}", delete(admin::revoke_operator))
         .route("/v1/admin/audit", get(admin::audit))

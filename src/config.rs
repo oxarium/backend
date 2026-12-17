@@ -3,6 +3,7 @@
 //! Every problem is collected and reported together so an operator can fix a
 //! broken deployment in one pass. Secrets are never echoed back.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -353,6 +354,11 @@ pub struct Config {
     /// `ANALYTICS_V2=embedded`, the default without a shard outside the cloud
     /// edition: overview and realtime answered by the backend itself.
     pub analytics_embedded: bool,
+    /// The variables the configuration was read from, before stored instance settings
+    /// (main.rs lays those under and keeps this). Holds secrets: never logged.
+    pub settings_env: BTreeMap<String, String>,
+    /// The stored instance settings groups applied at start, with their `updated_at`.
+    pub settings_applied: Vec<(String, time::OffsetDateTime)>,
 }
 
 impl fmt::Debug for Config {
@@ -394,6 +400,8 @@ impl fmt::Debug for Config {
             .field("console", &self.console)
             .field("analytics_v2", &self.analytics_v2)
             .field("analytics_embedded", &self.analytics_embedded)
+            .field("settings_env", &"<redacted>")
+            .field("settings_applied", &self.settings_applied)
             .finish()
     }
 }
@@ -440,12 +448,28 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        // The whole environment, not only what this pass read: a stored settings group may
+        // turn on a part that reads more (service::instance_settings).
+        // Empty is unset (compose passes the optional settings through empty).
+        let all: BTreeMap<String, String> =
+            std::env::vars().map(|(k, v)| (k, v.trim().to_owned())).filter(|(_, v)| !v.is_empty()).collect();
+        let mut config = Self::from_lookup(|name| all.get(name).cloned())?;
+        config.settings_env = all;
+        Ok(config)
     }
 
     /// Builds the configuration from an arbitrary variable source (tests use a map).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let get = |name: &str| lookup(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        // Every variable read, kept (`settings_env`): instance settings rebuild the configuration
+        // from them with a stored group laid under (service::instance_settings).
+        let read = std::cell::RefCell::new(BTreeMap::new());
+        let get = |name: &str| {
+            let value = lookup(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+            if let Some(v) = &value {
+                read.borrow_mut().insert(name.to_owned(), v.clone());
+            }
+            value
+        };
         let mut errors = Vec::new();
 
         let database_url = get("DATABASE_URL").unwrap_or_else(|| {
@@ -686,7 +710,14 @@ impl Config {
             console,
             analytics_v2,
             analytics_embedded,
+            settings_env: read.into_inner(),
+            settings_applied: Vec::new(),
         })
+    }
+
+    /// The instance settings groups the environment sets (read-only to the settings API).
+    pub fn settings_env_groups(&self) -> Vec<&'static str> {
+        crate::service::instance_settings::groups_set_in(|var| self.settings_env.contains_key(var))
     }
 
     /// Origins accepted by the CSRF check: the CORS allowlist plus the

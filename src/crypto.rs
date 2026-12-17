@@ -312,6 +312,11 @@ pub enum Aad<'a> {
         project_id: Uuid,
         name: &'a str,
     },
+    /// A secret field of an instance settings group (self-host.md "Settings after install").
+    InstanceSetting {
+        group: &'a str,
+        field: &'a str,
+    },
 }
 
 impl Aad<'_> {
@@ -430,6 +435,12 @@ impl Aad<'_> {
                 out.extend_from_slice(project_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(name.as_bytes());
+            }
+            Self::InstanceSetting { group, field } => {
+                out.extend_from_slice(b"instance-setting/v1/");
+                out.extend_from_slice(group.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(field.as_bytes());
             }
         }
         out

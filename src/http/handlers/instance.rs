@@ -1,0 +1,60 @@
+//! `/v1/instance/settings` (self-host.md "Settings after install"): operators only, a
+//! signed-in person with MFA (`OperatorAuth`: a token reads as 404).
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::IntoResponse;
+use http::StatusCode;
+use serde_json::{Value, json};
+
+use crate::error::{AppError, AppResult};
+use crate::http::extract::{ApiJson, OperatorAuth};
+use crate::models::DataList;
+use crate::service::instance_settings::{self, Group};
+use crate::state::AppState;
+
+fn group(raw: &str) -> AppResult<Group> {
+    Group::parse(raw).ok_or_else(AppError::not_found)
+}
+
+pub async fn list(State(state): State<AppState>, _op: OperatorAuth) -> AppResult<impl IntoResponse> {
+    Ok(Json(DataList { data: instance_settings::list(&state).await? }))
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    _op: OperatorAuth,
+    Path(raw): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(instance_settings::get(&state, group(&raw)?).await?))
+}
+
+pub async fn put(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(raw): Path<String>,
+    ApiJson(body): ApiJson<Value>,
+) -> AppResult<impl IntoResponse> {
+    let group = group(&raw)?;
+    let view =
+        instance_settings::put(&state, &op.caller, op.account.account_id, &op.account.email, group, &body).await?;
+    Ok(Json(view))
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(raw): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    instance_settings::delete(&state, &op.caller, group(&raw)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn test(
+    State(state): State<AppState>,
+    op: OperatorAuth,
+    Path(raw): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let detail = instance_settings::test(&state, &op.account.email, group(&raw)?).await?;
+    Ok(Json(json!({ "ok": true, "detail": detail })))
+}

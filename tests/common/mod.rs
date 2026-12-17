@@ -252,7 +252,10 @@ impl TestApp {
         if env.get("PLATFORM_BILLING").is_some_and(|v| v == "on") {
             env.entry("OXARIUM_EDITION".to_owned()).or_insert_with(|| "cloud".to_owned());
         }
-        let config = Config::from_lookup(|k| env.get(k).cloned()).expect("test config");
+        let mut config = Config::from_lookup(|k| env.get(k).cloned()).expect("test config");
+        // As Config::from_env keeps the whole environment (instance settings rebuild from it).
+        config.settings_env =
+            env.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| (k.clone(), v.trim().to_owned())).collect();
         // Generous: a busy shared host can stall new connections for seconds.
         let wait = std::time::Duration::from_secs(30);
         let db = oxarium_backend::connect(&config, wait).await.expect("connect test db");

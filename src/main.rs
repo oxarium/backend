@@ -241,6 +241,7 @@ async fn run(config: Config) -> Result<(), String> {
     let db = connect(&config, Duration::from_secs(60)).await.map_err(|e| format!("database: {e}"))?;
     prepare_database(&config, &db, Duration::from_secs(60)).await?;
     tracing::info!("database migrations applied");
+    let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
     if !config.require_mfa {
         tracing::warn!("REQUIRE_MFA=false: operators and workspace owners/admins may act without TOTP");
     }
@@ -313,8 +314,14 @@ async fn run(config: Config) -> Result<(), String> {
         tracing::info!("end-user sign-in disabled (set AUTH_DOMAIN; needs databases and compute)");
         None
     };
+    let mut restart = state.restart.subscribe();
     tokio::spawn(async move {
-        server::shutdown_signal().await;
+        tokio::select! {
+            () = server::shutdown_signal() => {}
+            _ = restart.wait_for(|asked| *asked) => {
+                tracing::info!("restarting to apply instance settings");
+            }
+        }
         stop_tx.send_replace(true);
     });
     server::serve(listener, http::router(state.clone()), stopped(stop_rx)).await;

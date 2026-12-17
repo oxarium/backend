@@ -105,6 +105,9 @@ pub struct AppInner {
     pub agent_in_flight: crate::http::inflight::InFlight,
     /// Audit events written after the request's work (batched).
     pub audit_queue: crate::audit_queue::AuditQueue,
+    /// Set when stored instance settings changed: main.rs drains and exits, and the
+    /// supervisor (systemd, compose) starts the backend again with them.
+    pub restart: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -122,6 +125,16 @@ impl AppInner {
     /// set or TOTP state changed; other replicas catch up within 5 s).
     pub fn forget_account_sessions(&self, account_id: uuid::Uuid) {
         self.sessions.remove_where(|s| s.principal.account_id == account_id);
+    }
+
+    /// Asks for a restart (instance settings changed; service::instance_settings).
+    pub fn request_restart(&self) {
+        self.restart.send_replace(true);
+    }
+
+    /// Whether a restart was asked for.
+    pub fn restart_requested(&self) -> bool {
+        *self.restart.borrow()
     }
 }
 
@@ -159,6 +172,7 @@ impl AppState {
             analytics: crate::analytics::Analytics::default(),
             mailer: crate::mailer::Mailer::new(config_mail.0, config_mail.1),
             audit_queue: crate::audit_queue::AuditQueue::default(),
+            restart: tokio::sync::watch::Sender::new(false),
         })))
     }
 }

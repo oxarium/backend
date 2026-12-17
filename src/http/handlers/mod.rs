@@ -15,6 +15,7 @@ pub mod databases;
 pub mod enduser;
 pub mod github;
 pub mod imports;
+pub mod instance;
 pub mod ledgers;
 pub mod me;
 pub mod platform;

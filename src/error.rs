@@ -103,6 +103,8 @@ pub enum ErrorCode {
     InsufficientBalance,
     IdempotencyKeyReused,
     ConnectionCheckFailed,
+    /// Instance settings: the group is set in the environment (self-host.md).
+    SetInEnvironment,
     DatabaseUnavailable,
     // Agent listener (fleet-protocol.md).
     JoinTokenInvalid,
@@ -191,6 +193,7 @@ impl ErrorCode {
             Self::InsufficientBalance => "insufficient_balance",
             Self::IdempotencyKeyReused => "idempotency_key_reused",
             Self::ConnectionCheckFailed => "connection_check_failed",
+            Self::SetInEnvironment => "set_in_environment",
             Self::DatabaseUnavailable => "database_unavailable",
             Self::JoinTokenInvalid => "join_token_invalid",
             Self::ClientCertificateRequired => "client_certificate_required",
