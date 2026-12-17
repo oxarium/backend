@@ -60,31 +60,37 @@ fn concrete(path: &str) -> String {
 
 #[tokio::test]
 async fn every_admin_route_is_for_operators_only() {
-    let app = TestApp::spawn().await;
-    let owner = app.setup_owner().await; // the first account is the instance's operator
-    let member = app.add_member(&owner.auth, owner.workspace_id, "admin@example.com", "admin").await;
-    let (_, member_token) = app.create_token(&member.auth, owner.workspace_id, &["projects:read"], None).await;
-    let routes = admin_routes();
-    assert!(routes.len() >= 50, "the router table was not read: {routes:?}");
+    // Both editions. Cloud mode mounts every admin route; self-host answers 404 to the cloud-only
+    // ones (cloud_mode.rs), and a 404 refuses too.
+    for cloud in [true, false] {
+        let app = if cloud { TestApp::spawn_cloud().await } else { TestApp::spawn().await };
+        let owner = app.setup_owner().await; // the first account is the instance's operator
+        let member = app.add_member(&owner.auth, owner.workspace_id, "admin@example.com", "admin").await;
+        let (_, member_token) = app.create_token(&member.auth, owner.workspace_id, &["projects:read"], None).await;
+        let routes = admin_routes();
+        assert!(routes.len() >= 50, "the router table was not read: {routes:?}");
 
-    let mut wrong = Vec::new();
-    for (method, path) in &routes {
-        let uri = concrete(path);
-        let body = (*method != Method::GET && *method != Method::DELETE).then(|| json!({}));
-        for (who, auth, status, code) in [
-            ("nobody", &Auth::None, StatusCode::UNAUTHORIZED, "unauthenticated"),
-            ("a workspace admin", &member.auth, StatusCode::NOT_FOUND, "not_found"),
-            ("a workspace admin's token", &member_token, StatusCode::NOT_FOUND, "not_found"),
-        ] {
-            let r = app.call(method.clone(), &uri, auth, body.clone()).await;
-            // A cross-site check that refuses first is a refusal too.
-            let refused_early = r.status == StatusCode::FORBIDDEN && r.code() == "csrf_rejected";
-            if (r.status != status || r.code() != code) && !refused_early {
-                wrong.push(format!("{method} {path} as {who}: {} {}", r.status, r.text));
+        let mut wrong = Vec::new();
+        for (method, path) in &routes {
+            let uri = concrete(path);
+            let body = (*method != Method::GET && *method != Method::DELETE).then(|| json!({}));
+            for (who, auth, status, code) in [
+                ("nobody", &Auth::None, StatusCode::UNAUTHORIZED, "unauthenticated"),
+                ("a workspace admin", &member.auth, StatusCode::NOT_FOUND, "not_found"),
+                ("a workspace admin's token", &member_token, StatusCode::NOT_FOUND, "not_found"),
+            ] {
+                let r = app.call(method.clone(), &uri, auth, body.clone()).await;
+                // A cross-site check that refuses first is a refusal too.
+                let refused_early = r.status == StatusCode::FORBIDDEN && r.code() == "csrf_rejected";
+                let not_mounted = !cloud && r.status == StatusCode::NOT_FOUND && r.code() == "not_found";
+                if (r.status != status || r.code() != code) && !refused_early && !not_mounted {
+                    wrong.push(format!("{method} {path} as {who}: {} {}", r.status, r.text));
+                }
             }
         }
+        let edition = if cloud { "cloud" } else { "self-host" };
+        assert!(wrong.is_empty(), "{edition}: {} of {} checks:\n{}", wrong.len(), routes.len() * 3, wrong.join("\n"));
     }
-    assert!(wrong.is_empty(), "{} of {} checks:\n{}", wrong.len(), routes.len() * 3, wrong.join("\n"));
 }
 
 /// A shop with a live manual-transfer connection and a one-time product.
