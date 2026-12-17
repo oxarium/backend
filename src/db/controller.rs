@@ -65,11 +65,26 @@ pub fn accounted(_tier: DatabaseTier, cpu_millis: i64, memory_bytes: i64) -> (i6
 }
 
 /// The backup windows of a database: its workspace's plan with platform
-/// billing on (database.md "Retention by plan"), else none (the tier rules).
+/// billing on (database.md "Retention by plan"); on a self-hosted server
+/// [`super::windows::SELF_HOST`]; else none (the tier rules).
 pub async fn plan_windows(state: &AppState, row: &DatabaseRow) -> AppResult<Option<super::windows::Windows>> {
+    if !state.config.cloud() {
+        return Ok(Some(super::windows::SELF_HOST));
+    }
     let Some(workspace_id) = row.workspace_id.filter(|_| state.config.platform.enabled) else { return Ok(None) };
     let periods = crate::platform::usage::periods(&state.db, workspace_id).await?;
     Ok(Some(super::windows::at(&periods, time::OffsetDateTime::now_utc())))
+}
+
+/// A self-hosted server gives its databases made before the window existed
+/// (an upgrade) [`super::windows::SELF_HOST`] at startup; new and respecced
+/// databases get it from [`plan_windows`]. Their specs keep
+/// [`spec::RETAIN_FULL`], which is that window, so no respec is needed.
+pub async fn apply_self_host_windows(state: &AppState) -> AppResult<u64> {
+    if state.config.cloud() {
+        return Ok(0);
+    }
+    Ok(repo::databases::set_all_windows(&state.db, super::windows::SELF_HOST).await?)
 }
 
 fn retain_full_of(windows: Option<super::windows::Windows>) -> u32 {

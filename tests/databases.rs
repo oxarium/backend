@@ -3991,6 +3991,68 @@ async fn paid_backups_are_verified_by_a_throwaway_restore() {
     c.drop_test_databases().await;
 }
 
+/// A self-hosted server (database.md "Self-hosted servers"): every database
+/// restores to a time within 7 days, the free tier included; a database made
+/// before the window existed gets it at startup.
+#[tokio::test]
+async fn self_hosted_databases_restore_to_a_time_within_7_days() {
+    let c = Cluster::start_with(|env| {
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    assert!(!app.state.config.cloud());
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "own").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (&db["tier"], &db["backup"]["mode"], &db["backup"]["pitr_days"], &db["backup"]["download_days"]),
+        (&json!("free"), &json!("daily"), &json!(7), &json!(7)),
+        "{db}"
+    );
+
+    let now = time::OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let at = |ago: time::Duration| (now - ago).format(&time::format_description::well_known::Rfc3339).unwrap();
+    {
+        let mut block = c.pg_block.lock().unwrap();
+        block["backups"] = json!([
+            { "name": "base_A", "started_at": at(time::Duration::days(2)), "finished_at": at(time::Duration::days(2)), "size_bytes": 1000 }
+        ]);
+        block["last_archived_wal_at"] = json!(at(time::Duration::hours(1)));
+    }
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    let backups = app.get(&format!("/v1/databases/{id}/backups"), auth).await;
+    // Free with a window: the window ends at the last archived WAL, not the backup.
+    assert_eq!(backups.body["latest_restore_at"], json!(at(time::Duration::hours(1))), "{}", backups.body);
+
+    let restore_path = format!("/v1/databases/{id}/restore/in-place");
+    let restore =
+        |time: String| app.post(&restore_path, auth, json!({ "target": { "time": time }, "confirm_name": db_ref }));
+    // Before the oldest backup, and after the last archived WAL: out of the window.
+    restore(at(time::Duration::days(3))).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+    restore(at(time::Duration::minutes(10)))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "restore_target_out_of_range");
+    // Between them: a free database restores to that time.
+    restore(at(time::Duration::days(1))).await.assert(StatusCode::OK, "");
+
+    // An upgrade: a database without the window gets it at startup, once.
+    sqlx::query("UPDATE databases SET pitr_days = NULL, download_days = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(c.get_db(id).await["backup"]["pitr_days"], Value::Null);
+    assert_eq!(controller::apply_self_host_windows(&app.state).await.unwrap(), 1);
+    assert_eq!(controller::apply_self_host_windows(&app.state).await.unwrap(), 0);
+    let d = c.get_db(id).await;
+    assert_eq!((&d["backup"]["pitr_days"], &d["backup"]["download_days"]), (&json!(7), &json!(7)), "{d}");
+    c.drop_test_databases().await;
+}
+
 /// Iteration 9: the WAL tail time ends the PITR window, and a target after the
 /// newest stored commit replays to that commit (database.md "WAL tail time").
 #[tokio::test]

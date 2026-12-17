@@ -265,6 +265,11 @@ async fn run(config: Config) -> Result<(), String> {
 
     if state.config.databases.enabled() {
         oxarium_backend::db::ensure_router_workload(&state).await.map_err(|e| format!("db-router workload: {e}"))?;
+        match oxarium_backend::db::controller::apply_self_host_windows(&state).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(databases = n, "self-hosted restore window applied"),
+            Err(err) => tracing::warn!(error = %err, "self-hosted restore window not applied (next start)"),
+        }
         tracing::info!("managed databases enabled");
     } else {
         tracing::info!("managed databases disabled (set POSTGRES_IMAGE, ROUTER_IMAGE and BACKUP_S3_*)");

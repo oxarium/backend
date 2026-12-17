@@ -2305,6 +2305,20 @@ pub async fn state_events(
     .await
 }
 
+/// The same windows for every database not deleted (a self-hosted server); the count changed.
+pub async fn set_all_windows(db: &sqlx::PgPool, windows: crate::db::windows::Windows) -> Result<u64, sqlx::Error> {
+    let days = |d: i64| i32::try_from(d).ok();
+    sqlx::query(
+        "UPDATE databases SET pitr_days = $1, download_days = $2 WHERE deleted_at IS NULL \
+                 AND (pitr_days IS DISTINCT FROM $1 OR download_days IS DISTINCT FROM $2)",
+    )
+    .bind(days(windows.pitr_days))
+    .bind(days(windows.download_days))
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+}
+
 /// The plan's backup windows (database.md "Retention by plan"); `None` = the tier rules.
 pub async fn set_windows(
     conn: &mut PgConnection,

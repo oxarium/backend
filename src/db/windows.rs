@@ -17,6 +17,12 @@ pub struct Windows {
     pub download_days: i64,
 }
 
+/// The windows of a self-hosted server (database.md "Self-hosted servers"): every
+/// database restores to a point in the last 7 days. That is the span of the full
+/// backups the agent keeps by default ([`crate::db::spec::RETAIN_FULL`], one a day)
+/// and the WAL between them, so the specs need no other retention.
+pub const SELF_HOST: Windows = Windows { pitr_days: 7, download_days: 7 };
+
 /// The windows a plan gives.
 pub fn of_plan(plan: &str) -> Windows {
     if selectable(plan) {
@@ -64,6 +70,12 @@ mod tests {
 
     fn period(plan: &str, starts_at: OffsetDateTime, ends_at: Option<OffsetDateTime>) -> Period {
         Period { plan: plan.to_owned(), starts_at, ends_at }
+    }
+
+    #[test]
+    fn self_host_window_is_what_the_agent_keeps() {
+        assert_eq!(u32::try_from(SELF_HOST.download_days).unwrap(), crate::db::spec::RETAIN_FULL);
+        assert!(SELF_HOST.pitr_days <= SELF_HOST.download_days);
     }
 
     #[test]
