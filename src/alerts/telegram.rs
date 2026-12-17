@@ -204,6 +204,11 @@ pub async fn set_webhook(state: &AppState, cfg: &TelegramConfig, url: &str, secr
     call(state, cfg, "setWebhook", body, Duration::ZERO).await.map(|_| ())
 }
 
+/// The bot behind the token (`getMe`): instance settings check it before storing.
+pub async fn get_me(state: &AppState, cfg: &TelegramConfig) -> Result<Value, SendError> {
+    call(state, cfg, "getMe", json!({}), Duration::ZERO).await
+}
+
 /// The code of a `/start <code>` (or `/start@bot <code>`) message.
 pub fn start_code(text: &str) -> Option<&str> {
     let mut words = text.split_whitespace();
