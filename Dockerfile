@@ -14,17 +14,19 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
+# `release` (cloud) or `release-selfhost` (built for size, Cargo.toml).
+ARG PROFILE=release
 ENV CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0
 COPY --from=planner /build/recipe.json recipe.json
 # oxa-rollup is a path dependency outside this workspace, so chef's recipe lacks it.
 COPY analytics/rollup analytics/rollup
 # Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
-RUN cargo chef cook --release --locked --recipe-path recipe.json
+RUN cargo chef cook --profile "$PROFILE" --locked --recipe-path recipe.json
 COPY . .
-RUN cargo build --release --locked --bin oxarium-backend \
+RUN cargo build --profile "$PROFILE" --locked --bin oxarium-backend \
  && mkdir -p /out \
- && cp target/release/oxarium-backend /out/oxarium-backend
+ && cp "target/$PROFILE/oxarium-backend" /out/oxarium-backend
 
 FROM scratch
 COPY --from=builder /out/oxarium-backend /oxarium-backend

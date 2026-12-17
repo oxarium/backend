@@ -104,6 +104,90 @@ debug = false
 # killing the process.
 panic = "unwind"
 
+# The self-host binary (one server, 1 GB): built for size, so the kernel maps fewer code pages
+# (idle PSS 21.8 -> 16.0 MiB). Cloud keeps `release`. LTO stays off: with LTO the crypto
+# crates' opt-level 3 below does not hold (a sign-in's Argon2 took ~1.6x the CPU), without it
+# it does. Overflow checks, panic = unwind and static-pie are as in `release`.
+[profile.release-selfhost]
+inherits = "release"
+opt-level = "s"
+lto = false
+
+[profile.release-selfhost.package.argon2]
+opt-level = 3
+
+[profile.release-selfhost.package.bcrypt]
+opt-level = 3
+
+[profile.release-selfhost.package.blake2]
+opt-level = 3
+
+[profile.release-selfhost.package.blowfish]
+opt-level = 3
+
+[profile.release-selfhost.package.chacha20]
+opt-level = 3
+
+[profile.release-selfhost.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release-selfhost.package.cipher]
+opt-level = 3
+
+[profile.release-selfhost.package.digest]
+opt-level = 3
+
+[profile.release-selfhost.package.getrandom]
+opt-level = 3
+
+[profile.release-selfhost.package.hkdf]
+opt-level = 3
+
+[profile.release-selfhost.package.hmac]
+opt-level = 3
+
+[profile.release-selfhost.package.md-5]
+opt-level = 3
+
+[profile.release-selfhost.package.oxa-rollup]
+opt-level = 3
+
+[profile.release-selfhost.package.poly1305]
+opt-level = 3
+
+[profile.release-selfhost.package.rand_chacha]
+opt-level = 3
+
+[profile.release-selfhost.package.rcgen]
+opt-level = 3
+
+[profile.release-selfhost.package.ring]
+opt-level = 3
+
+[profile.release-selfhost.package.rustls]
+opt-level = 3
+
+[profile.release-selfhost.package.rustls-webpki]
+opt-level = 3
+
+[profile.release-selfhost.package.sha1]
+opt-level = 3
+
+[profile.release-selfhost.package.sha2]
+opt-level = 3
+
+[profile.release-selfhost.package.subtle]
+opt-level = 3
+
+[profile.release-selfhost.package.totp-rs]
+opt-level = 3
+
+[profile.release-selfhost.package.universal-hash]
+opt-level = 3
+
+[profile.release-selfhost.package.zeroize]
+opt-level = 3
+
 [lints.rust]
 unsafe_code = "forbid"
 
