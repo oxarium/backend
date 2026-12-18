@@ -73,12 +73,11 @@ pub(crate) async fn issue(
     let local = now.to_offset(WIB);
     let month = format!("{:04}-{:02}", local.year(), u8::from(local.month()));
     let (workspace_name, details): (String, InvoiceDetails) = {
-        let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT name, invoice_name, invoice_address, invoice_tax_id FROM workspaces WHERE id = $1",
-        )
-        .bind(workspace_id)
-        .fetch_one(&mut **tx)
-        .await?;
+        let row: (String, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT name, invoice_name, invoice_address, invoice_tax_id FROM workspaces WHERE id = $1")
+                .bind(workspace_id)
+                .fetch_one(&mut **tx)
+                .await?;
         (row.0, InvoiceDetails { name: row.1, address: row.2, tax_id: row.3 })
     };
     let customer = Party {
@@ -297,7 +296,11 @@ mod tests {
             total_idr: None,
             payment_id: Some(Uuid::nil()),
             seller: Some(json!(Party { name: "Oxarium".into(), address: Some("Jl. A\nJakarta".into()), tax_id: None })),
-            customer: Some(json!(Party { name: "<script>x</script>".into(), address: None, tax_id: Some("T-1".into()) })),
+            customer: Some(json!(Party {
+                name: "<script>x</script>".into(),
+                address: None,
+                tax_id: Some("T-1".into())
+            })),
             lines: json!([{ "kind": "plan", "description": "Pro plan", "amount": 2000, "amount_idr": null }]),
             issued_at: OffsetDateTime::UNIX_EPOCH,
             paid_at: Some(OffsetDateTime::UNIX_EPOCH),

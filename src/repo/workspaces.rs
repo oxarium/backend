@@ -122,10 +122,12 @@ pub async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<WorkspaceRo
 
 /// Row-locks the workspace: serialises membership changes (last-owner rule).
 pub async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<WorkspaceRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, slug, created_at, status, currency, purge_at FROM workspaces WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(conn)
-        .await
+    sqlx::query_as(
+        "SELECT id, name, slug, created_at, status, currency, purge_at FROM workspaces WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
 }
 
 pub async fn rename(db: impl PgExecutor<'_>, id: Uuid, name: &str) -> Result<Option<WorkspaceRow>, sqlx::Error> {

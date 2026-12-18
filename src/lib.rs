@@ -150,7 +150,9 @@ async fn connect_url(
 pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> Result<(), String> {
     match config.migration_database_url.as_deref() {
         Some(url) => {
-            let owner = connect_url(url, 2, Duration::from_secs(1800), wait).await.map_err(|e| format!("migration database: {e}"))?;
+            let owner = connect_url(url, 2, Duration::from_secs(1800), wait)
+                .await
+                .map_err(|e| format!("migration database: {e}"))?;
             startup_migrator().run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
             let (owner_role,): (String,) =
                 sqlx::query_as("SELECT current_user::text").fetch_one(&owner).await.map_err(|e| e.to_string())?;

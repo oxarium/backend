@@ -234,11 +234,7 @@ pub fn plan_lines(days: &[(&PlanRow, f64)], month_days: u8) -> Vec<Line> {
 
 /// Usage above the plan's included amount, per meter that has a unit price, and the fee on
 /// payment volume.
-pub fn usage_lines(
-    plan: &PlanRow,
-    quantities: &BTreeMap<&str, f64>,
-    currency: &str,
-) -> (Vec<MeterView>, Vec<Line>) {
+pub fn usage_lines(plan: &PlanRow, quantities: &BTreeMap<&str, f64>, currency: &str) -> (Vec<MeterView>, Vec<Line>) {
     let mut views = Vec::new();
     let mut lines = Vec::new();
     for &(meter, unit) in METERS {

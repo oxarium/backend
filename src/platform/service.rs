@@ -419,8 +419,7 @@ pub struct Invoice {
     pub void_reason: Option<String>,
 }
 
-const INVOICE_COLUMNS: &str =
-    "id, workspace_id, number, month, status, currency, total, total_idr, payment_id, seller, customer, lines, \
+const INVOICE_COLUMNS: &str = "id, workspace_id, number, month, status, currency, total, total_idr, payment_id, seller, customer, lines, \
      issued_at, paid_at, voided_at, void_reason";
 
 pub async fn invoices(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Vec<Invoice>> {

@@ -428,7 +428,15 @@ fn free_port() -> u16 {
 }
 
 /// `oxa-analytics` for shard `name` (TLS unless `plain`), with its settings.
-fn shard_command(bin: &str, dir: &Path, name: &str, port: u16, token_file: &Path, prefix: &str, plain: bool) -> std::process::Command {
+fn shard_command(
+    bin: &str,
+    dir: &Path,
+    name: &str,
+    port: u16,
+    token_file: &Path,
+    prefix: &str,
+    plain: bool,
+) -> std::process::Command {
     let data = dir.join(name);
     std::fs::create_dir_all(&data).unwrap();
     let mut cmd = std::process::Command::new(bin);

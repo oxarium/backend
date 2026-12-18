@@ -48,7 +48,9 @@ async fn attributes_are_defined_listed_changed_used_and_deleted() {
     assert_eq!(r.body["project_id"], project.to_string());
 
     // A project sees the workspace's names: no second `plan` in it.
-    let r = app.post(&format!("/v1/projects/{project}/attributes"), auth, json!({ "name": "plan", "type": "boolean" })).await;
+    let r = app
+        .post(&format!("/v1/projects/{project}/attributes"), auth, json!({ "name": "plan", "type": "boolean" }))
+        .await;
     r.assert(StatusCode::CONFLICT, "name_taken");
     // Rules, the default, the name and the type are checked.
     let bad = [
@@ -66,7 +68,11 @@ async fn attributes_are_defined_listed_changed_used_and_deleted() {
     }
     // An unbounded string could not fit in the session's 2 KiB.
     let r = app
-        .post(&format!("/v1/projects/{project}/attributes"), auth, json!({ "name": "bio", "type": "string", "include_in_session": true }))
+        .post(
+            &format!("/v1/projects/{project}/attributes"),
+            auth,
+            json!({ "name": "bio", "type": "string", "include_in_session": true }),
+        )
         .await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "session_attributes_too_large");
 
@@ -78,7 +84,9 @@ async fn attributes_are_defined_listed_changed_used_and_deleted() {
     assert_eq!(r.body["data"].as_array().unwrap().len(), 1);
 
     // What may change changes; the rest is fixed.
-    let r = app.patch(&format!("/v1/attributes/{theme}"), auth, json!({ "include_in_session": true, "default": "light" })).await;
+    let r = app
+        .patch(&format!("/v1/attributes/{theme}"), auth, json!({ "include_in_session": true, "default": "light" }))
+        .await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["include_in_session"], true);
     assert_eq!(r.body["default"], "light");
@@ -108,7 +116,9 @@ async fn attributes_are_defined_listed_changed_used_and_deleted() {
     let r = app.patch(&format!("/v1/attributes/{plan}"), auth, json!({ "default": null })).await;
     r.assert(StatusCode::NOT_FOUND, "not_found");
     // The name is free again.
-    let r = app.post(&format!("/v1/projects/{project}/attributes"), auth, json!({ "name": "plan", "type": "boolean" })).await;
+    let r = app
+        .post(&format!("/v1/projects/{project}/attributes"), auth, json!({ "name": "plan", "type": "boolean" }))
+        .await;
     r.assert(StatusCode::CREATED, "");
 
     let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action LIKE 'attribute.%'")

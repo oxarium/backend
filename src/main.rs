@@ -32,7 +32,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|cloud-switch|version]");
+            eprintln!(
+                "unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|cloud-switch|version]"
+            );
             ExitCode::from(2)
         }
     }
@@ -101,7 +103,9 @@ fn cloud_switch() -> ExitCode {
         match cloud_switch::migrated(&db).await {
             Ok(true) => {}
             Ok(false) => {
-                eprintln!("This database predates the command: start this version of the backend once, then run it again.");
+                eprintln!(
+                    "This database predates the command: start this version of the backend once, then run it again."
+                );
                 return ExitCode::from(2);
             }
             Err(err) => {

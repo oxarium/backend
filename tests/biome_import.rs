@@ -247,7 +247,11 @@ async fn a_biome_app_is_imported_into_a_preview_then_cut_over() {
     assert_eq!(w.rows(&preview_db, "SELECT count(*) FROM biome.plan_grants").await, 1);
     assert_eq!(w.rows(&preview_db, "SELECT count(*) FROM biome.user_map").await, 4);
     assert_eq!(
-        w.rows(&preview_db, &format!("SELECT count(*) FROM biome.user_map WHERE biome_id = '{DEWI}' AND user_id = '{dewi_here}'")).await,
+        w.rows(
+            &preview_db,
+            &format!("SELECT count(*) FROM biome.user_map WHERE biome_id = '{DEWI}' AND user_id = '{dewi_here}'")
+        )
+        .await,
         1,
         "Dewi's existing account is already known in the preview"
     );
@@ -273,10 +277,19 @@ async fn a_biome_app_is_imported_into_a_preview_then_cut_over() {
 
     // Users, ids kept, Budi banned, Dewi linked to the account she had.
     assert_eq!(w.ws("SELECT count(*) FROM auth.users").await, 4);
-    assert_eq!(w.ws(&format!("SELECT count(*) FROM auth.users WHERE id = '{ANA}' AND email = 'ana@example.test'")).await, 1);
+    assert_eq!(
+        w.ws(&format!("SELECT count(*) FROM auth.users WHERE id = '{ANA}' AND email = 'ana@example.test'")).await,
+        1
+    );
     assert_eq!(w.ws(&format!("SELECT count(*) FROM auth.users WHERE id = '{BUDI}' AND status = 'banned'")).await, 1);
     assert_eq!(w.ws("SELECT count(*) FROM auth.identities WHERE provider = 'google'").await, 2);
-    assert_eq!(w.ws(&format!("SELECT count(*) FROM auth.identities WHERE subject = 'google-dewi' AND user_id = '{dewi_here}'")).await, 1);
+    assert_eq!(
+        w.ws(&format!(
+            "SELECT count(*) FROM auth.identities WHERE subject = 'google-dewi' AND user_id = '{dewi_here}'"
+        ))
+        .await,
+        1
+    );
     assert_eq!(
         w.ws("SELECT count(*) FROM auth.user_attributes v JOIN auth.attributes a ON a.id = v.attribute_id \
               WHERE a.scope = 'workspace' AND a.name IN ('username', 'locale', 'phone')")
@@ -287,17 +300,21 @@ async fn a_biome_app_is_imported_into_a_preview_then_cut_over() {
     assert_eq!(w.ws(&format!("SELECT count(*) FROM auth.consents WHERE project_id = '{}'", w.project)).await, 2);
 
     // Balances equal Biome's, ordered history with running balances.
-    assert_eq!(w.ws(&format!("SELECT balance FROM ledger.accounts WHERE ledger = 'saldo' AND user_id = '{ANA}'")).await, 135_000);
-    assert_eq!(w.ws(&format!("SELECT balance FROM ledger.accounts WHERE ledger = 'saldo' AND user_id = '{BUDI}'")).await, -2_500);
+    assert_eq!(
+        w.ws(&format!("SELECT balance FROM ledger.accounts WHERE ledger = 'saldo' AND user_id = '{ANA}'")).await,
+        135_000
+    );
+    assert_eq!(
+        w.ws(&format!("SELECT balance FROM ledger.accounts WHERE ledger = 'saldo' AND user_id = '{BUDI}'")).await,
+        -2_500
+    );
     assert_eq!(
         w.ws(&format!("SELECT balance FROM ledger.accounts WHERE ledger = 'saldo' AND user_id = '{dewi_here}'")).await,
         50_000
     );
     assert_eq!(
-        w.ws(&format!(
-            "SELECT balance_after FROM ledger.entries WHERE user_id = '{ANA}' ORDER BY id DESC LIMIT 1"
-        ))
-        .await,
+        w.ws(&format!("SELECT balance_after FROM ledger.entries WHERE user_id = '{ANA}' ORDER BY id DESC LIMIT 1"))
+            .await,
         135_000,
         "ids follow Biome's time order"
     );
@@ -348,10 +365,8 @@ async fn a_biome_app_is_imported_into_a_preview_then_cut_over() {
     assert_eq!(w.ws(&format!("SELECT balance FROM ledger.accounts WHERE user_id = '{ANA}'")).await, 135_000);
 
     // No secret anywhere it could leak.
-    let audit: Vec<String> = sqlx::query_scalar("SELECT metadata::text FROM audit_events")
-        .fetch_all(&app.db)
-        .await
-        .unwrap();
+    let audit: Vec<String> =
+        sqlx::query_scalar("SELECT metadata::text FROM audit_events").fetch_all(&app.db).await.unwrap();
     assert!(audit.iter().all(|m| !m.contains(SOURCE_PASSWORD)));
 
     w.cleanup().await;
