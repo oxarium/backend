@@ -1199,7 +1199,7 @@ pub async fn advance_periods(state: &AppState, now: OffsetDateTime) -> AppResult
         .await?;
         if step == "suspended" {
             // Operators hear of it (platform-billing.md "Operator notifications").
-            crate::platform::notify::workspace_suspended(&mut *tx, workspace_id).await?;
+            crate::platform::notify::workspace_suspended(&mut tx, workspace_id).await?;
         }
         tx.commit().await?;
         mail_owners(state, workspace_id, &row, step, &due, end).await;

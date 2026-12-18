@@ -4442,7 +4442,7 @@ async fn platform_hosts_get_their_own_certificates() {
         .fetch_all(&app.owner_db)
         .await
         .unwrap();
-    assert_eq!(names, [host.clone()]);
+    assert_eq!(names, std::slice::from_ref(&host));
 
     // Not due: nothing is asked again.
     let asked = issuer.asked.lock().unwrap().get(&host).copied();

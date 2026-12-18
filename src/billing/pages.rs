@@ -385,6 +385,28 @@ pub fn not_found() -> String {
     shell("Not found", "<h1>This link is not valid</h1><p class=\"muted\">Ask the seller for a new one.</p>")
 }
 
+/// The renewal page (`GET /renew/<token>`): what renewing costs now, and one
+/// button. `offer`: product name, amount and currency; `None` when the
+/// product can no longer be renewed.
+pub fn renew(product_name: &str, period_end: OffsetDateTime, offer: Option<(i64, &str)>) -> String {
+    let body = match offer {
+        Some((amount, currency)) => format!(
+            "<h1>Renew {}</h1><p class=\"muted\">Paid until {}</p><p class=\"amount\">{}</p>\
+             <p class=\"muted\">The next period, at the current price.</p>\
+             <form method=\"post\"><button type=\"submit\">Continue to payment</button></form>",
+            esc(product_name),
+            when(period_end),
+            money(currency, amount)
+        ),
+        None => format!(
+            "<h1>Renewal is not available</h1><p>{} can no longer be renewed here. Your access lasts until {}.</p>",
+            esc(product_name),
+            when(period_end)
+        ),
+    };
+    shell("Renew", &body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,26 +434,4 @@ mod tests {
         // Too long for any QR code.
         assert!(qr_svg(&"x".repeat(8000)).is_none());
     }
-}
-
-/// The renewal page (`GET /renew/<token>`): what renewing costs now, and one
-/// button. `offer`: product name, amount and currency; `None` when the
-/// product can no longer be renewed.
-pub fn renew(product_name: &str, period_end: OffsetDateTime, offer: Option<(i64, &str)>) -> String {
-    let body = match offer {
-        Some((amount, currency)) => format!(
-            "<h1>Renew {}</h1><p class=\"muted\">Paid until {}</p><p class=\"amount\">{}</p>\
-             <p class=\"muted\">The next period, at the current price.</p>\
-             <form method=\"post\"><button type=\"submit\">Continue to payment</button></form>",
-            esc(product_name),
-            when(period_end),
-            money(currency, amount)
-        ),
-        None => format!(
-            "<h1>Renewal is not available</h1><p>{} can no longer be renewed here. Your access lasts until {}.</p>",
-            esc(product_name),
-            when(period_end)
-        ),
-    };
-    shell("Renew", &body)
 }

@@ -313,7 +313,7 @@ async fn below_zero(state: &AppState, workspace_id: Uuid, now: OffsetDateTime) -
                     .meta(serde_json::json!({ "step": "usage", "amount": deficit, "currency": row.currency })),
             )
             .await?;
-            notify::workspace_suspended(&mut *tx, workspace_id).await?;
+            notify::workspace_suspended(&mut tx, workspace_id).await?;
             tx.commit().await?;
             return Ok(true);
         }
