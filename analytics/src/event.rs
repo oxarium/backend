@@ -176,14 +176,21 @@ pub struct Geo(maxminddb::Reader<maxminddb::Mmap>);
 
 impl Geo {
     pub fn open(path: &Path) -> Result<Self, String> {
-        maxminddb::Reader::open_mmap(path).map(Self).map_err(|e| format!("{}: {e}", path.display()))
+        // SAFETY: the file must not change while it is mapped. It is the operator's database
+        // (OXA_ANALYTICS_GEO_DB), opened once at start; MaxMind's updater replaces it by rename,
+        // which leaves the mapped file as it was until the next start.
+        #[allow(unsafe_code)]
+        let reader = unsafe { maxminddb::Reader::open_mmap(path) };
+        reader.map(Self).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     fn lookup(&self, ip: IpAddr) -> (Option<String>, Option<String>, Option<String>) {
-        let Ok(Some(c)) = self.0.lookup::<maxminddb::geoip2::City>(ip) else { return (None, None, None) };
-        let country = c.country.and_then(|c| c.iso_code).map(str::to_owned);
-        let region = c.subdivisions.and_then(|s| s.into_iter().next()).and_then(|s| s.iso_code).map(str::to_owned);
-        let city = c.city.and_then(|c| c.names).and_then(|n| n.get("en").map(|s| (*s).to_owned()));
+        let Ok(Some(c)) = self.0.lookup(ip).and_then(|r| r.decode::<maxminddb::geoip2::City>()) else {
+            return (None, None, None);
+        };
+        let country = c.country.iso_code.map(str::to_owned);
+        let region = c.subdivisions.into_iter().next().and_then(|s| s.iso_code).map(str::to_owned);
+        let city = c.city.names.english.map(str::to_owned);
         (country, region, city)
     }
 }
