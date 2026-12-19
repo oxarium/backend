@@ -61,7 +61,7 @@ jobs:
       - name: cargo-deny
         run: command -v cargo-deny >/dev/null || cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
       - name: Licences, advisories, bans, sources
-        run: cargo deny --locked check && (cd analytics && cargo deny --locked check --config ../deny.toml)
+        run: cargo deny --locked check && cargo deny --manifest-path analytics/Cargo.toml --config analytics/deny.toml --locked check
 
   test:
     runs-on: ubuntu-24.04
@@ -82,6 +82,9 @@ jobs:
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # tests/supabase_js.rs drives the real supabase-js client (pinned in its package-lock.json).
+      - name: supabase-js for its compatibility test
+        run: npm ci --ignore-scripts --prefix tests/supabase-js
       - name: Build
         run: cargo test --locked --all-targets --no-run
       # The cloud journey has its own workflow (journey.yml); tests/acme.rs skips without Pebble.
