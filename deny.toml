@@ -35,6 +35,8 @@ private = { ignore = true }
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Path dependencies inside this repository (analytics/rollup); every crate here is publish = false.
+allow-wildcard-paths = true
 # Keep the HTTP stack HTTP/1.1-only and the TLS stack rustls-only.
 deny = [
     { name = "h2", reason = "HTTP/2 is not used; keeps Rapid Reset / CONTINUATION classes out of the build" },
