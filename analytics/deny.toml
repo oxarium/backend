@@ -1,0 +1,59 @@
+# cargo-deny configuration of oxa-analytics: `cargo deny check` (advisories, bans, licenses,
+# sources). The backend's rules (../deny.toml), except where DuckDB's Arrow needs otherwise.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+# RustSec advisory database; every vulnerability fails the check, as do
+# unmaintained and yanked crates in the dependency graph.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # chrono is unmaintained (no safe upgrade exists). It comes only through DuckDB's Arrow
+    # (duckdb -> arrow -> arrow-*); oxa-analytics itself uses `time`.
+    { id = "RUSTSEC-2026-0543", reason = "chrono only through duckdb/arrow; our code uses time" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    # rusty-s3 (iteration 3): permissive, OSI approved.
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# The crate itself is ours (AGPL-3.0-only, `publish = false`).
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside this repository (rollup); every crate here is publish = false.
+allow-wildcard-paths = true
+# Keep the HTTP stack HTTP/1.1-only and the TLS stack rustls-only.
+deny = [
+    { name = "h2", reason = "HTTP/2 is not used; keeps Rapid Reset / CONTINUATION classes out of the build" },
+    { name = "openssl", reason = "rustls only" },
+    { name = "openssl-sys", reason = "rustls only" },
+    { name = "native-tls", reason = "rustls only" },
+    # chrono: allowed only as DuckDB's Arrow dependency.
+    { name = "chrono", reason = "use `time`", wrappers = ["arrow-arith", "arrow-array", "arrow-cast", "arrow-json", "arrow-select", "arrow-string", "arrow"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
