@@ -77,7 +77,11 @@ async fn embedded_answers_realtime_and_overview_without_a_shard() {
 
     // Stopping writes the rollups; the overview reads them.
     analytics::shutdown(&app.state, worker).await;
-    let r = app.post(&format!("{base}/overview"), &owner.auth, json!({ "range": { "last": "24h" } })).await;
+    // Whole UTC days, so the hour now is read at any minute ("last 24h" reads an hour only once
+    // its middle is inside the range).
+    let today = OffsetDateTime::now_utc().date();
+    let days = json!({ "from": today.previous_day().unwrap().to_string(), "to": today.to_string() });
+    let r = app.post(&format!("{base}/overview"), &owner.auth, json!({ "range": days, "time_zone": "UTC" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let o = &r.body;
     assert_eq!((o["estimated"].clone(), o["refreshed_at"].is_string()), (json!(true), true), "{o}");
