@@ -1,8 +1,13 @@
 # Oxarium backend
 
+[![ci](https://github.com/oxarium/backend/actions/workflows/ci.yml/badge.svg)](https://github.com/oxarium/backend/actions/workflows/ci.yml)
+
 The control plane of Oxarium, an open-source platform that runs your apps and their Postgres
 databases on your own server. It serves the public API used by the dashboard, the `oxa` CLI and
 the SDK, and it drives the server's node agent.
+
+**Status:** early development, version 0.1, with no release yet. APIs, configuration and the
+self-host layout may still change before 1.0.
 
 Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)**: installation, documentation and issues.
 
