@@ -985,7 +985,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         };
         TierDefaults { cpu_millis, memory_bytes: memory * MIB, quota_bytes: quota * MIB, sleep_after_s }
     };
-    let free = tier("DB_FREE", 250, 256, 1024, Some(600), errors);
+    let free = tier("DB_FREE", 250, 256, 1024, Some(3600), errors);
     let paid = tier("DB_PAID", 1000, 1024, 10 * 1024, None, errors);
 
     let migration_lock = MigrationLock {
@@ -1163,7 +1163,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
             }
         },
     };
-    let free_sleep = sleep("APP_FREE_SLEEP_AFTER_S", Some(300));
+    let free_sleep = sleep("APP_FREE_SLEEP_AFTER_S", Some(1800));
     let paid_sleep = sleep("APP_PAID_SLEEP_AFTER_S", None);
     if paid_max_cpu < paid_cpu || paid_max_memory < paid_memory {
         errors.push("APP_PAID_MAX_CPU_MILLIS / APP_PAID_MAX_MEMORY_MB must not be below the paid defaults".into());
@@ -1942,7 +1942,7 @@ mod tests {
         let cfg = config(&base).unwrap_or_else(|e| panic!("{e}"));
         assert!(!cfg.databases.enabled());
         assert_eq!(cfg.databases.free.memory_bytes, 256 << 20);
-        assert_eq!(cfg.databases.free.sleep_after_s, Some(600));
+        assert_eq!(cfg.databases.free.sleep_after_s, Some(3600));
         assert_eq!(cfg.databases.paid.sleep_after_s, None);
         assert_eq!(cfg.databases.router_control_port, 7432);
         assert_eq!(
@@ -1999,7 +1999,7 @@ mod tests {
         assert_eq!(cfg.compute.drain, Duration::from_secs(30));
         assert!(!cfg.compute.build_on_system_node);
         let free = &cfg.compute.free;
-        assert_eq!((free.cpu_millis, free.memory_bytes, free.sleep_after_s), (250, 256 << 20, Some(300)));
+        assert_eq!((free.cpu_millis, free.memory_bytes, free.sleep_after_s), (250, 256 << 20, Some(1800)));
         assert_eq!((free.max_cpu_millis, free.max_memory_bytes, free.max_replicas), (250, 256 << 20, 1));
         let paid = &cfg.compute.paid;
         assert_eq!((paid.cpu_millis, paid.memory_bytes, paid.sleep_after_s), (500, 512 << 20, None));

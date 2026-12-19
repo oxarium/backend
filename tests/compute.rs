@@ -422,7 +422,7 @@ async fn deploy_release_route_and_roll_back() {
     let api = &of_service(&desired, "api")[0]["spec"];
     assert_eq!(api["ports"], json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]));
     assert_eq!(api["health"]["http_path"], Value::Null, "no path: a TCP accept on the port");
-    assert_eq!(api["sleep_after_s"], 300, "free services sleep after 5 minutes");
+    assert_eq!(api["sleep_after_s"], 1800, "free services sleep after 30 minutes");
     assert_eq!(api["env"]["PORT"], "8080");
     assert!(api.get("command").is_none(), "no start command: the image's own");
     c.run(&c.node).await;
@@ -952,7 +952,7 @@ async fn tokens_on_production_wait_for_approval() {
     held.assert(StatusCode::ACCEPTED, "");
     assert_eq!(held.body["action"], "service.update");
     assert_eq!(held.body["resource"]["service_id"], service_id.to_string());
-    assert_eq!(c.runtime(prod, "web").await["sleep_after_s"], 300);
+    assert_eq!(c.runtime(prod, "web").await["sleep_after_s"], 1800);
     let approved = app.post_empty(&format!("/v1/approvals/{}/approve", uuid_at(&held.body, "/id")), owner).await;
     approved.assert(StatusCode::OK, "");
     assert_eq!(c.runtime(prod, "web").await["sleep_after_s"], 120);
@@ -1061,7 +1061,7 @@ async fn tier_limits_and_operator_changes() {
     let path = format!("/v1/environments/{prod}/services/{service_id}");
     assert_eq!(app.get(&path, owner).await.body, web);
 
-    // Free: one replica, the free size, sleeps after at most 5 minutes.
+    // Free: one replica, the free size, sleeps after at most 30 minutes.
     let r = app
         .patch(
             &path,
@@ -1076,7 +1076,7 @@ async fn tier_limits_and_operator_changes() {
             { "field": "replicas", "code": "tier_limit", "limit": 1 },
             { "field": "resources.cpu_millis", "code": "tier_limit", "limit": 250 },
             { "field": "resources.memory_bytes", "code": "tier_limit", "limit": 256 << 20 },
-            { "field": "sleep_after_s", "code": "tier_limit", "limit": 300 },
+            { "field": "sleep_after_s", "code": "tier_limit", "limit": 1800 },
         ])
     );
     // Shape errors are validation errors, not tier limits.
@@ -4792,4 +4792,30 @@ async fn idle_free_services_are_paused_and_resumed_by_the_owner() {
     sqlx::query("UPDATE http_service_stats SET last_request_at = NULL").execute(&app.owner_db).await.unwrap();
     assert_eq!(sweep().await, 0);
     assert_eq!(c.runtime(prod, "web").await["pause_at"], Value::Null, "no notice on Pro");
+}
+
+/// Migration 0094: Free services still at the old default (300 s) move to the new one; a value
+/// someone chose for that environment stays.
+#[tokio::test]
+async fn old_free_sleep_default_moves_to_the_new_one() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, shop) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let (_, blog) = app.create_project(owner, c.owner.workspace_id, "Blog").await;
+    c.released(shop, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    c.released(blog, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let (chosen, defaulted) = (c.runtime(shop, "web").await, c.runtime(blog, "web").await);
+    assert_eq!(defaulted["sleep_after_s"], 1800, "the new default");
+    let path = format!("/v1/environments/{shop}/services/{}", uuid_at(&chosen, "/service_id"));
+    app.patch(&path, owner, json!({ "sleep_after_s": 300 })).await.assert(StatusCode::OK, "");
+    sqlx::query("UPDATE service_runtimes SET sleep_after_s = 300 WHERE service_id = $1 AND environment_id = $2")
+        .bind(uuid_at(&defaulted, "/service_id"))
+        .bind(blog)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(include_str!("../migrations/0094_free_sleep_defaults.sql")).execute(&app.owner_db).await.unwrap();
+    assert_eq!(c.runtime(shop, "web").await["sleep_after_s"], 300, "chosen in that environment");
+    assert_eq!(c.runtime(blog, "web").await["sleep_after_s"], 1800, "was the default");
 }

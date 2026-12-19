@@ -4427,7 +4427,7 @@ async fn plan_limits_follow_the_workspace_plan() {
     assert_eq!(
         l["limits"],
         json!({ "size": "nano", "size_selectable": false, "replicas_max": 1, "concurrent_requests_per_service": 200,
-                "service_sleep_after_s": 300, "database_sleep_after_s": 600, "database_disk_bytes": GIB,
+                "service_sleep_after_s": 1800, "database_sleep_after_s": 3600, "database_disk_bytes": GIB,
                 "database_pool": 5, "pitr_days": 1, "backup_download_days": 7,
                 "custom_domains_per_environment": 0, "previews_per_project": 2, "projects_per_workspace": 2,
                 "free_workspaces_per_account": 2, "idle_pause_days": 7,
@@ -4438,7 +4438,7 @@ async fn plan_limits_follow_the_workspace_plan() {
     let d = c.admin_db(id).await;
     assert_eq!(
         (&d["tier"], &d["size"], &d["memory_bytes"], &d["quota_bytes"], &d["sleep_after_s"]),
-        (&json!("free"), &json!("nano"), &json!(512 << 20), &json!(GIB), &json!(600)),
+        (&json!("free"), &json!("nano"), &json!(512 << 20), &json!(GIB), &json!(3600)),
         "{d}"
     );
     assert_eq!((&d["backup"]["pitr_days"], &d["backup"]["download_days"]), (&json!(1), &json!(7)));
@@ -4450,7 +4450,7 @@ async fn plan_limits_follow_the_workspace_plan() {
     let web = services(prod).await;
     assert_eq!(
         (&web["tier"], &web["size"], &web["replicas"], &web["sleep_after_s"]),
-        (&json!("free"), &json!("nano"), &json!(1), &json!(300)),
+        (&json!("free"), &json!("nano"), &json!(1), &json!(1800)),
         "{web}"
     );
     let service_path = format!("/v1/environments/{prod}/services/{}", web["service_id"].as_str().unwrap());
@@ -4538,7 +4538,7 @@ async fn plan_limits_follow_the_workspace_plan() {
     let d = c.admin_db(id).await;
     assert_eq!(
         (&d["tier"], &d["status"], &d["size"], &d["quota_bytes"], &d["sleep_after_s"]),
-        (&json!("free"), &json!("ready"), &json!("nano"), &json!(10 * GIB), &json!(600)),
+        (&json!("free"), &json!("ready"), &json!("nano"), &json!(10 * GIB), &json!(3600)),
         "the volume keeps its size: {d}"
     );
     let spec = &postgres_instances(&c.db_node.desired(0, 0).await.body)[0]["spec"];
@@ -4547,7 +4547,7 @@ async fn plan_limits_follow_the_workspace_plan() {
     let web = services(prod).await;
     assert_eq!(
         (&web["tier"], &web["size"], &web["size_pending"], &web["replicas"], &web["sleep_after_s"]),
-        (&json!("free"), &json!("nano"), &Value::Null, &json!(1), &json!(300)),
+        (&json!("free"), &json!("nano"), &Value::Null, &json!(1), &json!(1800)),
         "{web}"
     );
     let l = limits("id").await;
@@ -4759,4 +4759,31 @@ async fn an_account_runs_at_most_two_free_projects() {
     let (_, delta) = app.create_project(auth, side, "Delta").await;
     c.create_db(auth, delta).await;
     c.drop_test_databases().await;
+}
+
+/// Migration 0094: Free databases still at the old default (600 s) move to the new one; a value
+/// an operator chose stays.
+#[tokio::test]
+async fn old_free_sleep_default_moves_to_the_new_one() {
+    let c = Cluster::start().await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (_, shop) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let (_, blog) = app.create_project(auth, c.owner.workspace_id, "blog").await;
+    let chosen = uuid_at(&c.create_db(auth, shop).await, "/id");
+    let defaulted = uuid_at(&c.create_db(auth, blog).await, "/id");
+    assert_eq!(c.admin_db(defaulted).await["sleep_after_s"], 3600, "the new default");
+    // An operator sets 600 on one (from 900); the other is at 600 because that was the default.
+    for s in [900, 600] {
+        let r = app.patch(&format!("/v1/admin/databases/{chosen}"), auth, json!({ "sleep_after_s": s })).await;
+        r.assert(StatusCode::OK, "");
+    }
+    sqlx::query("UPDATE databases SET sleep_after_s = 600 WHERE id = $1")
+        .bind(defaulted)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(include_str!("../migrations/0094_free_sleep_defaults.sql")).execute(&app.owner_db).await.unwrap();
+    assert_eq!(c.admin_db(chosen).await["sleep_after_s"], 600, "chosen by an operator");
+    assert_eq!(c.admin_db(defaulted).await["sleep_after_s"], 3600, "was the default");
 }
