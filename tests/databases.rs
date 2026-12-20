@@ -4435,6 +4435,15 @@ async fn plan_limits_follow_the_workspace_plan() {
     );
     let db = c.ready_db(auth, prod).await;
     let id = uuid_at(&db, "/id");
+    // Plans set the size: the self-host sizing fields are refused.
+    for (body, field) in [(json!({ "memory_bytes": 512 << 20 }), "memory_bytes"), (json!({ "tier": "paid" }), "tier")] {
+        let r = app.patch(&format!("/v1/databases/{id}"), auth, body).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!(
+            (r.body["errors"][0]["field"].as_str(), r.body["errors"][0]["code"].as_str()),
+            (Some(field), Some("follows_plan"))
+        );
+    }
     let d = c.admin_db(id).await;
     assert_eq!(
         (&d["tier"], &d["size"], &d["memory_bytes"], &d["quota_bytes"], &d["sleep_after_s"]),
@@ -4878,5 +4887,65 @@ async fn connection_rows_name_projects_and_passwords_are_revealed_one_at_a_time(
     r.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     assert!(r.headers.get(http::header::RETRY_AFTER).is_some());
     app.post(&reveal, auth, json!({ "project_id": shop })).await.assert(StatusCode::OK, "");
+    c.drop_test_databases().await;
+}
+
+#[tokio::test]
+async fn self_hosted_operators_size_a_database_from_its_settings() {
+    let c = Cluster::start_with(|env| {
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    assert!(!c.app.state.config.cloud());
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (_, prod) = app.create_project(auth, ws, "Shop").await;
+    let admin = app.add_member(auth, ws, "admin@example.com", "admin").await;
+    let (_, token) = app.create_token(auth, ws, &["databases:read", "databases:write"], None).await;
+    let other = c.ready_db(auth, c.app.create_project(auth, ws, "Blog").await.1).await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let path = format!("/v1/databases/{id}");
+    let old = uuid_at(&c.admin_db(id).await, "/instance_id");
+    const MIB: i64 = 1 << 20;
+
+    // Operators only (the owner set the server up); a workspace admin or a token cannot.
+    app.patch(&path, &admin.auth, json!({ "memory_bytes": 512 * MIB })).await.assert(StatusCode::FORBIDDEN, "");
+    app.patch(&path, &token, json!({ "memory_bytes": 512 * MIB })).await.assert(StatusCode::FORBIDDEN, "");
+    for body in [json!({ "memory_bytes": 64 * MIB }), json!({ "memory_bytes": 64_i64 << 30 }), json!({ "tier": "pro" })]
+    {
+        app.patch(&path, auth, body).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    // More than the server has room for: 422, nothing changes.
+    // (8 GiB node, db-free overcommits memory 4x, `other` holds its share.)
+    let r = app.patch(&path, auth, json!({ "memory_bytes": 32_i64 << 30 })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["field"], "memory_bytes", "{}", r.text);
+    assert_eq!(r.body["errors"][0]["code"], "does_not_fit", "{}", r.text);
+    assert!(r.body["detail"].as_str().unwrap().contains("32768 MiB"), "{}", r.text);
+    assert_eq!(c.admin_db(id).await["memory_bytes"], 256 * MIB);
+
+    // It fits: in place, same instance, the new limit in its spec.
+    let r = app.patch(&path, auth, json!({ "memory_bytes": 512 * MIB })).await;
+    r.assert(StatusCode::OK, "");
+    let after = c.admin_db(id).await;
+    assert_eq!((after["memory_bytes"].as_i64(), after["status"].as_str()), (Some(512 * MIB), Some("ready")));
+    assert_eq!(uuid_at(&after, "/instance_id"), old);
+    c.pass().await;
+    let desired = postgres_instances(&c.db_node.desired(0, 0).await.body);
+    let spec = desired.iter().find(|i| i["id"] == old.to_string()).unwrap();
+    assert_eq!(spec["spec"]["resources"]["memory_bytes"], 512 * MIB, "{spec}");
+    // A tier no server here serves (this node is db-free only; a one-server
+    // install's `system` node serves every pool): refused on `tier`.
+    let r = app.patch(&path, auth, json!({ "tier": "paid", "memory_bytes": 1024 * MIB })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0]["field"], "tier", "{}", r.text);
+    assert_eq!(c.admin_db(id).await["tier"], "free");
+    let events = c.audit_actions("database.updated").await;
+    let sized: Vec<&Value> = events.iter().filter(|e| e["metadata"]["memory_bytes"].is_object()).collect();
+    assert_eq!(sized.len(), 1, "{events:?}");
+    assert!(sized.iter().any(|e| e["metadata"]["memory_bytes"] == json!({ "from": 256 * MIB, "to": 512 * MIB })));
+    let _ = other;
     c.drop_test_databases().await;
 }

@@ -891,7 +891,9 @@ pub async fn update(
 ) -> AppResult<Database> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
-    if req.statement_timeout_ms.is_none() && req.maintenance_window.is_none() && req.traffic.is_none() {
+    let size = size_change(state, caller, &req).await?;
+    if req.statement_timeout_ms.is_none() && req.maintenance_window.is_none() && req.traffic.is_none() && size.is_none()
+    {
         return Ok(present(&row));
     }
     let ms = match req.statement_timeout_ms {
@@ -960,8 +962,92 @@ pub async fn update(
             .await?;
         routes_changed = true;
     }
-    Effects { bumped, routes_changed, ..Effects::default() }.commit(state, tx).await?;
+    let mut effects = Effects { bumped, routes_changed, ..Effects::default() };
+    if let Some(change) = size {
+        let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
+        let Some((sizing, resized)) = resize_locked(&mut tx, state, &row, &change).await? else {
+            return Err(does_not_fit(&row, &change));
+        };
+        audit_db(
+            &mut tx,
+            &audit,
+            &row,
+            "database.updated",
+            json!({
+                "tier": { "from": row.tier, "to": sizing.tier },
+                "memory_bytes": { "from": row.memory_bytes, "to": sizing.memory_bytes },
+            }),
+        )
+        .await?;
+        effects.bumped.extend(resized.bumped);
+        effects.kick |= resized.kick;
+        effects.routes_changed |= resized.routes_changed;
+    }
+    effects.commit(state, tx).await?;
     reload(state, row.id).await
+}
+
+/// `422 does_not_fit` for a size the server has no room for (database.md
+/// "Self-hosted servers"): on the field that asked for it.
+fn does_not_fit(row: &DatabaseRow, change: &SizeChange) -> AppError {
+    let tier = change.tier.filter(|t| *t != row.tier);
+    let mib = change.memory_bytes.map(|m| m / (1024 * 1024));
+    let detail = match (tier, mib) {
+        (Some(t), _) => format!(
+            "No server here takes this database in the {} tier{}, so it stays as it is.",
+            t.as_str(),
+            mib.map(|m| format!(" with {m} MiB")).unwrap_or_default()
+        ),
+        (None, Some(m)) => format!(
+            "This server has no room for {m} MiB for this database, so it stays as it is. Free memory \
+             (shrink or delete another database) or choose less."
+        ),
+        (None, None) => "This server has no room for this change.".to_owned(),
+    };
+    AppError::field(if tier.is_some() { "tier" } else { "memory_bytes" }, "does_not_fit").with_detail(detail)
+}
+
+/// The size part of a settings PATCH (database.md "Self-hosted servers"):
+/// self-hosted servers only, and only from an operator; checked before
+/// anything is stored.
+async fn size_change(state: &AppState, caller: &Caller, req: &UpdateDatabaseRequest) -> AppResult<Option<SizeChange>> {
+    if req.memory_bytes.is_none() && req.tier.is_none() {
+        return Ok(None);
+    }
+    if state.config.cloud() || state.config.platform.enabled {
+        // Plans set the size (the cloud edition, or platform billing on).
+        let mut plan = Validator::new();
+        if req.memory_bytes.is_some() {
+            plan.error("memory_bytes", "follows_plan");
+        }
+        if req.tier.is_some() {
+            plan.error("tier", "follows_plan");
+        }
+        plan.finish()?;
+    }
+    let mut v = Validator::new();
+    let operator = match &caller.principal {
+        Principal::Account(a) => repo::operators::is_operator(&state.db, a.account_id).await?,
+        Principal::Token(_) => false,
+    };
+    if !operator {
+        return Err(AppError::forbidden());
+    }
+    let tier = match req.tier.as_deref() {
+        None => None,
+        Some(t) => {
+            let tier = DatabaseTier::parse(t);
+            if tier.is_none() {
+                v.error("tier", "invalid_value");
+            }
+            tier
+        }
+    };
+    if req.memory_bytes.is_some_and(|m| !(134_217_728..=34_359_738_368).contains(&m)) {
+        v.error("memory_bytes", "out_of_range");
+    }
+    v.finish()?;
+    Ok(Some(SizeChange { tier, memory_bytes: req.memory_bytes, sleep_after_s: None }))
 }
 
 async fn audit_db(
@@ -2444,50 +2530,10 @@ pub async fn admin_update(
     if row.status == "deleting" {
         return Err(AppError::not_found());
     }
-    let new_tier = tier.unwrap_or(row.tier);
-    let tier_changed = new_tier != row.tier;
-    if tier_changed {
-        ensure_idle(&row)?;
-    }
-    let defaults = match new_tier {
-        DatabaseTier::Free => state.config.databases.free,
-        DatabaseTier::Paid => state.config.databases.paid,
+    let change = SizeChange { tier, memory_bytes: req.memory_bytes, sleep_after_s: req.sleep_after_s };
+    let Some((sizing, effects)) = resize_locked(&mut tx, state, &row, &change).await? else {
+        return Err(no_node_for(&row, change.tier.unwrap_or(row.tier)));
     };
-    let sizing = repo::databases::Sizing {
-        tier: new_tier,
-        cpu_millis: if tier_changed { defaults.cpu_millis } else { row.cpu_millis },
-        memory_bytes: req.memory_bytes.unwrap_or(if tier_changed { defaults.memory_bytes } else { row.memory_bytes }),
-        quota_bytes: if tier_changed { defaults.quota_bytes.max(row.quota_bytes) } else { row.quota_bytes },
-        sleep_after_s: match req.sleep_after_s {
-            Some(value) => value.and_then(|s| i32::try_from(s).ok()),
-            None if tier_changed => defaults.sleep_after_s,
-            None => row.sleep_after_s,
-        },
-    };
-    repo::databases::set_sizing(&mut *tx, row.id, &sizing).await?;
-    let mut effects = Effects::default();
-    let resize = if !tier_changed {
-        controller::Resize::InPlace
-    } else if row.status == "archived" {
-        // No instance: the move restores it in the new tier's pool.
-        controller::Resize::Move
-    } else {
-        let resize = controller::plan_resize(&mut tx, &row, &resized(&row, &sizing)).await?;
-        if resize == controller::Resize::NoTarget {
-            return Err(no_node_for(&row, new_tier));
-        }
-        resize
-    };
-    if resize == controller::Resize::Move {
-        // The new tier's pool is elsewhere: move (stop, archive, restore there).
-        let params = json!({ "reason": "tier", "node_id": null, "force": false, "phase": "stopping",
-                             "revert": controller::revert_params(&row) });
-        repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
-        repo::fleet::notify_scheduler(&mut tx).await?;
-        effects.kick = true;
-    } else {
-        effects.bumped = controller::respec(&mut tx, state, row.id).await?;
-    }
     audit_db(
         &mut tx,
         &audit,
@@ -2500,11 +2546,87 @@ pub async fn admin_update(
         }),
     )
     .await?;
+    effects.commit(state, tx).await?;
+    admin_get(state, row.id).await
+}
+
+/// A change of a database's size: what an operator asks for, from the admin
+/// API or (self-hosted servers) the database's settings.
+struct SizeChange {
+    tier: Option<DatabaseTier>,
+    memory_bytes: Option<i64>,
+    /// `Some(None)`: never sleeps.
+    sleep_after_s: Option<Option<i64>>,
+}
+
+/// Stores a size change under the row lock and plans how it applies (G1):
+/// in place, or by a move for a tier change. `None` when no node has room;
+/// nothing is stored then. A memory change on the same tier applies in place
+/// only, so it must fit the node serving the database.
+async fn resize_locked(
+    tx: &mut PgConnection,
+    state: &AppState,
+    row: &DatabaseRow,
+    change: &SizeChange,
+) -> AppResult<Option<(repo::databases::Sizing, Effects)>> {
+    let new_tier = change.tier.unwrap_or(row.tier);
+    let tier_changed = new_tier != row.tier;
+    if tier_changed {
+        ensure_idle(row)?;
+    }
+    let defaults = match new_tier {
+        DatabaseTier::Free => state.config.databases.free,
+        DatabaseTier::Paid => state.config.databases.paid,
+    };
+    let sizing = repo::databases::Sizing {
+        tier: new_tier,
+        cpu_millis: if tier_changed { defaults.cpu_millis } else { row.cpu_millis },
+        memory_bytes: change.memory_bytes.unwrap_or(if tier_changed {
+            defaults.memory_bytes
+        } else {
+            row.memory_bytes
+        }),
+        quota_bytes: if tier_changed { defaults.quota_bytes.max(row.quota_bytes) } else { row.quota_bytes },
+        sleep_after_s: match change.sleep_after_s {
+            Some(value) => value.and_then(|s| i32::try_from(s).ok()),
+            None if tier_changed => defaults.sleep_after_s,
+            None => row.sleep_after_s,
+        },
+    };
+    let resize = if row.status == "archived" {
+        // No instance: a tier change moves (restores it in the new tier's
+        // pool); a memory change applies when it comes back.
+        if tier_changed { controller::Resize::Move } else { controller::Resize::InPlace }
+    } else if tier_changed {
+        controller::plan_resize(&mut *tx, row, &resized(row, &sizing)).await?
+    } else if sizing.memory_bytes > row.memory_bytes && row.inst_node_id.is_some() {
+        // More memory on the same tier: on its node, or not at all.
+        match controller::plan_resize(&mut *tx, row, &resized(row, &sizing)).await? {
+            controller::Resize::InPlace => controller::Resize::InPlace,
+            controller::Resize::Move | controller::Resize::NoTarget => controller::Resize::NoTarget,
+        }
+    } else {
+        controller::Resize::InPlace
+    };
+    if resize == controller::Resize::NoTarget {
+        return Ok(None);
+    }
+    repo::databases::set_sizing(&mut *tx, row.id, &sizing).await?;
+    let mut effects = Effects::default();
+    if resize == controller::Resize::Move {
+        // The new tier's pool is elsewhere: move (stop, archive, restore there).
+        let params = json!({ "reason": "tier", "node_id": null, "force": false, "phase": "stopping",
+                             "revert": controller::revert_params(row) });
+        repo::databases::set_op(&mut *tx, row.id, "moving", Some("move"), Some(&params)).await?;
+        repo::fleet::notify_scheduler(&mut *tx).await?;
+        effects.kick = true;
+    } else {
+        effects.bumped = controller::respec(&mut *tx, state, row.id).await?;
+    }
     if tier_changed {
         effects.routes_changed = true;
     }
-    effects.commit(state, tx).await?;
-    admin_get(state, row.id).await
+    Ok(Some((sizing, effects)))
 }
 
 /// `row` with the tier, CPU and memory of `sizing`, for [`controller::plan_resize`].

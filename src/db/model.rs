@@ -398,6 +398,9 @@ pub struct UpdateDatabaseRequest {
     /// `Some(None)`: removed (#37).
     #[serde(default, deserialize_with = "double_option_value")]
     pub traffic: Option<Option<Value>>,
+    /// Self-hosted servers, operators only (database.md "Self-hosted servers").
+    pub memory_bytes: Option<i64>,
+    pub tier: Option<String>,
 }
 
 /// `POST /v1/databases/{id}/connection/reveal`: exactly one of the two.
