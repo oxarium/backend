@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::db::spec;
 use crate::domain::{Actor, DatabaseKind, DatabaseTier};
-use crate::repo::databases::{BackupRow, DatabaseRow, SessionRow};
+use crate::repo::databases::{BackupRow, DatabaseRow, SessionRow, UserProject};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Connection {
@@ -17,6 +17,8 @@ pub struct Connection {
     pub port: u16,
     pub database: &'static str,
     pub users: BTreeMap<String, String>,
+    /// Workspace DB: the project of each role in `users` (empty for a project DB).
+    pub user_projects: BTreeMap<String, UserProject>,
     pub variables: Vec<&'static str>,
 }
 
@@ -260,6 +262,10 @@ pub fn present(row: &DatabaseRow) -> Database {
             port: spec::PORT,
             database: spec::DATABASE_NAME,
             users: users(row, &row.roles),
+            user_projects: match row.kind {
+                DatabaseKind::Workspace => row.user_projects.0.clone(),
+                DatabaseKind::Project => BTreeMap::new(),
+            },
             variables: managed_variables(row.kind),
         },
         backup: BackupInfo {

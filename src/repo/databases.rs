@@ -91,6 +91,15 @@ pub struct DatabaseRow {
     pub environment_kind: Option<String>,
     /// Role names with credentials (`app`, `migration`, `readonly`, `project_*`).
     pub roles: Vec<String>,
+    /// Workspace DB: each project role's project (`{"<role>": {"project_id", "project_name"}}`).
+    pub user_projects: sqlx::types::Json<std::collections::BTreeMap<String, UserProject>>,
+}
+
+/// The project a Workspace DB role belongs to (database.md "What `Database.connection` shows").
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct UserProject {
+    pub project_id: Uuid,
+    pub project_name: String,
 }
 
 impl DatabaseRow {
@@ -114,7 +123,11 @@ macro_rules! database_select {
                 w.name AS workspace_name, p.name AS project_name, e.name AS environment_name, \
                 e.kind AS environment_kind, \
                 ARRAY(SELECT c.role FROM database_credentials c WHERE c.database_id = d.id AND c.role <> 'platform' \
-                      ORDER BY c.role) AS roles \
+                      ORDER BY c.role) AS roles, \
+                COALESCE((SELECT jsonb_object_agg(c.role, jsonb_build_object('project_id', c.project_id, \
+                                                                            'project_name', cp.name)) \
+                          FROM database_credentials c JOIN projects cp ON cp.id = c.project_id \
+                          WHERE c.database_id = d.id AND c.role <> 'platform'), '{}'::jsonb) AS user_projects \
          FROM databases d \
          LEFT JOIN instances i ON i.id = d.instance_id \
          LEFT JOIN nodes n ON n.id = i.node_id \
