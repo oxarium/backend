@@ -4787,3 +4787,96 @@ async fn old_free_sleep_default_moves_to_the_new_one() {
     assert_eq!(c.admin_db(chosen).await["sleep_after_s"], 600, "chosen by an operator");
     assert_eq!(c.admin_db(defaulted).await["sleep_after_s"], 3600, "was the default");
 }
+
+// ====================================================================== connection card (owner, 2026-12-20)
+
+#[tokio::test]
+async fn connection_rows_name_projects_and_passwords_are_revealed_one_at_a_time() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    let (shop, shop_prod) = app.create_project(auth, ws, "Shop").await;
+    let (blog, _) = app.create_project(auth, ws, "Blog").await;
+    let admin = app.add_member(auth, ws, "admin@example.com", "admin").await;
+    let dev = app.add_member(auth, ws, "dev@example.com", "developer").await;
+    let (_, token) = app.create_token(auth, ws, &["databases:read", "databases:write"], None).await;
+
+    // The Workspace DB names each user's project; nothing carries a password.
+    let r = app.post_empty(&format!("/v1/workspaces/{ws}/database"), auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let wsdb = uuid_at(&r.body, "/id");
+    let projects = r.body["connection"]["user_projects"].as_object().unwrap().clone();
+    let users = r.body["connection"]["users"].as_object().unwrap();
+    assert_eq!(projects.keys().collect::<Vec<_>>(), users.keys().collect::<Vec<_>>(), "{}", r.text);
+    let shop_role = projects.iter().find(|(_, p)| p["project_id"] == shop.to_string()).unwrap().0.clone();
+    assert_eq!(projects[&shop_role]["project_name"], "Shop");
+    assert!(projects.values().any(|p| p["project_id"] == blog.to_string() && p["project_name"] == "Blog"));
+    let got = app.get(&format!("/v1/workspaces/{ws}/database"), auth).await;
+    assert_eq!(got.body["connection"]["user_projects"], json!(projects));
+    let project_db = c.ready_db(auth, shop_prod).await;
+    let pdb = uuid_at(&project_db, "/id");
+    assert_eq!(project_db["connection"]["user_projects"], json!({}));
+    for text in [&r.text, &got.text, &app.get(&format!("/v1/databases/{pdb}"), auth).await.text] {
+        assert!(!text.contains("postgres://") && !text.contains("password"), "{text}");
+    }
+
+    // Reveal: one user, its password and URL as the managed variable has them, never cached.
+    let reveal = format!("/v1/databases/{wsdb}/connection/reveal");
+    let r = app.post(&reveal, auth, json!({ "project_id": shop })).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.headers.get(http::header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(r.body["role"], shop_role.as_str());
+    assert_eq!(r.body["user"], format!("{shop_role}.{}", got.body["ref"].as_str().unwrap()));
+    assert_eq!(r.body["project_id"], shop.to_string());
+    assert_eq!(r.body["url"], variable_value(app, shop_prod, "WORKSPACE_DATABASE_URL").await);
+    let password = r.body["password"].as_str().unwrap().to_owned();
+    assert_eq!(password.len(), 43);
+    let by_role = app.post(&reveal, &admin.auth, json!({ "role": shop_role })).await;
+    by_role.assert(StatusCode::OK, "");
+    assert_eq!(by_role.body["password"], password.as_str());
+    let app_url = app.post(&format!("/v1/databases/{pdb}/connection/reveal"), auth, json!({ "role": "app" })).await;
+    app_url.assert(StatusCode::OK, "");
+    assert_eq!(app_url.body["url"], variable_value(app, shop_prod, "DATABASE_URL").await);
+    assert_eq!(app_url.body["project_id"], Value::Null);
+
+    // Admin+ people only: developers and tokens get 403, and no approval.
+    app.post(&reveal, &dev.auth, json!({ "project_id": shop })).await.assert(StatusCode::FORBIDDEN, "");
+    app.post(&reveal, &token, json!({ "project_id": shop })).await.assert(StatusCode::FORBIDDEN, "");
+    app.post(&format!("/v1/databases/{pdb}/connection/reveal"), &token, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::FORBIDDEN, "");
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM approvals").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(pending, 0);
+    // Exactly one known user.
+    for body in [
+        json!({}),
+        json!({ "role": shop_role, "project_id": shop }),
+        json!({ "role": "app" }),
+        json!({ "role": "platform" }),
+        json!({ "project_id": Uuid::now_v7() }),
+    ] {
+        app.post(&reveal, auth, body).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    }
+    app.post(&format!("/v1/databases/{pdb}/connection/reveal"), auth, json!({ "project_id": shop }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Audited with the role and project, never the secret.
+    let events = c.audit_actions("database.credentials_revealed").await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    let shop_event = events.iter().find(|e| e["metadata"]["project_id"] == shop.to_string()).unwrap();
+    assert_eq!(shop_event["metadata"]["role"], shop_role.as_str());
+    let all = serde_json::to_string(&events).unwrap();
+    assert!(!all.contains(&password) && !all.contains("postgres://"), "{all}");
+
+    // Rate-limited per account: 10 at once (the admin used one), then 429 with Retry-After.
+    for _ in 0..9 {
+        app.post(&reveal, &admin.auth, json!({ "project_id": shop })).await.assert(StatusCode::OK, "");
+    }
+    let r = app.post(&reveal, &admin.auth, json!({ "project_id": shop })).await;
+    r.assert(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(r.headers.get(http::header::RETRY_AFTER).is_some());
+    app.post(&reveal, auth, json!({ "project_id": shop })).await.assert(StatusCode::OK, "");
+    c.drop_test_databases().await;
+}

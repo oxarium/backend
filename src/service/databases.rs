@@ -21,8 +21,9 @@ use crate::db::model::{
     AdminDatabase, AdminDatabasePage, AdminListQuery, AdminUpdateDatabaseRequest, AppliedMigration, BackupList,
     CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
     MaintenanceRequest, MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest,
-    RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess,
-    effective_time, effective_xid, present, present_admin, restore_window,
+    RestoreNewRequest, RestoreRequest, RevealCredentialsRequest, RevealedCredentials, RotateCredentialsRequest,
+    UpdateDatabaseRequest, WorkspaceDatabaseAccess, effective_time, effective_xid, present, present_admin,
+    restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
 use crate::db::user_migrations::{self, MigrationPlan};
@@ -31,7 +32,7 @@ use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, E
 use crate::error::{AppError, AppResult, ErrorCode, check_violation, unique_violation};
 use crate::models::Approval;
 use crate::policy::{Access, Action, workspace_access};
-use crate::principal::Caller;
+use crate::principal::{Caller, Principal};
 use crate::repo::approvals::{DatabaseTarget, Locked, NewApproval};
 use crate::repo::databases::{DatabaseRow, NewCredential, NewDatabase};
 use crate::repo::{self, audit::Resource};
@@ -1453,6 +1454,54 @@ pub async fn rotate(
     let effects = rotate_locked(&mut tx, state, &audit, row.id, role, None).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(()))
+}
+
+/// `POST /v1/databases/{id}/connection/reveal` (database.md "Revealing a
+/// password"): one user's password and URL, to an admin+ person. Nothing
+/// else answers a password; the audit event names the role, never the secret.
+pub async fn reveal(
+    state: &AppState,
+    caller: &Caller,
+    database_id: Uuid,
+    req: RevealCredentialsRequest,
+) -> AppResult<RevealedCredentials> {
+    let Principal::Account(account) = &caller.principal else {
+        // Agents connect through the managed variables, the tunnel or the console.
+        return Err(AppError::forbidden());
+    };
+    let (row, access) = database_access(state, caller, database_id).await?;
+    authorize(&access, caller, &row, Need::Admin)?;
+    let role = match (req.role, req.project_id, row.kind) {
+        (Some(role), None, _) => {
+            if !crate::db::model::users(&row, &row.roles).contains_key(&role) {
+                return Err(AppError::field("role", "not_found"));
+            }
+            role
+        }
+        (None, Some(project_id), DatabaseKind::Workspace) => {
+            repo::databases::project_role(&state.db, row.id, project_id)
+                .await?
+                .ok_or_else(|| AppError::field("project_id", "not_found"))?
+        }
+        (None, Some(_), DatabaseKind::Project) => return Err(AppError::field("project_id", "workspace_database_only")),
+        _ => return Err(AppError::field("role", "role_or_project_id")),
+    };
+    state.limits.reveal_account.check(&account.account_id)?;
+    let project_id = row.user_projects.0.get(&role).map(|p| p.project_id);
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let password = role_password(&mut tx, state, row.id, &role).await?;
+    // Written before the answer: no secret leaves without its audit event.
+    audit_db(&mut tx, &audit, &row, "database.credentials_revealed", json!({ "role": role, "project_id": project_id }))
+        .await?;
+    tx.commit().await?;
+    Ok(RevealedCredentials {
+        user: format!("{role}.{}", row.db_ref),
+        url: spec::connection_url(&role, &row.db_ref, &password),
+        role,
+        password,
+        project_id,
+    })
 }
 
 async fn rotate_locked(

@@ -222,6 +222,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/databases/{database_id}/archive", post(databases::archive))
         .route("/v1/databases/{database_id}/unarchive", post(databases::unarchive))
         .route("/v1/databases/{database_id}/credentials/rotate", post(databases::rotate))
+        .route("/v1/databases/{database_id}/connection/reveal", post(databases::reveal))
         .route("/v1/databases/{database_id}/annotations", get(databases::annotations))
         .route("/v1/databases/{database_id}/metrics", get(databases::metrics))
         .route("/v1/databases/{database_id}/extensions", get(databases::extensions))

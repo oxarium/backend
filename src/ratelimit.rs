@@ -82,6 +82,9 @@ pub struct RateLimits {
     pub email_link_address: Limiter<[u8; 32]>,
     /// Console email links per client IP: 20 an hour.
     pub email_link_ip: Limiter<IpAddr>,
+    /// Database passwords revealed per account: 10 at once, then one a minute
+    /// (database.md "Revealing a password").
+    pub reveal_account: Limiter<Uuid>,
     /// Email-link verify and the OAuth start and callback per client IP: 20 a minute.
     pub console_signin_ip: Limiter<IpAddr>,
 }
@@ -103,6 +106,7 @@ impl RateLimits {
             events_key: Limiter::new(1000, Duration::from_millis(10)),
             email_link_address: Limiter::new(5, Duration::from_secs(720)),
             email_link_ip: Limiter::new(20, Duration::from_secs(180)),
+            reveal_account: Limiter::new(10, Duration::from_secs(60)),
             console_signin_ip: Limiter::new(20, Duration::from_secs(3)),
         }
     }
@@ -123,6 +127,7 @@ impl RateLimits {
         self.events_key.prune();
         self.email_link_address.prune();
         self.email_link_ip.prune();
+        self.reveal_account.prune();
         self.console_signin_ip.prune();
     }
 }

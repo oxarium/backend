@@ -400,6 +400,35 @@ pub struct UpdateDatabaseRequest {
     pub traffic: Option<Option<Value>>,
 }
 
+/// `POST /v1/databases/{id}/connection/reveal`: exactly one of the two.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevealCredentialsRequest {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+}
+
+/// One user's password and URL; never logged, answered with `no-store`.
+#[derive(Serialize)]
+pub struct RevealedCredentials {
+    pub role: String,
+    pub user: String,
+    pub password: String,
+    pub url: String,
+    pub project_id: Option<Uuid>,
+}
+
+impl std::fmt::Debug for RevealedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealedCredentials")
+            .field("role", &self.role)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
 /// An operator's planned work (#35).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

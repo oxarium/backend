@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::db::model::{
     AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MaintenanceRequest, MoveDatabaseRequest,
-    PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RotateCredentialsRequest, UpdateDatabaseRequest,
+    PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RevealCredentialsRequest,
+    RotateCredentialsRequest, UpdateDatabaseRequest,
 };
 use crate::db::{control, tunnel};
 use crate::error::{AppError, AppResult};
@@ -221,6 +222,18 @@ pub async fn rotate(
     ApiJson(req): ApiJson<RotateCredentialsRequest>,
 ) -> AppResult<Response> {
     Ok(held_empty(service::rotate(&state, &caller, path_id(&database_id)?, req).await?))
+}
+
+/// One user's password and URL; never cached (database.md "Revealing a password").
+pub async fn reveal(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(database_id): Path<String>,
+    ApiJson(req): ApiJson<RevealCredentialsRequest>,
+) -> AppResult<Response> {
+    let revealed = service::reveal(&state, &caller, path_id(&database_id)?, req).await?;
+    Ok(([(http::header::CACHE_CONTROL, "no-store"), (http::header::PRAGMA, "no-cache")], Json(revealed))
+        .into_response())
 }
 
 pub async fn extensions(
