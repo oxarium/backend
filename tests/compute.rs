@@ -2140,6 +2140,95 @@ async fn managed_variables_and_rotation_restart() {
     assert_eq!(c.runtime(prod, "web").await["config_stale"], false, "the release took the rotated value");
 }
 
+async fn deployments(app: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM deployments").fetch_one(&app.owner_db).await.unwrap()
+}
+
+/// A rotation while a deployment starts, after it read its variables: the rotation restarts
+/// nothing then, so the deployment restarts once it is ready, and the running instances end up
+/// with the new value.
+#[tokio::test]
+async fn a_rotation_during_a_deployment_restarts_it_when_ready() {
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.1-1".to_owned()),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0".to_owned()),
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let db = app.post_empty(&format!("/v1/environments/{prod}/database"), owner).await;
+    db.assert(StatusCode::CREATED, "");
+    let db_id = db.id_at("/id");
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+
+    // The next deployment takes its variables and starts its instances.
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let d2 = r.id_at("/id");
+    c.settle().await;
+    let taken: Option<i64> = sqlx::query_scalar("SELECT variables_version FROM deployments WHERE id = $1")
+        .bind(d2)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(taken.is_some(), "the deployment read its variables");
+    assert_ne!(c.deployment(d2).await["status"], "ready");
+
+    // Rotated now: nothing restarts while the deployment is in progress.
+    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(deployments(app).await, 2);
+
+    // Ready with the old value: restarted at once, by the system, with the same cause.
+    assert_eq!(c.finish(d2).await["status"], "ready");
+    assert_eq!(deployments(app).await, 3);
+    let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
+    let restart = latest.body["data"][0].clone();
+    assert_eq!(restart["source"], json!({ "type": "deployment", "deployment_id": d2, "kind": "restart" }));
+    assert_eq!(restart["created_by"]["type"], "system");
+    let causes: Vec<String> = sqlx::query_scalar(
+        "SELECT metadata->>'cause' FROM audit_events WHERE action = 'service.restarted' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(causes, ["managed_variable_rotated"]);
+    assert_eq!(c.finish(uuid_at(&restart, "/id")).await["status"], "ready");
+    c.drain_out().await;
+    c.run(&c.node).await;
+    c.settle().await;
+
+    let (key_id, blob): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = 'DATABASE_URL'",
+    )
+    .bind(prod)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    let aad = oxarium_backend::crypto::Aad::Variable { environment_id: prod, key: "DATABASE_URL" };
+    let now = String::from_utf8(app.state.keyring.open(&key_id, &blob, aad).unwrap()).unwrap();
+    let desired = c.desired(&c.node).await;
+    let running: Vec<Value> =
+        of_service(&desired, "web").into_iter().filter(|i| i["desired_state"] != "stopped").collect();
+    assert!(!running.is_empty());
+    for inst in &running {
+        assert_eq!(inst["spec"]["secret_env"]["DATABASE_URL"], now, "{}", inst["id"]);
+    }
+    // Once: the restart took the value, so it is not restarted again.
+    assert_eq!(deployments(app).await, 3);
+}
+
 // ---------------------------------------------------------------------------
 
 const REGISTRY_HOST: &str = "registry.example.test";

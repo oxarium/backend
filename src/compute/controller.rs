@@ -188,6 +188,10 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
                     for (deployment_id, kind) in std::mem::take(&mut cx.jobs) {
                         jobs::spawn(state, deployment_id, kind);
                     }
+                    let restarts = std::mem::take(&mut cx.restarts);
+                    if !restarts.is_empty() {
+                        crate::service::deployments::restart_after_rotation(state, &restarts).await;
+                    }
                     if let Some(delay) = cx.requeue {
                         repo::compute::enqueue(&mut *conn, &[*id], delay).await?;
                     }
@@ -243,6 +247,8 @@ struct Cx<'a> {
     requeue: Option<f64>,
     /// Deployment jobs to start once this reconcile committed.
     jobs: Vec<(Uuid, &'static str)>,
+    /// Environments to restart once this reconcile committed ([`managed_changed`]).
+    restarts: Vec<Uuid>,
 }
 
 impl<'a> Cx<'a> {
@@ -255,6 +261,7 @@ impl<'a> Cx<'a> {
             routes: false,
             requeue: None,
             jobs: Vec::new(),
+            restarts: Vec::new(),
         }
     }
 
@@ -1078,7 +1085,42 @@ async fn switch(
     repo::compute::set_active_deployment(&mut *conn, world.env.id, d.id).await?;
     audit(conn, d, &world.env, "deployment.ready", json!({ "source": d.source_type })).await?;
     cx.routes = true;
+    if managed_changed(conn, cx.state, world.env.id, d).await? {
+        cx.restarts.push(world.env.id);
+    }
     Ok(())
+}
+
+/// Whether a managed variable (a rotated password) changed after the release took its
+/// variables. A rotation restarts nothing while a deployment is in progress, so a release that
+/// read its variables before would come up with a password that no longer works; it restarts once
+/// it is ready, as after a rotation.
+///
+/// Read as committed now, not from the pass's start: a rotation that commits later still finds
+/// this deployment in progress, but its restart waits for the environment's lock, which this
+/// reconcile holds, and then finds it ready.
+async fn managed_changed(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment_id: Uuid,
+    d: &DeploymentRow,
+) -> AppResult<bool> {
+    let Some(taken) = d.variables_version else { return Ok(false) };
+    if repo::compute::variables_version(&mut *conn, environment_id).await? == taken {
+        return Ok(false);
+    }
+    let managed = repo::compute::sealed_managed_variables(&mut *conn, environment_id).await?;
+    if managed.is_empty() {
+        return Ok(false);
+    }
+    let current = spec::open_variables(state, environment_id, managed)?;
+    let Some((_, key_id, blob)) = repo::compute::deployment_envs(&mut *conn, &[d.id]).await?.into_iter().next() else {
+        return Ok(true);
+    };
+    let plain = state.keyring.open(&key_id, &blob, crate::crypto::Aad::DeploymentEnv { deployment_id: d.id })?;
+    let taken: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&plain).map_err(crate::error::AppError::internal)?;
+    Ok(current.iter().any(|(key, value)| taken.get(key) != Some(value)))
 }
 
 /// The deployment fails: its instances go, what served before keeps serving.

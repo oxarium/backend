@@ -1174,6 +1174,27 @@ pub async fn sealed_variables(
         .await
 }
 
+/// The environment's managed variables (sealed), as [`sealed_variables`].
+pub async fn sealed_managed_variables(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT key, value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND managed ORDER BY key",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The environment's `variables_version` as committed now.
+pub async fn variables_version(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT variables FROM environment_versions WHERE environment_id = $1")
+        .bind(environment_id)
+        .fetch_one(db)
+        .await
+}
+
 // ------------------------------------------------------------------ attention queue
 
 /// Asks the controller to look at an environment at `due_at` or earlier.
