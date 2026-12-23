@@ -817,6 +817,7 @@ mod tests {
             payment_id: None,
             emit: false,
             named_in: None,
+            money: Money::Real,
         };
         let same = request_hash(&base);
         assert_eq!(same, request_hash(&base.clone()));
