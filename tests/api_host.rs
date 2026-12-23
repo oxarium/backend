@@ -1871,3 +1871,39 @@ async fn a_resent_link_is_not_inside() {
     assert_eq!(site.confirmed_by(AGAIN).await.as_deref(), Some("inside"));
     site.stack.teardown().await;
 }
+
+/// auth.md "What a confirmation does": after two sign-ups with different passwords, the link exchanged by the browser
+/// that asked starts its own password and takes its own data; the other password does not work.
+#[tokio::test]
+async fn a_contested_sign_up_finished_inside_starts_its_own() {
+    let site = site().await;
+    const BOTH: &str = "both@example.test";
+    const SECOND: &str = "violet lantern orbit seven";
+    let (first, second) = ("f".repeat(43), "g".repeat(43));
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    for (password, verifier, who) in [(PASSWORD, &first, "first"), (SECOND, &second, "second")] {
+        let challenge = s256(verifier);
+        let body = json!({ "email": BOTH, "password": password, "data": { "who": who },
+                           "code_challenge": challenge, "code_challenge_method": "s256" });
+        let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        site.age_mails().await;
+    }
+    let r = site.exchange_link(BOTH, &second).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.confirmed_by(BOTH).await.as_deref(), Some("inside"));
+    assert_eq!(site.password_at_a(BOTH, SECOND).await.status, StatusCode::OK, "its own password works");
+    assert_ne!(site.password_at_a(BOTH, PASSWORD).await.status, StatusCode::OK, "the other one does not");
+    let mut admin = site.stack.admin().await;
+    let data: String =
+        sqlx::query_scalar("SELECT user_metadata::text FROM auth.consents WHERE project_id = $1 AND email = $2")
+            .bind(site.a_id)
+            .bind(BOTH)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(data, r#"{"who": "second"}"#);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}

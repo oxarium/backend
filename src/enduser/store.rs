@@ -1149,15 +1149,30 @@ pub async fn confirmed_inside(
     struct Inside {
         email: String,
     }
+    // A contested sign-up started neither password as it was confirmed;
+    // inside, its own starts now and its metadata is taken (auth.md "What a
+    // confirmation does").
     let inside: Option<Inside> = conn
         .query_opt(
-            "UPDATE auth.consents c SET confirmed_by = 'inside', updated_at = now() FROM auth.users h \
-              WHERE c.user_id = $1 AND c.project_id = $2 AND h.id = c.user_id AND h.email IS NULL \
-                AND c.email IS NOT NULL AND c.email_confirmed_at IS NOT NULL AND c.confirmed_by = 'outside' \
-                AND EXISTS (SELECT 1 FROM auth_private.challenges ch \
-                             WHERE ch.kind = 'signup' AND ch.project_id = $2 AND ch.user_id = $1 \
-                               AND ch.consumed_at IS NOT NULL AND ch.pkce_challenge = $3) \
-             RETURNING jsonb_build_object('email', c.email)",
+            "WITH ch AS (SELECT password_hash, contested, data FROM auth_private.challenges \
+                          WHERE kind = 'signup' AND project_id = $2 AND user_id = $1 \
+                            AND consumed_at IS NOT NULL AND pkce_challenge = $3 \
+                          ORDER BY consumed_at DESC LIMIT 1), \
+                  acc AS (UPDATE auth.consents c \
+                             SET confirmed_by = 'inside', updated_at = now(), \
+                                 user_metadata = CASE WHEN ch.contested \
+                                                      THEN coalesce(ch.data -> 'user_metadata', c.user_metadata) \
+                                                      ELSE c.user_metadata END \
+                            FROM auth.users h, ch \
+                           WHERE c.user_id = $1 AND c.project_id = $2 AND h.id = c.user_id AND h.email IS NULL \
+                             AND c.email IS NOT NULL AND c.email_confirmed_at IS NOT NULL \
+                             AND c.confirmed_by = 'outside' \
+                          RETURNING c.email, ch.contested, ch.password_hash), \
+                  pw AS (INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+                         SELECT $2::uuid, $1::uuid, acc.password_hash FROM acc \
+                          WHERE acc.contested AND acc.password_hash IS NOT NULL \
+                         ON CONFLICT (project_id, user_id) DO NOTHING RETURNING 1) \
+             SELECT jsonb_build_object('email', email) FROM acc",
             params![holder, project, challenge],
         )
         .await?;
