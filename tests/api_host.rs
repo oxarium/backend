@@ -169,8 +169,6 @@ impl Site {
     /// The code and the link of the newest mail to `to` that has them: a notice after it (a changed password)
     /// is passed over.
     fn mail(&self, to: &str) -> (String, String) {
-        let code_of =
-            |text: &str| text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
         let mail = self
             .stack
             .app
@@ -185,6 +183,11 @@ impl Site {
         let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
         (code, link.expect("a link").to_owned())
     }
+}
+
+/// The six-digit code of a mail's text, if it has one.
+fn code_of(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn claims_of(token: &str) -> Value {
