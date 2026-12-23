@@ -156,6 +156,10 @@ pub struct AuthReport {
     pub unsupported_providers: BTreeMap<String, u64>,
     pub skipped: BTreeMap<String, u64>,
     pub unsupported_hash: u64,
+    /// Imported without password and identity: nothing at the source
+    /// proved the address (docs/auth-parity.md section 7).
+    #[serde(default)]
+    pub unconfirmed: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

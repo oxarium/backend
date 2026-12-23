@@ -278,18 +278,15 @@ async fn a_biome_app_is_imported_into_a_preview_then_cut_over() {
     // Users, ids kept, Budi banned, Dewi linked to the account she had.
     assert_eq!(w.ws("SELECT count(*) FROM auth.users").await, 4);
     assert_eq!(
-        w.ws(&format!("SELECT count(*) FROM auth.users WHERE id = '{ANA}' AND email = 'ana@example.test'")).await,
+        w.ws(&format!("SELECT count(*) FROM auth.users WHERE id = '{ANA}' AND email = 'ana@gmail.com'")).await,
         1
     );
     assert_eq!(w.ws(&format!("SELECT count(*) FROM auth.users WHERE id = '{BUDI}' AND status = 'banned'")).await, 1);
-    assert_eq!(w.ws("SELECT count(*) FROM auth.identities WHERE provider = 'google'").await, 2);
-    assert_eq!(
-        w.ws(&format!(
-            "SELECT count(*) FROM auth.identities WHERE subject = 'google-dewi' AND user_id = '{dewi_here}'"
-        ))
-        .await,
-        1
-    );
+    // Google is proof only for its own domains: Ana's (gmail.com) link comes; Dewi's, unverified at Biome, does
+    // not, and she proves her address with a code.
+    assert_eq!(w.ws("SELECT count(*) FROM auth.identities WHERE provider = 'google'").await, 1);
+    assert_eq!(w.ws("SELECT count(*) FROM auth.identities WHERE subject = 'google-ana'").await, 1);
+    assert_eq!(cut["biome_users"]["unconfirmed"], 1, "{cut}");
     assert_eq!(
         w.ws("SELECT count(*) FROM auth.user_attributes v JOIN auth.attributes a ON a.id = v.attribute_id \
               WHERE a.scope = 'workspace' AND a.name IN ('username', 'locale', 'phone')")

@@ -207,22 +207,26 @@ async fn seed_source_with(extra: &str) -> Source {
         CREATE EXTENSION pgcrypto SCHEMA extensions;
         CREATE EXTENSION "uuid-ossp" SCHEMA extensions;
         CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, encrypted_password text,
-            email_confirmed_at timestamptz, created_at timestamptz DEFAULT now(),
+            email_confirmed_at timestamptz, confirmation_sent_at timestamptz, invited_at timestamptz,
+            created_at timestamptz DEFAULT now(),
             raw_user_meta_data jsonb DEFAULT '{{}}', banned_until timestamptz, deleted_at timestamptz,
             is_anonymous boolean DEFAULT false);
         CREATE TABLE auth.identities (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid REFERENCES auth.users,
             provider text NOT NULL, identity_data jsonb);
         CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
-        INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, raw_user_meta_data) VALUES
-          ('{u1}', 'Ada@Example.com', '{hash}', now(), '{{"full_name": "Ada Lovelace"}}'),
-          ('{u2}', 'grace@example.com', '', now(), '{{}}'),
-          ('{u3}', 'linus@example.com', NULL, NULL, '{{}}'),
-          ('{u4}', NULL, NULL, NULL, '{{}}'),
-          ('{u5}', 'old@example.com', '$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQ$aGFzaA', now(), '{{}}');
+        INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, confirmation_sent_at,
+                                raw_user_meta_data) VALUES
+          ('{u1}', 'Ada@Example.com', '{hash}', now(), now() - interval '1 minute', '{{"full_name": "Ada Lovelace"}}'),
+          ('{u2}', 'grace@example.com', '', now(), NULL, '{{}}'),
+          ('{u3}', 'linus@example.com', NULL, NULL, NULL, '{{}}'),
+          ('{u4}', NULL, NULL, NULL, NULL, '{{}}'),
+          ('{u5}', 'old@example.com', '{hash}', now(), NULL, '{{}}');
+        -- u1: a mail before the date; u2: Google verified the same address; u5: a date and nothing else.
         INSERT INTO auth.identities (user_id, provider, identity_data) VALUES
           ('{u1}', 'email', '{{"sub": "{u1}"}}'),
-          ('{u2}', 'google', '{{"sub": "google-sub-42"}}'),
-          ('{u3}', 'github', '{{"sub": "77"}}');
+          ('{u2}', 'google', '{{"sub": "google-sub-42", "email": "Grace@example.com", "email_verified": true}}'),
+          ('{u3}', 'github', '{{"sub": "77"}}'),
+          ('{u5}', 'google', '{{"sub": "google-sub-55"}}');
 
         CREATE TYPE public.mood AS ENUM ('happy', 'sad');
         CREATE TABLE public.profiles (id uuid PRIMARY KEY REFERENCES auth.users (id), name text NOT NULL,
@@ -559,10 +563,11 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
     assert_eq!(auth["users"], 5, "{auth:#}");
     assert_eq!(auth["importable"], 4);
     assert_eq!(auth["with_password"], 1);
-    assert_eq!(auth["unsupported_hash"], 1);
+    assert_eq!(auth["unsupported_hash"], 0);
+    assert_eq!(auth["unconfirmed"], 2, "linus (no date) and old (a date, no mail): {auth:#}");
     assert_eq!(auth["skipped"], json!({ "no_email": 1 }));
     assert_eq!(auth["unsupported_providers"], json!({ "github": 1 }));
-    assert_eq!(auth["providers"]["google"], 1);
+    assert_eq!(auth["providers"]["google"], 2);
     let vercel = &report["vercel"];
     assert_eq!(entry(&vercel["variables"], "key", "API_KEY")["status"], json!(["preview", "staged"]), "{vercel:#}");
     assert_eq!(entry(&vercel["variables"], "key", "PREVIEW_ONLY")["status"], json!(["preview"]));
@@ -696,6 +701,14 @@ async fn supabase_and_vercel_into_a_preview_then_production_after_approval() {
             .await,
         1
     );
+    // A date of confirmation alone proves nothing: neither password nor identity came.
+    let old = source.users[4];
+    let bare = format!(
+        "SELECT (SELECT count(*) FROM auth_private.passwords WHERE user_id = '{old}') \
+              + (SELECT count(*) FROM auth.identities WHERE user_id = '{old}') \
+              + (SELECT count(*) FROM auth.users WHERE id = '{old}' AND email_verified)"
+    );
+    assert_eq!(w.ws_scalar(&bare).await, 0);
     assert_eq!(w.password_signin("ada@example.com", "wrong password").await, StatusCode::UNAUTHORIZED);
     assert_eq!(w.password_signin("ada@example.com", OLD_PASSWORD).await, StatusCode::SEE_OTHER);
     let upgraded = w

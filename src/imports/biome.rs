@@ -366,16 +366,27 @@ fn clip(value: Option<String>, max: usize) -> Option<String> {
     value.map(|v| v.chars().take(max).collect::<String>()).filter(|v| !v.trim().is_empty())
 }
 
+/// Whether Biome's `email_verified` proves the address (docs/auth-parity.md
+/// section 7). Biome sets it after its mailed link, but also after any
+/// Google sign-in whose claims say verified, whatever the domain, and on its
+/// own imports for anybody with a Google id. Biome keeps no `hd`, so an
+/// account with a Google id counts only for Google's own domains. An
+/// unproven account comes without its Google identity: a code proves it.
+fn proven(u: &SourceUser) -> bool {
+    u.verified && (u.google.is_none() || crate::enduser::google::authoritative(true, None, &u.email))
+}
+
 /// The row written to `auth.users`, or `None` when the account is skipped.
 fn user_row(u: &SourceUser) -> Option<Value> {
     if u.status == "deleted" || !valid_email(&u.email) {
         return None;
     }
     let picture = u.avatar.clone().filter(|a| a.starts_with("https://") && a.chars().count() <= 2000);
+    let verified = proven(u);
     Some(json!({
-        "id": u.id, "email": u.email, "verified": u.verified, "name": clip(u.name.clone(), 200),
+        "id": u.id, "email": u.email, "verified": verified, "name": clip(u.name.clone(), 200),
         "picture": picture, "banned": u.status == "suspended", "created_at": u.created_at,
-        "last_seen_at": u.last_seen_at, "google": u.google,
+        "last_seen_at": u.last_seen_at, "google": if verified { u.google.clone() } else { None },
         "username": u.username, "locale": u.locale, "phone": clip(u.phone.clone(), 32),
     }))
 }
@@ -461,6 +472,7 @@ pub async fn write_users(
     let mut notes = Vec::new();
     let attributes = ensure_attributes(state, workspace_id, ws, &mut notes).await?;
     let (mut inserted, mut existing, mut linked, mut skipped, mut identities, mut values) = (0, 0, 0, 0, 0, 0);
+    let mut unconfirmed = 0u64;
     let mut after = Uuid::nil();
     loop {
         lease()?;
@@ -471,7 +483,12 @@ pub async fn write_users(
         let mut list = Vec::with_capacity(batch.len());
         for u in &batch {
             match user_row(u) {
-                Some(row) => list.push(row),
+                Some(row) => {
+                    if row["verified"] != true {
+                        unconfirmed += 1;
+                    }
+                    list.push(row)
+                }
                 None => skipped += 1,
             }
         }
@@ -553,7 +570,8 @@ pub async fn write_users(
         }
     }
     Ok(json!({ "inserted": inserted, "existing": existing, "linked": linked, "skipped": skipped,
-               "google_identities": identities, "attribute_values": values, "notes": notes }))
+               "google_identities": identities, "attribute_values": values, "unconfirmed": unconfirmed,
+               "notes": notes }))
 }
 
 // ------------------------------------------------------------------ consents and sign-in settings

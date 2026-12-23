@@ -57,8 +57,27 @@ pub struct NewUser {
     google: Option<String>,
 }
 
-const QUERY: &str = "SELECT jsonb_build_object('id', u.id, 'email', u.email, 'hash', u.encrypted_password, \
-       'confirmed', u.email_confirmed_at IS NOT NULL, 'created_at', u.created_at, \
+/// The address was proven at the source (docs/auth-parity.md section 7): a
+/// date of confirmation alone proves nothing (a source with confirmations
+/// off dates every address typed in); a mail sent before it, or a provider
+/// that says the same address is verified, does.
+macro_rules! confirmed {
+    () => {
+        "(u.email_confirmed_at IS NOT NULL \
+          AND ((to_jsonb(u)->>'confirmation_sent_at')::timestamptz <= u.email_confirmed_at \
+               OR (to_jsonb(u)->>'invited_at')::timestamptz <= u.email_confirmed_at \
+               OR EXISTS (SELECT 1 FROM auth.identities v WHERE v.user_id = u.id \
+                           AND v.provider NOT IN ('email', 'phone') \
+                           AND lower(v.identity_data->>'email') = lower(u.email) \
+                           AND v.identity_data->>'email_verified' IN ('true', 't'))))"
+    };
+}
+
+const QUERY: &str = concat!(
+    "SELECT jsonb_build_object('id', u.id, 'email', u.email, 'hash', u.encrypted_password, \
+       'confirmed', ",
+    confirmed!(),
+    ", 'created_at', u.created_at, \
        'name', coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name'), \
        'avatar', u.raw_user_meta_data->>'avatar_url', \
        'banned', coalesce((to_jsonb(u)->>'banned_until')::timestamptz > now(), false), \
@@ -67,7 +86,8 @@ const QUERY: &str = "SELECT jsonb_build_object('id', u.id, 'email', u.email, 'ha
        'identities', (SELECT coalesce(jsonb_agg(jsonb_build_object('provider', i.provider, \
                                                                    'sub', i.identity_data->>'sub')), '[]'::jsonb) \
                       FROM auth.identities i WHERE i.user_id = u.id)) \
-     FROM auth.users u WHERE u.id > $1::uuid ORDER BY u.id LIMIT 500";
+     FROM auth.users u WHERE u.id > $1::uuid ORDER BY u.id LIMIT 500"
+);
 
 /// Reads users batch by batch (keyset on `id`, inside the caller's
 /// snapshot) and keeps the counts.
@@ -166,16 +186,24 @@ fn check(user: SourceUser, report: &mut AuthReport, seen: &mut HashSet<String>) 
             None
         }
     };
+    // An address nobody proved comes bare: whoever typed it at the source
+    // may not own it, so neither their password nor their identity comes.
+    let (hash, google) = if user.confirmed {
+        let google = user
+            .identities
+            .iter()
+            .find(|i| i.provider == "google")
+            .and_then(|i| i.sub.clone())
+            .filter(|s| !s.is_empty() && s.len() <= 255);
+        (hash, google)
+    } else {
+        report.unconfirmed += 1;
+        (None, None)
+    };
     if hash.is_some() {
         report.with_password += 1;
     }
     report.importable += 1;
-    let google = user
-        .identities
-        .iter()
-        .find(|i| i.provider == "google")
-        .and_then(|i| i.sub.clone())
-        .filter(|s| !s.is_empty() && s.len() <= 255);
     Some(NewUser {
         id: user.id,
         email,

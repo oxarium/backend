@@ -133,7 +133,7 @@ INSERT INTO account.oidc_client_redirect_uris (client_id, kind, redirect_uri) VA
 -- Dewi (an email the workspace already has under another id), Eka (no wallet).
 INSERT INTO account.platform_users (id, email, email_verified, name, phone, google_sub, avatar_url, status,
                                     username, locale, created_at) VALUES
-  ('0a000000-0000-4000-8000-00000000000a', 'Ana@Example.test', true, 'Ana', '+628111', 'google-ana',
+  ('0a000000-0000-4000-8000-00000000000a', 'Ana@Gmail.com', true, 'Ana', '+628111', 'google-ana',
    'https://lh3.example/ana.png', 'active', 'ana_k', 'id', '2026-06-01T10:00:00Z'),
   ('0a000000-0000-4000-8000-00000000000b', 'budi@example.test', true, 'Budi', NULL, NULL, NULL, 'suspended',
    NULL, 'en', '2026-06-02T10:00:00Z'),
