@@ -342,7 +342,13 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
             Ok(conn) => conn,
             Err(err) => return failure_page(&ctx, c.lang, err),
         };
+        // Parallel failures may have been written while it hashed: a right
+        // password over the limits links nothing (counted like a wrong one).
         verified
+            && match store::password_check(&mut conn, &p.email, &user_key, &address_key).await {
+                Ok(now) => now.user_failures < USER_FAILURES && now.address_failures < ADDRESS_FAILURES,
+                Err(err) => return failure_page(&ctx, c.lang, err.into()),
+            }
     };
     if !valid {
         if let Err(err) = store::password_failed(&mut conn, &user_key, &address_key).await {

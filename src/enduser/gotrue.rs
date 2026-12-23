@@ -5,8 +5,9 @@
 //!
 //! An adapter, not a second auth system: passwords go through
 //! [`signin::check_password`], codes and links through [`signin::mail_code`]
-//! and the codes table, tokens through an authorization code redeemed by
-//! [`token::redeem`] / [`token::issue`] and refreshed by [`token::refresh`].
+//! and the codes table; a sign-in opens its session and gets its tokens
+//! through [`session::complete`] (a PKCE link through an authorization code
+//! the app redeems with [`token::redeem`]), refreshed by [`token::refresh`].
 //! Every sign-in opens a session row like a browser's. No call reads a
 //! cookie except the magic link's confirmation form.
 
@@ -35,7 +36,8 @@ use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::pages::{Page, T, html_to, origin_of};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
-use crate::enduser::store::{self, Granted, NewGrant, NewSession, User};
+use crate::enduser::session::{self, ForApp, Proof, Refused};
+use crate::enduser::store::{self, NewGrant, NewSession, User};
 use crate::enduser::token::{self, Caller};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::enduser::{connect, key_set};
@@ -268,9 +270,9 @@ fn redirect_of(client: &Client, asked: Option<&str>) -> Result<(String, Environm
 
 // ------------------------------------------------------------------ sessions
 
-/// The OIDC answer of [`token`] as a GoTrue session.
-async fn session_of(conn: &mut Conn, mut tokens: Value, user_id: Uuid) -> Result<Value, Error> {
-    let user = store::gotrue_user(conn, user_id, None).await?.ok_or(Error::session_not_found())?;
+/// The OIDC answer of [`token`] as a GoTrue session of `user` (GoTrue's
+/// user object).
+fn gotrue_session(mut tokens: Value, user: Value) -> Value {
     let expires_in = tokens["expires_in"].as_i64().unwrap_or(token::TOKEN_TTL_S);
     if let Some(map) = tokens.as_object_mut() {
         map.remove("id_token");
@@ -279,7 +281,13 @@ async fn session_of(conn: &mut Conn, mut tokens: Value, user_id: Uuid) -> Result
     tokens["token_type"] = json!("bearer");
     tokens["expires_at"] = json!(OffsetDateTime::now_utc().unix_timestamp() + expires_in);
     tokens["user"] = user;
-    Ok(tokens)
+    tokens
+}
+
+/// [`gotrue_session`] with the user read again.
+async fn session_of(conn: &mut Conn, tokens: Value, user_id: Uuid) -> Result<Value, Error> {
+    let user = store::gotrue_user(conn, user_id, None).await?.ok_or(Error::session_not_found())?;
+    Ok(gotrue_session(tokens, user))
 }
 
 /// A sign-in of `user` through the adapter: a session (never handed out as
@@ -307,6 +315,7 @@ async fn open(
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,
+            under_limits: None,
         },
     )
     .await?;
@@ -334,20 +343,21 @@ async fn open(
     Ok(code)
 }
 
-/// Signs `user` in and answers with a GoTrue session.
+/// Signs the user of `proof` in and answers with a GoTrue session: one
+/// write, no authorization code (session::complete).
 async fn signed_in(
     state: &AppState,
     ctx: &Ctx,
     conn: &mut Conn,
     client: &Client,
-    user: &User,
-    amr: &str,
+    proof: Proof<'_>,
     env: EnvironmentKind,
 ) -> Result<Value, Error> {
-    let code = open(ctx, conn, client, user, amr, env, "", "").await?;
-    let granted: Granted = store::redeem_grant(conn, &token_hash(&code)).await?.ok_or(Error::session_not_found())?;
-    let tokens = token::issue(state, ctx, conn, &granted, false).await?;
-    session_of(conn, tokens, user.id).await
+    match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE }).await {
+        Ok(done) => Ok(gotrue_session(done.tokens, done.granted.profile.ok_or(Error::session_not_found())?)),
+        Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
+        Err(Refused::Failed(err)) => Err(err.into()),
+    }
 }
 
 fn caller(client: Arc<Client>) -> Caller {
@@ -419,13 +429,8 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     match signin::check_password(state, ctx, &email, password).await? {
         PasswordOutcome::Valid { user, rehash } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-            if let Some(hash) = rehash
-                && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
-            {
-                tracing::warn!(error = %err, "password rehash failed");
-            }
-            let env = origin_env(ctx, client);
-            signed_in(state, ctx, &mut conn, client, &user, "pwd", env).await
+            let proof = Proof { user: &user, amr: "pwd", password: true, rehash };
+            signed_in(state, ctx, &mut conn, client, proof, origin_env(ctx, client)).await
         }
         PasswordOutcome::Wrong => Err(Error::invalid_credentials()),
         PasswordOutcome::TooMany => Err(Error::rate_limited()),
@@ -607,7 +612,8 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&mut conn, &live, &flow).await?;
-        signed_in(&state, &ctx, &mut conn, &client, &user, "otp", flow.env()).await
+        let proof = Proof { user: &user, amr: "otp", password: false, rehash: None };
+        signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
 }
@@ -684,7 +690,8 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
                 web::redirect_with(&flow.r, &[("code", &code)])
             }
             None => {
-                let session = signed_in(&state, &ctx, &mut conn, &client, &user, "otp", flow.env()).await?;
+                let proof = Proof { user: &user, amr: "otp", password: false, rehash: None };
+                let session = signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await?;
                 implicit_location(&flow.r, &session)
             }
         };

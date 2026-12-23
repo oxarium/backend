@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::params;
-use crate::wsdb::{Conn, DbResult, rows, statement};
+use crate::wsdb::{Conn, DbResult, affected, rows, statement};
 
 /// `auth.users` columns the tokens and pages need.
 #[derive(Clone, Debug, Deserialize)]
@@ -156,21 +156,102 @@ pub struct NewSession<'a> {
     /// The session this browser had before (replaced: a new token on every
     /// sign-in, never a fixed one).
     pub replaces: Option<&'a str>,
+    /// A password sign-in's failure keys (user, address): the session opens
+    /// only while both are still under their limits. Checked again here
+    /// because the hash ran without a connection, and parallel failures may
+    /// have been written meanwhile (a burst cannot pass the limit).
+    pub under_limits: Option<(&'a str, &'a str)>,
 }
 
-pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<()> {
+/// The statements that open session `s`, in this order: the session (only
+/// while under the failure limits), the replaced one ended, the user's
+/// `last_seen_at`. Each later statement does nothing when the session did
+/// not open.
+fn session_statements(s: &NewSession<'_>) -> [(String, Vec<Option<String>>); 3] {
     let days = super::flow::SSO_MAX_AGE / 86_400;
+    let window = super::limits::FAILURE_WINDOW_MIN;
+    let (user_failures, address_failures) = (super::limits::USER_FAILURES, super::limits::ADDRESS_FAILURES);
+    let (user_key, address_key) = s.under_limits.unzip();
+    // `key = NULL` counts nothing: without keys the session always opens.
     let insert = format!(
         "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at) \
-         VALUES ($1, $2, decode($3, 'hex'), string_to_array($4, ','), $5, left($6, 300), now() + interval '{days} days')"
+         SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
+                now() + interval '{days} days' \
+          WHERE (SELECT count(*) FROM auth_private.attempts \
+                  WHERE kind = 'password_user' AND key = decode($7, 'hex') \
+                    AND at > now() - interval '{window} minutes') < {user_failures} \
+            AND (SELECT count(*) FROM auth_private.attempts \
+                  WHERE kind = 'password_address' AND key = decode($8, 'hex') \
+                    AND at > now() - interval '{window} minutes') < {address_failures}"
     );
-    conn.run(&[
-        statement("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex')", params![s.replaces]),
-        statement(&insert, params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent]),
-        statement("UPDATE auth.users SET last_seen_at = now() WHERE id = $1", params![s.user_id]),
-    ])
-    .await
-    .map(|_| ())
+    [
+        (insert, params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key]),
+        (
+            format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"),
+            params![s.replaces, s.id],
+        ),
+        (format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"), params![s.user_id, s.id]),
+    ]
+}
+
+/// The session `$2` exists (it opened in this transaction).
+const OPENED: &str = "EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $2::uuid)";
+
+/// Opens a browser's session; `false` when the failure limits were reached
+/// meanwhile (nothing written).
+pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<bool> {
+    let parts = session_statements(s);
+    let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
+    let results = conn.run(&statements).await?;
+    Ok(results.first().is_some_and(|r| affected(r) == 1))
+}
+
+/// A sign-in that opens a session for a project's app (docs/auth-parity.md
+/// rule 3.1): everything it writes, in one round trip and one transaction.
+pub struct Opening<'a> {
+    pub session: NewSession<'a>,
+    pub refresh: NewRefresh<'a>,
+    /// A new hash of the user's password (made with older parameters).
+    pub rehash: Option<&'a str>,
+}
+
+/// Opens a session ([`create_session`]) with the user's consent to the
+/// project (the first one queues `user.created`) and its first refresh
+/// token, stores a rehash, and answers what the tokens need, with GoTrue's
+/// user object. `None`: the failure limits were reached meanwhile and
+/// nothing was written.
+pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<Granted>> {
+    let (s, r) = (&o.session, &o.refresh);
+    let parts = session_statements(s);
+    let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)");
+    let (refresh, refresh_params) = insert_refresh(r);
+    let answer = format!(
+        "SELECT jsonb_build_object({granted}, 'profile', {GOTRUE_USER_JSON}) \
+           FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
+           JOIN auth_private.sessions s ON s.id = t.session_id \
+          WHERE t.id = $1",
+        granted = token_granted(),
+    );
+    let seen = format!(
+        "UPDATE auth.consents SET last_seen_at = now() \
+          WHERE user_id = $1 AND project_id = $3 AND {OPENED}"
+    );
+    let rehash = format!(
+        "UPDATE auth_private.passwords SET hash = $3, updated_at = now() \
+          WHERE user_id = $1 AND {OPENED}"
+    );
+    let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
+    statements.extend([
+        statement(&consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
+        statement(&seen, params![s.user_id, s.id, r.project_id]),
+        statement(&refresh, refresh_params),
+    ]);
+    if let Some(hash) = o.rehash {
+        statements.push(statement(&rehash, params![s.user_id, s.id, hash]));
+    }
+    statements.push(statement(&answer, params![r.id]));
+    let results = conn.run(&statements).await?;
+    Ok(results.last().map(rows::<Granted>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
 /// A live SSO session with its user.
@@ -226,16 +307,22 @@ pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
 /// user to the project (`user.created`, auth.md "Webhooks") in the same
 /// statement, so both or neither happen. Returns whether it was the first.
 pub async fn consent(conn: &mut Conn, user_id: Uuid, project_id: Uuid, scopes: &str) -> DbResult<bool> {
-    let sql = format!(
-        "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes) VALUES ($1, $2, string_to_array($3, ' ')) \
+    Ok(conn.execute(&consent_sql("true"), params![user_id, project_id, scopes, Uuid::now_v7()]).await? == 1)
+}
+
+/// The statement of [`consent`] (`$1` user, `$2` project, `$3` scopes, `$4`
+/// the event's id), recorded only when `only_if` holds.
+fn consent_sql(only_if: &str) -> String {
+    format!(
+        "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes) \
+                    SELECT $1::uuid, $2::uuid, string_to_array($3, ' ') WHERE {only_if} \
                     ON CONFLICT DO NOTHING RETURNING user_id) \
          INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
          SELECT $4::uuid, 'user.created', $2::uuid, u.id, jsonb_build_object('subject', u.email, 'data', jsonb_build_object('user', \
                 {USER_JSON} || jsonb_build_object('attributes', {attrs}))) \
            FROM c JOIN auth.users u ON u.id = c.user_id",
         attrs = visible_attributes("u.id", "$2", false),
-    );
-    Ok(conn.execute(&sql, params![user_id, project_id, scopes, Uuid::now_v7()]).await? == 1)
+    )
 }
 
 /// `jsonb` of the attribute values a project sees of a user (workspace
@@ -395,6 +482,9 @@ pub struct Granted {
     pub auth_time: OffsetDateTime,
     pub amr: Vec<String>,
     pub attrs: Value,
+    /// GoTrue's user object ([`GOTRUE_USER_JSON`]), where the query asked for it.
+    #[serde(default)]
+    pub profile: Option<Value>,
 }
 
 /// Uses an authorization code up and returns it, unless it was used before
@@ -440,12 +530,16 @@ pub struct NewRefresh<'a> {
 /// Days a refresh token lives (sliding: each rotation starts anew).
 pub const REFRESH_DAYS: i64 = 30;
 
+/// Inserts a refresh token while its session exists (a sign-in whose
+/// session was not opened writes nothing: [`open_session`]).
 fn insert_refresh(r: &NewRefresh<'_>) -> (String, Vec<Option<String>>) {
     (
         format!(
             "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, project_id, \
                                                       scope, env, confidential, expires_at) \
-             VALUES ($1, $2, decode($3, 'hex'), $4, $5, $6, $7, $8, $9, $10, now() + interval '{REFRESH_DAYS} days')"
+             SELECT $1::uuid, $2::uuid, decode($3, 'hex'), $4::uuid, $5::uuid, $6::text, $7::uuid, $8::text, $9::text, \
+                    $10::boolean, now() + interval '{REFRESH_DAYS} days' \
+              WHERE EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)"
         ),
         params![
             r.id,
@@ -465,6 +559,17 @@ fn insert_refresh(r: &NewRefresh<'_>) -> (String, Vec<Option<String>>) {
 pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<()> {
     let (sql, params) = insert_refresh(r);
     conn.execute(&sql, params).await.map(|_| ())
+}
+
+/// The [`Granted`] fields of refresh token `t`, its user `u` and session `s`,
+/// for `jsonb_build_object`.
+fn token_granted() -> String {
+    format!(
+        "'family_id', t.family_id, 'client_id', t.client_id, 'project_id', t.project_id, 'session_id', t.session_id, \
+         'scope', t.scope, 'env', t.env, 'expired', t.expires_at <= now() OR s.expires_at <= now(), \
+         'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}",
+        attrs = visible_attributes("u.id", "t.project_id", true),
+    )
 }
 
 /// A refresh token as presented, locked for the rest of the transaction.

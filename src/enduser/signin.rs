@@ -350,11 +350,30 @@ async fn signed_in(
     user: &store::User,
     amr: &str,
 ) -> Response {
+    match open_session(state, ctx, conn, c, user, amr, None).await {
+        Some(page) => page,
+        None => failure_page(ctx, c.lang, crate::error::AppError::internal("sign-in session not opened")),
+    }
+}
+
+/// [`signed_in`]; with a password sign-in's failure keys (user, address)
+/// the session opens only while both are under their limits, and `None`
+/// means they were reached meanwhile: nothing was written, and the caller
+/// answers exactly like a wrong password.
+async fn open_session(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    c: &Context,
+    user: &store::User,
+    amr: &str,
+    under_limits: Option<(&str, &str)>,
+) -> Option<Response> {
     let user_id = user.id;
     let opened = async {
         let token = flow::new_token()?;
         let replaced = ctx.sso_token().map(|t| token_hash(&t));
-        store::create_session(
+        let opened = store::create_session(
             conn,
             &store::NewSession {
                 id: Uuid::now_v7(),
@@ -364,18 +383,20 @@ async fn signed_in(
                 ip: ctx.raw_ip.map(|ip| ip.to_string()),
                 user_agent: ctx.user_agent(),
                 replaces: replaced.as_deref(),
+                under_limits,
             },
         )
         .await?;
-        AppResult::Ok(token)
+        AppResult::Ok(opened.then_some(token))
     };
     match opened.await {
-        Ok(token) => {
+        Ok(Some(token)) => {
             let device = crate::enduser::notices::device_seen(state, ctx, conn, user_id, &user.email, c.lang).await;
             let cookies = [flow::sso_cookie(&token), device];
-            continue_flow(state, ctx, conn, c.flow.as_ref(), &token, &cookies).await
+            Some(continue_flow(state, ctx, conn, c.flow.as_ref(), &token, &cookies).await)
         }
-        Err(err) => failure_page(ctx, c.lang, err),
+        Ok(None) => None,
+        Err(err) => Some(failure_page(ctx, c.lang, err)),
     }
 }
 
@@ -480,12 +501,25 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    if let Some(hash) = rehash
-        && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
-    {
-        tracing::warn!(error = %err, "password rehash failed");
+    let user_key = failure_key("password_user", email.as_bytes());
+    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
+    let keys = Some((user_key.as_str(), address_key.as_str()));
+    match open_session(&state, &ctx, &mut conn, &c, &user, "pwd", keys).await {
+        Some(page) => {
+            if let Some(hash) = rehash
+                && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
+            {
+                tracing::warn!(error = %err, "password rehash failed");
+            }
+            page
+        }
+        // Right password, but the limits were reached while it hashed:
+        // counted and answered like a wrong one.
+        None => match store::password_failed(&mut conn, &user_key, &address_key).await {
+            Ok(()) => again(T::BadCredentials, StatusCode::UNAUTHORIZED),
+            Err(err) => failure_page(&ctx, c.lang, err.into()),
+        },
     }
-    signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
 }
 
 /// The code page after a code request (the same whether or not a code

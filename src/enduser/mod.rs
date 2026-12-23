@@ -36,6 +36,7 @@ pub mod pages;
 pub mod relay;
 pub mod runtime;
 pub mod schema;
+pub mod session;
 pub mod signin;
 pub mod store;
 pub mod token;

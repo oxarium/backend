@@ -158,7 +158,7 @@ pub async fn discovery(ctx: Ctx) -> Response {
 // ------------------------------------------------------------------ minting
 
 /// The tokens of one answer.
-fn mint(
+pub(crate) fn mint(
     keys: &KeySet,
     tenant: &Tenant,
     g: &Granted,
