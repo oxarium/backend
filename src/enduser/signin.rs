@@ -25,7 +25,7 @@ use crate::enduser::authorize::{continue_flow, csrf_ok};
 use crate::enduser::clients::Client;
 use crate::enduser::connect;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
-use crate::enduser::limits::{ADDRESS_FAILURES, USER_FAILURES, address_bytes, failure_key};
+use crate::enduser::limits::{ADDRESS_FAILURES, Guess, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
 use crate::enduser::pages::{Lang, Page, T, html_to, origin_of};
 use crate::enduser::store;
@@ -403,8 +403,9 @@ async fn open_session(
 /// What a password check found.
 pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
-    /// caller stores it with the sign-in's write.
-    Valid { user: store::User, rehash: Option<String> },
+    /// caller stores it with the sign-in's write, and keeps `guess` until
+    /// the session is open.
+    Valid { user: store::User, rehash: Option<String>, guess: Guess },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -429,6 +430,9 @@ pub(crate) async fn check_password(
 ) -> AppResult<PasswordOutcome> {
     let user_key = failure_key("password_user", email.as_bytes());
     let address_key = failure_key("password_address", &address_bytes(ctx.ip));
+    // Entered before the failures are read; left when this function's
+    // failure is written, or by the caller once the session is open.
+    let (guess, ahead) = state.enduser.limits.guess(ctx.tenant.workspace_id, &user_key);
     let check = {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         store::password_check(&mut conn, email, &user_key, &address_key).await?
@@ -437,9 +441,10 @@ pub(crate) async fn check_password(
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_address");
         return Ok(PasswordOutcome::TooMany);
     }
-    if check.user_failures >= USER_FAILURES {
+    if check.user_failures + ahead >= USER_FAILURES {
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_user");
-        // auth.md: further attempts for that user fail without hashing.
+        // auth.md: further attempts for that user fail without hashing; so
+        // do those beyond the limit while earlier ones are still hashing.
         return Ok(PasswordOutcome::Wrong);
     }
     // Unknown users and users without a password cost the same hashing work.
@@ -469,7 +474,7 @@ pub(crate) async fn check_password(
             Err(err) => tracing::warn!(error = %err, "password rehash failed"),
         }
     }
-    Ok(PasswordOutcome::Valid { user, rehash })
+    Ok(PasswordOutcome::Valid { user, rehash, guess })
 }
 
 /// `POST /signin/password`.
@@ -490,8 +495,8 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     if password.is_empty() || password.len() > PASSWORD_MAX * 4 {
         return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
     }
-    let (user, rehash) = match check_password(&state, &ctx, &email, password).await {
-        Ok(PasswordOutcome::Valid { user, rehash }) => (user, rehash),
+    let (user, rehash, _guess) = match check_password(&state, &ctx, &email, password).await {
+        Ok(PasswordOutcome::Valid { user, rehash, guess }) => (user, rehash, guess),
         Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
         Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),

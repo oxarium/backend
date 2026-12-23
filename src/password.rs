@@ -38,6 +38,8 @@ pub struct PasswordService {
     /// Hash of a random password, verified when the account does not exist so
     /// that unknown emails take as long as wrong passwords.
     dummy_hash: Arc<str>,
+    /// Hashes made or verified since start (tests, metrics).
+    done: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +125,7 @@ impl PasswordService {
             limit: concurrency * (1 + QUEUE_PER_PERMIT),
             params,
             dummy_hash: dummy.into(),
+            done: Arc::default(),
         })
     }
 
@@ -138,8 +141,14 @@ impl PasswordService {
         Ok(Admitted { _permit: permit, _slot: slot })
     }
 
+    /// Hashes made or verified since start.
+    pub fn hashes(&self) -> usize {
+        self.done.load(Ordering::Relaxed)
+    }
+
     pub async fn hash(&self, password: String) -> AppResult<String> {
         let permit = self.admit().await?;
+        self.done.fetch_add(1, Ordering::Relaxed);
         let salt = random_array::<16>()?;
         let params = self.params.clone();
         tokio::task::spawn_blocking(move || {
@@ -155,6 +164,7 @@ impl PasswordService {
     pub async fn verify(&self, password: String, stored: Option<String>) -> AppResult<Verification> {
         let stored = stored.filter(|hash| hash != NO_PASSWORD);
         let permit = self.admit().await?;
+        self.done.fetch_add(1, Ordering::Relaxed);
         let params = self.params.clone();
         let dummy = self.dummy_hash.clone();
         tokio::task::spawn_blocking(move || {

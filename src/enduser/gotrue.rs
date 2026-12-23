@@ -426,10 +426,12 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         return Err(Error::invalid_credentials());
     }
     match signin::check_password(state, ctx, &email, password).await? {
-        PasswordOutcome::Valid { user, rehash } => {
+        PasswordOutcome::Valid { user, rehash, guess } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             let proof = Proof { user: &user, amr: "pwd", password: true, rehash };
-            signed_in(state, ctx, &mut conn, client, proof, origin_env(ctx, client)).await
+            let answer = signed_in(state, ctx, &mut conn, client, proof, origin_env(ctx, client)).await;
+            drop(guess);
+            answer
         }
         PasswordOutcome::Wrong => Err(Error::invalid_credentials()),
         PasswordOutcome::TooMany => Err(Error::rate_limited()),

@@ -246,3 +246,36 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     assert!(stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await >= 5);
     stack.teardown().await;
 }
+
+#[tokio::test]
+async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
+    // One slow slot: five wrong guesses wait in the hash queue.
+    let (stack, key, email) = site(&[("TEST_ARGON2", "8192,10,1")]).await;
+    let state = stack.app.state.clone();
+    let hashed = state.passwords.hashes();
+    let wrong: Vec<_> = (0..5)
+        .map(|i| {
+            let (state, key, email) = (state.clone(), key.clone(), email.clone());
+            tokio::spawn(async move {
+                let (status, body) = sign_in(&state, "203.0.113.9:40000", &key, &email, &format!("wrong {i}")).await;
+                (status, body["code"].as_str().map(str::to_owned), Instant::now())
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The right password, sixth: refused at once, without a hash.
+    let (status, body) = sign_in(&state, "203.0.113.9:40000", &key, &email, PASSWORD).await;
+    let refused = Instant::now();
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_credentials")));
+    let mut last = refused;
+    for task in wrong {
+        let (status, code, done) = task.await.unwrap();
+        assert_eq!((status, code.as_deref()), (StatusCode::BAD_REQUEST, Some("invalid_credentials")));
+        last = last.max(done);
+    }
+    assert!(last > refused, "the right password was refused before the wrong ones finished hashing");
+    assert_eq!(state.passwords.hashes() - hashed, 5, "only the five wrong guesses were hashed");
+    assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, 0);
+    stack.teardown().await;
+}

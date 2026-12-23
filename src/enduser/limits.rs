@@ -4,7 +4,9 @@
 //! are rows in `auth_private.attempts` so replicas and restarts share them
 //! (see [`super::store`]).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -70,6 +72,27 @@ pub struct Limits {
     pub mail_day: Limiter<Uuid>,
     /// Trips per (workspace, limit) in the current clock hour.
     trips: std::sync::Mutex<Trips>,
+    /// Password checks in flight per (workspace, user key) on this replica.
+    guesses: Arc<Mutex<HashMap<(Uuid, String), i64>>>,
+}
+
+/// A password check in flight ([`Limits::guess`]); it leaves when dropped,
+/// after its failure is written or its session opened.
+pub struct Guess {
+    guesses: Arc<Mutex<HashMap<(Uuid, String), i64>>>,
+    key: (Uuid, String),
+}
+
+impl Drop for Guess {
+    fn drop(&mut self) {
+        let mut guesses = self.guesses.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = guesses.get_mut(&self.key) {
+            *n -= 1;
+            if *n <= 0 {
+                guesses.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// (workspace, limit) → (clock hour, trips in it).
@@ -90,6 +113,7 @@ impl Default for Limits {
             mail_minute: Limiter::new(100, Duration::from_millis(600)),
             mail_day: Limiter::new(2_000, Duration::from_millis(43_200)),
             trips: std::sync::Mutex::default(),
+            guesses: Arc::default(),
         }
     }
 }
@@ -108,6 +132,21 @@ impl Limits {
         }
         entry.1 = entry.1.saturating_add(1);
         entry.1 == TRIP_THRESHOLD
+    }
+
+    /// Enters a password check of `user_key` and answers how many of the same
+    /// user's checks were in flight here before it. Counted before the
+    /// failures are read, so parallel guesses cannot all pass the first
+    /// check: the caller refuses without hashing when failures plus those
+    /// ahead reach [`USER_FAILURES`]. Not for addresses: many people sign
+    /// in from one address at once. Entries exist only while in flight.
+    pub fn guess(&self, workspace_id: Uuid, user_key: &str) -> (Guess, i64) {
+        let key = (workspace_id, user_key.to_owned());
+        let mut guesses = self.guesses.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = guesses.entry(key.clone()).or_insert(0);
+        let ahead = *n;
+        *n += 1;
+        (Guess { guesses: self.guesses.clone(), key }, ahead)
     }
 
     /// Whether the address is cooling off after too many `/token` failures.
