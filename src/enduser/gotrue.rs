@@ -284,12 +284,6 @@ fn gotrue_session(mut tokens: Value, user: Value) -> Value {
     tokens
 }
 
-/// [`gotrue_session`] with the user read again.
-async fn session_of(conn: &mut Conn, tokens: Value, user_id: Uuid) -> Result<Value, Error> {
-    let user = store::gotrue_user(conn, user_id, None).await?.ok_or(Error::session_not_found())?;
-    Ok(gotrue_session(tokens, user))
-}
-
 /// A sign-in of `user` through the adapter: a session (never handed out as
 /// a cookie), the user's consent to the project, and an authorization code
 /// for its tokens, which is returned.
@@ -401,15 +395,14 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
                 let redeemed = token::redeem(&state, &ctx, &caller(client), &code, None, &verifier).await;
-                let (tokens, user_id) = redeemed.map_err(|err| match Error::from(err) {
+                let (tokens, granted) = redeemed.map_err(|err| match Error::from(err) {
                     e if e.code == "refresh_token_not_found" => {
                         state.enduser.limits.token_failed(ctx.ip);
                         Error::new(StatusCode::BAD_REQUEST, "flow_state_not_found", "Invalid flow state")
                     }
                     e => e,
                 })?;
-                let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-                session_of(&mut conn, tokens, user_id).await
+                Ok(gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?))
             }
             _ => Err(Error::validation("Unsupported grant_type")),
         }
@@ -746,9 +739,11 @@ async fn bearer(state: &AppState, ctx: &Ctx) -> Result<(Arc<Client>, token::Acce
 /// `GET /auth/v1/user`: the user, while the token's session lasts.
 async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
     let result = async {
-        let (_, token) = bearer(&state, &ctx).await?;
+        let (client, token) = bearer(&state, &ctx).await?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        store::gotrue_user(&mut conn, token.user_id, Some(token.session_id)).await?.ok_or(Error::session_not_found())
+        store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id)
+            .await?
+            .ok_or(Error::session_not_found())
     };
     reply(result.await)
 }

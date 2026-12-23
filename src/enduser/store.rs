@@ -57,19 +57,49 @@ pub(crate) fn project_banned(project: &str) -> String {
 /// in `app_metadata` are ours.
 fn token_account(project: &str) -> String {
     format!(
-        "'account', (SELECT jsonb_build_object('phone', c.phone, 'is_anonymous', c.is_anonymous, \
-                       'user_metadata', c.user_metadata, \
-                       'app_metadata', c.app_metadata || jsonb_build_object('provider', 'email', 'providers', \
-                          COALESCE((SELECT jsonb_agg(DISTINCT CASE WHEN i.provider = 'password' THEN 'email' \
-                                                                   ELSE i.provider END) \
-                                      FROM auth.identities i WHERE i.user_id = u.id), '[\"email\"]'::jsonb))) \
-                      FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = {project}), \
+        "'account', {account}, \
          'aal', s.aal, \
          'methods', CASE WHEN jsonb_array_length(s.methods) > 0 THEN s.methods \
                     ELSE COALESCE((SELECT jsonb_agg(jsonb_build_object( \
                                      'method', CASE m WHEN 'pwd' THEN 'password' WHEN 'fed' THEN 'oauth' ELSE m END, \
                                      'timestamp', floor(extract(epoch FROM s.auth_time))::bigint)) \
-                                     FROM unnest(s.amr) m), '[]'::jsonb) END"
+                                     FROM unnest(s.amr) m), '[]'::jsonb) END",
+        account = account_fields(project),
+    )
+}
+
+/// What the account `u` of project `project` (SQL of a uuid) shows to its
+/// app, the same in a token and in GoTrue's user object: `phone` (`""`
+/// when none), `is_anonymous`, `user_metadata` and `app_metadata`. With a
+/// session `s` (null where there is none) it is that session's view.
+fn account_fields(project: &str) -> String {
+    format!(
+        "(SELECT jsonb_build_object('phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
+                   'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)) \
+                                    || coalesce(c.user_metadata, '{{}}'::jsonb), \
+                   'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
+            FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
+        providers = providers(project),
+    )
+}
+
+/// `provider` and `providers` of `app_metadata` (docs/auth-parity.md
+/// section 8, 2): the account's own identities in project `project` and
+/// the way in of session `s`, oldest first; never the person's other ways
+/// in, which tell about other projects.
+fn providers(project: &str) -> String {
+    format!(
+        "(SELECT jsonb_build_object('provider', coalesce(w.ways -> 0, '\"email\"'::jsonb), \
+                                    'providers', coalesce(w.ways, '[\"email\"]'::jsonb)) \
+            FROM (SELECT jsonb_agg(p ORDER BY o) AS ways \
+                    FROM (SELECT p, min(o) AS o \
+                            FROM (SELECT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END, \
+                                         i.created_at \
+                                    FROM auth.identities i WHERE i.user_id = u.id AND i.project_id = {project} \
+                                  UNION ALL \
+                                  SELECT CASE WHEN 'fed' = ANY(s.amr) THEN 'google' ELSE 'email' END, s.auth_time \
+                                   WHERE s.id IS NOT NULL) a(p, o) \
+                           GROUP BY p) b) w)"
     )
 }
 
@@ -312,11 +342,12 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
     let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)");
     let (refresh, refresh_params) = insert_refresh(r);
     let answer = format!(
-        "SELECT jsonb_build_object({granted}, 'profile', {GOTRUE_USER_JSON}) \
+        "SELECT jsonb_build_object({granted}, 'profile', {profile}) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
           WHERE t.id = $1",
         granted = token_granted(),
+        profile = gotrue_user_json("t.project_id"),
     );
     let seen = format!(
         "UPDATE auth.consents SET last_seen_at = now(), {preview} \
@@ -578,7 +609,7 @@ pub struct Granted {
     pub auth_time: OffsetDateTime,
     pub amr: Vec<String>,
     pub attrs: Value,
-    /// GoTrue's user object ([`GOTRUE_USER_JSON`]), where the query asked for it.
+    /// GoTrue's user object ([`gotrue_user_json`]), where the query asked for it.
     #[serde(default)]
     pub profile: Option<Value>,
     /// Whether the token's project bans the user now; `user.status` is the
@@ -620,10 +651,11 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str) -> DbResult<Option<G
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
                      'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
-                     'project_banned', {banned}, {account})",
+                     'project_banned', {banned}, {account}, 'profile', {profile})",
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),
         account = token_account("g.project_id"),
+        profile = gotrue_user_json("g.project_id"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash]).await? {
         return Ok(Some(granted));
@@ -723,11 +755,12 @@ pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, profile: bool) -> D
         "SELECT jsonb_build_object('id', t.id, 'confidential', t.confidential, \
                   'rotated_for', EXTRACT(EPOCH FROM now() - t.rotated_at), 'reply_key_id', t.reply_key_id, \
                   'reply', encode(t.reply_sealed, 'base64'), {granted}, \
-                  'profile', CASE WHEN $2::boolean THEN {GOTRUE_USER_JSON} END) \
+                  'profile', CASE WHEN $2::boolean THEN {profile} END) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
           WHERE t.token_hash = decode($1, 'hex') FOR UPDATE OF t",
         granted = token_granted(),
+        profile = gotrue_user_json("t.project_id"),
     );
     let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile])]).await?;
     Ok(results.last().map(rows::<Presented>).transpose()?.and_then(|r| r.into_iter().next()))
@@ -803,28 +836,31 @@ pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid) -> DbRes
 }
 
 /// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
-pub const GOTRUE_USER_JSON: &str = "jsonb_build_object('id', u.id, 'aud', 'authenticated', 'role', 'authenticated', \
-                 'email', u.email, 'phone', '', \
-                 'email_confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
-                 'confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
-                 'last_sign_in_at', u.last_seen_at, \
-                 'app_metadata', jsonb_build_object('provider', 'email', 'providers', \
-                    COALESCE((SELECT jsonb_agg(DISTINCT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END) \
-                                FROM auth.identities i WHERE i.user_id = u.id), '[\"email\"]'::jsonb)), \
-                 'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)), \
-                 'identities', '[]'::jsonb, 'created_at', u.created_at, 'updated_at', u.updated_at, \
-                 'is_anonymous', false)";
+pub fn gotrue_user_json(project: &str) -> String {
+    format!(
+        "jsonb_build_object('id', u.id, 'aud', 'authenticated', 'role', 'authenticated', 'email', u.email, \
+                            'email_confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
+                            'confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
+                            'last_sign_in_at', u.last_seen_at, 'identities', '[]'::jsonb, \
+                            'created_at', u.created_at, 'updated_at', u.updated_at) || {account}",
+        account = account_fields(project),
+    )
+}
 
-/// GoTrue's user object of an active user; with `session_id`, only while
-/// that session lasts.
-pub async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid>) -> DbResult<Option<Value>> {
+/// GoTrue's user object of an active user in project `project_id`, while
+/// session `session_id` lasts.
+pub async fn gotrue_user(
+    conn: &mut Conn,
+    user_id: Uuid,
+    session_id: Uuid,
+    project_id: Uuid,
+) -> DbResult<Option<Value>> {
     let sql = format!(
-        "SELECT {GOTRUE_USER_JSON} FROM auth.users u \
-          WHERE u.id = $1 AND {PERSON_STATUS} = 'active' \
-            AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM auth_private.sessions s \
-                                              WHERE s.id = $2 AND s.user_id = u.id AND s.expires_at > now()))"
+        "SELECT {user} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
+          WHERE u.id = $1 AND {PERSON_STATUS} = 'active' AND s.id = $2 AND s.expires_at > now()",
+        user = gotrue_user_json("$3::uuid"),
     );
-    conn.query_opt::<Value>(&sql, params![user_id, session_id]).await
+    conn.query_opt::<Value>(&sql, params![user_id, session_id, project_id]).await
 }
 
 /// Makes `auth.project_roles` the control plane's list of the projects'

@@ -383,7 +383,8 @@ async fn authorization_code(
     redeem(state, ctx, caller, code, Some(redirect_uri), verifier).await.map(|(answer, _)| answer)
 }
 
-/// Uses an authorization code up and answers with its tokens and user id.
+/// Uses an authorization code up and answers with its tokens and the grant
+/// (with GoTrue's user object in `profile`).
 /// The PKCE verifier must match; so must the redirect URI, unless `None`
 /// (the `supabase-js` adapter's codes, whose redirect is not sent back).
 pub(crate) async fn redeem(
@@ -393,7 +394,7 @@ pub(crate) async fn redeem(
     code: &str,
     redirect_uri: Option<&str>,
     verifier: &str,
-) -> Result<(Value, Uuid), OAuthError> {
+) -> Result<(Value, Granted), OAuthError> {
     if !is_token(code) || !is_verifier(verifier) {
         return Err(OAuthError::invalid_grant());
     }
@@ -412,7 +413,7 @@ pub(crate) async fn redeem(
         return Err(OAuthError::invalid_grant());
     }
     let answer = issue(state, ctx, &mut conn, &granted, caller.confidential).await?;
-    Ok((answer, granted.user.id))
+    Ok((answer, granted))
 }
 
 /// The tokens of a redeemed grant: a new refresh token family when
