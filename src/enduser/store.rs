@@ -185,6 +185,19 @@ pub async fn user_by_verified_email(
     Ok(results.last().map(rows::<User>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
+/// Records an event of kind `kind` (`EndUserEvent.kind`) for every account
+/// of the person `$1`, in the statement list of the change. `by` and `way`
+/// go into its data. All three are constants of the code, never request
+/// text.
+pub(crate) fn person_event(kind: &'static str, by: &'static str, way: Option<&'static str>) -> String {
+    let way = way.map_or(String::new(), |w| format!(", 'way', '{w}'"));
+    format!(
+        "INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
+         SELECT gen_random_uuid(), c.project_id, c.user_id, '{kind}', jsonb_build_object('by', '{by}'{way}) \
+           FROM auth.consents c WHERE c.user_id = $1::uuid"
+    )
+}
+
 /// Sets the user's password; every session of the user ends (auth.md
 /// "Recovery": a new password signs the user out everywhere else; the
 /// caller opens the new session afterwards).
@@ -196,9 +209,11 @@ pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &st
             params![user_id, hash],
         ),
         statement(
-            "INSERT INTO auth.identities (user_id, provider, subject) VALUES ($1, 'password', $2) ON CONFLICT DO NOTHING",
+            "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
+             ON CONFLICT DO NOTHING",
             params![user_id, email],
         ),
+        statement(&person_event("password_set", "user", None), params![user_id]),
         statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
     ])
     .await
@@ -864,6 +879,13 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         )
     };
     let codes = purge("codes", "expires_at", "< now() - interval '1 hour'");
+    let challenges = purge("challenges", "expires_at", "< now() - interval '1 hour'");
+    // The newest 100 events of an account stay.
+    let events = "DELETE FROM auth_private.account_events WHERE id = ANY(ARRAY( \
+                    SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY project_id, user_id \
+                                                                  ORDER BY at DESC) AS n \
+                                      FROM auth_private.account_events) e \
+                     WHERE n > 100 LIMIT 1000))";
     let grants = purge("grants", "expires_at", "< now() - interval '1 hour'");
     let refresh = purge("refresh_tokens", "expires_at", "< now()");
     let sessions = purge("sessions", "expires_at", "< now()");
@@ -881,6 +903,8 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         statement(&refresh, Vec::new()),
         statement(&sessions, Vec::new()),
         statement(&attempts, Vec::new()),
+        statement(&challenges, Vec::new()),
+        statement(events, Vec::new()),
     ])
     .await
     .map(|_| ())

@@ -223,8 +223,13 @@ async fn link(conn: &mut Conn, p: &Person) -> AppResult<Option<User>> {
     let results = conn
         .run(&[
             crate::wsdb::statement(
-                "INSERT INTO auth.identities (user_id, provider, subject) \
-                 SELECT id, 'google', $2 FROM auth.users WHERE email = $1 ON CONFLICT DO NOTHING",
+                "WITH i AS (INSERT INTO auth.identities (user_id, provider, subject, set_by) \
+                            SELECT id, 'google', $2, 'user' FROM auth.users WHERE email = $1 \
+                            ON CONFLICT DO NOTHING RETURNING user_id) \
+                 INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
+                 SELECT gen_random_uuid(), c.project_id, c.user_id, 'way_added', \
+                        jsonb_build_object('by', 'user', 'way', 'google') \
+                   FROM i JOIN auth.consents c ON c.user_id = i.user_id",
                 params![p.email, p.subject],
             ),
             crate::wsdb::statement(

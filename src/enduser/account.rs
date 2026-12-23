@@ -839,9 +839,11 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
                 params![user_id, hash],
             ),
             statement(
-                "INSERT INTO auth.identities (user_id, provider, subject) VALUES ($1, 'password', $2) ON CONFLICT DO NOTHING",
+                "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
+                 ON CONFLICT DO NOTHING",
                 params![user_id, email],
             ),
+            statement(&crate::enduser::store::person_event("password_set", "user", None), params![user_id]),
             statement("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2", params![user_id, me.session.id]),
         ])
         .await;
