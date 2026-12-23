@@ -134,6 +134,7 @@ mod tests {
     fn the_platform_names_are_the_console_default_and_sign_in_hosts() {
         let body = br#"{"services":[],"hosts":[
             {"hostname":"web-abc.apps.oxa.example","service_id":"x"},
+            {"hostname":"abcdefghij.apps.oxa.example","service_id":"y"},
             {"hostname":"acme.auth.oxa.example","service_id":"y"},
             {"hostname":"console.oxa.example","service_id":"z"},
             {"hostname":"shop.example.org","service_id":"x"},
@@ -142,7 +143,8 @@ mod tests {
             {"hostname":"web-abc.apps.oxa.example","service_id":"x"}],"certificates":[]}"#;
         assert_eq!(
             names_in(body, "apps.oxa.example", Some("auth.oxa.example"), Some("console.oxa.example")),
-            ["acme.auth.oxa.example", "console.oxa.example", "web-abc.apps.oxa.example"]
+            // A project's API host is a name under the apps' domain too.
+            ["abcdefghij.apps.oxa.example", "acme.auth.oxa.example", "console.oxa.example", "web-abc.apps.oxa.example"]
         );
         assert!(names_in(b"not json", "apps.oxa.example", None, None).is_empty());
     }
