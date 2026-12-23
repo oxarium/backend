@@ -21,11 +21,11 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
     let r = app.post_empty(&format!("/v1/environments/{environment}/auth/secret-key/rotate"), &owner.auth).await;
     r.assert(StatusCode::OK, "");
     let key = r.body["secret_key"].as_str().unwrap().to_owned();
-    // Made in this order, so their ids grow; they joined the other way round, and the accounts' ids
-    // (imported, random) say nothing either. Two joined at the same moment: the id decides.
+    // Made in this order, so their ids and the accounts' ids grow; they joined the other way round.
+    // Two joined at the same moment: the id decides.
     let people = stack.users(4).await;
     stack.join(project, &people).await;
-    let subjects: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    let subjects: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
     let mut admin = stack.admin().await;
     for (i, (person, subject)) in people.iter().zip(&subjects).enumerate() {
         let minutes = if i == 3 { 1 } else { i64::try_from(i).unwrap() + 1 };

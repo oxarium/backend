@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn time_cursors_round_trip_to_the_microsecond() {
         let at = OffsetDateTime::from_unix_timestamp_nanos(1_766_000_000_123_456_000).unwrap();
-        let id = Uuid::new_v4();
+        let id = Uuid::now_v7();
         let mut v = Validator::new();
         let page = TimePageRequest::parse(&mut v, Some("5"), Some(&time_cursor(at, id)));
         assert!(v.finish().is_ok());
