@@ -149,6 +149,11 @@ impl Limits {
         (Guess { guesses: self.guesses.clone(), key }, ahead)
     }
 
+    /// Password checks in flight on this replica, all users (tests, metrics).
+    pub fn guesses_in_flight(&self) -> i64 {
+        self.guesses.lock().unwrap_or_else(PoisonError::into_inner).values().sum()
+    }
+
     /// Whether the address is cooling off after too many `/token` failures.
     pub fn token_blocked(&self, ip: IpAddr) -> bool {
         self.token_blocked.get(&ip).is_some()

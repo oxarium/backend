@@ -1895,7 +1895,14 @@ async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(S
     };
     let wrong = futures_util::future::join_all((0..5).map(|i| post(format!("wrong guess number {i}"))));
     let right = async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // All five are counted before the sixth comes.
+        for _ in 0..400 {
+            if site.stack.app.state.enduser.limits.guesses_in_flight() == 5 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(site.stack.app.state.enduser.limits.guesses_in_flight(), 5, "{path}: five guesses in flight");
         post(PASSWORD.to_owned()).await
     };
     let (wrong, right) = tokio::join!(wrong, right);

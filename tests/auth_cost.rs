@@ -262,7 +262,14 @@ async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
             })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // All five are counted (and wait for the one hash slot) before the sixth.
+    for _ in 0..400 {
+        if state.enduser.limits.guesses_in_flight() == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.enduser.limits.guesses_in_flight(), 5, "five guesses in flight");
 
     // The right password, sixth: refused at once, without a hash.
     let (status, body) = sign_in(&state, "203.0.113.9:40000", &key, &email, PASSWORD).await;
