@@ -130,6 +130,12 @@ $$;
         auth_only: true,
         sql: crate::enduser::schema::ACCOUNTS_SQL,
     },
+    SystemMigration {
+        name: crate::enduser::schema::ACCOUNT_EVENTS,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::ACCOUNT_EVENTS_SQL,
+    },
     // Ledger and Billing (billing.md): they need the `platform` role and
     // `auth.users`, so they follow the auth migrations and share their gate.
     SystemMigration {
@@ -220,13 +226,14 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 12);
+        assert_eq!(count(DatabaseKind::Workspace, true), 13);
         assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_PROJECTS));
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::LATEST < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::USERS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNTS < crate::billing::schema::LEDGER);
+        assert!(crate::enduser::schema::ACCOUNT_EVENTS < crate::billing::schema::LEDGER);
     }
 
     #[test]

@@ -3313,6 +3313,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::enduser::schema::LATEST,
             oxarium_backend::enduser::schema::USERS,
             oxarium_backend::enduser::schema::ACCOUNTS,
+            oxarium_backend::enduser::schema::ACCOUNT_EVENTS,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
             oxarium_backend::db::migrations::VIEWS_BARRIER,
@@ -3431,6 +3432,8 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         assert_eq!(count_as(&mut admin, &readonly, table).await, None, "no grant to readonly on {table}");
         assert_eq!(count_as(&mut admin, &platform, table).await, Some(1), "{table}");
     }
+    assert_eq!(count_as(&mut admin, &readonly, "auth_private.account_events").await, None);
+    assert_eq!(count_as(&mut admin, &platform, "auth_private.account_events").await, Some(0));
 
     // A project's login reads the accounts of its project only: project A
     // has ana and the holder; project B has bob, who is nowhere in A, and

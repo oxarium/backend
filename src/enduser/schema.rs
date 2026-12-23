@@ -576,6 +576,54 @@ RESET ROLE;
 /// Name of [`ACCOUNTS_SQL`].
 pub const ACCOUNTS: &str = "auth_0005_accounts";
 
+/// What the accounts of phase A record from their first sign-in, and what
+/// cannot be filled in later (only additions):
+///
+/// - `set_by` of an account's own password and of an identity: `user`,
+///   `admin`, `key`, `import`; null for those made before (not known).
+/// - `auth_private.account_events`: what happened to an account (a password
+///   ended by a join, an address confirmed or changed, a way in added or
+///   removed, joined, banned, unbanned), written in the transaction of the
+///   change. No address, no secret, no IP address in it. The newest 100 of
+///   an account stay.
+/// - Two bans: the project's (`consents.banned_until`, `infinity` until
+///   lifted, with `banned_reason`) and the person's (`users.status` with
+///   `users.banned_until`). Both are compared with `now()`; nothing lifts
+///   them in the background.
+pub const ACCOUNT_EVENTS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth_private.project_passwords
+    ADD COLUMN IF NOT EXISTS set_by text CHECK (set_by IN ('user', 'admin', 'key', 'import'));
+ALTER TABLE auth.identities
+    ADD COLUMN IF NOT EXISTS set_by text CHECK (set_by IN ('user', 'admin', 'key', 'import'));
+ALTER TABLE auth.consents
+    ADD COLUMN IF NOT EXISTS banned_reason text CHECK (banned_reason IS NULL OR char_length(banned_reason) <= 500);
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS banned_until timestamptz;
+
+CREATE TABLE IF NOT EXISTS auth_private.account_events (
+    id         uuid PRIMARY KEY,
+    project_id uuid NOT NULL,
+    user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    at         timestamptz NOT NULL DEFAULT now(),
+    kind       text NOT NULL CHECK (kind IN ('password_ended', 'address_confirmed', 'address_changed',
+                   'way_in_added', 'way_in_removed', 'joined', 'banned', 'unbanned')),
+    data       jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(data) = 'object' AND pg_column_size(data) <= 2048)
+);
+CREATE INDEX IF NOT EXISTS account_events_account_idx ON auth_private.account_events (project_id, user_id, at DESC);
+CREATE INDEX IF NOT EXISTS account_events_user_idx ON auth_private.account_events (user_id);
+
+REVOKE ALL ON auth_private.account_events FROM PUBLIC;
+ALTER TABLE auth_private.account_events ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.account_events;
+CREATE POLICY oxarium_system_all ON auth_private.account_events TO oxarium_system USING (true) WITH CHECK (true);
+
+RESET ROLE;
+"#;
+
+/// Name of [`ACCOUNT_EVENTS_SQL`].
+pub const ACCOUNT_EVENTS: &str = "auth_0006_account_events";
+
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).
 ///
