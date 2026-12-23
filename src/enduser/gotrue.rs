@@ -63,6 +63,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/v1/token", post(token_grant))
         .route("/auth/v1/otp", post(otp))
+        .route("/auth/v1/recover", post(recover))
         .route("/auth/v1/signup", post(signup::signup))
         .route("/auth/v1/resend", post(signup::resend))
         .route("/auth/v1/verify", get(link_page).post(verify_otp))
@@ -631,9 +632,44 @@ struct LinkFlow {
     /// The waiting sign-up (`auth_private.challenges`) this mail confirms.
     #[serde(default)]
     s: Option<Uuid>,
+    /// `recovery` for `resetPasswordForEmail`'s mail; none for the others.
+    #[serde(default)]
+    t: Option<String>,
 }
 
 impl LinkFlow {
+    fn recovery(&self) -> bool {
+        self.t.as_deref() == Some("recovery")
+    }
+
+    /// The `type` it is taken with ("`type` picks, the row decides"): a
+    /// sign-up's with `signup` or `email`; a recovery's with `recovery` only;
+    /// `signInWithOtp`'s with `email`, `magiclink` or `signup`.
+    fn takes(&self, kind: &str) -> bool {
+        if self.recovery() {
+            return kind == "recovery";
+        }
+        match self.s {
+            Some(_) => matches!(kind, "signup" | "email"),
+            None => matches!(kind, "email" | "magiclink" | "signup"),
+        }
+    }
+
+    /// What the link's fragment says it was, and the session's `amr`.
+    fn kind(&self) -> &'static str {
+        if self.recovery() {
+            "recovery"
+        } else if self.s.is_some() {
+            "signup"
+        } else {
+            "magiclink"
+        }
+    }
+
+    fn amr(&self) -> &'static str {
+        if self.recovery() { "recovery" } else { "otp" }
+    }
+
     fn encode(&self) -> String {
         format!("{FLOW_PREFIX}{}", serde_json::to_string(self).unwrap_or_default())
     }
@@ -702,6 +738,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             n: b.create_user && signup_open(&ctx, &client),
             p: ctx.preview(),
             s: None,
+            t: None,
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -721,6 +758,62 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
         };
         // The limits count the call, also when no mail may go out, so
         // the second call answers the same for every address.
+        match signin::mail_code(&state, &ctx, &request).await {
+            Ok(store::CodeWritten::Limited) => Err(Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "over_email_send_rate_limit",
+                "Email rate limit exceeded",
+            )),
+            Ok(_) => Ok(json!({})),
+            Err(CodeError::Mail) => Err(Error::unavailable()),
+            Err(CodeError::App(err)) => Err(err.into()),
+        }
+    };
+    reply(result.await)
+}
+
+/// `POST /auth/v1/recover?redirect_to=` (`resetPasswordForEmail`): a
+/// mailed sign-in, taken with `type: recovery` only (auth.md "Recovery").
+/// It is proof: whoever uses it joins as with any mailed code, and for an
+/// address whose sign-up waits it confirms the address and starts none of
+/// the waiting passwords. `{}` for every address; `403 not_in_preview` at a
+/// preview, whatever the address.
+async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
+    let result = async {
+        let client = client(&state, &ctx).await?;
+        if ctx.preview().is_some() {
+            return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
+        }
+        if !methods(&ctx, &client).password {
+            return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
+        }
+        let b: OtpBody = body(&raw_body)?;
+        let email = b.email.as_deref().and_then(web::email).ok_or(Error::validation("Unable to validate email"))?;
+        let q = query(raw.as_deref());
+        let redirect = redirect_of(&ctx, &client, q.get("redirect_to").map(String::as_str))?;
+        let flow = LinkFlow {
+            c: client.id().to_owned(),
+            r: redirect,
+            e: env_of(&ctx).as_str().to_owned(),
+            ch: challenge_of(&b)?,
+            n: false,
+            p: ctx.preview(),
+            s: None,
+            t: Some("recovery".to_owned()),
+        };
+        let request = CodeRequest {
+            code_id: Uuid::now_v7(),
+            email: &email,
+            purpose: Purpose::Reset,
+            flow: &flow.encode(),
+            browser_hash: &token_hash(&new_token()?),
+            // A person with the address, or an account that waits for it
+            // here; nobody else gets a mail (the call is counted all the same).
+            allow_new: account_waits(&state, &ctx, client.row.project_id, &email).await?,
+            lang: ctx.lang(None),
+            app: &client.branding.app_name,
+            link_path: "/auth/v1/verify",
+        };
         match signin::mail_code(&state, &ctx, &request).await {
             Ok(store::CodeWritten::Limited) => Err(Error::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -819,7 +912,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
-        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup")) {
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery")) {
             return Err(Error::validation("Only email codes are supported"));
         }
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::otp_expired())?;
@@ -832,16 +925,14 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
         let flow =
             LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
-        // "`type` picks, the row decides": a sign-up's code with `signup`
-        // or `email`, a sign-in's with `email`, `magiclink` or `signup`.
-        if flow.s.is_some() && b.kind.as_deref() == Some("magiclink") {
+        if !flow.takes(b.kind.as_deref().unwrap_or("")) {
             return Err(Error::otp_expired());
         }
         if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
         let user = verified_user(&mut conn, &ctx, &live, &flow, client.row.project_id).await?;
-        let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
+        let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -918,13 +1009,13 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         let user = verified_user(&mut conn, &ctx, &live, &flow, client.row.project_id).await?;
         let location = match &flow.ch {
             Some(challenge) => {
-                let code = open(&ctx, &mut conn, &client, &user, "otp", flow.env(), &flow.r, challenge).await?;
+                let code = open(&ctx, &mut conn, &client, &user, flow.amr(), flow.env(), &flow.r, challenge).await?;
                 web::redirect_with(&flow.r, &[("code", &code)])
             }
             None => {
-                let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
+                let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
                 let session = signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await?;
-                implicit_location(&flow.r, &session)
+                implicit_location(&flow.r, &session, flow.kind())
             }
         };
         location.ok_or(Error::otp_expired())
@@ -956,7 +1047,7 @@ fn same_origin(ctx: &Ctx) -> bool {
 }
 
 /// `redirect_to#access_token=…` as GoTrue's implicit links answer.
-fn implicit_location(redirect: &str, session: &Value) -> Option<String> {
+fn implicit_location(redirect: &str, session: &Value, kind: &str) -> Option<String> {
     let mut url = url::Url::parse(redirect).ok()?;
     let text = |name: &str| match &session[name] {
         Value::String(s) => s.clone(),
@@ -968,7 +1059,7 @@ fn implicit_location(redirect: &str, session: &Value) -> Option<String> {
         .append_pair("expires_in", &text("expires_in"))
         .append_pair("refresh_token", &text("refresh_token"))
         .append_pair("token_type", "bearer")
-        .append_pair("type", "magiclink")
+        .append_pair("type", kind)
         .finish();
     url.set_fragment(Some(&fragment));
     Some(url.into())
@@ -1082,6 +1173,7 @@ mod tests {
             n: true,
             p: Some(Uuid::now_v7()),
             s: None,
+            t: None,
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));
@@ -1111,7 +1203,8 @@ mod tests {
     fn implicit_links_put_the_tokens_in_the_fragment() {
         let session = json!({ "access_token": "a.b.c", "expires_at": 1700000600, "expires_in": 600,
                               "refresh_token": "r-1", "token_type": "bearer" });
-        let location = implicit_location("https://app.example.test/auth/callback?x=1", &session).expect("url");
+        let location =
+            implicit_location("https://app.example.test/auth/callback?x=1", &session, "magiclink").expect("url");
         let url = url::Url::parse(&location).expect("parses");
         assert_eq!(url.query(), Some("x=1"));
         let fragment: HashMap<String, String> =

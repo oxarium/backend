@@ -1330,3 +1330,49 @@ async fn a_pkce_sign_up_link_exchanged_by_its_browser_joins() {
     assert_eq!(site.password_at_a(INSIDE, PASSWORD).await.status, StatusCode::OK, "its password works");
     site.stack.teardown().await;
 }
+
+/// auth.md "Recovery": `resetPasswordForEmail` mails a sign-in taken with `type: recovery` only; it is proof, so for an
+/// address whose sign-up waits it confirms the address and starts none of the waiting passwords. Nothing for an unknown
+/// address, `403 not_in_preview` at a preview.
+#[tokio::test]
+async fn recovery_is_a_mailed_sign_in_of_its_own_type() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let recover = |email: &str| json!({ "email": email });
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(recover(EMAIL))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let (code, _) = site.mail(EMAIL);
+    for kind in ["email", "magiclink", "signup"] {
+        let verify = json!({ "email": EMAIL, "token": code, "type": kind });
+        let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+        assert_eq!(r.body["code"], "otp_expired", "{kind}: {}", r.text);
+    }
+    let verify = json!({ "email": EMAIL, "token": code, "type": "recovery" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(recover("nobody@example.test"))).await;
+    assert_eq!(r.body, json!({}), "{}", r.text);
+    let live = "SELECT count(*) FROM auth_private.codes WHERE email = 'nobody@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(live).await, 0);
+    let r = site.call(&host, Method::POST, "/preview/pr-7/auth/v1/recover", &key, Some(recover(EMAIL))).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::FORBIDDEN, json!("not_in_preview")), "{}", r.text);
+
+    // A sign-up waits: recovery confirms the address and ends the waiting password.
+    const WAITS: &str = "waits@example.test";
+    assert_eq!(site.signup(WAITS, PASSWORD).await.status, StatusCode::OK);
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(recover(WAITS))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(WAITS);
+    let verify = json!({ "email": WAITS, "token": code, "type": "recovery" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.password_at_a(WAITS, PASSWORD).await;
+    assert_eq!(r.body["code"], "invalid_credentials", "no waiting password started: {}", r.text);
+    let person = format!("SELECT count(*) FROM auth.users WHERE email = '{WAITS}' AND email_verified");
+    assert_eq!(site.stack.scalar(&person).await, 1, "the address is proven: a person");
+    site.stack.teardown().await;
+}
