@@ -396,7 +396,8 @@ mod tests {
     #[test]
     fn a_custom_record_is_checked_field_by_field() {
         assert_eq!(custom().record().map(|r| r.trust), Ok(EmailTrust::Verified));
-        let cases: [(fn(&mut Custom), &str); 9] = [
+        type Case = (fn(&mut Custom), &'static str);
+        let cases: [Case; 9] = [
             (|c| c.key = "google".into(), "key"),
             (|c| c.key = "custom-Acme".into(), "key"),
             (|c| c.issuer = Some("http://id.acme.example".into()), "issuer"),

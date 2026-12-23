@@ -124,7 +124,7 @@ pub fn plan(
     let mut seen = HashSet::new();
     for (i, entry) in list.iter().enumerate() {
         let mut err =
-            |field: &str, code: &'static str| errors.push(FieldError::new(&format!("providers[{i}].{field}"), code));
+            |field: &str, code: &'static str| errors.push(FieldError::new(format!("providers[{i}].{field}"), code));
         let key = entry.key.trim();
         if !seen.insert(key.to_owned()) {
             err("key", "duplicate");
@@ -278,7 +278,9 @@ pub fn views(issuer: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRo
         "key": "google", "enabled": google.method_google, "client_id": google.google_client_id,
         "has_client_secret": google.google_secret_sealed.is_some(), "redirect_uri": callback("google"),
     })];
-    for row in rows {
+    let mut sorted: Vec<&ProviderRow> = rows.iter().collect();
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    for row in sorted {
         let mut view = json!({
             "key": row.key, "enabled": row.enabled, "client_id": row.client_id,
             "has_client_secret": row.secret_sealed.is_some(), "redirect_uri": callback(&row.key),
