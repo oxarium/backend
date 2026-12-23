@@ -3316,8 +3316,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
             oxarium_backend::db::migrations::VIEWS_BARRIER,
-            oxarium_backend::db::migrations::VIEWS_PROJECTS,
-            oxarium_backend::db::migrations::VIEWS_PREVIEW
+            oxarium_backend::db::migrations::VIEWS_PROJECTS
         ]
     );
     assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");

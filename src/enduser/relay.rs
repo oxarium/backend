@@ -103,7 +103,7 @@ async fn sweep(
                     let n = relay_workspace(state, ws).await?;
                     if purge {
                         let roles = crate::repo::enduser::project_roles(&state.db, ws).await?;
-                        let previews = crate::db::migrations::VIEWS_PREVIEW;
+                        let previews = crate::db::migrations::VIEWS_PROJECTS;
                         let previews = matches!(
                             crate::repo::enduser::workspace_database(&state.db, ws, previews).await?,
                             Some((_, _, true))
