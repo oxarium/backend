@@ -42,6 +42,9 @@ pub const PREVIEW_VERIFIER_SINCE: (u64, u64, u64) = (0, 3, 0);
 /// The first agent version that knows `data_api` and `roles[].bypass_rls` in a project database's
 /// spec (fleet-protocol.md "Data API in a project's database").
 pub const DATA_API_SINCE: (u64, u64, u64) = (0, 4, 0);
+/// The first agent version that knows `resources.cpu_max_millis` (fleet-protocol.md "CPU is a
+/// share"): the same release as the data API.
+pub const CPU_SHARE_SINCE: (u64, u64, u64) = DATA_API_SINCE;
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.

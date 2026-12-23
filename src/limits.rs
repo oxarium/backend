@@ -85,6 +85,11 @@ pub(crate) fn database_of(edition: Edition, tier: DatabaseTier, default_quota: i
     }
 }
 
+/// Whether `cpu_millis` is also a cap: in the cloud, where it is a size that was sold.
+pub fn cpu_capped(config: &Config) -> bool {
+    config.console.edition == Edition::Cloud
+}
+
 /// `resources.cpu_max_millis` of a spec: `Some(0)` (no cap) where nothing was sold, absent
 /// (the cap is `cpu_millis`) where a size was. Only agents that know the field get it.
 pub fn cpu_max_millis(cpu_cap: bool, agent_knows_it: bool) -> Option<i64> {

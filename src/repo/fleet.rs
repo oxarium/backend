@@ -641,12 +641,13 @@ pub struct SnapshotNode {
     pub instance_subnet: String,
     pub wg_listen_port: i32,
     pub peers_version: i64,
+    pub agent_version: Option<String>,
 }
 
 pub async fn snapshot_node(conn: &mut PgConnection, id: Uuid) -> Result<Option<SnapshotNode>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.generation, n.pool, n.status, n.labels, n.overlay_address, n.instance_subnet, n.wg_listen_port, \
-                s.peers_version \
+                s.peers_version, n.agent_version \
          FROM nodes n CROSS JOIN fleet_state s WHERE n.id = $1",
     )
     .bind(id)

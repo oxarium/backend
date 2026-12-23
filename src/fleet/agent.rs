@@ -514,6 +514,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         // Back before the injections below, which take connections of their own.
         conn.done();
         inject_backup_secrets(state, &mut instances, &keys)?;
+        inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
             .iter_mut()
@@ -544,6 +545,28 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
     }
     // Serialized after the connection went back to the pool.
     serialize_desired(&desired, &peer_set, node_id).map(Some)
+}
+
+/// `resources.cpu_max_millis` (fleet-protocol.md "CPU is a share"): `0`, no cap, for the two
+/// built-in routers, and on a self-hosted server for every app, job and database; builds keep
+/// their cap, and a size sold in the cloud stays one. Added when the node's desired state is
+/// sent, from the agent's version: an older agent refuses the field, and one that updates gets
+/// it with its next snapshot.
+fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_version: Option<&str>) {
+    let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
+    let capped = crate::limits::cpu_capped(&state.config);
+    for inst in instances.iter_mut().filter(|i| i.kind != "build") {
+        let router = inst.kind == "container"
+            && matches!(
+                inst.spec.get("identity").and_then(Value::as_str),
+                Some(crate::compute::ROUTER_WORKLOAD | crate::db::ROUTER_WORKLOAD)
+            );
+        if let Some(max) = crate::limits::cpu_max_millis(capped && !router, knows)
+            && let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut)
+        {
+            resources.insert("cpu_max_millis".to_owned(), json!(max));
+        }
+    }
 }
 
 /// Postgres specs are stored without the backup secrets: the storage
