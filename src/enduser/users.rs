@@ -31,15 +31,27 @@ pub fn attributes_sql(user: &str, project: &str) -> String {
     )
 }
 
-/// The user object of `u` (an `auth.users` row) for `project`.
+/// The user object of `u` (an `auth.users` row) for `project`: the
+/// account's id, address, confirmation, status and the time it came to
+/// the project, never the person's (docs/auth-parity.md rule 6); the
+/// person's only where the project has no account of them.
 pub fn user_object(project: &str) -> String {
     format!(
-        "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
-                            'picture', u.picture_url, 'status', {PERSON_STATUS}, 'attributes', {attrs}, \
-                            'created_at', u.created_at)",
+        "jsonb_build_object('name', u.name, 'picture', u.picture_url, 'attributes', {attrs}) \
+         || (SELECT jsonb_build_object('id', coalesce(a.subject, u.id), 'email', coalesce(a.email, u.email), \
+                      'email_verified', CASE WHEN a.user_id IS NULL THEN u.email_verified \
+                                             ELSE a.email_confirmed_at IS NOT NULL END, \
+                      'status', CASE WHEN {PERSON_STATUS} = 'active' AND a.banned_until > now() THEN 'banned' \
+                                     ELSE {PERSON_STATUS} END, \
+                      'created_at', coalesce(a.granted_at, u.created_at)) \
+               FROM (SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project})",
         attrs = attributes_sql("u.id", project)
     )
 }
+
+/// The id (`sub`) of the account `c`: its subject, or the person's id
+/// where it has none. Every id a project sees or sends is this one.
+pub const ACCOUNT_ID: &str = "coalesce(c.subject, c.user_id)";
 
 /// Escapes `%`, `_` and `\` for a `LIKE` prefix.
 pub fn like_prefix(prefix: &str) -> String {
@@ -54,25 +66,28 @@ pub fn like_prefix(prefix: &str) -> String {
     out
 }
 
-/// The user of an access token for `GET /v1/me`: while the token's session
-/// lasts, the user may sign in and still consents to the token's project.
-pub async fn me(conn: &mut Conn, user_id: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
+/// The user of an access token (`sub`, session) for `GET /v1/me`: while
+/// the token's session lasts, the person may sign in, and the account is
+/// still in the token's project and not banned there.
+pub async fn me(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
     let sql = format!(
-        "SELECT {} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-          WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-            AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3)",
+        "SELECT {} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+            AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 \
+                           AND {ACCOUNT_ID} = $1 AND (c.banned_until IS NULL OR c.banned_until <= now()))",
         user_object("$3::uuid")
     );
-    conn.query_opt(&sql, params![user_id, session_id, project_id]).await
+    conn.query_opt(&sql, params![sub, session_id, project_id]).await
 }
 
-/// A user of the project (one who consented to it), else `None`.
-pub async fn of_project(conn: &mut Conn, user_id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
+/// The account `id` of the project, else `None`.
+pub async fn of_project(conn: &mut Conn, id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
     let sql = format!(
-        "SELECT {} FROM auth.users u JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $2 WHERE u.id = $1",
+        "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $2 AND {ACCOUNT_ID} = $1",
         user_object("$2::uuid")
     );
-    conn.query_opt(&sql, params![user_id, project_id]).await
+    conn.query_opt(&sql, params![id, project_id]).await
 }
 
 /// Filters of a user list (AT-05: one attribute, exact value).
@@ -94,8 +109,9 @@ pub struct Filter {
 }
 
 /// The `WHERE` and parameters a [`Filter`] adds after `$1` = project (or
-/// `NULL`), with `u` the user and `id` the column the list is ordered by.
-fn filter_sql(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> String {
+/// `NULL`), with `u` the user, `id` the column the list is ordered by,
+/// `person` the person's id and `email_column` the address compared.
+fn filter_sql(f: &Filter, id: &str, person: &str, email_column: &str, params: &mut Vec<Option<String>>) -> String {
     let mut sql = String::new();
     let mut add = |value: Option<String>| {
         params.push(value);
@@ -105,7 +121,7 @@ fn filter_sql(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> String 
         sql.push_str(&format!(" AND {id} < {}::uuid", add(Some(before.to_string()))));
     }
     if let Some(email) = &f.email {
-        sql.push_str(&format!(" AND u.email = {}", add(Some(email.clone()))));
+        sql.push_str(&format!(" AND {address} = {}", add(Some(email.clone())), address = email_column));
     }
     if let Some(search) = &f.search {
         let p = add(Some(like_prefix(&search.to_lowercase())));
@@ -118,7 +134,7 @@ fn filter_sql(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> String 
         let (n, v) = (add(Some(name.clone())), add(Some(value.clone())));
         // The project's own attribute shadows a workspace one of that name.
         sql.push_str(&format!(
-            " AND EXISTS (SELECT 1 FROM auth.user_attributes ua WHERE ua.user_id = {id} \
+            " AND EXISTS (SELECT 1 FROM auth.user_attributes ua WHERE ua.user_id = {person} \
                  AND ua.attribute_id = (SELECT a.id FROM auth.attributes a WHERE a.name = {n} \
                                           AND (a.scope = 'workspace' OR a.project_id = $1::uuid) \
                                         ORDER BY a.scope = 'project' DESC LIMIT 1) \
@@ -131,11 +147,11 @@ fn filter_sql(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> String 
 /// Users of a project, newest first: those who consented to it.
 pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<Vec<Value>> {
     let mut params = params![project_id];
-    let filters = filter_sql(f, "c.user_id", &mut params);
+    let filters = filter_sql(f, ACCOUNT_ID, "c.user_id", "c.email", &mut params);
     params.push(Some(f.limit.to_string()));
     let sql = format!(
         "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-          WHERE c.project_id = $1::uuid{filters} ORDER BY c.user_id DESC LIMIT ${}::bigint",
+          WHERE c.project_id = $1::uuid{filters} ORDER BY {ACCOUNT_ID} DESC LIMIT ${}::bigint",
         user_object("$1::uuid"),
         params.len()
     );
@@ -152,10 +168,11 @@ pub async fn session_user(conn: &mut Conn, session_id: Uuid, project_id: Uuid) -
     let row: Option<Row> = conn
         .query_opt(
             &format!(
-                "SELECT jsonb_build_object('user_id', u.id) \
+                "SELECT jsonb_build_object('user_id', {ACCOUNT_ID}) \
                    FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+                   JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $2 \
                   WHERE s.id = $1 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                    AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2)"
+                    AND (c.banned_until IS NULL OR c.banned_until <= now())"
             ),
             params![session_id, project_id],
         )
@@ -168,6 +185,10 @@ pub async fn session_user(conn: &mut Conn, session_id: Uuid, project_id: Uuid) -
 pub struct Writable {
     /// The user exists (and, when asked, consented to the project).
     pub visible: bool,
+    /// The person: `user_id` itself, or with the project's consent asked
+    /// for, the person of the account whose id is `user_id`.
+    #[serde(default)]
+    pub person: Option<Uuid>,
     /// The definitions the request names, as the project (or, without one,
     /// the workspace) sees them.
     pub definitions: Vec<Definition>,
@@ -184,8 +205,13 @@ pub async fn writable(
     require_consent: bool,
 ) -> DbResult<Writable> {
     let sql = "SELECT jsonb_build_object( \
+           'person', CASE WHEN $4::boolean \
+                          THEN (SELECT c.user_id FROM auth.consents c \
+                                 WHERE coalesce(c.subject, c.user_id) = $1 AND c.project_id = $3::uuid) \
+                          ELSE (SELECT u.id FROM auth.users u WHERE u.id = $1) END, \
            'visible', CASE WHEN $4::boolean \
-                           THEN EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1 AND c.project_id = $3::uuid) \
+                           THEN EXISTS (SELECT 1 FROM auth.consents c \
+                                         WHERE coalesce(c.subject, c.user_id) = $1 AND c.project_id = $3::uuid) \
                            ELSE EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $1) END, \
            'definitions', COALESCE((SELECT jsonb_agg(d.def) FROM ( \
                SELECT DISTINCT ON (a.name) jsonb_build_object('id', a.id, 'name', a.name, 'type', a.type, \
@@ -261,9 +287,9 @@ pub fn updated_events(condition: &str) -> String {
 /// (`user.deleted`), else the user object as that project sees it.
 pub fn events_sql(event: &str, condition: &str, id_only: bool) -> String {
     let (subject, user) = if id_only {
-        ("u.id::text".to_owned(), "jsonb_build_object('id', u.id)".to_owned())
+        (format!("({ACCOUNT_ID})::text"), format!("jsonb_build_object('id', {ACCOUNT_ID})"))
     } else {
-        ("u.email".to_owned(), user_object("c.project_id"))
+        ("coalesce(c.email, u.email)".to_owned(), user_object("c.project_id"))
     };
     format!(
         "INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
@@ -296,7 +322,7 @@ pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> D
     let mut params = params![project];
     let sql = match project {
         Some(_) => {
-            let filters = filter_sql(f, "c.user_id", &mut params);
+            let filters = filter_sql(f, "c.user_id", "c.user_id", "u.email", &mut params);
             params.push(Some(f.limit.to_string()));
             format!(
                 "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -306,7 +332,7 @@ pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> D
             )
         }
         None => {
-            let filters = filter_sql(f, "u.id", &mut params);
+            let filters = filter_sql(f, "u.id", "u.id", "u.email", &mut params);
             params.push(Some(f.limit.to_string()));
             format!(
                 "SELECT {} FROM auth.users u WHERE $1::uuid IS NULL{filters} ORDER BY u.id DESC LIMIT ${}::bigint",
@@ -463,7 +489,7 @@ mod tests {
             before: Some(Uuid::nil()),
             ..Filter::default()
         };
-        let sql = filter_sql(&f, "u.id", &mut params);
+        let sql = filter_sql(&f, "u.id", "u.id", "u.email", &mut params);
         assert!(!sql.contains("pro'") && !sql.contains("x@y"), "{sql}");
         assert_eq!(params.len(), 6);
         assert_eq!(params[2].as_deref(), Some("x@y.test"));

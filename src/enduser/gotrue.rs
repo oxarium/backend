@@ -774,17 +774,27 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         let scope = query(raw.as_deref()).remove("scope").unwrap_or_else(|| "global".to_owned());
         let (user, project, sid) = (token.user_id, client.row.project_id, token.session_id);
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let wide = "WITH mine AS (DELETE FROM auth_private.refresh_tokens \
-                                   WHERE user_id = $1::uuid AND project_id = $2::uuid AND ($4::boolean OR session_id <> $3::uuid) \
+        // `$1` is the token's `sub`, the account's id; the rows hold the person's.
+        let wide = "WITH who AS (SELECT c.user_id FROM auth.consents c \
+                                  WHERE c.project_id = $2::uuid AND coalesce(c.subject, c.user_id) = $1::uuid), \
+                         mine AS (DELETE FROM auth_private.refresh_tokens \
+                                   WHERE user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
+                                     AND ($4::boolean OR session_id <> $3::uuid) \
                                    RETURNING session_id) \
                     DELETE FROM auth_private.sessions s \
-                     WHERE s.user_id = $1 AND (s.id IN (SELECT session_id FROM mine) OR ($4::boolean AND s.id = $3::uuid)) \
+                     WHERE s.user_id = (SELECT user_id FROM who) \
+                       AND (s.id IN (SELECT session_id FROM mine) OR ($4::boolean AND s.id = $3::uuid)) \
                        AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
                                         WHERE t.session_id = s.id AND t.project_id <> $2)";
         match scope.as_str() {
             "local" => {
-                conn.execute("DELETE FROM auth_private.sessions WHERE id = $1 AND user_id = $2", params![sid, user])
-                    .await?;
+                conn.execute(
+                    "DELETE FROM auth_private.sessions WHERE id = $1 AND user_id = \
+                       (SELECT c.user_id FROM auth.consents c \
+                         WHERE c.project_id = $3::uuid AND coalesce(c.subject, c.user_id) = $2::uuid)",
+                    params![sid, user, project],
+                )
+                .await?;
             }
             "global" | "others" => {
                 let everywhere = scope == "global";

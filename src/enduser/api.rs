@@ -128,8 +128,9 @@ async fn patch_me(State(state): State<AppState>, ctx: Ctx, ApiJson(body): ApiJso
         return Err(AppError::unauthenticated());
     }
     let writable = users::writable(&mut conn, token.user_id, requested, Some(project_id), true).await?;
+    let person = writable.person.ok_or_else(AppError::unauthenticated)?;
     let writes = attributes::check_all(requested, &writable.definitions, Writer::User)?;
-    let user = users::write_attributes(&mut conn, token.user_id, &writes, Some(project_id))
+    let user = users::write_attributes(&mut conn, person, &writes, Some(project_id))
         .await?
         .ok_or_else(AppError::unauthenticated)?;
     relay::relay_soon(&state, ctx.tenant.workspace_id);
@@ -230,12 +231,14 @@ async fn patch_user(
     let requested = attributes::requested(&body, true)?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     let writable = users::writable(&mut conn, id, requested, Some(key.project_id), true).await?;
-    if !writable.visible {
+    // `id` is the account's; what is written is the person's.
+    let Some(person) = writable.person.filter(|_| writable.visible) else {
         return Err(AppError::not_found());
-    }
+    };
     let writes = attributes::check_all(requested, &writable.definitions, Writer::Backend)?;
-    let user =
-        users::write_attributes(&mut conn, id, &writes, Some(key.project_id)).await?.ok_or_else(AppError::not_found)?;
+    let user = users::write_attributes(&mut conn, person, &writes, Some(key.project_id))
+        .await?
+        .ok_or_else(AppError::not_found)?;
     relay::relay_soon(&state, ctx.tenant.workspace_id);
     Ok(Json(user))
 }

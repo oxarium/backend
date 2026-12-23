@@ -181,8 +181,10 @@ pub(crate) fn mint(
 ) -> Result<Value, AppError> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let has = |scope: &str| g.scope.split(' ').any(|s| s == scope);
+    // The account's id: one person has a different one in each project.
+    let sub = g.account.as_ref().and_then(|a| a.id).unwrap_or(g.user.id);
     let mut access = json!({
-        "iss": tenant.issuer, "sub": g.user.id, "aud": g.client_id, "client_id": g.client_id,
+        "iss": tenant.issuer, "sub": sub, "aud": g.client_id, "client_id": g.client_id,
         "sid": g.session_id, "scope": g.scope, "env": g.env,
         "iat": now, "exp": now + TOKEN_TTL_S, "jti": Uuid::now_v7(),
     });
@@ -199,13 +201,22 @@ pub(crate) fn mint(
         access_token = keys.signer.sign(&access)?;
     }
     let mut id = json!({
-        "iss": tenant.issuer, "sub": g.user.id, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
+        "iss": tenant.issuer, "sub": sub, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
         "auth_time": g.auth_time.unix_timestamp(), "amr": g.amr, "sid": g.session_id,
     });
     if let Some(nonce) = nonce {
         id["nonce"] = json!(nonce);
     }
     claims(&mut id, &g.user, &g.scope);
+    if has("email") {
+        // The account's address and its confirmation, as in the access token.
+        if let Some(account) = &g.account {
+            if let Some(email) = &account.email {
+                id["email"] = json!(email);
+            }
+            id["email_verified"] = json!(account.email_confirmed_at.is_some());
+        }
+    }
     let mut answer = json!({
         "access_token": access_token,
         "token_type": "Bearer",
@@ -239,7 +250,8 @@ fn account_claims(into: &mut Value, g: &Granted) {
     // The address and number only with the `email` scope (an OIDC client may
     // not have asked for it; a GoTrue client always has it).
     let email_scope = g.scope.split(' ').any(|s| s == "email");
-    into["email"] = json!(if email_scope { g.user.email.as_str() } else { "" });
+    let email = account.and_then(|a| a.email.as_deref()).unwrap_or(g.user.email.as_str());
+    into["email"] = json!(if email_scope { email } else { "" });
     into["phone"] = json!(account.and_then(|a| a.phone.as_deref()).filter(|_| email_scope).unwrap_or(""));
     into["is_anonymous"] = json!(account.is_some_and(|a| a.is_anonymous));
     into["app_metadata"] = object(account.map(|a| &a.app_metadata));

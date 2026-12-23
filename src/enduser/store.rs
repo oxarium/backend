@@ -69,12 +69,18 @@ fn token_account(project: &str) -> String {
 }
 
 /// What the account `u` of project `project` (SQL of a uuid) shows to its
-/// app, the same in a token and in GoTrue's user object: `phone` (`""`
-/// when none), `is_anonymous`, `user_metadata` and `app_metadata`. With a
+/// app, the same in a token and in GoTrue's user object: its id (`sub`),
+/// address, `phone` (`""` when none), `is_anonymous`, `user_metadata`,
+/// `app_metadata`, and its own times: when it came to this project and
+/// last signed in here, never the person's, which would tell one project
+/// about another (docs/auth-parity.md rule 6). With a
 /// session `s` (null where there is none) it is that session's view.
 fn account_fields(project: &str) -> String {
     format!(
-        "(SELECT jsonb_build_object('phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
+        "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), 'email', coalesce(c.email, u.email), \
+                   'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
+                   'created_at', c.granted_at, 'last_sign_in_at', c.last_seen_at, 'updated_at', c.updated_at, \
+                   'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
                    'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)) \
                                     || coalesce(c.user_metadata, '{{}}'::jsonb), \
                    'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
@@ -658,6 +664,14 @@ pub struct Granted {
 /// What a token says about the account (docs/auth-parity.md section 6).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Account {
+    /// Its `sub`: the account's subject, the person's id when it has none.
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    #[serde(default)]
+    pub email: Option<String>,
+    /// When the account's address was confirmed (as the database writes it).
+    #[serde(default)]
+    pub email_confirmed_at: Option<String>,
     #[serde(default)]
     pub phone: Option<String>,
     #[serde(default)]
@@ -850,29 +864,34 @@ pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str) -> DbRes
     .await
 }
 
-/// The user of an access token, while its session lasts and the user may
-/// sign in, to `project` too.
-pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid, project: Uuid) -> DbResult<Option<User>> {
+/// The account of an access token (`sub`, session) as `userinfo` shows it,
+/// while the session lasts, the person may sign in and `project` keeps the
+/// account and does not ban it. The person is the session's; the token's
+/// `sub` must be the account's id.
+pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uuid) -> DbResult<Option<User>> {
     conn.query_opt(
         &format!(
-            "SELECT {USER_JSON} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-              WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                AND NOT {banned}",
-            banned = project_banned("$3::uuid"),
+            "SELECT {USER_JSON} || jsonb_build_object('id', {TOKEN_ACCOUNT_ID}, 'email', coalesce(c.email, u.email), \
+                                                      'email_verified', c.email_confirmed_at IS NOT NULL) \
+               FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {TOKEN_ACCOUNT_ID} = $1 \
+              WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+                AND (c.banned_until IS NULL OR c.banned_until <= now())"
         ),
-        params![user_id, session_id, project],
+        params![sub, session_id, project],
     )
     .await
 }
 
+/// The account id (`sub`) of the consent `c`: its subject, or the person's
+/// id where it has none.
+const TOKEN_ACCOUNT_ID: &str = "coalesce(c.subject, c.user_id)";
+
 /// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
 pub fn gotrue_user_json(project: &str) -> String {
     format!(
-        "jsonb_build_object('id', u.id, 'aud', 'authenticated', 'role', 'authenticated', 'email', u.email, \
-                            'email_confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
-                            'confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
-                            'last_sign_in_at', u.last_seen_at, 'identities', '[]'::jsonb, \
-                            'created_at', u.created_at, 'updated_at', u.updated_at) || {account}",
+        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', '[]'::jsonb) \
+         || {account}",
         account = account_fields(project),
     )
 }
@@ -885,23 +904,24 @@ pub struct BearerUser {
     pub banned: bool,
 }
 
-/// GoTrue's user object of the user in project `project_id`, while session
-/// `session_id` lasts, and whether a ban keeps them out; one query. A
-/// deleted user has none.
+/// GoTrue's user object of the account `sub` in project `project_id`,
+/// while session `session_id` lasts, and whether a ban keeps them out; one
+/// query. The person is the session's. A deleted person has none.
 pub async fn gotrue_user(
     conn: &mut Conn,
-    user_id: Uuid,
+    sub: Uuid,
     session_id: Uuid,
     project_id: Uuid,
 ) -> DbResult<Option<BearerUser>> {
     let sql = format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR {banned}) \
-           FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-          WHERE u.id = $1 AND {PERSON_STATUS} <> 'deleted' AND s.id = $2 AND s.expires_at > now()",
+           FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+           JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {TOKEN_ACCOUNT_ID} = $1 \
+          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted'",
         user = gotrue_user_json("$3::uuid"),
         banned = project_banned("$3::uuid"),
     );
-    conn.query_opt(&sql, params![user_id, session_id, project_id]).await
+    conn.query_opt(&sql, params![sub, session_id, project_id]).await
 }
 
 /// Makes `auth.project_roles` the control plane's list of the projects'
