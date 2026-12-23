@@ -5,16 +5,21 @@ use axum::extract::State;
 use axum::response::Response;
 use http::StatusCode;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use super::signup::{Refused, refused_answer};
 use super::{Error, answer, bearer, body, sign_out_sql};
+use crate::crypto::random_array;
 use crate::enduser::clients::Client;
-use crate::enduser::connect;
+use crate::enduser::pages::Lang;
 use crate::enduser::signin::{self, PasswordOutcome, Recheck};
 use crate::enduser::store;
 use crate::enduser::web::Ctx;
+use crate::enduser::{connect, mail};
+use crate::error::AppError;
+use crate::mailer::Priority;
 use crate::state::AppState;
 use crate::wsdb::statement;
 
@@ -168,8 +173,15 @@ async fn change_password(
             }
         }
     }
-    // The nonce of `reauthenticate` is not served yet: it proves nothing.
-    let _ = wanted.nonce;
+    // The nonce of `reauthenticate`: only when it is needed, so a nonce is
+    // not used up by a call that did not need it.
+    if client.row.secure_password_change
+        && !proven
+        && let Some(nonce) = wanted.nonce.filter(|n| !n.is_empty())
+    {
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        proven = nonce_valid(&mut conn, ctx, &email, session, &nonce).await?;
+    }
     if client.row.secure_password_change && !proven {
         let msg = "Password update requires reauthentication";
         return Err(Error::new(StatusCode::BAD_REQUEST, "reauthentication_needed", msg).into());
@@ -184,6 +196,123 @@ async fn change_password(
     let others = statement(&sign_out, crate::params![sub, project, session, "others", None::<String>]);
     store::set_account_password(&mut conn, project, look.holder, &email, &hash, others).await?;
     crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), &email);
+    Ok(())
+}
+
+/// The flow of a `reauthenticate` nonce: bound to the session that asked
+/// for it. Not `gotrue|…`, so `verify` never takes it, and no page holds
+/// its browser hash.
+fn nonce_flow(session: Uuid) -> String {
+    format!("gotrue-nonce|{session}")
+}
+
+/// Whether `nonce` is the live nonce of `session` for `email`: ten
+/// minutes, five attempts, once.
+async fn nonce_valid(
+    conn: &mut crate::wsdb::Conn,
+    ctx: &Ctx,
+    email: &str,
+    session: Uuid,
+    nonce: &str,
+) -> Result<bool, Refused> {
+    let nonce = nonce.trim();
+    if nonce.len() != 6 || !nonce.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(false);
+    }
+    let Some((id, stored)) = store::nonce_attempt(conn, email, &nonce_flow(session)).await? else { return Ok(false) };
+    let expected = data_encoding::HEXLOWER.encode(&ctx.macs.code_hash(id, nonce));
+    if !bool::from(expected.as_bytes().ct_eq(stored.as_bytes())) {
+        return Ok(false);
+    }
+    Ok(store::consume_code(conn, id).await?)
+}
+
+/// `GET /auth/v1/reauthenticate` (auth.md "`updateUser`"): a six-digit
+/// nonce to the account's address, for `updateUser({ password, nonce })`.
+/// The mail limits count it as a sign-in mail.
+pub(super) async fn reauthenticate(State(state): State<AppState>, ctx: Ctx) -> Response {
+    match send_nonce(&state, &ctx).await {
+        Ok(()) => answer(StatusCode::OK, &json!({})),
+        Err(refused) => refused_answer(refused),
+    }
+}
+
+async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
+    let (client, token) = bearer(state, ctx).await?;
+    if ctx.preview().is_some() {
+        return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
+    }
+    let project = client.row.project_id;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    match store::gotrue_user(&mut conn, token.user_id, token.session_id, project).await? {
+        Some(found) if found.banned => return Err(Error::banned_bearer().into()),
+        Some(_) => {}
+        None => return Err(Error::session_not_found().into()),
+    }
+    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id)
+        .await?
+        .ok_or(Error::session_not_found())?;
+    let Some(email) = look.email else {
+        let msg = "Reauthentication requires the user to have an email or a phone number";
+        return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
+    };
+    let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(Error::unavailable().into()) };
+    let ws = ctx.tenant.workspace_id;
+    if sender.instance
+        && (state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err())
+    {
+        crate::enduser::limit_tripped(state, ws, "mail");
+        return Ok(());
+    }
+    // The plan's hourly quota of the instance's sender (platform::mail_quota).
+    if sender.instance {
+        crate::platform::mail_quota::take(state, ws).await?;
+    }
+    let code_id = Uuid::now_v7();
+    let code = signin::six_digits()?;
+    let hex = data_encoding::HEXLOWER;
+    let flow = nonce_flow(token.session_id);
+    let created = store::create_code(
+        &mut conn,
+        &store::NewCode {
+            id: code_id,
+            email: &email,
+            purpose: "signin",
+            code_hash: &hex.encode(&ctx.macs.code_hash(code_id, &code)),
+            // No link and no browser: random hashes nobody holds.
+            link_hash: &hex.encode(&random_array::<32>()?),
+            browser_hash: &hex.encode(&random_array::<32>()?),
+            flow: &flow,
+            allow_new: true,
+            link_minutes: store::CODE_MINUTES,
+        },
+    )
+    .await?;
+    match created {
+        store::CodeWritten::Live => {}
+        store::CodeWritten::Used => return Ok(()),
+        store::CodeWritten::Limited => {
+            let msg = "Email rate limit exceeded";
+            return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "over_email_send_rate_limit", msg).into());
+        }
+    }
+    let app = &client.branding.app_name;
+    let (subject, intro, valid) = match ctx.lang(None) {
+        Lang::En => (
+            format!("Your confirmation code for {app}"),
+            "Use this code to confirm it is you before your password changes:",
+            "The code is valid for 10 minutes. If you did not ask for it, someone may be signed in to your account: \
+             change your password.",
+        ),
+        Lang::Id => (
+            format!("Kode konfirmasi {app} Anda"),
+            "Gunakan kode ini untuk konfirmasi bahwa ini Anda sebelum kata sandi Anda berubah:",
+            "Kode berlaku 10 menit. Jika Anda tidak memintanya, mungkin ada orang lain yang masuk ke akun Anda: \
+             ganti kata sandi Anda.",
+        ),
+    };
+    let message = mail::plain_mail(&sender, &email, subject, &[intro, valid], Some(&code));
+    state.mailer.send(message, Priority::Code).map_err(|_| AppError::database_unavailable())?;
     Ok(())
 }
 

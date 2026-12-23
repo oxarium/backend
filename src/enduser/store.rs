@@ -1617,6 +1617,27 @@ pub async fn set_account_password(
     .map(|_| ())
 }
 
+/// The live nonce of `reauthenticate` with `flow` (bound to its session)
+/// for `email`, one attempt counted: its id and code hash (hex). `None`
+/// when there is none or its attempts are used up.
+pub async fn nonce_attempt(conn: &mut Conn, email: &str, flow: &str) -> DbResult<Option<(Uuid, String)>> {
+    #[derive(Deserialize)]
+    struct Live {
+        id: Uuid,
+        code_hash: String,
+    }
+    let sql = format!(
+        "UPDATE auth_private.codes SET attempts = attempts + 1 \
+          WHERE id = (SELECT id FROM auth_private.codes WHERE email = $1 AND flow = $2 AND consumed_at IS NULL \
+                         AND expires_at > now() ORDER BY created_at DESC LIMIT 1) \
+            AND attempts < {} \
+         RETURNING jsonb_build_object('id', id, 'code_hash', encode(code_hash, 'hex'))",
+        super::limits::CODE_ATTEMPTS
+    );
+    let live: Option<Live> = conn.query_opt(&sql, params![email, flow]).await?;
+    Ok(live.map(|l| (l.id, l.code_hash)))
+}
+
 /// Writes the account's `user_metadata` and commits the block that
 /// [`lock_account_metadata`] opened.
 pub async fn write_account_metadata(conn: &mut Conn, project: Uuid, sub: Uuid, metadata: &Value) -> DbResult<()> {

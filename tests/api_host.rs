@@ -1637,6 +1637,7 @@ async fn update_user_changes_the_accounts_password() {
     const SECOND: &str = "violet lantern orbit seven";
     const THIRD: &str = "copper meadow falcon ninety";
     const FOURTH: &str = "silver harbor maple thirty";
+    const FIFTH: &str = "amber canyon river twelve";
     let set = json!({ "api_auth": { "confirm_email": false } });
     app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
     let r = site.signup(KEEPER, PASSWORD).await;
@@ -1679,10 +1680,26 @@ async fn update_user_changes_the_accounts_password() {
     assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("current_password_mismatch")), "{}", r.text);
     let r = put(access.clone(), json!({ "password": THIRD, "current_password": SECOND })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // The nonce of `reauthenticate`: a wrong one is no proof, the right one is, once.
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&host, Method::GET, "/auth/v1/reauthenticate", &headers, None).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    let mail = mails.iter().rev().find(|m| m.to == KEEPER && m.subject.contains("confirmation code")).expect("a nonce");
+    let nonce = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+    let nonce = nonce.expect("six digits").to_owned();
+    let wrong = if nonce == "000000" { "111111" } else { "000000" };
+    let r = put(access.clone(), json!({ "password": FOURTH, "nonce": wrong })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("reauthentication_needed")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": FOURTH, "nonce": nonce })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = put(access.clone(), json!({ "password": FIFTH, "nonce": nonce })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("reauthentication_needed")), "once: {}", r.text);
     // A sign-in a moment ago is proof enough.
-    let fresh = site.password_at_a(KEEPER, THIRD).await;
+    let fresh = site.password_at_a(KEEPER, FOURTH).await;
     let fresh = fresh.body["access_token"].as_str().unwrap().to_owned();
-    let r = put(fresh, json!({ "password": FOURTH })).await;
+    let r = put(fresh, json!({ "password": FIFTH })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     admin.close().await.ok();
     site.stack.teardown().await;
