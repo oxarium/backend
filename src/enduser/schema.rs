@@ -54,7 +54,11 @@ pub const PLATFORM_ROLE_SQL: &str = concat!(
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform') THEN
-        CREATE ROLE "platform" LOGIN;
+        BEGIN
+            CREATE ROLE "platform" LOGIN;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+            NULL; -- created at the same moment by another database of this cluster
+        END;
     END IF;
 END
 $$;
@@ -596,7 +600,11 @@ pub const PROJECT_VIEWS_SQL: &str = r#"
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_reader') THEN
-        CREATE ROLE "auth_reader" NOLOGIN NOINHERIT;
+        BEGIN
+            CREATE ROLE "auth_reader" NOLOGIN NOINHERIT;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+            NULL; -- created at the same moment by another database of this cluster
+        END;
     END IF;
 END
 $$;

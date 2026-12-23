@@ -24,7 +24,11 @@ pub const MIGRATIONS: &[SystemMigration] = &[
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oxarium_admin') THEN
-        CREATE ROLE oxarium_admin NOLOGIN;
+        BEGIN
+            CREATE ROLE oxarium_admin NOLOGIN;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+            NULL; -- created at the same moment by another database of this cluster
+        END;
     END IF;
 END
 $$;
@@ -51,7 +55,11 @@ GRANT SELECT, INSERT ON _platform.migrations TO migration;
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oxarium_system') THEN
-        CREATE ROLE oxarium_system NOLOGIN;
+        BEGIN
+            CREATE ROLE oxarium_system NOLOGIN;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+            NULL; -- created at the same moment by another database of this cluster
+        END;
     END IF;
 END
 $$;
