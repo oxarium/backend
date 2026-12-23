@@ -764,6 +764,13 @@ pub async fn email_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
                 "UPDATE auth.identities SET subject = $2 WHERE user_id = $1 AND provider IN ('email', 'password')",
                 params![user_id, new],
             ),
+            // The person's accounts take the address along, confirmed here
+            // (an account with the new address in its project is a conflict).
+            statement(
+                "UPDATE auth.consents SET email = $2, email_confirmed_at = now(), confirmed_by = 'inside', \
+                 updated_at = now() WHERE user_id = $1",
+                params![user_id, new],
+            ),
             statement(&announce, params![user_id]),
         ])
         .await;
