@@ -158,6 +158,10 @@ pub struct PasswordCheck {
     /// for the address there.
     #[serde(default)]
     pub waiting_hash: Option<String>,
+    /// At a project's API: an account without a person waits there for the
+    /// address, other than `user`'s (it joins them on a right password).
+    #[serde(default)]
+    pub waits: bool,
 }
 
 impl PasswordCheck {
@@ -255,6 +259,9 @@ pub async fn password_check(
          SELECT jsonb_build_object( \
            'user', (SELECT {user} FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
            'hash', (SELECT hash FROM pw), 'hash_project', (SELECT project_id FROM pw), \
+           'waits', $5::boolean AND EXISTS (SELECT 1 FROM auth.consents w JOIN auth.users h ON h.id = w.user_id \
+                                             WHERE w.project_id = $4::uuid AND w.email = $1 AND h.email IS NULL \
+                                               AND w.user_id IS DISTINCT FROM (SELECT id FROM who)), \
            'waiting_hash', (SELECT ch.password_hash FROM auth_private.challenges ch \
                              WHERE $5::boolean AND ch.kind = 'signup' AND ch.project_id = $4::uuid AND ch.email = $1 \
                                AND ch.consumed_at IS NULL AND ch.expires_at > now() \

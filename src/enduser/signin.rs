@@ -452,7 +452,9 @@ pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
     /// caller stores it with the sign-in's write, and keeps `guess` until
     /// the session is open.
-    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, keys: FailureKeys },
+    /// `waits`: at a project's API, an account without a person waits there
+    /// for the address; the sign-in takes it over.
+    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, keys: FailureKeys, waits: bool },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -516,16 +518,16 @@ pub(crate) async fn check_password(
     let stored = check.user.as_ref().and(check.hash.clone());
     let source = check.source();
     let verified = state.passwords.verify(password.clone(), stored).await?;
-    // At a project's API always a second hash: the newest waiting sign-up's
-    // password, else a dummy, so the time tells nothing (rule 6). The
-    // person's password went first: a stranger's sign-up does not lock them
-    // out (rule 5).
-    let waiting = match way {
-        store::PasswordWay::Api => state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid,
-        store::PasswordWay::Pages => false,
-    };
-    if waiting && !verified.valid {
-        return Ok(PasswordOutcome::NotConfirmed);
+    // At a project's API a failed attempt costs a second hash: the newest
+    // waiting sign-up's password, else a dummy, so its time tells nothing
+    // (rule 6). One that gets in costs one hash (auth.md "Cost per
+    // operation"). The person's password went first: a stranger's sign-up
+    // does not lock them out (rule 5).
+    if !verified.valid && way == store::PasswordWay::Api {
+        let waiting = state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid;
+        if waiting {
+            return Ok(PasswordOutcome::NotConfirmed);
+        }
     }
     let known = check.user.is_some();
     let mut over = false;
@@ -562,7 +564,8 @@ pub(crate) async fn check_password(
             Err(err) => tracing::warn!(error = %err, "password rehash failed"),
         }
     }
-    Ok(PasswordOutcome::Valid { user, rehash, guess, keys: FailureKeys { user: user_key, address: address_key } })
+    let keys = FailureKeys { user: user_key, address: address_key };
+    Ok(PasswordOutcome::Valid { user, rehash, guess, keys, waits: check.waits })
 }
 
 /// `POST /signin/password`.
@@ -587,7 +590,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     let outcome =
         check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project, store::PasswordWay::Pages).await;
     let (user, rehash, _guess, failure) = match outcome {
-        Ok(PasswordOutcome::Valid { user, rehash, guess, keys }) => (user, rehash, guess, keys),
+        Ok(PasswordOutcome::Valid { user, rehash, guess, keys, .. }) => (user, rehash, guess, keys),
         // Only a project's API reads a waiting sign-up's password.
         Ok(PasswordOutcome::Wrong | PasswordOutcome::NotConfirmed) => {
             return again(T::BadCredentials, StatusCode::UNAUTHORIZED);

@@ -586,14 +586,19 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, PasswordWay::Api)
         .await?
     {
-        PasswordOutcome::Valid { user, rehash, guess, keys } => {
+        PasswordOutcome::Valid { user, rehash, guess, keys, waits } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             // The person's own password goes first and takes over an
             // account that waits here for their address (auth.md "Sign-up",
-            // rule 5); a stranger's sign-up ends as it joins (rule 3).
-            match crate::enduser::member::join_waiting(&mut conn, client.row.project_id, user.id, &user.email).await? {
-                Waiting::Banned | Waiting::Joined { banned: true } => return Err(Error::banned()),
-                _ => {}
+            // rule 5); a stranger's sign-up ends as it joins (rule 3). Read
+            // in the check's query: no round trip when none waits.
+            if waits {
+                match crate::enduser::member::join_waiting(&mut conn, client.row.project_id, user.id, &user.email)
+                    .await?
+                {
+                    Waiting::Banned | Waiting::Joined { banned: true } => return Err(Error::banned()),
+                    _ => {}
+                }
             }
             let proof = Proof { user: &user, amr: "pwd", limits: Some(keys), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
