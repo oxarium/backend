@@ -433,3 +433,75 @@ async fn a_token_and_get_user_name_only_the_accounts_own_ways_in() {
     assert_eq!(claims["session_id"], claims["sid"]);
     stack.teardown().await;
 }
+
+#[tokio::test]
+async fn a_project_sees_its_accounts_id_and_times_only() {
+    let (stack, key_a, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let peer = "203.0.113.13:40000";
+    let ws = stack.owner.workspace_id;
+    let (status, a) = sign_in(&state, peer, &key_a, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    let person = a["user"]["id"].as_str().unwrap().to_owned();
+    let (project_b, _) = stack.app.create_project(&stack.owner.auth, ws, "Cafe").await;
+    let r = stack
+        .app
+        .patch(
+            &format!("/v1/projects/{project_b}/auth"),
+            &stack.owner.auth,
+            json!({ "redirect_uris": ["https://cafe.example.test/auth/callback"] }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    let key_b = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
+    let (status, b) = sign_in(&state, peer, &key_b, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+
+    // The person's times and project A's are years back; B's account has its own id.
+    let subject = uuid::Uuid::now_v7().to_string();
+    let mut admin = stack.admin().await;
+    for sql in [
+        "UPDATE auth.users SET created_at = '2019-01-01', last_seen_at = '2019-01-02', updated_at = '2019-01-03' \
+          WHERE id = $1::uuid AND $2 = $2",
+        "UPDATE auth.consents SET granted_at = '2020-01-01', last_seen_at = '2020-01-02', updated_at = '2020-01-03' \
+          WHERE user_id = $1::uuid AND project_id <> $2::uuid",
+        "UPDATE auth.consents SET subject = $2::uuid WHERE user_id = $1::uuid AND project_id = $3::uuid",
+    ] {
+        let q = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).bind(&person);
+        let q = if sql.contains("$3") {
+            q.bind(&subject).bind(project_b.to_string())
+        } else if sql.contains("<> $2") {
+            q.bind(project_b.to_string())
+        } else {
+            q.bind("")
+        };
+        q.execute(&mut admin).await.unwrap();
+    }
+
+    let (status, b) = sign_in(&state, peer, &key_b, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let access = b["access_token"].as_str().unwrap();
+    assert_eq!(claims_of(access)["sub"], subject.as_str(), "B's token names B's account");
+    let (status, got) = get_user(&state, peer, &key_b, access).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    for (name, user) in [("session's user", &b["user"]), ("getUser", &got)] {
+        assert_eq!(user["id"], subject.as_str(), "{name}");
+        let text = user.to_string();
+        assert!(!text.contains("2019-") && !text.contains("2020-"), "{name} shows another's time: {text}");
+    }
+    let (status, refreshed) = refresh(&state, peer, &key_b, b["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(claims_of(refreshed["access_token"].as_str().unwrap())["sub"], subject.as_str());
+    // A still knows the person's id as its account's, with A's own times.
+    let (status, a) = sign_in(&state, peer, &key_a, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    assert_eq!(a["user"]["id"], person.as_str());
+    assert!(a["user"]["created_at"].as_str().unwrap().starts_with("2020-01-01"), "{a}");
+    // Logout with B's token finds the person through B's account.
+    let (status, body) =
+        call(&state, peer, Method::POST, "/auth/v1/logout?scope=local", &key_b, Some(access), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = get_user(&state, peer, &key_b, access).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the session ended");
+    stack.teardown().await;
+}
