@@ -358,6 +358,7 @@ pub async fn user_by_verified_email(
     project: Option<Uuid>,
 ) -> DbResult<Option<User>> {
     let given = give_back_bans(macs, email, None);
+    let first_proof = first_proof_sql();
     let mut statements = vec![
         // An account that waits for the address in `project` makes its
         // person even when sign-ups are closed: signing in to it is no
@@ -374,7 +375,7 @@ pub async fn user_by_verified_email(
         // (docs/auth-parity.md rule 3): whoever typed the address then may
         // not own it. The code in use is consumed already; an ordinary
         // sign-in (proven before) changes nothing here.
-        statement(&first_proof_sql(), params![email]),
+        statement(&first_proof, params![email]),
         statement(
             "INSERT INTO auth.identities (user_id, provider, subject) SELECT id, $2::text, $1::text FROM auth.users \
              WHERE email = $1 ON CONFLICT DO NOTHING",
