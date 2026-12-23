@@ -180,7 +180,10 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
         && state.config.auth_enabled()
         && let Some(label) = api_label_of_host(&state.config, host)
     {
-        let found = match api_lookup(&state, &label, &req).await {
+        // Owned: a request's body is not `Sync`, so no reference to it may
+        // be held across the lookup.
+        let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
+        let found = match api_lookup(&state, &label, &path, query.as_deref()).await {
             Ok(Some((api, uri))) => {
                 *req.uri_mut() = uri;
                 ApiLookup::Found(Box::new(api))
@@ -198,9 +201,13 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
 
 /// The project and environment of an API host request, and its URI below
 /// the environment's prefix; `None` when nothing is served there.
-async fn api_lookup(state: &AppState, label: &str, req: &Request) -> AppResult<Option<(ApiHost, http::Uri)>> {
+async fn api_lookup(
+    state: &AppState,
+    label: &str,
+    path: &str,
+    query: Option<&str>,
+) -> AppResult<Option<(ApiHost, http::Uri)>> {
     let Some(project) = api_project(state, label).await? else { return Ok(None) };
-    let path = req.uri().path();
     let (preview, rest) = match path.strip_prefix("/preview/") {
         Some(after) => {
             let (name, rest) = after.split_once('/').unwrap_or((after, ""));
@@ -213,7 +220,7 @@ async fn api_lookup(state: &AppState, label: &str, req: &Request) -> AppResult<O
         return Ok(None);
     }
     let Some(origin) = api_url(&state.config, &project.label) else { return Ok(None) };
-    let uri = match req.uri().query() {
+    let uri = match query {
         Some(query) => format!("{rest}?{query}"),
         None => rest,
     };
