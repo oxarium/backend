@@ -84,7 +84,12 @@ pub fn spawn_worker(state: &AppState) -> tokio::task::JoinHandle<()> {
 pub async fn run_pending(state: &AppState) -> usize {
     let mut ran = 0;
     loop {
-        match crate::repo::imports::claim(&state.db).await {
+        // The claim in a background turn; the job talks to other servers without one.
+        let claimed = {
+            let _turn = state.turns.take().await;
+            crate::repo::imports::claim(&state.db).await
+        };
+        match claimed {
             Ok(Some(row)) => {
                 job::run(state, row).await;
                 ran += 1;

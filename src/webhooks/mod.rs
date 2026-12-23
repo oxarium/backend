@@ -346,6 +346,8 @@ impl Drop for Running {
 /// otherwise asleep until the next due retry (at most 30 s).
 pub async fn run_worker(state: AppState) {
     loop {
+        // The queue's reads in a background turn; the attempts run in tasks of their own.
+        let turn = state.turns.take().await;
         let claimed = match run_due(&state).await {
             Ok(n) => n,
             Err(err) => {
@@ -364,6 +366,7 @@ pub async fn run_worker(state: AppState) {
                 Err(_) => Duration::from_secs(5),
             }
         };
+        drop(turn);
         tokio::select! {
             () = state.webhooks.kick.notified() => {}
             () = tokio::time::sleep(wait) => {}

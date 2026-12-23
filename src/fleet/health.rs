@@ -95,10 +95,10 @@ pub async fn run(state: AppState) {
     let gate = crate::http::inflight::PassGate::default();
     loop {
         ticker.tick().await;
-        if gate.defer(&state.db, "node health sweep deferred") {
-            continue;
-        }
-        match run_once(&state).await {
+        let Some(turn) = gate.enter(&state, "node health sweep deferred").await else { continue };
+        let swept = run_once(&state).await;
+        drop(turn);
+        match swept {
             Err(err) if crate::http::inflight::starved(&err, "node health sweep") => {}
             Err(err) => tracing::warn!(error = %err, "node health sweep failed"),
             Ok(_) => {}

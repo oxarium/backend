@@ -617,16 +617,26 @@ pub async fn run(state: AppState) {
             continue;
         }
         let propagate = last_peers.elapsed() >= PEERS_DEBOUNCE;
+        // Each pass in a background turn of its own (`turns.rs`); the sleeps
+        // below are outside them.
         // Databases first: their placements count in the container pass.
         if state.config.databases.enabled() {
-            match crate::db::controller::run_pass(&state).await {
+            let databases = {
+                let _turn = state.turns.take().await;
+                crate::db::controller::run_pass(&state).await
+            };
+            match databases {
                 Ok(true) => state.fleet.kick_scheduler(),
                 Ok(false) => {}
                 Err(err) if crate::http::inflight::starved(&err, "database controller pass") => {}
                 Err(err) => tracing::warn!(error = ?err, "database controller pass failed"),
             }
         }
-        match run_pass(&state, propagate).await {
+        let placed = {
+            let _turn = state.turns.take().await;
+            run_pass(&state, propagate).await
+        };
+        match placed {
             Ok(outcome) if outcome.skipped => {
                 // Another replica is mid-pass; look again shortly.
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -654,7 +664,11 @@ pub async fn run(state: AppState) {
         }
         // Deployments last: they see the routers the pass above just placed.
         if state.config.compute.enabled() {
-            match crate::compute::controller::run_pass(&state).await {
+            let deployments = {
+                let _turn = state.turns.take().await;
+                crate::compute::controller::run_pass(&state).await
+            };
+            match deployments {
                 Ok(pass) => {
                     if pass.more {
                         state.fleet.kick_scheduler();
