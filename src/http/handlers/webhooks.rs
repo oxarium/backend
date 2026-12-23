@@ -6,9 +6,9 @@ use axum::response::IntoResponse;
 use http::StatusCode;
 
 use crate::error::AppResult;
-use crate::http::extract::{ApiJson, Auth};
+use crate::http::extract::{ApiJson, Auth, OptionalJson};
 use crate::http::handlers::path_id;
-use crate::service::webhooks::{self as service, DeliveryQuery, NewWebhook, WebhookUpdate};
+use crate::service::webhooks::{self as service, DeliveryQuery, NewWebhook, RotateKey, WebhookUpdate};
 use crate::state::AppState;
 
 pub async fn list(
@@ -75,6 +75,7 @@ pub async fn rotate_key(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(project_id): Path<String>,
+    OptionalJson(req): OptionalJson<RotateKey>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::rotate_key(&state, &caller, path_id(&project_id)?).await?))
+    Ok(Json(service::rotate_key(&state, &caller, path_id(&project_id)?, req).await?))
 }

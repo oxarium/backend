@@ -135,7 +135,7 @@ pub async fn deliver(state: &AppState, row: &AttemptRow) -> Sent {
         duration_ms: elapsed(started),
         error: Some(error),
     };
-    let signer = match keys::current_signer(state, row.project_id).await {
+    let signer = match keys::current_signer(state, row.project_id, row.preview).await {
         Ok(signer) => signer,
         Err(err) => {
             tracing::warn!(error = %err, project_id = %row.project_id, "webhook signing key unavailable");

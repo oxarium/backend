@@ -281,10 +281,12 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         name: &'a str,
     },
-    /// A project's Ed25519 webhook signing key (PKCS#8).
+    /// A project's Ed25519 webhook signing key (PKCS#8), production's or the
+    /// previews'.
     WebhookSigningKey {
         project_id: Uuid,
         key_id: &'a str,
+        preview: bool,
     },
     /// A payment connection's provider credentials (one JSON object).
     BillingCredentials {
@@ -409,10 +411,11 @@ impl Aad<'_> {
                 out.push(b'/');
                 out.extend_from_slice(name.as_bytes());
             }
-            Self::WebhookSigningKey { project_id, key_id } => {
+            Self::WebhookSigningKey { project_id, key_id, preview } => {
                 out.extend_from_slice(b"webhook-signing-key/v1/");
                 out.extend_from_slice(project_id.as_bytes());
-                out.push(b'/');
+                // Production's keys as before; a key id never starts with "preview/".
+                out.extend_from_slice(if *preview { b"/preview/" } else { b"/" });
                 out.extend_from_slice(key_id.as_bytes());
             }
             Self::BillingCredentials { connection_id } => {

@@ -224,7 +224,7 @@ pub async fn list(state: &AppState, caller: &Caller, environment_id: Uuid) -> Ap
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::WebhookRead, env.project_id)?;
     let rows = repo::webhooks::list_endpoints(&state.db, env.id).await?;
-    let keys = repo::webhooks::listed_keys(&state.db, env.project_id).await?;
+    let keys = repo::webhooks::listed_keys(&state.db, env.project_id, env.kind != EnvironmentKind::Production).await?;
     Ok(WebhookList {
         data: rows.into_iter().map(Webhook::of).collect(),
         limits: Limits { webhooks_per_environment: MAX_PER_ENVIRONMENT },
@@ -255,7 +255,7 @@ pub async fn create(state: &AppState, caller: &Caller, environment_id: Uuid, req
     }
     let enabled = req.enabled.unwrap_or(true);
     repo::webhooks::insert_endpoint(&mut *tx, id, env.id, &req.url, &events, enabled).await?;
-    keys::ensure(&mut tx, state, env.project_id).await?;
+    keys::ensure(&mut tx, state, env.project_id, env.kind != EnvironmentKind::Production).await?;
     repo::audit::insert(
         &mut *tx,
         &audit
@@ -332,21 +332,35 @@ pub async fn delete(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()
     Ok(())
 }
 
-pub async fn rotate_key(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<SigningKeys> {
+/// `POST /v1/projects/{id}/webhook-signing-key/rotate`: whose key.
+#[derive(Debug, Default, Deserialize)]
+pub struct RotateKey {
+    pub environment: Option<String>,
+}
+
+pub async fn rotate_key(state: &AppState, caller: &Caller, project_id: Uuid, req: RotateKey) -> AppResult<SigningKeys> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::WebhookKeyRotate, project.id)?;
+    let preview = match req.environment.as_deref() {
+        None | Some("production") => false,
+        Some("preview") => true,
+        Some(_) => return Err(AppError::validation(vec![FieldError::new("environment", "invalid_value")])),
+    };
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
-    keys::rotate(&mut tx, state, project.id).await?;
-    let listed = repo::webhooks::listed_keys(&mut *tx, project.id).await?;
+    keys::rotate(&mut tx, state, project.id, preview).await?;
+    let listed = repo::webhooks::listed_keys(&mut *tx, project.id, preview).await?;
     repo::audit::insert(
         &mut *tx,
         &audit
             .event(Some(project.workspace_id), "webhook.signing_key_rotated")
             .resource(Resource::new("project", project.id, &project.name))
             .project(project.id)
-            .meta(json!({ "key_id": listed.first().map(|k| k.key_id.clone()) })),
+            .meta(json!({
+                "key_id": listed.first().map(|k| k.key_id.clone()),
+                "environment": if preview { "preview" } else { "production" },
+            })),
     )
     .await?;
     tx.commit().await?;

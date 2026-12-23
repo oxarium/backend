@@ -76,6 +76,7 @@ pub fn router(state: AppState) -> Router {
         .merge(pages)
         .layer(form_limit)
         .route("/.well-known/oxarium-webhook-keys/{client_id}", get(webhook_keys))
+        .route("/.well-known/oxarium-webhook-keys/{client_id}/preview", get(preview_webhook_keys))
         // GoTrue's calls of supabase-js, under `/auth/v1`.
         .merge(crate::enduser::gotrue::routes())
         // `/v1/me` and the server API of project backends.
@@ -299,10 +300,25 @@ async fn jwks(State(state): State<AppState>, req: Request) -> Response {
 }
 
 /// `GET /.well-known/oxarium-webhook-keys/<client_id>` (auth.md "Keys"): the
-/// project's webhook public keys, `{ keys: [{ key_id, public_key,
+/// public keys of production's webhooks, `{ keys: [{ key_id, public_key,
 /// created_at }] }`, cacheable for 10 minutes. A project of another
 /// workspace is `404`.
-async fn webhook_keys(State(state): State<AppState>, Path(client_id): Path<String>, req: Request) -> Response {
+async fn webhook_keys(state: State<AppState>, client_id: Path<String>, req: Request) -> Response {
+    listed_webhook_keys(state, client_id, req, false).await
+}
+
+/// `GET /.well-known/oxarium-webhook-keys/<client_id>/preview`: the keys of
+/// all the project's previews, and none of production's.
+async fn preview_webhook_keys(state: State<AppState>, client_id: Path<String>, req: Request) -> Response {
+    listed_webhook_keys(state, client_id, req, true).await
+}
+
+async fn listed_webhook_keys(
+    State(state): State<AppState>,
+    Path(client_id): Path<String>,
+    req: Request,
+    preview: bool,
+) -> Response {
     let Some(tenant) = req.extensions().get::<Arc<Tenant>>().cloned() else {
         return AppError::not_found().into_response();
     };
@@ -311,7 +327,9 @@ async fn webhook_keys(State(state): State<AppState>, Path(client_id): Path<Strin
     }
     let listed = async {
         let mut conn = state.db.acquire().await?;
-        Ok::<_, AppError>(crate::repo::webhooks::listed_keys_by_ref(&mut conn, tenant.workspace_id, &client_id).await?)
+        Ok::<_, AppError>(
+            crate::repo::webhooks::listed_keys_by_ref(&mut conn, tenant.workspace_id, &client_id, preview).await?,
+        )
     };
     match listed.await {
         Ok(Some(rows)) => {

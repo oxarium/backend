@@ -130,29 +130,42 @@ pub struct SigningKeyRow {
     pub sealed_private: Vec<u8>,
     pub created_at: OffsetDateTime,
     pub retires_at: Option<OffsetDateTime>,
+    /// Signs the events of all the project's previews, not production's.
+    pub preview: bool,
 }
 
-const KEY_COLUMNS: &str = "id, project_id, key_id, public_key, sealed_key_id, sealed_private, created_at, retires_at";
+const KEY_COLUMNS: &str =
+    "id, project_id, key_id, public_key, sealed_key_id, sealed_private, created_at, retires_at, preview";
 
-/// Keys still listed (current first, then retiring ones).
-pub async fn listed_keys(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<SigningKeyRow>, sqlx::Error> {
+/// Keys of one kind still listed (current first, then retiring ones).
+pub async fn listed_keys(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    preview: bool,
+) -> Result<Vec<SigningKeyRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {KEY_COLUMNS} FROM webhook_signing_keys \
-         WHERE project_id = $1 AND (retires_at IS NULL OR retires_at > now()) \
+         WHERE project_id = $1 AND preview = $2 AND (retires_at IS NULL OR retires_at > now()) \
          ORDER BY retires_at IS NOT NULL, created_at DESC"
     )))
     .bind(project_id)
+    .bind(preview)
     .fetch_all(db)
     .await
 }
 
-/// The key that signs now.
-pub async fn current_key(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<SigningKeyRow>, sqlx::Error> {
+/// The key of one kind that signs now.
+pub async fn current_key(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    preview: bool,
+) -> Result<Option<SigningKeyRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {KEY_COLUMNS} FROM webhook_signing_keys WHERE project_id = $1 AND retires_at IS NULL \
-         ORDER BY created_at DESC LIMIT 1"
+        "SELECT {KEY_COLUMNS} FROM webhook_signing_keys WHERE project_id = $1 AND preview = $2 \
+         AND retires_at IS NULL ORDER BY created_at DESC LIMIT 1"
     )))
     .bind(project_id)
+    .bind(preview)
     .fetch_optional(db)
     .await
 }
@@ -164,10 +177,11 @@ pub async fn insert_key(
     key_id: &str,
     public_key: &[u8],
     sealed: &Sealed,
+    preview: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO webhook_signing_keys (id, project_id, key_id, public_key, sealed_key_id, sealed_private) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO webhook_signing_keys (id, project_id, key_id, public_key, sealed_key_id, sealed_private, preview) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id)
     .bind(project_id)
@@ -175,19 +189,29 @@ pub async fn insert_key(
     .bind(public_key)
     .bind(&sealed.key_id)
     .bind(&sealed.blob)
+    .bind(preview)
     .execute(db)
     .await
     .map(|_| ())
 }
 
-/// Marks the project's current keys as retiring at `at`.
-pub async fn retire_keys(db: impl PgExecutor<'_>, project_id: Uuid, at: OffsetDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE webhook_signing_keys SET retires_at = $2 WHERE project_id = $1 AND retires_at IS NULL")
-        .bind(project_id)
-        .bind(at)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Marks the project's current keys of one kind as retiring at `at`.
+pub async fn retire_keys(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    preview: bool,
+    at: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE webhook_signing_keys SET retires_at = $2 \
+         WHERE project_id = $1 AND preview = $3 AND retires_at IS NULL",
+    )
+    .bind(project_id)
+    .bind(at)
+    .bind(preview)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// The listed keys of a project addressed by its ref inside a workspace
@@ -196,6 +220,7 @@ pub async fn listed_keys_by_ref(
     conn: &mut PgConnection,
     workspace_id: Uuid,
     project_ref: &str,
+    preview: bool,
 ) -> Result<Option<Vec<SigningKeyRow>>, sqlx::Error> {
     let project: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND ref = $2")
         .bind(workspace_id)
@@ -203,7 +228,7 @@ pub async fn listed_keys_by_ref(
         .fetch_optional(&mut *conn)
         .await?;
     match project {
-        Some(id) => Ok(Some(listed_keys(conn, id).await?)),
+        Some(id) => Ok(Some(listed_keys(conn, id, preview).await?)),
         None => Ok(None),
     }
 }
@@ -325,7 +350,14 @@ pub struct AttemptRow {
     pub environment_id: Uuid,
     pub project_id: Uuid,
     pub body: String,
+    /// The event is a preview's: the previews' key signs it. An environment
+    /// that is gone counts as a preview.
+    pub preview: bool,
 }
+
+/// `preview` of an attempt row, from the event's environment.
+const EVENT_IS_PREVIEW: &str =
+    "coalesce((SELECT k.kind <> 'production' FROM environments k WHERE k.id = e.environment_id), true) AS preview";
 
 /// Claims up to `limit` due deliveries of enabled endpoints: their due time
 /// becomes `lease` from now, so another replica (or this one after a crash)
@@ -343,7 +375,7 @@ pub async fn claim_due(
     in_flight: &[(Uuid, i32)],
 ) -> Result<Vec<AttemptRow>, sqlx::Error> {
     let (busy, running): (Vec<Uuid>, Vec<i32>) = in_flight.iter().copied().unzip();
-    sqlx::query_as(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH busy AS (SELECT * FROM unnest($3::uuid[], $4::int[]) AS b(endpoint_id, running)), \
          ranked AS ( \
            SELECT d.id, d.next_attempt_at, coalesce(b.running, 0) AS running, \
@@ -358,9 +390,10 @@ pub async fn claim_due(
          claimed AS ( \
            UPDATE webhook_deliveries d SET next_attempt_at = now() + make_interval(secs => $2) \
            FROM due WHERE d.id = due.id RETURNING d.id, d.endpoint_id, d.event_id, d.attempts) \
-         SELECT c.id, c.endpoint_id, c.event_id, c.attempts, w.url, w.environment_id, e.project_id, e.body \
-         FROM claimed c JOIN webhook_endpoints w ON w.id = c.endpoint_id JOIN webhook_events e ON e.id = c.event_id",
-    )
+         SELECT c.id, c.endpoint_id, c.event_id, c.attempts, w.url, w.environment_id, e.project_id, e.body, \
+                {EVENT_IS_PREVIEW} \
+         FROM claimed c JOIN webhook_endpoints w ON w.id = c.endpoint_id JOIN webhook_events e ON e.id = c.event_id"
+    )))
     .bind(limit)
     .bind(lease_s as f64)
     .bind(busy)
@@ -372,11 +405,12 @@ pub async fn claim_due(
 
 /// The attempt data of one delivery (sent outside the queue).
 pub async fn attempt_row(db: impl PgExecutor<'_>, delivery_id: Uuid) -> Result<Option<AttemptRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT d.id, d.endpoint_id, d.event_id, d.attempts, w.url, w.environment_id, e.project_id, e.body \
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT d.id, d.endpoint_id, d.event_id, d.attempts, w.url, w.environment_id, e.project_id, e.body, \
+                {EVENT_IS_PREVIEW} \
          FROM webhook_deliveries d JOIN webhook_endpoints w ON w.id = d.endpoint_id \
-         JOIN webhook_events e ON e.id = d.event_id WHERE d.id = $1",
-    )
+         JOIN webhook_events e ON e.id = d.event_id WHERE d.id = $1"
+    )))
     .bind(delivery_id)
     .fetch_optional(db)
     .await

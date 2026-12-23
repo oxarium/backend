@@ -1,6 +1,8 @@
-//! Ed25519 signing keys of webhooks, one per project (auth.md "Keys"):
-//! private half sealed with `ENCRYPTION_KEY`, the previous key listed for
-//! 24 h after a rotation. `ring` signs (already in the tree).
+//! Ed25519 signing keys of webhooks, two per project (auth.md "Keys"): one
+//! for production's events and one for all its previews (`preview`), each
+//! rotated alone. Private half sealed with `ENCRYPTION_KEY` (its kind in the
+//! associated data), the previous key listed for 24 h after a rotation.
+//! `ring` signs (already in the tree).
 
 use data_encoding::{BASE64, HEXLOWER};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -48,30 +50,33 @@ impl PublicKey {
     }
 }
 
-/// Generates and stores a new current key for the project.
-async fn create(conn: &mut PgConnection, state: &AppState, project_id: Uuid) -> AppResult<()> {
+/// Generates and stores a new current key of one kind for the project.
+async fn create(conn: &mut PgConnection, state: &AppState, project_id: Uuid, preview: bool) -> AppResult<()> {
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| AppError::internal("ed25519 key generation"))?;
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| AppError::internal("ed25519 key"))?;
     let public = pair.public_key().as_ref().to_vec();
     let kid = key_id(&public);
-    let sealed = state.keyring.seal(pkcs8.as_ref(), Aad::WebhookSigningKey { project_id, key_id: &kid })?;
-    repo::webhooks::insert_key(conn, Uuid::now_v7(), project_id, &kid, &public, &sealed).await?;
+    let sealed = state.keyring.seal(pkcs8.as_ref(), Aad::WebhookSigningKey { project_id, key_id: &kid, preview })?;
+    repo::webhooks::insert_key(conn, Uuid::now_v7(), project_id, &kid, &public, &sealed, preview).await?;
     Ok(())
 }
 
-/// Makes sure the project has a current key (first endpoint).
-pub async fn ensure(conn: &mut PgConnection, state: &AppState, project_id: Uuid) -> AppResult<()> {
-    if repo::webhooks::current_key(&mut *conn, project_id).await?.is_none() {
-        create(conn, state, project_id).await?;
+/// Makes sure the project has a current key of the kind (its first endpoint
+/// of that kind, or the first event signed).
+pub async fn ensure(conn: &mut PgConnection, state: &AppState, project_id: Uuid, preview: bool) -> AppResult<()> {
+    if repo::webhooks::current_key(&mut *conn, project_id, preview).await?.is_none() {
+        create(conn, state, project_id, preview).await?;
     }
     Ok(())
 }
 
-/// A new current key; the previous one is listed for 24 h more.
-pub async fn rotate(conn: &mut PgConnection, state: &AppState, project_id: Uuid) -> AppResult<()> {
-    repo::webhooks::retire_keys(&mut *conn, project_id, OffsetDateTime::now_utc() + ROTATION_OVERLAP).await?;
-    create(conn, state, project_id).await
+/// A new current key of one kind; the previous one is listed for 24 h more.
+/// The other kind's key is left alone.
+pub async fn rotate(conn: &mut PgConnection, state: &AppState, project_id: Uuid, preview: bool) -> AppResult<()> {
+    let retires = OffsetDateTime::now_utc() + ROTATION_OVERLAP;
+    repo::webhooks::retire_keys(&mut *conn, project_id, preview, retires).await?;
+    create(conn, state, project_id, preview).await
 }
 
 /// A loaded private key.
@@ -85,7 +90,7 @@ impl Signer {
         let pkcs8 = state.keyring.open(
             &row.sealed_key_id,
             &row.sealed_private,
-            Aad::WebhookSigningKey { project_id: row.project_id, key_id: &row.key_id },
+            Aad::WebhookSigningKey { project_id: row.project_id, key_id: &row.key_id, preview: row.preview },
         )?;
         let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| AppError::internal("ed25519 key"))?;
         Ok(Self { key_id: row.key_id.clone(), pair })
@@ -101,16 +106,17 @@ impl Signer {
     }
 }
 
-/// The signer of a project's current key (created when missing).
-pub async fn current_signer(state: &AppState, project_id: Uuid) -> AppResult<Signer> {
-    if let Some(row) = repo::webhooks::current_key(&state.db, project_id).await? {
+/// The signer of the project's current key of one kind: production's, or
+/// the previews' (created when missing, so at a preview's first event).
+pub async fn current_signer(state: &AppState, project_id: Uuid, preview: bool) -> AppResult<Signer> {
+    if let Some(row) = repo::webhooks::current_key(&state.db, project_id, preview).await? {
         return Signer::open(state, &row);
     }
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project_id).await?.ok_or_else(AppError::not_found)?;
-    ensure(&mut tx, state, project_id).await?;
+    ensure(&mut tx, state, project_id, preview).await?;
     tx.commit().await?;
-    let row = repo::webhooks::current_key(&state.db, project_id).await?.ok_or_else(AppError::not_found)?;
+    let row = repo::webhooks::current_key(&state.db, project_id, preview).await?.ok_or_else(AppError::not_found)?;
     Signer::open(state, &row)
 }
 
