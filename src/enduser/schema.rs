@@ -363,8 +363,10 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// pending migrations of a database go out as one batch, so it waits for
 /// the auth, billing and view migrations together. Since accounts and
 /// bans (phase A) sign-in reads `auth_0006`'s columns and writes
-/// `views_0002`'s `preview_seen_at`.
-pub const LATEST: &str = crate::db::migrations::VIEWS_PROJECTS;
+/// `views_0002`'s `preview_seen_at`; since withdrawn consents it reads
+/// `auth_0007`'s. On a new database `auth_0007` comes before `views_0002`;
+/// both are in the same batch, recorded together.
+pub const LATEST: &str = WITHDRAWN;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -632,6 +634,61 @@ RESET ROLE;
 
 /// Name of [`ACCOUNT_EVENTS_SQL`].
 pub const ACCOUNT_EVENTS: &str = "auth_0006_account_events";
+
+/// Withdrawn consents, bans kept past an erasure, and identities that can
+/// move between a person and their accounts (docs/auth-parity.md 4):
+///
+/// - `consents.withdrawn_at`: the user withdrew from the project. The row
+///   stays (its id, its ban, its metadata), the project sees nothing of the
+///   person until they enter again, which clears it.
+/// - `auth_private.kept_bans`: a ban that still lasts when the person is
+///   erased, by a keyed hash of the address (the key is not in this
+///   database), `project_id` null for the workspace's. A new person or
+///   account of that address starts banned until `banned_until`.
+/// - `auth.identities`: `id` is the primary key; `(provider, subject)` and
+///   `(user_id, provider)` stop being unique, so a person's identity and
+///   their account's of the same provider can both exist.
+///   `identities_record_key` still keeps one per provider, issuer, subject
+///   and project.
+pub const WITHDRAWN_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth.consents ADD COLUMN IF NOT EXISTS withdrawn_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS auth_private.kept_bans (
+    project_id    uuid,
+    address_hash  bytea NOT NULL CHECK (octet_length(address_hash) = 32),
+    banned_until  timestamptz NOT NULL,
+    banned_reason text CHECK (banned_reason IS NULL OR char_length(banned_reason) <= 500),
+    kept_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS kept_bans_key ON auth_private.kept_bans
+    (coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid), address_hash);
+CREATE INDEX IF NOT EXISTS kept_bans_until_idx ON auth_private.kept_bans (banned_until);
+
+REVOKE ALL ON auth_private.kept_bans FROM PUBLIC;
+ALTER TABLE auth_private.kept_bans ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.kept_bans;
+CREATE POLICY oxarium_system_all ON auth_private.kept_bans TO oxarium_system USING (true) WITH CHECK (true);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'auth.identities'::regclass AND conname = 'identities_pkey'
+                  AND cardinality(conkey) = 2) THEN
+        ALTER TABLE auth.identities DROP CONSTRAINT identities_pkey;
+        ALTER TABLE auth.identities ADD CONSTRAINT identities_pkey PRIMARY KEY USING INDEX identities_id_key;
+    END IF;
+END
+$$;
+DROP INDEX IF EXISTS auth.identities_user_provider_key;
+CREATE INDEX IF NOT EXISTS identities_subject_idx ON auth.identities (provider, subject);
+
+RESET ROLE;
+"#;
+
+/// Name of [`WITHDRAWN_SQL`].
+pub const WITHDRAWN: &str = "auth_0007_withdrawn";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).

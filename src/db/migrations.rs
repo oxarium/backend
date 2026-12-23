@@ -136,6 +136,12 @@ $$;
         auth_only: true,
         sql: crate::enduser::schema::ACCOUNT_EVENTS_SQL,
     },
+    SystemMigration {
+        name: crate::enduser::schema::WITHDRAWN,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::WITHDRAWN_SQL,
+    },
     // Ledger and Billing (billing.md): they need the `platform` role and
     // `auth.users`, so they follow the auth migrations and share their gate.
     SystemMigration {
@@ -259,15 +265,15 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 14);
+        assert_eq!(count(DatabaseKind::Workspace, true), 15);
         assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_PRODUCTION));
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::SIGN_IN < crate::billing::schema::LEDGER);
         // `LATEST` is the last one sign-in reads or writes; the views of
         // payments after it are not waited for by sign-in.
-        assert_eq!(crate::enduser::schema::LATEST, VIEWS_PROJECTS);
-        assert!(crate::enduser::schema::LATEST < VIEWS_PRODUCTION);
+        assert_eq!(crate::enduser::schema::LATEST, crate::enduser::schema::WITHDRAWN);
+        assert!(crate::enduser::schema::WITHDRAWN < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::USERS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNTS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNT_EVENTS < crate::billing::schema::LEDGER);
