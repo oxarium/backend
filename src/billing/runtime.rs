@@ -403,6 +403,10 @@ async fn provider_notification(
             tracing::info!(connection = %connection_id, reason = why, "provider notification ignored");
             Json(json!({ "received": true })).into_response()
         }
+        // billing.md "Failures": while the billing schema is not there yet the
+        // provider can only send the notice again, and a 409 reads as a
+        // refusal to some providers: 503 with Retry-After.
+        Err(err) if err.code() == ErrorCode::DatabaseNotReady => AppError::database_unavailable().into_response(),
         Err(err) => err.into_response(),
     }
 }

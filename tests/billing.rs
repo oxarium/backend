@@ -3306,6 +3306,11 @@ async fn a_notification_waits_for_a_pending_migration() {
     assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
     let (id, reference) =
         (created["payment"]["id"].as_str().unwrap(), created["payment"]["reference"].as_str().unwrap());
+    // A second one, for a migration that takes longer than the wait.
+    let (later, path) = shop.checkout(json!({ "product": "course", "user_id": person }), "wait-0002").await;
+    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+    let late = later["payment"]["reference"].as_str().unwrap();
 
     let state = shop.stack.app.state.clone();
     let last = oxarium_backend::db::migrations::ENDED_ACCOUNTS;
@@ -3324,5 +3329,14 @@ async fn a_notification_waits_for_a_pending_migration() {
     restore.await.unwrap();
     let paid = format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND status = 'paid'");
     assert_eq!(shop.count(&paid).await, 1);
+
+    // Longer than the wait: the provider is told to send it again (503, Retry-After), never refused.
+    let pending = format!("{last}.pending");
+    sqlx::query(rename).bind(last).bind(&pending).execute(&state.db).await.unwrap();
+    state.billing.refs.remove(&shop.stack.owner.workspace_id);
+    let r = shop.hook(&connection, &shop.providers.pay(late)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert!(r.headers.contains_key(http::header::RETRY_AFTER), "{:?}", r.headers);
+    sqlx::query(rename).bind(&pending).bind(last).execute(&state.db).await.unwrap();
     shop.close().await;
 }
