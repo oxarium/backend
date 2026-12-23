@@ -1093,7 +1093,7 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     let r = site.signup("third@example.test", "short").await;
     assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("weak_password")));
     assert_eq!(r.body["weak_password"]["reasons"], json!(["length"]), "{}", r.text);
-    let big = json!({ "bio": "x".repeat(2000) });
+    let big = json!({ "bio": "x".repeat(17 * 1024) });
     let r = site.signup_with("third@example.test", PASSWORD, big).await;
     assert_eq!(
         (r.status, r.body["code"].clone()),

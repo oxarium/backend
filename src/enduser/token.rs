@@ -240,12 +240,13 @@ pub(crate) fn mint(
 /// The longest access token (docs/auth-parity.md section 6).
 pub const TOKEN_MAX_BYTES: usize = 4096;
 
-/// The share of [`TOKEN_MAX_BYTES`] that a user's own `user_metadata` may
-/// take, as compact JSON. Past it a write is refused (`422
-/// validation_failed`) rather than the token silently dropping it.
-pub const USER_METADATA_MAX_BYTES: usize = 1024;
+/// What a user's own `user_metadata` may hold, as compact JSON (auth.md
+/// "`updateUser`"); past it a write is refused (`422 validation_failed`).
+/// The token carries it only while the whole token fits
+/// [`TOKEN_MAX_BYTES`] (`mint`), and `{}` otherwise.
+pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
 
-/// Whether `metadata` fits its share of the token ([`USER_METADATA_MAX_BYTES`]).
+/// Whether `metadata` is within [`USER_METADATA_MAX_BYTES`].
 /// Every write of `user_metadata` by the user asks it: sign-up, anonymous
 /// sign-in, `updateUser`.
 pub fn user_metadata_fits(metadata: &Value) -> bool {

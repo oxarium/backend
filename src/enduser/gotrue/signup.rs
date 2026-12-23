@@ -102,7 +102,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         return Err(Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation_failed",
-            "data is larger than a token carries",
+            "data is larger than 16 KiB",
         )
         .into());
     }
