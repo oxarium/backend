@@ -32,6 +32,9 @@ const READY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// How long the restore waits for requested extensions.
 const EXTENSION_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(500);
+/// How long a ready database may still refuse to open: the routers learn its route a moment after
+/// the node reports it (in a fleet, through their long-poll), and a full one answers `overloaded`.
+const OPEN_WAIT: Duration = Duration::from_secs(60);
 /// Domains an environment takes (`service::domains`' limit).
 pub const DOMAINS_MAX: usize = 20;
 
@@ -262,6 +265,26 @@ async fn wait_ready(state: &AppState, lease: &Lease, database_id: Uuid) -> Resul
 
 type Target = crate::db::pgwire::PgConn<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
 
+/// Waits until the database is ready, then opens it as `migration`, trying again for up to
+/// [`OPEN_WAIT`]: nothing has been written before it opens, so trying again is safe. The last
+/// cause goes to the log, not into the answer. `what` names it in the answer.
+async fn open_ready(state: &AppState, lease: &Lease, database_id: Uuid, what: &str) -> Result<Target, JobError> {
+    let db = wait_ready(state, lease, database_id).await?;
+    let deadline = Instant::now() + OPEN_WAIT;
+    loop {
+        match crate::db::console::open(state, &db.db_ref, "migration").await {
+            Ok(dst) => return Ok(dst),
+            Err(err) if Instant::now() >= deadline => {
+                tracing::warn!(error = %err, %database_id, "import: the database is ready but does not open");
+                return Err(JobError::new("database_not_ready", &format!("The {what} could not be reached.")));
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(POLL).await;
+        lease.check()?;
+    }
+}
+
 /// A restore that ran in its transaction and waits for the commit. The
 /// caller stores [`Staged::committing`] first: the commit and the stored
 /// report are in two databases, so a job taken over in between must be able
@@ -289,10 +312,7 @@ impl Staged {
 /// stored `committing`, the commit went through (the database had none
 /// before: a fresh preview, or a production checked by `target_not_empty`).
 async fn committed_before(state: &AppState, lease: &Lease, database_id: Uuid, cat: &Catalog) -> Result<bool, JobError> {
-    let db = wait_ready(state, lease, database_id).await?;
-    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
-        .await
-        .map_err(|_| JobError::new("database_not_ready", "The target database could not be reached."))?;
+    let mut dst = open_ready(state, lease, database_id, "target database").await?;
     let found = restore::existing_tables(&mut dst, &restore::restored_schemas(cat)).await?;
     dst.close().await;
     Ok(found > 0)
@@ -313,10 +333,7 @@ async fn restore_into(
 ) -> Result<Staged, JobError> {
     let wanted: Vec<Extension> = cat.extensions.iter().filter_map(|e| Extension::parse(&e.name)).collect();
     request_extensions(state, row, database_id, &wanted).await?;
-    let db = wait_ready(state, lease, database_id).await?;
-    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
-        .await
-        .map_err(|_| JobError::new("database_not_ready", "The target database could not be reached."))?;
+    let mut dst = open_ready(state, lease, database_id, "target database").await?;
     if cutover && restore::existing_tables(&mut dst, &restore::restored_schemas(cat)).await? > 0 {
         return Err(JobError::new(
             "target_not_empty",
@@ -719,10 +736,7 @@ async fn import_biome(state: &AppState, row: &ImportRow, lease: &Lease, report: 
     let db = repo::databases::for_environment(&state.db, env_id)
         .await?
         .ok_or_else(|| JobError::new("database_not_ready", "The preview environment has no database."))?;
-    let db = wait_ready(state, lease, db.id).await?;
-    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
-        .await
-        .map_err(|_| JobError::new("database_not_ready", "The target database could not be reached."))?;
+    let mut dst = open_ready(state, lease, db.id, "target database").await?;
     // Before the cutover users are matched against the Workspace DB when
     // there is one; otherwise they keep their Biome ids.
     let mut ws = crate::enduser::connect(state, row.workspace_id).await.ok();
@@ -792,10 +806,7 @@ async fn cutover_biome(
         save(state, row, lease, report).await?;
     }
     let database_id = ensure_database(state, row, prod).await?;
-    let db = wait_ready(state, lease, database_id).await?;
-    let mut dst = crate::db::console::open(state, &db.db_ref, "migration")
-        .await
-        .map_err(|_| JobError::new("database_not_ready", "The production database could not be reached."))?;
+    let mut dst = open_ready(state, lease, database_id, "production database").await?;
     let history = biome::write_history(&mut src, &mut dst, Some(&mut ws), &app, &check).await?;
     dst.close().await;
     catalog::finish(&mut src).await;

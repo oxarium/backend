@@ -548,6 +548,14 @@ impl AppError {
         Self::conflict(ErrorCode::DatabaseNotReady, detail)
     }
 
+    /// A ready database that does not open yet (the routers learn its route a moment after it is
+    /// ready): `409 database_not_ready` with `Retry-After: 2`.
+    pub fn database_not_reachable_yet() -> Self {
+        let mut err = Self::database_not_ready("The database is not reachable yet; retry shortly.");
+        err.retry_after = Some(2);
+        err
+    }
+
     /// The wait for a workspace's Workspace DB on the management API (auth.md
     /// "One answer for the wait"): `409 database_not_ready` with
     /// `Retry-After: 5` while it is being prepared, without it once it failed.

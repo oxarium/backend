@@ -322,7 +322,14 @@ impl World {
     /// the test Postgres, with pgcrypto installed as the agent would from
     /// the spec), then the router learns the routes.
     async fn converge(&self) {
+        self.converge_with(false).await;
+    }
+
+    /// `routes_late`: the router learns the routes only after someone tried to open a new
+    /// database, as when the routers' long-poll comes a moment after the node's report.
+    async fn converge_with(&self, routes_late: bool) {
         self.stack.pass().await;
+        let mut fresh_refs = Vec::new();
         let desired = self.stack.db_node.desired(0, 0).await.body;
         let mut reports = Vec::new();
         for inst in desired["instances"].as_array().unwrap() {
@@ -334,6 +341,7 @@ impl World {
                 let db_ref = inst["spec"]["ref"].as_str().unwrap().to_owned();
                 let fresh = self.provisioned.lock().unwrap().insert(db_ref.clone());
                 if fresh {
+                    fresh_refs.push(db_ref.clone());
                     self.stack.router.provision(&inst["spec"]).await;
                     let mut db = self.target(&db_ref).await;
                     sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pgcrypto").execute(&mut db).await.unwrap();
@@ -349,6 +357,16 @@ impl World {
             .await
             .assert(200, "");
         self.stack.pass().await;
+        if routes_late {
+            let tried = || self.stack.router.preambles().iter().any(|p| fresh_refs.iter().any(|r| p["ref"] == *r));
+            for _ in 0..400 {
+                if tried() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(tried(), "nobody tried to open {fresh_refs:?} before its route");
+        }
         self.stack.sync_routes().await;
     }
 
@@ -1213,6 +1231,42 @@ async fn a_failed_cutover_resumes_where_it_stopped() {
     .await
     .unwrap();
     assert_eq!((sealed, staged), (false, 0));
+
+    drop_source(&source).await;
+    w.cleanup().await;
+}
+
+/// A new production database is `ready` before the routers know its route, and the job tries to
+/// open it in between: it tries again, and the cutover completes on the same approval.
+#[tokio::test]
+async fn a_cutover_waits_for_the_route_of_its_new_database() {
+    let w = World::start().await;
+    let source = seed_source().await;
+    let app = &w.stack.app;
+    let owner = &w.stack.owner.auth;
+    let r = app.post(&format!("/v1/projects/{}/imports", w.project), owner, request(&source, false)).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = r.id_at("/id");
+    w.converge().await;
+    assert_eq!(w.run().await, 1);
+    assert_eq!(w.import(id).await["state"], "ready");
+
+    w.approve_cutover(id).await;
+    let state = app.state.clone();
+    let job = tokio::spawn(async move { oxarium_backend::imports::run_pending(&state).await });
+    for _ in 0..200 {
+        if w.db_ref_of(w.prod).await.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    w.converge_with(true).await;
+    assert_eq!(job.await.unwrap(), 1);
+    let imp = w.import(id).await;
+    assert_eq!(imp["state"], "completed", "{imp:#}");
+    assert_eq!(imp["error"], Value::Null);
+    assert_eq!(imp["report"]["cutover"]["database"]["rows"], 6, "{imp:#}");
+    assert_eq!(w.i64("SELECT count(*) FROM approvals WHERE action = 'migration.cutover'").await, 1);
 
     drop_source(&source).await;
     w.cleanup().await;

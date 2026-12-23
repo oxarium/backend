@@ -28,6 +28,8 @@ const QUERIES_PER_DATABASE: usize = 2;
 const TURN_WAIT: Duration = Duration::from_secs(3);
 /// The router's answer when the database's session connections are taken.
 const TOO_MANY_SESSIONS: &str = "53300";
+/// `invalid_catalog_name`: what a router answers for a database whose route it has not learnt yet.
+const NO_SUCH_DATABASE: &str = "3D000";
 
 /// Console queries' turns, by database (entries go when unused).
 static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> = LazyLock::new(Mutex::default);
@@ -153,6 +155,13 @@ pub(crate) async fn open(
         .map_err(|err| match err {
             // The database's session connections are all taken: retry later.
             PgError::Server(e) if e.code == TOO_MANY_SESSIONS => AppError::overloaded(),
+            // A new database is ready a moment before the routers know its route: the router
+            // refuses it or closes the stream. The caller may try again.
+            PgError::Server(e) if e.code == NO_SUCH_DATABASE => AppError::database_not_reachable_yet(),
+            PgError::Io(e) => {
+                tracing::warn!(error = %e, "console connection closed at startup");
+                AppError::database_not_reachable_yet()
+            }
             err => map_error(err),
         })?;
     Ok(conn)
