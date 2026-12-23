@@ -2229,6 +2229,131 @@ async fn a_rotation_during_a_deployment_restarts_it_when_ready() {
     assert_eq!(deployments(app).await, 3);
 }
 
+/// A cluster whose production has a project database and a released `web` (`DATABASE_URL`).
+async fn with_database() -> (Cluster, common::s3::FakeS3, Uuid, Uuid) {
+    let s3 = common::s3::FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.1-1".to_owned()),
+            ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0".to_owned()),
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", common::s3::BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "Shop").await;
+    let db = c.app.post_empty(&format!("/v1/environments/{prod}/database"), &c.owner.auth).await;
+    db.assert(StatusCode::CREATED, "");
+    let db_id = db.id_at("/id");
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    (c, s3, prod, db_id)
+}
+
+/// The environment's `DATABASE_URL` as stored now.
+async fn database_url(app: &TestApp, environment_id: Uuid) -> String {
+    let (key_id, blob): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT value_key_id, value_sealed FROM variables WHERE environment_id = $1 AND key = 'DATABASE_URL'",
+    )
+    .bind(environment_id)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    let aad = oxarium_backend::crypto::Aad::Variable { environment_id, key: "DATABASE_URL" };
+    String::from_utf8(app.state.keyring.open(&key_id, &blob, aad).unwrap()).unwrap()
+}
+
+/// After the drains: the deployment and `DATABASE_URL` of each `web` instance that runs.
+async fn serving_web(c: &Cluster) -> Vec<(Value, Value)> {
+    c.drain_out().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let serving: Vec<(Value, Value)> = of_service(&desired, "web")
+        .into_iter()
+        .filter(|i| i["desired_state"] != "stopped")
+        .map(|i| (i["spec"]["service"]["deployment_id"].clone(), i["spec"]["secret_env"]["DATABASE_URL"].clone()))
+        .collect();
+    assert!(!serving.is_empty(), "{desired}");
+    serving
+}
+
+/// A deployment that waits for its approval (it may wait for days) does not hold up a rotation:
+/// the serving release restarts now, and the waiting one keeps its place and its approval.
+#[tokio::test]
+async fn a_rotation_restarts_the_serving_release_while_a_deployment_awaits_approval() {
+    let (c, _s3, prod, db_id) = with_database().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, token) = app
+        .create_token(owner, c.owner.workspace_id, &["deployments:read", "deployments:write", "approvals:read"], None)
+        .await;
+    let r = c.deploy(&token, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let held = r.id_at("/id");
+    let approval_id = uuid_at(&c.finish(held).await, "/approval_id");
+
+    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
+    let restart = latest.body["data"][0].clone();
+    assert_eq!(restart["source"]["kind"], "restart", "{}", latest.text);
+    assert_eq!(restart["created_by"]["type"], "system");
+    assert_eq!(c.finish(uuid_at(&restart, "/id")).await["status"], "ready");
+    let now = database_url(app, prod).await;
+    for (deployment, url) in serving_web(&c).await {
+        assert_eq!((&deployment, &url), (&restart["id"], &json!(now)));
+    }
+    // The waiting deployment kept its place and its approval.
+    assert_eq!(c.deployment(held).await["status"], "awaiting_approval");
+    let approval = app.get(&format!("/v1/approvals/{approval_id}"), owner).await;
+    assert_eq!(approval.body["status"], "pending", "{}", approval.text);
+    app.post_empty(&format!("/v1/approvals/{approval_id}/approve"), owner).await.assert(StatusCode::OK, "");
+    assert_eq!(c.finish(held).await["status"], "ready");
+    for (deployment, url) in serving_web(&c).await {
+        assert_eq!((&deployment, &url), (&json!(held), &json!(now)));
+    }
+}
+
+/// A rotation while a deployment releases, which then fails: the release that still serves
+/// restarts with the new value.
+#[tokio::test]
+async fn a_rotation_during_a_failing_deployment_restarts_the_old_release() {
+    let (c, _s3, prod, db_id) = with_database().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let first =
+        app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await.body["data"][0]["id"].clone();
+    let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
+    r.assert(StatusCode::CREATED, "");
+    let failing = r.id_at("/id");
+    c.settle().await;
+    let status = c.deployment(failing).await["status"].clone();
+    assert!(status == "migrating" || status == "releasing", "{status}");
+    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(deployments(app).await, 2, "nothing restarts while it releases");
+
+    let desired = c.desired(&c.node).await;
+    let new = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 2)).expect("new web");
+    c.fail_instance(&new["id"], "container exited with code 1");
+    assert_eq!(c.finish(failing).await["status"], "failed");
+    assert_eq!(deployments(app).await, 3);
+    let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
+    let restart = latest.body["data"][0].clone();
+    assert_eq!(restart["source"], json!({ "type": "deployment", "deployment_id": first, "kind": "restart" }));
+    assert_eq!(c.finish(uuid_at(&restart, "/id")).await["status"], "ready");
+    let now = database_url(app, prod).await;
+    for (deployment, url) in serving_web(&c).await {
+        assert_eq!((&deployment, &url), (&restart["id"], &json!(now)));
+    }
+    assert_eq!(c.runtime(prod, "web").await["image"], image("web", 1));
+}
+
 // ---------------------------------------------------------------------------
 
 const REGISTRY_HOST: &str = "registry.example.test";

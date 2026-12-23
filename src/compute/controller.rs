@@ -378,8 +378,12 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
                     )
                 })
                 .collect();
-            match waiting.split_last() {
-                Some((newest, older)) => {
+            // A rotation restart goes first and supersedes nothing: a deployment that waits, maybe
+            // for days for its approval, keeps its place (compute.md).
+            let restart = waiting.iter().find(|d| d.is_rotation_restart());
+            match (restart, waiting.split_last()) {
+                (Some(restart), _) => advance(conn, cx, cap, &world, restart).await?,
+                (None, Some((newest, older))) => {
                     for d in older {
                         repo::compute::set_deployment_status(
                             &mut *conn,
@@ -393,7 +397,7 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
                     }
                     advance(conn, cx, cap, &world, newest).await? || !older.is_empty()
                 }
-                None => false,
+                (None, None) => false,
             }
         }
     };
@@ -1152,6 +1156,17 @@ async fn fail(
     .await?;
     if changed {
         audit(conn, d, &world.env, "deployment.failed", json!({ "status_message": message })).await?;
+        // The release that serves goes on; it restarts if a managed value changed after it took
+        // its variables (compute.md: a rotation while this deployment migrated or released). Not
+        // when the restart itself failed: that would retry for as long as it fails.
+        if !d.is_rotation_restart()
+            && let Some(serving) = world.env.active_deployment_id
+            && serving != d.id
+            && let Some(row) = repo::compute::deployment(&mut *conn, serving).await?
+            && managed_changed(conn, cx.state, world.env.id, &row).await?
+        {
+            cx.restarts.push(world.env.id);
+        }
     }
     Ok(true)
 }

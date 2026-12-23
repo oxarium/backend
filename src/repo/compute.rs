@@ -722,6 +722,17 @@ macro_rules! deployment_columns {
     };
 }
 
+impl DeploymentRow {
+    /// A restart the platform made for a changed managed variable (a rotation,
+    /// `restart_after_rotation`): it goes before deployments that only wait and supersedes none.
+    pub fn is_rotation_restart(&self) -> bool {
+        self.source_kind.as_deref() == Some(RESTART_KIND) && self.created_by_type == "system"
+    }
+}
+
+/// `source_kind` of a restart.
+pub const RESTART_KIND: &str = "restart";
+
 pub async fn deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<DeploymentRow>, sqlx::Error> {
     sqlx::query_as(concat!("SELECT ", deployment_columns!(), " FROM deployments WHERE id = $1"))
         .bind(id)

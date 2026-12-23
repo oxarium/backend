@@ -23,7 +23,7 @@ use crate::compute::model::{
 };
 use crate::compute::{ensure_enabled, spec};
 use crate::db::user_migrations;
-use crate::domain::{Actor, DeploymentStatus, EnvironmentKind, ServiceKind};
+use crate::domain::{Actor, ActorType, DeploymentStatus, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::policy::{Access, Action, workspace_access};
@@ -200,7 +200,10 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
         return Ok(row);
     }
     attach(conn, state, plan, &row).await?;
-    if plan.fill.is_none() {
+    // A restart for a rotated password leaves the deployments that wait, and their approvals, in
+    // place: it goes first ([`DeploymentRow::is_rotation_restart`], compute.md).
+    let rotation = plan.source_kind == Some(repo::compute::RESTART_KIND) && plan.by.kind == ActorType::System;
+    if plan.fill.is_none() && !rotation {
         repo::compute::close_superseded_approvals(&mut *conn, env.id, row.id).await?;
         repo::compute::supersede_open(&mut *conn, env.id, row.id).await?;
     }
@@ -509,10 +512,6 @@ pub async fn create(
         _ => {}
     }
     let git = git_value(req.git.as_ref(), &mut errors);
-    if !errors.is_empty() {
-        return Err(AppError::validation(errors));
-    }
-
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
@@ -1198,13 +1197,23 @@ pub async fn restart_locked(
     if services.is_empty() {
         return Ok(None);
     }
-    if !repo::compute::open_deployments(&mut *conn, env.id).await?.is_empty() {
-        if explicit {
-            return Err(AppError::conflict(
-                ErrorCode::DeploymentInProgress,
-                "A deployment of this environment is in progress.",
-            ));
-        }
+    let open = repo::compute::open_deployments(&mut *conn, env.id).await?;
+    if explicit && !open.is_empty() {
+        return Err(AppError::conflict(
+            ErrorCode::DeploymentInProgress,
+            "A deployment of this environment is in progress.",
+        ));
+    }
+    // After a rotation (compute.md): a deployment that migrates or releases goes on, and the
+    // release that serves when it ends restarts then if its values are old. One that only waits
+    // (upload, build, approval) stays, and the serving release restarts now. A rotation restart
+    // that has not taken its variables yet takes the newest ones: no second one.
+    if !explicit
+        && open.iter().any(|d| {
+            matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing)
+                || (d.is_rotation_restart() && d.variables_version.is_none())
+        })
+    {
         return Ok(None);
     }
     let source = runtimes.iter().find_map(|r| r.deployment_id).or(env.active_deployment_id);
@@ -1215,7 +1224,7 @@ pub async fn restart_locked(
             env,
             source_type: "deployment",
             source_deployment_id: source,
-            source_kind: Some("restart"),
+            source_kind: Some(repo::compute::RESTART_KIND),
             git: None,
             config_text: None,
             release_command: None,
