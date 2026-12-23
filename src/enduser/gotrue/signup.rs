@@ -135,14 +135,8 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     let look = store::signup_look(&mut conn, client.row.project_id, &email).await?;
     let project = client.row.project_id;
     let preview = env_of(ctx) == EnvironmentKind::Preview;
-    let new_account = |hash: Option<&str>| NewAccount {
-        project,
-        email: &email,
-        metadata: &metadata,
-        password_hash: hash,
-        scopes: SCOPE,
-        preview,
-    };
+    let mut account =
+        NewAccount { project, email: &email, metadata: &metadata, password_hash: None, scopes: SCOPE, preview };
 
     if !confirm {
         // Confirmations off: a session at once, for an address nobody
@@ -150,7 +144,8 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         if look.account {
             return Err(refuse("user_already_exists", "User already registered"));
         }
-        let made = store::create_account(&mut conn, &ctx.macs, &new_account(Some(&hash)))
+        account.password_hash = Some(&hash);
+        let made = store::create_account(&mut conn, &ctx.macs, &account)
             .await?
             .ok_or_else(|| refuse("user_already_exists", "User already registered"))?;
         if made.banned {
@@ -202,7 +197,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     } else if look.account {
         // An account here: nothing changes; the mail offers a sign-in.
         mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
-    } else if let Some(made) = store::create_account(&mut conn, &ctx.macs, &new_account(None)).await? {
+    } else if let Some(made) = store::create_account(&mut conn, &ctx.macs, &account).await? {
         let challenge = Uuid::now_v7();
         let signup = NewSignup {
             id: challenge,
