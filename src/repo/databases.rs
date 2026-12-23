@@ -1045,9 +1045,13 @@ pub async fn router_overlay_addresses(db: impl PgExecutor<'_>) -> Result<Vec<Str
 
 /// CPU and memory placed per node (containers and databases).
 pub async fn node_usage(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, i64, i64)>, sqlx::Error> {
-    sqlx::query_as("SELECT node_id, sum(cpu_millis)::bigint, sum(memory_bytes)::bigint FROM instances GROUP BY node_id")
-        .fetch_all(db)
-        .await
+    sqlx::query_as(concat!(
+        "SELECT node_id, sum(cpu_millis)::bigint, sum(memory_bytes)::bigint FROM ",
+        placed_instances!(),
+        " i GROUP BY node_id"
+    ))
+    .fetch_all(db)
+    .await
 }
 
 /// The CPU architecture each node reported when it joined (`x86_64`,

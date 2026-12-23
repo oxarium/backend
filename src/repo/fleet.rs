@@ -416,6 +416,7 @@ impl From<NodeRow> for Node {
 
 macro_rules! node_select {
     () => {
+        concat!(
         "SELECT n.id, n.hostname, n.pool, n.status, n.health, n.labels, n.cpu_millis, n.memory_bytes, n.disk_bytes, \
                 n.advertise_address, n.overlay_address, n.instance_subnet, n.agent_version, n.arch, n.usage, \
                 n.disk_high, n.last_report_at, n.joined_at, \
@@ -424,7 +425,10 @@ macro_rules! node_select {
          FROM nodes n \
          LEFT JOIN LATERAL (SELECT count(*) AS count, sum(i.cpu_millis)::bigint AS cpu, \
                                    sum(i.memory_bytes)::bigint AS mem \
-                            FROM instances i WHERE i.node_id = n.id) a ON true "
+                            FROM ",
+        placed_instances!(),
+        " i WHERE i.node_id = n.id) a ON true "
+        )
     };
 }
 
@@ -966,16 +970,18 @@ struct PoolRow {
 
 /// Per pool: nodes (not removed), capacity, placed resources, instances.
 pub async fn pool_summaries(db: impl PgExecutor<'_>) -> Result<Vec<PoolSummary>, sqlx::Error> {
-    let rows: Vec<PoolRow> = sqlx::query_as(
+    let rows: Vec<PoolRow> = sqlx::query_as(concat!(
         "SELECT n.pool, count(*) AS nodes, sum(n.cpu_millis)::bigint AS cpu, sum(n.memory_bytes)::bigint AS memory, \
                 sum(n.disk_bytes)::bigint AS disk, COALESCE(sum(a.cpu), 0)::bigint AS allocated_cpu, \
                 COALESCE(sum(a.mem), 0)::bigint AS allocated_memory, COALESCE(sum(a.count), 0)::bigint AS instances, \
                 count(*) FILTER (WHERE (usage->>'disk_bytes_used')::numeric / NULLIF((usage->>'disk_bytes_used')::numeric + (usage->>'disk_bytes_available')::numeric, 0) >= $1) AS disk_full_nodes \
          FROM nodes n \
          LEFT JOIN LATERAL (SELECT count(*) AS count, sum(i.cpu_millis) AS cpu, sum(i.memory_bytes) AS mem \
-                            FROM instances i WHERE i.node_id = n.id) a ON true \
-         WHERE n.status <> 'removed' GROUP BY n.pool ORDER BY n.pool",
-    )
+                            FROM ",
+        placed_instances!(),
+        " i WHERE i.node_id = n.id) a ON true \
+         WHERE n.status <> 'removed' GROUP BY n.pool ORDER BY n.pool"
+    ))
     .bind(DISK_FULL)
     .fetch_all(db)
     .await?;
@@ -984,9 +990,9 @@ pub async fn pool_summaries(db: impl PgExecutor<'_>) -> Result<Vec<PoolSummary>,
         .filter_map(|r| {
             let pool = Pool::parse(&r.pool)?;
             // New work may no longer fit (fleet-protocol.md "Add a node").
+            let (_, placeable) = pool.placeable(r.nodes, r.cpu, r.memory);
             #[allow(clippy::cast_precision_loss)]
-            let memory_full =
-                r.memory > 0 && r.allocated_memory as f64 >= r.memory as f64 * pool.memory_overcommit() * DISK_FULL;
+            let memory_full = r.memory > 0 && r.allocated_memory as f64 >= placeable as f64 * DISK_FULL;
             let reason = if r.nodes > 0 && r.disk_full_nodes >= r.nodes {
                 Some("disk")
             } else if memory_full {

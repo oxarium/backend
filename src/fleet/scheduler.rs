@@ -6,8 +6,9 @@
 //! Rules (fleet-protocol.md, "Scheduler"):
 //! - eligible nodes are `ready` + `healthy`, in the workload's pool; `system`
 //!   nodes accept every pool (preferred last);
-//! - fit: placed memory ≤ capacity × the node pool's overcommit factor, CPU
-//!   ≤ capacity (retiring instances still count);
+//! - fit: placed memory ≤ (capacity − reserve) × the node pool's overcommit
+//!   factor, CPU ≤ capacity × its CPU factor (retiring instances still count);
+//!   on a `system` node the built-in routers cost nothing: the reserve holds them;
 //! - spread: fewest replicas of the workload first, then most free memory,
 //!   then node id;
 //! - instances on `down` or removed nodes are deleted and re-placed;
@@ -43,6 +44,12 @@ const PEERS_DEBOUNCE: Duration = Duration::from_secs(1);
 /// "Scheduler").
 pub const SYSTEM_RESERVE_BYTES: i64 = 256 << 20;
 
+/// The built-in routers: on a `system` node the reserve already holds them, so their instances
+/// cost no CPU and no memory of their own there (fleet-protocol.md "Fit on a `system` node").
+pub fn is_builtin_router(workload_name: &str) -> bool {
+    workload_name == crate::db::ROUTER_WORKLOAD || workload_name == crate::compute::ROUTER_WORKLOAD
+}
+
 #[derive(Clone, Debug)]
 pub struct SchedNode {
     pub id: Uuid,
@@ -67,12 +74,9 @@ impl SchedNode {
         self.status == NodeStatus::Ready && self.health == NodeHealth::Healthy && self.serves(pool)
     }
 
-    /// What may be placed here: the node's memory less the platform's reserve, with
-    /// the pool's overcommit.
-    fn memory_limit(&self) -> i64 {
-        let reserve = if self.pool == Pool::System { SYSTEM_RESERVE_BYTES } else { 0 };
-        // Capacities are far below 2^53: the float round trip is exact enough.
-        ((self.memory_bytes - reserve).max(0) as f64 * self.pool.memory_overcommit()) as i64
+    /// What may be placed here: `(cpu, memory)` ([`Pool::placeable`]).
+    fn limits(&self) -> (i64, i64) {
+        self.pool.placeable(1, self.cpu_millis, self.memory_bytes)
     }
 }
 
@@ -144,6 +148,8 @@ struct Fleet<'a> {
     used: HashMap<Uuid, (i64, i64)>,
     /// Active replicas per (workload, node).
     replicas: HashMap<(Uuid, Uuid), u32>,
+    /// The built-in routers' workloads: free on a `system` node.
+    free_on_system: HashSet<Uuid>,
 }
 
 /// Why a replica could not be placed: the contract's
@@ -171,14 +177,31 @@ impl NoPlacement {
     }
 }
 
-impl Fleet<'_> {
-    fn add(&mut self, node: Uuid, cpu: i64, memory: i64) {
+impl<'a> Fleet<'a> {
+    fn new(nodes: &'a [SchedNode], used: HashMap<Uuid, (i64, i64)>, workloads: &[SchedWorkload]) -> Self {
+        Fleet {
+            nodes: nodes.iter().map(|n| (n.id, n)).collect(),
+            used,
+            replicas: HashMap::new(),
+            free_on_system: workloads.iter().filter(|w| is_builtin_router(&w.name)).map(|w| w.id).collect(),
+        }
+    }
+
+    /// What an instance of `workload` (`None`: not a system workload) costs on `node`.
+    fn cost(&self, workload: Option<Uuid>, node: Uuid, cpu: i64, memory: i64) -> (i64, i64) {
+        let system = self.nodes.get(&node).is_some_and(|n| n.pool == Pool::System);
+        if system && workload.is_some_and(|w| self.free_on_system.contains(&w)) { (0, 0) } else { (cpu, memory) }
+    }
+
+    fn add(&mut self, workload: Option<Uuid>, node: Uuid, cpu: i64, memory: i64) {
+        let (cpu, memory) = self.cost(workload, node, cpu, memory);
         let entry = self.used.entry(node).or_insert((0, 0));
         entry.0 += cpu;
         entry.1 += memory;
     }
 
-    fn remove(&mut self, node: Uuid, cpu: i64, memory: i64) {
+    fn remove(&mut self, workload: Option<Uuid>, node: Uuid, cpu: i64, memory: i64) {
+        let (cpu, memory) = self.cost(workload, node, cpu, memory);
         let entry = self.used.entry(node).or_insert((0, 0));
         entry.0 -= cpu;
         entry.1 -= memory;
@@ -208,14 +231,17 @@ impl Fleet<'_> {
             }
             eligible = true;
             let (cpu, memory) = self.used.get(&node.id).copied().unwrap_or((0, 0));
-            let cpu_fits = cpu + w.cpu_millis <= node.cpu_millis;
-            let memory_fits = memory + w.memory_bytes <= node.memory_limit();
+            let (want_cpu, want_memory) = self.cost(Some(w.id), node.id, w.cpu_millis, w.memory_bytes);
+            let (cpu_limit, memory_limit) = node.limits();
+            // A router that costs nothing here always has its place.
+            let cpu_fits = cpu + want_cpu <= cpu_limit || want_cpu == 0;
+            let memory_fits = memory + want_memory <= memory_limit || want_memory == 0;
             if !cpu_fits || !memory_fits {
                 short_on_memory |= !memory_fits;
                 short_on_cpu_only |= memory_fits;
                 continue;
             }
-            let free_memory = node.memory_limit() - memory - w.memory_bytes;
+            let free_memory = memory_limit - memory - want_memory;
             let key = (u8::from(node.pool != w.pool), self.count(w.id, node.id), -free_memory, node.id);
             if best.as_ref().is_none_or(|(k, _)| key < *k) {
                 best = Some((key, node.id));
@@ -244,8 +270,7 @@ pub fn place_database(
     memory_bytes: i64,
     exclude: &[Uuid],
 ) -> Result<Uuid, &'static str> {
-    let fleet =
-        Fleet { nodes: nodes.iter().map(|n| (n.id, n)).collect(), used: used.clone(), replicas: HashMap::new() };
+    let fleet = Fleet::new(nodes, used.clone(), &[]);
     let probe = SchedWorkload {
         id: Uuid::nil(),
         name: String::new(),
@@ -274,8 +299,7 @@ pub fn plan(
 ) -> Plan {
     let mut out = Plan::default();
     let mut touched: BTreeSet<Uuid> = BTreeSet::new();
-    let mut fleet =
-        Fleet { nodes: nodes.iter().map(|n| (n.id, n)).collect(), used: HashMap::new(), replicas: HashMap::new() };
+    let mut fleet = Fleet::new(nodes, HashMap::new(), workloads);
     let known_workloads: HashSet<Uuid> = workloads.iter().map(|w| w.id).collect();
 
     // Instances on down / removed nodes are gone: delete them (re-placed below).
@@ -290,11 +314,11 @@ pub fn plan(
         }
     }
     for inst in &live {
-        fleet.add(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+        fleet.add(Some(inst.workload_id), inst.node_id, inst.cpu_millis, inst.memory_bytes);
     }
-    // Capacity held by database instances (placed by `db::controller`).
+    // Capacity held by database and app instances (placed by their controllers).
     for &(node, cpu, memory) in reserved {
-        fleet.add(node, cpu, memory);
+        fleet.add(None, node, cpu, memory);
     }
     let live_ids: HashSet<Uuid> = live.iter().map(|i| i.id).collect();
 
@@ -307,7 +331,7 @@ pub fn plan(
             if deleted.insert(inst.id) {
                 out.deletes.push(inst.id);
                 touched.insert(inst.node_id);
-                fleet.remove(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+                fleet.remove(Some(inst.workload_id), inst.node_id, inst.cpu_millis, inst.memory_bytes);
             }
         };
 
@@ -358,7 +382,7 @@ pub fn plan(
             let id = new_id();
             out.creates.push(NewInstance { id, workload_id: w.id, node_id: node });
             touched.insert(node);
-            fleet.add(node, w.cpu_millis, w.memory_bytes);
+            fleet.add(Some(w.id), node, w.cpu_millis, w.memory_bytes);
             fleet.adjust(w.id, node, 1);
             id
         };
@@ -413,7 +437,12 @@ pub fn plan(
                         // No room for a second copy: replace in place.
                         out.upgrades.push(old.id);
                         touched.insert(old.node_id);
-                        fleet.add(old.node_id, w.cpu_millis - old.cpu_millis, w.memory_bytes - old.memory_bytes);
+                        fleet.add(
+                            Some(w.id),
+                            old.node_id,
+                            w.cpu_millis - old.cpu_millis,
+                            w.memory_bytes - old.memory_bytes,
+                        );
                     }
                 }
             }
@@ -811,6 +840,62 @@ mod tests {
         // Other pools have no reserve.
         let compute = vec![node(1, Pool::DbPaid, 2000, GIB)];
         assert!(place_database(&compute, &none, Pool::DbPaid, 250, GIB, &[]).is_ok());
+    }
+
+    /// A fresh server with 1 GB and one vCPU (fleet-protocol.md "Fit on a `system` node"): the
+    /// reserve holds the routers, so the Workspace DB, a project with its database and one app,
+    /// and that app's second instance during a deployment all get a place. A paid 512 MiB database
+    /// does not. On an `edge` and a `compute` node the routers count.
+    #[test]
+    fn a_one_gigabyte_server_runs_an_app_with_a_database() {
+        const MIB: i64 = 1 << 20;
+        let server = vec![node(1, Pool::System, 1000, 990_872 * 1024)];
+        let router = |n: u128, name: &str| {
+            let mut w = workload(n, Pool::Edge, 1, 256 * MIB);
+            w.name = name.to_owned();
+            w.cpu_millis = 500;
+            w
+        };
+        let routers = vec![router(1, crate::db::ROUTER_WORKLOAD), router(2, crate::compute::ROUTER_WORKLOAD)];
+        assert!(routers.iter().all(|w| is_builtin_router(&w.name)));
+        let p = plan(&server, &routers, &[], &[], now(), &mut ids());
+        assert_eq!(p.creates.len(), 2, "{p:?}");
+        assert!(p.reasons.is_empty(), "{p:?}");
+        // What `placed_instances` answers for them there: nothing. Then the rest, one by one.
+        let mut used: HashMap<Uuid, (i64, i64)> = HashMap::new();
+        let mut take = |pool: Pool, cpu: i64, memory: i64| {
+            let placed = place_database(&server, &used, pool, cpu, memory, &[]);
+            if let Ok(node) = placed {
+                let entry = used.entry(node).or_insert((0, 0));
+                entry.0 += cpu;
+                entry.1 += memory;
+            }
+            placed.is_ok()
+        };
+        assert!(take(Pool::DbFree, 250, 128 * MIB), "the Workspace DB");
+        assert!(take(Pool::DbFree, 250, 128 * MIB), "the project's database");
+        assert!(take(Pool::Compute, 250, 128 * MIB), "the app");
+        assert!(take(Pool::Compute, 250, 128 * MIB), "its second instance during a deployment");
+        assert!(!take(Pool::DbPaid, 1000, 512 * MIB), "a paid 512 MiB database");
+        // An existing router instance there costs nothing, and a router always has its place.
+        let current = [
+            instance(Uuid::from_u128(0xa1), &routers[0], &server[0], true),
+            instance(Uuid::from_u128(0xa2), &routers[1], &server[0], true),
+        ];
+        let full = [(server[0].id, 4000, 700 * MIB)];
+        assert!(plan(&server, &routers, &current, &full, now(), &mut ids()).is_empty());
+
+        // Two servers that are not `system`: there the routers count.
+        let pair = vec![node(2, Pool::Edge, 1000, 990_872 * 1024), node(3, Pool::Compute, 1000, 990_872 * 1024)];
+        let p = plan(&pair, &routers, &[], &[], now(), &mut ids());
+        assert!(p.creates.iter().all(|c| c.node_id == pair[0].id) && p.creates.len() == 2, "{p:?}");
+        let placed = apply(&[], &routers, &p);
+        let mut more = routers.clone();
+        more.push(workload(3, Pool::Edge, 1, 64 * MIB));
+        let p = plan(&pair, &more, &placed, &[], now(), &mut ids());
+        assert_eq!(p.reasons, vec![(more[2].id, Some("insufficient_cpu".to_owned()))], "{p:?}");
+        let used = HashMap::new();
+        assert!(place_database(&pair, &used, Pool::Compute, 250, 128 * MIB, &[]).is_ok(), "the app's node");
     }
 
     #[test]

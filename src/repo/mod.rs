@@ -5,6 +5,24 @@
 //! or a transaction; functions taking `&mut PgConnection` run several and are
 //! meant to be called inside the caller's transaction.
 
+/// Every instance with what it costs on its node: the one definition of "placed" behind the
+/// scheduler, both controllers, `does_not_fit`, the fleet summary, the free tier's check and the
+/// autoscaler (fleet-protocol.md "Fit on a `system` node"). The built-in routers (`db-router`,
+/// `http-router`: [`crate::fleet::scheduler::is_builtin_router`]) cost nothing on a `system`
+/// node, whose reserve holds them. Columns: `id`, `node_id`, `workload_id`, `kind`,
+/// `cpu_millis`, `memory_bytes`. Defined before the modules, which see it.
+macro_rules! placed_instances {
+    () => {
+        "(SELECT pi.id, pi.node_id, pi.workload_id, pi.kind, \
+                 CASE WHEN pn.pool = 'system' AND pw.name IN ('db-router', 'http-router') THEN 0 \
+                      ELSE pi.cpu_millis END AS cpu_millis, \
+                 CASE WHEN pn.pool = 'system' AND pw.name IN ('db-router', 'http-router') THEN 0 \
+                      ELSE pi.memory_bytes END AS memory_bytes \
+          FROM instances pi JOIN nodes pn ON pn.id = pi.node_id \
+          LEFT JOIN system_workloads pw ON pw.id = pi.workload_id)"
+    };
+}
+
 pub mod accounts;
 pub mod acme;
 pub mod admin_console;
@@ -47,3 +65,16 @@ pub mod variables;
 pub mod webhooks;
 pub mod workloads;
 pub mod workspaces;
+
+#[cfg(test)]
+mod tests {
+    /// The SQL names the same routers as the scheduler.
+    #[test]
+    fn placed_instances_knows_the_builtin_routers() {
+        let sql = placed_instances!();
+        for name in [crate::db::ROUTER_WORKLOAD, crate::compute::ROUTER_WORKLOAD] {
+            assert!(crate::fleet::scheduler::is_builtin_router(name));
+            assert!(sql.contains(&format!("'{name}'")), "{name}");
+        }
+    }
+}

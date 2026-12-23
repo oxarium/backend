@@ -303,11 +303,13 @@ pub async fn run_pass(state: &AppState) -> AppResult<()> {
             continue;
         }
         let Some(idle) = repo::autoscale::idle_candidate(&mut tx, pool, IDLE_MINUTES).await? else { continue };
+        let (_, left) = scale.pool.placeable(
+            summary.nodes - 1,
+            summary.capacity.cpu_millis,
+            summary.capacity.memory_bytes - idle.memory_bytes,
+        );
         #[allow(clippy::cast_precision_loss)]
-        let fits = (summary.allocated.memory_bytes as f64)
-            < (summary.capacity.memory_bytes - idle.memory_bytes) as f64
-                * scale.pool.memory_overcommit()
-                * RELEASE_BELOW;
+        let fits = (summary.allocated.memory_bytes as f64) < left as f64 * RELEASE_BELOW;
         if !fits {
             continue;
         }

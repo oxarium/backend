@@ -107,13 +107,35 @@ text_enum!(
 );
 
 impl Pool {
-    /// Memory overcommit factor used by the scheduler (CPU is never overcommitted).
+    /// Memory overcommit factor used by the scheduler.
     pub fn memory_overcommit(self) -> f64 {
         match self {
             Pool::DbFree => 4.0,
             Pool::Compute => 2.0,
             _ => 1.0,
         }
+    }
+
+    /// CPU overcommit factor: 4.0 on a `system` node (a single server shares CPU by weight, and
+    /// every instance keeps its own limit), never elsewhere (fleet-protocol.md "Scheduler").
+    pub fn cpu_overcommit(self) -> f64 {
+        if self == Pool::System { 4.0 } else { 1.0 }
+    }
+
+    /// Memory a node of this pool keeps for what runs outside the placed instances: on a
+    /// `system` node the platform itself, the built-in routers included.
+    pub fn reserve_bytes(self) -> i64 {
+        if self == Pool::System { crate::fleet::scheduler::SYSTEM_RESERVE_BYTES } else { 0 }
+    }
+
+    /// What may be placed on `nodes` nodes of this pool that have `cpu_millis` and
+    /// `memory_bytes` in all: `(cpu, memory)`. The one capacity rule of the scheduler, the
+    /// controllers, the fleet summary, the free tier's check and the autoscaler.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn placeable(self, nodes: i64, cpu_millis: i64, memory_bytes: i64) -> (i64, i64) {
+        // Capacities are far below 2^53: the float round trip is exact enough.
+        let memory = (memory_bytes - self.reserve_bytes() * nodes).max(0) as f64 * self.memory_overcommit();
+        ((cpu_millis.max(0) as f64 * self.cpu_overcommit()) as i64, memory as i64)
     }
 }
 

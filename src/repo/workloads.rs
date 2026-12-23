@@ -341,10 +341,11 @@ struct SchedInstanceRow {
 
 /// CPU and memory placed per node by database instances.
 pub async fn load_database_usage(conn: &mut PgConnection) -> Result<Vec<(Uuid, i64, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT node_id, sum(cpu_millis)::bigint, sum(memory_bytes)::bigint FROM instances \
-         WHERE workload_id IS NULL GROUP BY node_id",
-    )
+    sqlx::query_as(concat!(
+        "SELECT node_id, sum(cpu_millis)::bigint, sum(memory_bytes)::bigint FROM ",
+        placed_instances!(),
+        " i WHERE workload_id IS NULL GROUP BY node_id"
+    ))
     .fetch_all(conn)
     .await
 }
