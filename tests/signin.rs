@@ -1527,6 +1527,9 @@ async fn the_account_page_changes_email_password_sessions_and_deletes() {
         site.post_form(Some(&mut b), "/account/password", &[("csrf", &csrf), ("password", new_password)], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     assert_eq!(site.sessions().await, 2, "made's and this browser's");
+    let set = "SELECT count(*) FROM auth_private.account_events e JOIN auth.users u ON u.id = e.user_id \
+               WHERE u.email = 'lia.new@example.test' AND e.kind = 'password_set' AND e.data = '{\"by\": \"user\"}'";
+    assert_eq!(site.stack.scalar(set).await, 1, "one event for the account in the project");
 
     // Sessions: one, then all the others.
     site.password_session("198.51.100.64:5000", "lia.new@example.test", new_password).await;
