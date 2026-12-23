@@ -9,25 +9,29 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::analytics::event::Target;
+use crate::enduser::keys::KeyKind;
 use crate::state::AppState;
 
-/// Tokens checked while one report is read: a page's events carry the same one.
+/// Tokens checked while one report is read, per environment: a page's events carry the same one.
 #[derive(Default)]
 pub struct Checked(HashMap<(Uuid, String), Option<String>>);
 
-/// The user an access token names, when the workspace signed it, it is an
-/// access token (`scope`, `sid`) and it has not expired.
-pub async fn user_of(state: &AppState, checked: &mut Checked, workspace_id: Uuid, token: &str) -> Option<String> {
+/// The user an access token names, when the event's project signed it with
+/// the key of the event's environment (production's, or the previews'), it
+/// is an access token (`scope`, `sid`) and it has not expired. A token of the
+/// workspace, of another project or of the other kind names nobody.
+pub async fn user_of(state: &AppState, checked: &mut Checked, target: &Target, token: &str) -> Option<String> {
     if token.is_empty() || token.len() > 4096 {
         return None;
     }
-    let key = (workspace_id, token.to_owned());
+    let key = (target.environment_id, token.to_owned());
     if let Some(hit) = checked.0.get(&key) {
         return hit.clone();
     }
-    let user = match crate::enduser::key_set(state, workspace_id).await {
+    let kind = if target.preview { KeyKind::Preview } else { KeyKind::Production };
+    let user = match crate::enduser::project_key_set(state, target.project_id, kind).await {
         Ok(keys) => keys.verify(token).and_then(|claims| access_sub(&claims, OffsetDateTime::now_utc())),
-        // A workspace without sign-in has no keys: anonymous.
         Err(_) => None,
     };
     checked.0.insert(key, user.clone());

@@ -772,17 +772,16 @@ async fn analytics_chunk(state: &AppState, services: &[&ServiceStats<'_>], event
     let v2 = state.config.analytics_v2.is_some();
     for (service, target) in sending.iter().zip(targets) {
         let Some(target) = target else { continue };
-        let workspace_id = target.workspace_id;
-        let target = chunk.add_target(target);
+        let added = chunk.add_target(target.clone());
         for event in &service.analytics {
             // Only v2 keeps users: v1 does not check the token at all.
             let user = if v2 && !event.identity.is_empty() {
-                crate::analytics::identity::user_of(state, &mut checked, workspace_id, &event.identity).await
+                crate::analytics::identity::user_of(state, &mut checked, &target, &event.identity).await
             } else {
                 None
             };
             let trusted = crate::analytics::event::Trusted { user_id: user.as_deref(), ..Default::default() };
-            chunk.push_with(target, event, &trusted, now);
+            chunk.push_with(added, event, &trusted, now);
         }
     }
     Ok(chunk)

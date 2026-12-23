@@ -74,12 +74,13 @@ pub struct TargetRow {
     pub receiving: bool,
     /// The time zone's offset from UTC right now, in seconds.
     pub offset_s: i32,
+    pub preview: bool,
 }
 
 const TARGET_COLUMNS: &str = "e.id AS environment_id, e.project_id, e.workspace_id, COALESCE(s.enabled, false) AS enabled, \
      COALESCE(s.excluded_paths, '{}') AS excluded_paths, COALESCE(s.first_event_at IS NOT NULL, false) AS receiving, \
      EXTRACT(epoch FROM (now() AT TIME ZONE COALESCE(s.time_zone, 'Asia/Jakarta')) - (now() AT TIME ZONE 'UTC'))::int \
-       AS offset_s";
+       AS offset_s, e.kind = 'preview' AS preview";
 
 /// Targets of service runtimes (the ids of an HTTP router report).
 pub async fn targets_of_runtimes(db: impl PgExecutor<'_>, ids: &[Uuid]) -> Result<Vec<TargetRow>, sqlx::Error> {

@@ -64,6 +64,9 @@ pub struct Target {
     pub excluded_paths: Vec<String>,
     /// The project has counted an event before.
     pub receiving: bool,
+    /// A preview environment: its users' tokens are signed with the
+    /// previews' key of the project.
+    pub preview: bool,
 }
 
 impl Target {
@@ -401,6 +404,7 @@ mod tests {
             offset_s: 7 * 3600,
             excluded_paths: excluded.iter().map(|s| (*s).to_owned()).collect(),
             receiving: false,
+            preview: false,
         })
     }
 

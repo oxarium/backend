@@ -273,6 +273,7 @@ fn target_of(row: TargetRow) -> Option<Arc<Target>> {
             offset_s: i64::from(row.offset_s),
             excluded_paths: row.excluded_paths,
             receiving: row.receiving,
+            preview: row.preview,
         })
     })
 }

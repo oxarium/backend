@@ -824,6 +824,7 @@ mod tests {
             offset_s: 0,
             excluded_paths: vec![],
             receiving: true,
+            preview: false,
         }));
         let now = OffsetDateTime::now_utc();
         for _ in 0..events {
