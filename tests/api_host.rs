@@ -1948,3 +1948,39 @@ async fn a_password_change_without_its_session_writes_nothing() {
     assert_ne!(site.password_at_a(OWNED, THIEF).await.status, StatusCode::OK);
     site.stack.teardown().await;
 }
+
+/// auth.md "`type` picks, the row decides": a typed code is the newest of its client, place and purpose. A newer
+/// sign-in code does not hide a live recovery code, another project's code does not hide this one's, and a code typed
+/// at the wrong project costs that code nothing.
+#[tokio::test]
+async fn a_typed_code_is_taken_where_it_belongs() {
+    let site = site().await;
+    let (a, b) = (api_host(&site.a), api_host(&site.b));
+    let (key_a, key_b) = ([("apikey", site.a.as_str())], [("apikey", site.b.as_str())]);
+    let email = json!({ "email": EMAIL });
+    let r = site.call(&a, Method::POST, "/auth/v1/recover", &key_a, Some(email.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (recovery, _) = site.mail(EMAIL);
+    let r = site.call(&a, Method::POST, "/auth/v1/otp", &key_a, Some(email.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (signin_a, _) = site.mail(EMAIL);
+    site.age_mails().await;
+    let r = site.call(&b, Method::POST, "/auth/v1/otp", &key_b, Some(email.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (signin_b, _) = site.mail(EMAIL);
+    let verify = |token: &str, kind: &str| json!({ "email": EMAIL, "token": token, "type": kind });
+
+    let r = site.call(&a, Method::POST, "/auth/v1/verify", &key_a, Some(verify(&recovery, "recovery"))).await;
+    assert_eq!(r.status, StatusCode::OK, "the recovery code is not hidden by newer ones: {}", r.text);
+    if signin_b != signin_a {
+        let r = site.call(&a, Method::POST, "/auth/v1/verify", &key_a, Some(verify(&signin_b, "email"))).await;
+        assert_eq!(r.body["code"], "otp_expired", "B's code is nothing at A: {}", r.text);
+    }
+    let attempts = "SELECT attempts::bigint FROM auth_private.codes ORDER BY created_at DESC LIMIT 1";
+    assert_eq!(site.stack.scalar(attempts).await, 0, "a wrong code at A costs B's code nothing");
+    let r = site.call(&a, Method::POST, "/auth/v1/verify", &key_a, Some(verify(&signin_a, "email"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.call(&b, Method::POST, "/auth/v1/verify", &key_b, Some(verify(&signin_b, "email"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.stack.teardown().await;
+}

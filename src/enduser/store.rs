@@ -1715,6 +1715,9 @@ pub struct AccountPassword<'a> {
     pub holder: Uuid,
     pub email: &'a str,
     pub hash: &'a str,
+    /// The client that asked: only its waiting recovery codes end; a
+    /// project has no power beyond itself.
+    pub client: &'a str,
 }
 
 /// `updateUser({ password })`, one transaction under the caller's session
@@ -1723,7 +1726,7 @@ pub struct AccountPassword<'a> {
 /// `signOut({ scope: "others" })` with its parameters) ends every other
 /// session of the account, a preview's too; a waiting address change and
 /// re-authentication of the account end, and so do the waiting recovery
-/// codes and links of its address at the API.
+/// codes and links of its address from this client.
 pub async fn set_account_password(
     conn: &mut Conn,
     p: &AccountPassword<'_>,
@@ -1747,8 +1750,9 @@ pub async fn set_account_password(
         ),
         statement(
             "UPDATE auth_private.codes SET consumed_at = now() \
-              WHERE email = $1 AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL",
-            params![p.email],
+              WHERE email = $1 AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL \
+                AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $2",
+            params![p.email, p.client],
         ),
         statement("COMMIT", Vec::new()),
     ])

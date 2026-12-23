@@ -194,7 +194,15 @@ async fn change_password(
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let sign_out = sign_out_sql();
     let others = statement(&sign_out, crate::params![sub, project, session, "others", None::<String>]);
-    let written = store::AccountPassword { project, sub, session, holder: look.holder, email: &email, hash: &hash };
+    let written = store::AccountPassword {
+        project,
+        sub,
+        session,
+        holder: look.holder,
+        email: &email,
+        hash: &hash,
+        client: client.id(),
+    };
     // Written only while the caller's session lasts: a call that waited in
     // the hashing queue does not outlive a password change that ended it.
     if !store::set_account_password(&mut conn, &written, others).await? {

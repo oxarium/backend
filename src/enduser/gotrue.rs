@@ -863,30 +863,45 @@ struct LiveCode {
     flow: String,
 }
 
-async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Result<Option<LiveCode>, Error> {
-    // One parameter only: Postgres cannot type a parameter a query leaves unused.
-    let (target, param) = match id {
-        Some(id) => (
-            "SELECT id FROM auth_private.codes WHERE id = $1::uuid AND flow LIKE 'gotrue|%' \
-               AND consumed_at IS NULL AND expires_at > now()",
-            params![id],
-        ),
-        None => (
-            // A typed code lives ten minutes, whatever its link's lifetime.
-            "SELECT id FROM auth_private.codes WHERE email = $1::text AND flow LIKE 'gotrue|%' \
-               AND consumed_at IS NULL AND expires_at > now() AND created_at > now() - interval '10 minutes' \
-             ORDER BY created_at DESC LIMIT 1",
-            params![email],
-        ),
-    };
-    let sql = format!(
+/// One attempt at the live code `id` of the adapter (a link).
+async fn attempt(conn: &mut Conn, id: Uuid) -> Result<Option<LiveCode>, Error> {
+    let target = "SELECT id FROM auth_private.codes WHERE id = $1::uuid AND flow LIKE 'gotrue|%' \
+                    AND consumed_at IS NULL AND expires_at > now()";
+    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![id]).await?)
+}
+
+/// One attempt at the newest live typed code of `email` that was mailed
+/// for this client, at this place (environment and preview) and for this
+/// purpose (`recovery` → `password`, else `signin`): a newer code of
+/// another project or purpose neither hides it nor takes its attempts. A
+/// typed code lives ten minutes, whatever its link's lifetime.
+async fn attempt_typed(
+    conn: &mut Conn,
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    kind: &str,
+) -> Result<Option<LiveCode>, Error> {
+    let place = json!({ "c": client.id(), "e": env_of(ctx).as_str(), "p": ctx.preview() });
+    let purpose = if kind == "recovery" { "password" } else { "signin" };
+    // The JSON cast only where the prefix is ours: Postgres may evaluate
+    // the conditions in any order.
+    let target = "SELECT id FROM auth_private.codes \
+                   WHERE email = $1::text AND purpose = $2::text AND flow LIKE 'gotrue|%' \
+                     AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb END) @> $3::jsonb \
+                     AND consumed_at IS NULL AND expires_at > now() AND created_at > now() - interval '10 minutes' \
+                   ORDER BY created_at DESC LIMIT 1";
+    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![email, purpose, place]).await?)
+}
+
+fn attempt_sql(target: &str) -> String {
+    format!(
         "UPDATE auth_private.codes SET attempts = attempts + 1 \
           WHERE id = ({target}) AND attempts < {} \
          RETURNING jsonb_build_object('id', id, 'email', email, 'code_hash', encode(code_hash, 'hex'), \
                                       'link_hash', encode(link_hash, 'hex'), 'flow', flow)",
         crate::enduser::limits::CODE_ATTEMPTS
-    );
-    Ok(conn.query_opt::<LiveCode>(&sql, param).await?)
+    )
 }
 
 /// After a valid link or code: the person (created when allowed, or when
@@ -965,7 +980,8 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let live = attempt(&mut conn, None, Some(&email)).await?.ok_or(Error::otp_expired())?;
+        let kind = b.kind.as_deref().unwrap_or("");
+        let live = attempt_typed(&mut conn, &ctx, &client, &email, kind).await?.ok_or(Error::otp_expired())?;
         let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
         let flow =
             LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
@@ -987,7 +1003,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
 async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str, kind: &str) -> Result<Value, Error> {
     let (code_id, secret) = signin::parse_link(token).ok_or(Error::otp_expired())?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let live = attempt(&mut conn, Some(code_id), None).await?.ok_or(Error::otp_expired())?;
+    let live = attempt(&mut conn, code_id).await?.ok_or(Error::otp_expired())?;
     let expected = HEXLOWER.encode(&sha256(&secret));
     if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
         return Err(Error::otp_expired());
@@ -1055,7 +1071,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
     };
     let result = async {
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let live = attempt(&mut conn, Some(code_id), None).await?.ok_or(Error::otp_expired())?;
+        let live = attempt(&mut conn, code_id).await?.ok_or(Error::otp_expired())?;
         let expected = HEXLOWER.encode(&sha256(&secret));
         if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
             return Err(Error::otp_expired());
