@@ -927,3 +927,44 @@ async fn a_code_at_the_api_ends_what_was_set_before_the_first_proof() {
     assert_eq!(left, (0, 0, true));
     site.stack.teardown().await;
 }
+
+/// auth.md "Phase A client calls (A4)": `GET /settings` answers from the project's settings in GoTrue's shape, without the
+/// API version header (as GoTrue); `GET /health` names the service.
+#[tokio::test]
+async fn settings_and_health_follow_the_projects_settings() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let r = site.call(&host, Method::GET, "/auth/v1/settings", &[("apikey", site.a.as_str())], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.headers.get("x-supabase-api-version").is_none());
+    assert_eq!(r.body["external"]["email"], true);
+    assert_eq!(r.body["external"]["github"], false);
+    assert_eq!(r.body["external"]["anonymous_users"], false);
+    assert_eq!(r.body["external"].as_object().map(|o| o.len()), Some(26), "{}", r.text);
+    assert_eq!((r.body["disable_signup"].clone(), r.body["mailer_autoconfirm"].clone()), (json!(false), json!(false)));
+
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "signup": "closed", "confirm_email": false, "anonymous": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.call(&host, Method::GET, "/auth/v1/settings", &[("apikey", site.a.as_str())], None).await;
+    assert_eq!(r.body["disable_signup"], true, "{}", r.text);
+    assert_eq!(r.body["mailer_autoconfirm"], true);
+    assert_eq!(r.body["external"]["anonymous_users"], true);
+    // A closed project's API makes no account: no code goes to a new address.
+    let r = site
+        .call(
+            &host,
+            Method::POST,
+            "/auth/v1/otp",
+            &[("apikey", site.a.as_str())],
+            Some(json!({ "email": "new@example.test" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'new@example.test'").await, 0);
+
+    let r = site.call(&host, Method::GET, "/auth/v1/health", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["name"], "oxarium-auth");
+    site.stack.teardown().await;
+}

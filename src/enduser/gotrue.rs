@@ -66,6 +66,8 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/user", get(user))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
+        .route("/auth/v1/settings", get(settings))
+        .route("/auth/v1/health", get(health))
         // The link page's stylesheets: the sign-in host's `/assets` are not
         // served on the API host.
         .route("/auth/v1/assets/signin.css", get(crate::enduser::runtime::stylesheet))
@@ -249,6 +251,89 @@ async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
 
 fn methods(ctx: &Ctx, client: &Client) -> Methods {
     client.methods(Methods::of(&ctx.tenant.settings))
+}
+
+/// Whether the project's API creates accounts: its own `signup`, else the
+/// workspace's (auth.md "Phase A client calls (A4)").
+fn signup_open(ctx: &Ctx, client: &Client) -> bool {
+    client.row.signup.as_deref().unwrap_or(ctx.tenant.settings.signup.as_str()) == "open"
+}
+
+/// Every provider GoTrue v2.200.0 lists in `GET /settings`, in its order
+/// of the recording; those we do not serve are `false`.
+const GOTRUE_PROVIDERS: &[&str] = &[
+    "apple",
+    "azure",
+    "bitbucket",
+    "discord",
+    "facebook",
+    "figma",
+    "fly",
+    "github",
+    "gitlab",
+    "google",
+    "kakao",
+    "keycloak",
+    "linkedin",
+    "linkedin_oidc",
+    "notion",
+    "slack",
+    "slack_oidc",
+    "snapchat",
+    "spotify",
+    "twitch",
+    "twitter",
+    "workos",
+    "zoom",
+];
+
+/// A JSON answer without GoTrue's API version header: `/settings` and
+/// `/health` carry none.
+fn plain(status: StatusCode, body: &Value) -> Response {
+    let mut response = (status, axum::Json(body)).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /auth/v1/settings` (`settings`): what this project's API allows.
+async fn settings(State(state): State<AppState>, ctx: Ctx) -> Response {
+    let client = match client(&state, &ctx).await {
+        Ok(client) => client,
+        Err(err) => return reply(Err(err)),
+    };
+    let m = methods(&ctx, &client);
+    let mut external = serde_json::Map::new();
+    for provider in GOTRUE_PROVIDERS {
+        external.insert((*provider).to_owned(), json!(*provider == "google" && m.google));
+    }
+    external.insert("email".to_owned(), json!(m.email_code || m.password));
+    external.insert("phone".to_owned(), json!(false));
+    external.insert("anonymous_users".to_owned(), json!(client.row.anonymous));
+    plain(
+        StatusCode::OK,
+        &json!({
+            "external": external,
+            "disable_signup": !signup_open(&ctx, &client),
+            "mailer_autoconfirm": !client.row.confirm_email,
+            "phone_autoconfirm": false,
+            "sms_provider": "",
+            "saml_enabled": false,
+            "saml_private_key_next_configured": false,
+            "passkeys_enabled": false,
+        }),
+    )
+}
+
+/// `GET /auth/v1/health`.
+async fn health() -> Response {
+    plain(
+        StatusCode::OK,
+        &json!({
+            "name": "oxarium-auth",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Oxarium's sign-in API, compatible with GoTrue",
+        }),
+    )
 }
 
 fn body<B: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<B, Error> {
@@ -551,7 +636,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             r: redirect,
             e: env_of(&ctx).as_str().to_owned(),
             ch: challenge_of(&b)?,
-            n: b.create_user && ctx.tenant.settings.signup == "open",
+            n: b.create_user && signup_open(&ctx, &client),
             p: ctx.preview(),
         };
         let lang = ctx.lang(None);
