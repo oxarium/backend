@@ -144,7 +144,7 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
             if none {
                 return fail("access_denied", "the account may not sign in to this app");
             }
-            banned(&ctx, &client, lang)
+            banned(&ctx, &client, lang, &flow)
         }
         Some((mut conn, session)) => {
             if session.consented && !prompt.contains(&"consent") {
@@ -162,9 +162,16 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
 
 /// The person proved who they are, but this project bans the account: they
 /// are told so in the project's look, and no code is issued (an app would
-/// only see `invalid_grant`).
-fn banned(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang) -> Response {
-    message_page(ctx, Some(client), lang, StatusCode::FORBIDDEN, T::CannotSignIn)
+/// only see `invalid_grant`). One link leads to the sign-in form, so that
+/// someone else at the same computer can still sign in.
+fn banned(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang, flow: &Flow) -> Response {
+    let mut page = Page::new(lang);
+    let title = page.t(T::SignIn);
+    page.h1(title);
+    page.error(Some(page.t(T::CannotSignIn)));
+    let fresh = Flow { fresh: true, ..flow.clone() };
+    page.link(&format!("/signin?flow={}", ctx.macs.flow(&fresh)), page.t(T::UseAnotherAccount));
+    html(StatusCode::FORBIDDEN, page.render(title, &ctx.brand(Some(client))))
 }
 
 /// Issues the authorization code of a signed-in, consented flow and sends
@@ -247,7 +254,7 @@ pub async fn continue_flow(
     };
     match store::session(conn, &token_hash(sso_token), Some(client.row.project_id)).await {
         // The SSO cookie stays: the person is signed in to other projects.
-        Ok(Some(session)) if session.project_banned => web::with_cookies(banned(ctx, &client, lang), cookies),
+        Ok(Some(session)) if session.project_banned => web::with_cookies(banned(ctx, &client, lang, flow), cookies),
         Ok(Some(session)) if session.consented => finish(ctx, conn, flow, &client, &session, cookies).await,
         Ok(Some(_)) => see_other(&format!("/consent?flow={}", ctx.macs.flow(flow)), cookies),
         Ok(None) => message_page(ctx, Some(&client), lang, StatusCode::BAD_REQUEST, T::Expired),
@@ -287,7 +294,7 @@ pub async fn consent_page(State(state): State<AppState>, ctx: Ctx, RawQuery(quer
     };
     let lang = ctx.lang(Some(&flow));
     match current_session(&state, &ctx, client.row.project_id).await {
-        Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang),
+        Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang, &flow),
         Ok(Some(_)) => {}
         Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
         Err(err) => return failure_page(&ctx, lang, err),
@@ -342,7 +349,7 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     };
     let lang = ctx.lang(Some(&flow));
     let (mut conn, session, _) = match current_session(&state, &ctx, client.row.project_id).await {
-        Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang),
+        Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang, &flow),
         Ok(Some(found)) => found,
         Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
         Err(err) => return failure_page(&ctx, lang, err),
