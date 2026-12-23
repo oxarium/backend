@@ -589,7 +589,9 @@ pub const ACCOUNTS: &str = "auth_0005_accounts";
 ///   project role a member (its own grants are reset on each apply).
 ///
 /// Same columns as before, so `CREATE OR REPLACE` keeps what tenants built
-/// on them; every view stays a security barrier.
+/// on them; every view stays a security barrier. A view made of a `UNION
+/// ALL` selects from it as a subquery: Postgres flattens a view that is a
+/// bare `UNION ALL` into its branches, and the branches are no barrier.
 pub const PROJECT_VIEWS_SQL: &str = r#"
 DO $$
 BEGIN
@@ -602,28 +604,32 @@ $$;
 SET LOCAL ROLE oxarium_system;
 
 CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
-    SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
-           c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
-           CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
-           c.last_seen_at
-      FROM auth.consents c JOIN auth.users u ON u.id = c.user_id
-     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
-    UNION ALL
-    SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
-      FROM auth.users u
-     WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly');
+    SELECT v.id, v.email, v.name, v.created_at, v.email_verified, v.picture_url, v.status, v.last_seen_at FROM (
+        SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
+               c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
+               CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
+               c.last_seen_at
+          FROM auth.consents c JOIN auth.users u ON u.id = c.user_id
+         WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
+        UNION ALL
+        SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
+          FROM auth.users u
+         WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly')
+    ) v;
 
 CREATE OR REPLACE VIEW auth.user_attributes_view WITH (security_barrier = true) AS
-    SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
-      FROM auth.consents c
-      JOIN auth.user_attributes ua ON ua.user_id = c.user_id
-      JOIN auth.attributes a ON a.id = ua.attribute_id
-     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
-       AND (a.scope = 'workspace' OR a.project_id = c.project_id)
-    UNION ALL
-    SELECT ua.user_id, a.name, ua.value
-      FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
-     WHERE a.scope = 'workspace' AND current_user::text IN ('app', 'readonly');
+    SELECT v.user_id, v.name, v.value FROM (
+        SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
+          FROM auth.consents c
+          JOIN auth.user_attributes ua ON ua.user_id = c.user_id
+          JOIN auth.attributes a ON a.id = ua.attribute_id
+         WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
+           AND (a.scope = 'workspace' OR a.project_id = c.project_id)
+        UNION ALL
+        SELECT ua.user_id, a.name, ua.value
+          FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
+         WHERE a.scope = 'workspace' AND current_user::text IN ('app', 'readonly')
+    ) v;
 
 CREATE OR REPLACE VIEW auth.project_users_view WITH (security_barrier = true) AS
     SELECT coalesce(c.subject, c.user_id) AS user_id, c.granted_at AS first_seen_at, c.last_seen_at
@@ -698,31 +704,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS project_roles_project_key ON auth.project_role
 ALTER TABLE auth.consents ADD COLUMN IF NOT EXISTS preview_seen_at timestamptz;
 
 CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
-    SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
-           c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
-           CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
-           c.last_seen_at
-      FROM auth.project_roles pr
-      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
-      JOIN auth.users u ON u.id = c.user_id
-     WHERE pr.role = current_user::text
-    UNION ALL
-    SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
-      FROM auth.users u
-     WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly');
+    SELECT v.id, v.email, v.name, v.created_at, v.email_verified, v.picture_url, v.status, v.last_seen_at FROM (
+        SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
+               c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
+               CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
+               c.last_seen_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+          JOIN auth.users u ON u.id = c.user_id
+         WHERE pr.role = current_user::text
+        UNION ALL
+        SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
+          FROM auth.users u
+         WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly')
+    ) v;
 
 CREATE OR REPLACE VIEW auth.user_attributes_view WITH (security_barrier = true) AS
-    SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
-      FROM auth.project_roles pr
-      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
-      JOIN auth.user_attributes ua ON ua.user_id = c.user_id
-      JOIN auth.attributes a ON a.id = ua.attribute_id
-     WHERE pr.role = current_user::text
-       AND (a.scope = 'workspace' OR a.project_id = c.project_id)
-    UNION ALL
-    SELECT ua.user_id, a.name, ua.value
-      FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
-     WHERE a.scope = 'workspace' AND current_user::text IN ('app', 'readonly');
+    SELECT v.user_id, v.name, v.value FROM (
+        SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+          JOIN auth.user_attributes ua ON ua.user_id = c.user_id
+          JOIN auth.attributes a ON a.id = ua.attribute_id
+         WHERE pr.role = current_user::text
+           AND (a.scope = 'workspace' OR a.project_id = c.project_id)
+        UNION ALL
+        SELECT ua.user_id, a.name, ua.value
+          FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
+         WHERE a.scope = 'workspace' AND current_user::text IN ('app', 'readonly')
+    ) v;
 
 CREATE OR REPLACE VIEW auth.project_users_view WITH (security_barrier = true) AS
     SELECT coalesce(c.subject, c.user_id) AS user_id, c.granted_at AS first_seen_at, c.last_seen_at
