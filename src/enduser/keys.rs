@@ -176,19 +176,97 @@ pub async fn ensure(conn: &mut PgConnection, keyring: &Keyring, workspace_id: Uu
 /// less than 24 h ago.
 pub async fn load(state: &AppState, workspace_id: Uuid) -> AppResult<KeySet> {
     let rows = repo::enduser::signing_keys(&state.db, workspace_id, OffsetDateTime::now_utc() - OVERLAP).await?;
-    key_set(&state.keyring, workspace_id, rows)
-}
-
-fn key_set(keyring: &Keyring, workspace_id: Uuid, rows: Vec<SigningKeyRow>) -> AppResult<KeySet> {
     let current = rows
         .iter()
         .find(|row| row.rotated_at.is_none())
         .ok_or_else(|| AppError::internal(format_args!("workspace {workspace_id} has no signing key")))?;
-    let pkcs8 = keyring.open(
-        &current.private_key_id,
-        &current.private_sealed,
-        Aad::AuthSigningKey { workspace_id, kid: &current.kid },
-    )?;
+    let aad = Aad::AuthSigningKey { workspace_id, kid: &current.kid };
+    key_set(&state.keyring, current, aad, &rows)
+}
+
+/// Whose keys a token of the project is signed with (auth.md "The project's
+/// API host"): production's, or the one key of all its previews.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum KeyKind {
+    Production,
+    Preview,
+}
+
+impl KeyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyKind::Production => "production",
+            KeyKind::Preview => "preview",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "production" => Some(KeyKind::Production),
+            "preview" => Some(KeyKind::Preview),
+            _ => None,
+        }
+    }
+}
+
+/// A new key is in the JWKS this long before it signs (auth.md "Signing
+/// keys"): apps cache the JWKS, our SDK refetches an unknown `kid` at most
+/// once a minute.
+pub const PUBLIC_BEFORE_SIGNING: Duration = Duration::hours(1);
+
+/// Loads a project's keys of `kind`: the signer is the newest key whose
+/// `signs_from` has come, and every key is public. A project without keys
+/// gets its first, signing at once (`INSERT … ON CONFLICT DO NOTHING`, then
+/// read again, so every replica signs with the same one). A row copied from
+/// another project, or changed to the other kind, does not open: the
+/// project, the kid and the kind are its associated data.
+pub async fn load_project(state: &AppState, project_id: Uuid, kind: KeyKind) -> AppResult<KeySet> {
+    let mut rows = repo::enduser::project_signing_keys(&state.db, project_id, kind.as_str()).await?;
+    if rows.is_empty() {
+        add_project_key(state, project_id, kind, 1, OffsetDateTime::now_utc()).await?;
+        rows = repo::enduser::project_signing_keys(&state.db, project_id, kind.as_str()).await?;
+    }
+    let now = OffsetDateTime::now_utc();
+    let current = rows
+        .iter()
+        .find(|row| row.signs_from <= now)
+        .ok_or_else(|| AppError::internal(format_args!("project {project_id} has no {} key", kind.as_str())))?;
+    let aad = Aad::AuthProjectSigningKey { project_id, kid: &current.kid, preview: kind == KeyKind::Preview };
+    let pkcs8 = state.keyring.open(&current.private_key_id, &current.private_sealed, aad)?;
+    let signer = Signer::from_pkcs8(current.kid.clone(), &pkcs8)?;
+    let public = rows.iter().map(|row| (row.kid.clone(), row.public_key.clone())).collect();
+    Ok(KeySet { signer, public })
+}
+
+/// Adds the key of `generation`, signing from `signs_from`; another replica
+/// may have added it first, which is the same.
+async fn add_project_key(
+    state: &AppState,
+    project_id: Uuid,
+    kind: KeyKind,
+    generation: i32,
+    signs_from: OffsetDateTime,
+) -> AppResult<bool> {
+    let key = generate()?;
+    let aad = Aad::AuthProjectSigningKey { project_id, kid: &key.kid, preview: kind == KeyKind::Preview };
+    let sealed = state.keyring.seal(&key.pkcs8, aad)?;
+    let added = repo::enduser::insert_project_signing_key(
+        &state.db,
+        project_id,
+        kind.as_str(),
+        generation,
+        &key.kid,
+        &key.public_key,
+        &sealed,
+        signs_from,
+    )
+    .await?;
+    Ok(added)
+}
+
+/// The key set of `rows` whose current key is `current`, opened with `aad`.
+fn key_set(keyring: &Keyring, current: &SigningKeyRow, aad: Aad<'_>, rows: &[SigningKeyRow]) -> AppResult<KeySet> {
+    let pkcs8 = keyring.open(&current.private_key_id, &current.private_sealed, aad)?;
     let signer = Signer::from_pkcs8(current.kid.clone(), &pkcs8)?;
     let mut public: Vec<(String, Vec<u8>)> = vec![(current.kid.clone(), current.public_key.clone())];
     public.extend(rows.iter().filter(|row| row.rotated_at.is_some()).map(|r| (r.kid.clone(), r.public_key.clone())));
@@ -223,6 +301,16 @@ pub async fn rotate_due(state: &AppState) -> AppResult<u64> {
         rotated += 1;
     }
     repo::enduser::delete_retired_signing_keys(&state.db, now - OVERLAP - Duration::hours(1)).await?;
+    // Projects' keys: the next generation is public at once and signs an
+    // hour later, so nothing has to be forgotten from a cache.
+    let due = repo::enduser::project_signing_keys_due(&state.db, now - ROTATE_AFTER, 50).await?;
+    for (project_id, kind, generation) in due {
+        let Some(kind) = KeyKind::parse(&kind) else { continue };
+        if add_project_key(state, project_id, kind, generation + 1, now + PUBLIC_BEFORE_SIGNING).await? {
+            rotated += 1;
+        }
+    }
+    repo::enduser::delete_retired_project_signing_keys(&state.db, now - OVERLAP - Duration::hours(1)).await?;
     Ok(rotated)
 }
 

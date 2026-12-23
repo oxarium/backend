@@ -174,11 +174,21 @@ pub struct Tenant {
     pub settings: crate::repo::enduser::WorkspaceAuthRow,
 }
 
+/// Whose signing keys a cached key set holds.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum KeyOwner {
+    /// The workspace's, for the hosted sign-in (until the project's issuer
+    /// takes over there too).
+    Workspace(Uuid),
+    /// A project's, of production or of its previews.
+    Project(Uuid, keys::KeyKind),
+}
+
 /// What this replica caches about sign-in hosts, keys and clients.
 pub struct EndUser {
     /// Sign-in host label → workspace (`None`: no such host), 5 s.
     pub tenants: TtlCache<String, Option<Arc<Tenant>>>,
-    pub keys: TtlCache<Uuid, Arc<keys::KeySet>>,
+    pub keys: TtlCache<KeyOwner, Arc<keys::KeySet>>,
     pub clients: TtlCache<(Uuid, String), Option<Arc<clients::Client>>>,
     /// Workspace → ref of its Workspace DB with the sign-in schema, 30 s.
     pub refs: TtlCache<Uuid, String>,
@@ -215,7 +225,7 @@ impl EndUser {
     /// Drops what this replica cached about a workspace (settings, keys or
     /// clients changed); other replicas follow within the TTLs.
     pub fn forget_workspace(&self, workspace_id: Uuid) {
-        self.keys.remove(&workspace_id);
+        self.keys.remove(&KeyOwner::Workspace(workspace_id));
         self.refs.remove(&workspace_id);
         self.tenants.remove_where(|t| t.as_ref().is_some_and(|t| t.workspace_id == workspace_id));
         self.clients.remove_where(|c| c.as_ref().is_some_and(|c| c.row.workspace_id == workspace_id));
@@ -360,12 +370,25 @@ async fn load_tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenan
 
 /// The workspace's keys, cached for a minute.
 pub async fn key_set(state: &AppState, workspace_id: Uuid) -> AppResult<Arc<keys::KeySet>> {
-    if let Some(cached) = state.enduser.keys.get(&workspace_id) {
+    let owner = KeyOwner::Workspace(workspace_id);
+    if let Some(cached) = state.enduser.keys.get(&owner) {
         return Ok(cached);
     }
     let epoch = state.enduser.keys.epoch();
     let loaded = Arc::new(keys::load(state, workspace_id).await?);
-    state.enduser.keys.insert_if_epoch(epoch, workspace_id, loaded.clone());
+    state.enduser.keys.insert_if_epoch(epoch, owner, loaded.clone());
+    Ok(loaded)
+}
+
+/// A project's keys of `kind`, cached for a minute; made on first use.
+pub async fn project_key_set(state: &AppState, project_id: Uuid, kind: keys::KeyKind) -> AppResult<Arc<keys::KeySet>> {
+    let owner = KeyOwner::Project(project_id, kind);
+    if let Some(cached) = state.enduser.keys.get(&owner) {
+        return Ok(cached);
+    }
+    let epoch = state.enduser.keys.epoch();
+    let loaded = Arc::new(keys::load_project(state, project_id, kind).await?);
+    state.enduser.keys.insert_if_epoch(epoch, owner, loaded.clone());
     Ok(loaded)
 }
 

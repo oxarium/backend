@@ -320,6 +320,104 @@ pub struct SigningKeyRow {
     pub rotated_at: Option<OffsetDateTime>,
 }
 
+/// A key of a project (auth.md "Signing keys"): public from `created_at`,
+/// signing from `signs_from`.
+#[derive(Clone, Debug, FromRow)]
+pub struct ProjectKeyRow {
+    pub generation: i32,
+    pub kid: String,
+    pub public_key: Vec<u8>,
+    pub private_key_id: String,
+    pub private_sealed: Vec<u8>,
+    pub signs_from: OffsetDateTime,
+}
+
+/// Every key of a project's `kind` (`production` or `preview`), the newest
+/// generation first: all of them are public.
+pub async fn project_signing_keys(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    kind: &str,
+) -> Result<Vec<ProjectKeyRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT generation, kid, public_key, private_key_id, private_sealed, signs_from \
+           FROM auth_project_signing_keys WHERE project_id = $1 AND kind = $2 ORDER BY generation DESC LIMIT 10",
+    )
+    .bind(project_id)
+    .bind(kind)
+    .fetch_all(db)
+    .await
+}
+
+/// Adds a project's key of `generation`, signing from `signs_from`, unless
+/// another replica added that generation first (`false`; read it then).
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_project_signing_key(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    kind: &str,
+    generation: i32,
+    kid: &str,
+    public_key: &[u8],
+    private: &Sealed,
+    signs_from: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO auth_project_signing_keys \
+                (id, project_id, kind, generation, kid, public_key, private_key_id, private_sealed, signs_from) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project_id)
+    .bind(kind)
+    .bind(generation)
+    .bind(kid)
+    .bind(public_key)
+    .bind(&private.key_id)
+    .bind(&private.blob)
+    .bind(signs_from)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Projects' newest keys that began to sign before `before`: (project, kind,
+/// generation) whose successor is due.
+pub async fn project_signing_keys_due(
+    db: impl PgExecutor<'_>,
+    before: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<(Uuid, String, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT k.project_id, k.kind, k.generation FROM auth_project_signing_keys k \
+          WHERE k.signs_from < $1 \
+            AND NOT EXISTS (SELECT 1 FROM auth_project_signing_keys n \
+                             WHERE n.project_id = k.project_id AND n.kind = k.kind AND n.generation > k.generation) \
+          ORDER BY k.signs_from LIMIT $2",
+    )
+    .bind(before)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Deletes the keys whose successor began to sign before `before`.
+pub async fn delete_retired_project_signing_keys(
+    db: impl PgExecutor<'_>,
+    before: OffsetDateTime,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "DELETE FROM auth_project_signing_keys k \
+          WHERE EXISTS (SELECT 1 FROM auth_project_signing_keys n \
+                         WHERE n.project_id = k.project_id AND n.kind = k.kind AND n.generation > k.generation \
+                           AND n.signs_from < $1)",
+    )
+    .bind(before)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 pub async fn current_signing_key(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM auth_signing_keys WHERE workspace_id = $1 AND rotated_at IS NULL")
         .bind(workspace_id)
