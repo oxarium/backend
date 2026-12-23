@@ -581,9 +581,10 @@ pub const ACCOUNTS: &str = "auth_0005_accounts";
 ///
 /// - `set_by` of an account's own password and of an identity: `user`,
 ///   `admin`, `key`, `import`; null for those made before (not known).
-/// - `auth_private.account_events`: what happened to an account (a password
-///   ended by a join, an address confirmed or changed, a way in added or
-///   removed, joined, banned, unbanned), written in the transaction of the
+/// - `auth_private.account_events`: what happened to an account, with the
+///   kinds of the API (`EndUserEvent.kind`: address confirmed or changed,
+///   password set or ended, a way in added or removed, joined, banned,
+///   unbanned; `by` and `way` in `data`), written in the transaction of the
 ///   change. No address, no secret, no IP address in it. The newest 100 of
 ///   an account stay.
 /// - Two bans: the project's (`consents.banned_until`, `infinity` until
@@ -606,8 +607,8 @@ CREATE TABLE IF NOT EXISTS auth_private.account_events (
     project_id uuid NOT NULL,
     user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
     at         timestamptz NOT NULL DEFAULT now(),
-    kind       text NOT NULL CHECK (kind IN ('password_ended', 'address_confirmed', 'address_changed',
-                   'way_in_added', 'way_in_removed', 'joined', 'banned', 'unbanned')),
+    kind       text NOT NULL CHECK (kind IN ('address_confirmed', 'address_changed', 'password_set',
+                   'password_ended', 'way_added', 'way_removed', 'joined', 'banned', 'unbanned')),
     data       jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(data) = 'object' AND pg_column_size(data) <= 2048)
 );
 CREATE INDEX IF NOT EXISTS account_events_account_idx ON auth_private.account_events (project_id, user_id, at DESC);
