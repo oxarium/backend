@@ -554,6 +554,21 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
+    // A session on these pages always means a proven address
+    // (docs/auth-parity.md rule 5): a person whose address nobody proved (an
+    // import's `confirmed: false`) gets the code page first, as a code
+    // sign-in does; the code marks the address and opens the session.
+    if !user.email_verified {
+        let code_id = Uuid::now_v7();
+        return match send_code(&state, &ctx, &c, &pre, code_id, &email, Purpose::SignIn).await {
+            Ok(_) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
+            Err(CodeError::Mail) => again(T::MailFailed, StatusCode::SERVICE_UNAVAILABLE),
+            Err(CodeError::App(err)) if err.code() == crate::error::ErrorCode::MailQuotaExceeded => {
+                again(T::MailQuota, StatusCode::TOO_MANY_REQUESTS)
+            }
+            Err(CodeError::App(err)) => failure_page(&ctx, c.lang, err),
+        };
+    }
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),

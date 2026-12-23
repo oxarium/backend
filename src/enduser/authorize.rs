@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, token_hash};
+use crate::enduser::member::Waiting;
 use crate::enduser::pages::{Page, T, html, html_to, origin_of};
 use crate::enduser::store::{self, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
@@ -357,12 +358,13 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     if form.get("decision").map(String::as_str) != Some("allow") {
         return deny(&ctx, &flow, "access_denied");
     }
-    // Entering takes over the account that waits for the address (rule 5).
+    // Entering takes over the account that waits for the address (rule 5);
+    // its ban comes along and stops here, as any account's.
     let project = client.row.project_id;
-    if let Err(err) =
-        crate::enduser::member::join_waiting(&mut conn, project, session.user.id, &session.user.email).await
-    {
-        return failure_page(&ctx, lang, err.into());
+    match crate::enduser::member::join_waiting(&mut conn, project, session.user.id, &session.user.email).await {
+        Ok(Waiting::Banned | Waiting::Joined { banned: true }) => return banned(&ctx, &client, lang, &flow),
+        Ok(_) => {}
+        Err(err) => return failure_page(&ctx, lang, err.into()),
     }
     match store::consent(&mut conn, &ctx.macs, &session.user, project, &flow.scope).await {
         Ok(consented) => {

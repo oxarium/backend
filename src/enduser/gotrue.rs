@@ -35,6 +35,7 @@ use crate::enduser::clients::Client;
 use crate::enduser::connect;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
+use crate::enduser::member::Waiting;
 use crate::enduser::pages::{T, html_to, origin_of};
 use crate::enduser::session::{self, ForApp, Proof, Refused};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
@@ -626,8 +627,10 @@ async fn verified_user(
     }
     match store::user_by_verified_email(conn, &ctx.macs, &code.email, flow.n, "email", Some(project)).await? {
         Some(user) if user.active() => {
-            crate::enduser::member::join_waiting(conn, project, user.id, &user.email).await?;
-            Ok(user)
+            match crate::enduser::member::join_waiting(conn, project, user.id, &user.email).await? {
+                Waiting::Banned | Waiting::Joined { banned: true } => Err(Error::banned()),
+                _ => Ok(user),
+            }
         }
         Some(_) => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
         None => Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "signup_disabled", "Signups not allowed")),
