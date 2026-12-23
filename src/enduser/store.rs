@@ -283,7 +283,8 @@ pub async fn rehash(conn: &mut Conn, user_id: Uuid, rehash: &Rehash) -> DbResult
 /// Gives a ban kept for `address` back (docs/auth-parity.md "A ban
 /// outlives what its user deletes"): with `project` `None` the
 /// workspace's to the person with the address, else that project's to
-/// their account there. For the pipeline that made the person or the
+/// the account with the address there (`consents_project_email_key`: also
+/// an account whose holder has no address). For the pipeline that made the person or the
 /// account, after it was made; a row goes once it is given back, a longer
 /// ban stays. The one place that reads `auth_private.kept_bans`.
 pub(crate) fn give_back_bans(
@@ -317,7 +318,7 @@ pub(crate) fn give_back_bans(
                    UPDATE auth.consents c SET banned_until = greatest(c.banned_until, k.banned_until), \
                           updated_at = now() \
                      FROM auth_private.kept_bans k \
-                    WHERE c.user_id = (SELECT id FROM auth.users WHERE email = $1) AND c.project_id = $3 \
+                    WHERE c.project_id = $3 AND c.email = $1 \
                       AND k.project_id = $3 AND k.address_hash = decode($2, 'hex') AND k.banned_until > now() \
                    RETURNING k.project_id, k.address_hash) \
                  {gone}"
