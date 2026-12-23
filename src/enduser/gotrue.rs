@@ -564,6 +564,13 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     {
         PasswordOutcome::Valid { user, rehash, guess, keys } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+            // The person's own password goes first and takes over an
+            // account that waits here for their address (auth.md "Sign-up",
+            // rule 5); a stranger's sign-up ends as it joins (rule 3).
+            match crate::enduser::member::join_waiting(&mut conn, client.row.project_id, user.id, &user.email).await? {
+                Waiting::Banned | Waiting::Joined { banned: true } => return Err(Error::banned()),
+                _ => {}
+            }
             let proof = Proof { user: &user, amr: "pwd", limits: Some(keys), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
@@ -572,6 +579,9 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         PasswordOutcome::Wrong => Err(Error::invalid_credentials()),
         PasswordOutcome::TooMany => Err(Error::rate_limited()),
         PasswordOutcome::Inactive => Err(Error::banned()),
+        PasswordOutcome::NotConfirmed => {
+            Err(Error::new(StatusCode::BAD_REQUEST, "email_not_confirmed", "Email not confirmed"))
+        }
     }
 }
 

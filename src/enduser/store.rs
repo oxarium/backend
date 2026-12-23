@@ -154,6 +154,10 @@ pub struct PasswordCheck {
     hash_project: Option<Uuid>,
     pub user_failures: i64,
     pub address_failures: i64,
+    /// At a project's API: the password of the newest sign-up that waits
+    /// for the address there.
+    #[serde(default)]
+    pub waiting_hash: Option<String>,
 }
 
 impl PasswordCheck {
@@ -251,6 +255,10 @@ pub async fn password_check(
          SELECT jsonb_build_object( \
            'user', (SELECT {user} FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
            'hash', (SELECT hash FROM pw), 'hash_project', (SELECT project_id FROM pw), \
+           'waiting_hash', (SELECT ch.password_hash FROM auth_private.challenges ch \
+                             WHERE $5::boolean AND ch.kind = 'signup' AND ch.project_id = $4::uuid AND ch.email = $1 \
+                               AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                             ORDER BY ch.created_at DESC LIMIT 1), \
            'user_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_user' AND key = decode($2, 'hex') AND at > now() - interval '{window} minutes'), \
            'address_failures', (SELECT count(*) FROM auth_private.attempts \

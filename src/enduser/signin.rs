@@ -460,6 +460,10 @@ pub(crate) enum PasswordOutcome {
     /// Right password, but the user may not sign in: banned, as a person or
     /// by the project signed in to.
     Inactive,
+    /// At a project's API: not the account's or the person's password, but
+    /// the newest waiting sign-up's for the address (auth.md "Sign-up":
+    /// `email_not_confirmed`). Not a failure.
+    NotConfirmed,
 }
 
 /// Checks an email and password against the limits of auth.md: unknown users
@@ -512,6 +516,17 @@ pub(crate) async fn check_password(
     let stored = check.user.as_ref().and(check.hash.clone());
     let source = check.source();
     let verified = state.passwords.verify(password.clone(), stored).await?;
+    // At a project's API always a second hash: the newest waiting sign-up's
+    // password, else a dummy, so the time tells nothing (rule 6). The
+    // person's password went first: a stranger's sign-up does not lock them
+    // out (rule 5).
+    let waiting = match way {
+        store::PasswordWay::Api => state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid,
+        store::PasswordWay::Pages => false,
+    };
+    if waiting && !verified.valid {
+        return Ok(PasswordOutcome::NotConfirmed);
+    }
     let known = check.user.is_some();
     let mut over = false;
     if verified.valid && limits == Recheck::Here {
@@ -573,7 +588,10 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project, store::PasswordWay::Pages).await;
     let (user, rehash, _guess, failure) = match outcome {
         Ok(PasswordOutcome::Valid { user, rehash, guess, keys }) => (user, rehash, guess, keys),
-        Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
+        // Only a project's API reads a waiting sign-up's password.
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::NotConfirmed) => {
+            return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
+        }
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
         Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),
         Err(err) => return failure_page(&ctx, c.lang, err),

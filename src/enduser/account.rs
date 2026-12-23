@@ -617,7 +617,7 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
             let text = crate::enduser::pages::t(lang, T::TooMany);
             return again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await;
         }
-        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive) => {
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive | PasswordOutcome::NotConfirmed) => {
             return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
         }
         Err(err) => return failure_page(&ctx, lang, err),

@@ -1034,8 +1034,16 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     shapes.push(signup_shape(&r.body, NEW));
     assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{shapes:#?}");
 
-    // Before the confirmation the account cannot sign in.
-    assert_eq!(site.password_at_a(NEW, PASSWORD).await.status, StatusCode::BAD_REQUEST);
+    // Before the confirmation the right password is `email_not_confirmed`, a wrong one `invalid_credentials`.
+    let r = site.password_at_a(NEW, PASSWORD).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("email_not_confirmed")),
+        "{}",
+        r.text
+    );
+    let r = site.password_at_a(NEW, "not the password at all").await;
+    assert_eq!(r.body["code"], "invalid_credentials", "{}", r.text);
     let (code, _) = site.mail(NEW);
     let verify = json!({ "email": NEW, "token": code, "type": "signup" });
     let host = api_host(&site.a);
@@ -1235,5 +1243,41 @@ async fn the_mail_limits_count_calls_for_every_kind_of_address() {
     }
     let live = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE consumed_at IS NULL").await;
     assert_eq!(live, 1, "only the known address got a code");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Sign-up": a person's own password goes first, so a stranger's sign-up that waits for their address in a
+/// project does not lock them out; they enter and take the waiting account over.
+#[tokio::test]
+async fn a_persons_password_gets_in_while_a_strangers_sign_up_waits() {
+    let site = site().await;
+    const PERSON: &str = "pia@example.test";
+    let person = site.stack.user(PERSON).await;
+    let hash = site.stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
+        .bind(person)
+        .bind(hash)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let body = json!({ "email": PERSON, "password": "the strangers own pass", "code_challenge": challenge,
+                       "code_challenge_method": "s256" });
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.password_at_a(PERSON, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "the person's own password: {}", r.text);
+    let user_id: Uuid = sqlx::query_scalar("SELECT user_id FROM auth.consents WHERE project_id = $1 AND email = $2")
+        .bind(site.a_id)
+        .bind(PERSON)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(user_id, person, "the waiting account joined the person");
+    let r = site.password_at_a(PERSON, "the strangers own pass").await;
+    assert_eq!(r.body["code"], "invalid_credentials", "the stranger's sign-up ended as it joined: {}", r.text);
     site.stack.teardown().await;
 }
