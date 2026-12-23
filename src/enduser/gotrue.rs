@@ -50,6 +50,7 @@ use crate::wsdb::{Conn, statement};
 
 /// Every token of the adapter carries these scopes.
 mod signup;
+mod user;
 
 const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
@@ -70,7 +71,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/resend", post(signup::resend))
         .route("/auth/v1/verify", get(link_page).post(verify_otp))
         .route("/auth/v1/verify/link", post(link))
-        .route("/auth/v1/user", get(user))
+        .route("/auth/v1/user", get(user).put(user::update_user))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
         .route("/auth/v1/settings", get(settings))

@@ -1516,6 +1516,48 @@ pub fn gotrue_user_json(project: &str) -> String {
     )
 }
 
+/// `updateUser({ data })`: opens a transaction block and locks the account
+/// `sub` of `project` while session `session` lasts; its own
+/// `user_metadata` (not the person's name and picture the user object
+/// shows). `None`: no such account, and the block is rolled back.
+/// [`write_account_metadata`] ends the block.
+pub async fn lock_account_metadata(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    session: Uuid,
+) -> DbResult<Option<Value>> {
+    #[derive(Deserialize)]
+    struct Locked {
+        metadata: Value,
+    }
+    let sql = format!(
+        "SELECT jsonb_build_object('metadata', c.user_metadata) FROM auth.consents c \
+           JOIN auth_private.sessions s ON s.user_id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND s.id = $3 AND s.expires_at > now() AND {consented} \
+            FOR UPDATE OF c",
+        consented = super::users::consented("c"),
+    );
+    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![project, sub, session])]).await?;
+    let locked = results.last().map(rows::<Locked>).transpose()?.and_then(|r| r.into_iter().next());
+    if locked.is_none() {
+        conn.rollback().await?;
+    }
+    Ok(locked.map(|l| l.metadata))
+}
+
+/// Writes the account's `user_metadata` and commits the block that
+/// [`lock_account_metadata`] opened.
+pub async fn write_account_metadata(conn: &mut Conn, project: Uuid, sub: Uuid, metadata: &Value) -> DbResult<()> {
+    let sql = format!(
+        "UPDATE auth.consents c SET user_metadata = $3::jsonb, updated_at = now() \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2"
+    );
+    conn.run(&[statement(&sql, params![project, sub, metadata.to_string()]), statement("COMMIT", Vec::new())])
+        .await
+        .map(|_| ())
+}
+
 /// The user of a GoTrue bearer token: its object, or that a ban (the
 /// person's or the project's) keeps it out.
 #[derive(Debug, Deserialize)]

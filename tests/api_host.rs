@@ -1590,3 +1590,39 @@ async fn links_live_by_purpose_and_limits_count_per_purpose() {
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the same purpose within 60 s: {}", r.text);
     site.stack.teardown().await;
 }
+
+/// auth.md "`updateUser`": `data` merges into the account's `user_metadata` at the top level and `null` removes a key;
+/// past 16 KiB it is `422 validation_failed`; `phone` is `422 phone_provider_disabled`; a preview changes nothing.
+#[tokio::test]
+async fn update_user_merges_data() {
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {access}");
+    let host = api_host(&site.a);
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let put = |body: Value| site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(body));
+    let r = put(json!({ "data": { "theme": "dark", "lang": "id" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user_metadata"]["theme"], "dark", "{}", r.text);
+    let r = put(json!({ "data": { "theme": null, "plan": "free" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user_metadata"].get("theme"), None, "{}", r.text);
+    assert_eq!(
+        (r.body["user_metadata"]["lang"].clone(), r.body["user_metadata"]["plan"].clone()),
+        (json!("id"), json!("free"))
+    );
+    let r = put(json!({ "data": { "bio": "x".repeat(16 * 1024) } })).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")),
+        "{}",
+        r.text
+    );
+    let r = put(json!({ "phone": "6281234567890" })).await;
+    assert_eq!(r.body["code"], "phone_provider_disabled", "{}", r.text);
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.body["user_metadata"]["plan"], "free", "{}", r.text);
+    site.stack.teardown().await;
+}
