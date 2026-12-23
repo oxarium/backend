@@ -104,6 +104,9 @@ pub struct DatabaseConfig {
     pub router_image: Option<String>,
     /// Replicas of `db-router` when it is first created (operators may change it).
     pub router_replicas: u32,
+    /// `db-router`'s memory limit (`ROUTER_MEMORY_MB`): its caps follow from it
+    /// (fleet-protocol.md "The routers bound themselves").
+    pub router_memory_mb: u32,
     /// Port of the routers' `control` listener on their advertise address.
     pub router_control_port: u16,
     pub backup: Option<BackupStorage>,
@@ -238,6 +241,8 @@ pub struct ComputeConfig {
     pub preview_limit: u32,
     pub http_router_image: Option<String>,
     pub http_router_replicas: u32,
+    /// `http-router`'s memory limit (`HTTP_ROUTER_MEMORY_MB`), as `router_memory_mb`.
+    pub http_router_memory_mb: u32,
     /// Operator-supplied certificate for `*.<apps_domain>` (PEM files, read at start).
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
@@ -904,6 +909,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     let postgres_image = image("POSTGRES_IMAGE", errors);
     let router_image = image("ROUTER_IMAGE", errors);
     let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
+    let router_memory_mb = parse_num(get("ROUTER_MEMORY_MB"), 256, 64..=16384, "ROUTER_MEMORY_MB", errors);
     let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
 
     let s3 = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -1027,6 +1033,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         postgres_image,
         router_image,
         router_replicas,
+        router_memory_mb,
         router_control_port,
         backup,
         free,
@@ -1133,6 +1140,8 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     let builder_image = optional_image("BUILDER_IMAGE");
     let static_base_image = optional_image("STATIC_BASE_IMAGE");
     let http_router_replicas = parse_num(get("HTTP_ROUTER_REPLICAS"), 1, 0..=100, "HTTP_ROUTER_REPLICAS", errors);
+    let http_router_memory_mb =
+        parse_num(get("HTTP_ROUTER_MEMORY_MB"), 256, 64..=16384, "HTTP_ROUTER_MEMORY_MB", errors);
     let tls_cert_file = text("APPS_TLS_CERT_FILE");
     let tls_key_file = text("APPS_TLS_KEY_FILE");
     if tls_cert_file.is_some() != tls_key_file.is_some() {
@@ -1198,6 +1207,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         preview_limit: parse_num(get("PREVIEW_LIMIT"), 10, 0..=100, "PREVIEW_LIMIT", errors),
         http_router_image,
         http_router_replicas,
+        http_router_memory_mb,
         tls_cert_file,
         tls_key_file,
         sandbox,
@@ -2013,6 +2023,7 @@ mod tests {
         assert!(!cfg.compute.enabled(), "off until APPS_DOMAIN and HTTP_ROUTER_IMAGE are set");
         assert_eq!(cfg.compute.sandbox, Sandbox::Gvisor);
         assert_eq!(cfg.compute.http_router_replicas, 1);
+        assert_eq!((cfg.compute.http_router_memory_mb, cfg.database.router_memory_mb), (256, 256));
         assert_eq!(cfg.compute.drain, Duration::from_secs(30));
         assert!(!cfg.compute.build_on_system_node);
         let free = &cfg.compute.free;
