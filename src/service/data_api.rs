@@ -145,6 +145,42 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
     view(state, &project, &row).await
 }
 
+#[derive(Debug, Serialize)]
+pub struct DataApiObjectList {
+    pub data: Vec<serde_json::Value>,
+    pub truncated: bool,
+    pub rls_tables: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ObjectsQuery {
+    pub environment_id: Option<String>,
+}
+
+/// What the Data API opens in one environment's database, read from its catalogue (while it is
+/// off: what switching on would open).
+pub async fn objects(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    query: ObjectsQuery,
+) -> AppResult<DataApiObjectList> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::DataApiRead, project.id)?;
+    let environment_id = match query.environment_id.as_deref() {
+        None | Some("") => return Err(AppError::field("environment_id", "required")),
+        Some(raw) => raw.parse::<Uuid>().map_err(|_| AppError::field("environment_id", "invalid_format"))?,
+    };
+    let environments = repo::data_api::environments(&state.db, project.id).await?;
+    let env = environments.iter().find(|e| e.environment_id == environment_id).ok_or_else(AppError::not_found)?;
+    let Some(db_ref) = env.db_ref.as_deref() else {
+        return Err(AppError::database_not_ready("This environment has no database."));
+    };
+    let setting = repo::data_api::get_or_default(&state.db, project.id).await?;
+    let (data, truncated, rls_tables) = crate::db::data_api::objects(state, db_ref, &setting.schemas).await?;
+    Ok(DataApiObjectList { data, truncated, rls_tables })
+}
+
 /// The request applied to the setting, or the field errors.
 fn apply(before: &DataApiRow, req: &DataApiUpdate) -> Result<DataApiRow, Vec<FieldError>> {
     let mut errors = Vec::new();

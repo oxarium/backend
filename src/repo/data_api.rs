@@ -135,7 +135,7 @@ pub struct EnvironmentState {
 
 pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<EnvironmentState>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.id AS environment_id, e.name, e.kind::text AS kind, d.id AS database_id, d.db_ref, \
+        "SELECT e.id AS environment_id, e.name, e.kind::text AS kind, d.id AS database_id, d.ref AS db_ref, \
                 i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error \
            FROM environments e \
            LEFT JOIN databases d ON d.environment_id = e.id AND d.kind = 'project' AND d.deleted_at IS NULL \

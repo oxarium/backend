@@ -5286,24 +5286,43 @@ async fn the_data_api_switch_reaches_the_spec() {
     }
 
     // Production has a table with RLS: the switch asks about the app's server.
-    c.query(
-        auth,
-        id,
-        json!({ "sql": "CREATE TABLE notes (id int); ALTER TABLE notes ENABLE ROW LEVEL SECURITY", "read_only": false }),
-    )
-    .await;
-    let rls = c
-        .query(auth, id, json!({ "sql": "SELECT count(*) FROM pg_class WHERE relrowsecurity AND relname = 'notes'" }))
-        .await;
-    if rls.body["rows"][0][0] != "1" {
-        // One statement per query: make the table first, then switch RLS on.
-        c.query(auth, id, json!({ "sql": "CREATE TABLE notes (id int)", "read_only": false }))
-            .await
-            .assert(StatusCode::OK, "");
-        c.query(auth, id, json!({ "sql": "ALTER TABLE notes ENABLE ROW LEVEL SECURITY", "read_only": false }))
-            .await
-            .assert(StatusCode::OK, "");
+    for sql in ["CREATE TABLE notes (id int)", "ALTER TABLE notes ENABLE ROW LEVEL SECURITY"] {
+        c.query(auth, id, json!({ "sql": sql, "read_only": false })).await.assert(StatusCode::OK, "");
     }
+    // What switching on would open: a table with RLS (no policy yet), a table without, a view.
+    c.query(auth, id, json!({ "sql": "CREATE TABLE open_items (id int)", "read_only": false }))
+        .await
+        .assert(StatusCode::OK, "");
+    c.query(auth, id, json!({ "sql": "CREATE VIEW item_view AS SELECT 1 AS one", "read_only": false }))
+        .await
+        .assert(StatusCode::OK, "");
+    let objects = format!("{path}/objects?environment_id={prod}");
+    let r = app.get(&objects, auth).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["rls_tables"], 1, "{}", r.text);
+    assert_eq!(r.body["truncated"], false);
+    let object = |name: &str| {
+        r.body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}: {}", r.text))
+    };
+    // Roles are the test server's, shared by every test: `anon` may exist already, and then the
+    // table without grants is "revoked" instead of getting the defaults.
+    assert_ne!(object("notes")["reason"], "rls_off", "{}", r.text);
+    assert_eq!(object("notes")["rls"], true);
+    assert_eq!(
+        (object("open_items")["state"].clone(), object("open_items")["reason"].clone()),
+        (json!("closed"), json!("rls_off"))
+    );
+    assert_eq!(object("open_items")["anon"], json!([]));
+    assert_eq!(object("item_view")["reason"], "not_security_invoker");
+    app.get(&format!("{path}/objects"), auth).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    app.get(&format!("{path}/objects?environment_id={}", Uuid::now_v7()), auth).await.assert(StatusCode::NOT_FOUND, "");
+
     let r = app.patch(&path, auth, json!({ "enabled": true })).await;
     r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);

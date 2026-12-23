@@ -1,13 +1,13 @@
 //! The Data API's setting (openapi.yaml tag `data-api`).
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
-use crate::service::data_api::{self as service, DataApiUpdate};
+use crate::service::data_api::{self as service, DataApiUpdate, ObjectsQuery};
 use crate::state::AppState;
 
 pub async fn get(
@@ -25,4 +25,13 @@ pub async fn patch(
     ApiJson(req): ApiJson<DataApiUpdate>,
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::patch(&state, &caller, path_id(&project_id)?, req).await?))
+}
+
+pub async fn objects(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+    Query(query): Query<ObjectsQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::objects(&state, &caller, path_id(&project_id)?, query).await?))
 }
