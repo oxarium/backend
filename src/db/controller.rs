@@ -1296,8 +1296,15 @@ async fn queue_migrations(conn: &mut PgConnection, effects: &mut Effects) -> App
         } else {
             None
         };
+        // `views_0003_production` fills the production environment of every
+        // project in the same script as the views that read it.
+        let production = if pending.iter().any(|m| migrations::needs_production(m)) {
+            Some(repo::enduser::production_environments(&mut *conn, c.id).await?)
+        } else {
+            None
+        };
         // All pending migrations in one operation (e2e B10).
-        let Some((name, sql)) = migration_batch(&pending, verifier.as_deref()) else { continue };
+        let Some((name, sql)) = migration_batch(&pending, verifier.as_deref(), production.as_deref()) else { continue };
         let mut tx = conn.begin().await?;
         repo::fleet::lock_nodes(&mut tx, &[c.node_id]).await?;
         let queued = repo::databases::insert_operation(
@@ -1329,11 +1336,15 @@ const BATCH_SQL_MAX: usize = 448 * 1024;
 /// the node's `_platform.system_migrations` lists all of them. Stops before
 /// a migration that cannot be rendered yet (no `platform` verifier) or that
 /// would make the script too large.
-fn migration_batch(pending: &[&migrations::SystemMigration], verifier: Option<&str>) -> Option<(&'static str, String)> {
+fn migration_batch(
+    pending: &[&migrations::SystemMigration],
+    verifier: Option<&str>,
+    production: Option<&[(Uuid, Uuid)]>,
+) -> Option<(&'static str, String)> {
     let mut parts: Vec<(&'static str, String)> = Vec::new();
     let mut bytes = 0;
     for m in pending {
-        let Some(sql) = migrations::render(m, verifier) else { break };
+        let Some(sql) = migrations::render(m, verifier, production) else { break };
         if !parts.is_empty() && bytes + sql.len() > BATCH_SQL_MAX {
             break;
         }
@@ -1386,17 +1397,23 @@ mod tests {
         use crate::domain::DatabaseKind;
         let all: Vec<_> = migrations::for_kind(DatabaseKind::Workspace, true).collect();
         // Without the `platform` verifier the batch stops before the auth migrations.
-        let Some((last, sql)) = migration_batch(&all, None) else { panic!("no batch") };
+        let Some((last, sql)) = migration_batch(&all, None, None) else { panic!("no batch") };
         assert_eq!(last, "0003_workspace_users_view_read");
         assert_eq!(batch_names(&sql), ["0001_platform", "0002_workspace_schemas", "0003_workspace_users_view_read"]);
         assert_eq!(sql.matches("INSERT INTO _platform.system_migrations").count(), 2, "the last is the agent's");
         assert!(sql.contains("VALUES ('0001_platform') ON CONFLICT DO NOTHING"));
         let verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
-        let Some((last, sql)) = migration_batch(&all[3..], Some(verifier)) else { panic!("no auth batch") };
+        let production = [(Uuid::from_u128(1), Uuid::from_u128(2))];
+        let Some((last, sql)) = migration_batch(&all[3..], Some(verifier), Some(&production)) else {
+            panic!("no auth batch")
+        };
         assert_eq!(Some(last), all.last().map(|m| m.name));
         assert_eq!(batch_names(&sql), all[3..].iter().map(|m| m.name).collect::<Vec<_>>());
         assert!(sql.len() < 512 * 1024);
-        assert_eq!(migration_batch(&all[3..4], None), None, "nothing renderable");
+        assert_eq!(migration_batch(&all[3..4], None, None), None, "nothing renderable");
+        // Without the production environments the batch stops before the views that need them.
+        let Some((last, _)) = migration_batch(&all[3..], Some(verifier), None) else { panic!("no batch") };
+        assert_eq!(last, migrations::VIEWS_PROJECTS);
         // An operation of an older control plane carries no markers.
         assert!(batch_names("CREATE SCHEMA x;\n-- oxarium:system_migration nope\n").is_empty());
     }

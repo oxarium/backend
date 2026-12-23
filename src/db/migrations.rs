@@ -177,12 +177,21 @@ $$;
         auth_only: true,
         sql: crate::enduser::schema::PROJECT_VIEWS_SQL,
     },
+    SystemMigration {
+        name: VIEWS_PRODUCTION,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::PRODUCTION_VIEWS_SQL,
+    },
 ];
 
 /// Name of the migration that makes every platform view a security barrier.
 pub const VIEWS_BARRIER: &str = "views_0001_barrier";
 /// Name of the migration that shows a project only its own accounts.
 pub const VIEWS_PROJECTS: &str = "views_0002_projects";
+/// Name of the migration after which each login reads the payments of its own
+/// kind of environment (`auth.project_roles.production_environment_id`).
+pub const VIEWS_PRODUCTION: &str = "views_0003_production";
 
 /// The migrations a database of `kind` needs, in order (`auth`: the
 /// workspace has end-user sign-in enabled).
@@ -195,18 +204,42 @@ pub fn count(kind: DatabaseKind, auth: bool) -> usize {
 }
 
 /// The SQL of a migration for one database: `auth_0001_platform_role`
-/// carries the role's SCRAM verifier (`None` without one: not ready yet).
-pub fn render(migration: &SystemMigration, platform_verifier: Option<&str>) -> Option<String> {
-    use crate::enduser::schema::VERIFIER_PLACEHOLDER;
-    if !migration.sql.contains(VERIFIER_PLACEHOLDER) {
-        return Some(migration.sql.to_owned());
+/// carries the role's SCRAM verifier (`None` without one: not ready yet),
+/// `views_0003_production` the production environment of each project of the
+/// workspace (`None`: not looked up).
+pub fn render(
+    migration: &SystemMigration,
+    platform_verifier: Option<&str>,
+    production: Option<&[(uuid::Uuid, uuid::Uuid)]>,
+) -> Option<String> {
+    use crate::enduser::schema::{PRODUCTION_PLACEHOLDER, VERIFIER_PLACEHOLDER};
+    let mut sql = migration.sql.to_owned();
+    if sql.contains(VERIFIER_PLACEHOLDER) {
+        let verifier = platform_verifier?;
+        // A verifier is `SCRAM-SHA-256$<n>:<base64>$<base64>:<base64>`.
+        let safe = verifier.starts_with("SCRAM-SHA-256$")
+            && verifier.len() <= 200
+            && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || b"$:+/=-".contains(&b));
+        if !safe {
+            return None;
+        }
+        sql = sql.replace(VERIFIER_PLACEHOLDER, verifier);
     }
-    let verifier = platform_verifier?;
-    // A verifier is `SCRAM-SHA-256$<n>:<base64>$<base64>:<base64>`.
-    let safe = verifier.starts_with("SCRAM-SHA-256$")
-        && verifier.len() <= 200
-        && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || b"$:+/=-".contains(&b));
-    safe.then(|| migration.sql.replace(VERIFIER_PLACEHOLDER, verifier))
+    if sql.contains(PRODUCTION_PLACEHOLDER) {
+        // Only ids, written by us: a uuid prints as hex and dashes, nothing a
+        // string literal would need escaped.
+        let list: Vec<serde_json::Value> = production?
+            .iter()
+            .map(|(project, environment)| serde_json::json!({ "project_id": project, "environment_id": environment }))
+            .collect();
+        sql = sql.replace(PRODUCTION_PLACEHOLDER, &serde_json::Value::Array(list).to_string());
+    }
+    Some(sql)
+}
+
+/// Whether a migration's SQL needs the workspace's production environments.
+pub fn needs_production(migration: &SystemMigration) -> bool {
+    migration.sql.contains(crate::enduser::schema::PRODUCTION_PLACEHOLDER)
 }
 
 /// Schemas the console and schema browser flag as platform-owned.
@@ -226,13 +259,15 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 13);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_PROJECTS));
+        assert_eq!(count(DatabaseKind::Workspace, true), 14);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_PRODUCTION));
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::SIGN_IN < crate::billing::schema::LEDGER);
-        // Sign-in waits for the last of them (one batch).
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::enduser::schema::LATEST));
+        // `LATEST` is the last one sign-in reads or writes; the views of
+        // payments after it are not waited for by sign-in.
+        assert_eq!(crate::enduser::schema::LATEST, VIEWS_PROJECTS);
+        assert!(crate::enduser::schema::LATEST < VIEWS_PRODUCTION);
         assert!(crate::enduser::schema::USERS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNTS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNT_EVENTS < crate::billing::schema::LEDGER);
@@ -241,12 +276,32 @@ mod tests {
     #[test]
     fn the_platform_verifier_is_rendered_only_when_well_formed() {
         let role = &MIGRATIONS[3];
-        assert_eq!(render(role, None), None);
-        assert_eq!(render(role, Some("x'; DROP ROLE app; --")), None);
+        assert_eq!(render(role, None, None), None);
+        assert_eq!(render(role, Some("x'; DROP ROLE app; --"), None), None);
         let verifier = "SCRAM-SHA-256$4096:c2FsdHNhbHQ=$c3RvcmVk:c2VydmVy";
-        let Some(sql) = render(role, Some(verifier)) else { panic!("render") };
+        let Some(sql) = render(role, Some(verifier), None) else { panic!("render") };
         assert!(sql.contains(&format!("PASSWORD '{verifier}'")));
         assert!(!sql.contains("{{"));
-        assert_eq!(render(&MIGRATIONS[0], None).as_deref(), Some(MIGRATIONS[0].sql));
+        assert_eq!(render(&MIGRATIONS[0], None, None).as_deref(), Some(MIGRATIONS[0].sql));
+    }
+
+    #[test]
+    fn the_production_environments_are_rendered_as_a_json_list() {
+        let Some(views) = MIGRATIONS.iter().find(|m| m.name == VIEWS_PRODUCTION) else { panic!("no views_0003") };
+        assert!(needs_production(views));
+        assert!(!needs_production(&MIGRATIONS[0]));
+        assert_eq!(render(views, None, None), None, "not looked up: not rendered");
+        let (project, environment) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let list = |sql: &str| -> serde_json::Value {
+            let start = sql.find("jsonb_to_recordset('").map(|i| i + "jsonb_to_recordset('".len()).unwrap();
+            let end = start + sql[start..].find("'::jsonb").unwrap();
+            serde_json::from_str(&sql[start..end]).unwrap()
+        };
+        let Some(sql) = render(views, None, Some(&[(project, environment)])) else { panic!("render") };
+        assert_eq!(list(&sql), serde_json::json!([{ "project_id": project, "environment_id": environment }]));
+        assert!(!sql.contains("{{"));
+        // A workspace without projects fills nothing.
+        let Some(empty) = render(views, None, Some(&[])) else { panic!("render") };
+        assert_eq!(list(&empty), serde_json::json!([]));
     }
 }

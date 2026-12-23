@@ -798,14 +798,34 @@ pub async fn sessions_revoked(db: impl PgExecutor<'_>, database_id: Uuid) -> Res
     Ok(())
 }
 
-/// Project roles of the workspace's Workspace DB: (role, project id).
-pub async fn project_roles(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
+/// Project roles of the workspace's Workspace DB: (role, project id, the
+/// project's production environment).
+pub async fn project_roles(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+) -> Result<Vec<(String, Uuid, Option<Uuid>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT c.role, c.project_id FROM database_credentials c JOIN databases d ON d.id = c.database_id \
+        "SELECT c.role, c.project_id, e.id FROM database_credentials c JOIN databases d ON d.id = c.database_id \
+           LEFT JOIN environments e ON e.project_id = c.project_id AND e.kind = 'production' \
           WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting' AND c.project_id IS NOT NULL \
             AND c.role !~ '_preview$'",
     )
     .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The production environment of every project of a database's workspace:
+/// (project id, environment id), what `views_0003_production` fills in.
+pub async fn production_environments(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.project_id, e.id FROM environments e JOIN databases d ON d.workspace_id = e.workspace_id \
+          WHERE d.id = $1 AND e.kind = 'production' ORDER BY e.project_id",
+    )
+    .bind(database_id)
     .fetch_all(db)
     .await
 }

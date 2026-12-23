@@ -1010,15 +1010,31 @@ pub async fn gotrue_user(
 /// Makes `auth.project_roles` the control plane's list of the projects'
 /// roles: what the views filter by. A role not in it sees no account. With
 /// `previews` (the preview migration is applied), each project's preview
-/// role `<role>_preview` is listed too, as a preview. Writes nothing when
-/// the list is unchanged.
-pub async fn sync_project_roles(conn: &mut Conn, roles: &[(String, Uuid)], previews: bool) -> DbResult<()> {
-    const LISTED: &str = "jsonb_to_recordset($1::jsonb) AS r(role text, project_id uuid, preview boolean)";
+/// role `<role>_preview` is listed too, as a preview. With `production`
+/// (`views_0003_production` is applied), each row carries its project's
+/// production environment, which the billing views compare with. Writes
+/// nothing when the list is unchanged.
+pub async fn sync_project_roles(
+    conn: &mut Conn,
+    roles: &[(String, Uuid, Option<Uuid>)],
+    previews: bool,
+    production: bool,
+) -> DbResult<()> {
+    const LISTED: &str = "jsonb_to_recordset($1::jsonb) \
+         AS r(role text, project_id uuid, preview boolean, production_environment_id uuid)";
     let mut list: Vec<Value> = Vec::with_capacity(roles.len() * 2);
-    for (role, project) in roles {
-        list.push(serde_json::json!({ "role": role, "project_id": project, "preview": false }));
+    for (role, project, environment) in roles {
+        let row = |role: String, preview: bool| {
+            serde_json::json!({
+                "role": role,
+                "project_id": project,
+                "preview": preview,
+                "production_environment_id": environment,
+            })
+        };
+        list.push(row(role.clone(), false));
         if previews {
-            list.push(serde_json::json!({ "role": format!("{role}_preview"), "project_id": project, "preview": true }));
+            list.push(row(format!("{role}_preview"), true));
         }
     }
     let list = Value::Array(list);
@@ -1028,10 +1044,18 @@ pub async fn sync_project_roles(conn: &mut Conn, roles: &[(String, Uuid)], previ
                 "DELETE FROM auth.project_roles pr WHERE NOT EXISTS (SELECT 1 FROM {LISTED} \
                   WHERE r.role = pr.role AND r.project_id = pr.project_id AND r.preview = pr.preview)"
             ),
-            format!(
-                "INSERT INTO auth.project_roles (role, project_id, preview) \
-                 SELECT r.role, r.project_id, r.preview FROM {LISTED} ON CONFLICT DO NOTHING"
-            ),
+            if production {
+                format!(
+                    "INSERT INTO auth.project_roles (role, project_id, preview, production_environment_id) \
+                     SELECT r.role, r.project_id, r.preview, r.production_environment_id FROM {LISTED} \
+                     ON CONFLICT DO NOTHING"
+                )
+            } else {
+                format!(
+                    "INSERT INTO auth.project_roles (role, project_id, preview) \
+                     SELECT r.role, r.project_id, r.preview FROM {LISTED} ON CONFLICT DO NOTHING"
+                )
+            },
         )
     } else {
         (
@@ -1045,7 +1069,16 @@ pub async fn sync_project_roles(conn: &mut Conn, roles: &[(String, Uuid)], previ
             ),
         )
     };
-    conn.run(&[statement(&gone, params![list]), statement(&new, params![list])]).await.map(|_| ())
+    // A row listed before its environment was known gets it here.
+    let changed = format!(
+        "UPDATE auth.project_roles pr SET production_environment_id = r.production_environment_id FROM {LISTED} \
+          WHERE r.role = pr.role AND pr.production_environment_id IS DISTINCT FROM r.production_environment_id"
+    );
+    let mut statements = vec![statement(&gone, params![list]), statement(&new, params![list])];
+    if previews && production {
+        statements.push(statement(&changed, params![list]));
+    }
+    conn.run(&statements).await.map(|_| ())
 }
 
 /// Deletes what expired (codes, authorization codes, sessions with their

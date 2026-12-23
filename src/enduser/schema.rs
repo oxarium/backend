@@ -17,6 +17,9 @@
 
 /// Placeholder replaced by the `platform` role's SCRAM verifier.
 pub const VERIFIER_PLACEHOLDER: &str = "{{platform_verifier}}";
+/// Placeholder replaced by the production environment of every project of the
+/// workspace, as a JSON array of `{"project_id", "environment_id"}`.
+pub const PRODUCTION_PLACEHOLDER: &str = "{{production_environments}}";
 
 // Lets `platform` use the slots kept by `reserved_connections` (Postgres
 // 16+), so sign-in still connects when tenants hold every ordinary slot.
@@ -647,7 +650,8 @@ pub const ACCOUNT_EVENTS: &str = "auth_0006_account_events";
 /// - A project's preview role (`<role>_preview`, `preview` in
 ///   `auth.project_roles`) sees only the accounts that signed in through a
 ///   preview environment (`consents.preview_seen_at`), and no payment
-///   without an account.
+///   without an account. [`PRODUCTION_VIEWS_SQL`] then splits the billing
+///   views by environment instead.
 /// - The group `auth_reader` holds the reads; the node agent makes every
 ///   project role a member (its own grants are reset on each apply).
 ///
@@ -776,4 +780,58 @@ GRANT USAGE ON SCHEMA auth, billing, ledger TO "auth_reader";
 GRANT SELECT ON auth.users_view, auth.user_attributes_view, auth.project_users_view,
     ledger.balances_view, ledger.entries_view,
     billing.payments_view, billing.subscriptions_view, billing.entitlements_view TO "auth_reader";
+"#;
+
+/// Each login reads its own kind of environment's payments, subscriptions and
+/// entitlements (billing.md: payments at a preview are tests): a project's
+/// login those of its production environment, its preview login those of its
+/// previews (also of guests without an account). `auth.project_roles` names
+/// the production environment; a role without one reads none.
+///
+/// The column is filled in the same script, one transaction with the views
+/// ([`PRODUCTION_PLACEHOLDER`], rendered per database), so no login reads an
+/// empty column after the views changed. Rows added later carry it from
+/// `sync_project_roles`. Same columns in the same order as before.
+pub const PRODUCTION_VIEWS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth.project_roles ADD COLUMN IF NOT EXISTS production_environment_id uuid;
+UPDATE auth.project_roles pr SET production_environment_id = r.environment_id
+  FROM jsonb_to_recordset('{{production_environments}}'::jsonb) AS r(project_id uuid, environment_id uuid)
+ WHERE r.project_id = pr.project_id AND pr.production_environment_id IS DISTINCT FROM r.environment_id;
+
+CREATE OR REPLACE VIEW billing.payments_view WITH (security_barrier = true) AS
+    SELECT p.id, p.environment_id, p.reference, p.status, p.mode, p.amount, p.refunded_amount, p.currency, p.method,
+           p.provider, p.product_id, p.product_key, p.kind, coalesce(c.subject, c.user_id) AS user_id, p.metadata,
+           p.created_at, p.paid_at
+      FROM auth.project_roles pr
+      JOIN billing.payments p ON p.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = p.user_id AND c.project_id = p.project_id
+     WHERE pr.role = current_user::text
+       AND CASE WHEN pr.preview THEN p.environment_id <> pr.production_environment_id
+                ELSE p.environment_id = pr.production_environment_id END;
+
+CREATE OR REPLACE VIEW billing.subscriptions_view WITH (security_barrier = true) AS
+    SELECT s.id, s.environment_id, coalesce(c.subject, c.user_id) AS user_id, s.product_id, s.status, s.interval,
+           s.started_at, s.current_period_end, s.canceled_at
+      FROM auth.project_roles pr
+      JOIN billing.subscriptions s ON s.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id
+     WHERE pr.role = current_user::text
+       AND CASE WHEN pr.preview THEN s.environment_id <> pr.production_environment_id
+                ELSE s.environment_id = pr.production_environment_id END;
+
+CREATE OR REPLACE VIEW billing.entitlements_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, e.entitlement,
+           CASE WHEN bool_or(e.expires_at IS NULL) THEN NULL ELSE max(e.expires_at) END AS expires_at
+      FROM auth.project_roles pr
+      JOIN billing.entitlements e ON e.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = e.project_id
+     WHERE pr.role = current_user::text
+       AND CASE WHEN pr.preview THEN e.environment_id <> pr.production_environment_id
+                ELSE e.environment_id = pr.production_environment_id END
+       AND e.revoked_at IS NULL AND (e.expires_at IS NULL OR e.expires_at > now())
+     GROUP BY coalesce(c.subject, c.user_id), e.entitlement;
+
+RESET ROLE;
 "#;
