@@ -821,17 +821,32 @@ CREATE OR REPLACE VIEW billing.subscriptions_view WITH (security_barrier = true)
        AND CASE WHEN pr.preview THEN s.environment_id <> pr.production_environment_id
                 ELSE s.environment_id = pr.production_environment_id END;
 
+-- What an app reads on every request: two branches, each naming the
+-- environment to `entitlements_user_idx (environment_id, user_id, …)`, and
+-- the account from `consents_project_subject_key`, so a lookup of one user
+-- reads that user's rows only. A subquery under the grouping, so the barrier
+-- holds (a bare UNION ALL view is flattened into its branches).
 CREATE OR REPLACE VIEW billing.entitlements_view WITH (security_barrier = true) AS
-    SELECT coalesce(c.subject, c.user_id) AS user_id, e.entitlement,
-           CASE WHEN bool_or(e.expires_at IS NULL) THEN NULL ELSE max(e.expires_at) END AS expires_at
-      FROM auth.project_roles pr
-      JOIN billing.entitlements e ON e.project_id = pr.project_id
-      LEFT JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = e.project_id
-     WHERE pr.role = current_user::text
-       AND CASE WHEN pr.preview THEN e.environment_id <> pr.production_environment_id
-                ELSE e.environment_id = pr.production_environment_id END
-       AND e.revoked_at IS NULL AND (e.expires_at IS NULL OR e.expires_at > now())
-     GROUP BY coalesce(c.subject, c.user_id), e.entitlement;
+    SELECT v.user_id, v.entitlement,
+           CASE WHEN bool_or(v.expires_at IS NULL) THEN NULL ELSE max(v.expires_at) END AS expires_at
+      FROM (
+        SELECT coalesce(c.subject, c.user_id) AS user_id, e.entitlement, e.expires_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN billing.entitlements e ON e.environment_id = pr.production_environment_id
+                                     AND e.project_id = pr.project_id AND e.user_id = c.user_id
+         WHERE pr.role = current_user::text AND NOT pr.preview
+           AND e.revoked_at IS NULL AND (e.expires_at IS NULL OR e.expires_at > now())
+        UNION ALL
+        SELECT coalesce(c.subject, c.user_id), e.entitlement, e.expires_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN billing.entitlements e ON e.project_id = pr.project_id
+                                     AND e.environment_id <> pr.production_environment_id AND e.user_id = c.user_id
+         WHERE pr.role = current_user::text AND pr.preview
+           AND e.revoked_at IS NULL AND (e.expires_at IS NULL OR e.expires_at > now())
+      ) v
+     GROUP BY v.user_id, v.entitlement;
 
 RESET ROLE;
 "#;
