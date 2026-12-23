@@ -65,6 +65,8 @@ pub struct Limits {
     token_blocked: TtlCache<IpAddr, ()>,
     /// Sign-ups per address: 10 an hour.
     pub signups: Limiter<IpAddr>,
+    /// Anonymous sign-ins per address: 30 an hour.
+    pub anonymous: Limiter<IpAddr>,
     /// Every auth request of a workspace: 200 a second (protects its DB).
     pub workspace: Limiter<Uuid>,
     /// Every request to one project's API host: half the workspace's, so an
@@ -112,6 +114,7 @@ impl Default for Limits {
             token_failures: Limiter::new(30, Duration::from_secs(2)),
             token_blocked: TtlCache::new(Duration::from_secs(60), 100_000),
             signups: Limiter::new(10, Duration::from_secs(360)),
+            anonymous: Limiter::new(30, Duration::from_secs(120)),
             workspace: Limiter::new(200, Duration::from_millis(5)),
             api_host: Limiter::new(100, Duration::from_millis(10)),
             mail_minute: Limiter::new(100, Duration::from_millis(600)),
@@ -180,6 +183,7 @@ impl Limits {
         self.token_failures.prune();
         self.token_blocked.purge_expired();
         self.signups.prune();
+        self.anonymous.prune();
         self.workspace.prune();
         self.api_host.prune();
         self.mail_minute.prune();

@@ -686,7 +686,14 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
         };
+        // The limits count the call, also when no mail may go out, so
+        // the second call answers the same for every address.
         match signin::mail_code(&state, &ctx, &request).await {
+            Ok(store::CodeWritten::Limited) => Err(Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "over_email_send_rate_limit",
+                "Email rate limit exceeded",
+            )),
             Ok(_) => Ok(json!({})),
             Err(CodeError::Mail) => Err(Error::unavailable()),
             Err(CodeError::App(err)) => Err(err.into()),

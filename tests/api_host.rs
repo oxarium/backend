@@ -961,7 +961,8 @@ async fn settings_and_health_follow_the_projects_settings() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'new@example.test'").await, 0);
+    let live = "SELECT count(*) FROM auth_private.codes WHERE email = 'new@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(live).await, 0);
 
     let r = site.call(&host, Method::GET, "/auth/v1/health", &[], None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -1114,14 +1115,82 @@ async fn resend_renews_the_sign_up_that_waits() {
         let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(email))).await;
         assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{email}: {}", r.text);
     }
-    let nobody = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'nobody@example.test'").await;
-    assert_eq!(nobody, 0);
-    let codes = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'late@example.test'").await;
+    let nobody = "SELECT count(*) FROM auth_private.codes WHERE email = 'nobody@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(nobody).await, 0, "nothing to send");
+    // The limits count the call: a second one is 429 for both addresses alike.
+    for email in [LATE, "nobody@example.test"] {
+        let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(email))).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{email}: {}", r.text);
+    }
+    let codes = site
+        .stack
+        .scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'late@example.test' AND consumed_at IS NULL")
+        .await;
     assert_eq!(codes, 2, "a new code");
     let (code, _) = site.mail(LATE);
     let verify = json!({ "email": LATE, "token": code, "type": "signup" });
     let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(site.password_at_a(LATE, PASSWORD).await.status, StatusCode::OK, "the first password works");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Anonymous accounts": `signInAnonymously` while the project allows it, an account without an address.
+#[tokio::test]
+async fn an_anonymous_sign_in_follows_the_projects_setting() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let body = json!({ "data": { "theme": "dark" } });
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body.clone())).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("anonymous_provider_disabled"))
+    );
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "anonymous": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
+    assert_eq!(r.body["user"]["user_metadata"]["theme"], "dark", "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(claims_of(&access)["is_anonymous"], true);
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/signup", &key, Some(json!({ "password": "a long and unusual pass" })))
+        .await;
+    assert_eq!(r.body["code"], "validation_failed", "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md "Mails and their limits": the limits count the call, also when no mail may go out, so `signInWithOtp`
+/// answers the second call within a minute with 429 for a known address, an unknown one while sign-up is closed and a
+/// banned person alike.
+#[tokio::test]
+async fn the_mail_limits_count_calls_for_every_kind_of_address() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "signup": "closed" } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let banned = site.stack.user("barred@example.test").await;
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day' WHERE id = $1")
+        .bind(banned)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    for email in [EMAIL, "unknown@example.test", "barred@example.test"] {
+        let first = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": email }))).await;
+        assert_eq!((first.status, first.body.clone()), (StatusCode::OK, json!({})), "{email}: {}", first.text);
+        let second = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": email }))).await;
+        assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS, "{email}: {}", second.text);
+        assert_eq!(second.body["code"], "over_email_send_rate_limit");
+    }
+    let live = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE consumed_at IS NULL").await;
+    assert_eq!(live, 1, "only the known address got a code");
     site.stack.teardown().await;
 }

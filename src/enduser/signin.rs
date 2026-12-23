@@ -675,7 +675,7 @@ pub async fn email_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) ->
     }
     let code_id = Uuid::now_v7();
     match send_code(&state, &ctx, &c, &pre, code_id, &email, purpose).await {
-        Ok(true) | Ok(false) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
+        Ok(_) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
         Err(CodeError::Mail) => {
             render_signin(&ctx, &c, &pre, view, raw_email, Some((T::MailFailed, StatusCode::SERVICE_UNAVAILABLE)), &[])
         }
@@ -697,8 +697,8 @@ impl<E: Into<crate::error::AppError>> From<E> for CodeError {
     }
 }
 
-/// Stores and mails a code when the address may get one; `Ok(false)` when
-/// it is silently not sent (limits, unknown address without sign-up).
+/// Stores and mails a code when the address may get one; anything else is
+/// silently not sent (limits, unknown address without sign-up).
 async fn send_code(
     state: &AppState,
     ctx: &Ctx,
@@ -707,7 +707,7 @@ async fn send_code(
     code_id: Uuid,
     email: &str,
     purpose: Purpose,
-) -> Result<bool, CodeError> {
+) -> Result<store::CodeWritten, CodeError> {
     let intent = match purpose {
         Purpose::SignIn => "signin",
         Purpose::SignUp => "signup",
@@ -748,15 +748,19 @@ pub(crate) struct CodeRequest<'a> {
     pub link_path: &'a str,
 }
 
-/// Stores a code and mails it with its magic link; `Ok(false)` when it is
-/// silently not sent.
-pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) -> Result<bool, CodeError> {
+/// Stores a code and mails it with its magic link when it is
+/// [`store::CodeWritten::Live`]; otherwise nothing is sent.
+pub(crate) async fn mail_code(
+    state: &AppState,
+    ctx: &Ctx,
+    r: &CodeRequest<'_>,
+) -> Result<store::CodeWritten, CodeError> {
     let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(CodeError::Mail) };
     if sender.instance {
         let ws = ctx.tenant.workspace_id;
         if state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err() {
             crate::enduser::limit_tripped(state, ws, "mail");
-            return Ok(false);
+            return Ok(store::CodeWritten::Used);
         }
     }
     // The plan's hourly quota of the instance's sender (platform::mail_quota).
@@ -789,8 +793,8 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
         },
     )
     .await?;
-    if !created {
-        return Ok(false);
+    if !created.live() {
+        return Ok(created);
     }
     let link = format!("{}{}?token={link_token}", ctx.base(), r.link_path);
     let mail = mail::code_mail(
@@ -806,7 +810,7 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
         },
     );
     state.mailer.send(mail, Priority::Code).map_err(|_| CodeError::Mail)?;
-    Ok(true)
+    Ok(store::CodeWritten::Live)
 }
 
 /// A verified code's next step: sign in (email codes), or choose a

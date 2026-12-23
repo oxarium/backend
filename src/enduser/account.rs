@@ -524,7 +524,7 @@ async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeM
         },
     )
     .await?;
-    if !created {
+    if !created.live() {
         return Ok(None);
     }
     let valid = match me.lang {

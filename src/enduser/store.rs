@@ -724,23 +724,76 @@ pub struct NewCode<'a> {
     pub allow_new: bool,
 }
 
-/// Stores a code unless the address had one in the last 60 s or five in
-/// the last hour, or may not sign in (auth.md "Limits": silently not sent).
-/// Returns whether it was stored (and so is to be sent).
-pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<bool> {
-    let n = conn
-        .execute(
-            "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at) \
-             SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), decode($6::text, 'hex'), $7::text, \
-                    now() + interval '10 minutes' \
-              WHERE NOT EXISTS (SELECT 1 FROM auth_private.codes WHERE email = $2 AND created_at > now() - interval '60 seconds') \
-                AND (SELECT count(*) FROM auth_private.codes WHERE email = $2 AND created_at > now() - interval '1 hour') < 5 \
-                AND NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
-                AND ($8::boolean OR EXISTS (SELECT 1 FROM auth.users WHERE email = $2))",
+/// The mail limits of an address (auth.md "Mails and their limits"): one
+/// call per 60 s, five per hour. `$2` is the address. They count calls, not
+/// mails: a call that sends nothing writes a used row ([`create_code`]).
+const MAIL_ALLOWED: &str = "NOT EXISTS (SELECT 1 FROM auth_private.codes \
+                                         WHERE email = $2 AND created_at > now() - interval '60 seconds') \
+                            AND (SELECT count(*) FROM auth_private.codes \
+                                  WHERE email = $2 AND created_at > now() - interval '1 hour') < 5";
+
+/// What [`create_code`] wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeWritten {
+    /// A live code: mail it.
+    Live,
+    /// The call is counted, but the address may not get a code (unknown
+    /// without sign-up, not active): the row is born used, nothing is sent.
+    Used,
+    /// Over the address's mail limits: no row.
+    Limited,
+}
+
+impl CodeWritten {
+    pub fn live(self) -> bool {
+        self == Self::Live
+    }
+}
+
+/// Stores a code unless the address had a call in the last 60 s or five in
+/// the last hour. An address that may not get one gets a used row, so that
+/// the limits answer the same for every address (rule 6).
+pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<CodeWritten> {
+    #[derive(Deserialize)]
+    struct Written {
+        live: bool,
+    }
+    let sql = format!(
+        "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at, \
+                                         consumed_at) \
+         SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), \
+                decode($6::text, 'hex'), $7::text, now() + interval '10 minutes', \
+                CASE WHEN NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
+                      AND ($8::boolean OR EXISTS (SELECT 1 FROM auth.users WHERE email = $2)) \
+                     THEN NULL ELSE now() END \
+          WHERE {MAIL_ALLOWED} \
+         RETURNING jsonb_build_object('live', consumed_at IS NULL)"
+    );
+    let written: Option<Written> = conn
+        .query_opt(
+            &sql,
             params![c.id, c.email, c.purpose, c.code_hash, c.link_hash, c.browser_hash, c.flow, c.allow_new],
         )
         .await?;
-    Ok(n == 1)
+    Ok(match written {
+        Some(Written { live: true }) => CodeWritten::Live,
+        Some(_) => CodeWritten::Used,
+        None => CodeWritten::Limited,
+    })
+}
+
+/// A call that asks for a mail and has nothing to send (a `resend` without
+/// a waiting sign-up): counted as [`create_code`] counts it, with a used
+/// row nobody can redeem. `false`: over the limits.
+pub async fn count_mail_call(conn: &mut Conn, email: &str) -> DbResult<bool> {
+    let sql = format!(
+        "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at, \
+                                         consumed_at) \
+         SELECT $1::uuid, $2::text, 'signin', h, h, h, 'none', now(), now() \
+           FROM (SELECT sha256(convert_to($1::text || random()::text, 'UTF8')) AS h) n \
+          WHERE {MAIL_ALLOWED}"
+    );
+    Ok(conn.execute(&sql, params![Uuid::now_v7(), email]).await? == 1)
 }
 
 /// A code row as an attempt sees it.
@@ -800,6 +853,9 @@ pub struct SignupLook {
     pub waiting: Option<WaitingSignup>,
     /// A person of the workspace has the address.
     pub person: bool,
+    /// Over the address's mail limits (read before the rest, the same for
+    /// every address).
+    pub too_soon: bool,
 }
 
 /// A sign-up that waits for its confirmation.
@@ -813,8 +869,8 @@ pub struct WaitingSignup {
 }
 
 pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<SignupLook> {
-    conn.query_one(
-        "SELECT jsonb_build_object( \
+    let sql = format!(
+        "SELECT jsonb_build_object('too_soon', NOT ({MAIL_ALLOWED}), \
            'waiting', (SELECT jsonb_build_object('id', ch.id, 'holder', ch.user_id, \
                                               'hash', ch.password_hash, 'contested', ch.contested) \
                          FROM auth_private.challenges ch \
@@ -822,30 +878,21 @@ pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResul
                           AND ch.consumed_at IS NULL AND ch.expires_at > now() \
                         ORDER BY ch.created_at DESC LIMIT 1), \
            'account', EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = $1 AND c.email = $2), \
-           'person', EXISTS (SELECT 1 FROM auth.users u WHERE u.email = $2))",
-        params![project, email],
-    )
-    .await
+           'person', EXISTS (SELECT 1 FROM auth.users u WHERE u.email = $2))"
+    );
+    conn.query_one(&sql, params![project, email]).await
 }
 
-/// Whether a mail to `email` would pass its limits (auth.md "Mails and
-/// their limits": one per 60 s, five per hour), read before anything is
-/// looked up, the same for every address.
+/// Whether a call for a mail to `email` is over its limits
+/// ([`MAIL_ALLOWED`]), read before anything is looked up.
 pub async fn mail_too_soon(conn: &mut Conn, email: &str) -> DbResult<bool> {
     #[derive(Deserialize)]
     struct Soon {
         soon: bool,
     }
-    let soon: Soon = conn
-        .query_one(
-            "SELECT jsonb_build_object('soon', \
-               EXISTS (SELECT 1 FROM auth_private.codes \
-                        WHERE email = $1 AND created_at > now() - interval '60 seconds') \
-               OR (SELECT count(*) FROM auth_private.codes \
-                    WHERE email = $1 AND created_at > now() - interval '1 hour') >= 5)",
-            params![email],
-        )
-        .await?;
+    // `$1` unused but typed, so that `$2` is the address as in the limits.
+    let sql = format!("SELECT jsonb_build_object('soon', $1::text IS NULL AND NOT ({MAIL_ALLOWED}))");
+    let soon: Soon = conn.query_one(&sql, params![None::<String>, email]).await?;
     Ok(soon.soon)
 }
 
@@ -853,7 +900,8 @@ pub async fn mail_too_soon(conn: &mut Conn, email: &str) -> DbResult<bool> {
 /// metadata and, when given, its own password.
 pub struct NewAccount<'a> {
     pub project: Uuid,
-    pub email: &'a str,
+    /// `None`: an anonymous account.
+    pub email: Option<&'a str>,
     pub metadata: &'a Value,
     pub password_hash: Option<&'a str>,
     pub scopes: &'a str,
@@ -887,13 +935,15 @@ pub async fn create_account(
     let holder = Uuid::now_v7();
     let account = format!(
         "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes, email, user_metadata, subject, \
-                                               preview_seen_at) \
+                                               preview_seen_at, is_anonymous) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), $4::text, $5::jsonb, \
-                           CASE WHEN {taken} THEN gen_random_uuid() END, CASE WHEN $7::boolean THEN now() END \
+                           CASE WHEN {taken} THEN gen_random_uuid() END, CASE WHEN $7::boolean THEN now() END, \
+                           $4::text IS NULL \
                     ON CONFLICT DO NOTHING RETURNING *) \
          INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
          SELECT $6::uuid, 'user.created', $2::uuid, u.id, \
-                jsonb_build_object('subject', c.email, 'data', jsonb_build_object('user', {user})) \
+                jsonb_build_object('subject', coalesce(c.email, coalesce(c.subject, c.user_id)::text), \
+                                   'data', jsonb_build_object('user', {user})) \
            FROM c JOIN auth.users u ON u.id = c.user_id",
         taken = super::users::id_taken("$2::uuid", "$1::uuid"),
         user = super::users::user_object_from("c acc", "$2::uuid"),
@@ -903,7 +953,11 @@ pub async fn create_account(
         "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
          SELECT $2::uuid, $1::uuid, $3::text WHERE $3::text IS NOT NULL AND {mine}"
     );
-    let (give_back, give_params) = give_back_bans(macs, a.email, Some(a.project));
+    // A ban is kept for an address: an anonymous account has none to get back.
+    let (give_back, give_params) = match a.email {
+        Some(email) => give_back_bans(macs, email, Some(a.project)),
+        None => ("SELECT 1 WHERE false".to_owned(), Vec::new()),
+    };
     let results = conn
         .run(&[
             statement("INSERT INTO auth.users (id, email, email_verified) VALUES ($1, NULL, false)", params![holder]),
@@ -942,14 +996,23 @@ pub struct NewSignup<'a> {
     pub metadata: &'a Value,
 }
 
-pub async fn create_signup(conn: &mut Conn, s: &NewSignup<'_>) -> DbResult<()> {
-    conn.execute(
-        "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, password_hash, pkce_challenge, \
-                                              data, expires_at) \
-         VALUES ($1, 'signup', $2, $3, $4, $5, $6, jsonb_build_object('user_metadata', $7::jsonb), \
-                 now() + interval '7 days')",
-        params![s.id, s.project, s.holder, s.email, s.password_hash, s.pkce, s.metadata.to_string()],
-    )
+/// With `contest`, every waiting sign-up of the address in the project is
+/// contested in the same transaction, the new one included.
+pub async fn create_signup(conn: &mut Conn, s: &NewSignup<'_>, contest: bool) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, password_hash, pkce_challenge, \
+                                                  data, expires_at) \
+             VALUES ($1, 'signup', $2, $3, $4, $5, $6, jsonb_build_object('user_metadata', $7::jsonb), \
+                     now() + interval '7 days')",
+            params![s.id, s.project, s.holder, s.email, s.password_hash, s.pkce, s.metadata.to_string()],
+        ),
+        statement(
+            "UPDATE auth_private.challenges SET contested = true \
+              WHERE $3::boolean AND kind = 'signup' AND project_id = $1 AND email = $2 AND consumed_at IS NULL",
+            params![s.project, s.email, contest],
+        ),
+    ])
     .await
     .map(|_| ())
 }
@@ -976,19 +1039,6 @@ pub async fn renew_signup(conn: &mut Conn, project: Uuid, email: &str) -> DbResu
     Ok(renewed.map(|r| r.id))
 }
 
-/// A second sign-up with another password: two parties may be signing up,
-/// and a confirmation outside starts no password of the address's waiting
-/// sign-ups in `project`.
-pub async fn contest_signups(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<()> {
-    conn.execute(
-        "UPDATE auth_private.challenges SET contested = true \
-          WHERE kind = 'signup' AND project_id = $1 AND email = $2 AND consumed_at IS NULL",
-        params![project, email],
-    )
-    .await
-    .map(|_| ())
-}
-
 /// Confirms the sign-up `id` of `project` for `email` (a code or link that
 /// came back, *outside*): the account's address is confirmed, its waiting
 /// password starts and its metadata is taken, unless the sign-up was
@@ -1010,11 +1060,12 @@ pub async fn confirm_signup(conn: &mut Conn, id: Uuid, project: Uuid, email: &st
                                                   ELSE c.user_metadata \
                                                        || coalesce(ch.data->'user_metadata', '{{}}') END, \
                              updated_at = now() \
-                        FROM ch WHERE c.user_id = ch.user_id AND c.project_id = $2 RETURNING c.user_id), \
+                        FROM ch WHERE c.user_id = ch.user_id AND c.project_id = $2 \
+                         AND c.email_confirmed_at IS NULL RETURNING c.user_id), \
               pw AS (INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
                      SELECT $2::uuid, ch.user_id, ch.password_hash FROM ch JOIN acc ON acc.user_id = ch.user_id \
                       WHERE NOT ch.contested AND ch.password_hash IS NOT NULL \
-                     ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash RETURNING 1) \
+                     ON CONFLICT (project_id, user_id) DO NOTHING RETURNING 1) \
          SELECT {user} FROM auth.users u JOIN acc ON acc.user_id = u.id",
         user = user_json_in("$2::uuid"),
     );

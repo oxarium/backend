@@ -98,11 +98,10 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         Some(_) => return Err(Error::validation("data must be an object").into()),
     };
     let Some(raw_email) = b.email.as_deref().filter(|e| !e.is_empty()) else {
-        // No address: an anonymous sign-in (comes with its own commit).
-        if b.password.is_none() && !client.row.anonymous {
-            return Err(refuse("anonymous_provider_disabled", "Anonymous sign-ins are disabled"));
+        if b.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Err(Error::validation("To sign up, please provide your email").into());
         }
-        return Err(Error::validation("To sign up, please provide your email").into());
+        return anonymous(state, ctx, &client, &metadata).await;
     };
     if !methods(ctx, &client).password {
         return Err(refuse("email_provider_disabled", "Email signups are disabled"));
@@ -124,19 +123,28 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     }
     let redirect = redirect_of(ctx, &client, query(raw).get("redirect_to").map(String::as_str))?;
     let pkce = pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())?;
-    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let project = client.row.project_id;
     let confirm = client.row.confirm_email;
-    // Counted before anything is looked up: the same for every address.
-    if confirm && store::mail_too_soon(&mut conn, &email).await? {
+    // One round trip: the mail limits (read first, the same for every
+    // address) and what the address has here. No connection is held while
+    // the hashes wait for their slots; the writes settle races themselves.
+    let look = {
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        store::signup_look(&mut conn, project, &email).await?
+    };
+    if confirm && look.too_soon {
         return Err(too_soon());
     }
-    // Always one hash: the time does not tell what the address has.
+    // One hash and one check in every case: the time does not tell what the
+    // address has. The check is against the newest waiting password, else a
+    // dummy.
     let hash = state.passwords.hash(password.clone()).await?;
-    let look = store::signup_look(&mut conn, client.row.project_id, &email).await?;
-    let project = client.row.project_id;
+    let waiting_hash = look.waiting.as_ref().and_then(|w| w.hash.clone());
+    let same = state.passwords.verify(password, waiting_hash).await?.valid;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let preview = env_of(ctx) == EnvironmentKind::Preview;
     let mut account =
-        NewAccount { project, email: &email, metadata: &metadata, password_hash: None, scopes: SCOPE, preview };
+        NewAccount { project, email: Some(&email), metadata: &metadata, password_hash: None, scopes: SCOPE, preview };
 
     if !confirm {
         // Confirmations off: a session at once, for an address nobody
@@ -165,10 +173,6 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         p: ctx.preview(),
         s: challenge,
     };
-    // The one check of this attempt, in every case, so the time is the
-    // same: against the newest waiting password, else a dummy.
-    let waiting_hash = look.waiting.as_ref().and_then(|w| w.hash.clone());
-    let same = state.passwords.verify(password, waiting_hash).await?.valid;
     let signup_mail = |challenge| mail(state, ctx, &client, &email, flow(Some(challenge)), Purpose::SignUp);
     if look.person && pkce.is_none() {
         // Without PKCE nothing could tell the person from a stranger as the
@@ -190,8 +194,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
                 pkce: pkce.as_deref(),
                 metadata: &metadata,
             };
-            store::create_signup(&mut conn, &signup).await?;
-            store::contest_signups(&mut conn, project, &email).await?;
+            store::create_signup(&mut conn, &signup, true).await?;
             signup_mail(challenge).await?;
         }
     } else if look.account {
@@ -208,7 +211,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
             pkce: pkce.as_deref(),
             metadata: &metadata,
         };
-        store::create_signup(&mut conn, &signup).await?;
+        store::create_signup(&mut conn, &signup, false).await?;
         signup_mail(challenge).await?;
         return Ok(user_answer(made.id, &email, &metadata));
     } else {
@@ -266,11 +269,14 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
     if store::mail_too_soon(&mut conn, &email).await? {
         return Err(too_soon());
     }
-    if kind != "signup" {
-        return Ok(());
-    }
-    let Some(challenge) = store::renew_signup(&mut conn, client.row.project_id, &email).await? else {
-        return Ok(());
+    let waiting = match kind {
+        "signup" => store::renew_signup(&mut conn, client.row.project_id, &email).await?,
+        _ => None,
+    };
+    let Some(challenge) = waiting else {
+        // Nothing to send: the call is counted all the same, so a second one
+        // answers 429 for this address as for one that waits.
+        return if store::count_mail_call(&mut conn, &email).await? { Ok(()) } else { Err(too_soon()) };
     };
     let flow = LinkFlow {
         c: client.id().to_owned(),
@@ -290,6 +296,34 @@ fn too_soon() -> Refused {
         "over_email_send_rate_limit",
         "Email rate limit exceeded",
     ))
+}
+
+/// `signInAnonymously`: an account without an address or a person, and a
+/// session of it (auth.md "Anonymous accounts").
+async fn anonymous(state: &AppState, ctx: &Ctx, client: &Client, metadata: &Value) -> Result<Value, Refused> {
+    if !client.row.anonymous {
+        return Err(refuse("anonymous_provider_disabled", "Anonymous sign-ins are disabled"));
+    }
+    if !signup_open(ctx, client) {
+        return Err(refuse("signup_disabled", "Signups not allowed for this instance"));
+    }
+    if state.enduser.limits.anonymous.check(&ctx.ip).is_err() {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "signups");
+        return Err(Error::rate_limited().into());
+    }
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let account = NewAccount {
+        project: client.row.project_id,
+        email: None,
+        metadata,
+        password_hash: None,
+        scopes: SCOPE,
+        preview: env_of(ctx) == EnvironmentKind::Preview,
+    };
+    let made = store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or(Error::unavailable())?;
+    let holder = holder_user(made.holder, "");
+    let proof = Proof { user: &holder, amr: "anonymous", limits: None, rehash: None };
+    Ok(signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await?)
 }
 
 /// The holder of a new account as the session needs it.
@@ -320,6 +354,7 @@ async fn mail(
         link_path: "/auth/v1/verify",
     };
     match signin::mail_code(state, ctx, &request).await {
+        Ok(store::CodeWritten::Limited) => Err(too_soon()),
         Ok(_) => Ok(()),
         Err(CodeError::Mail) => Err(Error::unavailable().into()),
         Err(CodeError::App(err)) => Err(err.into()),

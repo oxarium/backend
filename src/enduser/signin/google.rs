@@ -428,7 +428,7 @@ async fn send_code(
         },
     )
     .await?;
-    if !created {
+    if !created.live() {
         return Ok(());
     }
     let (subject, intro, valid) = match c.lang {
