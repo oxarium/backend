@@ -175,6 +175,15 @@ pub(crate) fn mint(
     if has("attributes") {
         access["attrs"] = g.attrs.clone();
     }
+    account_claims(&mut access, g);
+    let mut access_token = keys.signer.sign(&access)?;
+    if access_token.len() > TOKEN_MAX_BYTES {
+        // Only user_metadata may go (the user writes it; no basis for
+        // access). app_metadata is never cut: a missing key would read
+        // as "allowed".
+        access["user_metadata"] = json!({});
+        access_token = keys.signer.sign(&access)?;
+    }
     let mut id = json!({
         "iss": tenant.issuer, "sub": g.user.id, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
         "auth_time": g.auth_time.unix_timestamp(), "amr": g.amr, "sid": g.session_id,
@@ -184,7 +193,7 @@ pub(crate) fn mint(
     }
     claims(&mut id, &g.user, &g.scope);
     let mut answer = json!({
-        "access_token": keys.signer.sign(&access)?,
+        "access_token": access_token,
         "token_type": "Bearer",
         "expires_in": TOKEN_TTL_S,
         "id_token": keys.signer.sign(&id)?,
@@ -194,6 +203,33 @@ pub(crate) fn mint(
         answer["refresh_token"] = json!(refresh);
     }
     Ok(answer)
+}
+
+/// The longest access token (docs/auth-parity.md section 6).
+pub const TOKEN_MAX_BYTES: usize = 4096;
+
+/// The claims policies and backends written for GoTrue read: `role`,
+/// `aal`, `amr` with times, `session_id`, `email` and `phone` (`""` when
+/// none, or without the `email` scope), `is_anonymous` and both metadata
+/// objects of the account.
+fn account_claims(into: &mut Value, g: &Granted) {
+    let account = g.account.as_ref();
+    let object = |v: Option<&Value>| match v {
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => json!({}),
+    };
+    into["role"] = json!("authenticated");
+    into["aal"] = json!(g.aal.as_deref().unwrap_or("aal1"));
+    into["amr"] = if g.methods.is_array() { g.methods.clone() } else { json!([]) };
+    into["session_id"] = json!(g.session_id);
+    // The address and number only with the `email` scope (an OIDC client may
+    // not have asked for it; a GoTrue client always has it).
+    let email_scope = g.scope.split(' ').any(|s| s == "email");
+    into["email"] = json!(if email_scope { g.user.email.as_str() } else { "" });
+    into["phone"] = json!(account.and_then(|a| a.phone.as_deref()).filter(|_| email_scope).unwrap_or(""));
+    into["is_anonymous"] = json!(account.is_some_and(|a| a.is_anonymous));
+    into["app_metadata"] = object(account.map(|a| &a.app_metadata));
+    into["user_metadata"] = object(account.map(|a| &a.user_metadata));
 }
 
 /// The standard claims a scope releases.

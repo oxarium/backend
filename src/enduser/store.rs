@@ -50,6 +50,29 @@ pub(crate) fn project_banned(project: &str) -> String {
     )
 }
 
+/// The account fields of a token for project `project` (SQL of a uuid), of
+/// the user `u` and session `s`, for `jsonb_build_object`: the account's
+/// phone, metadata and anonymity, the session's level, and its methods with
+/// their times, newest first (GoTrue's `amr`). `provider` and `providers`
+/// in `app_metadata` are ours.
+fn token_account(project: &str) -> String {
+    format!(
+        "'account', (SELECT jsonb_build_object('phone', c.phone, 'is_anonymous', c.is_anonymous, \
+                       'user_metadata', c.user_metadata, \
+                       'app_metadata', c.app_metadata || jsonb_build_object('provider', 'email', 'providers', \
+                          COALESCE((SELECT jsonb_agg(DISTINCT CASE WHEN i.provider = 'password' THEN 'email' \
+                                                                   ELSE i.provider END) \
+                                      FROM auth.identities i WHERE i.user_id = u.id), '[\"email\"]'::jsonb))) \
+                      FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = {project}), \
+         'aal', s.aal, \
+         'methods', CASE WHEN jsonb_array_length(s.methods) > 0 THEN s.methods \
+                    ELSE COALESCE((SELECT jsonb_agg(jsonb_build_object( \
+                                     'method', CASE m WHEN 'pwd' THEN 'password' WHEN 'fed' THEN 'oauth' ELSE m END, \
+                                     'timestamp', floor(extract(epoch FROM s.auth_time))::bigint)) \
+                                     FROM unnest(s.amr) m), '[]'::jsonb) END"
+    )
+}
+
 /// [`USER_JSON`] whose status is also `banned` while `project` bans them.
 fn user_json_in(project: &str) -> String {
     format!(
@@ -533,6 +556,28 @@ pub struct Granted {
     /// person's own.
     #[serde(default)]
     pub project_banned: bool,
+    /// The account in the token's project ([`Account`]); none before its
+    /// first consent is written.
+    #[serde(default)]
+    pub account: Option<Account>,
+    #[serde(default)]
+    pub aal: Option<String>,
+    /// `[{ method, timestamp }]`.
+    #[serde(default)]
+    pub methods: Value,
+}
+
+/// What a token says about the account (docs/auth-parity.md section 6).
+#[derive(Clone, Debug, Deserialize)]
+pub struct Account {
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub is_anonymous: bool,
+    #[serde(default)]
+    pub user_metadata: Value,
+    #[serde(default)]
+    pub app_metadata: Value,
 }
 
 /// Uses an authorization code up and returns it, unless it was used before
@@ -546,9 +591,10 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str) -> DbResult<Option<G
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
                      'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
-                     'project_banned', {banned})",
+                     'project_banned', {banned}, {account})",
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),
+        account = token_account("g.project_id"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash]).await? {
         return Ok(Some(granted));
@@ -618,9 +664,10 @@ fn token_granted() -> String {
         "'family_id', t.family_id, 'client_id', t.client_id, 'project_id', t.project_id, 'session_id', t.session_id, \
          'scope', t.scope, 'env', t.env, 'expired', t.expires_at <= now() OR s.expires_at <= now(), \
          'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
-         'project_banned', {banned}",
+         'project_banned', {banned}, {account}",
         attrs = visible_attributes("u.id", "t.project_id", true),
         banned = project_banned("t.project_id"),
+        account = token_account("t.project_id"),
     )
 }
 
