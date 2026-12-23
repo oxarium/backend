@@ -217,9 +217,19 @@ pub fn managed_variables(kind: DatabaseKind) -> Vec<&'static str> {
     }
 }
 
+/// The quota as clients see it: on a self-hosted server, which sets none, the size of the
+/// serving node's data disk from its last usage (self-host.md "No plans, no plan limits"); before
+/// the first usage, the row's.
+pub fn shown_quota(row: &DatabaseRow, config: &crate::config::Config) -> i64 {
+    match crate::limits::database(config, row.tier).quota_bytes {
+        None => row.node_disk_bytes.filter(|b| *b > 0).unwrap_or(row.quota_bytes),
+        Some(_) => row.quota_bytes,
+    }
+}
+
 /// Status as clients see it: `sleeping` comes from the serving instance;
 /// `over_quota` / `archive_failing` from its report.
-pub fn present(row: &DatabaseRow) -> Database {
+pub fn present(row: &DatabaseRow, config: &crate::config::Config) -> Database {
     let pg = reported(row);
     let mut status = row.status.clone();
     if status == "ready" && row.inst_state.as_deref() == Some("sleeping") {
@@ -257,7 +267,7 @@ pub fn present(row: &DatabaseRow) -> Database {
         status_message,
         postgres_version: row.postgres_version.clone(),
         size_bytes: pg.size_bytes,
-        quota_bytes: row.quota_bytes,
+        quota_bytes: shown_quota(row, config),
         connections: pg.connections,
         // The control plane's record outlives the instance (#44).
         last_active_at: pg.last_active_at.max(row.last_client_at),
@@ -308,9 +318,9 @@ pub fn present(row: &DatabaseRow) -> Database {
     }
 }
 
-pub fn present_admin(row: &DatabaseRow) -> AdminDatabase {
+pub fn present_admin(row: &DatabaseRow, config: &crate::config::Config) -> AdminDatabase {
     AdminDatabase {
-        database: present(row),
+        database: present(row, config),
         workspace_name: row.workspace_name.clone(),
         project_name: row.project_name.clone(),
         environment_name: row.environment_name.clone(),

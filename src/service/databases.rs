@@ -133,7 +133,7 @@ async fn database_access(state: &AppState, caller: &Caller, database_id: Uuid) -
 
 async fn reload(state: &AppState, id: Uuid) -> AppResult<Database> {
     let row = repo::databases::get(&state.db, id).await?.ok_or_else(AppError::not_found)?;
-    Ok(present(&row))
+    Ok(present(&row, &state.config))
 }
 
 // ------------------------------------------------------------------ credentials and managed variables
@@ -397,7 +397,7 @@ pub async fn list_for_project(state: &AppState, caller: &Caller, project_id: Uui
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DatabaseRead, project.id)?;
     let rows = repo::databases::list_for_project(&state.db, project.id).await?;
-    Ok(rows.iter().map(present).collect())
+    Ok(rows.iter().map(|r| present(r, &state.config)).collect())
 }
 
 /// `GET /v1/environments/{id}/database` (`404` if none).
@@ -405,13 +405,13 @@ pub async fn for_environment(state: &AppState, caller: &Caller, environment_id: 
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::DatabaseRead, env.project_id)?;
     let row = repo::databases::for_environment(&state.db, env.id).await?.ok_or_else(AppError::not_found)?;
-    Ok(present(&row))
+    Ok(present(&row, &state.config))
 }
 
 pub async fn get(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Database> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
-    Ok(present(&row))
+    Ok(present(&row, &state.config))
 }
 
 /// `POST /v1/databases/{id}/backups/{backup}/download` (database.md
@@ -648,7 +648,11 @@ pub async fn metrics(state: &AppState, caller: &Caller, database_id: Uuid, range
         "range": range.unwrap_or("24h"),
         "step_s": step,
         "at": at,
-        "limits": { "cpu_millis": row.cpu_millis, "memory_bytes": row.memory_bytes, "quota_bytes": row.quota_bytes },
+        "limits": {
+            "cpu_millis": row.cpu_millis,
+            "memory_bytes": row.memory_bytes,
+            "quota_bytes": crate::db::model::shown_quota(&row, &state.config),
+        },
         "cpu_millis": cpu,
         "memory_bytes": memory,
         "connections": connections,
@@ -979,7 +983,7 @@ pub async fn update(
     let size = size_change(state, caller, &req).await?;
     if req.statement_timeout_ms.is_none() && req.maintenance_window.is_none() && req.traffic.is_none() && size.is_none()
     {
-        return Ok(present(&row));
+        return Ok(present(&row, &state.config));
     }
     let ms = match req.statement_timeout_ms {
         Some(ms) if !(1000..=600_000).contains(&ms) => {
@@ -2231,7 +2235,7 @@ pub async fn workspace_database(state: &AppState, caller: &Caller, workspace_id:
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceDatabaseRead)?;
     let row = repo::databases::workspace_database(&state.db, workspace_id).await?.ok_or_else(AppError::not_found)?;
-    Ok(present(&row))
+    Ok(present(&row, &state.config))
 }
 
 pub async fn create_workspace_database(state: &AppState, caller: &Caller, workspace_id: Uuid) -> AppResult<Database> {
@@ -2888,7 +2892,10 @@ pub async fn admin_list(state: &AppState, query: AdminListQuery) -> AppResult<Ad
     )
     .await?;
     let page = Page::from_rows(rows, page, |r| r.id);
-    Ok(AdminDatabasePage { data: page.data.iter().map(present_admin).collect(), next_cursor: page.next_cursor })
+    Ok(AdminDatabasePage {
+        data: page.data.iter().map(|r| present_admin(r, &state.config)).collect(),
+        next_cursor: page.next_cursor,
+    })
 }
 
 pub async fn admin_get(state: &AppState, database_id: Uuid) -> AppResult<AdminDatabase> {
@@ -2896,7 +2903,7 @@ pub async fn admin_get(state: &AppState, database_id: Uuid) -> AppResult<AdminDa
     if row.status == "deleting" {
         return Err(AppError::not_found());
     }
-    Ok(present_admin(&row))
+    Ok(present_admin(&row, &state.config))
 }
 
 pub async fn admin_update(

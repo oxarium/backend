@@ -189,6 +189,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
                 crate::fleet::DATA_API_SINCE,
             ),
             data_api: data_api.as_ref(),
+            server_disk: crate::limits::database(&state.config, row.tier).quota_bytes.is_none(),
         });
         if repo::databases::set_instance_spec(conn, inst.id, &spec, cpu, memory).await? {
             changed.insert(inst.node_id);
@@ -265,6 +266,7 @@ pub(super) async fn create_instance(
             crate::fleet::DATA_API_SINCE,
         ),
         data_api: data_api.as_ref(),
+        server_disk: crate::limits::database(&state.config, row.tier).quota_bytes.is_none(),
     });
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     repo::databases::insert_instance(

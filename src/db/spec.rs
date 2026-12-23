@@ -172,7 +172,14 @@ pub struct SpecInput<'a> {
     pub data_api_known: bool,
     /// The project's Data API setting (project databases only).
     pub data_api: Option<&'a DataApiRow>,
+    /// No quota: the volume may take the server's disk ([`NO_QUOTA_BYTES`]; self-host.md "No plans,
+    /// no plan limits"). The agent's disk guard keeps the disk from filling.
+    pub server_disk: bool,
 }
+
+/// The volume's quota when there is none: 64 TiB, above any disk (with ZFS a quota above the
+/// pool's size is legal). The row keeps its own: the edition decides when a spec is built.
+pub const NO_QUOTA_BYTES: i64 = 64 << 40;
 
 /// Builds a spec (without the storage secrets).
 pub fn build(input: &SpecInput<'_>) -> Value {
@@ -243,10 +250,11 @@ pub fn build(input: &SpecInput<'_>) -> Value {
             "force_path_style": s.force_path_style,
         })
     });
-    let mut volume = json!({ "id": input.volume_id, "quota_bytes": db.quota_bytes });
+    let quota_bytes = if input.server_disk { NO_QUOTA_BYTES } else { db.quota_bytes };
+    let mut volume = json!({ "id": input.volume_id, "quota_bytes": quota_bytes });
     // Plan limits: a database larger than its plan's disk turns read-only above
     // it; a throwaway copy only reads (database.md "Plan limits").
-    if let Some(limit) = db.write_limit_bytes.filter(|l| *l < db.quota_bytes && !verifying(&input.init)) {
+    if let Some(limit) = db.write_limit_bytes.filter(|l| *l < quota_bytes && !verifying(&input.init)) {
         volume["write_limit_bytes"] = json!(limit);
     }
     let mut spec = json!({

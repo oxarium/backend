@@ -1327,7 +1327,7 @@ pub async fn project_summary(
             let rows = repo::databases::list_for_project(&state.db, project.id).await?;
             rows.iter()
                 .map(|row| {
-                    let d = crate::db::model::present(row);
+                    let d = crate::db::model::present(row, &state.config);
                     SummaryDatabase {
                         id: d.id,
                         environment_id: d.environment_id,

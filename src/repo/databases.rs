@@ -57,6 +57,8 @@ pub struct DatabaseRow {
     pub node_hostname: Option<String>,
     pub node_health: Option<String>,
     pub node_status: Option<String>,
+    /// The serving node's data disk (used + available) from its last usage report.
+    pub node_disk_bytes: Option<i64>,
     // Backup catalogue.
     pub earliest_backup_at: Option<OffsetDateTime>,
     pub last_backup_at: Option<OffsetDateTime>,
@@ -121,6 +123,8 @@ macro_rules! database_select {
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
+                ((n.usage->>'disk_bytes_used')::numeric + (n.usage->>'disk_bytes_available')::numeric)::bigint \
+                    AS node_disk_bytes, \
                 b.earliest AS earliest_backup_at, b.latest AS last_backup_at, \
                 w.name AS workspace_name, p.name AS project_name, e.name AS environment_name, \
                 e.kind AS environment_kind, \
