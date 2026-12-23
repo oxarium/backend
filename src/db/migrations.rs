@@ -195,6 +195,12 @@ $$;
         auth_only: true,
         sql: crate::billing::schema::PREVIEW_LEDGERS_SQL,
     },
+    SystemMigration {
+        name: crate::enduser::schema::WITHDRAWN_VIEWS,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::enduser::schema::WITHDRAWN_VIEWS_SQL,
+    },
 ];
 
 /// Name of the migration that makes every platform view a security barrier.
@@ -275,8 +281,9 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 16);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(PREVIEW_LEDGERS));
+        assert_eq!(count(DatabaseKind::Workspace, true), 17);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::enduser::schema::WITHDRAWN_VIEWS));
+        assert!(PREVIEW_LEDGERS < crate::enduser::schema::WITHDRAWN_VIEWS);
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::SIGN_IN < crate::billing::schema::LEDGER);
