@@ -2866,15 +2866,35 @@ async fn a_preview_has_balances_of_its_own() {
         ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(other), "preview-0003").await;
     r.assert(StatusCode::CONFLICT, "idempotency_key_reused");
     assert_eq!(shop.count(balance).await, 485);
+    // A debit costs a preview what it costs production: one round trip, one commit (the fewest of
+    // three, as in `auth_cost.rs`).
+    assert_eq!(real().await, before, "production's balances and entries, after the preview's moves");
+    let state = &app.state;
+    let mut cost = [(u64::MAX, u64::MAX); 2];
+    for i in 0..3 {
+        for (which, key) in [shop.key.clone(), preview_key.clone()].into_iter().enumerate() {
+            let debit = json!({ "user_id": person, "amount": 1, "reason": "cost" });
+            let idempotency: &'static str =
+                ["cost-0-0", "cost-0-1", "cost-1-0", "cost-1-1", "cost-2-0", "cost-2-1"][i * 2 + which];
+            let before = state.wsdb.counts();
+            let r = ask(key, Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit), idempotency).await;
+            let after = state.wsdb.counts();
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            cost[which] = (cost[which].0.min(after.0 - before.0), cost[which].1.min(after.1 - before.1));
+        }
+    }
+    assert_eq!(cost, [(1, 1), (1, 1)], "a debit (round trips, commits): production, preview");
+    // From here production changes no more.
+    let before = real().await;
     let r = ask(preview_key.clone(), Method::GET, format!("/v1/users/{person}/balances"), None, "preview-0004").await;
-    assert_eq!(r.body["data"][0]["balance"], 485, "{}", r.text);
+    assert_eq!(r.body["data"][0]["balance"], 482, "{}", r.text);
     let r = ask(preview_key.clone(), Method::GET, "/v1/ledgers/credits/entries".into(), None, "preview-0005").await;
-    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(3), "top-up, credit, debit: {}", r.text);
+    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(6), "top-up, credit, four debits: {}", r.text);
 
     // Production: the same to the byte, and its key reads its own balance.
     assert_eq!(real().await, before, "production's balances and entries");
     let r = shop.api(Method::GET, &format!("/v1/users/{person}/balances"), None, None).await;
-    assert_eq!(r.body["data"][0]["balance"], 5, "{}", r.text);
+    assert_eq!(r.body["data"][0]["balance"], 2, "5 less the three debits of the cost: {}", r.text);
 
     // Another project's preview, on the same workspace ledger: nothing.
     let (other_project, _) = app.create_project(&owner.auth, ws, "Other").await;
