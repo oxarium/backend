@@ -25,9 +25,6 @@ pub struct AppLimits {
     pub longest_sleep_s: Option<i32>,
     /// Requests at once per app at the router; `None`: only the router's own caps.
     pub max_requests: Option<u32>,
-    /// `cpu_millis` is also a cap (a size that was sold); `false`: a share only
-    /// (fleet-protocol.md "CPU is a share").
-    pub cpu_cap: bool,
 }
 
 /// What a database of a tier may be given.
@@ -36,7 +33,6 @@ pub struct DatabaseLimits {
     /// The most its disk may hold; `None`: no quota, the server's disk.
     pub quota_bytes: Option<i64>,
     pub max_clients: u32,
-    pub cpu_cap: bool,
 }
 
 pub fn app(config: &Config, tier: ServiceTier) -> AppLimits {
@@ -52,7 +48,6 @@ fn app_of(edition: Edition, defaults: &crate::config::AppTier, tier: ServiceTier
             // A tier that sleeps allows at most its own idle time, and never "never".
             longest_sleep_s: defaults.sleep_after_s,
             max_requests: (tier == ServiceTier::Free).then_some(FREE_MAX_REQUESTS),
-            cpu_cap: true,
         },
         Edition::SelfHost => AppLimits {
             max_replicas: SELF_HOST_MAX_REPLICAS.max(defaults.max_replicas),
@@ -60,7 +55,6 @@ fn app_of(edition: Edition, defaults: &crate::config::AppTier, tier: ServiceTier
             max_memory_bytes: SELF_HOST_MAX_MEMORY_BYTES.max(defaults.max_memory_bytes),
             longest_sleep_s: None,
             max_requests: None,
-            cpu_cap: false,
         },
     }
 }
@@ -75,13 +69,9 @@ pub fn database(config: &Config, tier: DatabaseTier) -> DatabaseLimits {
 
 pub(crate) fn database_of(edition: Edition, tier: DatabaseTier, default_quota: i64) -> DatabaseLimits {
     match (edition, tier) {
-        (Edition::SelfHost, _) => DatabaseLimits { quota_bytes: None, max_clients: UNCOUNTED_CLIENTS, cpu_cap: false },
-        (Edition::Cloud, DatabaseTier::Free) => {
-            DatabaseLimits { quota_bytes: Some(default_quota), max_clients: 200, cpu_cap: true }
-        }
-        (Edition::Cloud, DatabaseTier::Paid) => {
-            DatabaseLimits { quota_bytes: Some(default_quota), max_clients: 1_000, cpu_cap: true }
-        }
+        (Edition::SelfHost, _) => DatabaseLimits { quota_bytes: None, max_clients: UNCOUNTED_CLIENTS },
+        (Edition::Cloud, DatabaseTier::Free) => DatabaseLimits { quota_bytes: Some(default_quota), max_clients: 200 },
+        (Edition::Cloud, DatabaseTier::Paid) => DatabaseLimits { quota_bytes: Some(default_quota), max_clients: 1_000 },
     }
 }
 
@@ -123,16 +113,15 @@ mod tests {
                 max_memory_bytes: 256 << 20,
                 longest_sleep_s: Some(1800),
                 max_requests: Some(200),
-                cpu_cap: true,
             }
         );
         let paid = AppTier { sleep_after_s: None, max_replicas: 3, ..free() };
         let app = app_of(Edition::Cloud, &paid, ServiceTier::Paid);
-        assert_eq!((app.max_replicas, app.longest_sleep_s, app.max_requests, app.cpu_cap), (3, None, None, true));
+        assert_eq!((app.max_replicas, app.longest_sleep_s, app.max_requests), (3, None, None));
         let db = database_of(Edition::Cloud, DatabaseTier::Free, 1 << 30);
-        assert_eq!(db, DatabaseLimits { quota_bytes: Some(1 << 30), max_clients: 200, cpu_cap: true });
+        assert_eq!(db, DatabaseLimits { quota_bytes: Some(1 << 30), max_clients: 200 });
         let db = database_of(Edition::Cloud, DatabaseTier::Paid, 10 << 30);
-        assert_eq!(db, DatabaseLimits { quota_bytes: Some(10 << 30), max_clients: 1_000, cpu_cap: true });
+        assert_eq!(db, DatabaseLimits { quota_bytes: Some(10 << 30), max_clients: 1_000 });
     }
 
     #[test]
@@ -147,13 +136,12 @@ mod tests {
                     max_memory_bytes: 8 << 30,
                     longest_sleep_s: None,
                     max_requests: None,
-                    cpu_cap: false,
                 }
             );
         }
         for tier in [DatabaseTier::Free, DatabaseTier::Paid] {
             let db = database_of(Edition::SelfHost, tier, 1 << 30);
-            assert_eq!(db, DatabaseLimits { quota_bytes: None, max_clients: 100_000, cpu_cap: false });
+            assert_eq!(db, DatabaseLimits { quota_bytes: None, max_clients: 100_000 });
         }
     }
 
