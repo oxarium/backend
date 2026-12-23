@@ -425,6 +425,7 @@ async fn send_code(
             // An unknown address gets it when sign-up is open: the code then
             // makes the person (`link_verify`).
             allow_new: c.signup_open(ctx),
+            link_minutes: store::CODE_MINUTES,
         },
     )
     .await?;

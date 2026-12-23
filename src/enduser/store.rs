@@ -753,15 +753,28 @@ pub struct NewCode<'a> {
     pub flow: &'a str,
     /// An address without a user may get a code (sign-up open).
     pub allow_new: bool,
+    /// How long the link lives (`expires_at`): sign-up 24 h, recovery 1 h,
+    /// a sign-in [`CODE_MINUTES`]. The typed code lives [`CODE_MINUTES`].
+    pub link_minutes: i32,
 }
 
 /// The mail limits of an address (auth.md "Mails and their limits"): one
-/// call per 60 s, five per hour. `$2` is the address. They count calls, not
-/// mails: a call that sends nothing writes a used row ([`create_code`]).
-const MAIL_ALLOWED: &str = "NOT EXISTS (SELECT 1 FROM auth_private.codes \
-                                         WHERE email = $2 AND created_at > now() - interval '60 seconds') \
-                            AND (SELECT count(*) FROM auth_private.codes \
-                                  WHERE email = $2 AND created_at > now() - interval '1 hour') < 5";
+/// call per address and purpose per 60 s, five per hour and address in
+/// all, for SQL expressions `email` and `purpose` (`signin`, `password`).
+/// They count calls, not mails: a call that sends nothing writes a used row
+/// ([`create_code`]).
+fn mail_allowed(email: &str, purpose: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM auth_private.codes \
+                      WHERE email = {email} AND purpose = {purpose} AND created_at > now() - interval '60 seconds') \
+         AND (SELECT count(*) FROM auth_private.codes \
+               WHERE email = {email} AND created_at > now() - interval '1 hour') < 5"
+    )
+}
+
+/// How long a typed code lives, whatever its link's lifetime (auth.md
+/// "Mails and their limits").
+pub const CODE_MINUTES: i32 = 10;
 
 /// What [`create_code`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -793,17 +806,28 @@ pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<CodeWritt
         "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at, \
                                          consumed_at) \
          SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), \
-                decode($6::text, 'hex'), $7::text, now() + interval '10 minutes', \
+                decode($6::text, 'hex'), $7::text, now() + make_interval(mins => $9::int), \
                 CASE WHEN NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
                       AND ($8::boolean OR EXISTS (SELECT 1 FROM auth.users WHERE email = $2)) \
                      THEN NULL ELSE now() END \
-          WHERE {MAIL_ALLOWED} \
-         RETURNING jsonb_build_object('live', consumed_at IS NULL)"
+          WHERE {allowed} \
+         RETURNING jsonb_build_object('live', consumed_at IS NULL)",
+        allowed = mail_allowed("$2", "$3"),
     );
     let written: Option<Written> = conn
         .query_opt(
             &sql,
-            params![c.id, c.email, c.purpose, c.code_hash, c.link_hash, c.browser_hash, c.flow, c.allow_new],
+            params![
+                c.id,
+                c.email,
+                c.purpose,
+                c.code_hash,
+                c.link_hash,
+                c.browser_hash,
+                c.flow,
+                c.allow_new,
+                c.link_minutes
+            ],
         )
         .await?;
     Ok(match written {
@@ -822,7 +846,8 @@ pub async fn count_mail_call(conn: &mut Conn, email: &str) -> DbResult<bool> {
                                          consumed_at) \
          SELECT $1::uuid, $2::text, 'signin', h, h, h, 'none', now(), now() \
            FROM (SELECT sha256(convert_to($1::text || random()::text, 'UTF8')) AS h) n \
-          WHERE {MAIL_ALLOWED}"
+          WHERE {allowed}",
+        allowed = mail_allowed("$2", "'signin'"),
     );
     Ok(conn.execute(&sql, params![Uuid::now_v7(), email]).await? == 1)
 }
@@ -904,7 +929,7 @@ pub struct WaitingSignup {
 
 pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<SignupLook> {
     let sql = format!(
-        "SELECT jsonb_build_object('too_soon', NOT ({MAIL_ALLOWED}), \
+        "SELECT jsonb_build_object('too_soon', NOT ({allowed}), \
            'waiting', (SELECT jsonb_build_object('id', ch.id, 'holder', ch.user_id, \
                                               'hash', ch.password_hash, 'contested', ch.contested) \
                          FROM auth_private.challenges ch \
@@ -916,21 +941,22 @@ pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResul
                               AND ch.consumed_at IS NULL AND ch.expires_at > now() \
                             ORDER BY ch.created_at DESC LIMIT 1), \
            'account', EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = $1 AND c.email = $2), \
-           'person', EXISTS (SELECT 1 FROM auth.users u WHERE u.email = $2))"
+           'person', EXISTS (SELECT 1 FROM auth.users u WHERE u.email = $2))",
+        allowed = mail_allowed("$2", "'signin'"),
     );
     conn.query_one(&sql, params![project, email]).await
 }
 
-/// Whether a call for a mail to `email` is over its limits
-/// ([`MAIL_ALLOWED`]), read before anything is looked up.
-pub async fn mail_too_soon(conn: &mut Conn, email: &str) -> DbResult<bool> {
+/// Whether a call for a mail of `purpose` (`signin`, `password`) to
+/// `email` is over its limits ([`mail_allowed`]), read before anything is
+/// looked up.
+pub async fn mail_too_soon(conn: &mut Conn, email: &str, purpose: &str) -> DbResult<bool> {
     #[derive(Deserialize)]
     struct Soon {
         soon: bool,
     }
-    // `$1` unused but typed, so that `$2` is the address as in the limits.
-    let sql = format!("SELECT jsonb_build_object('soon', $1::text IS NULL AND NOT ({MAIL_ALLOWED}))");
-    let soon: Soon = conn.query_one(&sql, params![None::<String>, email]).await?;
+    let sql = format!("SELECT jsonb_build_object('soon', NOT ({}))", mail_allowed("$1::text", "$2::text"));
+    let soon: Soon = conn.query_one(&sql, params![email, purpose]).await?;
     Ok(soon.soon)
 }
 

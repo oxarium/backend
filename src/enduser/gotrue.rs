@@ -759,6 +759,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             // may sign in although sign-up is closed: no sign-up. The
             // answer is the same either way (rule 6).
             allow_new: flow.n || account_waits(&state, &ctx, client.row.project_id, &email).await?,
+            link_minutes: store::CODE_MINUTES,
             lang,
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
@@ -817,6 +818,8 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
             // A person with the address, or an account that waits for it
             // here; nobody else gets a mail (the call is counted all the same).
             allow_new: account_waits(&state, &ctx, client.row.project_id, &email).await?,
+            // A recovery link lives an hour (auth.md "Mails and their limits").
+            link_minutes: 60,
             lang: ctx.lang(None),
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
@@ -855,8 +858,10 @@ async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Resu
             params![id],
         ),
         None => (
+            // A typed code lives ten minutes, whatever its link's lifetime.
             "SELECT id FROM auth_private.codes WHERE email = $1::text AND flow LIKE 'gotrue|%' \
-               AND consumed_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
+               AND consumed_at IS NULL AND expires_at > now() AND created_at > now() - interval '10 minutes' \
+             ORDER BY created_at DESC LIMIT 1",
             params![email],
         ),
     };

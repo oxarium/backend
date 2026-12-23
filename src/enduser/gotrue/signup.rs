@@ -286,7 +286,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
     let pkce = pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     // Counted before anything is looked up: the same for every address.
-    if store::mail_too_soon(&mut conn, &email).await? {
+    if store::mail_too_soon(&mut conn, &email, "signin").await? {
         return Err(too_soon());
     }
     let waiting = match kind {
@@ -373,6 +373,8 @@ async fn mail(
         browser_hash: &token_hash(&new_token()?),
         // The account exists (it may have no person).
         allow_new: true,
+        // A sign-up's link lives 24 h, a sign-in's as long as its code.
+        link_minutes: if purpose == Purpose::SignUp { 24 * 60 } else { store::CODE_MINUTES },
         lang: ctx.lang(None),
         app: &client.branding.app_name,
         link_path: "/auth/v1/verify",

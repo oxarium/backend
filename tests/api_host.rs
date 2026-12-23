@@ -1549,3 +1549,44 @@ async fn after_a_sign_up_every_address_answers_alike() {
     assert!(seen.iter().all(|(_, a)| *a == first), "{seen:#?}");
     site.stack.teardown().await;
 }
+
+/// auth.md "Mails and their limits": a link lives as long as its purpose allows (sign-up 24 h, recovery 1 h) while its
+/// typed code lives 10 minutes; the 60 s rule counts per address and purpose, so a sign-up's mail does not hold back a
+/// recovery.
+#[tokio::test]
+async fn links_live_by_purpose_and_limits_count_per_purpose() {
+    let site = site().await;
+    const LONG: &str = "long@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    assert_eq!(site.signup(LONG, PASSWORD).await.status, StatusCode::OK);
+    let lifetime = |email: &str| {
+        format!(
+            "SELECT round(extract(epoch FROM expires_at - created_at) / 60)::bigint FROM auth_private.codes \
+              WHERE email = '{email}' ORDER BY created_at DESC LIMIT 1"
+        )
+    };
+    assert_eq!(site.stack.scalar(&lifetime(LONG)).await, 24 * 60);
+    let (code, link) = site.mail(LONG);
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '20 minutes' WHERE email = $1")
+        .bind(LONG)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let verify = json!({ "email": LONG, "token": code, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.body["code"], "otp_expired", "the code is past its 10 minutes: {}", r.text);
+    let hashed = json!({ "token_hash": link_token(&link), "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(hashed)).await;
+    assert_eq!(r.status, StatusCode::OK, "the link still lives: {}", r.text);
+
+    // A sign-up's mail to a known address, then a recovery at once: another purpose.
+    assert_eq!(site.signup(EMAIL, PASSWORD).await.status, StatusCode::OK);
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar(&lifetime(EMAIL)).await, 60, "a recovery link lives an hour");
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the same purpose within 60 s: {}", r.text);
+    site.stack.teardown().await;
+}

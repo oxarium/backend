@@ -521,6 +521,7 @@ async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeM
             browser_hash: &token_hash(pre),
             flow: m.stored_flow,
             allow_new: true,
+            link_minutes: store::CODE_MINUTES,
         },
     )
     .await?;
