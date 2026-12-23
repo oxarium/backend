@@ -1016,7 +1016,7 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     let site = site().await;
     const NEW: &str = "new@example.test";
     const OTHER: &str = "other@example.test";
-    const SECOND: &str = "another long pass phrase";
+    const SECOND: &str = "violet lantern orbit seven";
     site.stack.user("person-only@example.test").await;
 
     let mut shapes = Vec::new();
