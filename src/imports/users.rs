@@ -63,13 +63,14 @@ pub struct NewUser {
 /// that says the same address is verified, does.
 macro_rules! confirmed {
     () => {
-        "(u.email_confirmed_at IS NOT NULL \
+        // A comparison with a missing date is NULL: `coalesce` makes it no proof.
+        "coalesce(u.email_confirmed_at IS NOT NULL \
           AND ((to_jsonb(u)->>'confirmation_sent_at')::timestamptz <= u.email_confirmed_at \
                OR (to_jsonb(u)->>'invited_at')::timestamptz <= u.email_confirmed_at \
                OR EXISTS (SELECT 1 FROM auth.identities v WHERE v.user_id = u.id \
                            AND v.provider NOT IN ('email', 'phone') \
                            AND lower(v.identity_data->>'email') = lower(u.email) \
-                           AND v.identity_data->>'email_verified' IN ('true', 't'))))"
+                           AND v.identity_data->>'email_verified' IN ('true', 't'))), false)"
     };
 }
 
