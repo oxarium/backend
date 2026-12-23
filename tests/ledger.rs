@@ -568,10 +568,21 @@ async fn balances_move_with_an_account_by_entries() {
     assert_eq!((balance("accounts", "gems", next).await, balance("accounts", "credits", next).await), (7, 0));
     assert_eq!(balance("accounts", "credits", person).await, 40);
     // Ending: written off in the project's own ledgers, the shared balance stays.
-    run(next, None, BalanceMove::End).await;
+    run(next, None, BalanceMove::End { key: Uuid::now_v7() }).await;
     assert_eq!(balance("accounts", "gems", next).await, 0);
-    run(person, None, BalanceMove::End).await;
+    run(person, None, BalanceMove::End { key: Uuid::now_v7() }).await;
     assert_eq!(balance("accounts", "credits", person).await, 40, "a shared balance stays with the person");
+    // The same person comes back, gets a balance in the project's own ledger, and ends again: each
+    // ending is a move of its own, so the second writes off too.
+    let r = adjust(app, &owner.auth, ws, "gems", Some("seed-back"), mv(next, "credit", 3)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    run(next, None, BalanceMove::End { key: Uuid::now_v7() }).await;
+    assert_eq!(balance("accounts", "gems", next).await, 0, "the second ending writes off too");
+    let write_offs = format!(
+        "SELECT count(*) FROM ledger.entries WHERE ledger = 'gems' AND user_id = '{next}' \
+          AND reason = 'Written off: the account ended'"
+    );
+    assert_eq!(stack.scalar(&write_offs).await, 2);
 
     let conn = &mut oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
     assert_eq!(oxarium_backend::billing::ledger::integrity_failures(conn, true).await.unwrap(), Vec::<String>::new());

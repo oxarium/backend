@@ -217,8 +217,11 @@ impl Money {
         if kind == "production" { Self::Real } else { Self::Previews { project, environment } }
     }
 
-    /// A payment's money: real only when it was made in the project's
+    /// A test payment's money: real only when it was made in the project's
     /// production environment (`production`; `None`: not found, a preview).
+    /// A live payment's is always real (previews take only test connections,
+    /// and a live payment confirmed after its project was deleted is still
+    /// real money): [`crate::repo::billing::money_of_payment`].
     pub fn of_payment(project: Uuid, environment: Uuid, production: Option<Uuid>) -> Self {
         if production == Some(environment) { Self::Real } else { Self::Previews { project, environment } }
     }
@@ -475,10 +478,11 @@ pub enum BalanceMove {
     /// Person → its new holder: only the ledgers of the project; a shared
     /// balance stays with the person.
     Leave,
-    /// The account ends (`to` is `None`): its balances in the project's own
+    /// The account ends (`to` is ignored): its balances in the project's own
     /// ledgers are written off; shared ones stay with the person, whose row
-    /// may stay.
-    End,
+    /// may stay. `key`: the ending's key of `auth_private.ended_accounts`,
+    /// so that each ending of the same person is a move of its own.
+    End { key: Uuid },
 }
 
 /// The statements that move the balances of `from`'s account in `project`
@@ -494,7 +498,7 @@ pub fn move_balances(
     to: Option<Uuid>,
     how: BalanceMove,
 ) -> Vec<(String, Vec<Option<String>>)> {
-    let to = if how == BalanceMove::End { None } else { to };
+    let to = if matches!(how, BalanceMove::End { .. }) { None } else { to };
     // Nothing moves to the account it is in.
     if to == Some(from) {
         return Vec::new();
@@ -504,7 +508,11 @@ pub fn move_balances(
         "mv:{}:{}:{}:",
         project.simple(),
         from.simple(),
-        to.map_or_else(|| "end".to_owned(), |to| to.simple().to_string())
+        match (how, to) {
+            (BalanceMove::End { key }, _) => format!("end-{}", key.simple()),
+            (_, Some(to)) => to.simple().to_string(),
+            (_, None) => "end".to_owned(),
+        }
     );
     let previews = Money::Previews { project, environment: Uuid::nil() };
     [Money::Real, previews]
@@ -521,7 +529,7 @@ fn move_sql(money: Money, how: BalanceMove) -> String {
     // no other project), otherwise those of the project's own ledgers.
     let which = match how {
         BalanceMove::Join { .. } => "true",
-        BalanceMove::Leave | BalanceMove::End => "d.project_id = $1::uuid",
+        BalanceMove::Leave | BalanceMove::End { .. } => "d.project_id = $1::uuid",
     };
     let in_money = t.scope("a", "$1");
     let values = t.key_values.replace("$P", "$1");
