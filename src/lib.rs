@@ -67,25 +67,14 @@ fn startup_migrator() -> sqlx::migrate::Migrator {
 }
 
 /// Opens the connection pool, retrying for up to `wait` while the database
-/// comes up. The pool keeps its demand, plus a spare above
-/// [`spare::SMALL_POOL`] (`spare.rs`).
+/// comes up. The pool keeps its demand plus one spare connection (`spare.rs`).
 pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Error> {
-    let demand = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(10));
+    let demand = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(60));
     let pool =
         connect_url(&config.database_url, &demand, config.db_max_connections, config.db_connection_lifetime, wait)
             .await?;
     demand.attach(&pool);
     Ok(pool)
-}
-
-/// Prepared statements kept per connection in a pool of up to [`spare::SMALL_POOL`].
-pub const SMALL_POOL_STATEMENTS: usize = 16;
-
-/// Whether the URL's query names `option` (`?a=1&option=2`).
-fn names_option(url: &str, option: &str) -> bool {
-    url.split_once('?').is_some_and(|(_, query)| {
-        query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(key, _)| key) == option)
-    })
 }
 
 async fn connect_url(
@@ -95,13 +84,7 @@ async fn connect_url(
     lifetime: Duration,
     wait: Duration,
 ) -> Result<PgPool, sqlx::Error> {
-    let mut options: PgConnectOptions = url.parse()?;
-    // Each prepared statement a connection keeps costs its server process memory: a small
-    // pool keeps 16 (1.4 MiB less per connection, measured; no slower), a larger one sqlx's
-    // 100. A URL that names `statement-cache-capacity` keeps its own.
-    if max_connections <= spare::SMALL_POOL && !names_option(url, "statement-cache-capacity") {
-        options = options.statement_cache_capacity(SMALL_POOL_STATEMENTS);
-    }
+    let options: PgConnectOptions = url.parse()?;
     let options = options.application_name("oxarium-backend");
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -138,7 +121,7 @@ pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> R
     match config.migration_database_url.as_deref() {
         Some(url) => {
             // A short-lived pool: its demand is never attached, so it keeps every connection.
-            let unattached = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(10));
+            let unattached = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(60));
             let owner = connect_url(url, &unattached, 2, Duration::from_secs(1800), wait)
                 .await
                 .map_err(|e| format!("migration database: {e}"))?;
@@ -178,17 +161,4 @@ pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> R
         tracing::warn!("DATABASE_URL connects as a superuser: database-level protections do not apply");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_url_names_its_own_statement_cache() {
-        let option = "statement-cache-capacity";
-        assert!(super::names_option("postgres://u@h/d?statement-cache-capacity=50", option));
-        assert!(super::names_option("postgres://u@h/d?sslmode=require&statement-cache-capacity", option));
-        assert!(!super::names_option("postgres://u@h/d?sslmode=require", option));
-        assert!(!super::names_option("postgres://u@h/statement-cache-capacity", option), "the path is no option");
-        assert!(!super::names_option("postgres://u@h/d?x-statement-cache-capacity=1", option));
-    }
 }

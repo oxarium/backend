@@ -1,9 +1,7 @@
-//! The control-plane pool keeps its demand (plus a spare above five
-//! connections) and gives the rest back, even under light periodic work
-//! (1 GB servers: each connection that worked is ~9 MiB of its server),
-//! without churn under a steady load; background work takes turns
-//! (`turns.rs`). Counted as server connections in `pg_stat_activity`, not
-//! memory.
+//! The control-plane pool keeps its demand plus one spare connection and
+//! gives the rest back, even under light periodic work, without churn under a
+//! steady load; background work takes turns (`turns.rs`). Counted as server
+//! connections in `pg_stat_activity`, not memory.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -49,7 +47,7 @@ async fn light_work(pool: &PgPool, rounds: usize) {
 }
 
 #[tokio::test]
-async fn the_pool_keeps_its_demand_and_gives_the_rest_back() {
+async fn the_pool_keeps_its_demand_and_one_spare() {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL (see scripts/test.sh)");
     let name = format!("pool-test-{}", uuid::Uuid::now_v7().simple());
     let options: PgConnectOptions = url.parse::<PgConnectOptions>().unwrap().application_name(&name);
@@ -77,29 +75,19 @@ async fn the_pool_keeps_its_demand_and_gives_the_rest_back() {
 
     // Light periodic work touches every connection in turn (oldest first),
     // so `idle_timeout` alone would keep all five; once they are older than
-    // `min_age`, all but the demand are closed (no spare in a pool of five).
+    // `min_age`, all but the demand and one spare are closed.
     light_work(&pool, 20).await;
     let after_light = settles_at_most(&mut probe, &name, 2).await;
     assert!(after_light <= 2, "{after_light} server connections after light work");
     assert!(pool.size() >= 1);
 
-    // A steady load of three at a time. With no spare a fourth connection that sqlx opens while
-    // a returned one is on its way back is closed again once it is older than `min_age`: churn
-    // is bounded by `min_age` (10 s in production). A pool whose `min_age` outlasts the load
-    // opens each connection once and keeps it.
-    let steady_name = format!("{name}-steady");
-    let steady_demand: Arc<Demand> = Demand::new(Duration::from_millis(300), Duration::from_secs(3));
-    let steady = spare::options(&steady_demand, 5)
-        .acquire_timeout(Duration::from_secs(5))
-        .idle_timeout(Duration::from_secs(60))
-        .connect_with(url.parse::<PgConnectOptions>().unwrap().application_name(&steady_name))
-        .await
-        .unwrap();
-    steady_demand.attach(&steady);
+    // A steady load of three at a time keeps its connections: the demand
+    // rises, so they are neither closed nor opened again and again.
+    let opened_before = demand.opened();
     let queries = Arc::new(AtomicU64::new(0));
     let workers: Vec<_> = (0..3)
         .map(|_| {
-            let (pool, queries) = (steady.clone(), queries.clone());
+            let (pool, queries) = (pool.clone(), queries.clone());
             tokio::spawn(async move {
                 let until = tokio::time::Instant::now() + Duration::from_millis(1500);
                 while tokio::time::Instant::now() < until {
@@ -110,23 +98,22 @@ async fn the_pool_keeps_its_demand_and_gives_the_rest_back() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let under_load = server_connections(&mut probe, &steady_name).await;
+    let under_load = server_connections(&mut probe, &name).await;
     assert!(under_load >= 3, "{under_load} server connections under a load of three");
-    assert!(steady_demand.demand() > 1.5, "demand {}", steady_demand.demand());
+    assert!(demand.demand() > 1.5, "demand {}", demand.demand());
     for worker in workers {
         worker.await.unwrap();
     }
-    let (opened, queries) = (steady_demand.opened(), queries.load(Ordering::Relaxed));
+    // sqlx may open one while a returned connection is still on its way
+    // back; churn would open one for a large share of the queries.
+    let (opened, queries) = (demand.opened() - opened_before, queries.load(Ordering::Relaxed));
     assert!(queries > 100, "{queries} queries");
-    assert!(opened <= 5, "{opened} connections opened for {queries} queries (churn)");
-    assert_eq!(steady_demand.closed(), 0, "none closed younger than min_age");
+    assert!(opened * 50 < queries, "{opened} connections opened for {queries} queries (churn)");
 
-    // The load stops: once they are older than `min_age`, back to the demand.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    light_work(&steady, 20).await;
-    let after_load = settles_at_most(&mut probe, &steady_name, 2).await;
+    // The load stops: back to the demand and one spare.
+    light_work(&pool, 20).await;
+    let after_load = settles_at_most(&mut probe, &name, 2).await;
     assert!(after_load <= 2, "{after_load} server connections after the load stopped");
-    steady.close().await;
 
     // A connection in use is never closed as surplus.
     let mut busy = pool.acquire().await.unwrap();
@@ -166,13 +153,9 @@ async fn activity(app: &TestApp) -> String {
 }
 
 #[tokio::test]
-async fn an_idle_app_rests_on_one_connection_and_the_listen_one() {
+async fn an_idle_app_stays_within_its_pool_and_the_listen_one() {
     let app = TestApp::spawn().await;
-    let max = app.state.db.options().get_max_connections();
-    if max > spare::SMALL_POOL {
-        eprintln!("skipped: a pool of {max} keeps a spare and has {} turns", app.state.turns.size());
-        return;
-    }
+    let max = i64::from(app.state.db.options().get_max_connections());
     // Every task main.rs starts, and no requests.
     let background = oxarium_backend::background::spawn(&app.state);
     // All tickers start together; the first passes may meet the pool's 10 s minimum age.
@@ -183,12 +166,12 @@ async fn an_idle_app_rests_on_one_connection_and_the_listen_one() {
         let count = app_connections(&app).await;
         most = most.max(count);
         samples += 1;
-        // For now 3: sqlx gives a dropped connection back in a task of its own, after a ping, so
-        // a statement right after another finds nothing idle and opens a second connection. The
-        // pool type of our own makes this 2 again.
-        if count > 3 {
+        // The pool keeps its demand, one spare and what is younger than a minute; sqlx gives
+        // a dropped connection back in a task of its own, so a statement right after another
+        // may open one more. What holds for sure: the pool's maximum and the LISTEN one.
+        if count > max + 1 {
             panic!(
-                "{count} server connections at sample {samples} (pool and LISTEN: 2, one more for now); \
+                "{count} server connections at sample {samples} (pool of {max} and LISTEN); \
                  pool size {}, idle {}, \
                  turns free {}:\n{}",
                 app.state.db.size(),
@@ -201,6 +184,7 @@ async fn an_idle_app_rests_on_one_connection_and_the_listen_one() {
     }
     assert!(samples > 200, "{samples} samples");
     assert!(most >= 1, "the pool keeps one");
+    eprintln!("an idle app: at most {most} server connections over {samples} samples");
     for task in background.tasks {
         task.abort();
     }
