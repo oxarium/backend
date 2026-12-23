@@ -95,6 +95,7 @@ pub enum ErrorCode {
     // Unified Auth (auth.md "Failure mapping").
     AuthNotReady,
     AuthDisabled,
+    NotInPreview,
     IssuerInUse,
     WebhookLimitReached,
     SessionAttributesTooLarge,
@@ -188,6 +189,7 @@ impl ErrorCode {
             Self::MigrationLockTimeout => "migration_lock_timeout",
             Self::AuthNotReady => "auth_not_ready",
             Self::AuthDisabled => "auth_disabled",
+            Self::NotInPreview => "not_in_preview",
             Self::IssuerInUse => "issuer_in_use",
             Self::WebhookLimitReached => "webhook_limit_reached",
             Self::SessionAttributesTooLarge => "session_attributes_too_large",
@@ -591,6 +593,16 @@ impl AppError {
 
     pub fn auth_disabled() -> Self {
         Self::conflict(ErrorCode::AuthDisabled, "End-user sign-in is not enabled for this workspace.")
+    }
+
+    /// `403 not_in_preview`: a preview's secret key may not change what
+    /// production reads (auth.md "The project's API host").
+    pub fn not_in_preview() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotInPreview,
+            "A preview's key cannot change attributes or balances; use the production environment's key.",
+        )
     }
 
     pub fn issuer_in_use() -> Self {

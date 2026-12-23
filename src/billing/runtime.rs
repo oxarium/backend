@@ -258,6 +258,7 @@ async fn ledger_move(
     direction: Direction,
     req: MoveRequest,
 ) -> AppResult<Json<Entry>> {
+    owner.writes_to_production()?;
     ensure_ledger(&state)?;
     state.billing.ledger_rate.check(&owner.project_id)?;
     let _slot = state.billing.ledger_slot(owner.project_id)?;

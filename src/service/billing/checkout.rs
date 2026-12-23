@@ -311,6 +311,10 @@ pub async fn create(
         .filter(|p| p.active)
         .ok_or_else(|| AppError::not_found().with_detail("No active product with this key."))?;
     let kind = ProductKind::parse(&product.kind).ok_or_else(|| AppError::internal("unknown product kind"))?;
+    // A top-up paid in a preview is a test; the balance is production's.
+    if kind == ProductKind::TopUp {
+        owner.writes_to_production()?;
+    }
     if user_id.is_none() && kind != ProductKind::OneTime {
         return Err(AppError::user_required());
     }

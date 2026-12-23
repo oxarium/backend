@@ -246,6 +246,7 @@ async fn patch_user(
     Path(raw): Path<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> AppResult<Json<Value>> {
+    key.writes_to_production()?;
     let id = user_id(&raw)?;
     let requested = attributes::requested(&body, true)?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;

@@ -626,6 +626,16 @@ pub struct SecretKeyOwner {
     pub environment_kind: String,
 }
 
+impl SecretKeyOwner {
+    /// A preview's key changes nothing that production reads: attributes
+    /// and balances belong to the account, which production uses too, and a
+    /// preview runs unreviewed branch code at an address open to anyone.
+    /// `403 not_in_preview` before anything is read or written.
+    pub fn writes_to_production(&self) -> crate::error::AppResult<()> {
+        if self.environment_kind == "production" { Ok(()) } else { Err(crate::error::AppError::not_in_preview()) }
+    }
+}
+
 pub async fn secret_key_owner(
     db: impl PgExecutor<'_>,
     key_hash: &[u8; 32],

@@ -2587,7 +2587,8 @@ async fn a_project_names_its_own_accounts_and_reaches_no_others() {
 /// A preview's secret key sees only the accounts that signed in at a preview (auth.md "The
 /// project's API host"): with an account of production, every route of the server API that takes a
 /// user answers as for an id that does not exist, and writes nothing. Once the account has signed in
-/// at a preview, the same key sees it.
+/// at a preview, the same key reads it; the routes that write (attributes, balances, a top-up) are
+/// `403 not_in_preview` for every account and change no row.
 #[tokio::test]
 async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
     let shop = Shop::open().await;
@@ -2629,20 +2630,22 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
         shop.send(req)
     };
 
-    // Every route of both server APIs that takes a user; the test fails when a route is added and
-    // not sorted here.
-    let takes_user = [
+    // Every route of both server APIs: reading a user, writing what production reads, or taking no
+    // user. The test fails when a route is added and not sorted here.
+    let writes = [
         "/v1/checkouts",
+        "/v1/ledgers/{ledger}/credit",
+        "/v1/ledgers/{ledger}/debit",
+        "/v1/users/{user_id}/attributes",
+    ];
+    let reads = [
         "/v1/payments",
         "/v1/users/{user_id}/entitlements",
         "/v1/users/{user_id}/subscriptions",
         "/v1/users/{user_id}/balances",
-        "/v1/ledgers/{ledger}/credit",
-        "/v1/ledgers/{ledger}/debit",
         "/v1/ledgers/{ledger}/entries",
         "/v1/users",
         "/v1/users/{user_id}",
-        "/v1/users/{user_id}/attributes",
         "/v1/sessions/verify",
     ];
     let takes_none = [
@@ -2663,7 +2666,7 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
     for source in sources {
         for route in source.split(".route(\"").skip(1).filter_map(|rest| rest.split('"').next()) {
             assert!(
-                takes_user.contains(&route) || takes_none.contains(&route),
+                writes.contains(&route) || reads.contains(&route) || takes_none.contains(&route),
                 "sort {route} into the lists of this test"
             );
         }
@@ -2696,7 +2699,7 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
             (Method::POST, "/v1/sessions/verify".to_owned(), Some(json!({ "session_id": session }))),
         ]
     };
-    assert_eq!(calls(sub, session).len(), takes_user.len());
+    assert_eq!(calls(sub, session).len(), writes.len() + reads.len());
     let (entries_before, payments_before) = (
         shop.count("SELECT count(*) FROM ledger.entries").await,
         shop.count("SELECT count(*) FROM billing.payments").await,
@@ -2731,5 +2734,26 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
     assert_eq!((r.status, &r.body["user_id"]), (StatusCode::OK, &json!(sub)), "{}", r.text);
     let r = ask(Method::GET, "/v1/ledgers/credits/entries".to_owned(), None).await;
     assert_eq!(r.body["data"].as_array().map(Vec::len), Some(1), "{}", r.text);
+    // The writes stay closed to the preview's key, for this account too, and change nothing.
+    let attributes_before = shop.count("SELECT count(*) FROM auth.user_attributes").await;
+    let top_up = json!({ "product": "credits", "user_id": sub, "amount": 50_000 });
+    let credit = json!({ "user_id": sub, "amount": 1, "reason": "x" });
+    for (method, path, body) in [
+        (Method::POST, "/v1/checkouts".to_owned(), top_up),
+        (Method::POST, "/v1/ledgers/credits/credit".to_owned(), credit.clone()),
+        (Method::POST, "/v1/ledgers/credits/debit".to_owned(), credit),
+        (Method::PATCH, format!("/v1/users/{sub}/attributes"), json!({ "attributes": { "plan": "pro" } })),
+    ] {
+        let r = ask(method, path.clone(), Some(body)).await;
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (StatusCode::FORBIDDEN, &json!("not_in_preview")),
+            "{path}: {}",
+            r.text
+        );
+    }
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.entries").await, entries_before);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, payments_before);
+    assert_eq!(shop.count("SELECT count(*) FROM auth.user_attributes").await, attributes_before);
     shop.stack.teardown().await;
 }
