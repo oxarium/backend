@@ -361,3 +361,51 @@ async fn a_ban_holds_in_its_project_only_and_ends_when_it_ends() {
     assert_eq!(body["user"]["id"].as_str(), Some(user.as_str()));
     stack.teardown().await;
 }
+
+/// The claims of a JWT, unverified.
+fn claims_of(token: &str) -> Value {
+    let payload = token.split('.').nth(1).unwrap();
+    serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_token_and_get_user_name_only_the_accounts_own_ways_in() {
+    let (stack, key, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let peer = "203.0.113.12:40000";
+    let (status, first) = sign_in(&state, peer, &key, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let user = first["user"]["id"].as_str().unwrap().to_owned();
+    // Google on the workspace's own pages: the person's, no project's.
+    let mut admin = stack.admin().await;
+    sqlx::query("INSERT INTO auth.identities (user_id, provider, subject) VALUES ($1::uuid, 'google', 'g-1')")
+        .bind(&user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE auth.consents SET user_metadata = '{\"plan\": \"pro\"}', app_metadata = '{\"tier\": 2}', \
+                phone = '628123456789' WHERE user_id = $1::uuid",
+    )
+    .bind(&user)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let (status, body) = sign_in(&state, peer, &key, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let claims = claims_of(body["access_token"].as_str().unwrap());
+    let (_, got) = get_user(&state, peer, &key, body["access_token"].as_str().unwrap()).await;
+    for (name, said) in [("token", &claims), ("session's user", &body["user"]), ("getUser", &got)] {
+        assert_eq!(said["app_metadata"], json!({ "provider": "email", "providers": ["email"], "tier": 2 }), "{name}");
+        assert_eq!(said["user_metadata"]["plan"], "pro", "{name}");
+        assert_eq!(said["phone"], "628123456789", "{name}");
+        assert_eq!(said["is_anonymous"], false, "{name}");
+    }
+    assert_eq!(claims["role"], "authenticated");
+    assert_eq!(claims["aal"], "aal1");
+    assert_eq!(claims["amr"][0]["method"], "password", "{claims}");
+    assert!(claims["amr"][0]["timestamp"].is_i64(), "{claims}");
+    assert_eq!(claims["session_id"], claims["sid"]);
+    stack.teardown().await;
+}
