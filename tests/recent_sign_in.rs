@@ -243,7 +243,8 @@ async fn confirming_lets_the_session_through_for_ten_minutes() {
 async fn a_confirmation_in_the_hash_queue_holds_no_connection() {
     let app = TestApp::spawn_with(|env| {
         env.insert("DB_MAX_CONNECTIONS".to_owned(), "1".to_owned());
-        env.insert("PASSWORD_HASH_CONCURRENCY".to_owned(), "1".to_owned());
+        // One hashing slot (`memory KiB,passes,slots`), held by the test below.
+        env.insert("TEST_ARGON2".to_owned(), "64,1,1".to_owned());
     })
     .await;
     let owner = app.setup_owner().await;
@@ -253,12 +254,15 @@ async fn a_confirmation_in_the_hash_queue_holds_no_connection() {
         tokio::spawn(async move { app.post("/v1/auth/confirm", &auth, json!({ "password": PASSWORD })).await })
     };
     let queued = async {
-        while app.state.passwords.queued() < 1 {
-            assert!(!confirming.is_finished(), "the confirmation ended before it waited for a hash");
+        while app.state.passwords.queued() < 1 && !confirming.is_finished() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), queued).await.expect("in the hash queue within 30 s");
+    if confirming.is_finished() {
+        let early = confirming.await.unwrap();
+        panic!("the confirmation ended before it waited for a hash: {} {}", early.status, early.text);
+    }
     let me = tokio::time::timeout(std::time::Duration::from_secs(10), app.get("/v1/me", &owner.auth))
         .await
         .expect("GET /v1/me answers while a confirmation waits for a hash");
