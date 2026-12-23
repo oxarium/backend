@@ -353,10 +353,15 @@ pub const SIGN_IN_SQL: &str = concat!(
     reserved_connections_sql!()
 );
 
-/// Name of the auth migration sign-in needs: it works once it is recorded.
-/// Later auth migrations only add what newer features use, so a database
-/// that has not run them yet keeps signing users in.
-pub const LATEST: &str = "auth_0003_sign_in";
+/// Name of [`SIGN_IN_SQL`].
+pub const SIGN_IN: &str = "auth_0003_sign_in";
+
+/// The system migration sign-in needs: it works once this is recorded. The
+/// pending migrations of a database go out as one batch, so it waits for
+/// the auth, billing and view migrations together. Since accounts and
+/// bans (phase A) sign-in reads `auth_0006`'s columns and writes
+/// `views_0002`'s `preview_seen_at`.
+pub const LATEST: &str = crate::db::migrations::VIEWS_PROJECTS;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the

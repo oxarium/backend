@@ -113,7 +113,7 @@ $$;
         sql: crate::enduser::schema::SCHEMA_SQL,
     },
     SystemMigration {
-        name: crate::enduser::schema::LATEST,
+        name: crate::enduser::schema::SIGN_IN,
         workspace_only: true,
         auth_only: true,
         sql: crate::enduser::schema::SIGN_IN_SQL,
@@ -230,7 +230,9 @@ mod tests {
         assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_PROJECTS));
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
-        assert!(crate::enduser::schema::LATEST < crate::billing::schema::LEDGER);
+        assert!(crate::enduser::schema::SIGN_IN < crate::billing::schema::LEDGER);
+        // Sign-in waits for the last of them (one batch).
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::enduser::schema::LATEST));
         assert!(crate::enduser::schema::USERS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNTS < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::ACCOUNT_EVENTS < crate::billing::schema::LEDGER);
