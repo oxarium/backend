@@ -415,9 +415,10 @@ impl Db {
                 stack.opening += 1;
             }
             let opened = self.open_one().await;
-            let mut stack = self.stack();
-            stack.opening = stack.opening.saturating_sub(1);
-            drop(stack);
+            {
+                let mut stack = self.stack();
+                stack.opening = stack.opening.saturating_sub(1);
+            }
             let (conn, born) = match opened {
                 Ok(opened) => opened,
                 Err(err) => {
