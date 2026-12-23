@@ -36,6 +36,13 @@ const PERIOD: Duration = Duration::from_secs(5);
 /// Peer-set changes reach every node's desired state at most this often.
 const PEERS_DEBOUNCE: Duration = Duration::from_secs(1);
 
+/// Memory kept on a `system` node for what runs there outside the scheduler's
+/// instances: the backend, the control-plane Postgres, containerd, the agent, the
+/// routers and the OS (self-host.md "Memory budget"). Placed instances never get it,
+/// so their limits cannot add up to all of the server's memory (fleet-protocol.md
+/// "Scheduler").
+pub const SYSTEM_RESERVE_BYTES: i64 = 256 << 20;
+
 #[derive(Clone, Debug)]
 pub struct SchedNode {
     pub id: Uuid,
@@ -60,9 +67,12 @@ impl SchedNode {
         self.status == NodeStatus::Ready && self.health == NodeHealth::Healthy && self.serves(pool)
     }
 
+    /// What may be placed here: the node's memory less the platform's reserve, with
+    /// the pool's overcommit.
     fn memory_limit(&self) -> i64 {
+        let reserve = if self.pool == Pool::System { SYSTEM_RESERVE_BYTES } else { 0 };
         // Capacities are far below 2^53: the float round trip is exact enough.
-        (self.memory_bytes as f64 * self.pool.memory_overcommit()) as i64
+        ((self.memory_bytes - reserve).max(0) as f64 * self.pool.memory_overcommit()) as i64
     }
 }
 
@@ -782,6 +792,25 @@ mod tests {
         let cpu = vec![node(1, Pool::Compute, 250, 64 * GIB)];
         let w = vec![workload(1, Pool::Compute, 3, GIB)];
         assert_eq!(plan(&cpu, &w, &[], &[], now(), &mut ids()).creates.len(), 2, "CPU is never overcommitted");
+    }
+
+    /// A one-server install keeps memory for the platform: a database cannot take
+    /// all of a 1 GiB server, and what apps hold there counts against it.
+    #[test]
+    fn system_node_keeps_the_platform_reserve() {
+        const MIB: i64 = 1 << 20;
+        let one = vec![node(1, Pool::System, 2000, GIB)];
+        let none = HashMap::new();
+        assert_eq!(place_database(&one, &none, Pool::DbPaid, 250, 900 * MIB, &[]), Err("insufficient_memory"));
+        assert_eq!(place_database(&one, &none, Pool::DbFree, 250, 900 * MIB, &[]), Err("insufficient_memory"));
+        assert!(place_database(&one, &none, Pool::DbPaid, 250, 768 * MIB, &[]).is_ok());
+        // An app of 256 MiB already there: 768 MiB no longer fits, 512 does.
+        let app = HashMap::from([(Uuid::from_u128(1), (250, 256 * MIB))]);
+        assert_eq!(place_database(&one, &app, Pool::DbPaid, 250, 768 * MIB, &[]), Err("insufficient_memory"));
+        assert!(place_database(&one, &app, Pool::DbPaid, 250, 512 * MIB, &[]).is_ok());
+        // Other pools have no reserve.
+        let compute = vec![node(1, Pool::DbPaid, 2000, GIB)];
+        assert!(place_database(&compute, &none, Pool::DbPaid, 250, GIB, &[]).is_ok());
     }
 
     #[test]
