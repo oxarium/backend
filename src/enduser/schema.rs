@@ -717,4 +717,3 @@ GRANT SELECT ON auth.users_view, auth.user_attributes_view, auth.project_users_v
     ledger.balances_view, ledger.entries_view,
     billing.payments_view, billing.subscriptions_view, billing.entitlements_view TO "auth_reader";
 "#;
-
