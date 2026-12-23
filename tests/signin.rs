@@ -1995,7 +1995,15 @@ async fn a_project_ban_is_told_after_every_way_in() {
     };
 
     // An existing session: told, or access_denied to the app without a page.
-    told(&site.get(&mut b, &site.authorize_path("")).await);
+    let page = site.get(&mut b, &site.authorize_path("")).await;
+    told(&page);
+    // One way out: the sign-in form of the same flow, for someone else.
+    let href = page.text.split("href=\"").find(|h| h.starts_with("/signin?flow=")).expect("a link to the form");
+    let href = href.split('"').next().unwrap().replace("&amp;", "&");
+    assert!(page.text.contains("Use another account"), "{}", page.text);
+    let form = site.get(&mut b, &href).await;
+    assert_eq!(form.status, StatusCode::OK, "{}", form.text);
+    assert!(!form.field("csrf").is_empty());
     let r = site.get(&mut b, &site.authorize_path("&prompt=none")).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     assert_eq!(r.redirect_query().get("error").map(String::as_str), Some("access_denied"), "{}", r.location());
