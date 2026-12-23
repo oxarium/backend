@@ -380,9 +380,11 @@ async fn run(state: AppState) {
             && embedded_write.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
         {
             last_embedded = tokio::time::Instant::now();
-            let (embedded, db) = (embedded.clone(), state.db.clone());
+            let (embedded, background) = (embedded.clone(), state.clone());
             embedded_write = Some(tokio::spawn(async move {
-                if let Err(err) = embedded.write(&db, time::OffsetDateTime::now_utc()).await {
+                // A periodic write: it takes a background turn (`turns.rs`).
+                let _turn = background.turns.take().await;
+                if let Err(err) = embedded.write(&background.db, time::OffsetDateTime::now_utc()).await {
                     tracing::warn!(error = %err, "embedded analytics: writing the rollups failed; retried");
                 }
             }));
