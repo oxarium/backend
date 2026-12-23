@@ -272,19 +272,33 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
                 fix,
             });
         };
+        let open = o["state"] != "closed";
+        let fix = |reason: &str| match reason {
+            "rls_off" => Some(format!("ALTER TABLE {qualified} ENABLE ROW LEVEL SECURITY;")),
+            "not_security_invoker" => Some(format!("ALTER VIEW {qualified} SET (security_invoker = true);")),
+            "search_path_not_fixed" => Some(format!(
+                "ALTER FUNCTION {qualified}({}) SET search_path = pg_catalog, pg_temp;",
+                o["signature"].as_str().unwrap_or_default()
+            )),
+            // No row level security there: the grant goes.
+            "kind_not_supported" => Some(format!("REVOKE ALL ON {qualified} FROM anon, authenticated, PUBLIC;")),
+            _ => None,
+        };
         match (o["reason"].as_str(), kind) {
+            // Somebody can read or write now what section 2 keeps closed.
+            (
+                Some(reason @ ("rls_off" | "not_security_invoker" | "search_path_not_fixed" | "kind_not_supported")),
+                _,
+            ) if open => push("open_against_rules", "error", None, fix(reason)),
             (Some("rls_off"), _) => {
                 let rule = if o["_partition"] == true { "partition_without_rls" } else { "table_without_rls" };
-                push(rule, "info", None, Some(format!("ALTER TABLE {qualified} ENABLE ROW LEVEL SECURITY;")));
+                push(rule, "info", None, fix("rls_off"));
             }
-            (Some("not_security_invoker"), _) => push(
-                "view_skips_rls",
-                "info",
-                None,
-                Some(format!("ALTER VIEW {qualified} SET (security_invoker = true);")),
-            ),
-            (None, "function") if o["_definer"] == true => push("function_skips_rls", "warning", None, None),
+            (Some("not_security_invoker"), _) => push("view_skips_rls", "info", None, fix("not_security_invoker")),
             _ => {}
+        }
+        if kind == "function" && open && o["_definer"] == true {
+            push("function_skips_rls", "warning", None, None);
         }
         let policies = o["policies"].as_array().cloned().unwrap_or_default();
         if o["rls"] == true && !server_bypasses_rls {
@@ -646,6 +660,15 @@ mod tests {
                   "using": "(user_metadata IS NULL)", "check": null },
             ] }),
         ];
+        let objects: Vec<serde_json::Value> = objects
+            .into_iter()
+            .map(|mut o| {
+                if o.get("state").is_none() {
+                    o["state"] = json!(if o["reason"].is_null() { "open" } else { "closed" });
+                }
+                o
+            })
+            .collect();
         let found = advise(&objects, true);
         let names: Vec<(&str, &str, Option<&str>)> =
             found.iter().map(|a| (a.rule, a.object.as_str(), a.policy.as_deref())).collect();
@@ -669,6 +692,40 @@ mod tests {
         assert_eq!(found[8].fix.as_deref(), Some(r#"ALTER TABLE "public"."open" ENABLE ROW LEVEL SECURITY;"#));
         // The app's server obeys RLS: a table without a policy for it is named. "own" is for PUBLIC.
         assert!(!advise(&objects, false).iter().any(|a| a.rule == "no_policy_for_server"));
+        // Open against the rules: an error with the fix, before everything else.
+        let against = vec![
+            json!({ "schema": "public", "name": "t", "kind": "table", "signature": null, "state": "open",
+                    "reason": "rls_off", "rls": false, "policies": [], "_partition": false, "_definer": false }),
+            json!({ "schema": "public", "name": "m", "kind": "materialized_view", "signature": null, "state": "open",
+                    "reason": "kind_not_supported", "rls": null, "policies": [], "_partition": false, "_definer": false }),
+            json!({ "schema": "public", "name": "g", "kind": "function", "signature": "integer", "state": "open",
+                    "reason": "search_path_not_fixed", "rls": null, "policies": [], "_partition": false, "_definer": true }),
+            json!({ "schema": "public", "name": "shut", "kind": "materialized_view", "signature": null, "state": "closed",
+                    "reason": "kind_not_supported", "rls": null, "policies": [], "_partition": false, "_definer": false }),
+        ];
+        let found = advise(&against, true);
+        let named: Vec<(&str, &str, &str, Option<&str>)> =
+            found.iter().map(|a| (a.rule, a.level, a.object.as_str(), a.fix.as_deref())).collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    "open_against_rules",
+                    "error",
+                    "g(integer)",
+                    Some(r#"ALTER FUNCTION "public"."g"(integer) SET search_path = pg_catalog, pg_temp;"#)
+                ),
+                (
+                    "open_against_rules",
+                    "error",
+                    "m",
+                    Some(r#"REVOKE ALL ON "public"."m" FROM anon, authenticated, PUBLIC;"#)
+                ),
+                ("open_against_rules", "error", "t", Some(r#"ALTER TABLE "public"."t" ENABLE ROW LEVEL SECURITY;"#)),
+                ("function_skips_rls", "warning", "g(integer)", None),
+            ],
+            "{found:#?}"
+        );
         let only_visitors = vec![
             json!({ "schema": "public", "name": "t", "kind": "table", "reason": null, "rls": true,
             "policies": [{ "name": "p", "command": "select", "permissive": true, "roles": ["authenticated"], "using": "true", "check": null }] }),

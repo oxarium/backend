@@ -5530,10 +5530,23 @@ async fn the_data_api_switch_reaches_the_spec() {
             .cloned()
             .unwrap_or_else(|| panic!("{name}: {}", listed.text))
     };
+    // A grant by hand that got past the event triggers: open, with the reason that should close it.
     assert_eq!(object("open_items")["state"], "open", "{}", listed.text);
-    assert_eq!(object("open_items")["reason"], Value::Null);
+    assert_eq!(object("open_items")["reason"], "rls_off");
     assert_eq!(object("open_items")["anon"], json!(["select"]));
     assert_ne!(object("short_invoker")["reason"], "not_security_invoker", "{}", listed.text);
+    let advice = app.get(&format!("{path}/advice?environment_id={prod}"), auth).await;
+    advice.assert(StatusCode::OK, "");
+    let error = advice.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["object"] == "open_items" && a["rule"] == "open_against_rules")
+        .cloned()
+        .unwrap_or_else(|| panic!("open_against_rules: {}", advice.text));
+    assert_eq!(error["level"], "error");
+    assert_eq!(error["fix"], r#"ALTER TABLE "public"."open_items" ENABLE ROW LEVEL SECURITY;"#);
+    assert_eq!(advice.body["data"][0]["level"], "error", "errors first: {}", advice.text);
 
     // The app's server bypassing RLS.
     app.patch(&path, auth, json!({ "server_bypasses_rls": true })).await.assert(StatusCode::OK, "");

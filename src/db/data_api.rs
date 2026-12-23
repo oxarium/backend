@@ -93,8 +93,9 @@ fn function_privileges(role: &str) -> String {
 /// `DataApiObject` (docs/data-api.md section 2); with `advisor`, also `_partition` and `_definer`.
 ///
 /// - While the API serves in this database (`serving`), what `anon` and `authenticated` hold
-///   decides: an object they hold anything of is open, whatever its condition says, and the
-///   reason explains the closed ones only.
+///   decides: an object they hold anything of is open, whatever its condition says. Its reason
+///   stays: an open object with a condition that should close it is open against the rules
+///   (`open_against_rules` in the advice), so `state` never follows from `reason`.
 /// - Otherwise the condition decides, as switching on would. Before the roles exist (the API was
 ///   never on) they would get the defaults where it holds.
 fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
@@ -140,10 +141,12 @@ fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
          ), \
          o AS ( \
            SELECT rel.nspname AS schema, rel.relname AS name, rel.kind, NULL::text AS signature, \
-                  CASE WHEN d.serving THEN CASE WHEN rel.anon <> '{{}}' OR rel.authenticated <> '{{}}' THEN NULL \
-                                                ELSE coalesce(rel.condition, 'revoked') END \
-                       WHEN rel.condition IS NOT NULL THEN rel.condition \
-                       WHEN NOT d.never_on AND rel.anon = '{{}}' AND rel.authenticated = '{{}}' THEN 'revoked' END AS reason, \
+                  CASE WHEN d.serving THEN rel.anon <> '{{}}' OR rel.authenticated <> '{{}}' \
+                       ELSE rel.condition IS NULL AND (d.never_on OR rel.anon <> '{{}}' OR rel.authenticated <> '{{}}') \
+                  END AS is_open, \
+                  CASE WHEN rel.condition IS NOT NULL THEN rel.condition \
+                       WHEN NOT (d.never_on AND NOT d.serving) AND rel.anon = '{{}}' AND rel.authenticated = '{{}}' \
+                         THEN 'revoked' END AS reason, \
                   CASE WHEN rel.relkind IN ('r', 'p') THEN rel.relrowsecurity END AS rls, \
                   rel.permits, rel.policies, rel.relispartition AS partition, false AS definer, \
                   CASE WHEN NOT d.serving AND d.never_on THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.anon END AS anon, \
@@ -151,17 +154,18 @@ fn objects_sql(schemas: &[String], serving: bool, advisor: bool) -> String {
              FROM rel, d \
            UNION ALL \
            SELECT fn.nspname, fn.proname, 'function', fn.signature, \
-                  CASE WHEN (fn.anon <> '{{}}' OR fn.authenticated <> '{{}}') AND (d.serving OR NOT fn.path_open) THEN NULL \
-                       WHEN fn.path_open THEN 'search_path_not_fixed' ELSE 'not_switched_on' END, \
+                  (fn.anon <> '{{}}' OR fn.authenticated <> '{{}}') AND (d.serving OR NOT fn.path_open), \
+                  CASE WHEN fn.path_open THEN 'search_path_not_fixed' \
+                       WHEN fn.anon = '{{}}' AND fn.authenticated = '{{}}' THEN 'not_switched_on' END, \
                   NULL, true, '[]'::json, false, fn.prosecdef, fn.anon, fn.authenticated \
              FROM fn, d \
          ) \
          SELECT pg_catalog.json_build_object( \
                   'schema', o.schema, 'name', o.name, 'kind', o.kind, 'signature', o.signature, \
-                  'state', CASE WHEN o.reason IS NOT NULL THEN 'closed' WHEN o.rls AND NOT o.permits THEN 'no_policy' ELSE 'open' END, \
+                  'state', CASE WHEN NOT o.is_open THEN 'closed' WHEN o.rls AND NOT o.permits THEN 'no_policy' ELSE 'open' END, \
                   'reason', o.reason, 'rls', o.rls, 'policies', o.policies, {private}\
-                  'anon', CASE WHEN o.reason IS NULL THEN o.anon ELSE '{{}}' END, \
-                  'authenticated', CASE WHEN o.reason IS NULL THEN o.authenticated ELSE '{{}}' END)::text \
+                  'anon', CASE WHEN o.is_open THEN o.anon ELSE '{{}}' END, \
+                  'authenticated', CASE WHEN o.is_open THEN o.authenticated ELSE '{{}}' END)::text \
            FROM o ORDER BY o.schema, o.name, o.signature NULLS FIRST LIMIT {limit}",
         serving = if serving { "true" } else { "false" },
         anon_rel = relation_privileges("anon"),
