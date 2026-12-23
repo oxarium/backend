@@ -336,13 +336,20 @@ pub async fn user_by_verified_email(
     email: &str,
     create: bool,
     provider: &str,
+    project: Option<Uuid>,
 ) -> DbResult<Option<User>> {
     let given = give_back_bans(macs, email, None);
     let mut statements = vec![
+        // An account that waits for the address in `project` makes its
+        // person even when sign-ups are closed: signing in to it is no
+        // sign-up (docs/auth-parity.md rule 2; it joins afterwards).
         statement(
-            "INSERT INTO auth.users (id, email, email_verified) SELECT $1::uuid, $2::text, true WHERE $3::boolean \
+            "INSERT INTO auth.users (id, email, email_verified) SELECT $1::uuid, $2::text, true \
+              WHERE $3::boolean \
+                 OR EXISTS (SELECT 1 FROM auth.consents c JOIN auth.users h ON h.id = c.user_id \
+                             WHERE c.project_id = $4::uuid AND c.email = $2::text AND h.email IS NULL) \
              ON CONFLICT (email) DO NOTHING",
-            params![Uuid::now_v7(), email, create],
+            params![Uuid::now_v7(), email, create, project],
         ),
         statement(
             "UPDATE auth.users SET email_verified = true, updated_at = now() WHERE email = $1 AND NOT email_verified",

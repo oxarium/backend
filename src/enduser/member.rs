@@ -176,6 +176,37 @@ pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vo
     run(conn, &statements).await
 }
 
+/// Signing in with proof joins (docs/auth-parity.md rule 2), and entering a
+/// project takes over the account that waits there for the address (rule
+/// 5): when `project` has an account for `email` whose user is no person (a
+/// holder: an import, a key's `createUser`, a sign-up nobody proved, a left
+/// account), it joins `person`. Vouched for when its address was confirmed
+/// other than outside (rule 3). Callers have the proof: a mailed code or
+/// link, an authoritative provider, or the person's session on the
+/// workspace's pages. `true`: an account joined.
+pub async fn join_waiting(conn: &mut Conn, project: Uuid, person: Uuid, email: &str) -> DbResult<bool> {
+    #[derive(serde::Deserialize)]
+    struct Waiting {
+        holder: Uuid,
+        vouched: bool,
+    }
+    let waiting: Option<Waiting> = conn
+        .query_opt(
+            "SELECT jsonb_build_object('holder', c.user_id, \
+                                       'vouched', coalesce(c.confirmed_by <> 'outside', false)) \
+               FROM auth.consents c JOIN auth.users h ON h.id = c.user_id \
+              WHERE c.project_id = $1 AND c.email = $2 AND h.email IS NULL AND c.user_id <> $3",
+            params![project, email, person],
+        )
+        .await?;
+    let Some(waiting) = waiting else {
+        return Ok(false);
+    };
+    join(conn, project, waiting.holder, person, waiting.vouched).await?;
+    tracing::info!(%project, vouched = waiting.vouched, "an account joined its person");
+    Ok(true)
+}
+
 /// "Nothing but this account" (docs/auth-parity.md "How leaving is stored"):
 /// no other project, no password, identity or shared attribute of the
 /// workspace, no balance in a ledger that the workspace shares, and no ban of

@@ -785,7 +785,9 @@ async fn code_verified(state: &AppState, ctx: &Ctx, pre: &str, row: store::CodeR
                 Ok(conn) => conn,
                 Err(err) => return failure_page(ctx, c.lang, err),
             };
-            match store::user_by_verified_email(&mut conn, &ctx.macs, &row.email, c.signup_open(ctx), "email").await {
+            match store::user_by_verified_email(&mut conn, &ctx.macs, &row.email, c.signup_open(ctx), "email", None)
+                .await
+            {
                 Ok(Some(user)) if user.active() => signed_in(state, ctx, &mut conn, &c, &user, amr).await,
                 Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
                 Err(err) => failure_page(ctx, c.lang, err.into()),
@@ -974,7 +976,7 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
     let create = ticket.intent == "signup" && c.signup_open(&ctx);
-    let user = match store::user_by_verified_email(&mut conn, &ctx.macs, &ticket.email, create, "email").await {
+    let user = match store::user_by_verified_email(&mut conn, &ctx.macs, &ticket.email, create, "email", None).await {
         Ok(Some(user)) if user.active() => user,
         Ok(_) => return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => return failure_page(&ctx, c.lang, err.into()),

@@ -357,7 +357,14 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     if form.get("decision").map(String::as_str) != Some("allow") {
         return deny(&ctx, &flow, "access_denied");
     }
-    match store::consent(&mut conn, &ctx.macs, &session.user, client.row.project_id, &flow.scope).await {
+    // Entering takes over the account that waits for the address (rule 5).
+    let project = client.row.project_id;
+    if let Err(err) =
+        crate::enduser::member::join_waiting(&mut conn, project, session.user.id, &session.user.email).await
+    {
+        return failure_page(&ctx, lang, err.into());
+    }
+    match store::consent(&mut conn, &ctx.macs, &session.user, project, &flow.scope).await {
         Ok(consented) => {
             if consented.told {
                 crate::enduser::relay::relay_soon(&state, ctx.tenant.workspace_id);

@@ -831,3 +831,61 @@ async fn a_sign_up_at_the_api_gets_the_bans_back_an_erasure_kept() {
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.kept_bans").await, 0);
     site.stack.teardown().await;
 }
+
+/// docs/auth-parity.md rule 2: a mailed code is proof, so an account that waits for the address in the project (no
+/// person: an import, a key's createUser) joins the person it makes, keeps its id, and loses what nobody vouched for
+/// (rule 3). Sign-ups closed do not stop it: the account is there already.
+#[tokio::test]
+async fn a_code_at_the_api_joins_the_account_that_waits_for_the_address() {
+    let site = site().await;
+    let held = Uuid::now_v7();
+    const HELD: &str = "held@example.test";
+    let mut admin = site.stack.admin().await;
+    sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)").bind(held).execute(&mut admin).await.unwrap();
+    for sql in [
+        "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by) VALUES ($1, $2, $3, 'outside')",
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) SELECT $2, $1, 'set by a stranger' \
+          WHERE $3::text IS NOT NULL",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(held).bind(site.a_id).bind(HELD).execute(&mut admin).await.unwrap();
+    }
+    let host = api_host(&site.a);
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": HELD })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(HELD);
+    let verify = json!({ "email": HELD, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["id"], json!(held), "the account keeps its id");
+
+    let (person, subject): (Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = $2")
+            .bind(site.a_id)
+            .bind(HELD)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_ne!(person, held, "the account joined a person");
+    assert_eq!(subject, Some(held));
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM auth.users WHERE id = $1")
+        .bind(person)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(email.as_deref(), Some(HELD));
+    for (sql, what) in [
+        ("SELECT count(*) FROM auth.users WHERE id = $1", "the holder went"),
+        (
+            "SELECT count(*) FROM auth_private.project_passwords WHERE user_id = $1",
+            "nobody vouched: the password ended",
+        ),
+    ] {
+        let id = if what.starts_with("the holder") { held } else { person };
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(id).fetch_one(&mut admin).await.unwrap();
+        assert_eq!(n, 0, "{what}");
+    }
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
