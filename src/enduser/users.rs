@@ -52,24 +52,45 @@ pub fn consented(c: &str) -> String {
     format!("{c}.withdrawn_at IS NULL")
 }
 
+/// The account `c` may act for itself in its project: the person has not
+/// withdrawn the consent, the project does not ban it, and its id is `id`
+/// (SQL; `None`: any). The one fragment for every call made with a user's
+/// token or session; a project's own lists do not ask it.
+pub fn may_act(id: Option<&str>) -> String {
+    let id = id.map_or(String::new(), |id| format!(" AND {ACCOUNT_ID} = {id}"));
+    format!("{} AND (c.banned_until IS NULL OR c.banned_until <= now()){id}", consented("c"))
+}
+
 /// The user object of `u` (an `auth.users` row) for `project`: the
 /// account's id, address, confirmation, status and the time it came to
 /// the project, never the person's (docs/auth-parity.md rule 6); the
 /// person's only where the project has no account of them. Of an account
 /// whose consent was withdrawn, no name, picture or shared attribute.
 pub fn user_object(project: &str) -> String {
+    user_object_from(
+        &format!("(SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project}"),
+        project,
+    )
+}
+
+/// [`user_object`] with the account row `a` of `u` from `accounts` (a
+/// `FROM` clause giving one row, `a` null where the project has none):
+/// a statement that has just written the row passes it from its own
+/// `RETURNING`, which the snapshot does not show yet. While the consent is
+/// withdrawn: no name, picture, address or shared attribute.
+pub(crate) fn user_object_from(accounts: &str, project: &str) -> String {
     let open = format!("(a.user_id IS NULL OR {})", consented("a"));
     format!(
         "(SELECT jsonb_build_object('name', CASE WHEN {open} THEN u.name END, \
-                                   'picture', CASE WHEN {open} THEN u.picture_url END, 'attributes', {attrs}) \
-               FROM (SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project}) \
-         || (SELECT jsonb_build_object('id', coalesce(a.subject, u.id), 'email', coalesce(a.email, u.email), \
-                      'email_verified', CASE WHEN a.user_id IS NULL THEN u.email_verified \
-                                             ELSE a.email_confirmed_at IS NOT NULL END, \
-                      'status', CASE WHEN {PERSON_STATUS} = 'active' AND a.banned_until > now() THEN 'banned' \
-                                     ELSE {PERSON_STATUS} END, \
-                      'created_at', coalesce(a.granted_at, u.created_at)) \
-               FROM (SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project})",
+                    'picture', CASE WHEN {open} THEN u.picture_url END, 'attributes', {attrs}, \
+                    'id', coalesce(a.subject, u.id), \
+                    'email', CASE WHEN {open} THEN coalesce(a.email, u.email) END, \
+                    'email_verified', CASE WHEN a.user_id IS NULL THEN u.email_verified \
+                                           ELSE a.email_confirmed_at IS NOT NULL END, \
+                    'status', CASE WHEN {PERSON_STATUS} = 'active' AND a.banned_until > now() THEN 'banned' \
+                                   ELSE {PERSON_STATUS} END, \
+                    'created_at', coalesce(a.granted_at, u.created_at)) \
+            FROM {accounts})",
         attrs = account_attributes_sql("u.id", project, &open)
     )
 }
@@ -140,9 +161,9 @@ pub async fn me(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) 
     let sql = format!(
         "SELECT {} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
           WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-            AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 \
-                           AND {ACCOUNT_ID} = $1 AND (c.banned_until IS NULL OR c.banned_until <= now()))",
-        user_object("$3::uuid")
+            AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 AND {act})",
+        user_object("$3::uuid"),
+        act = may_act(Some("$1")),
     );
     conn.query_opt(&sql, params![sub, session_id, project_id]).await
 }
@@ -254,7 +275,8 @@ pub async fn session_user(conn: &mut Conn, session_id: Uuid, project_id: Uuid) -
                    FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
                    JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $2 \
                   WHERE s.id = $1 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                    AND (c.banned_until IS NULL OR c.banned_until <= now()) AND {IN_VIEW}"
+                    AND {act} AND {IN_VIEW}",
+                act = may_act(None),
             ),
             params![session_id, project_id],
         )
@@ -300,8 +322,15 @@ pub async fn writable(
                         'pattern_ok', CASE WHEN a.validation ? 'pattern' AND jsonb_typeof(r.value) = 'string' \
                                            THEN (r.value #>> '{{}}') ~ ('^(?:' || (a.validation ->> 'pattern') || ')$') END) AS def \
                  FROM jsonb_each($2::jsonb) r \
-                 JOIN auth.attributes a ON a.name = r.key AND (a.scope = 'workspace' OR a.project_id = $3::uuid) \
-                ORDER BY a.name, a.scope = 'project' DESC) d), '[]'::jsonb))"
+                 JOIN auth.attributes a ON a.name = r.key \
+                  AND ((a.scope = 'workspace' AND {shared}) OR a.project_id = $3::uuid) \
+                ORDER BY a.name, a.scope = 'project' DESC) d), '[]'::jsonb))",
+        // A project writes the person's shared values only while they consent.
+        shared = format_args!(
+            "($3::uuid IS NULL OR EXISTS (SELECT 1 FROM auth.consents c \
+                                          WHERE c.project_id = $3::uuid AND {ACCOUNT_ID} = $1 AND {}))",
+            consented("c")
+        ),
     );
     let requested = Value::Object(requested.clone()).to_string();
     conn.query_one(&sql, params![user_id, requested, project_id, require_consent]).await

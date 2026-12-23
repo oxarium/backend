@@ -182,10 +182,14 @@ impl Site {
     }
 
     fn authorize_path(&self, extra: &str) -> String {
+        Self::authorize_path_for(&self.client_id, extra)
+    }
+
+    fn authorize_path_for(client_id: &str, extra: &str) -> String {
         format!(
             "/authorize?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile%20offline_access\
              &state=st-1&nonce=n-1&code_challenge={CHALLENGE}&code_challenge_method=S256{extra}",
-            self.client_id,
+            client_id,
             url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>()
         )
     }
@@ -293,6 +297,10 @@ impl Site {
     }
 
     async fn exchange(&self, code: &str, verifier: &str) -> Page {
+        self.exchange_for(&self.client_id, code, verifier).await
+    }
+
+    async fn exchange_for(&self, client_id: &str, code: &str, verifier: &str) -> Page {
         self.post_form(
             None,
             "/token",
@@ -301,7 +309,7 @@ impl Site {
                 ("code", code),
                 ("redirect_uri", CALLBACK),
                 ("code_verifier", verifier),
-                ("client_id", &self.client_id),
+                ("client_id", client_id),
             ],
             None,
         )
@@ -2113,6 +2121,17 @@ async fn withdrawing_keeps_the_account_its_ban_and_its_id() {
     assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.text);
     let claims = site.claims(tokens.json()["access_token"].as_str().unwrap()).await;
     assert_eq!(claims["sub"], imported.to_string(), "the imported id");
+    // The project is told again, under the account's id, never the person's.
+    assert_eq!(site.events().await.iter().filter(|e| *e == "user.created").count(), 2);
+    let told: String = sqlx::query_scalar(
+        "SELECT body FROM webhook_events WHERE type = 'user.created' ORDER BY created_at DESC, id DESC",
+    )
+    .fetch_one(&site.stack.app.db)
+    .await
+    .unwrap();
+    let told: Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(told["data"]["user"]["id"], imported.to_string(), "{told}");
+    assert_eq!(told["data"]["user"]["email"], "wren@example.test", "{told}");
     assert_eq!(site.stack.scalar(marked).await, 0, "the mark is gone");
     let kept: String = sqlx::query_scalar("SELECT user_metadata ->> 'plan' FROM auth.consents WHERE project_id = $1")
         .bind(site.project)
@@ -2121,5 +2140,62 @@ async fn withdrawing_keeps_the_account_its_ban_and_its_id() {
         .unwrap();
     assert_eq!(kept, "gold", "its metadata");
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.consents").await, 1, "one account");
+    site.stack.teardown().await;
+}
+
+/// Withdrawing ends what the project's tokens may do at once, also those of a sign-in at the pages, whose session is
+/// the person's and stays: `/v1/me`, `/userinfo` and `/v1/sessions/verify` refuse. Another project's token goes on.
+#[tokio::test]
+async fn withdrawing_refuses_the_projects_tokens_at_once() {
+    let site = Site::open().await;
+    let ws = site.stack.owner.workspace_id;
+    let (mut b, tokens) = site.signed_up("198.51.100.81:5000", "ines@example.test").await;
+    let access = tokens["access_token"].as_str().unwrap().to_owned();
+    let sid = site.claims(&access).await["sid"].as_str().unwrap().to_owned();
+
+    // Project B, through the same sign-in at the pages.
+    let (other, _) = site.stack.app.create_project(&site.stack.owner.auth, ws, "Other").await;
+    let r = site
+        .stack
+        .app
+        .patch(&format!("/v1/projects/{other}/auth"), &site.stack.owner.auth, json!({ "redirect_uris": [CALLBACK] }))
+        .await;
+    r.assert(StatusCode::OK, "");
+    let other_client = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
+    let at = site.get(&mut b, &Site::authorize_path_for(&other_client, "")).await;
+    let back = site.consent(&mut b, &at).await;
+    let other_tokens = site.exchange_for(&other_client, &back.redirect_query()["code"], VERIFIER).await;
+    assert_eq!(other_tokens.status, StatusCode::OK, "{}", other_tokens.text);
+    let other_access = other_tokens.json()["access_token"].as_str().unwrap().to_owned();
+
+    let key = site.secret_key().await;
+    let userinfo = |token: String| {
+        let req = Request::builder().uri("/userinfo").header("authorization", format!("Bearer {token}"));
+        site.send(None, req, Body::empty())
+    };
+    assert_eq!(site.api(Method::GET, "/v1/me", &access, None).await.status, StatusCode::OK);
+    assert_eq!(userinfo(access.clone()).await.status, StatusCode::OK);
+
+    let csrf = site.get(&mut b, "/account").await.field("csrf");
+    let id = site.project.to_string();
+    let r =
+        site.post_form(Some(&mut b), "/account/consents/withdraw", &[("csrf", &csrf), ("project_id", &id)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+
+    assert_eq!(site.api(Method::GET, "/v1/me", &access, None).await.status, StatusCode::UNAUTHORIZED);
+    let r = site
+        .api(Method::PATCH, "/v1/me/attributes", &access, Some(json!({ "attributes": { "theme": "light" } })))
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    assert_eq!(userinfo(access.clone()).await.status, StatusCode::UNAUTHORIZED);
+    let r = site.api(Method::POST, "/v1/sessions/verify", &key, Some(json!({ "session_id": sid }))).await;
+    assert_eq!(r.json()["active"], false, "{}", r.text);
+    // The project still lists the account, without the person's address.
+    let listed = site.api(Method::GET, "/v1/users", &key, None).await;
+    assert_eq!(listed.json()["data"][0]["email"], Value::Null, "{}", listed.text);
+
+    // Project B: its token goes on, and the person's own session stays.
+    assert_eq!(userinfo(other_access).await.status, StatusCode::OK);
+    assert!(b.sso().is_some() && site.get(&mut b, "/account").await.status == StatusCode::OK);
     site.stack.teardown().await;
 }

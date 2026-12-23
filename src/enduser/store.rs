@@ -78,7 +78,8 @@ fn token_account(project: &str) -> String {
 /// session `s` (null where there is none) it is that session's view.
 fn account_fields(project: &str) -> String {
     format!(
-        "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), 'email', coalesce(c.email, u.email), \
+        "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), \
+                   'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
                    'created_at', c.granted_at, 'last_sign_in_at', c.last_seen_at, 'updated_at', c.updated_at, \
                    'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
@@ -627,16 +628,18 @@ pub async fn consent(
 /// the event's id), recorded only when `only_if` holds.
 fn consent_sql(only_if: &str) -> String {
     format!(
-        "WITH c AS (INSERT INTO auth.consents AS old (user_id, project_id, scopes) \
+        "WITH c AS (INSERT INTO auth.consents AS prior (user_id, project_id, scopes) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' ') WHERE {only_if} \
                     ON CONFLICT (user_id, project_id) DO UPDATE \
                        SET withdrawn_at = NULL, scopes = EXCLUDED.scopes, updated_at = now() \
-                     WHERE old.withdrawn_at IS NOT NULL RETURNING user_id) \
+                     WHERE prior.withdrawn_at IS NOT NULL RETURNING *) \
          INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
-         SELECT $4::uuid, 'user.created', $2::uuid, u.id, jsonb_build_object('subject', u.email, 'data', jsonb_build_object('user', \
-                {USER_JSON} || jsonb_build_object('attributes', {attrs}))) \
+         SELECT $4::uuid, 'user.created', $2::uuid, u.id, \
+                jsonb_build_object('subject', coalesce(c.email, u.email), 'data', jsonb_build_object('user', {user})) \
            FROM c JOIN auth.users u ON u.id = c.user_id",
-        attrs = visible_attributes("u.id", "$2", false),
+        // The row as this statement wrote it: the account's id (an imported
+        // or moved account has its own), its address, and no mark.
+        user = super::users::user_object_from("c a", "$2::uuid"),
     )
 }
 
@@ -1042,9 +1045,9 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
             "SELECT {USER_JSON} || jsonb_build_object('id', {ACCOUNT_ID}, 'email', coalesce(c.email, u.email), \
                                                       'email_verified', c.email_confirmed_at IS NOT NULL) \
                FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
-              WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                AND (c.banned_until IS NULL OR c.banned_until <= now())"
+               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 \
+              WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' AND {act}",
+            act = super::users::may_act(Some("$1")),
         ),
         params![sub, session_id, project],
     )
@@ -1078,12 +1081,13 @@ pub async fn gotrue_user(
     project_id: Uuid,
 ) -> DbResult<Option<BearerUser>> {
     let sql = format!(
-        "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR {banned}) \
+        "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
-          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted'",
+          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
         user = gotrue_user_json("$3::uuid"),
-        banned = project_banned("$3::uuid"),
+        act = super::users::may_act(Some("$1")),
+        consented = super::users::consented("c"),
     );
     conn.query_opt(&sql, params![sub, session_id, project_id]).await
 }

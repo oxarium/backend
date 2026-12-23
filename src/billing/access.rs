@@ -129,7 +129,8 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
             .await;
     }
     let sql = format!(
-        "SELECT to_jsonb(s) || jsonb_build_object('user_id', {ACCOUNT_ID}, 'email', coalesce(c.email, u.email)) \
+        "SELECT to_jsonb(s) || jsonb_build_object('user_id', {ACCOUNT_ID}, \
+                                                  'email', CASE WHEN {consented} THEN coalesce(c.email, u.email) END) \
            FROM billing.subscriptions s \
            JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id \
            JOIN auth.users u ON u.id = c.user_id \
@@ -138,7 +139,8 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
             AND ($3::text IS NULL OR s.status = $3) \
             AND ($4::uuid IS NULL OR {ACCOUNT_ID} = $4::uuid) AND {IN_VIEW} \
             AND ($5::uuid IS NULL OR s.id < $5::uuid) \
-          ORDER BY s.id DESC LIMIT $6::bigint"
+          ORDER BY s.id DESC LIMIT $6::bigint",
+        consented = crate::enduser::users::consented("c"),
     );
     conn.query(&sql, params).await
 }
