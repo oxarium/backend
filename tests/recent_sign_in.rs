@@ -6,7 +6,7 @@
 mod common;
 
 use common::stack::Stack;
-use common::{Auth, PASSWORD};
+use common::{Auth, PASSWORD, TestApp};
 use http::{Method, StatusCode};
 use oxarium_backend::domain::{Actor, ApprovalAction};
 use oxarium_backend::repo::approvals::{DatabaseTarget, NewApproval};
@@ -234,4 +234,34 @@ async fn confirming_lets_the_session_through_for_ten_minutes() {
     r.assert(StatusCode::FORBIDDEN, "forbidden");
 
     stack.teardown().await;
+}
+
+/// The password is checked before a connection is taken: a confirmation waiting for the hash
+/// queue holds none, so with a pool of one connection the rest of the API still answers.
+#[tokio::test]
+async fn a_confirmation_in_the_hash_queue_holds_no_connection() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DB_MAX_CONNECTIONS".to_owned(), "1".to_owned());
+        env.insert("PASSWORD_HASH_CONCURRENCY".to_owned(), "1".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let slot = app.state.passwords.hold_slot().await.unwrap();
+    let confirming = {
+        let (app, auth) = (app.clone(), owner.auth.clone());
+        tokio::spawn(async move { app.post("/v1/auth/confirm", &auth, json!({ "password": PASSWORD })).await })
+    };
+    let queued = async {
+        while app.state.passwords.queued() < 1 {
+            assert!(!confirming.is_finished(), "the confirmation ended before it waited for a hash");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), queued).await.expect("in the hash queue within 30 s");
+    let me = tokio::time::timeout(std::time::Duration::from_secs(10), app.get("/v1/me", &owner.auth))
+        .await
+        .expect("GET /v1/me answers while a confirmation waits for a hash");
+    me.assert(StatusCode::OK, "");
+    drop(slot);
+    confirming.await.unwrap().assert(StatusCode::NO_CONTENT, "");
 }

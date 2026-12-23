@@ -487,6 +487,23 @@ pub async fn confirm(
         state.limits.login_ip.check(&ip)?;
     }
     let audit = AuditCtx::new(Actor::account(account.id, &account.name), meta.ip);
+    // The password is checked before a connection is taken, as at sign-in: the hash queue can be
+    // long and the pool is small, so waiting there must not hold a connection.
+    if with == "password" {
+        state.limits.login_email.check(&sha256(account.email.as_bytes()))?;
+        let password = req.password.unwrap_or_default();
+        // The same bounded hash queue as the sign-in.
+        let verification = state.passwords.verify(password, Some(account.password_hash.clone())).await?;
+        if !verification.valid {
+            repo::audit::insert_for_account(
+                &state.db,
+                account.id,
+                &audit.event(None, "account.confirm_failed").meta(json!({ "reason": "invalid_password" })),
+            )
+            .await?;
+            return Err(AppError::invalid_credentials());
+        }
+    }
     let mut tx = state.db.begin().await?;
     let method = if with == "totp" {
         state.limits.mfa_account.check(&account.id)?;
@@ -505,20 +522,6 @@ pub async fn confirm(
             }
         }
     } else {
-        state.limits.login_email.check(&sha256(account.email.as_bytes()))?;
-        let password = req.password.unwrap_or_default();
-        // The same bounded hash queue as the sign-in.
-        let verification = state.passwords.verify(password, Some(account.password_hash.clone())).await?;
-        if !verification.valid {
-            repo::audit::insert_for_account(
-                &mut *tx,
-                account.id,
-                &audit.event(None, "account.confirm_failed").meta(json!({ "reason": "invalid_password" })),
-            )
-            .await?;
-            tx.commit().await?;
-            return Err(AppError::invalid_credentials());
-        }
         "password"
     };
     repo::sessions::confirm(&mut *tx, session.session_id).await?.ok_or_else(AppError::session_expired)?;
