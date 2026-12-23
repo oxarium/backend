@@ -392,3 +392,182 @@ RESET ROLE;
 
 /// Name of [`USERS_SQL`].
 pub const USERS: &str = "auth_0004_users";
+
+/// Accounts and people (auth parity A0), only additions: the previous
+/// release keeps working on a database that ran it.
+///
+/// - `auth.users` is a person, or the holder of an account that has none
+///   (`email` null). Status `deleted` is allowed.
+/// - `auth.consents` is the account of a project: its own `subject` (null:
+///   the user's id), address, who confirmed it, phone, anonymity, timed
+///   ban, both metadata objects. `email` is filled for every account: from
+///   the user here, and by a trigger for rows an older release inserts.
+///   One account per address and one per subject in a project.
+/// - Identities of any provider, with an issuer and a project (null: the
+///   person's). The old keys stay until a later migration drops them,
+///   because the previous release writes with `ON CONFLICT` on them.
+/// - Sessions carry their project (null: the person's single sign-on),
+///   level, methods and `not_after`.
+/// - New: an account's own password, and every single-use secret in
+///   `challenges` (the old `codes` stay while the previous release reads
+///   them).
+/// - A workspace attribute names the projects that may write it. Those made
+///   before keep every project the database knows of as writers.
+pub const ACCOUNTS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+-- People and holders.
+ALTER TABLE auth.users ALTER COLUMN email DROP NOT NULL;
+ALTER TABLE auth.users DROP CONSTRAINT IF EXISTS users_status_check;
+ALTER TABLE auth.users ADD CONSTRAINT users_status_check CHECK (status IN ('active', 'banned', 'deleted'));
+
+-- Accounts.
+ALTER TABLE auth.consents
+    ADD COLUMN IF NOT EXISTS subject            uuid,
+    ADD COLUMN IF NOT EXISTS email              text
+        CHECK (email IS NULL OR (email = lower(email) AND char_length(email) BETWEEN 3 AND 254)),
+    ADD COLUMN IF NOT EXISTS email_confirmed_at timestamptz,
+    ADD COLUMN IF NOT EXISTS confirmed_by       text
+        CHECK (confirmed_by IN ('inside', 'outside', 'provider', 'key', 'source')),
+    ADD COLUMN IF NOT EXISTS phone              text CHECK (phone IS NULL OR phone ~ '^[0-9]{6,15}$'),
+    ADD COLUMN IF NOT EXISTS phone_confirmed_at timestamptz,
+    ADD COLUMN IF NOT EXISTS is_anonymous       boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS banned_until       timestamptz,
+    ADD COLUMN IF NOT EXISTS user_metadata      jsonb NOT NULL DEFAULT '{}'::jsonb
+        CHECK (jsonb_typeof(user_metadata) = 'object'),
+    ADD COLUMN IF NOT EXISTS app_metadata       jsonb NOT NULL DEFAULT '{}'::jsonb
+        CHECK (jsonb_typeof(app_metadata) = 'object'),
+    ADD COLUMN IF NOT EXISTS updated_at         timestamptz NOT NULL DEFAULT now();
+
+-- Every account so far belongs to a person whose address was proven on
+-- our pages (a code, or Google's verified address): vouched for, inside.
+UPDATE auth.consents c
+   SET email = u.email,
+       email_confirmed_at = CASE WHEN u.email_verified THEN c.granted_at END,
+       confirmed_by = CASE WHEN u.email_verified THEN 'inside' END
+  FROM auth.users u
+ WHERE u.id = c.user_id AND c.email IS NULL;
+
+-- Rows an older release inserts get the user's address.
+CREATE OR REPLACE FUNCTION auth.consents_fill_email() RETURNS trigger
+    LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+    IF NEW.email IS NULL AND NOT NEW.is_anonymous THEN
+        SELECT u.email, CASE WHEN u.email_verified THEN now() END, CASE WHEN u.email_verified THEN 'inside' END
+          INTO NEW.email, NEW.email_confirmed_at, NEW.confirmed_by
+          FROM auth.users u WHERE u.id = NEW.user_id;
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION auth.consents_fill_email() FROM PUBLIC;
+DROP TRIGGER IF EXISTS consents_fill_email ON auth.consents;
+CREATE TRIGGER consents_fill_email BEFORE INSERT ON auth.consents
+    FOR EACH ROW EXECUTE FUNCTION auth.consents_fill_email();
+
+CREATE UNIQUE INDEX IF NOT EXISTS consents_project_email_key ON auth.consents (project_id, email);
+CREATE UNIQUE INDEX IF NOT EXISTS consents_project_subject_key
+    ON auth.consents (project_id, coalesce(subject, user_id));
+CREATE UNIQUE INDEX IF NOT EXISTS consents_project_phone_key ON auth.consents (project_id, phone)
+    WHERE phone IS NOT NULL;
+CREATE INDEX IF NOT EXISTS consents_banned_idx ON auth.consents (project_id, banned_until)
+    WHERE banned_until IS NOT NULL;
+
+-- Identities of any provider; `project_id` null: the person's.
+ALTER TABLE auth.identities DROP CONSTRAINT IF EXISTS identities_provider_check;
+ALTER TABLE auth.identities ADD CONSTRAINT identities_provider_check
+    CHECK (provider ~ '^[a-z][a-z0-9-]{0,39}$');
+ALTER TABLE auth.identities
+    ADD COLUMN IF NOT EXISTS id              uuid NOT NULL DEFAULT gen_random_uuid(),
+    ADD COLUMN IF NOT EXISTS issuer          text CHECK (issuer IS NULL OR char_length(issuer) <= 500),
+    ADD COLUMN IF NOT EXISTS project_id      uuid,
+    ADD COLUMN IF NOT EXISTS email           text CHECK (email IS NULL OR char_length(email) <= 254),
+    ADD COLUMN IF NOT EXISTS data            jsonb NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS last_sign_in_at timestamptz,
+    ADD COLUMN IF NOT EXISTS updated_at      timestamptz NOT NULL DEFAULT now();
+CREATE UNIQUE INDEX IF NOT EXISTS identities_id_key ON auth.identities (id);
+CREATE UNIQUE INDEX IF NOT EXISTS identities_record_key ON auth.identities
+    (provider, coalesce(issuer, ''), subject, coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid));
+CREATE INDEX IF NOT EXISTS identities_user_idx ON auth.identities (user_id, project_id);
+
+-- An account's own password: opens its project only.
+CREATE TABLE IF NOT EXISTS auth_private.project_passwords (
+    project_id uuid NOT NULL,
+    user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    hash       text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS project_passwords_user_idx ON auth_private.project_passwords (user_id);
+
+-- Sessions: `project_id` null is the person's (single sign-on).
+ALTER TABLE auth_private.sessions
+    ADD COLUMN IF NOT EXISTS project_id uuid,
+    ADD COLUMN IF NOT EXISTS aal        text NOT NULL DEFAULT 'aal1' CHECK (aal IN ('aal1', 'aal2')),
+    ADD COLUMN IF NOT EXISTS methods    jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(methods) = 'array'),
+    ADD COLUMN IF NOT EXISTS not_after  timestamptz;
+CREATE INDEX IF NOT EXISTS sessions_project_user_idx ON auth_private.sessions (project_id, user_id);
+
+-- Every single-use secret (hashes only). A sign-up's password waits here
+-- as its hash and starts only with this challenge; `contested`: a second
+-- sign-up with another password came while it waited, so no password
+-- starts from outside.
+CREATE TABLE IF NOT EXISTS auth_private.challenges (
+    id            uuid PRIMARY KEY,
+    kind          text NOT NULL CHECK (kind IN ('signup', 'signin', 'recovery', 'invite', 'email_change_current',
+                      'email_change_new', 'reauthentication', 'phone', 'webauthn', 'oauth_state', 'pkce')),
+    project_id    uuid,
+    user_id       uuid REFERENCES auth.users (id) ON DELETE CASCADE,
+    email         text CHECK (email IS NULL OR char_length(email) <= 254),
+    phone         text CHECK (phone IS NULL OR phone ~ '^[0-9]{6,15}$'),
+    code_hash     bytea,
+    link_hash     bytea,
+    -- PKCE: the S256 challenge; only the exchange with the verifier is inside.
+    pkce_challenge text CHECK (pkce_challenge IS NULL OR pkce_challenge ~ '^[A-Za-z0-9_-]{43}$'),
+    browser_hash  bytea,
+    password_hash text,
+    contested     boolean NOT NULL DEFAULT false,
+    -- Sealed with the workspace's key where it holds anything secret.
+    key_id        text,
+    sealed        bytea,
+    data          jsonb NOT NULL DEFAULT '{}'::jsonb,
+    attempts      integer NOT NULL DEFAULT 0,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    expires_at    timestamptz NOT NULL,
+    consumed_at   timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS challenges_code_idx ON auth_private.challenges (code_hash)
+    WHERE code_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS challenges_link_idx ON auth_private.challenges (link_hash)
+    WHERE link_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS challenges_email_idx ON auth_private.challenges (project_id, email, kind, created_at);
+CREATE INDEX IF NOT EXISTS challenges_user_idx ON auth_private.challenges (user_id);
+CREATE INDEX IF NOT EXISTS challenges_expiry_idx ON auth_private.challenges (expires_at);
+
+-- Rule 8: the projects that may write a workspace attribute.
+ALTER TABLE auth.attributes ADD COLUMN IF NOT EXISTS writers uuid[];
+UPDATE auth.attributes
+   SET writers = ARRAY(
+       SELECT DISTINCT p FROM (
+           SELECT project_id FROM auth.project_roles
+           UNION SELECT project_id FROM auth.consents
+           UNION SELECT project_id FROM auth.user_attributes WHERE project_id IS NOT NULL
+       ) known(p) ORDER BY p)
+ WHERE scope = 'workspace' AND writers IS NULL;
+ALTER TABLE auth.attributes ALTER COLUMN writers SET DEFAULT '{}';
+UPDATE auth.attributes SET writers = '{}' WHERE writers IS NULL;
+ALTER TABLE auth.attributes ALTER COLUMN writers SET NOT NULL;
+
+REVOKE ALL ON auth_private.project_passwords, auth_private.challenges FROM PUBLIC;
+ALTER TABLE auth_private.project_passwords ENABLE ROW LEVEL SECURITY;
+ALTER TABLE auth_private.challenges ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.project_passwords;
+CREATE POLICY oxarium_system_all ON auth_private.project_passwords TO oxarium_system USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.challenges;
+CREATE POLICY oxarium_system_all ON auth_private.challenges TO oxarium_system USING (true) WITH CHECK (true);
+
+RESET ROLE;
+"#;
+
+/// Name of [`ACCOUNTS_SQL`].
+pub const ACCOUNTS: &str = "auth_0005_accounts";

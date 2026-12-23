@@ -3300,6 +3300,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::enduser::schema::SCHEMA,
             oxarium_backend::enduser::schema::LATEST,
             oxarium_backend::enduser::schema::USERS,
+            oxarium_backend::enduser::schema::ACCOUNTS,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST
         ]
@@ -3351,6 +3352,53 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     }
     assert_eq!(count_as(&mut admin, &readonly, "auth_private.passwords").await, None, "no grant to readonly");
     assert_eq!(count_as(&mut admin, &platform, "auth_private.passwords").await, Some(1));
+
+    // Accounts (auth_0005): a consent written the old way gets the user's
+    // address; a holder without a person; one account per address and per
+    // subject in a project.
+    let (project, holder) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!(
+            "INSERT INTO auth.consents (user_id, project_id) VALUES ('{user_id}', '{project}'); \
+             INSERT INTO auth.users (id, email) VALUES ('{holder}', NULL); \
+             INSERT INTO auth.consents (user_id, project_id, subject, email, is_anonymous) \
+                  VALUES ('{holder}', '{project}', '{holder}', NULL, true); \
+             INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+                  VALUES ('{project}', '{holder}', '$argon2id$y'); \
+             INSERT INTO auth_private.challenges (id, kind, project_id, email, code_hash, expires_at) \
+                  VALUES ('{holder}', 'signup', '{project}', 'ana@example.com', '\\x00', now() + interval '1 hour')"
+        ),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let (email, confirmed_by): (Option<String>, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT email, confirmed_by FROM auth.consents WHERE user_id = '{user_id}'"
+    )))
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!((email.as_deref(), confirmed_by.as_deref()), (Some("ana@example.com"), Some("inside")));
+    for twice in [
+        format!(
+            "INSERT INTO auth.users (id, email) VALUES ('{project}', NULL); \
+             INSERT INTO auth.consents (user_id, project_id, email) \
+                  VALUES ('{project}', '{project}', 'ana@example.com')"
+        ),
+        format!(
+            "INSERT INTO auth.users (id, email) VALUES ('{project}', NULL); \
+             INSERT INTO auth.consents (user_id, project_id, subject) VALUES ('{project}', '{project}', '{holder}')"
+        ),
+    ] {
+        let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(&platform, &twice))).execute(&mut admin).await;
+        assert!(refused.is_err(), "unique in its project: {twice}");
+        sqlx::raw_sql("ROLLBACK").execute(&mut admin).await.ok();
+    }
+    for table in ["auth_private.project_passwords", "auth_private.challenges"] {
+        assert_eq!(count_as(&mut admin, &readonly, table).await, None, "no grant to readonly on {table}");
+        assert_eq!(count_as(&mut admin, &platform, table).await, Some(1), "{table}");
+    }
     let readonly_member: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT pg_has_role('{readonly}', 'pg_read_all_data', 'member')"
     )))
