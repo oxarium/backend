@@ -68,7 +68,8 @@ async fn supabase_js_calls_answer_as_gotrue_does() {
         .await;
     r.assert(StatusCode::OK, "");
     let client_id = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
-    let r = stack.app.post_empty(&format!("/v1/environments/{production}/auth/secret-key/rotate"), &stack.owner.auth).await;
+    let r =
+        stack.app.post_empty(&format!("/v1/environments/{production}/auth/secret-key/rotate"), &stack.owner.auth).await;
     r.assert(StatusCode::OK, "");
     let secret_key = r.body["secret_key"].as_str().unwrap().to_owned();
 
