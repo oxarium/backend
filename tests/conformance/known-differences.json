@@ -78,6 +78,10 @@
    "reason": "Gap, phase A: confirmation_sent_at comes with sign-up and confirmations."
   },
   {
+   "field": "*.body:*recovery_sent_at",
+   "reason": "Gap, phase A: recovery_sent_at comes with password recovery. GoTrue sets it when it mails a magic link too."
+  },
+  {
    "field": "*.body:weak_password",
    "reason": "Gap, phase A: weak_password (null unless the password policy flags it) comes with the password policy."
   },
