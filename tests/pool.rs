@@ -1,14 +1,19 @@
-//! The control-plane pool keeps its demand plus one spare connection and
-//! gives the rest back, even under light periodic work (1 GB servers: each
-//! connection is a ~5–12 MB server process), without churn under a steady
-//! load. Counted as server connections in `pg_stat_activity`, not memory.
+//! The control-plane pool keeps its demand (plus a spare above five
+//! connections) and gives the rest back, even under light periodic work
+//! (1 GB servers: each connection that worked is ~9 MiB of its server),
+//! without churn under a steady load; background work takes turns
+//! (`turns.rs`). Counted as server connections in `pg_stat_activity`, not
+//! memory.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use common::{RUNTIME_ROLE, TestApp};
 use oxarium_backend::spare::{self, Demand};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool};
@@ -44,7 +49,7 @@ async fn light_work(pool: &PgPool, rounds: usize) {
 }
 
 #[tokio::test]
-async fn the_pool_keeps_its_demand_and_one_spare() {
+async fn the_pool_keeps_its_demand_and_gives_the_rest_back() {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL (see scripts/test.sh)");
     let name = format!("pool-test-{}", uuid::Uuid::now_v7().simple());
     let options: PgConnectOptions = url.parse::<PgConnectOptions>().unwrap().application_name(&name);
@@ -72,7 +77,7 @@ async fn the_pool_keeps_its_demand_and_one_spare() {
 
     // Light periodic work touches every connection in turn (oldest first),
     // so `idle_timeout` alone would keep all five; once they are older than
-    // `min_age`, all but the demand and one spare are closed.
+    // `min_age`, all but the demand are closed (no spare in a pool of five).
     light_work(&pool, 20).await;
     let after_light = settles_at_most(&mut probe, &name, 2).await;
     assert!(after_light <= 2, "{after_light} server connections after light work");
@@ -107,7 +112,7 @@ async fn the_pool_keeps_its_demand_and_one_spare() {
     assert!(queries > 100, "{queries} queries");
     assert!(opened * 50 < queries, "{opened} connections opened for {queries} queries (churn)");
 
-    // The load stops: back to the demand and one spare.
+    // The load stops: back to the demand.
     light_work(&pool, 20).await;
     let after_load = settles_at_most(&mut probe, &name, 2).await;
     assert!(after_load <= 2, "{after_load} server connections after the load stopped");
@@ -122,4 +127,93 @@ async fn the_pool_keeps_its_demand_and_one_spare() {
     pool.close().await;
     assert_eq!(settles_at_most(&mut probe, &name, 0).await, 0);
     probe.close().await.ok();
+}
+
+/// The app's own server connections (the pool and the LISTEN one), as Postgres counts them.
+async fn app_connections(app: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = $1")
+        .bind(RUNTIME_ROLE)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_idle_app_rests_on_one_connection_and_the_listen_one() {
+    let app = TestApp::spawn().await;
+    let max = app.state.db.options().get_max_connections();
+    if max > spare::SMALL_POOL {
+        eprintln!("skipped: a pool of {max} keeps a spare and has {} turns", app.state.turns.size());
+        return;
+    }
+    // Every task main.rs starts, and no requests.
+    let background = oxarium_backend::background::spawn(&app.state);
+    // All tickers start together; the first passes may meet the pool's 10 s minimum age.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let (mut most, mut samples) = (0, 0);
+    let until = tokio::time::Instant::now() + Duration::from_secs(70);
+    while tokio::time::Instant::now() < until {
+        let count = app_connections(&app).await;
+        most = most.max(count);
+        samples += 1;
+        assert!(count <= 2, "{count} server connections at sample {samples} (pool and LISTEN: 2)");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(samples > 200, "{samples} samples");
+    assert!(most >= 1, "the pool keeps one");
+    for task in background.tasks {
+        task.abort();
+    }
+    background.analytics.abort();
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_for_a_slow_background_step() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let state = app.state.clone();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let pass = tokio::spawn(async move {
+        let _turn = state.turns.take().await;
+        let mut conn = state.db.acquire().await.unwrap();
+        held_tx.send(()).unwrap();
+        sqlx::query("SELECT pg_sleep(3)").execute(&mut *conn).await.unwrap();
+    });
+    held_rx.await.unwrap();
+    assert_eq!(app.state.turns.available(), 0, "the pass holds the only turn");
+    let started = std::time::Instant::now();
+    let listed = app.get("/v1/workspaces", &owner.auth).await;
+    let took = started.elapsed();
+    assert_eq!(listed.status, http::StatusCode::OK, "{}", listed.text);
+    assert!(took < Duration::from_secs(1), "the request waited {took:?} behind the pass");
+    pass.await.unwrap();
+    assert_eq!(app.state.turns.available(), app.state.turns.size());
+}
+
+#[tokio::test]
+async fn a_pass_refused_a_connection_gives_its_turn_back() {
+    let app = TestApp::spawn().await;
+    let max = app.state.db.options().get_max_connections();
+    // Requests hold every connection.
+    let mut held = Vec::new();
+    for _ in 0..max {
+        held.push(app.state.db.acquire().await.unwrap());
+    }
+    // The gate defers a pass then, without a turn.
+    let gate = oxarium_backend::http::inflight::PassGate::default();
+    assert!(gate.enter(&app.state, "pool test pass").await.is_none());
+    assert_eq!(app.state.turns.available(), app.state.turns.size());
+    // A pass that waits for a connection anyway fails after the acquire timeout and
+    // gives its turn back with the error.
+    let state = app.state.clone();
+    let pass = tokio::spawn(async move {
+        let _turn = state.turns.take().await;
+        sqlx::query("SELECT 1").execute(&state.db).await.map(|_| ())
+    });
+    let refused = tokio::time::timeout(Duration::from_secs(30), pass).await.unwrap().unwrap();
+    assert!(matches!(refused, Err(sqlx::Error::PoolTimedOut)), "{refused:?}");
+    assert_eq!(app.state.turns.available(), app.state.turns.size());
+    drop(held);
+    let again = tokio::time::timeout(Duration::from_secs(1), app.state.turns.take()).await;
+    assert!(again.is_ok(), "the next pass takes the turn at once");
 }
