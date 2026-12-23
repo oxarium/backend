@@ -22,7 +22,8 @@ fn uuid_array(ids: &[Uuid]) -> String {
 /// entries' guard lets an entry move only to such a key. Needs
 /// [`crate::db::migrations::ENDED_ACCOUNTS`] (billing waits for it).
 ///
-/// A running subscription ends at once (no renewal, no reminder); the
+/// The payments move to the key first (see below). A running subscription
+/// ends at once (no renewal, no reminder); the
 /// balances of the project's own ledgers are written off by entries
 /// ([`move_balances`]), then those entries and the others of these ledgers
 /// move to the key and the emptied accounts go; entitlements go, and the
@@ -33,12 +34,23 @@ pub fn end_accounts(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(String
         return Vec::new();
     }
     let mut out = Vec::new();
+    let ids: (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+    let (users_param, keys_param) = (uuid_array(&ids.0), uuid_array(&ids.1));
+    let each = "unnest($2::uuid[], $3::uuid[]) AS k(user_id, key)";
+    // The payments first, in the order `settle` locks (the payment, then the
+    // balance): a top-up confirmed after this is credited to the key, which
+    // names no user, so no balance appears under the person's id again.
+    out.push((
+        format!(
+            "UPDATE billing.payments p SET user_id = k.key, updated_at = now() FROM {each} \
+              WHERE p.project_id = $1::uuid AND p.user_id = k.user_id"
+        ),
+        params![project, users_param, keys_param],
+    ));
     for (user, key) in &pairs {
         out.extend(move_balances(project, *user, None, BalanceMove::End { key: *key }));
     }
-    let (users, keys): (Vec<Uuid>, Vec<Uuid>) = pairs.into_iter().unzip();
-    let (users, keys) = (uuid_array(&users), uuid_array(&keys));
-    let each = "unnest($2::uuid[], $3::uuid[]) AS k(user_id, key)";
+    let (users, keys) = (users_param, keys_param);
     // $1 project, $2 users, $3 their keys.
     let moves = [
         format!(
@@ -51,10 +63,6 @@ pub fn end_accounts(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(String
             "UPDATE billing.subscriptions s SET user_id = k.key, updated_at = now() FROM {each} \
               WHERE s.project_id = $1::uuid AND s.user_id = k.user_id \
                 AND EXISTS (SELECT 1 FROM billing.payments p WHERE p.id = s.last_payment_id)"
-        ),
-        format!(
-            "UPDATE billing.payments p SET user_id = k.key, updated_at = now() FROM {each} \
-              WHERE p.project_id = $1::uuid AND p.user_id = k.user_id"
         ),
         format!(
             "UPDATE ledger.entries e SET user_id = k.key FROM {each}, ledger.definitions d \
@@ -92,8 +100,9 @@ mod tests {
         assert!(end_accounts(Uuid::nil(), &[a, b], &[a]).is_empty());
         assert!(end_accounts(Uuid::nil(), &[], &[]).is_empty());
         let statements = end_accounts(Uuid::nil(), &[a], &[b]);
-        // Two of the balances' write-off, one deletion, four moves, four deletions.
-        assert_eq!(statements.len(), 2 + 1 + 4 + 4);
+        // The payments, two of the balances' write-off, one deletion, three moves, four deletions.
+        assert_eq!(statements.len(), 1 + 2 + 1 + 3 + 4);
+        assert!(statements[0].0.starts_with("UPDATE billing.payments"), "the payments first");
         assert!(statements.iter().all(|(sql, params)| {
             let used = (1..=params.len()).all(|n| sql.contains(&format!("${n}")));
             used && !sql.contains(&format!("${}", params.len() + 1))
