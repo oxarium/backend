@@ -230,6 +230,7 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     // by the time it is hashed, at least 5 wrong ones were counted.
     let (stack, key, email) = site(&[("TEST_ARGON2", "8192,10,2")]).await;
     let state = stack.app.state.clone();
+    let hashed_before = state.passwords.hashes();
     let mut tasks = Vec::new();
     for i in 0..30 {
         let (state, key, email) = (state.clone(), key.clone(), email.clone());
@@ -248,9 +249,13 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, 0, "no session opened");
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, 0);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth.consents").await, 0);
-    // The guesses were counted (one that read the counts late was refused
-    // by the first check, without hashing or counting).
-    assert!(stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await >= 5);
+    // At most the limit was hashed, and every guess hashed was counted;
+    // the others were refused before hashing (in flight or over the limit),
+    // without counting.
+    let hashed = i64::try_from(state.passwords.hashes() - hashed_before).unwrap();
+    let counted = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await;
+    assert!((1..=5).contains(&hashed), "hashed {hashed}, counted {counted}");
+    assert_eq!(counted, hashed, "every hashed guess was counted");
     stack.teardown().await;
 }
 
