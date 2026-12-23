@@ -764,7 +764,7 @@ impl<'q> Writer<'_, 'q> {
                     {
                         out.sizes.push(format!("pg_catalog.coalesce({f}({raw})::pg_catalog.int8, 0)"));
                     }
-                    let mut value = self.field(raw, *type_oid, *json);
+                    let mut value = self.field(raw, *type_oid, json);
                     if let Some(t) = cast {
                         value = format!("CAST({value} AS {t})");
                     }
