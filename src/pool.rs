@@ -417,36 +417,39 @@ impl Db {
             let opened = self.open_one().await;
             let mut stack = self.stack();
             stack.opening = stack.opening.saturating_sub(1);
+            drop(stack);
             let (conn, born) = match opened {
                 Ok(opened) => opened,
                 Err(err) => {
-                    drop(stack);
                     tracing::warn!(error = %err, "cannot open a replacement database connection; the keeper tries again");
                     return;
                 }
             };
             self.0.replaced.fetch_add(1, Ordering::Relaxed);
-            let oldest = stack
-                .ready
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.born.elapsed() >= settings.lifetime)
-                .min_by_key(|(_, r)| r.born)
-                .map(|(i, _)| i);
-            let retired = match oldest {
-                Some(i) => {
-                    let old = stack.ready.remove(i);
-                    stack.ready.insert(i, Ready { conn, born, since: old.since });
-                    Some(old)
-                }
-                None => {
-                    // Taken meanwhile: it closes when it comes back.
-                    stack.ready.push(Ready { conn, born, since: Instant::now() });
-                    stack.owed += 1;
-                    None
+            // The guard lives in this block only: it is never held across an await.
+            let retired = {
+                let mut stack = self.stack();
+                let oldest = stack
+                    .ready
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.born.elapsed() >= settings.lifetime)
+                    .min_by_key(|(_, r)| r.born)
+                    .map(|(i, _)| i);
+                match oldest {
+                    Some(i) => {
+                        let old = stack.ready.remove(i);
+                        stack.ready.insert(i, Ready { conn, born, since: old.since });
+                        Some(old)
+                    }
+                    None => {
+                        // Taken meanwhile: it closes when it comes back.
+                        stack.ready.push(Ready { conn, born, since: Instant::now() });
+                        stack.owed += 1;
+                        None
+                    }
                 }
             };
-            drop(stack);
             if let Some(old) = retired {
                 old.conn.close().await.ok();
             }
