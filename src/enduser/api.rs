@@ -30,7 +30,7 @@ use crate::enduser::{Tenant, clients, connect, relay};
 use crate::error::{AppError, AppResult};
 use crate::http::extract::ApiJson;
 use crate::repo;
-use crate::repo::enduser::SecretKeyOwner;
+use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
 use crate::state::AppState;
 use crate::validation::{Page, TimePageRequest, Validator};
 
@@ -138,6 +138,7 @@ async fn me(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Value>> {
 /// `PATCH /v1/me/attributes` `{ attributes: { name: value | null } }`.
 async fn patch_me(State(state): State<AppState>, ctx: Ctx, ApiJson(body): ApiJson<Value>) -> AppResult<Json<Value>> {
     let (token, project_id) = token_user(&state, &ctx).await?;
+    token.writes_to_production()?;
     let requested = attributes::requested(&body, true)?;
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     // The session must still be live, as for `GET /v1/me`.

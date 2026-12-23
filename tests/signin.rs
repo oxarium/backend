@@ -2044,3 +2044,33 @@ async fn a_project_ban_is_told_after_every_way_in() {
     assert_eq!(grants().await, before, "no code was issued");
     site.stack.teardown().await;
 }
+
+/// A preview changes nothing that production reads (auth.md "The project's API host"): a visitor's
+/// token of a preview reads `GET /v1/me` but writes no attribute, `403 not_in_preview`. The token is
+/// what a hosted sign-in at a preview's redirect URI makes: the workspace's key, `env: preview`.
+#[tokio::test]
+async fn a_preview_token_writes_no_attribute() {
+    let site = Site::open().await;
+    site.define("theme", "enum", None, "user", json!({ "options": ["light", "dark"] })).await;
+    let (_, tokens) = site.signed_up("198.51.100.42:5000", "nia@example.test").await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let keys = oxarium_backend::enduser::key_set(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
+    let mut claims = keys.verify(access).unwrap();
+    assert_eq!(claims["env"], "production");
+    claims["env"] = json!("preview");
+    let preview = keys.signer.sign(&claims).unwrap();
+    let rows = || site.stack.scalar("SELECT count(*) FROM auth.user_attributes");
+    let before = rows().await;
+    let me = site.api(Method::GET, "/v1/me", &preview, None).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text);
+    let r = site
+        .api(Method::PATCH, "/v1/me/attributes", &preview, Some(json!({ "attributes": { "theme": "dark" } })))
+        .await;
+    assert_eq!((r.status, &r.json()["code"]), (StatusCode::FORBIDDEN, &json!("not_in_preview")), "{}", r.text);
+    assert_eq!(rows().await, before);
+    // The same visitor's production token writes.
+    let r =
+        site.api(Method::PATCH, "/v1/me/attributes", access, Some(json!({ "attributes": { "theme": "dark" } }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.stack.teardown().await;
+}

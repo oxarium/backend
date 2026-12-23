@@ -626,13 +626,25 @@ pub struct SecretKeyOwner {
     pub environment_kind: String,
 }
 
-impl SecretKeyOwner {
-    /// A preview's key changes nothing that production reads: attributes
-    /// and balances belong to the account, which production uses too, and a
-    /// preview runs unreviewed branch code at an address open to anyone.
-    /// `403 not_in_preview` before anything is read or written.
-    pub fn writes_to_production(&self) -> crate::error::AppResult<()> {
-        if self.environment_kind == "production" { Ok(()) } else { Err(crate::error::AppError::not_in_preview()) }
+/// A credential made for one environment: a secret key, or an access token.
+pub trait OfEnvironment {
+    /// `production` or `preview`.
+    fn environment_kind(&self) -> &str;
+
+    /// A preview changes nothing that production reads, with its key or
+    /// with a visitor's token: attributes and balances belong to the
+    /// account, which production uses too, and a preview runs unreviewed
+    /// branch code at an address open to anyone. `403 not_in_preview`
+    /// before anything is read or written; anything but `production` is
+    /// refused.
+    fn writes_to_production(&self) -> crate::error::AppResult<()> {
+        if self.environment_kind() == "production" { Ok(()) } else { Err(crate::error::AppError::not_in_preview()) }
+    }
+}
+
+impl OfEnvironment for SecretKeyOwner {
+    fn environment_kind(&self) -> &str {
+        &self.environment_kind
     }
 }
 

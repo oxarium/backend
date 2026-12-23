@@ -612,6 +612,15 @@ pub struct AccessToken {
     pub session_id: Uuid,
     pub client_id: String,
     pub scope: String,
+    /// The `env` claim; empty when it has none, which counts as no
+    /// production.
+    pub env: String,
+}
+
+impl crate::repo::enduser::OfEnvironment for AccessToken {
+    fn environment_kind(&self) -> &str {
+        &self.env
+    }
 }
 
 /// The access token of `Authorization: Bearer …`, when it is signed by the
@@ -636,7 +645,8 @@ pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessTo
         return Ok(None);
     }
     let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };
-    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned() }))
+    let env = text("env").unwrap_or_default().to_owned();
+    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned(), env }))
 }
 
 /// `GET|POST /userinfo` with `Authorization: Bearer <access token>`: the

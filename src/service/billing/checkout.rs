@@ -21,7 +21,7 @@ use crate::enduser::{self, Tenant};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::repo;
 use crate::repo::billing::{ConnectionRow, ProductRow};
-use crate::repo::enduser::SecretKeyOwner;
+use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
 use crate::service::billing::products::credit_for;
 use crate::service::billing::{connections, settings};
 use crate::state::AppState;

@@ -2658,7 +2658,8 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
         "/pay/{token}/proof",
         "/receipts/{token}",
         "/renew/{token}",
-        // An access token's own user, not a key's.
+        // An access token's own user, not a key's. A preview's token writing attributes:
+        // `signin.rs` `a_preview_token_writes_no_attribute`.
         "/v1/me",
         "/v1/me/attributes",
     ];

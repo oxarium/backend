@@ -30,7 +30,7 @@ use crate::error::{AppError, AppResult, ErrorCode};
 use crate::http::IDEMPOTENCY_KEY;
 use crate::http::extract::ApiJson;
 use crate::repo;
-use crate::repo::enduser::SecretKeyOwner;
+use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
 use crate::service::billing::checkout::{self, CheckoutRequest, Notified};
 use crate::service::billing::{admin, settings};
 use crate::service::ledgers::{self as ledgers_service, MoveRequest};
