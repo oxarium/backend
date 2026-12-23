@@ -23,6 +23,7 @@
 //! cap a platform function raises `54000`.
 
 use std::fmt::Write as _;
+use std::marker::PhantomData;
 
 use crate::parse::{Condition, Field, IsValue, Join, JsonKey, JsonStep, Op, Operand, OrderTerm, Query, SelectItem};
 use crate::schema::{Column, ForeignKey, RelationId, Schema, oid};
@@ -649,7 +650,7 @@ struct Object {
     sizes: Vec<String>,
 }
 
-struct Writer<'s> {
+struct Writer<'s, 'q> {
     schema: &'s Schema,
     limits: &'s PlanLimits,
     role: Role,
@@ -661,15 +662,17 @@ struct Writer<'s> {
     /// an `EXISTS` repeats an embed's filters, and each repeat reuses the parameter, so the
     /// parameters never hold more bytes than the request. By place, not by value: `a=eq.1&b=eq.1`
     /// and `a=eq.1&b=eq.2` stay one statement text.
-    placed: Vec<(Place, String)>,
+    placed: Vec<(Place<'q>, String)>,
 }
 
-/// Where a parameter's value stands in the request: the address of the parsed value (the query
-/// outlives the writer) and which part of it.
+/// Where a parameter's value stands in the request: the address of the parsed value and which
+/// part of it. The lifetime holds it to the request: a temporary value could reuse an address, and
+/// a filter would get another one's parameter.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Place {
+struct Place<'q> {
     at: usize,
     part: Part,
+    request: PhantomData<&'q ()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -679,18 +682,18 @@ enum Part {
     Step,
 }
 
-fn place<T>(value: &T, part: Part) -> Place {
-    Place { at: std::ptr::from_ref(value).addr(), part }
+fn place<'q, T>(value: &'q T, part: Part) -> Place<'q> {
+    Place { at: std::ptr::from_ref(value).addr(), part, request: PhantomData }
 }
 
-impl Writer<'_> {
+impl<'q> Writer<'_, 'q> {
     fn param(&mut self, value: impl Into<String>, type_oid: u32) -> String {
         self.params.push(Param { value: value.into(), type_oid });
         format!("${}", self.params.len())
     }
 
     /// The parameter of a value from the request, written once however often it is used.
-    fn param_at(&mut self, at: Place, value: impl FnOnce() -> String, type_oid: u32) -> String {
+    fn param_at(&mut self, at: Place<'q>, value: impl FnOnce() -> String, type_oid: u32) -> String {
         if let Some((_, p)) = self.placed.iter().find(|(x, _)| *x == at) {
             return p.clone();
         }
@@ -718,7 +721,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn statement(&mut self, node: &Node<'_>, count: Count) -> Result<String, PlanError> {
+    fn statement(&mut self, node: &Node<'q>, count: Count) -> Result<String, PlanError> {
         let t = self.alias("t");
         let table = self.table(node.rel);
         if let Some(key) = count_key(node) {
@@ -750,7 +753,7 @@ impl Writer<'_> {
     }
 
     /// The JSON of a node's items read from `row`; the lateral joins they need go to `joins`.
-    fn row_object(&mut self, node: &Node<'_>, row: &mut Row, joins: &mut String) -> Result<Object, PlanError> {
+    fn row_object(&mut self, node: &Node<'q>, row: &mut Row, joins: &mut String) -> Result<Object, PlanError> {
         let mut out = Object { pairs: Vec::new(), sizes: Vec::new() };
         for item in &node.items {
             match item {
@@ -761,7 +764,7 @@ impl Writer<'_> {
                     {
                         out.sizes.push(format!("pg_catalog.coalesce({f}({raw})::pg_catalog.int8, 0)"));
                     }
-                    let mut value = self.field(raw, *type_oid, json);
+                    let mut value = self.field(raw, *type_oid, *json);
                     if let Some(t) = cast {
                         value = format!("CAST({value} AS {t})");
                     }
@@ -804,7 +807,7 @@ impl Writer<'_> {
 
     /// The lateral subquery of an embed, answering `j`: an array (to-many), an object (to-one), or
     /// the count of all rows that match.
-    fn embed(&mut self, e: &Embed<'_>, parent: &mut Row) -> Result<String, PlanError> {
+    fn embed(&mut self, e: &Embed<'q>, parent: &mut Row) -> Result<String, PlanError> {
         let t = self.alias("t");
         let join = self.join(&e.link, &mut Parent::Row(parent), &t);
         let table = self.table(e.node.rel);
@@ -836,7 +839,7 @@ impl Writer<'_> {
 
     /// The lateral subquery of a spread (to-one): its values as columns `s1…`, their keys, and
     /// whether it also answers `z`, the stored size of its values.
-    fn spread(&mut self, e: &Embed<'_>, parent: &mut Row) -> Result<(String, Vec<String>, bool), PlanError> {
+    fn spread(&mut self, e: &Embed<'q>, parent: &mut Row) -> Result<(String, Vec<String>, bool), PlanError> {
         if count_key(&e.node).is_some() {
             return Err(refuse(400, "42803", format!("count cannot be spread from '{}'", e.key)));
         }
@@ -858,7 +861,7 @@ impl Writer<'_> {
     }
 
     /// `SELECT <columns> FROM <table> t WHERE <join and conditions> ORDER BY … LIMIT …`
-    fn page(&mut self, node: &Node<'_>, row: &Row, t: &str, join: String, one: bool) -> Result<String, PlanError> {
+    fn page(&mut self, node: &Node<'q>, row: &Row, t: &str, join: String, one: bool) -> Result<String, PlanError> {
         let w = self.conditions(node, t, Some(join))?;
         let order = self.order(node, t)?;
         let cut = if one { " LIMIT 1".to_owned() } else { self.limit_offset(node)? };
@@ -885,7 +888,7 @@ impl Writer<'_> {
 
     /// `EXISTS` of an embed's rows (its own filters and inner embeds included) for the parent
     /// table alias `t`. Counted before it is written: each one repeats the embed's conditions.
-    fn exists(&mut self, e: &Embed<'_>, t: &str) -> Result<String, PlanError> {
+    fn exists(&mut self, e: &Embed<'q>, t: &str) -> Result<String, PlanError> {
         self.spend()?;
         let x = self.alias("x");
         let join = self.join(&e.link, &mut Parent::Table(t), &x);
@@ -894,9 +897,9 @@ impl Writer<'_> {
     }
 
     /// The WHERE of a node on table alias `t`: the join, its filters, its inner embeds.
-    fn conditions(&mut self, node: &Node<'_>, t: &str, join: Option<String>) -> Result<String, PlanError> {
+    fn conditions(&mut self, node: &Node<'q>, t: &str, join: Option<String>) -> Result<String, PlanError> {
         let mut parts: Vec<String> = join.into_iter().collect();
-        for c in &node.conditions {
+        for &c in &node.conditions {
             parts.push(self.condition(node, c, t)?);
         }
         for item in &node.items {
@@ -909,7 +912,7 @@ impl Writer<'_> {
         Ok(if parts.is_empty() { "true".to_owned() } else { parts.join(" AND ") })
     }
 
-    fn condition(&mut self, node: &Node<'_>, c: &Condition, t: &str) -> Result<String, PlanError> {
+    fn condition(&mut self, node: &Node<'q>, c: &'q Condition, t: &str) -> Result<String, PlanError> {
         self.spend()?;
         match c {
             Condition::Logic { negate, all, items } => {
@@ -939,7 +942,7 @@ impl Writer<'_> {
         }
     }
 
-    fn filter(&mut self, t: &str, column: &Column, field: &Field, op: Op, operand: &Operand) -> String {
+    fn filter(&mut self, t: &str, column: &Column, field: &'q Field, op: Op, operand: &'q Operand) -> String {
         let target = self.field(format!("{t}.{}", ident(&column.name)), column.type_oid, &field.json);
         let (value_type, array_type) = value_types(column, &field.json);
         let text_op = matches!(op, Op::Like | Op::Ilike | Op::Match | Op::Imatch);
@@ -1000,7 +1003,7 @@ impl Writer<'_> {
 
     /// A column and its JSON path. A column that is neither `json` nor `jsonb` goes through
     /// `to_jsonb`, so composite and array columns take paths too; JSON columns stay bare (indexes).
-    fn field(&mut self, base: String, type_oid: u32, json: &[JsonStep]) -> String {
+    fn field(&mut self, base: String, type_oid: u32, json: &'q [JsonStep]) -> String {
         if json.is_empty() {
             return base;
         }
@@ -1017,7 +1020,7 @@ impl Writer<'_> {
         expr
     }
 
-    fn order(&mut self, node: &Node<'_>, t: &str) -> Result<String, PlanError> {
+    fn order(&mut self, node: &Node<'q>, t: &str) -> Result<String, PlanError> {
         let Some(terms) = node.order else { return Ok(String::new()) };
         let schema = self.schema;
         let relation = schema.relation(node.rel);
@@ -1063,7 +1066,7 @@ impl Writer<'_> {
 
     /// `LIMIT` inline (few values, and Postgres plans with it); `OFFSET` a parameter, so the pages
     /// of a pager share one statement.
-    fn limit_offset(&mut self, node: &Node<'_>) -> Result<String, PlanError> {
+    fn limit_offset(&mut self, node: &Node<'q>) -> Result<String, PlanError> {
         let limit = node.limit.map_or(self.limits.max_rows, |l| l.min(self.limits.max_rows));
         let offset = node.offset.unwrap_or(0);
         if self.role != Role::Service && offset > self.limits.max_offset {
