@@ -263,3 +263,62 @@ async fn a_balance_holds_a_move_back() {
     admin.close().await.ok();
     stack.teardown().await;
 }
+
+/// docs/auth-parity.md "An account ends in one place": the account and every row of the project under the user go,
+/// also old rows of an earlier account; another project's account stays; a holder left with nothing goes.
+#[tokio::test]
+async fn an_account_ends_with_all_its_rows_in_the_project() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let (p, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let (q, _) = app.create_project(&owner.auth, owner.workspace_id, "Blog").await;
+    let person = stack.user("ria@example.test").await;
+    stack.join(p, &[person]).await;
+    stack.join(q, &[person]).await;
+    let holder = Uuid::now_v7();
+    let mut admin = stack.admin().await;
+    sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)").bind(holder).execute(&mut admin).await.unwrap();
+    for sql in [
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($2, $1, 'old account')",
+        "INSERT INTO auth.identities (user_id, provider, subject, project_id) VALUES ($1, 'github', '7', $2)",
+        "INSERT INTO auth.identities (user_id, provider, subject, project_id) VALUES ($1, 'github', '8', $2)",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(person).bind(p).execute(&mut admin).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by) \
+         VALUES ($1, $2, 'held@example.test', 'source')",
+    )
+    .bind(holder)
+    .bind(p)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let mut conn = oxarium_backend::enduser::connect(&stack.app.state, owner.workspace_id).await.unwrap();
+
+    assert_eq!(member::end_account(&mut conn, p, person).await.unwrap(), member::Ended::Ended);
+    let left = |sql: &'static str, user: Uuid, project: Uuid| {
+        let stack = &stack;
+        async move {
+            let mut admin = stack.admin().await;
+            let n: i64 = sqlx::query_scalar(sql).bind(user).bind(project).fetch_one(&mut admin).await.unwrap();
+            n
+        }
+    };
+    for sql in [
+        "SELECT count(*) FROM auth.consents WHERE user_id = $1 AND project_id = $2",
+        "SELECT count(*) FROM auth.identities WHERE user_id = $1 AND project_id = $2",
+        "SELECT count(*) FROM auth_private.project_passwords WHERE user_id = $1 AND project_id = $2",
+    ] {
+        assert_eq!(left(sql, person, p).await, 0, "{sql}");
+    }
+    let other = "SELECT count(*) FROM auth.consents WHERE user_id = $1 AND project_id = $2";
+    assert_eq!(left(other, person, q).await, 1, "the other project's account stays");
+    assert_eq!(member::end_account(&mut conn, p, person).await.unwrap(), member::Ended::NoAccount);
+
+    // A holder with nothing else goes with its account.
+    assert_eq!(member::end_account(&mut conn, p, holder).await.unwrap(), member::Ended::Ended);
+    assert_eq!(stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE id = '{holder}'")).await, 0);
+    admin.close().await.ok();
+    stack.teardown().await;
+}
