@@ -35,6 +35,7 @@ pub mod member;
 pub mod notices;
 pub mod pages;
 pub mod project_end;
+pub mod providers;
 pub mod relay;
 pub mod runtime;
 pub mod schema;
