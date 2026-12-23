@@ -194,7 +194,12 @@ async fn change_password(
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let sign_out = sign_out_sql();
     let others = statement(&sign_out, crate::params![sub, project, session, "others", None::<String>]);
-    store::set_account_password(&mut conn, project, look.holder, &email, &hash, others).await?;
+    let written = store::AccountPassword { project, sub, session, holder: look.holder, email: &email, hash: &hash };
+    // Written only while the caller's session lasts: a call that waited in
+    // the hashing queue does not outlive a password change that ended it.
+    if !store::set_account_password(&mut conn, &written, others).await? {
+        return Err(Error::session_not_found().into());
+    }
     crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), &email);
     Ok(())
 }
@@ -363,8 +368,12 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
         let msg = "The email identity stays as long as the account has its email address";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
     }
-    if !store::delete_account_identity(&mut conn, project, look.holder, wanted).await? {
-        return Err(not_found());
+    match store::delete_account_identity(&mut conn, project, token.user_id, token.session_id, look.holder, wanted)
+        .await?
+    {
+        Some(true) => {}
+        Some(false) => return Err(not_found()),
+        None => return Err(Error::session_not_found().into()),
     }
     Ok(())
 }

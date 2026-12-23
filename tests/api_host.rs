@@ -1907,3 +1907,44 @@ async fn a_contested_sign_up_finished_inside_starts_its_own() {
     admin.close().await.ok();
     site.stack.teardown().await;
 }
+
+/// auth.md "Changing a password": a change writes only while its session lasts. A change that waits in the hashing
+/// queue while its session is ended (as the owner's own change ends every other session) answers `403
+/// session_not_found` and writes nothing.
+#[tokio::test]
+async fn a_password_change_without_its_session_writes_nothing() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    const OWNED: &str = "owned@example.test";
+    const THIEF: &str = "violet lantern orbit seven";
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    assert_eq!(site.signup(OWNED, PASSWORD).await.status, StatusCode::OK);
+    let stolen = site.password_at_a(OWNED, PASSWORD).await;
+    let access = stolen.body["access_token"].as_str().unwrap().to_owned();
+    let claims = claims_of(&access);
+    let session = Uuid::parse_str(claims["session_id"].as_str().unwrap()).unwrap();
+    let host = api_host(&site.a);
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let state = &site.stack.app.state;
+    // Every hashing slot is held: the change reads its session, then waits in the queue.
+    let mut slots = Vec::new();
+    for _ in 0..4 {
+        slots.push(state.passwords.hold_slot().await.unwrap());
+    }
+    let change = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "password": THIEF })));
+    let end = async {
+        while state.passwords.queued() < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut admin = site.stack.admin().await;
+        sqlx::query("DELETE FROM auth_private.sessions WHERE id = $1").bind(session).execute(&mut admin).await.unwrap();
+        drop(slots);
+    };
+    let (r, ()) = tokio::join!(change, end);
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::FORBIDDEN, json!("session_not_found")), "{}", r.text);
+    assert_eq!(site.password_at_a(OWNED, PASSWORD).await.status, StatusCode::OK, "the owner's password counts");
+    assert_ne!(site.password_at_a(OWNED, THIEF).await.status, StatusCode::OK);
+    site.stack.teardown().await;
+}

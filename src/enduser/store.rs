@@ -1593,16 +1593,31 @@ fn identities_json(project: &str) -> String {
 }
 
 /// `unlinkIdentity`: removes the account's own identity `id` of a provider
-/// (never the person's, never `email` or `password`). Whether one went.
-pub async fn delete_account_identity(conn: &mut Conn, project: Uuid, holder: Uuid, id: Uuid) -> DbResult<bool> {
-    let gone = conn
-        .execute(
-            "DELETE FROM auth.identities WHERE id = $1 AND project_id = $2 AND user_id = $3 \
-                AND provider NOT IN ('email', 'password')",
-            params![id, project, holder],
-        )
+/// (never the person's, never `email` or `password`), under the caller's
+/// session ([`lock_session`]). Whether one went; `None` when the session
+/// is gone.
+pub async fn delete_account_identity(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    session: Uuid,
+    holder: Uuid,
+    id: Uuid,
+) -> DbResult<Option<bool>> {
+    if !lock_session(conn, project, sub, session).await? {
+        return Ok(None);
+    }
+    let results = conn
+        .run(&[
+            statement(
+                "DELETE FROM auth.identities WHERE id = $1 AND project_id = $2 AND user_id = $3 \
+                    AND provider NOT IN ('email', 'password')",
+                params![id, project, holder],
+            ),
+            statement("COMMIT", Vec::new()),
+        ])
         .await?;
-    Ok(gone == 1)
+    Ok(Some(results.first().is_some_and(|r| affected(r) == 1)))
 }
 
 /// `updateUser({ data })`: opens a transaction block and locks the account
@@ -1624,7 +1639,7 @@ pub async fn lock_account_metadata(
         "SELECT jsonb_build_object('metadata', c.user_metadata) FROM auth.consents c \
            JOIN auth_private.sessions s ON s.user_id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND s.id = $3 AND s.expires_at > now() AND {consented} \
-            FOR UPDATE OF c",
+            FOR UPDATE OF c, s",
         consented = super::users::consented("c"),
     );
     let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![project, sub, session])]).await?;
@@ -1669,7 +1684,41 @@ pub async fn password_change_look(
     conn.query_opt(&sql, params![project, sub, session]).await
 }
 
-/// `updateUser({ password })`, one transaction (auth.md "`updateUser`"):
+/// Opens a transaction block that locks the session `session` of the
+/// account `sub` of `project` while it lasts and the account has not
+/// withdrawn: every write of a bearer call stands under its session, so a
+/// call that waited (in the hashing queue) cannot write after another call
+/// ended its session. `false`: no such session, and no block is open.
+pub async fn lock_session(conn: &mut Conn, project: Uuid, sub: Uuid, session: Uuid) -> DbResult<bool> {
+    let sql = format!(
+        "SELECT jsonb_build_object('held', true) FROM auth_private.sessions s \
+           JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
+          WHERE s.id = $3 AND s.expires_at > now() AND {consented} \
+            FOR UPDATE OF s",
+        consented = super::users::consented("c"),
+    );
+    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![project, sub, session])]).await?;
+    let held = results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
+    if !held {
+        conn.rollback().await?;
+    }
+    Ok(held)
+}
+
+/// A password that `updateUser({ password })` writes ([`set_account_password`]).
+pub struct AccountPassword<'a> {
+    pub project: Uuid,
+    /// The account's id (the token's `sub`) and the token's session.
+    pub sub: Uuid,
+    pub session: Uuid,
+    /// The `auth.users` row of the account.
+    pub holder: Uuid,
+    pub email: &'a str,
+    pub hash: &'a str,
+}
+
+/// `updateUser({ password })`, one transaction under the caller's session
+/// ([`lock_session`]; `false` when it is gone, and nothing is written):
 /// the account's own password (`set_by: user`); `sign_out` (the API's
 /// `signOut({ scope: "others" })` with its parameters) ends every other
 /// session of the account, a preview's too; a waiting address change and
@@ -1677,33 +1726,34 @@ pub async fn password_change_look(
 /// codes and links of its address at the API.
 pub async fn set_account_password(
     conn: &mut Conn,
-    project: Uuid,
-    holder: Uuid,
-    email: &str,
-    hash: &str,
+    p: &AccountPassword<'_>,
     sign_out: crate::db::pgwire::Statement<'_>,
-) -> DbResult<()> {
+) -> DbResult<bool> {
+    if !lock_session(conn, p.project, p.sub, p.session).await? {
+        return Ok(false);
+    }
     conn.run(&[
         statement(
             "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
              VALUES ($1, $2, $3, 'user') \
              ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'user', updated_at = now()",
-            params![project, holder, hash],
+            params![p.project, p.holder, p.hash],
         ),
         sign_out,
         statement(
             "DELETE FROM auth_private.challenges WHERE project_id = $1 AND user_id = $2 \
                 AND kind IN ('email_change_current', 'email_change_new', 'reauthentication')",
-            params![project, holder],
+            params![p.project, p.holder],
         ),
         statement(
             "UPDATE auth_private.codes SET consumed_at = now() \
               WHERE email = $1 AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL",
-            params![email],
+            params![p.email],
         ),
+        statement("COMMIT", Vec::new()),
     ])
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(true)
 }
 
 /// The live nonce of `reauthenticate` with `flow` (bound to its session)
