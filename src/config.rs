@@ -2023,7 +2023,7 @@ mod tests {
         assert!(!cfg.compute.enabled(), "off until APPS_DOMAIN and HTTP_ROUTER_IMAGE are set");
         assert_eq!(cfg.compute.sandbox, Sandbox::Gvisor);
         assert_eq!(cfg.compute.http_router_replicas, 1);
-        assert_eq!((cfg.compute.http_router_memory_mb, cfg.database.router_memory_mb), (256, 256));
+        assert_eq!((cfg.compute.http_router_memory_mb, cfg.databases.router_memory_mb), (256, 256));
         assert_eq!(cfg.compute.drain, Duration::from_secs(30));
         assert!(!cfg.compute.build_on_system_node);
         let free = &cfg.compute.free;

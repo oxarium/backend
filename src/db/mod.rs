@@ -95,7 +95,7 @@ pub fn router_spec(state: &AppState, image: &str) -> ContainerSpec {
     env.insert("OXARIUM_ROUTER_PG_ALLOW".to_owned(), fleet_ranges.join(","));
     // The limit it must stay under: its caps follow from it (fleet-protocol.md "The routers
     // bound themselves").
-    let memory_bytes = i64::from(state.config.database.router_memory_mb) << 20;
+    let memory_bytes = i64::from(state.config.databases.router_memory_mb) << 20;
     env.insert("OXARIUM_ROUTER_MEMORY_BYTES".to_owned(), memory_bytes.to_string());
     ContainerSpec {
         image: image.to_owned(),
