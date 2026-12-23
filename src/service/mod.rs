@@ -23,6 +23,7 @@ pub mod databases;
 pub mod deployments;
 pub mod domains;
 pub mod enduser_auth;
+pub mod enduser_providers;
 pub mod environments;
 pub mod github;
 pub mod imports;

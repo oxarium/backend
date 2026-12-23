@@ -380,6 +380,65 @@ async fn workspace_settings_are_validated() {
     assert_eq!(r.status, StatusCode::OK, "the same slug is no change: {}", r.text);
 }
 
+/// auth.md "Sign-in providers", "Settings": `providers` is a list the PUT replaces; Google's entry is the old
+/// fields, secrets are write-only and kept when left out, a list left out keeps the stored one.
+#[tokio::test]
+async fn workspace_providers_are_a_list_with_write_only_secrets() {
+    let app = spawn(true).await;
+    let owner = app.setup_owner().await;
+    let path = auth_path(owner.workspace_id);
+    enable(&app, &owner).await;
+    let secret = "github-secret-value-789";
+    let list = json!([
+        { "key": "google", "enabled": true, "client_id": "123.apps.googleusercontent.com",
+          "client_secret": "google-secret-value-123" },
+        { "key": "github", "enabled": true, "client_id": "Iv1.abc", "client_secret": secret },
+        { "key": "custom-acme", "enabled": false, "name": "Acme", "kind": "oidc", "issuer": "https://id.acme.example",
+          "scopes": ["openid", "email"],
+          "claims": { "sub": "/sub", "email": "/email", "email_verified": "/email_verified" },
+          "email_trust": "verified" },
+    ]);
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi", "providers": list })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(!r.text.contains(secret) && !r.text.contains("google-secret-value-123"), "write-only: {}", r.text);
+    let keys: Vec<&str> = r.body["providers"].as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["google", "custom-acme", "github"]);
+    assert_eq!(r.body["methods"]["google"], true, "the list's google is the old field: {}", r.text);
+    let github = &r.body["providers"][2];
+    assert_eq!((github["has_client_secret"].clone(), github["enabled"].clone()), (json!(true), json!(true)));
+    assert!(github["redirect_uri"].as_str().unwrap().ends_with("/signin/github/callback"), "{github}");
+    assert_eq!(r.body["providers"][1]["issuer"], "https://id.acme.example");
+
+    // Left out: the list stays. A secret left out of an entry that stays is kept; an entry left out goes.
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi" })).await;
+    assert_eq!(r.body["providers"].as_array().map(Vec::len), Some(3), "{}", r.text);
+    let shorter =
+        json!([{ "key": "google", "enabled": false }, { "key": "github", "enabled": true, "client_id": "Iv1.abc" }]);
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi", "providers": shorter })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["providers"].as_array().map(Vec::len), Some(2), "{}", r.text);
+    assert_eq!(r.body["providers"][1]["has_client_secret"], true, "{}", r.text);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_providers").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(rows, 1, "custom-acme went with its row");
+
+    for (list, field) in [
+        (json!([{ "key": "discord", "enabled": true, "client_id": "d" }]), "providers[0].client_secret"),
+        (json!([{ "key": "apple", "enabled": true, "client_id": "com.kopi" }]), "providers[0].apple"),
+        (
+            json!([{ "key": "custom-acme", "enabled": false, "name": "Acme", "kind": "oidc",
+                  "issuer": "https://id.acme.example", "scopes": ["openid"], "claims": { "sub": "/sub" },
+                  "email_trust": "authoritative" }]),
+            "providers[0].email_trust",
+        ),
+        (json!([{ "key": "google", "enabled": false }]), "providers"),
+    ] {
+        let body = json!({ "enabled": true, "slug": "kopi", "methods": { "google": true }, "providers": list });
+        let r = app.put(&path, &owner.auth, body).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert!(r.text.contains(&format!("\"{field}\"")), "{field}: {}", r.text);
+    }
+}
+
 /// A service with a runtime in `environment`; `config` is the runtime's settings (e.g. a mount).
 async fn runtime(
     app: &TestApp,

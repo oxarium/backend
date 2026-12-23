@@ -15,9 +15,10 @@ use crate::enduser::{self, Method};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
-use crate::repo::enduser::{ProjectAuthRow, UserCounts, WorkspaceAuthRow};
+use crate::repo::enduser::{ProjectAuthRow, ProviderRow, UserCounts, WorkspaceAuthRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
+use crate::service::enduser_providers::{self, ProviderUpdate};
 use crate::service::environments::environment_access;
 use crate::service::projects::project_access;
 use crate::state::AppState;
@@ -96,6 +97,8 @@ pub struct WorkspaceAuth {
     pub signup: String,
     pub methods: Methods,
     pub google: GoogleView,
+    /// auth.md "Sign-in providers": Google first, then the others by key.
+    pub providers: Vec<Value>,
     pub sender: SenderView,
     /// Not in `openapi.yaml`'s `WorkspaceAuth` yet (auth.md "Email" names
     /// the setting): mail users who sign in from a new browser.
@@ -140,6 +143,9 @@ pub struct WorkspaceAuthUpdate {
     pub google: Option<GoogleUpdate>,
     pub sender: Option<SenderUpdate>,
     pub notify_new_device: Option<bool>,
+    /// The list replaces the stored one; left out, the stored one stays
+    /// (older clients do not send it).
+    pub providers: Option<Vec<ProviderUpdate>>,
 }
 
 fn ensure_ready(state: &AppState) -> AppResult<()> {
@@ -175,6 +181,7 @@ fn workspace_view(
     state: &AppState,
     slug: &str,
     row: &WorkspaceAuthRow,
+    providers: &[ProviderRow],
     readiness: (Option<&'static str>, Option<&'static str>),
 ) -> WorkspaceAuth {
     let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
@@ -195,6 +202,7 @@ fn workspace_view(
             has_client_secret: row.google_secret_sealed.is_some(),
             redirect_uri: issuer.as_deref().map(enduser::google_redirect_uri),
         },
+        providers: enduser_providers::views(issuer.as_deref(), row, providers),
         issuer,
         custom_domain: None,
         signup: row.signup.clone(),
@@ -231,8 +239,9 @@ pub async fn get_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid
     let row = repo::enduser::settings(&state.db, workspace_id)
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
+    let providers = repo::enduser::providers(&state.db, workspace_id).await?;
     let ready = readiness(state, workspace_id, row.enabled).await?;
-    Ok(workspace_view(state, &workspace.slug, &row, ready))
+    Ok(workspace_view(state, &workspace.slug, &row, &providers, ready))
 }
 
 /// The sender domain's records (auth.md "Sender domain check").
@@ -551,6 +560,28 @@ async fn provision_environment(
 
 /// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
 /// domain changes, or a new secret comes. Not the sign-up mode or the notifications.
+/// Google's entry of `providers` is the old `methods.google` and `google`:
+/// sent both ways with different values is `422 validation_failed`.
+fn take_google_entry(
+    req: &mut WorkspaceAuthUpdate,
+    entry: &enduser_providers::GoogleEntry,
+    errors: &mut Vec<FieldError>,
+) {
+    let methods = req.methods.get_or_insert_with(MethodsUpdate::default);
+    match methods.google {
+        Some(google) if google != entry.enabled => errors.push(FieldError::new("providers", "conflict")),
+        _ => methods.google = Some(entry.enabled),
+    }
+    let google = req.google.get_or_insert_with(GoogleUpdate::default);
+    for (old, new) in [(&mut google.client_id, &entry.client_id), (&mut google.client_secret, &entry.client_secret)] {
+        match (old.as_ref(), new) {
+            (Some(o), Some(n)) if o != n => errors.push(FieldError::new("providers", "conflict")),
+            (None, Some(n)) => *old = Some(n.clone()),
+            _ => {}
+        }
+    }
+}
+
 fn changes_ways_in(current: &WorkspaceAuthRow, next: &WorkspaceAuthRow, new_secret: bool, slug_changes: bool) -> bool {
     new_secret
         || slug_changes
@@ -568,7 +599,7 @@ pub async fn put_workspace(
     state: &AppState,
     caller: &Caller,
     workspace_id: Uuid,
-    req: WorkspaceAuthUpdate,
+    mut req: WorkspaceAuthUpdate,
 ) -> AppResult<WorkspaceAuth> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceAuthWrite)?;
@@ -596,10 +627,28 @@ pub async fn put_workspace(
     let current = repo::enduser::settings(&mut *tx, workspace_id)
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
+    let stored_providers = repo::enduser::providers(&mut *tx, workspace_id).await?;
+    let mut planned = match req.providers.take() {
+        Some(list) => {
+            let mut errors = Vec::new();
+            let planned = enduser_providers::plan(workspace_id, &stored_providers, &list, &mut errors);
+            if let Some(google) = &planned.google {
+                take_google_entry(&mut req, google, &mut errors);
+            }
+            if !errors.is_empty() {
+                return Err(AppError::validation(errors));
+            }
+            Some(planned)
+        }
+        None => None,
+    };
     let (mut row, google_secret, smtp_password) = apply_update(state, &current, &req)?;
+    let providers_change = planned.as_ref().is_some_and(|p| !p.secrets.is_empty() || p.rows != stored_providers);
     // The whole document comes each time: ask for a recent sign-in only when it really changes who
     // can sign in as the users (README "Recent sign-in").
-    if changes_ways_in(&current, &row, google_secret.is_some() || smtp_password.is_some(), slug_changes) {
+    if providers_change
+        || changes_ways_in(&current, &row, google_secret.is_some() || smtp_password.is_some(), slug_changes)
+    {
         caller.recent(state).await?;
     }
     if let Some(secret) = google_secret {
@@ -632,6 +681,14 @@ pub async fn put_workspace(
         return Err(AppError::field("slug", "invalid_format"));
     }
     repo::enduser::put_settings(&mut *tx, &row).await?;
+    let providers = match planned.as_mut() {
+        Some(planned) => {
+            enduser_providers::seal(state, workspace_id, planned)?;
+            repo::enduser::put_providers(&mut tx, workspace_id, &planned.rows).await?;
+            std::mem::take(&mut planned.rows)
+        }
+        None => stored_providers,
+    };
 
     let mut effects = Effects::default();
     if row.enabled {
@@ -656,6 +713,7 @@ pub async fn put_workspace(
                 .await?;
         }
     }
+    let provider_keys: Vec<Value> = providers.iter().map(|p| json!({ "key": p.key, "enabled": p.enabled })).collect();
     repo::audit::insert(
         &mut *tx,
         &audit
@@ -668,6 +726,7 @@ pub async fn put_workspace(
                 "methods": Methods::of(&row),
                 "sender": if row.smtp_host.is_some() { "workspace" } else { "instance" },
                 "google_client": row.google_client_id.is_some(),
+                "providers": provider_keys,
             })),
     )
     .await?;
@@ -681,7 +740,7 @@ pub async fn put_workspace(
     state.enduser.forget_host(&workspace.slug);
     state.enduser.forget_host(&slug);
     let ready = readiness(state, workspace_id, row.enabled).await?;
-    Ok(workspace_view(state, &slug, &row, ready))
+    Ok(workspace_view(state, &slug, &row, &providers, ready))
 }
 
 /// Hook (inside the environment-create transaction, also for a new

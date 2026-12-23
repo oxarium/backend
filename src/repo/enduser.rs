@@ -61,6 +61,78 @@ impl WorkspaceAuthRow {
     }
 }
 
+/// A sign-in provider of a workspace other than Google (`auth_providers`,
+/// auth.md "Sign-in providers"); secrets sealed.
+#[derive(Clone, Debug, Default, FromRow, PartialEq, Eq)]
+pub struct ProviderRow {
+    pub workspace_id: Uuid,
+    pub key: String,
+    pub enabled: bool,
+    pub client_id: Option<String>,
+    pub secret_key_id: Option<String>,
+    pub secret_sealed: Option<Vec<u8>>,
+    pub apple_team_id: Option<String>,
+    pub apple_key_id: Option<String>,
+    pub apple_private_key_key_id: Option<String>,
+    pub apple_private_key_sealed: Option<Vec<u8>>,
+    pub microsoft_tenant: Option<String>,
+    /// A custom record's fields (`providers::Custom` as JSON).
+    pub custom: Option<serde_json::Value>,
+}
+
+const PROVIDER_COLUMNS: &str = "workspace_id, key, enabled, client_id, secret_key_id, secret_sealed, apple_team_id, \
+    apple_key_id, apple_private_key_key_id, apple_private_key_sealed, microsoft_tenant, custom";
+
+/// The workspace's providers besides Google, by key.
+pub async fn providers(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<ProviderRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PROVIDER_COLUMNS} FROM auth_providers WHERE workspace_id = $1 ORDER BY key"
+    )))
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Replaces the workspace's providers besides Google with `rows`: one left
+/// out goes with its sealed secrets.
+pub async fn put_providers(db: &mut PgConnection, workspace_id: Uuid, rows: &[ProviderRow]) -> Result<(), sqlx::Error> {
+    let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+    sqlx::query("DELETE FROM auth_providers WHERE workspace_id = $1 AND NOT (key = ANY($2::text[]))")
+        .bind(workspace_id)
+        .bind(&keys)
+        .execute(&mut *db)
+        .await?;
+    for row in rows {
+        sqlx::query(
+            "INSERT INTO auth_providers (workspace_id, key, enabled, client_id, secret_key_id, secret_sealed, \
+                    apple_team_id, apple_key_id, apple_private_key_key_id, apple_private_key_sealed, \
+                    microsoft_tenant, custom) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             ON CONFLICT (workspace_id, key) DO UPDATE SET \
+               enabled = EXCLUDED.enabled, client_id = EXCLUDED.client_id, secret_key_id = EXCLUDED.secret_key_id, \
+               secret_sealed = EXCLUDED.secret_sealed, apple_team_id = EXCLUDED.apple_team_id, \
+               apple_key_id = EXCLUDED.apple_key_id, apple_private_key_key_id = EXCLUDED.apple_private_key_key_id, \
+               apple_private_key_sealed = EXCLUDED.apple_private_key_sealed, \
+               microsoft_tenant = EXCLUDED.microsoft_tenant, custom = EXCLUDED.custom, updated_at = now()",
+        )
+        .bind(workspace_id)
+        .bind(&row.key)
+        .bind(row.enabled)
+        .bind(&row.client_id)
+        .bind(&row.secret_key_id)
+        .bind(&row.secret_sealed)
+        .bind(&row.apple_team_id)
+        .bind(&row.apple_key_id)
+        .bind(&row.apple_private_key_key_id)
+        .bind(&row.apple_private_key_sealed)
+        .bind(&row.microsoft_tenant)
+        .bind(&row.custom)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
 const WORKSPACE_AUTH_COLUMNS: &str = "workspace_id, enabled, signup, method_google, method_email_code, \
     method_password, google_client_id, google_secret_key_id, google_secret_sealed, sender_from, smtp_host, \
     smtp_port, smtp_username, smtp_password_key_id, smtp_password_sealed, users_total, users_new_7d, \
