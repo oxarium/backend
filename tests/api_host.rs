@@ -556,3 +556,50 @@ async fn a_hosted_sign_in_at_a_preview_is_nothing_at_production() {
     assert_eq!(r.status, StatusCode::OK, "production's own: {}", r.text);
     site.stack.teardown().await;
 }
+
+/// Test 7, second part: `signOut` below a preview's path, with every scope, leaves production's
+/// session alive; at production, `local` leaves the preview's and `others` and `global` end it.
+#[tokio::test]
+async fn a_sign_out_at_a_preview_leaves_production_signed_in() {
+    let site = site().await;
+    let preview = "/preview/pr-7";
+    for (at, scope, other_alive) in [
+        (preview, "local", true),
+        (preview, "others", true),
+        (preview, "global", true),
+        ("", "local", true),
+        ("", "others", false),
+        ("", "global", false),
+    ] {
+        let other = if at.is_empty() { preview } else { "" };
+        let mine = site.sign_in(&site.a, at).await;
+        let theirs = site.sign_in(&site.a, other).await;
+        assert_eq!((mine.status, theirs.status), (StatusCode::OK, StatusCode::OK), "{}", theirs.text);
+        let access = mine.body["access_token"].as_str().unwrap();
+        let bearer = format!("Bearer {access}");
+        let path = format!("{at}/auth/v1/logout?scope={scope}");
+        let r = site
+            .call(
+                &api_host(&site.a),
+                Method::POST,
+                &path,
+                &[("apikey", site.a.as_str()), ("authorization", bearer.as_str())],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{at} {scope}: {}", r.text);
+        // The caller's own session: gone except with `others`.
+        let own = site.get_user(&site.a, at, access).await.status;
+        assert_eq!(own == StatusCode::OK, scope == "others", "{at} {scope}: own session");
+        let their_access = theirs.body["access_token"].as_str().unwrap();
+        let r = site.get_user(&site.a, other, their_access).await;
+        assert_eq!(r.status == StatusCode::OK, other_alive, "{at} {scope}: the other environment's session");
+        let r = site.refresh(&site.a, other, theirs.body["refresh_token"].as_str().unwrap()).await;
+        assert_eq!(r.status == StatusCode::OK, other_alive, "{at} {scope}: its refresh token: {}", r.text);
+        // Start clean.
+        let mut admin = site.stack.admin().await;
+        sqlx::query("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+    }
+    site.stack.teardown().await;
+}

@@ -807,40 +807,44 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
 /// `local` ends the token's session; `global` revokes the user's refresh
 /// tokens of this project and ends the sessions that held them and no other
 /// project's; `others` the same except the token's session.
+/// One statement for the three scopes: the refresh tokens of the account in
+/// this project that go (`local`: the token's session's, `others`: all but
+/// those, `global`: all; `$5` = `preview` keeps it to previews' tokens),
+/// then the sessions that no other token hangs on: the token's own one
+/// (`local`, `global`) and those that lost one. A session that another
+/// project's or production's token hangs on stays.
+/// `$1` is the token's `sub`, the account's id; the rows hold the person's.
+fn sign_out_sql() -> String {
+    format!(
+        "WITH who AS (SELECT {person} AS user_id), \
+              gone AS (DELETE FROM auth_private.refresh_tokens \
+                        WHERE user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
+                          AND ($5::text IS NULL OR env = $5::text) \
+                          AND CASE $4::text WHEN 'local' THEN session_id = $3::uuid \
+                                            WHEN 'others' THEN session_id <> $3::uuid ELSE true END \
+                        RETURNING id, session_id) \
+         DELETE FROM auth_private.sessions s \
+          WHERE s.user_id = (SELECT user_id FROM who) \
+            AND (s.id IN (SELECT session_id FROM gone) OR ($4::text <> 'others' AND s.id = $3::uuid)) \
+            AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                             WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone))",
+        person = crate::enduser::users::person_of("$2::uuid", "$1::uuid")
+    )
+}
+
 async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
     let result = async {
         let (client, token) = bearer(&state, &ctx).await?;
         let scope = query(raw.as_deref()).remove("scope").unwrap_or_else(|| "global".to_owned());
         let (user, project, sid) = (token.user_id, client.row.project_id, token.session_id);
-        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        // `$1` is the token's `sub`, the account's id; the rows hold the person's.
-        let wide = format!(
-            "WITH who AS (SELECT {} AS user_id), \
-                         mine AS (DELETE FROM auth_private.refresh_tokens \
-                                   WHERE user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
-                                     AND ($4::boolean OR session_id <> $3::uuid) \
-                                   RETURNING session_id) \
-                    DELETE FROM auth_private.sessions s \
-                     WHERE s.user_id = (SELECT user_id FROM who) \
-                       AND (s.id IN (SELECT session_id FROM mine) OR ($4::boolean AND s.id = $3::uuid)) \
-                       AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
-                                        WHERE t.session_id = s.id AND t.project_id <> $2)",
-            crate::enduser::users::person_of("$2::uuid", "$1::uuid")
-        );
-        match scope.as_str() {
-            "local" => {
-                let local = format!(
-                    "DELETE FROM auth_private.sessions WHERE id = $1 AND user_id = {}",
-                    crate::enduser::users::person_of("$3::uuid", "$2::uuid")
-                );
-                conn.execute(&local, params![sid, user, project]).await?;
-            }
-            "global" | "others" => {
-                let everywhere = scope == "global";
-                conn.run(&[statement(&wide, params![user, project, sid, everywhere])]).await?;
-            }
-            _ => return Err(Error::validation("scope must be local, global or others")),
+        if !matches!(scope.as_str(), "local" | "global" | "others") {
+            return Err(Error::validation("scope must be local, global or others"));
         }
+        // Below a preview's path only previews' tokens go; production's
+        // scopes reach the previews' too.
+        let env = ctx.preview().map(|_| "preview");
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
         Ok(())
     };
     match result.await {
