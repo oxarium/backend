@@ -3302,7 +3302,8 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::enduser::schema::USERS,
             oxarium_backend::enduser::schema::ACCOUNTS,
             "billing_0001_ledger",
-            oxarium_backend::billing::schema::LATEST
+            oxarium_backend::billing::schema::LATEST,
+            oxarium_backend::db::migrations::VIEWS_BARRIER
         ]
     );
     assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
@@ -3328,6 +3329,24 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     .await
     .unwrap();
     assert!(reserved, "platform may use the reserved connection slots");
+    // Every view a tenant role may be granted is a security barrier.
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE c.relkind = 'v' AND n.nspname IN ('auth', 'billing', 'ledger') \
+            AND NOT coalesce(c.reloptions @> ARRAY['security_barrier=true'], false) ORDER BY 1",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(open, Vec::<String>::new(), "views without security_barrier");
+    let barriers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE c.relkind = 'v' AND n.nspname IN ('auth', 'billing', 'ledger')",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(barriers >= 8, "the views of auth, billing and ledger: {barriers}");
     let user_id = Uuid::now_v7();
     let as_role = |role: &str, sql: &str| format!("BEGIN; SET LOCAL ROLE {role}; {sql}; COMMIT;");
     // `platform` writes users and their secrets (row security lets it through).

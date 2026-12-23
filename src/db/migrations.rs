@@ -136,7 +136,31 @@ $$;
         auth_only: true,
         sql: crate::billing::schema::BILLING_SQL,
     },
+    // Every view of `auth`, `billing` and `ledger` is a security barrier:
+    // its own conditions run before anything the reader adds to the query.
+    // After the migrations that create them; a later `CREATE OR REPLACE
+    // VIEW` of these must say `WITH (security_barrier = true)` again.
+    SystemMigration {
+        name: VIEWS_BARRIER,
+        workspace_only: true,
+        auth_only: true,
+        sql: r#"
+DO $$
+DECLARE
+    v record;
+BEGIN
+    FOR v IN SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relkind = 'v' AND n.nspname IN ('auth', 'billing', 'ledger') LOOP
+        EXECUTE format('ALTER VIEW %I.%I SET (security_barrier = true)', v.nspname, v.relname);
+    END LOOP;
+END
+$$;
+"#,
+    },
 ];
+
+/// Name of the migration that makes every platform view a security barrier.
+pub const VIEWS_BARRIER: &str = "views_0001_barrier";
 
 /// The migrations a database of `kind` needs, in order (`auth`: the
 /// workspace has end-user sign-in enabled).
@@ -180,8 +204,9 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 10);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::billing::schema::LATEST));
+        assert_eq!(count(DatabaseKind::Workspace, true), 11);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_BARRIER));
+        assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::LATEST < crate::billing::schema::LEDGER);
         assert!(crate::enduser::schema::USERS < crate::billing::schema::LEDGER);
