@@ -2955,7 +2955,7 @@ async fn a_live_payment_confirmed_after_its_project_went_is_real_money() {
         .await;
     let r = app
         .put(
-            &format!("/v1/workspaces/{ws}/billing/connections/xendit/live"),
+            &format!("/v1/workspaces/{ws}/billing/connections/xendit/test"),
             &owner.auth,
             json!({ "methods": ["virtual_account", "qris"],
                     "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
@@ -2963,6 +2963,12 @@ async fn a_live_payment_confirmed_after_its_project_went_is_real_money() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let connection = r.body["id"].as_str().unwrap().to_owned();
+    // The simulated provider knows only a development key: the connection is made live by hand.
+    sqlx::query("UPDATE billing_connections SET mode = 'live' WHERE id = $1")
+        .bind(Uuid::parse_str(&connection).unwrap())
+        .execute(&app.db)
+        .await
+        .unwrap();
     let person = shop.account("vera@example.com").await;
     let (created, path) =
         shop.checkout(json!({ "product": "credits", "user_id": person, "amount": 50_000 }), "live-0001").await;
