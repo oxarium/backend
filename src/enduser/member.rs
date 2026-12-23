@@ -34,9 +34,18 @@ pub const PROJECT_TABLES: &[&str] = &[
 pub const PERSON_TABLES: &[&str] = &["auth_private.passwords", "auth_private.devices"];
 
 /// Handled by name below: the account itself, its attribute values, and its
-/// sessions (those opened at a project's API have no `project_id`; they move
-/// by the tokens that hang on them).
+/// sessions (`project_id`, or for rows from before it was written, by the
+/// tokens that hang on them).
 pub const OTHER_TABLES: &[&str] = &["auth.consents", "auth.user_attributes", "auth_private.sessions"];
+
+/// Balances and their entries: they move as entries, never rewritten, by
+/// `billing::ledger::move_balances` (until it is there, a move with a
+/// balance is refused).
+pub const LEDGER_TABLES: &[&str] =
+    &["ledger.accounts", "ledger.entries", "ledger.preview_accounts", "ledger.preview_entries"];
+
+/// Events already written for delivery: they stay as they were told.
+pub const SENT_TABLES: &[&str] = &["auth_private.outbox", "billing.outbox"];
 
 /// Which way an account moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,15 +161,40 @@ async fn run(conn: &mut Conn, statements: &[(String, Vec<Option<String>>)]) -> D
 }
 
 /// Joins the account of `project` held by `holder` to `person`, and deletes
-/// the holder once it holds no account. One transaction.
-pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vouched: bool) -> DbResult<()> {
+/// the holder once it holds no account. One transaction. `false`: refused,
+/// the holder has a balance, which nothing moves yet (`move_balances` of the
+/// ledger comes in the same transaction once it is there); logged.
+pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vouched: bool) -> DbResult<bool> {
+    #[derive(serde::Deserialize)]
+    struct Held {
+        held: bool,
+    }
+    let results = conn
+        .run(&[
+            statement("BEGIN", Vec::new()),
+            statement("SELECT 1 FROM auth.users WHERE id IN ($1, $2) ORDER BY id FOR UPDATE", params![holder, person]),
+            statement(
+                "SELECT jsonb_build_object('held', EXISTS (SELECT 1 FROM ledger.accounts \
+                                                           WHERE user_id = $1 AND balance <> 0))",
+                params![holder],
+            ),
+        ])
+        .await?;
+    let held = results.last().map(crate::wsdb::rows::<Held>).transpose()?.and_then(|r| r.into_iter().next());
+    if held.is_none_or(|h| h.held) {
+        conn.rollback().await?;
+        tracing::warn!(%project, %holder, "join refused: the holder has a balance, which cannot move yet");
+        return Ok(false);
+    }
     let mut statements = move_statements(project, holder, person, Direction::Join { vouched });
     statements.push((
         "DELETE FROM auth.users u WHERE u.id = $1 AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1)"
             .to_owned(),
         params![holder],
     ));
-    run(conn, &statements).await
+    run(conn, &statements).await?;
+    conn.commit().await?;
+    Ok(true)
 }
 
 /// "Nothing but this account" (docs/auth-parity.md "How leaving is stored"):
@@ -194,6 +228,9 @@ pub enum Left {
     Kept,
     /// No account of `person` in `project`.
     NoAccount,
+    /// Refused: the person has a balance in a ledger of the project, which
+    /// nothing moves yet; logged.
+    HeldBalance,
 }
 
 /// Makes the account of `project` leave `person`. A ban of the person that
@@ -206,10 +243,13 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
     struct Found {
         account: bool,
         alone: bool,
+        held: bool,
     }
     let ask = format!(
         "SELECT jsonb_build_object( \
            'account', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2), \
+           'held', EXISTS (SELECT 1 FROM ledger.accounts la JOIN ledger.definitions d ON d.name = la.ledger \
+                            WHERE la.user_id = $1 AND d.project_id = $2 AND la.balance <> 0), \
            'alone', {})",
         nothing_but_this_account()
     );
@@ -237,6 +277,11 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
         .await?;
         conn.commit().await?;
         return Ok(Left::Kept);
+    }
+    if found.held {
+        conn.rollback().await?;
+        tracing::warn!(%project, %person, "leave refused: a balance of the project's ledger cannot move yet");
+        return Ok(Left::HeldBalance);
     }
     let holder = Uuid::now_v7();
     // Only a ban that still lasts goes along, with all three columns.

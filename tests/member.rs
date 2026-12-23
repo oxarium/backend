@@ -6,30 +6,39 @@
 mod common;
 
 use common::stack::Stack;
-use oxarium_backend::enduser::member::{self, Left, OTHER_TABLES, PERSON_TABLES, PROJECT_TABLES};
+use oxarium_backend::enduser::member::{
+    self, LEDGER_TABLES, Left, OTHER_TABLES, PERSON_TABLES, PROJECT_TABLES, SENT_TABLES,
+};
 use sqlx::Connection;
 use uuid::Uuid;
 
-/// Every table with a foreign key to `auth.users` is handled by the move.
+/// Every table with a `user_id` column, or a foreign key to `auth.users`, is handled by the move: `billing.*`,
+/// `ledger.*` and the outboxes have no foreign key.
 #[tokio::test]
 async fn every_table_of_a_user_is_moved_or_stays_with_the_person() {
     let stack = Stack::start().await;
     let mut admin = stack.admin().await;
     let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT format('%s.%s', n.nspname, c.relname) FROM pg_constraint k \
+        "SELECT format('%s.%s', t.table_schema, t.table_name) FROM information_schema.tables t \
+          WHERE t.table_type = 'BASE TABLE' AND t.table_schema IN ('auth', 'auth_private', 'billing', 'ledger') \
+            AND EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema = t.table_schema \
+                          AND c.table_name = t.table_name AND c.column_name = 'user_id') \
+         UNION \
+         SELECT format('%s.%s', n.nspname, c.relname) FROM pg_constraint k \
            JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
           WHERE k.contype = 'f' AND k.confrelid = 'auth.users'::regclass ORDER BY 1",
     )
     .fetch_all(&mut admin)
     .await
     .unwrap();
-    assert!(tables.len() >= 10, "{tables:?}");
+    assert!(tables.len() >= 18, "{tables:?}");
+    for t in ["billing.payments", "ledger.accounts", "auth_private.outbox", "billing.outbox"] {
+        assert!(tables.iter().any(|x| x == t), "{t} is read: {tables:?}");
+    }
+    let lists = [PROJECT_TABLES, PERSON_TABLES, OTHER_TABLES, LEDGER_TABLES, SENT_TABLES];
     for table in &tables {
         let t = table.as_str();
-        assert!(
-            PROJECT_TABLES.contains(&t) || PERSON_TABLES.contains(&t) || OTHER_TABLES.contains(&t),
-            "{t} refers to auth.users: handle it in enduser/member.rs"
-        );
+        assert!(lists.iter().any(|l| l.contains(&t)), "{t} names a user: handle it in enduser/member.rs");
     }
     // The project's tables have both columns the move uses.
     for table in PROJECT_TABLES {
@@ -73,7 +82,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     let mut conn = oxarium_backend::enduser::connect(state, owner.workspace_id).await.unwrap();
 
     // Joining: the account is the person's now, under the same id; the holder is gone.
-    member::join(&mut conn, p, holder, person, true).await.unwrap();
+    assert!(member::join(&mut conn, p, holder, person, true).await.unwrap());
     let row: (Uuid, Option<Uuid>) = sqlx::query_as(
         "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'vera@example.test'",
     )
@@ -196,7 +205,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql)).bind(stranger).bind(q).execute(&mut admin).await.unwrap();
     }
-    member::join(&mut conn, q, stranger, target, false).await.unwrap();
+    assert!(member::join(&mut conn, q, stranger, target, false).await.unwrap());
     for table in ["auth_private.challenges", "auth_private.project_passwords"] {
         let n: i64 =
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE user_id IN ($1, $2)")))
@@ -208,6 +217,49 @@ async fn an_account_joins_and_leaves_with_its_rows() {
         assert_eq!(n, 0, "{table}: nothing of the stranger's goes along");
     }
     drop(conn);
+    admin.close().await.ok();
+    stack.teardown().await;
+}
+
+/// Until the ledger moves balances in the same transaction, a move that would leave a balance behind is refused.
+#[tokio::test]
+async fn a_balance_holds_a_move_back() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let (p, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let person = stack.user("tia@example.test").await;
+    let holder = Uuid::now_v7();
+    let mut admin = stack.admin().await;
+    sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)").bind(holder).execute(&mut admin).await.unwrap();
+    for sql in [
+        "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by) \
+         VALUES ($1, $2, 'tia@example.test', 'source')",
+        "INSERT INTO ledger.definitions (name, scope, project_id) VALUES ('coins', 'project', $2)",
+        "INSERT INTO ledger.accounts (ledger, user_id, balance) VALUES ('coins', $1, 5)",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(holder).bind(p).execute(&mut admin).await.unwrap();
+    }
+    let mut conn = oxarium_backend::enduser::connect(&stack.app.state, owner.workspace_id).await.unwrap();
+    assert!(!member::join(&mut conn, p, holder, person, true).await.unwrap(), "refused");
+    let still: Uuid = sqlx::query_scalar("SELECT user_id FROM auth.consents WHERE project_id = $1")
+        .bind(p)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(still, holder, "nothing moved");
+
+    // Leaving the same way: the person's balance in the project's ledger holds it back.
+    sqlx::query("DELETE FROM auth.users WHERE id = $1").bind(holder).execute(&mut admin).await.unwrap();
+    stack.join(p, &[person]).await;
+    let other = stack.user("tia.other@example.test").await;
+    let (q, _) = app.create_project(&owner.auth, owner.workspace_id, "Blog").await;
+    stack.join(q, &[person, other]).await;
+    sqlx::query("INSERT INTO ledger.accounts (ledger, user_id, balance) VALUES ('coins', $1, 3)")
+        .bind(person)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(member::leave(&mut conn, p, person).await.unwrap(), Left::HeldBalance);
     admin.close().await.ok();
     stack.teardown().await;
 }
