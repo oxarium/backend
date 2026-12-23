@@ -173,7 +173,8 @@ impl Stack {
             .assert(200, "");
         self.pass().await;
         let names = self.run_system_migrations().await;
-        assert_eq!(names.last().map(String::as_str), Some(oxarium_backend::db::migrations::VIEWS_PROJECTS), "{names:?}");
+        let last = oxarium_backend::db::migrations::MIGRATIONS.last().map(|m| m.name);
+        assert_eq!(names.last().map(String::as_str), last, "{names:?}");
         self.sync_routes().await;
     }
 

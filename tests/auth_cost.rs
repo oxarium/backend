@@ -188,7 +188,14 @@ async fn refresh_and_get_user_answer_while_the_hash_queue_is_full() {
             })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait until the slot and its queue are taken (1 + 16 checks in flight).
+    for _ in 0..400 {
+        if state.enduser.limits.guesses_in_flight() >= 17 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(state.enduser.limits.guesses_in_flight() >= 17, "the hash queue is full");
 
     // The hashes hold no connection: refresh and getUser answer at once.
     let asked = Instant::now();
