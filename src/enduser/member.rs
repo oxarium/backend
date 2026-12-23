@@ -302,3 +302,88 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
     conn.commit().await?;
     Ok(Left::Holder(holder))
 }
+
+/// What [`end_account`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The account and every row of it in the project are gone.
+    Ended,
+    /// No row of `user` in the project.
+    NoAccount,
+    /// Refused: payments, subscriptions, entitlements or ledger rows of the
+    /// project, which the billing side does not end yet; logged.
+    HeldBilling,
+}
+
+/// The statements that end what `user` (a person or a holder) has in
+/// `project` (`$1` project, `$2` user), for one pipeline: the account and
+/// every row of the project's tables under the user, also old rows of an
+/// earlier account, so that a next account finds none of them; the user's
+/// sessions of the project's API; and a holder with nothing left. Billing
+/// and ledger rows are not among them (see [`end_account`]).
+pub fn end_statements(project: Uuid, user: Uuid) -> Vec<(String, Vec<Option<String>>)> {
+    let mut statements = vec![("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE".to_owned(), params![user])];
+    for table in PROJECT_TABLES.iter().filter(|t| !t.starts_with("billing.")) {
+        statements
+            .push((format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"), params![project, user]));
+    }
+    for sql in [
+        "DELETE FROM auth_private.sessions WHERE project_id = $1 AND user_id = $2",
+        "DELETE FROM auth.user_attributes WHERE project_id = $1 AND user_id = $2",
+        "DELETE FROM auth.consents WHERE project_id = $1 AND user_id = $2",
+    ] {
+        statements.push((sql.to_owned(), params![project, user]));
+    }
+    statements.push((
+        "DELETE FROM auth.users u WHERE u.id = $1 AND u.email IS NULL \
+            AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1)"
+            .to_owned(),
+        params![user],
+    ));
+    statements
+}
+
+/// Ends the account of `project` of `user` (docs/auth-parity.md "An account
+/// ends in one place"): `deleteUser`, the console's deletion and a deleted
+/// project's accounts call it. Two round trips, one transaction. Until
+/// billing ends its rows in the same transaction, an account with any is
+/// refused.
+pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult<Ended> {
+    #[derive(serde::Deserialize)]
+    struct Found {
+        rows: bool,
+        billing: bool,
+    }
+    let results = conn
+        .run(&[
+            statement("BEGIN", Vec::new()),
+            statement("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE", params![user]),
+            statement(
+                "SELECT jsonb_build_object( \
+                   'rows', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2) \
+                        OR EXISTS (SELECT 1 FROM auth.identities WHERE user_id = $1 AND project_id = $2) \
+                        OR EXISTS (SELECT 1 FROM auth_private.project_passwords \
+                                    WHERE user_id = $1 AND project_id = $2), \
+                   'billing', EXISTS (SELECT 1 FROM billing.payments WHERE user_id = $1 AND project_id = $2) \
+                           OR EXISTS (SELECT 1 FROM billing.subscriptions WHERE user_id = $1 AND project_id = $2) \
+                           OR EXISTS (SELECT 1 FROM billing.entitlements WHERE user_id = $1 AND project_id = $2) \
+                           OR EXISTS (SELECT 1 FROM ledger.accounts la JOIN ledger.definitions d ON d.name = la.ledger \
+                                       WHERE la.user_id = $1 AND d.project_id = $2))",
+                params![user, project],
+            ),
+        ])
+        .await?;
+    let found = results.last().map(crate::wsdb::rows::<Found>).transpose()?.and_then(|r| r.into_iter().next());
+    let Some(found) = found.filter(|f| f.rows) else {
+        conn.rollback().await?;
+        return Ok(Ended::NoAccount);
+    };
+    if found.billing {
+        conn.rollback().await?;
+        tracing::warn!(%project, %user, "account not ended: billing rows of the project cannot end with it yet");
+        return Ok(Ended::HeldBilling);
+    }
+    run(conn, &end_statements(project, user)).await?;
+    conn.commit().await?;
+    Ok(Ended::Ended)
+}
