@@ -26,8 +26,8 @@ use uuid::Uuid;
 use crate::crypto::random_array;
 use crate::enduser::authorize::csrf_ok;
 use crate::enduser::flow::{self, token_hash};
-use crate::enduser::limits::{ADDRESS_FAILURES, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::pages::{Lang, Page, T, esc, html};
+use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
 use crate::enduser::store::{self, Session};
 use crate::enduser::users;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
@@ -601,42 +601,24 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
     }
     let email = me.session.user.email.clone();
-    let user_key = failure_key("password_user", email.as_bytes());
-    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
-    let check = match store::password_check(&mut me.conn, &email, &user_key, &address_key).await {
-        Ok(check) => check,
-        Err(err) => return failure_page(&ctx, lang, err.into()),
-    };
-    if check.address_failures >= ADDRESS_FAILURES {
-        let text = crate::enduser::pages::t(lang, T::TooMany);
-        return again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await;
-    }
-    if check.user_failures >= USER_FAILURES {
-        return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
-    }
     // No connection is held while hashing (auth.md "Cost per operation").
     let Me { conn, session, lang } = me;
     drop(conn);
-    let verified = match state.passwords.verify(password, check.hash).await {
-        Ok(v) => v,
-        Err(err) => return failure_page(&ctx, lang, err),
-    };
+    let outcome = check_password(&state, &ctx, &email, password, Recheck::Here).await;
     let mut me = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => Me { conn, session, lang },
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    // Parallel failures may have been written while it hashed: a right
-    // password over the limits counts like a wrong one.
-    let still_under = !verified.valid
-        || match store::password_check(&mut me.conn, &email, &user_key, &address_key).await {
-            Ok(now) => now.user_failures < USER_FAILURES && now.address_failures < ADDRESS_FAILURES,
-            Err(err) => return failure_page(&ctx, lang, err.into()),
-        };
-    if !verified.valid || !still_under {
-        if let Err(err) = store::password_failed(&mut me.conn, &user_key, &address_key).await {
-            return failure_page(&ctx, lang, err.into());
+    match outcome {
+        Ok(PasswordOutcome::Valid { .. }) => {}
+        Ok(PasswordOutcome::TooMany) => {
+            let text = crate::enduser::pages::t(lang, T::TooMany);
+            return again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await;
         }
-        return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive) => {
+            return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
+        }
+        Err(err) => return failure_page(&ctx, lang, err),
     }
     match reauthenticated(&mut me.conn, me.session.id, "pwd").await {
         Ok(()) => see_other("/account", &[]),

@@ -1877,3 +1877,77 @@ async fn forms_that_end_at_the_app_allow_its_origin_in_form_action() {
     assert!(!csp(&r).contains("evil.example.test"), "{}", csp(&r));
     site.stack.teardown().await;
 }
+
+/// Five wrong guesses wait in a one-slot hash queue, then the right password
+/// comes: it is refused at once, and only the five were hashed.
+async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(String, String)]) {
+    let mut admin = site.stack.admin().await;
+    sqlx::query("DELETE FROM auth_private.attempts").execute(&mut admin).await.unwrap();
+    let hashed = site.stack.app.state.passwords.hashes();
+    let post = |password: String| {
+        let mut browser = b.clone();
+        let mut pairs = base.to_vec();
+        pairs.push(("password".to_owned(), password));
+        async move {
+            let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            site.post_form(Some(&mut browser), path, &pairs, None).await.status
+        }
+    };
+    let wrong = futures_util::future::join_all((0..5).map(|i| post(format!("wrong guess number {i}"))));
+    let right = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        post(PASSWORD.to_owned()).await
+    };
+    let (wrong, right) = tokio::join!(wrong, right);
+    assert_eq!(right, StatusCode::UNAUTHORIZED, "{path}: the right password beyond the limit");
+    assert!(wrong.iter().all(|s| *s == StatusCode::UNAUTHORIZED), "{path}: {wrong:?}");
+    assert_eq!(site.stack.app.state.passwords.hashes() - hashed, 5, "{path}: only the five wrong guesses were hashed");
+}
+
+#[tokio::test]
+async fn every_password_check_counts_the_guesses_in_flight() {
+    let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
+    let site = Site::open_with(&[
+        ("AUTH_GOOGLE_ISSUER", google.issuer()),
+        ("OUTBOUND_ALLOW_HOSTS", google.host()),
+        ("TEST_ARGON2", "8192,10,1"),
+    ])
+    .await;
+    let ws = site.stack.owner.workspace_id;
+    let settings = json!({
+        "enabled": true, "slug": "kopi", "signup": "open",
+        "methods": { "google": true, "email_code": true, "password": true },
+        "google": { "client_id": "cid.apps.googleusercontent.com", "client_secret": "google-secret-value" },
+    });
+    let r = site.stack.app.put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings).await;
+    r.assert(StatusCode::OK, "");
+    let field = |page: &Page, name: &str| (name.to_owned(), page.field(name));
+
+    // The sign-in page.
+    let (_, _) = site.signed_up("198.51.100.90:5000", "rani@example.test").await;
+    let mut b = Browser::new("198.51.100.91:5000");
+    let page = site.start(&mut b).await;
+    let base = [field(&page, "csrf"), field(&page, "flow"), ("email".to_owned(), "rani@example.test".to_owned())];
+    guess_beyond_the_limit(&site, &b, "/signin/password", &base).await;
+
+    // Re-authentication on the account page (a stolen SSO cookie).
+    let (mut b, _) = site.signed_up("198.51.100.92:5000", "sari@example.test").await;
+    let page = site.get(&mut b, "/account").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    guess_beyond_the_limit(&site, &b, "/account/reauth", &[field(&page, "csrf")]).await;
+
+    // Linking Google to an account with its password.
+    let (_, _) = site.signed_up("198.51.100.93:5000", "tari@example.test").await;
+    let mut l = Browser::new("198.51.100.94:5000");
+    let page = site.start(&mut l).await;
+    let start = [("csrf", page.field("csrf")), ("flow", page.field("flow"))];
+    let start: Vec<(&str, &str)> = start.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = site.post_form(Some(&mut l), "/signin/google", &start, None).await;
+    let back = google.approve(&r.location(), "g-300", "tari@example.test", true);
+    let page = site.get(&mut l, &format!("/signin/google/callback?{back}")).await;
+    assert!(page.text.contains("Connect your Google account"), "{}", page.text);
+    let base = [field(&page, "csrf"), field(&page, "flow"), field(&page, "link")];
+    guess_beyond_the_limit(&site, &l, "/signin/google/link", &base).await;
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE subject = 'g-300'").await, 0);
+    site.stack.teardown().await;
+}

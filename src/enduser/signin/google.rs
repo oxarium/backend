@@ -11,11 +11,10 @@ use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Context, Post, context, post, signed_in, six_digits};
+use super::{Context, PasswordOutcome, Post, Recheck, check_password, context, post, signed_in, six_digits};
 use crate::crypto::random_array;
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::google::{self, GoogleError, Pending, Person, STATE_TTL_S};
-use crate::enduser::limits::{ADDRESS_FAILURES, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::store::{self, User};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
@@ -315,46 +314,24 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::Expired);
     };
     let password = form.get("password").cloned().unwrap_or_default();
+    let outcome = if password.is_empty() || password.len() > super::PASSWORD_MAX * 4 {
+        Ok(PasswordOutcome::Wrong)
+    } else {
+        check_password(&state, &ctx, &p.email, password, Recheck::Here).await
+    };
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let user_key = failure_key("password_user", p.email.as_bytes());
-    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
-    let check = match store::password_check(&mut conn, &p.email, &user_key, &address_key).await {
-        Ok(check) => check,
-        Err(err) => return failure_page(&ctx, c.lang, err.into()),
-    };
-    if check.address_failures >= ADDRESS_FAILURES {
-        return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS).await;
-    }
-    let too_long = password.is_empty() || password.len() > super::PASSWORD_MAX * 4;
-    let valid = if check.user_failures >= USER_FAILURES || too_long {
-        false
-    } else {
-        // No connection is held while hashing (auth.md "Cost per operation").
-        drop(conn);
-        let verified = match state.passwords.verify(password, check.hash).await {
-            Ok(v) => v.valid,
-            Err(err) => return failure_page(&ctx, c.lang, err),
-        };
-        conn = match connect(&state, ctx.tenant.workspace_id).await {
-            Ok(conn) => conn,
-            Err(err) => return failure_page(&ctx, c.lang, err),
-        };
-        // Parallel failures may have been written while it hashed: a right
-        // password over the limits links nothing (counted like a wrong one).
-        verified
-            && match store::password_check(&mut conn, &p.email, &user_key, &address_key).await {
-                Ok(now) => now.user_failures < USER_FAILURES && now.address_failures < ADDRESS_FAILURES,
-                Err(err) => return failure_page(&ctx, c.lang, err.into()),
-            }
-    };
-    if !valid {
-        if let Err(err) = store::password_failed(&mut conn, &user_key, &address_key).await {
-            return failure_page(&ctx, c.lang, err.into());
+    match outcome {
+        Ok(PasswordOutcome::Valid { .. }) => {}
+        Ok(PasswordOutcome::TooMany) => {
+            return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS).await;
         }
-        return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::BadCredentials), StatusCode::UNAUTHORIZED).await;
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive) => {
+            return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::BadCredentials), StatusCode::UNAUTHORIZED).await;
+        }
+        Err(err) => return failure_page(&ctx, c.lang, err),
     }
     linked(&state, &ctx, &c, &mut conn, &p, "pwd").await
 }

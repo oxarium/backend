@@ -425,7 +425,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     if password.is_empty() || password.len() > signin::PASSWORD_MAX * 4 {
         return Err(Error::invalid_credentials());
     }
-    match signin::check_password(state, ctx, &email, password).await? {
+    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite).await? {
         PasswordOutcome::Valid { user, rehash, guess } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             let proof = Proof { user: &user, amr: "pwd", password: true, rehash };

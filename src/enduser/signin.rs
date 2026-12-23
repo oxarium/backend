@@ -400,6 +400,16 @@ async fn open_session(
     }
 }
 
+/// Where the limits are checked again after the hash, for failures written
+/// meanwhile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recheck {
+    /// In the caller's own write that opens the session (no round trip more).
+    InTheWrite,
+    /// Here, with one more read (re-authentication, linking).
+    Here,
+}
+
 /// What a password check found.
 pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
@@ -419,14 +429,22 @@ pub(crate) enum PasswordOutcome {
 /// and an older hash is made again (returned, not stored).
 ///
 /// No connection is held while hashing (auth.md "Cost per operation"): the
-/// check reads with one, gives it back, hashes, and only a failure takes one
-/// again to count itself. A burst of sign-ins waits in the hashing queue,
-/// not in the workspace's few connections.
+/// check reads with one, gives it back, hashes, and only a failure (or
+/// [`Recheck::Here`]) takes one again. A burst of sign-ins waits in the
+/// hashing queue, not in the workspace's few connections.
+///
+/// The one place for "read the counts, hash, check again": the hosted and
+/// API sign-in, re-authentication on the account page and linking Google
+/// with a password all come here. Checks of the same user in flight on this
+/// replica count against the limit before the hash ([`Limits::guess`]).
+///
+/// [`Limits::guess`]: crate::enduser::limits::Limits::guess
 pub(crate) async fn check_password(
     state: &AppState,
     ctx: &Ctx,
     email: &str,
     password: String,
+    limits: Recheck,
 ) -> AppResult<PasswordOutcome> {
     let user_key = failure_key("password_user", email.as_bytes());
     let address_key = failure_key("password_address", &address_bytes(ctx.ip));
@@ -451,7 +469,15 @@ pub(crate) async fn check_password(
     let stored = check.user.as_ref().and(check.hash.clone());
     let verified = state.passwords.verify(password.clone(), stored).await?;
     let known = check.user.is_some();
-    let Some(user) = check.user.filter(|_| verified.valid) else {
+    let mut over = false;
+    if verified.valid && limits == Recheck::Here {
+        // Failures may have been written while it hashed (another replica):
+        // a right password over the limits counts like a wrong one.
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        let now = store::password_check(&mut conn, email, &user_key, &address_key).await?;
+        over = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES;
+    }
+    let Some(user) = check.user.filter(|_| verified.valid && !over) else {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         store::password_failed(&mut conn, &user_key, &address_key).await?;
         // The failure that locks the user out: one "was this you?" a day.
@@ -467,7 +493,8 @@ pub(crate) async fn check_password(
         return Ok(PasswordOutcome::Inactive);
     }
     let mut rehash = None;
-    if verified.needs_rehash {
+    // Only a sign-in stores it (with its write).
+    if verified.needs_rehash && limits == Recheck::InTheWrite {
         match state.passwords.hash(password).await {
             Ok(hash) => rehash = Some(hash),
             // The old hash stays; it still verifies.
@@ -495,7 +522,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     if password.is_empty() || password.len() > PASSWORD_MAX * 4 {
         return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
     }
-    let (user, rehash, _guess) = match check_password(&state, &ctx, &email, password).await {
+    let (user, rehash, _guess) = match check_password(&state, &ctx, &email, password, Recheck::InTheWrite).await {
         Ok(PasswordOutcome::Valid { user, rehash, guess }) => (user, rehash, guess),
         Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
