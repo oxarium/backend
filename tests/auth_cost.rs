@@ -227,9 +227,7 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     for i in 0..30 {
         let (state, key, email) = (state.clone(), key.clone(), email.clone());
         let password = if i == 12 { PASSWORD.to_owned() } else { format!("wrong guess {i}") };
-        tasks.push(tokio::spawn(async move {
-            sign_in(&state, "203.0.113.9:40000", &key, &email, &password).await
-        }));
+        tasks.push(tokio::spawn(async move { sign_in(&state, "203.0.113.9:40000", &key, &email, &password).await }));
         tokio::task::yield_now().await;
     }
     let mut answers = Vec::new();
