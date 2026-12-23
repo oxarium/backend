@@ -83,13 +83,23 @@ async fn the_pool_keeps_its_demand_and_gives_the_rest_back() {
     assert!(after_light <= 2, "{after_light} server connections after light work");
     assert!(pool.size() >= 1);
 
-    // A steady load of three at a time keeps its connections: the demand
-    // rises, so they are neither closed nor opened again and again.
-    let opened_before = demand.opened();
+    // A steady load of three at a time. With no spare a fourth connection that sqlx opens while
+    // a returned one is on its way back is closed again once it is older than `min_age`: churn
+    // is bounded by `min_age` (10 s in production). A pool whose `min_age` outlasts the load
+    // opens each connection once and keeps it.
+    let steady_name = format!("{name}-steady");
+    let steady_demand: Arc<Demand> = Demand::new(Duration::from_millis(300), Duration::from_secs(3));
+    let steady = spare::options(&steady_demand, 5)
+        .acquire_timeout(Duration::from_secs(5))
+        .idle_timeout(Duration::from_secs(60))
+        .connect_with(url.parse::<PgConnectOptions>().unwrap().application_name(&steady_name))
+        .await
+        .unwrap();
+    steady_demand.attach(&steady);
     let queries = Arc::new(AtomicU64::new(0));
     let workers: Vec<_> = (0..3)
         .map(|_| {
-            let (pool, queries) = (pool.clone(), queries.clone());
+            let (pool, queries) = (steady.clone(), queries.clone());
             tokio::spawn(async move {
                 let until = tokio::time::Instant::now() + Duration::from_millis(1500);
                 while tokio::time::Instant::now() < until {
@@ -100,22 +110,23 @@ async fn the_pool_keeps_its_demand_and_gives_the_rest_back() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let under_load = server_connections(&mut probe, &name).await;
+    let under_load = server_connections(&mut probe, &steady_name).await;
     assert!(under_load >= 3, "{under_load} server connections under a load of three");
-    assert!(demand.demand() > 1.5, "demand {}", demand.demand());
+    assert!(steady_demand.demand() > 1.5, "demand {}", steady_demand.demand());
     for worker in workers {
         worker.await.unwrap();
     }
-    // sqlx may open one while a returned connection is still on its way
-    // back; churn would open one for a large share of the queries.
-    let (opened, queries) = (demand.opened() - opened_before, queries.load(Ordering::Relaxed));
+    let (opened, queries) = (steady_demand.opened(), queries.load(Ordering::Relaxed));
     assert!(queries > 100, "{queries} queries");
-    assert!(opened * 50 < queries, "{opened} connections opened for {queries} queries (churn)");
+    assert!(opened <= 5, "{opened} connections opened for {queries} queries (churn)");
+    assert_eq!(steady_demand.closed(), 0, "none closed younger than min_age");
 
-    // The load stops: back to the demand.
-    light_work(&pool, 20).await;
-    let after_load = settles_at_most(&mut probe, &name, 2).await;
+    // The load stops: once they are older than `min_age`, back to the demand.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    light_work(&steady, 20).await;
+    let after_load = settles_at_most(&mut probe, &steady_name, 2).await;
     assert!(after_load <= 2, "{after_load} server connections after the load stopped");
+    steady.close().await;
 
     // A connection in use is never closed as surplus.
     let mut busy = pool.acquire().await.unwrap();
@@ -138,6 +149,22 @@ async fn app_connections(app: &TestApp) -> i64 {
         .unwrap()
 }
 
+/// What each of the app's server connections does, for a failure message.
+async fn activity(app: &TestApp) -> String {
+    let rows: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state, to_char(backend_start, 'HH24:MI:SS.MS'), left(query, 120) FROM pg_stat_activity \
+         WHERE datname = current_database() AND usename = $1 ORDER BY backend_start",
+    )
+    .bind(RUNTIME_ROLE)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(state, start, query)| format!("  {start:?} {state:?} {query:?}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
 async fn an_idle_app_rests_on_one_connection_and_the_listen_one() {
     let app = TestApp::spawn().await;
@@ -156,7 +183,16 @@ async fn an_idle_app_rests_on_one_connection_and_the_listen_one() {
         let count = app_connections(&app).await;
         most = most.max(count);
         samples += 1;
-        assert!(count <= 2, "{count} server connections at sample {samples} (pool and LISTEN: 2)");
+        if count > 2 {
+            panic!(
+                "{count} server connections at sample {samples} (pool and LISTEN: 2); pool size {}, idle {}, \
+                 turns free {}:\n{}",
+                app.state.db.size(),
+                app.state.db.num_idle(),
+                app.state.turns.available(),
+                activity(&app).await
+            );
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(samples > 200, "{samples} samples");
