@@ -1056,6 +1056,28 @@ pub async fn renew_signup(conn: &mut Conn, project: Uuid, email: &str) -> DbResu
     Ok(renewed.map(|r| r.id))
 }
 
+/// A mailed link exchanged with PKCE by the browser that asked is a
+/// confirmation *inside* (auth.md "Sign-up"): the account of holder `holder`
+/// in `project`, whose address a link confirmed, becomes vouched for
+/// (`confirmed_by: inside`), so that it joins its person with its password.
+/// Its address, or `None` when `holder` is no such account's.
+pub async fn confirmed_inside(conn: &mut Conn, project: Uuid, holder: Uuid) -> DbResult<Option<String>> {
+    #[derive(Deserialize)]
+    struct Inside {
+        email: String,
+    }
+    let inside: Option<Inside> = conn
+        .query_opt(
+            "UPDATE auth.consents c SET confirmed_by = 'inside', updated_at = now() FROM auth.users h \
+              WHERE c.user_id = $1 AND c.project_id = $2 AND h.id = c.user_id AND h.email IS NULL \
+                AND c.email IS NOT NULL AND c.email_confirmed_at IS NOT NULL AND c.confirmed_by = 'outside' \
+             RETURNING jsonb_build_object('email', c.email)",
+            params![holder, project],
+        )
+        .await?;
+    Ok(inside.map(|i| i.email))
+}
+
 /// Confirms the sign-up `id` of `project` for `email` (a code or link that
 /// came back, *outside*): the account's address is confirmed, its waiting
 /// password starts and its metadata is taken, unless the sign-up was

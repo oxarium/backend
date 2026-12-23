@@ -1281,3 +1281,52 @@ async fn a_persons_password_gets_in_while_a_strangers_sign_up_waits() {
     assert_eq!(r.body["code"], "invalid_credentials", "the stranger's sign-up ended as it joined: {}", r.text);
     site.stack.teardown().await;
 }
+
+/// auth.md "Sign-up": a sign-up's mailed link that comes back to the browser that asked (PKCE exchange) is a
+/// confirmation inside: the account joins its person (made now) with its password and its data.
+#[tokio::test]
+async fn a_pkce_sign_up_link_exchanged_by_its_browser_joins() {
+    let site = site().await;
+    const INSIDE: &str = "inside@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let body = json!({ "email": INSIDE, "password": PASSWORD, "data": { "plan": "pro" },
+                       "code_challenge": challenge, "code_challenge_method": "s256" });
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (_, link) = site.mail(INSIDE);
+    let url = url::Url::parse(&link).unwrap();
+    let page = site.call(&host, Method::GET, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    let token =
+        page.text.split("name=\"token\" value=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+    let form = format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+    let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+    let r =
+        site.call_from("203.0.113.7:40000", &host, Method::POST, "/auth/v1/verify/link", &headers, Some(form)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let location = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let code = location.query_pairs().find(|(k, _)| k == "code").map(|(_, v)| v.into_owned()).expect("a code");
+    let exchange = json!({ "auth_code": code, "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" });
+    let r = site.call(&host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+
+    let mut admin = site.stack.admin().await;
+    let (person, confirmed_by, metadata): (Option<Uuid>, Option<String>, String) = sqlx::query_as(
+        "SELECT (SELECT u.id FROM auth.users u WHERE u.id = c.user_id AND u.email = c.email), c.confirmed_by, \
+                c.user_metadata::text \
+           FROM auth.consents c WHERE c.project_id = $1 AND c.email = $2",
+    )
+    .bind(site.a_id)
+    .bind(INSIDE)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(person.is_some(), "the account joined a person with the address");
+    assert_eq!(confirmed_by.as_deref(), Some("inside"));
+    assert_eq!(metadata, r#"{"plan": "pro"}"#);
+    assert_eq!(site.password_at_a(INSIDE, PASSWORD).await.status, StatusCode::OK, "its password works");
+    site.stack.teardown().await;
+}

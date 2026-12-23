@@ -533,7 +533,7 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
             }
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
-                let redeemed = token::redeem(&state, &ctx, &caller(client), &code, None, &verifier).await;
+                let redeemed = token::redeem(&state, &ctx, &caller(Arc::clone(&client)), &code, None, &verifier).await;
                 let (tokens, granted) = redeemed.map_err(|err| match Error::from(err) {
                     e if e.code == "refresh_token_not_found" => {
                         state.enduser.limits.token_failed(ctx.ip);
@@ -541,12 +541,35 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                     }
                     e => e,
                 })?;
+                joined_inside(&state, &ctx, &client, &granted).await?;
                 Ok(gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?))
             }
             _ => Err(Error::validation("Unsupported grant_type")),
         }
     };
     reply(result.await)
+}
+
+/// After a PKCE exchange: the grants of this host come from its mailed
+/// links only, so the browser that asked has the mail. A sign-up's account
+/// confirmed by it is confirmed inside and joins the address's person
+/// (made when there is none), with its password (docs/auth-parity.md rule 2).
+async fn joined_inside(state: &AppState, ctx: &Ctx, client: &Client, granted: &store::Granted) -> Result<(), Error> {
+    let project = client.row.project_id;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let Some(email) = store::confirmed_inside(&mut conn, project, granted.user.id).await? else {
+        return Ok(());
+    };
+    let person = store::user_by_verified_email(&mut conn, &ctx.macs, &email, true, "email", Some(project))
+        .await?
+        .ok_or(Error::otp_expired())?;
+    if !person.active() {
+        return Err(Error::banned());
+    }
+    match crate::enduser::member::join_waiting(&mut conn, project, person.id, &person.email).await? {
+        Waiting::Banned | Waiting::Joined { banned: true } => Err(Error::banned()),
+        _ => Ok(()),
+    }
 }
 
 async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) -> Result<Value, Error> {
