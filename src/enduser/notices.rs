@@ -51,6 +51,36 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str)
     queue(state, tenant, to, subject, &[&body, &help], "password_changed");
 }
 
+/// After a contested sign-up was confirmed (auth.md "Sign-up"): two
+/// sign-ups with different passwords, so neither password was kept; the
+/// mail offers to set one.
+pub fn set_a_password(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Choose a password for {app}"),
+            format!(
+                "Your email address for {app} is confirmed and you are signed in. It was used for two sign-ups with \
+                 different passwords, and nobody can tell which one was yours, so neither password was kept."
+            ),
+            "To sign in with a password later, choose a new one in the app, or use \"Forgot password\" when you sign \
+             in. If you did not sign up, you can ignore this email."
+                .to_owned(),
+        ),
+        Lang::Id => (
+            format!("Pilih kata sandi untuk {app}"),
+            format!(
+                "Alamat email Anda untuk {app} sudah dikonfirmasi dan Anda sudah masuk. Alamat ini dipakai untuk dua \
+                 pendaftaran dengan kata sandi berbeda, dan tidak ada yang bisa tahu mana milik Anda, jadi keduanya \
+                 tidak disimpan."
+            ),
+            "Untuk masuk dengan kata sandi nanti, pilih kata sandi baru di aplikasi, atau gunakan \"Lupa kata sandi\" \
+             saat masuk. Jika Anda tidak mendaftar, abaikan email ini."
+                .to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "set_a_password");
+}
+
 /// "Was this you?": the password failures that just locked the user out
 /// for 15 minutes (auth.md "Limits"), at most once a day.
 pub fn locked_out(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {

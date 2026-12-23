@@ -766,6 +766,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             lang,
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
+            note: None,
         };
         // The limits count the call, also when no mail may go out, so
         // the second call answers the same for every address.
@@ -826,6 +827,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
             lang: ctx.lang(None),
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
+            note: None,
         };
         match signin::mail_code(&state, &ctx, &request).await {
             Ok(store::CodeWritten::Limited) => Err(Error::new(
@@ -883,12 +885,14 @@ async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Resu
 /// proof: an account of `project` that waits for the address joins them
 /// ([`member::join_waiting`]).
 async fn verified_user(
+    state: &AppState,
     conn: &mut Conn,
     ctx: &Ctx,
     code: &LiveCode,
     flow: &LinkFlow,
-    project: Uuid,
+    client: &Client,
 ) -> Result<User, Error> {
+    let project = client.row.project_id;
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
     }
@@ -896,8 +900,17 @@ async fn verified_user(
     // account's address is confirmed and its waiting password starts, but
     // it joins no person (docs/auth-parity.md rule 2).
     if let Some(signup) = flow.s {
+        // Contested: the session opens, neither password starts, and a mail
+        // offers to set one.
+        let contested = store::signup_contested(conn, signup).await?;
         return match store::confirm_signup(conn, signup, project, &code.email).await? {
-            Some(user) if user.active() => Ok(user),
+            Some(user) if user.active() => {
+                if contested {
+                    let (lang, app) = (ctx.lang(None), &client.branding.app_name);
+                    crate::enduser::notices::set_a_password(state, &ctx.tenant, lang, &code.email, app);
+                }
+                Ok(user)
+            }
             Some(_) => Err(Error::banned()),
             None => Err(Error::otp_expired()),
         };
@@ -953,7 +966,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
-        let user = verified_user(&mut conn, &ctx, &live, &flow, client.row.project_id).await?;
+        let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
         let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
@@ -973,7 +986,7 @@ async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str
     let flow = LinkFlow::decode(&live.flow)
         .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
         .ok_or(Error::otp_expired())?;
-    let user = verified_user(&mut conn, ctx, &live, &flow, client.row.project_id).await?;
+    let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
     let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
@@ -1046,7 +1059,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         if !ours || !client.redirect_in(&flow.r, ctx.preview()) {
             return Err(Error::otp_expired());
         }
-        let user = verified_user(&mut conn, &ctx, &live, &flow, client.row.project_id).await?;
+        let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
         let location = match &flow.ch {
             Some(challenge) => {
                 let code = open(&ctx, &mut conn, &client, &user, flow.amr(), flow.env(), &flow.r, challenge).await?;

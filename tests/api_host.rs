@@ -1079,6 +1079,9 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     }
     let taken: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OTHER))).fetch_one(&mut admin).await.unwrap();
     assert_eq!(taken, "{}", "a contested sign-up takes neither one's data");
+    let mails = site.stack.app.state.mailer.captured();
+    let offer = mails.iter().any(|m| m.to == OTHER && m.subject.starts_with("Choose a password"));
+    assert!(offer, "a mail offers to set a password");
 
     // A stranger's sign-up waits; the address's owner signs in with a mailed code and gets nothing of it.
     const OWNER: &str = "owner@example.test";
@@ -1530,6 +1533,11 @@ async fn after_a_sign_up_every_address_answers_alike() {
                 resend.body.clone(),
             );
             seen.push((email.clone(), answers));
+            if kind.starts_with("account-") {
+                let mails = site.stack.app.state.mailer.captured();
+                let last = mails.iter().rev().find(|m| m.to == email).expect("a mail");
+                assert!(last.text.contains("the new password was not used"), "{}", last.text);
+            }
         }
     }
     let first = seen[0].1.clone();

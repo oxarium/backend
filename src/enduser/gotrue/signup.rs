@@ -385,6 +385,9 @@ async fn mail(
         lang: ctx.lang(None),
         app: &client.branding.app_name,
         link_path: "/auth/v1/verify",
+        // A sign-in mail after a sign-up: the address has an account, and
+        // the new password was not used.
+        note: (purpose == Purpose::SignIn).then_some(crate::enduser::mail::Note::PasswordNotUsed),
     };
     match signin::mail_code(state, ctx, &request).await {
         Ok(store::CodeWritten::Limited) => Err(too_soon()),

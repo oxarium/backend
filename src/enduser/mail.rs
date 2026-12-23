@@ -68,6 +68,15 @@ pub enum Purpose {
     Reset,
 }
 
+/// A paragraph a code mail opens with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// A sign-up for an address that has an account: the mail holds a
+    /// sign-in instead, and the new password was not used (auth.md
+    /// "Sign-up").
+    PasswordNotUsed,
+}
+
 /// What a code email says.
 pub struct CodeMail<'a> {
     pub to: &'a str,
@@ -77,11 +86,22 @@ pub struct CodeMail<'a> {
     pub workspace: &'a str,
     pub code: &'a str,
     pub link: &'a str,
+    pub note: Option<Note>,
 }
 
 /// The email with a sign-in code and its magic link.
 pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
-    let CodeMail { to, lang, purpose, app, workspace, code, link } = *m;
+    let CodeMail { to, lang, purpose, app, workspace, code, link, note } = *m;
+    let note = note.map(|Note::PasswordNotUsed| match lang {
+        Lang::En => format!(
+            "Someone asked to sign up for {app} with this address, which already has an account there, so the new \
+             password was not used. To sign in, use the code or the link below."
+        ),
+        Lang::Id => format!(
+            "Ada yang meminta mendaftar ke {app} dengan alamat ini, padahal alamat ini sudah punya akun di sana, jadi \
+             kata sandi baru tidak dipakai. Untuk masuk, gunakan kode atau tautan di bawah."
+        ),
+    });
     let (subject, intro, ignore) = match (lang, purpose) {
         (Lang::En, Purpose::SignIn) => (
             format!("Your sign-in code for {app}: {code}"),
@@ -118,12 +138,15 @@ pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
         Lang::En => ("Or open this link in the same browser:", "The code and the link are valid for 10 minutes."),
         Lang::Id => ("Atau buka tautan ini di browser yang sama:", "Kode dan tautan berlaku selama 10 menit."),
     };
-    let text = format!("{intro} {app} ({workspace}):\n\n    {code}\n\n{or_link}\n{link}\n\n{valid}\n{ignore}\n");
+    let lead = note.as_deref().map(|n| format!("{n}\n\n")).unwrap_or_default();
+    let text = format!("{lead}{intro} {app} ({workspace}):\n\n    {code}\n\n{or_link}\n{link}\n\n{valid}\n{ignore}\n");
+    let lead_html = note.as_deref().map(|n| format!("<p>{}</p>", esc(n))).unwrap_or_default();
     let html = format!(
-        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#16181d\">\
+        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;color:#16181d\">{}\
          <p>{} <strong>{}</strong> ({}):</p>\
          <p style=\"font-size:28px;letter-spacing:6px;font-weight:700\">{}</p>\
          <p>{}<br><a href=\"{}\">{}</a></p><p style=\"color:#555\">{}<br>{}</p></body></html>",
+        lead_html,
         esc(intro),
         esc(app),
         esc(workspace),
@@ -186,6 +209,7 @@ mod tests {
                 workspace: "Kopi",
                 code: "123456",
                 link: "https://kopi.auth.test/signin/link?token=a&b",
+                note: None,
             },
         );
         assert!(mail.subject.contains("123456"));

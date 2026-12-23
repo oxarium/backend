@@ -1686,6 +1686,23 @@ pub async fn nonce_attempt(conn: &mut Conn, email: &str, flow: &str) -> DbResult
     Ok(live.map(|l| (l.id, l.code_hash)))
 }
 
+/// Whether the sign-up challenge `id` was contested (two sign-ups with
+/// different passwords).
+pub async fn signup_contested(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
+    #[derive(Deserialize)]
+    struct Contested {
+        contested: bool,
+    }
+    let found: Option<Contested> = conn
+        .query_opt(
+            "SELECT jsonb_build_object('contested', contested) FROM auth_private.challenges \
+              WHERE id = $1 AND kind = 'signup'",
+            params![id],
+        )
+        .await?;
+    Ok(found.is_some_and(|f| f.contested))
+}
+
 /// Writes the account's `user_metadata` and commits the block that
 /// [`lock_account_metadata`] opened.
 pub async fn write_account_metadata(conn: &mut Conn, project: Uuid, sub: Uuid, metadata: &Value) -> DbResult<()> {

@@ -748,6 +748,7 @@ async fn send_code(
             lang: c.lang,
             app: c.app_name(ctx),
             link_path: "/signin/link",
+            note: None,
         },
     )
     .await
@@ -770,6 +771,8 @@ pub(crate) struct CodeRequest<'a> {
     pub app: &'a str,
     /// Path of the magic link on the sign-in host (`?token=` is appended).
     pub link_path: &'a str,
+    /// What the mail says first, if anything.
+    pub note: Option<mail::Note>,
 }
 
 /// Stores a code and mails it with its magic link when it is
@@ -832,6 +835,7 @@ pub(crate) async fn mail_code(
             workspace: &ctx.tenant.workspace_name,
             code: &code,
             link: &link,
+            note: r.note,
         },
     );
     state.mailer.send(mail, Priority::Code).map_err(|_| CodeError::Mail)?;
