@@ -28,8 +28,8 @@ pub struct Proof<'a> {
     /// A password was checked without a connection: the session opens only
     /// while the user and the address are still under the failure limits.
     pub password: bool,
-    /// A new hash of the password, made with the current parameters.
-    pub rehash: Option<String>,
+    /// A new hash of the checked password, made with the current parameters.
+    pub rehash: Option<crate::enduser::store::Rehash>,
 }
 
 /// Tokens for a project's app.
@@ -110,7 +110,7 @@ pub async fn complete(
             env: app.env.as_str(),
             confidential: false,
         },
-        rehash: proof.rehash.as_deref(),
+        rehash: proof.rehash.as_ref(),
     };
     let Some(granted) = store::open_session(conn, &opening).await? else {
         // Right password over the limit: counted and answered like a wrong one.

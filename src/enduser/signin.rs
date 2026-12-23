@@ -415,7 +415,7 @@ pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
     /// caller stores it with the sign-in's write, and keeps `guess` until
     /// the session is open.
-    Valid { user: store::User, rehash: Option<String>, guess: Guess },
+    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -473,6 +473,7 @@ pub(crate) async fn check_password(
     }
     // Unknown users and users without a password cost the same hashing work.
     let stored = check.user.as_ref().and(check.hash.clone());
+    let source = check.source();
     let verified = state.passwords.verify(password.clone(), stored).await?;
     let known = check.user.is_some();
     let mut over = false;
@@ -504,7 +505,7 @@ pub(crate) async fn check_password(
     // Only a sign-in stores it (with its write).
     if verified.needs_rehash && limits == Recheck::InTheWrite {
         match state.passwords.hash(password).await {
-            Ok(hash) => rehash = Some(hash),
+            Ok(hash) => rehash = source.rehash(hash),
             // The old hash stays; it still verifies.
             Err(err) => tracing::warn!(error = %err, "password rehash failed"),
         }
@@ -549,8 +550,8 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     let keys = Some((user_key.as_str(), address_key.as_str()));
     match open_session(&state, &ctx, &mut conn, &c, &user, "pwd", keys).await {
         Some(page) => {
-            if let Some(hash) = rehash
-                && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
+            if let Some(rehash) = rehash
+                && let Err(err) = store::rehash(&mut conn, user.id, &rehash).await
             {
                 tracing::warn!(error = %err, "password rehash failed");
             }

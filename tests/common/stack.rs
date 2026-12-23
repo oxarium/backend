@@ -357,6 +357,15 @@ impl Stack {
         value
     }
 
+    /// One text value from the Workspace DB, as superuser. The query is taken by value, so a
+    /// closure can return this future.
+    pub async fn text(&self, sql: String) -> String {
+        let mut admin = self.admin().await;
+        let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(&mut admin).await.unwrap();
+        admin.close().await.ok();
+        value
+    }
+
     /// Drops the Workspace DB and its roles in the shared test Postgres.
     pub async fn teardown(&self) {
         let mut conn = PgConnection::connect(&self.router.pg.admin_url).await.unwrap();

@@ -606,12 +606,19 @@ async fn a_sign_out_at_a_preview_leaves_production_signed_in() {
 }
 
 /// docs/auth-parity.md section 4, rule 4: a project's API tries the account's own password, and the
-/// person's only when the account has none. One hash per attempt.
+/// person's only when the account has none. One hash per attempt. Rule 1: the rehash of an
+/// account's old hash (bcrypt, from an import) goes back to the account's row, never the person's.
 #[tokio::test]
 async fn a_project_api_takes_the_account_password_first() {
     let site = site().await;
     let own = "the account's very own password";
-    let hash = site.stack.app.state.passwords.hash(own.to_owned()).await.unwrap();
+    let hash = bcrypt::hash(own, 4).unwrap();
+    let person_hash = || {
+        site.stack.text(format!(
+            "SELECT p.hash FROM auth_private.passwords p JOIN auth.users u ON u.id = p.user_id WHERE u.email = '{EMAIL}'"
+        ))
+    };
+    let person_before = person_hash().await;
     let mut admin = site.stack.admin().await;
     sqlx::query(
         "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
@@ -642,9 +649,39 @@ async fn a_project_api_takes_the_account_password_first() {
     };
     // A: the account's password opens it; the person's does not, since the account has one.
     assert_eq!(try_password(&site.a, own).await, StatusCode::OK);
+    let account_hash = site
+        .stack
+        .text(format!("SELECT hash FROM auth_private.project_passwords WHERE project_id = '{}'", site.a_id))
+        .await;
+    assert!(account_hash.starts_with("$argon2id$"), "rehashed in the account's row: {account_hash}");
+    assert_eq!(person_hash().await, person_before, "the person's row is untouched");
     assert_eq!(try_password(&site.a, PASSWORD).await, StatusCode::BAD_REQUEST);
     // B: no password of its own, so the person's; A's account password opens nothing there.
     assert_eq!(try_password(&site.b, PASSWORD).await, StatusCode::OK);
     assert_eq!(try_password(&site.b, own).await, StatusCode::BAD_REQUEST);
+
+    // A rehash whose password changed after the check writes nothing.
+    use oxarium_backend::enduser::store::{self, PasswordCheck};
+    let state = &site.stack.app.state;
+    let person: Uuid = serde_json::from_value(json!(
+        site.stack.text(format!("SELECT id::text FROM auth.users WHERE email = '{EMAIL}'")).await
+    ))
+    .unwrap();
+    let checked: PasswordCheck = serde_json::from_value(json!({
+        "user": null, "hash": person_before, "user_failures": 0, "address_failures": 0
+    }))
+    .unwrap();
+    let rehash = checked.source().rehash("$argon2id$new".to_owned()).unwrap();
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.passwords SET hash = 'changed meanwhile' WHERE user_id = $1")
+        .bind(person)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.ok();
+    let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
+    store::rehash(&mut conn, person, &rehash).await.unwrap();
+    drop(conn);
+    assert_eq!(person_hash().await, "changed meanwhile");
     site.stack.teardown().await;
 }

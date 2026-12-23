@@ -132,8 +132,63 @@ pub(crate) const USER_JSON: &str = concat!(
 pub struct PasswordCheck {
     pub user: Option<User>,
     pub hash: Option<String>,
+    /// The project whose account password `hash` is; `None`: the person's.
+    #[serde(default)]
+    hash_project: Option<Uuid>,
     pub user_failures: i64,
     pub address_failures: i64,
+}
+
+impl PasswordCheck {
+    /// Where the checked hash came from.
+    pub fn source(&self) -> HashSource {
+        HashSource { project: self.hash_project, old: self.hash.clone() }
+    }
+}
+
+/// The row of a checked hash ([`PasswordCheck::source`]).
+#[derive(Debug)]
+pub struct HashSource {
+    project: Option<Uuid>,
+    old: Option<String>,
+}
+
+impl HashSource {
+    /// A new hash of the checked password, to go back to the row it was
+    /// read from and to no other: an account's password never becomes the
+    /// person's (docs/auth-parity.md section 4, rule 1).
+    pub fn rehash(self, new: String) -> Option<Rehash> {
+        Some(Rehash { project: self.project, old: self.old?, new })
+    }
+}
+
+/// A rehash of a checked password ([`PasswordCheck::rehash`]): its row
+/// (the person's, or an account's of `project`) and the hash it replaces.
+/// The write changes nothing when the password changed since the check.
+#[derive(Debug)]
+pub struct Rehash {
+    project: Option<Uuid>,
+    old: String,
+    new: String,
+}
+
+impl Rehash {
+    /// The update; with `opened`, only while session `$2` exists. `$1` user,
+    /// `$3` new hash, `$4` old hash, `$5` project.
+    fn statement(&self, user_id: Uuid, session: Option<Uuid>) -> (String, Vec<Option<String>>) {
+        let opened = if session.is_some() { OPENED } else { "true" };
+        let sql = match self.project {
+            None => format!(
+                "UPDATE auth_private.passwords SET hash = $3, updated_at = now() \
+                  WHERE user_id = $1 AND hash = $4 AND $5::uuid IS NULL AND {opened}"
+            ),
+            Some(_) => format!(
+                "UPDATE auth_private.project_passwords SET hash = $3, updated_at = now() \
+                  WHERE user_id = $1 AND project_id = $5::uuid AND hash = $4 AND {opened}"
+            ),
+        };
+        (sql, params![user_id, session, &self.new, &self.old, self.project])
+    }
 }
 
 /// Where a password is typed (docs/auth-parity.md section 4, rule 4).
@@ -163,13 +218,16 @@ pub async fn password_check(
         "WITH who AS (SELECT coalesce( \
                         (SELECT c.user_id FROM auth.consents c \
                           WHERE $5::boolean AND c.project_id = $4::uuid AND c.email = $1), \
-                        (SELECT u.id FROM auth.users u WHERE u.email = $1)) AS id) \
+                        (SELECT u.id FROM auth.users u WHERE u.email = $1)) AS id), \
+              pw AS (SELECT hash, project_id FROM ( \
+                       SELECT pp.hash, pp.project_id, 0 AS o FROM auth_private.project_passwords pp \
+                        WHERE $5::boolean AND pp.project_id = $4::uuid AND pp.user_id = (SELECT id FROM who) \
+                       UNION ALL \
+                       SELECT p.hash, NULL::uuid, 1 FROM auth_private.passwords p \
+                        WHERE p.user_id = (SELECT id FROM who)) h ORDER BY o LIMIT 1) \
          SELECT jsonb_build_object( \
            'user', (SELECT {user} FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
-           'hash', coalesce( \
-                     (SELECT pp.hash FROM auth_private.project_passwords pp \
-                       WHERE $5::boolean AND pp.project_id = $4::uuid AND pp.user_id = (SELECT id FROM who)), \
-                     (SELECT p.hash FROM auth_private.passwords p WHERE p.user_id = (SELECT id FROM who))), \
+           'hash', (SELECT hash FROM pw), 'hash_project', (SELECT project_id FROM pw), \
            'user_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_user' AND key = decode($2, 'hex') AND at > now() - interval '{window} minutes'), \
            'address_failures', (SELECT count(*) FROM auth_private.attempts \
@@ -210,14 +268,11 @@ pub async fn lockout_notice_claim(conn: &mut Conn, user_key: &str) -> DbResult<b
     Ok(results.last().is_some_and(|r| affected(r) == 1))
 }
 
-/// Replaces an Argon2 hash that used older parameters.
-pub async fn rehash(conn: &mut Conn, user_id: Uuid, hash: &str) -> DbResult<()> {
-    conn.execute(
-        "UPDATE auth_private.passwords SET hash = $2, updated_at = now() WHERE user_id = $1",
-        params![user_id, hash],
-    )
-    .await
-    .map(|_| ())
+/// Replaces a hash made with older parameters, in its own row, unless the
+/// password changed since it was checked.
+pub async fn rehash(conn: &mut Conn, user_id: Uuid, rehash: &Rehash) -> DbResult<()> {
+    let (sql, params) = rehash.statement(user_id, None);
+    conn.execute(&sql, params).await.map(|_| ())
 }
 
 /// The user of a verified email: found, or created when `create` (sign-up
@@ -384,8 +439,8 @@ pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<boo
 pub struct Opening<'a> {
     pub session: NewSession<'a>,
     pub refresh: NewRefresh<'a>,
-    /// A new hash of the user's password (made with older parameters).
-    pub rehash: Option<&'a str>,
+    /// A new hash of the checked password (made with older parameters).
+    pub rehash: Option<&'a Rehash>,
 }
 
 /// Opens a session ([`create_session`]) with the user's consent to the
@@ -411,18 +466,15 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
           WHERE user_id = $1 AND project_id = $3 AND {OPENED}",
         preview = preview_seen("$4"),
     );
-    let rehash = format!(
-        "UPDATE auth_private.passwords SET hash = $3, updated_at = now() \
-          WHERE user_id = $1 AND {OPENED}"
-    );
     let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     statements.extend([
         statement(&consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
         statement(&seen, params![s.user_id, s.id, r.project_id, r.env]),
         statement(&refresh, refresh_params),
     ]);
-    if let Some(hash) = o.rehash {
-        statements.push(statement(&rehash, params![s.user_id, s.id, hash]));
+    if let Some(rehash) = o.rehash {
+        let (sql, params) = rehash.statement(s.user_id, Some(s.id));
+        statements.push(statement(&sql, params));
     }
     statements.push(statement(&answer, params![r.id]));
     let results = conn.run(&statements).await?;
