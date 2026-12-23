@@ -547,7 +547,7 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                     }
                     e => e,
                 })?;
-                joined_inside(&state, &ctx, &client, &granted).await?;
+                joined_inside(&state, &ctx, &client, &granted, &verifier).await?;
                 Ok(gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?))
             }
             _ => Err(Error::validation("Unsupported grant_type")),
@@ -560,10 +560,19 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
 /// links only, so the browser that asked has the mail. A sign-up's account
 /// confirmed by it is confirmed inside and joins the address's person
 /// (made when there is none), with its password (docs/auth-parity.md rule 2).
-async fn joined_inside(state: &AppState, ctx: &Ctx, client: &Client, granted: &store::Granted) -> Result<(), Error> {
+async fn joined_inside(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    granted: &store::Granted,
+    verifier: &str,
+) -> Result<(), Error> {
     let project = client.row.project_id;
+    // The browser that chose the password holds the verifier of its
+    // sign-up's challenge; one of `resend` does not.
+    let challenge = data_encoding::BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(email) = store::confirmed_inside(&mut conn, project, granted.user.id).await? else {
+    let Some(email) = store::confirmed_inside(&mut conn, project, granted.user.id, &challenge).await? else {
         return Ok(());
     };
     let person = store::user_by_verified_email(&mut conn, &ctx.macs, &email, true, "email", Some(project))

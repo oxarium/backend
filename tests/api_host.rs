@@ -998,6 +998,40 @@ impl Site {
         self.call(&api_host(&self.a), Method::POST, path, &[("apikey", self.a.as_str())], Some(body)).await
     }
 
+    /// Opens the newest mailed link of `email` at A in a browser and exchanges its code with `verifier` (PKCE).
+    async fn exchange_link(&self, email: &str, verifier: &str) -> Answer {
+        let host = api_host(&self.a);
+        let (_, link) = self.mail(email);
+        let url = url::Url::parse(&link).unwrap();
+        let page = self.call(&host, Method::GET, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        let token =
+            page.text.split("name=\"token\" value=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+        let form =
+            format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+        let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+        let r = self
+            .call_from("203.0.113.7:40000", &host, Method::POST, "/auth/v1/verify/link", &headers, Some(form))
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        let location = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+        let code = location.query_pairs().find(|(k, _)| k == "code").map(|(_, v)| v.into_owned()).expect("a code");
+        let exchange = json!({ "auth_code": code, "code_verifier": verifier });
+        let key = [("apikey", self.a.as_str())];
+        self.call(&host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await
+    }
+
+    /// `confirmed_by` of the account of `email` at A.
+    async fn confirmed_by(&self, email: &str) -> Option<String> {
+        let mut admin = self.stack.admin().await;
+        sqlx::query_scalar("SELECT confirmed_by FROM auth.consents WHERE project_id = $1 AND email = $2")
+            .bind(self.a_id)
+            .bind(email)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    }
+
     /// The mails of the last minutes no longer hold the next one back.
     async fn age_mails(&self) {
         let mut admin = self.stack.admin().await;
@@ -1782,5 +1816,58 @@ async fn a_sign_up_goes_after_seven_days() {
     let told = "SELECT count(*) FROM auth_private.outbox WHERE type = 'user.deleted'";
     assert_eq!(site.stack.scalar(told).await, 1);
     admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// The S256 challenge of a PKCE verifier.
+fn s256(verifier: &str) -> String {
+    BASE64URL_NOPAD.encode(&oxarium_backend::crypto::sha256(verifier.as_bytes()))
+}
+
+/// auth.md "What a confirmation does": only the browser that chose the password confirms inside. A link that `resend`
+/// mailed, exchanged by another browser, opens a session outside: the stranger's password does not join and ends with
+/// the first mailed sign-in. A second `signUp` with the same password makes its browser the one that counts.
+#[tokio::test]
+async fn a_resent_link_is_not_inside() {
+    let site = site().await;
+    const VICTIM: &str = "victim@example.test";
+    const AGAIN: &str = "again@example.test";
+    let (first, second) = ("f".repeat(43), "g".repeat(43));
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let signup = |email: &str, verifier: &str| {
+        let challenge = s256(verifier);
+        json!({ "email": email, "password": PASSWORD, "code_challenge": challenge, "code_challenge_method": "s256" })
+    };
+    // A stranger signs up with the victim's address; the victim asks for the mail again in their own browser.
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(signup(VICTIM, &first))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.age_mails().await;
+    let resend = json!({ "type": "signup", "email": VICTIM, "code_challenge": s256(&second),
+                         "code_challenge_method": "s256" });
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.exchange_link(VICTIM, &second).await;
+    assert_eq!(r.status, StatusCode::OK, "the exchange still opens a session: {}", r.text);
+    assert_eq!(site.confirmed_by(VICTIM).await.as_deref(), Some("outside"), "a resent link is not inside");
+    // The victim signs in with a mailed code: the stranger's password goes.
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": VICTIM }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(VICTIM);
+    let verify = json!({ "email": VICTIM, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_ne!(site.password_at_a(VICTIM, PASSWORD).await.status, StatusCode::OK, "the stranger's password is dead");
+
+    // The same password again from another browser: that browser counts.
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(signup(AGAIN, &first))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(signup(AGAIN, &second))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.exchange_link(AGAIN, &second).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.confirmed_by(AGAIN).await.as_deref(), Some("inside"));
     site.stack.teardown().await;
 }

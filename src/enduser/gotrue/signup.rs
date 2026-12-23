@@ -204,6 +204,8 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
     } else if let Some(waiting) = &look.waiting {
         if same {
+            // The same party: its newest browser is the one that counts.
+            store::set_signup_pkce(&mut conn, waiting.id, pkce.as_deref()).await?;
             signup_mail(waiting.id).await?;
         } else {
             // Another password: two parties may be signing up. Each waits in

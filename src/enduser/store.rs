@@ -1134,7 +1134,17 @@ pub async fn park_signup(conn: &mut Conn, project: Uuid, email: &str, hash: &str
 /// in `project`, whose address a link confirmed, becomes vouched for
 /// (`confirmed_by: inside`), so that it joins its person with its password.
 /// Its address, or `None` when `holder` is no such account's.
-pub async fn confirmed_inside(conn: &mut Conn, project: Uuid, holder: Uuid) -> DbResult<Option<String>> {
+///
+/// Only the browser that chose the password counts: a used sign-up
+/// challenge of this account must hold `challenge`, the S256 of the
+/// exchange's verifier. `resend` needs an address only and never writes
+/// it, so a link it mailed, exchanged anywhere, stays outside.
+pub async fn confirmed_inside(
+    conn: &mut Conn,
+    project: Uuid,
+    holder: Uuid,
+    challenge: &str,
+) -> DbResult<Option<String>> {
     #[derive(Deserialize)]
     struct Inside {
         email: String,
@@ -1144,11 +1154,27 @@ pub async fn confirmed_inside(conn: &mut Conn, project: Uuid, holder: Uuid) -> D
             "UPDATE auth.consents c SET confirmed_by = 'inside', updated_at = now() FROM auth.users h \
               WHERE c.user_id = $1 AND c.project_id = $2 AND h.id = c.user_id AND h.email IS NULL \
                 AND c.email IS NOT NULL AND c.email_confirmed_at IS NOT NULL AND c.confirmed_by = 'outside' \
+                AND EXISTS (SELECT 1 FROM auth_private.challenges ch \
+                             WHERE ch.kind = 'signup' AND ch.project_id = $2 AND ch.user_id = $1 \
+                               AND ch.consumed_at IS NOT NULL AND ch.pkce_challenge = $3) \
              RETURNING jsonb_build_object('email', c.email)",
-            params![holder, project],
+            params![holder, project, challenge],
         )
         .await?;
     Ok(inside.map(|i| i.email))
+}
+
+/// `signUp` again with the same password: the same party, so its newest
+/// browser counts for the exchange inside ([`confirmed_inside`]); `pkce`
+/// none clears it. `resend` never calls this.
+pub async fn set_signup_pkce(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbResult<()> {
+    conn.execute(
+        "UPDATE auth_private.challenges SET pkce_challenge = $2 \
+          WHERE id = $1 AND kind = 'signup' AND consumed_at IS NULL",
+        params![id, pkce],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Confirms the sign-up `id` of `project` for `email` (a code or link that
