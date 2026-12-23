@@ -651,7 +651,7 @@ fn consent_sql(only_if: &str) -> String {
            FROM c JOIN auth.users u ON u.id = c.user_id",
         // The row as this statement wrote it: the account's id (an imported
         // or moved account has its own), its address, and no mark.
-        user = super::users::user_object_from("c a", "$2::uuid"),
+        user = super::users::user_object_from("c acc", "$2::uuid"),
     )
 }
 

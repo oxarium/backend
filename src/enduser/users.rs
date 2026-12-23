@@ -68,28 +68,28 @@ pub fn may_act(id: Option<&str>) -> String {
 /// whose consent was withdrawn, no name, picture or shared attribute.
 pub fn user_object(project: &str) -> String {
     user_object_from(
-        &format!("(SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project}"),
+        &format!("(SELECT 1) one LEFT JOIN auth.consents acc ON acc.user_id = u.id AND acc.project_id = {project}"),
         project,
     )
 }
 
-/// [`user_object`] with the account row `a` of `u` from `accounts` (a
-/// `FROM` clause giving one row, `a` null where the project has none):
+/// [`user_object`] with the account row `acc` of `u` from `accounts` (a
+/// `FROM` clause giving one row, `acc` null where the project has none):
 /// a statement that has just written the row passes it from its own
 /// `RETURNING`, which the snapshot does not show yet. While the consent is
 /// withdrawn: no name, picture, address or shared attribute.
 pub(crate) fn user_object_from(accounts: &str, project: &str) -> String {
-    let open = format!("(a.user_id IS NULL OR {})", consented("a"));
+    let open = format!("(acc.user_id IS NULL OR {})", consented("acc"));
     format!(
         "(SELECT jsonb_build_object('name', CASE WHEN {open} THEN u.name END, \
                     'picture', CASE WHEN {open} THEN u.picture_url END, 'attributes', {attrs}, \
-                    'id', coalesce(a.subject, u.id), \
-                    'email', CASE WHEN {open} THEN coalesce(a.email, u.email) END, \
-                    'email_verified', CASE WHEN a.user_id IS NULL THEN u.email_verified \
-                                           ELSE a.email_confirmed_at IS NOT NULL END, \
-                    'status', CASE WHEN {PERSON_STATUS} = 'active' AND a.banned_until > now() THEN 'banned' \
+                    'id', coalesce(acc.subject, u.id), \
+                    'email', CASE WHEN {open} THEN coalesce(acc.email, u.email) END, \
+                    'email_verified', CASE WHEN acc.user_id IS NULL THEN u.email_verified \
+                                           ELSE acc.email_confirmed_at IS NOT NULL END, \
+                    'status', CASE WHEN {PERSON_STATUS} = 'active' AND acc.banned_until > now() THEN 'banned' \
                                    ELSE {PERSON_STATUS} END, \
-                    'created_at', coalesce(a.granted_at, u.created_at)) \
+                    'created_at', coalesce(acc.granted_at, u.created_at)) \
             FROM {accounts})",
         attrs = account_attributes_sql("u.id", project, &open)
     )
