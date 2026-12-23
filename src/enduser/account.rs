@@ -844,7 +844,10 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
                 params![user_id, email],
             ),
             statement(&crate::enduser::store::person_event("password_set", "user", None), params![user_id]),
-            statement("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2", params![user_id, me.session.id]),
+            statement(
+                "DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2",
+                params![user_id, me.session.id],
+            ),
         ])
         .await;
     match result {
