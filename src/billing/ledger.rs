@@ -732,9 +732,23 @@ pub async fn entries_of_project(
     limit: i64,
     money: Money,
 ) -> Result<Vec<EntryRow>, DbError> {
+    let mut values = params![ledger, project_id, user_id, before, limit];
+    if let Money::Previews { project, .. } = money {
+        values.extend(params![project]);
+    }
+    conn.query(&entries_of_project_sql(money), values).await
+}
+
+/// The statement of [`entries_of_project`] (public for its plan check).
+/// $1 ledger, $2 project, $3 account id (null: all), $4 before, $5 limit,
+/// for the previews $6 their project. One account's entries are found by its
+/// ids first (the person's, or an ended account's key), so they are read by
+/// `entries_ledger_user_idx (ledger, user_id, id)`.
+#[doc(hidden)]
+pub fn entries_of_project_sql(money: Money) -> String {
     let t = money.tables();
     let (entries, in_money) = (t.entries, t.scope("e", "$6"));
-    let sql = format!(
+    format!(
         "SELECT jsonb_build_object('id', e.id, 'ledger', e.ledger, 'user_id', {account}, \
                 'direction', e.direction, 'amount', e.amount, 'balance_after', e.balance_after, \
                 'created_at', e.created_at) \
@@ -746,17 +760,22 @@ pub async fn entries_of_project(
            LEFT JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = $2::uuid \
            LEFT JOIN auth_private.ended_accounts ea ON ea.key = e.user_id AND ea.project_id = $2::uuid \
           WHERE e.ledger = $1 AND (c.user_id IS NOT NULL OR ea.key IS NOT NULL) \
-            AND ($3::uuid IS NULL OR {account} = $3::uuid) AND {IN_VIEW} AND {in_money} \
+            AND ($3::uuid IS NULL OR e.user_id IN ({person}, {ended})) AND {IN_VIEW} AND {in_money} \
             AND ($4::uuid IS NULL OR e.id < $4::uuid) \
           ORDER BY e.id DESC LIMIT $5::bigint",
         // An ended account's entries are under the ending's key.
         account = "coalesce(c.subject, c.user_id, ea.account_id)",
-    );
-    let mut values = params![ledger, project_id, user_id, before, limit];
-    if let Money::Previews { project, .. } = money {
-        values.extend(params![project]);
-    }
-    conn.query(&sql, values).await
+        person = users::person_named("$2::uuid", "$3::uuid"),
+        ended = ended_key("$2::uuid", "$3::uuid"),
+    )
+}
+
+/// The ending's key of the account `account` of the project `project` (SQL
+/// expressions), if that account ended (`ended_accounts_account_key`).
+pub(crate) fn ended_key(project: &str, account: &str) -> String {
+    format!(
+        "(SELECT k.key FROM auth_private.ended_accounts k WHERE k.project_id = {project} AND k.account_id = {account})"
+    )
 }
 
 /// The nightly check (billing.md "Integrity check"): per ledger, the sum of

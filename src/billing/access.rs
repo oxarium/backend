@@ -130,7 +130,15 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
     }
     // An ended account's subscription is under the ending's key: its
     // account's id from `ended_accounts`, no address.
-    let sql = format!(
+    conn.query(&subscriptions_named_sql(), params).await
+}
+
+/// The statement of a project's own listing of [`subscriptions`] (public
+/// for its plan check). $1 project, $2 environment, $3 status, $4 account
+/// id, $5 before, $6 limit.
+#[doc(hidden)]
+pub fn subscriptions_named_sql() -> String {
+    format!(
         "SELECT to_jsonb(s) || jsonb_build_object('user_id', {account}, \
                                                   'email', CASE WHEN {consented} THEN coalesce(c.email, u.email) END) \
            FROM billing.subscriptions s \
@@ -140,13 +148,15 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
           WHERE s.project_id = $1::uuid AND (c.user_id IS NOT NULL OR ea.key IS NOT NULL) \
             AND ($2::uuid IS NULL OR s.environment_id = $2::uuid) \
             AND ($3::text IS NULL OR s.status = $3) \
-            AND ($4::uuid IS NULL OR {account} = $4::uuid) AND {IN_VIEW} \
+            AND ($4::uuid IS NULL OR s.user_id IN ({person}, {ended})) AND {IN_VIEW} \
             AND ($5::uuid IS NULL OR s.id < $5::uuid) \
           ORDER BY s.id DESC LIMIT $6::bigint",
         consented = crate::enduser::users::consented("c"),
         account = "coalesce(c.subject, c.user_id, ea.account_id)",
-    );
-    conn.query(&sql, params).await
+        // One account's subscriptions by its ids first, onto `subscriptions_user_idx`.
+        person = crate::enduser::users::person_named("$1::uuid", "$4::uuid"),
+        ended = crate::billing::ledger::ended_key("$1::uuid", "$4::uuid"),
+    )
 }
 
 /// One subscription.
