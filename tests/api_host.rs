@@ -2167,6 +2167,10 @@ async fn an_address_change_needs_both_addresses() {
     let access = r.body["access_token"].as_str().unwrap_or_else(|| panic!("a session: {}", r.text)).to_owned();
     let r = site.get_user(&site.a, "", &access).await;
     assert_eq!(r.body["email"], NEW, "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    let notice = mails.iter().rev().find(|m| m.to == EMAIL).expect("a mail");
+    assert!(notice.subject.starts_with("Your email address for"), "the old address is told: {}", notice.subject);
+    assert!(!notice.text.contains(NEW), "the new address is not named to the old one: {}", notice.text);
     let r =
         site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(EMAIL, &to_current, "email_change"))).await;
     assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);

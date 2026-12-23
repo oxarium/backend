@@ -1900,6 +1900,9 @@ pub struct ChangeHalf {
     pub ready: bool,
     /// The person or the project bans the account (or it withdrew): no change.
     pub banned: bool,
+    /// The account's address before the change, if it had one.
+    #[serde(default)]
+    pub old_email: Option<String>,
 }
 
 /// Uses up the challenge `id` of an address change, mailed to `email` for
@@ -1928,6 +1931,8 @@ pub async fn confirm_change_half(
                                                   WHERE o.id = d.other) END, \
                          'ready', NOT EXISTS (SELECT 1 FROM auth_private.challenges o \
                                                WHERE o.id = d.other AND o.consumed_at IS NULL), \
+                         'old_email', (SELECT c.email FROM auth.consents c \
+                                        WHERE c.user_id = d.user_id AND c.project_id = $3), \
                          'banned', coalesce((SELECT {PERSON_STATUS} = 'banned' OR NOT ({act}) \
                                                FROM auth.users u \
                                                JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 \

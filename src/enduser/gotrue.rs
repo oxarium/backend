@@ -941,7 +941,7 @@ async fn verified_user(
         return Err(Error::otp_expired());
     }
     if flow.email_change() {
-        return changed_address(conn, code, flow, client).await;
+        return changed_address(state, ctx, conn, (code, flow), client).await;
     }
     // A sign-up's confirmation: outside (a typed code, a link), so the
     // account's address is confirmed and its waiting password starts, but
@@ -983,7 +983,13 @@ async fn verified_user(
 /// person, as `updateUserById` (docs/auth-parity.md). An address that a
 /// person or an account here has changes nothing and nothing merges; the
 /// answer is the same as while the other half waits.
-async fn changed_address(conn: &mut Conn, code: &LiveCode, flow: &LinkFlow, client: &Client) -> Result<User, Error> {
+async fn changed_address(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    (code, flow): (&LiveCode, &LinkFlow),
+    client: &Client,
+) -> Result<User, Error> {
     let project = client.row.project_id;
     let id = flow.x.ok_or(Error::otp_expired())?;
     let half = store::confirm_change_half(conn, id, &code.email, project).await?.ok_or(Error::otp_expired())?;
@@ -1006,6 +1012,10 @@ async fn changed_address(conn: &mut Conn, code: &LiveCode, flow: &LinkFlow, clie
         return Err(waits());
     }
     tracing::info!(%project, "an account took a new address");
+    if let Some(old) = half.old_email.as_deref().filter(|old| *old != half.new_email) {
+        let app = &client.branding.app_name;
+        crate::enduser::notices::address_changed(state, &ctx.tenant, ctx.lang(None), old, app);
+    }
     Ok(User {
         id: holder,
         email: half.new_email,

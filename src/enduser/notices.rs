@@ -51,6 +51,27 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str)
     queue(state, tenant, to, subject, &[&body, &help], "password_changed");
 }
 
+/// After an address change (auth.md "`updateUser`"), to the address the
+/// account had: also one that was never confirmed, which nobody asked. The
+/// new address is not named: the old one may be a stranger's.
+pub fn address_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Your email address for {app} was changed"),
+            format!("Your account at {app} uses another email address from now on; this one no longer signs in to it."),
+            "If you did not do this, contact the app's support now.".to_owned(),
+        ),
+        Lang::Id => (
+            format!("Alamat email Anda untuk {app} telah diganti"),
+            format!(
+                "Akun Anda di {app} kini memakai alamat email lain; alamat ini tidak lagi bisa dipakai untuk masuk."
+            ),
+            "Jika bukan Anda, segera hubungi dukungan aplikasi tersebut.".to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "address_changed");
+}
+
 /// After a contested sign-up was confirmed (auth.md "Sign-up"): two
 /// sign-ups with different passwords, so neither password was kept; the
 /// mail offers to set one.
