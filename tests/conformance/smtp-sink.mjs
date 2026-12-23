@@ -65,7 +65,15 @@ net
 
 http
 	.createServer((req, res) => {
-		const to = new URL(req.url, 'http://sink').searchParams.get('to')?.toLowerCase();
+		const url = new URL(req.url, 'http://sink');
+		if (url.pathname === '/template') {
+			// A magic-link mail with the code as well, as projects that sign in
+			// by code configure it (GoTrue's default mail has the link only).
+			res.setHeader('content-type', 'text/html');
+			res.end('<p>{{ .Token }}</p><p><a href="{{ .ConfirmationURL }}">Log in</a></p>');
+			return;
+		}
+		const to = url.searchParams.get('to')?.toLowerCase();
 		const all = mails.filter((m) => m.to === to);
 		const last = all.at(-1)?.body ?? '';
 		const link = last.match(/https?:\/\/[^\s"'<>]*token=[^\s"'<>]*/)?.[0] ?? null;

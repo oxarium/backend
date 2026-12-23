@@ -28,6 +28,11 @@
    "reason": "The same confirmation page: the first exchange is the page (200, HTML), not GoTrue's 303."
   },
   {
+   "step": "otp (*): *open the link",
+   "field": "1.*",
+   "reason": "The same page, when the step first sends the mail: GoTrue mails a new address a sign-up link (type=signup) and redirects at once; ours shows the confirmation page."
+  },
+  {
    "step": "otp: unknown email, no sign-up",
    "reason": "By design (auth.md, no enumeration): ours answers 200 {} whether or not the address has an account; GoTrue answers 422 otp_disabled for an unknown one."
   },
@@ -43,6 +48,43 @@
    "step": "token claims",
    "field": "note:*",
    "reason": "Gap, phase A: the access token gains role, aal, amr, session_id, app_metadata, user_metadata, is_anonymous and phone. Ours also carries sid, scope, env and attrs."
+  },
+  {
+   "field": "*.body:error_code",
+   "reason": "Defect, to fix: with X-Supabase-Api-Version 2024-01-01 GoTrue answers errors as {code, message}; ours sends {code, error_code, msg}. supabase-js reads code first, so the error code reaches the app either way, but not the text."
+  },
+  {
+   "field": "*.body:msg",
+   "reason": "The same error shape."
+  },
+  {
+   "field": "*.body:message",
+   "reason": "The same error shape."
+  },
+  {
+   "field": "*.api_version",
+   "reason": "Defect, minor: ours sends x-supabase-api-version on every answer, GoTrue only on errors. supabase-js reads it only on errors."
+  },
+  {
+   "field": "*identities[]*",
+   "reason": "Gap, phase A: identities (section 4). Ours lists none yet; GoTrue lists the email identity."
+  },
+  {
+   "field": "*user_metadata*",
+   "reason": "Gap, phase A: metadata per account. GoTrue copies the identity's data (email, email_verified, phone_verified, sub) into user_metadata; ours shows the person's name."
+  },
+  {
+   "field": "*.body:*confirmation_sent_at",
+   "reason": "Gap, phase A: confirmation_sent_at comes with sign-up and confirmations."
+  },
+  {
+   "field": "*.body:weak_password",
+   "reason": "Gap, phase A: weak_password (null unless the password policy flags it) comes with the password policy."
+  },
+  {
+   "step": "mfa.getAuthenticatorAssuranceLevel",
+   "field": "note:*",
+   "reason": "Gap, phase A: supabase-js reads the level from the token's aal and amr claims, which ours does not carry yet."
   }
  ]
 }
