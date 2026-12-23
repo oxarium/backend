@@ -235,7 +235,7 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
         let (state, key, email) = (state.clone(), key.clone(), email.clone());
         let password = if i == 12 { PASSWORD.to_owned() } else { format!("wrong guess {i}") };
         tasks.push(tokio::spawn(async move { sign_in(&state, "203.0.113.9:40000", &key, &email, &password).await }));
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let mut answers = Vec::new();
     for task in tasks {
@@ -256,49 +256,35 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
 
 #[tokio::test]
 async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
-    // One slow slot: five wrong guesses wait in the hash queue.
-    let (stack, key, email) = site(&[("TEST_ARGON2", "8192,10,1")]).await;
+    // One slot, held by the test: five wrong guesses wait in its queue.
+    let (stack, key, email) = site(&[("TEST_ARGON2", "64,1,1")]).await;
     let state = stack.app.state.clone();
     let hashed = state.passwords.hashes();
+    let slot = state.passwords.hold_slot().await;
     let wrong: Vec<_> = (0..5)
         .map(|i| {
             let (state, key, email) = (state.clone(), key.clone(), email.clone());
             tokio::spawn(async move {
                 let (status, body) = sign_in(&state, "203.0.113.9:40000", &key, &email, &format!("wrong {i}")).await;
-                (status, body["code"].as_str().map(str::to_owned), Instant::now())
+                (status, body["code"].as_str().map(str::to_owned))
             })
         })
         .collect();
-    // All five are counted (and wait for the one hash slot) before the sixth.
-    for _ in 0..800 {
-        if state.enduser.limits.guesses_in_flight() == 5 || wrong.iter().any(|t| t.is_finished()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let in_flight = state.enduser.limits.guesses_in_flight();
-    if in_flight != 5 {
-        let mut ended = Vec::new();
-        for task in wrong {
-            if task.is_finished() {
-                let (status, code, _) = task.await.unwrap();
-                ended.push((status, code));
-            }
-        }
-        panic!("{in_flight} guesses in flight, hashed {}, ended early: {ended:?}", state.passwords.hashes() - hashed);
+    while state.enduser.limits.guesses_in_flight() < 5 {
+        assert!(!wrong.iter().any(|t| t.is_finished()), "a guess ended before it was counted");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 
     // The right password, sixth: refused at once, without a hash.
     let (status, body) = sign_in(&state, "203.0.113.9:40000", &key, &email, PASSWORD).await;
-    let refused = Instant::now();
     assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_credentials")));
-    let mut last = refused;
+    assert_eq!(state.passwords.hashes() - hashed, 0, "nothing was hashed while the slot was held");
+
+    drop(slot);
     for task in wrong {
-        let (status, code, done) = task.await.unwrap();
+        let (status, code) = task.await.unwrap();
         assert_eq!((status, code.as_deref()), (StatusCode::BAD_REQUEST, Some("invalid_credentials")));
-        last = last.max(done);
     }
-    assert!(last > refused, "the right password was refused before the wrong ones finished hashing");
     assert_eq!(state.passwords.hashes() - hashed, 5, "only the five wrong guesses were hashed");
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, 0);
     stack.teardown().await;

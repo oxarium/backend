@@ -1878,12 +1878,15 @@ async fn forms_that_end_at_the_app_allow_its_origin_in_form_action() {
     site.stack.teardown().await;
 }
 
-/// Five wrong guesses wait in a one-slot hash queue, then the right password
-/// comes: it is refused at once, and only the five were hashed.
+/// Five wrong guesses wait behind a hashing slot the test holds, then the
+/// right password comes: it is refused at once, without a hash; once the
+/// slot is free, only the five are hashed.
 async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(String, String)]) {
+    let state = &site.stack.app.state;
     let mut admin = site.stack.admin().await;
     sqlx::query("DELETE FROM auth_private.attempts").execute(&mut admin).await.unwrap();
-    let hashed = site.stack.app.state.passwords.hashes();
+    let hashed = state.passwords.hashes();
+    let slot = state.passwords.hold_slot().await;
     let post = |password: String| {
         let mut browser = b.clone();
         let mut pairs = base.to_vec();
@@ -1895,20 +1898,18 @@ async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(S
     };
     let wrong = futures_util::future::join_all((0..5).map(|i| post(format!("wrong guess number {i}"))));
     let right = async {
-        // All five are counted before the sixth comes.
-        for _ in 0..400 {
-            if site.stack.app.state.enduser.limits.guesses_in_flight() == 5 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        while state.enduser.limits.guesses_in_flight() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(site.stack.app.state.enduser.limits.guesses_in_flight(), 5, "{path}: five guesses in flight");
-        post(PASSWORD.to_owned()).await
+        let status = post(PASSWORD.to_owned()).await;
+        assert_eq!(state.passwords.hashes() - hashed, 0, "{path}: nothing was hashed while the slot was held");
+        drop(slot);
+        status
     };
     let (wrong, right) = tokio::join!(wrong, right);
     assert_eq!(right, StatusCode::UNAUTHORIZED, "{path}: the right password beyond the limit");
     assert!(wrong.iter().all(|s| *s == StatusCode::UNAUTHORIZED), "{path}: {wrong:?}");
-    assert_eq!(site.stack.app.state.passwords.hashes() - hashed, 5, "{path}: only the five wrong guesses were hashed");
+    assert_eq!(state.passwords.hashes() - hashed, 5, "{path}: only the five wrong guesses were hashed");
 }
 
 #[tokio::test]
@@ -1917,7 +1918,7 @@ async fn every_password_check_counts_the_guesses_in_flight() {
     let site = Site::open_with(&[
         ("AUTH_GOOGLE_ISSUER", google.issuer()),
         ("OUTBOUND_ALLOW_HOSTS", google.host()),
-        ("TEST_ARGON2", "8192,10,1"),
+        ("TEST_ARGON2", "64,1,1"),
     ])
     .await;
     let ws = site.stack.owner.workspace_id;
