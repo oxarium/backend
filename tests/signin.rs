@@ -1028,10 +1028,10 @@ async fn brute_force_against_passwords_is_stopped() {
     }
     assert_eq!(attempt("203.0.113.14:1", "fajar@example.test", PASSWORD).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(asked(&site), 1, "one a day");
-    // Page loads per address: 600 a minute.
+    // Page loads per address: 600 a minute (10 more each second the loop takes).
     let mut flood = Browser::new("203.0.113.99:1");
     let mut limited = false;
-    for _ in 0..610 {
+    for _ in 0..2_000 {
         if site.get(&mut flood, &site.authorize_path("")).await.status == StatusCode::TOO_MANY_REQUESTS {
             limited = true;
             break;
@@ -1039,7 +1039,7 @@ async fn brute_force_against_passwords_is_stopped() {
     }
     assert!(limited, "page loads are limited per address");
     // Fifty trips of one limit in an hour: one auth.limit_tripped event.
-    for _ in 0..60 {
+    for _ in 0..200 {
         site.get(&mut flood, &site.authorize_path("")).await;
     }
     let mut events = Vec::new();
