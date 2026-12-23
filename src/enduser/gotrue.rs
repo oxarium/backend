@@ -1182,10 +1182,15 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
 /// project's or production's token hangs on stays.
 /// `$1` is the token's `sub`, the account's id; the rows hold the person's.
 fn sign_out_sql() -> String {
+    sign_out_sql_if("true")
+}
+
+/// [`sign_out_sql`] that ends nothing unless `guard` (SQL) holds.
+fn sign_out_sql_if(guard: &str) -> String {
     format!(
         "WITH who AS (SELECT {person} AS user_id), \
               gone AS (DELETE FROM auth_private.refresh_tokens \
-                        WHERE user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
+                        WHERE {guard} AND user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
                           AND ($5::text IS NULL OR env = $5::text) \
                           AND CASE $4::text WHEN 'local' THEN session_id = $3::uuid \
                                             WHEN 'others' THEN session_id <> $3::uuid ELSE true END \

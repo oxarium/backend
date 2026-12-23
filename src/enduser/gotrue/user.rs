@@ -10,9 +10,10 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use super::signup::{Refused, refused_answer};
-use super::{Error, answer, bearer, body, sign_out_sql};
+use super::{Error, answer, bearer, body};
 use crate::crypto::random_array;
 use crate::enduser::clients::Client;
+use crate::enduser::limits::Guess;
 use crate::enduser::pages::Lang;
 use crate::enduser::signin::{self, PasswordOutcome, Recheck};
 use crate::enduser::store;
@@ -56,65 +57,93 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
         return Err(Error::validation("Changing the email address is not available yet").into());
     }
     let project = client.row.project_id;
-    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    match store::gotrue_user(&mut conn, token.user_id, token.session_id, project).await? {
-        Some(found) if found.banned => return Err(Error::banned_bearer().into()),
-        Some(_) => {}
-        None => return Err(Error::session_not_found().into()),
-    }
     let password = b.password.filter(|p| !p.is_empty());
-    // Checked before anything is written: an error writes nothing.
-    let metadata = match b.data {
+    let changes = match b.data {
         Some(Value::Object(changes)) => Some(changes),
         Some(Value::Null) | None => None,
         Some(_) => return Err(Error::validation("data must be an object").into()),
     };
-    // Too much `data` is refused before a password is written: the
-    // password and `data` are two writes, and every refusal comes first.
-    if let Some(changes) = &metadata {
-        let fits = data_fits(&mut conn, project, token.user_id, token.session_id, changes).await?;
-        conn.rollback().await?;
-        if !fits {
+    let mut look = read_look(state, ctx, project, token.user_id, token.session_id).await?;
+    // Every refusal comes before the hash; the hash is made without a
+    // connection held, and written with the rest in one transaction.
+    if let Some(changes) = &changes
+        && !crate::enduser::token::user_metadata_fits(&merge(look.metadata.clone(), changes.clone()))
+    {
+        return Err(too_large());
+    }
+    // The guess of `current_password` is held until the password is written.
+    let (hash, _guess) = match password {
+        Some(password) => {
+            let wanted = Wanted { password, current: b.current_password, nonce: b.nonce };
+            let (hash, guess) = new_hash(state, ctx, &client, token.session_id, &look, wanted).await?;
+            (Some(hash), guess)
+        }
+        None => (None, None),
+    };
+    let sign_out = super::sign_out_sql_if(&store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb"));
+    // Another call may change the metadata between the read and the write:
+    // then it is read and merged once more.
+    for _ in 0..2 {
+        let read = changes.as_ref().map(|_| look.metadata.clone());
+        let merged = changes.as_ref().map(|c| merge(look.metadata.clone(), c.clone()));
+        if merged.as_ref().is_some_and(|m| !crate::enduser::token::user_metadata_fits(m)) {
             return Err(too_large());
         }
-    }
-    if let Some(password) = password {
-        drop(conn);
-        let wanted = Wanted { password, current: b.current_password, nonce: b.nonce };
-        change_password(state, ctx, &client, token.user_id, token.session_id, wanted).await?;
-        conn = connect(state, ctx.tenant.workspace_id).await?;
-    }
-    if let Some(changes) = metadata {
-        let current = store::lock_account_metadata(&mut conn, project, token.user_id, token.session_id)
-            .await?
-            .ok_or(Error::session_not_found())?;
-        let merged = merge(current, changes);
-        // Another call may have added to it meanwhile.
-        if !crate::enduser::token::user_metadata_fits(&merged) {
-            conn.rollback().await?;
-            return Err(too_large());
+        let read_text = read.as_ref().map(Value::to_string);
+        let others = hash.as_ref().map(|_| {
+            statement(
+                &sign_out,
+                crate::params![token.user_id, project, token.session_id, "others", None::<String>, read_text.clone()],
+            )
+        });
+        let update = store::AccountUpdate {
+            project,
+            sub: token.user_id,
+            session: token.session_id,
+            holder: look.holder,
+            email: look.email.as_deref().unwrap_or_default(),
+            client: client.id(),
+            hash: hash.as_deref(),
+            read: read.as_ref(),
+            metadata: merged.as_ref(),
+        };
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        match store::update_account(&mut conn, &update, others).await? {
+            store::Updated::Done(user) => {
+                if hash.is_some()
+                    && let Some(email) = &look.email
+                {
+                    crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), email);
+                }
+                return Ok(user);
+            }
+            store::Updated::Gone => return Err(Error::session_not_found().into()),
+            store::Updated::Changed => {
+                drop(conn);
+                look = read_look(state, ctx, project, token.user_id, token.session_id).await?;
+            }
         }
-        store::write_account_metadata(&mut conn, project, token.user_id, &merged).await?;
     }
-    match store::gotrue_user(&mut conn, token.user_id, token.session_id, project).await? {
-        Some(found) => Ok(found.user),
-        None => Err(Error::session_not_found().into()),
-    }
+    let msg = "The user changed meanwhile; try again";
+    Err(Error::new(StatusCode::CONFLICT, "conflict", msg).into())
 }
 
-/// Whether `changes` merged into the account's `user_metadata` fit. Opens
-/// a transaction block that the caller rolls back; an error leaves none
-/// open.
-async fn data_fits(
-    conn: &mut crate::wsdb::Conn,
+/// The account as the bearer call sees it, read once without a lock;
+/// `session_not_found` when the session or account is gone, the ban's
+/// answer when banned.
+async fn read_look(
+    state: &AppState,
+    ctx: &Ctx,
     project: Uuid,
     sub: Uuid,
     session: Uuid,
-    changes: &Map<String, Value>,
-) -> Result<bool, Refused> {
-    let current = store::lock_account_metadata(conn, project, sub, session).await?;
-    let Some(current) = current else { return Err(Error::session_not_found().into()) };
-    Ok(crate::enduser::token::user_metadata_fits(&merge(current, changes.clone())))
+) -> Result<store::PasswordChangeLook, Refused> {
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    match store::password_change_look(&mut conn, project, sub, session).await? {
+        Some(look) if look.banned => Err(Error::banned_bearer().into()),
+        Some(look) => Ok(look),
+        None => Err(Error::session_not_found().into()),
+    }
 }
 
 fn too_large() -> Refused {
@@ -129,22 +158,18 @@ struct Wanted {
     nonce: Option<String>,
 }
 
-/// `updateUser({ password })` (auth.md "Changing a password"): the
-/// account's own password, never compared with the person's. No connection
-/// is held while hashing.
-async fn change_password(
+/// `updateUser({ password })` (auth.md "Changing a password"): every
+/// check, then the hash of the account's own password, never compared with
+/// the person's. No connection is held while hashing.
+async fn new_hash(
     state: &AppState,
     ctx: &Ctx,
     client: &Client,
-    sub: Uuid,
     session: Uuid,
+    look: &store::PasswordChangeLook,
     wanted: Wanted,
-) -> Result<(), Refused> {
+) -> Result<(String, Option<Guess>), Refused> {
     let project = client.row.project_id;
-    let look = {
-        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        store::password_change_look(&mut conn, project, sub, session).await?.ok_or(Error::session_not_found())?
-    };
     let Some(email) = look.email.clone() else {
         let msg = "Updating password of an anonymous user without an email is not allowed";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
@@ -155,15 +180,14 @@ async fn change_password(
         return Err(Refused::Weak(reasons, min));
     }
     // `current_password`, when sent, is checked as a sign-in checks it:
-    // the same function and limits on failures. The guess is held until the
-    // password is written.
+    // the same function and limits on failures.
     let mut proven = look.recent;
-    let mut _guess = None;
+    let mut guess = None;
     if let Some(current) = wanted.current.filter(|c| !c.is_empty()) {
         let way = store::PasswordWay::Api;
         match signin::check_password(state, ctx, &email, current, Recheck::Here, Some(project), way).await? {
-            PasswordOutcome::Valid { guess, .. } => {
-                _guess = Some(guess);
+            PasswordOutcome::Valid { guess: held, .. } => {
+                guess = Some(held);
                 proven = true;
             }
             PasswordOutcome::TooMany => return Err(Error::rate_limited().into()),
@@ -190,26 +214,7 @@ async fn change_password(
         let msg = "New password should be different from the old password.";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "same_password", msg).into());
     }
-    let hash = state.passwords.hash(wanted.password).await?;
-    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let sign_out = sign_out_sql();
-    let others = statement(&sign_out, crate::params![sub, project, session, "others", None::<String>]);
-    let written = store::AccountPassword {
-        project,
-        sub,
-        session,
-        holder: look.holder,
-        email: &email,
-        hash: &hash,
-        client: client.id(),
-    };
-    // Written only while the caller's session lasts: a call that waited in
-    // the hashing queue does not outlive a password change that ended it.
-    if !store::set_account_password(&mut conn, &written, others).await? {
-        return Err(Error::session_not_found().into());
-    }
-    crate::enduser::notices::password_changed(state, &ctx.tenant, ctx.lang(None), &email);
-    Ok(())
+    Ok((state.passwords.hash(wanted.password).await?, guess))
 }
 
 /// The flow of a `reauthenticate` nonce: bound to the session that asked
@@ -256,15 +261,8 @@ async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
         return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
     }
     let project = client.row.project_id;
+    let look = read_look(state, ctx, project, token.user_id, token.session_id).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    match store::gotrue_user(&mut conn, token.user_id, token.session_id, project).await? {
-        Some(found) if found.banned => return Err(Error::banned_bearer().into()),
-        Some(_) => {}
-        None => return Err(Error::session_not_found().into()),
-    }
-    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id)
-        .await?
-        .ok_or(Error::session_not_found())?;
     let Some(email) = look.email else {
         let msg = "Reauthentication requires the user to have an email or a phone number";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
@@ -377,14 +375,17 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
         let msg = "The email identity stays as long as the account has its email address";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
     }
-    match store::delete_account_identity(&mut conn, project, token.user_id, token.session_id, look.holder, wanted)
-        .await?
-    {
-        Some(true) => {}
-        Some(false) => return Err(not_found()),
-        None => return Err(Error::session_not_found().into()),
+    // One statement under the session's lock, which counts again what is
+    // left: two calls at once cannot remove the last two ways in.
+    match store::unlink_identity(&mut conn, project, token.user_id, token.session_id, wanted).await? {
+        store::Unlinked::Removed => Ok(()),
+        store::Unlinked::Missing => Err(not_found()),
+        store::Unlinked::Last => {
+            let msg = "User must have at least 1 identity after unlinking";
+            Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "single_identity_not_deletable", msg).into())
+        }
+        store::Unlinked::Gone => Err(Error::session_not_found().into()),
     }
-    Ok(())
 }
 
 /// `data` merged into `user_metadata` at the top level; a key set to

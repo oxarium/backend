@@ -1638,68 +1638,15 @@ fn identities_json(project: &str) -> String {
     )
 }
 
-/// `unlinkIdentity`: removes the account's own identity `id` of a provider
-/// (never the person's, never `email` or `password`), under the caller's
-/// session ([`lock_session`]). Whether one went; `None` when the session
-/// is gone.
-pub async fn delete_account_identity(
-    conn: &mut Conn,
-    project: Uuid,
-    sub: Uuid,
-    session: Uuid,
-    holder: Uuid,
-    id: Uuid,
-) -> DbResult<Option<bool>> {
-    if !lock_session(conn, project, sub, session).await? {
-        return Ok(None);
-    }
-    let results = conn
-        .run(&[
-            statement(
-                "DELETE FROM auth.identities WHERE id = $1 AND project_id = $2 AND user_id = $3 \
-                    AND provider NOT IN ('email', 'password')",
-                params![id, project, holder],
-            ),
-            statement("COMMIT", Vec::new()),
-        ])
-        .await?;
-    Ok(Some(results.first().is_some_and(|r| affected(r) == 1)))
-}
-
-/// `updateUser({ data })`: opens a transaction block and locks the account
-/// `sub` of `project` while session `session` lasts; its own
-/// `user_metadata` (not the person's name and picture the user object
-/// shows). `None`: no such account, and the block is rolled back.
-/// [`write_account_metadata`] ends the block.
-pub async fn lock_account_metadata(
-    conn: &mut Conn,
-    project: Uuid,
-    sub: Uuid,
-    session: Uuid,
-) -> DbResult<Option<Value>> {
-    #[derive(Deserialize)]
-    struct Locked {
-        metadata: Value,
-    }
-    let sql = format!(
-        "SELECT jsonb_build_object('metadata', c.user_metadata) FROM auth.consents c \
-           JOIN auth_private.sessions s ON s.user_id = c.user_id \
-          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND s.id = $3 AND s.expires_at > now() AND {consented} \
-            FOR UPDATE OF c, s",
-        consented = super::users::consented("c"),
-    );
-    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![project, sub, session])]).await?;
-    let locked = results.last().map(rows::<Locked>).transpose()?.and_then(|r| r.into_iter().next());
-    if locked.is_none() {
-        conn.rollback().await?;
-    }
-    Ok(locked.map(|l| l.metadata))
-}
-
-/// What `updateUser({ password })` needs of the account `sub` of
-/// `project` while session `session` lasts ([`password_change_look`]).
+/// What `updateUser`, `reauthenticate` and `unlinkIdentity` need of the
+/// account `sub` of `project` while session `session` lasts, read once
+/// without a lock ([`password_change_look`]).
 #[derive(Debug, Deserialize)]
 pub struct PasswordChangeLook {
+    /// A ban (the person's or the project's) keeps it out.
+    pub banned: bool,
+    /// Its own `user_metadata` (`{}` when none).
+    pub metadata: Value,
     /// The `auth.users` row of the account (a person or a holder).
     pub holder: Uuid,
     /// Its address; none for an anonymous account.
@@ -1721,89 +1668,192 @@ pub async fn password_change_look(
 ) -> DbResult<Option<PasswordChangeLook>> {
     let sql = format!(
         "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
-                                   'recent', s.auth_time > now() - interval '10 minutes') \
+                                   'recent', s.auth_time > now() - interval '10 minutes', \
+                                   'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
+                                   'metadata', coalesce(c.user_metadata, '{{}}'::jsonb)) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
            LEFT JOIN auth_private.project_passwords pp ON pp.project_id = $1 AND pp.user_id = c.user_id \
-          WHERE s.id = $3 AND s.expires_at > now()"
+          WHERE s.id = $3 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
+        act = super::users::may_act(Some("$2")),
+        consented = super::users::consented("c"),
     );
     conn.query_opt(&sql, params![project, sub, session]).await
 }
 
-/// Opens a transaction block that locks the session `session` of the
-/// account `sub` of `project` while it lasts and the account has not
-/// withdrawn: every write of a bearer call stands under its session, so a
-/// call that waited (in the hashing queue) cannot write after another call
-/// ended its session. `false`: no such session, and no block is open.
-pub async fn lock_session(conn: &mut Conn, project: Uuid, sub: Uuid, session: Uuid) -> DbResult<bool> {
-    let sql = format!(
-        "SELECT jsonb_build_object('held', true) FROM auth_private.sessions s \
-           JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
-          WHERE s.id = $3 AND s.expires_at > now() AND {consented} \
-            FOR UPDATE OF s",
-        consented = super::users::consented("c"),
-    );
-    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![project, sub, session])]).await?;
-    let held = results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
-    if !held {
-        conn.rollback().await?;
-    }
-    Ok(held)
+/// SQL that holds while the session `s` of the account `sub` of project
+/// `p` lasts, the account has not withdrawn, and, unless `read` is NULL,
+/// its `user_metadata` is still `read` (all SQL expressions). Every write
+/// of a bearer call stands under it, after the session row was locked in
+/// the same transaction ([`update_account`]).
+pub fn session_guard(p: &str, sub: &str, s: &str, read: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM auth_private.sessions gs \
+                   JOIN auth.consents gc ON gc.user_id = gs.user_id AND gc.project_id = {p} \
+                                        AND coalesce(gc.subject, gc.user_id) = {sub} \
+                  WHERE gs.id = {s} AND gs.expires_at > now() AND {consented} \
+                    AND ({read} IS NULL OR coalesce(gc.user_metadata, '{{}}'::jsonb) = {read}))",
+        consented = super::users::consented("gc"),
+    )
 }
 
-/// A password that `updateUser({ password })` writes ([`set_account_password`]).
-pub struct AccountPassword<'a> {
+/// The lock that opens every write of a bearer call: the session row and
+/// the account's, `$1` project, `$2` sub, `$3` session, `$4` the metadata
+/// read (or NULL); answers whether the metadata is still that.
+fn session_lock_sql() -> String {
+    format!(
+        "SELECT jsonb_build_object('same', $4::jsonb IS NULL \
+                                           OR coalesce(c.user_metadata, '{{}}'::jsonb) = $4::jsonb) \
+           FROM auth_private.sessions s \
+           JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid \
+          WHERE s.id = $3::uuid AND s.expires_at > now() AND {consented} \
+            FOR UPDATE OF s, c",
+        consented = super::users::consented("c"),
+    )
+}
+
+/// What `updateUser` writes ([`update_account`]).
+pub struct AccountUpdate<'a> {
     pub project: Uuid,
     /// The account's id (the token's `sub`) and the token's session.
     pub sub: Uuid,
     pub session: Uuid,
-    /// The `auth.users` row of the account.
+    /// The `auth.users` row of the account, its address and the client.
     pub holder: Uuid,
     pub email: &'a str,
-    pub hash: &'a str,
-    /// The client that asked: only its waiting recovery codes end; a
-    /// project has no power beyond itself.
     pub client: &'a str,
+    /// The new password's hash, if any.
+    pub hash: Option<&'a str>,
+    /// The metadata as it was read, and as it is to be written.
+    pub read: Option<&'a Value>,
+    pub metadata: Option<&'a Value>,
 }
 
-/// `updateUser({ password })`, one transaction under the caller's session
-/// ([`lock_session`]; `false` when it is gone, and nothing is written):
-/// the account's own password (`set_by: user`); `sign_out` (the API's
-/// `signOut({ scope: "others" })` with its parameters) ends every other
-/// session of the account, a preview's too; a waiting address change and
-/// re-authentication of the account end, and so do the waiting recovery
-/// codes and links of its address from this client.
-pub async fn set_account_password(
+/// What [`update_account`] did.
+pub enum Updated {
+    /// Written; GoTrue's user object.
+    Done(Value),
+    /// The session is gone: nothing was written.
+    Gone,
+    /// The metadata changed since it was read: nothing was written.
+    Changed,
+}
+
+/// `updateUser` in one round trip and one transaction (auth.md
+/// "`updateUser`"): the session and account rows are locked first, and
+/// every write stands under [`session_guard`]. With a hash: the account's
+/// own password (`set_by: user`), `sign_out` (the API's `signOut({ scope:
+/// "others" })` with the guard, `$6` the metadata read), a waiting address
+/// change and re-authentication, and this client's waiting recovery codes
+/// of the address. With metadata: `user_metadata`, last. Then the user.
+pub async fn update_account(
     conn: &mut Conn,
-    p: &AccountPassword<'_>,
-    sign_out: crate::db::pgwire::Statement<'_>,
-) -> DbResult<bool> {
-    if !lock_session(conn, p.project, p.sub, p.session).await? {
-        return Ok(false);
+    u: &AccountUpdate<'_>,
+    sign_out: Option<crate::db::pgwire::Statement<'_>>,
+) -> DbResult<Updated> {
+    let read = u.read.map(Value::to_string);
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb");
+    let lock = session_lock_sql();
+    let password = format!(
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+         SELECT $1::uuid, $5::uuid, $6::text, 'user' WHERE {guard} \
+         ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'user', updated_at = now()"
+    );
+    let waiting = format!(
+        "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = $5::uuid \
+            AND kind IN ('email_change_current', 'email_change_new', 'reauthentication') AND {guard}"
+    );
+    let recovery = format!(
+        "UPDATE auth_private.codes SET consumed_at = now() \
+          WHERE email = $5::text AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL \
+            AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $6::text AND {guard}"
+    );
+    let metadata = format!(
+        "UPDATE auth.consents c SET user_metadata = $5::jsonb, updated_at = now() \
+          WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid AND {guard}"
+    );
+    let answer = gotrue_user_sql();
+    let mut statements = vec![statement(&lock, params![u.project, u.sub, u.session, read])];
+    if let Some(hash) = u.hash {
+        statements.push(statement(&password, params![u.project, u.sub, u.session, read, u.holder, hash]));
+        statements.extend(sign_out);
+        statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, u.holder]));
+        statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
     }
-    conn.run(&[
-        statement(
-            "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
-             VALUES ($1, $2, $3, 'user') \
-             ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'user', updated_at = now()",
-            params![p.project, p.holder, p.hash],
-        ),
-        sign_out,
-        statement(
-            "DELETE FROM auth_private.challenges WHERE project_id = $1 AND user_id = $2 \
-                AND kind IN ('email_change_current', 'email_change_new', 'reauthentication')",
-            params![p.project, p.holder],
-        ),
-        statement(
-            "UPDATE auth_private.codes SET consumed_at = now() \
-              WHERE email = $1 AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL \
-                AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $2",
-            params![p.email, p.client],
-        ),
-        statement("COMMIT", Vec::new()),
-    ])
-    .await?;
-    Ok(true)
+    if let Some(new) = u.metadata {
+        statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
+    }
+    statements.push(statement(&answer, params![u.sub, u.session, u.project]));
+    let results = conn.run(&statements).await?;
+    let same = results.first().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    let Some(same) = same else { return Ok(Updated::Gone) };
+    if same["same"] != Value::Bool(true) {
+        return Ok(Updated::Changed);
+    }
+    let user = results.last().map(rows::<BearerUser>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(user.map_or(Updated::Gone, |found| Updated::Done(found.user)))
+}
+
+/// What [`unlink_identity`] did.
+pub enum Unlinked {
+    Removed,
+    /// Not the account's own provider identity.
+    Missing,
+    /// It was the last way in.
+    Last,
+    /// The session is gone.
+    Gone,
+}
+
+/// `unlinkIdentity` in one round trip and one transaction: the session and
+/// account rows are locked first; the account's own provider identity `id`
+/// goes only while another way in stays (another identity, the address, or
+/// the account's password), counted after the lock, so two calls at once
+/// cannot remove the last two.
+pub async fn unlink_identity(conn: &mut Conn, project: Uuid, sub: Uuid, session: Uuid, id: Uuid) -> DbResult<Unlinked> {
+    #[derive(Deserialize)]
+    struct Done {
+        found: bool,
+        removed: bool,
+    }
+    let lock = session_lock_sql();
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb");
+    let delete = format!(
+        "WITH target AS ( \
+                SELECT i.id, i.user_id FROM auth.identities i \
+                 WHERE i.id = $4::uuid AND i.project_id = $1::uuid AND i.provider NOT IN ('email', 'password') \
+                   AND i.user_id = (SELECT c.user_id FROM auth.consents c \
+                                     WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid) \
+                   AND {guard}), \
+              gone AS ( \
+                DELETE FROM auth.identities i USING target t \
+                 WHERE i.id = t.id \
+                   AND (SELECT count(*) FROM auth.identities o \
+                         WHERE o.user_id = t.user_id AND o.project_id = $1::uuid AND o.id <> t.id \
+                           AND o.provider NOT IN ('email', 'password')) \
+                     + (SELECT count(*) FROM auth.consents a \
+                         WHERE a.user_id = t.user_id AND a.project_id = $1::uuid AND a.email IS NOT NULL) \
+                     + (SELECT count(*) FROM auth_private.project_passwords pp \
+                         WHERE pp.user_id = t.user_id AND pp.project_id = $1::uuid) >= 1 \
+                RETURNING i.id) \
+         SELECT jsonb_build_object('found', EXISTS (SELECT 1 FROM target), 'removed', EXISTS (SELECT 1 FROM gone))"
+    );
+    let results = conn
+        .run(&[
+            statement(&lock, params![project, sub, session, None::<String>]),
+            statement(&delete, params![project, sub, session, id]),
+        ])
+        .await?;
+    let held = results.first().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
+    if !held {
+        return Ok(Unlinked::Gone);
+    }
+    let done = results.get(1).map(rows::<Done>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(match done {
+        Some(Done { removed: true, .. }) => Unlinked::Removed,
+        Some(Done { found: true, .. }) => Unlinked::Last,
+        _ => Unlinked::Missing,
+    })
 }
 
 /// The live nonce of `reauthenticate` with `flow` (bound to its session)
@@ -1849,18 +1899,6 @@ pub async fn signup_offer(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbRe
     Ok(found.is_some_and(|f| f.offer))
 }
 
-/// Writes the account's `user_metadata` and commits the block that
-/// [`lock_account_metadata`] opened.
-pub async fn write_account_metadata(conn: &mut Conn, project: Uuid, sub: Uuid, metadata: &Value) -> DbResult<()> {
-    let sql = format!(
-        "UPDATE auth.consents c SET user_metadata = $3::jsonb, updated_at = now() \
-          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2"
-    );
-    conn.run(&[statement(&sql, params![project, sub, metadata.to_string()]), statement("COMMIT", Vec::new())])
-        .await
-        .map(|_| ())
-}
-
 /// The user of a GoTrue bearer token: its object, or that a ban (the
 /// person's or the project's) keeps it out.
 #[derive(Debug, Deserialize)]
@@ -1878,7 +1916,12 @@ pub async fn gotrue_user(
     session_id: Uuid,
     project_id: Uuid,
 ) -> DbResult<Option<BearerUser>> {
-    let sql = format!(
+    conn.query_opt(&gotrue_user_sql(), params![sub, session_id, project_id]).await
+}
+
+/// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project.
+fn gotrue_user_sql() -> String {
+    format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
@@ -1886,8 +1929,7 @@ pub async fn gotrue_user(
         user = gotrue_user_json("$3::uuid"),
         act = super::users::may_act(Some("$1")),
         consented = super::users::consented("c"),
-    );
-    conn.query_opt(&sql, params![sub, session_id, project_id]).await
+    )
 }
 
 /// Makes `auth.project_roles` the control plane's list of the projects'

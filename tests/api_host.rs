@@ -1664,8 +1664,17 @@ async fn update_user_merges_data() {
     );
     let r = put(json!({ "phone": "6281234567890" })).await;
     assert_eq!(r.body["code"], "phone_provider_disabled", "{}", r.text);
+    // Two changes at once: each one that was answered is kept (the write
+    // stands under the metadata it read, and reads again when it changed).
+    let (one, two) = tokio::join!(put(json!({ "data": { "one": 1 } })), put(json!({ "data": { "two": 2 } })));
     let r = site.get_user(&site.a, "", &access).await;
     assert_eq!(r.body["user_metadata"]["plan"], "free", "{}", r.text);
+    for (answer, key) in [(one, "one"), (two, "two")] {
+        assert!(matches!(answer.status, StatusCode::OK | StatusCode::CONFLICT), "{}", answer.text);
+        if answer.status == StatusCode::OK {
+            assert!(r.body["user_metadata"].get(key).is_some(), "{key} was answered but lost: {}", r.text);
+        }
+    }
     site.stack.teardown().await;
 }
 
