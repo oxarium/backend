@@ -99,10 +99,11 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     // An address change only asks: two mails, written before the rest, so
     // a refusal for the mail limits writes nothing else.
     let mut asked_change = None;
+    let mut keep = Vec::new();
     if let Some(new) = new_email.filter(|new| look.email.as_deref() != Some(new.as_str())) {
         let redirect =
             super::redirect_of(ctx, &client, super::query(raw_query).get("redirect_to").map(String::as_str))?;
-        request_change(state, ctx, &client, token.user_id, &look, &new, redirect).await?;
+        keep = request_change(state, ctx, &client, (token.user_id, token.session_id), &look, &new, redirect).await?;
         asked_change = Some(new);
     }
     let column = store::metadata_column(preview);
@@ -133,6 +134,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
             read: read.as_ref(),
             metadata: merged.as_ref(),
             preview,
+            keep: &keep,
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
@@ -170,16 +172,19 @@ async fn request_change(
     state: &AppState,
     ctx: &Ctx,
     client: &Client,
-    sub: Uuid,
+    (sub, session): (Uuid, Uuid),
     look: &store::PasswordChangeLook,
     new: &str,
     redirect: String,
-) -> Result<(), Refused> {
+) -> Result<Vec<Uuid>, Refused> {
     let current = look.email.as_deref().filter(|_| look.confirmed);
     let (new_id, current_id) = {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        store::request_email_change(&mut conn, client.row.project_id, sub, current, new).await?
+        store::request_email_change(&mut conn, client.row.project_id, sub, session, current, new)
+            .await?
+            .ok_or(Error::session_not_found())?
     };
+    let asked = std::iter::once(new_id).chain(current_id).collect();
     let mut mails = vec![(new, new_id)];
     if let (Some(current), Some(id)) = (current, current_id) {
         mails.push((current, id));
@@ -223,7 +228,7 @@ async fn request_change(
             Err(signin::CodeError::App(err)) => return Err(err.into()),
         }
     }
-    Ok(())
+    Ok(asked)
 }
 
 /// The account as the bearer call sees it, read once without a lock;

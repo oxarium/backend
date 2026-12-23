@@ -895,7 +895,14 @@ async fn attempt_typed(
     email: &str,
     kind: &str,
 ) -> Result<Option<LiveCode>, Error> {
-    let place = json!({ "c": client.id(), "e": env_of(ctx).as_str(), "p": ctx.preview() });
+    // The code's own kind too (`t`), so that codes of one address for
+    // different things neither hide one another nor use up each other's
+    // attempts: an address change's, a recovery's, or none for a sign-in.
+    let made_for = match kind {
+        "email_change" | "recovery" => Some(kind),
+        _ => None,
+    };
+    let place = json!({ "c": client.id(), "e": env_of(ctx).as_str(), "p": ctx.preview(), "t": made_for });
     let purpose = if kind == "recovery" { "password" } else { "signin" };
     // The JSON cast only where the prefix is ours: Postgres may evaluate
     // the conditions in any order.
@@ -984,6 +991,9 @@ async fn changed_address(conn: &mut Conn, code: &LiveCode, flow: &LinkFlow, clie
         let msg = "Confirmation link accepted. Please proceed to confirm link sent to the other email";
         Error::new(StatusCode::OK, "200", msg)
     };
+    if half.banned {
+        return Err(Error::banned());
+    }
     if !half.ready || store::address_taken(conn, project, &half.new_email).await? {
         return Err(waits());
     }

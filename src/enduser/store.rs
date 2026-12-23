@@ -1740,6 +1740,9 @@ pub struct AccountUpdate<'a> {
     /// At a preview: the metadata is `preview_user_metadata`, and nothing
     /// else is written (the caller sends no hash).
     pub preview: bool,
+    /// The challenges of an address change asked in the same call: a new
+    /// password ends every other waiting change, not these.
+    pub keep: &'a [Uuid],
 }
 
 /// What [`update_account`] did.
@@ -1779,7 +1782,8 @@ pub async fn update_account(
     );
     let waiting = format!(
         "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = {row} \
-            AND kind IN ('email_change_current', 'email_change_new', 'reauthentication') AND {guard}"
+            AND kind IN ('email_change_current', 'email_change_new', 'reauthentication') AND {guard} \
+            AND NOT (id = ANY($5::uuid[]))"
     );
     let recovery = format!(
         "UPDATE auth_private.codes SET consumed_at = now() \
@@ -1795,7 +1799,8 @@ pub async fn update_account(
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
         statements.extend(sign_out);
-        statements.push(statement(&waiting, params![u.project, u.sub, u.session, read]));
+        let keep = format!("{{{}}}", u.keep.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
+        statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, keep]));
         statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
     }
     if let Some(new) = u.metadata {
@@ -1814,39 +1819,48 @@ pub async fn update_account(
 
 /// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):
 /// `email_change_new` to `new` and, when the account has a confirmed
-/// address, `email_change_current` to `current`; both of one request (`pair`
-/// in `data`), 24 h. A request replaces the account's waiting one. Answers
-/// their ids, the new one's first.
+/// address, `email_change_current` to `current`; 24 h, each holding the
+/// other's id (`other` in `data`). A request replaces the account's waiting
+/// one. Written only while the caller's session lasts, as every bearer
+/// write ([`session_guard`]): `None` when it is gone. Else their ids, the
+/// new one's first.
 pub async fn request_email_change(
     conn: &mut Conn,
     project: Uuid,
     sub: Uuid,
+    session: Uuid,
     current: Option<&str>,
     new: &str,
-) -> DbResult<(Uuid, Option<Uuid>)> {
-    let (pair, new_id) = (Uuid::now_v7().to_string(), Uuid::now_v7());
+) -> DbResult<Option<(Uuid, Option<Uuid>)>> {
+    let new_id = Uuid::now_v7();
     let current_id = current.map(|_| Uuid::now_v7());
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb", "user_metadata");
     // The account's row as it is now, by its id (`sub`).
     let row =
         format!("(SELECT c.user_id FROM auth.consents c WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid)");
-    let insert = format!(
-        "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, data, expires_at) \
-         SELECT $3::uuid, $4::text, $1::uuid, {row}, $5::text, jsonb_build_object('pair', $6::text), \
-                now() + interval '24 hours'"
-    );
+    let lock = session_lock_sql("user_metadata");
     let delete = format!(
         "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = {row} \
-            AND kind IN ('email_change_current', 'email_change_new')"
+            AND kind IN ('email_change_current', 'email_change_new') AND {guard}"
+    );
+    let insert = format!(
+        "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, data, expires_at) \
+         SELECT $4::uuid, $5::text, $1::uuid, {row}, $6::text, jsonb_build_object('other', $7::uuid), \
+                now() + interval '24 hours' \
+          WHERE {guard}"
     );
     let mut statements = vec![
-        statement(&delete, params![project, sub]),
-        statement(&insert, params![project, sub, new_id, "email_change_new", new, pair.clone()]),
+        statement(&lock, params![project, sub, session, None::<String>]),
+        statement(&delete, params![project, sub, session]),
+        statement(&insert, params![project, sub, session, new_id, "email_change_new", new, current_id]),
     ];
     if let (Some(id), Some(current)) = (current_id, current) {
-        statements.push(statement(&insert, params![project, sub, id, "email_change_current", current, pair.clone()]));
+        statements
+            .push(statement(&insert, params![project, sub, session, id, "email_change_current", current, new_id]));
     }
-    conn.run(&statements).await?;
-    Ok((new_id, current_id))
+    let results = conn.run(&statements).await?;
+    let held = results.first().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
+    Ok(held.then_some((new_id, current_id)))
 }
 
 /// What confirming one half of an address change did.
@@ -1858,12 +1872,13 @@ pub struct ChangeHalf {
     pub new_email: String,
     /// Every half of the request is confirmed now.
     pub ready: bool,
+    /// The person or the project bans the account (or it withdrew): no change.
+    pub banned: bool,
 }
 
 /// Uses up the challenge `id` of an address change, mailed to `email` for
-/// `project`. The halves of its request are locked first, so of two
-/// confirmations at once the second sees the first. `None` when it is not
-/// live.
+/// `project`. Both halves are locked first, by id, so of two confirmations
+/// at once the second sees the first. `None` when it is not live.
 pub async fn confirm_change_half(
     conn: &mut Conn,
     id: Uuid,
@@ -1871,25 +1886,30 @@ pub async fn confirm_change_half(
     project: Uuid,
 ) -> DbResult<Option<ChangeHalf>> {
     let lock = "SELECT 1 FROM auth_private.challenges \
-                 WHERE data ->> 'pair' = (SELECT data ->> 'pair' FROM auth_private.challenges WHERE id = $1) \
-                   AND kind IN ('email_change_current', 'email_change_new') \
+                 WHERE id = $1 OR id = (SELECT (data ->> 'other')::uuid FROM auth_private.challenges WHERE id = $1) \
                  ORDER BY id FOR UPDATE";
-    let done = "WITH done AS ( \
+    let done = format!(
+        "WITH done AS ( \
                   UPDATE auth_private.challenges SET consumed_at = now() \
                    WHERE id = $1 AND email = $2 AND project_id = $3 \
                      AND kind IN ('email_change_current', 'email_change_new') \
                      AND consumed_at IS NULL AND expires_at > now() \
-                  RETURNING id, user_id, data ->> 'pair' AS pair) \
+                  RETURNING id, kind, user_id, email, (data ->> 'other')::uuid AS other) \
                 SELECT jsonb_build_object( \
                          'holder', d.user_id, \
-                         'new_email', (SELECT o.email FROM auth_private.challenges o \
-                                        WHERE o.data ->> 'pair' = d.pair AND o.kind = 'email_change_new'), \
+                         'new_email', CASE WHEN d.kind = 'email_change_new' THEN d.email \
+                                           ELSE (SELECT o.email FROM auth_private.challenges o \
+                                                  WHERE o.id = d.other) END, \
                          'ready', NOT EXISTS (SELECT 1 FROM auth_private.challenges o \
-                                               WHERE o.data ->> 'pair' = d.pair AND o.id <> d.id \
-                                                 AND o.kind IN ('email_change_current', 'email_change_new') \
-                                                 AND o.consumed_at IS NULL)) \
-                  FROM done d";
-    let results = conn.run(&[statement(lock, params![id]), statement(done, params![id, email, project])]).await?;
+                                               WHERE o.id = d.other AND o.consumed_at IS NULL), \
+                         'banned', coalesce((SELECT {PERSON_STATUS} = 'banned' OR NOT ({act}) \
+                                               FROM auth.users u \
+                                               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 \
+                                              WHERE u.id = d.user_id), true)) \
+                  FROM done d",
+        act = super::users::may_act(None),
+    );
+    let results = conn.run(&[statement(lock, params![id]), statement(&done, params![id, email, project])]).await?;
     Ok(results.last().map(rows::<ChangeHalf>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 

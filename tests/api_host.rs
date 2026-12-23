@@ -2172,3 +2172,100 @@ async fn an_address_change_needs_both_addresses() {
     assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
     site.stack.teardown().await;
 }
+
+/// An address change asked by the user (`PUT /auth/v1/user { email }`) with a fresh session; returns the bearer.
+async fn ask_change(site: &Site, to: &str, extra: Value) -> String {
+    let r = site.sign_in(&site.a, "").await;
+    let bearer = format!("Bearer {}", r.body["access_token"].as_str().unwrap());
+    let mut body = json!({ "email": to });
+    body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&api_host(&site.a), Method::PUT, "/auth/v1/user", &headers, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    bearer
+}
+
+async fn confirm_change(site: &Site, email: &str, code: &str) -> Answer {
+    let body = json!({ "email": email, "token": code, "type": "email_change" });
+    site.call(&api_host(&site.a), Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(body)).await
+}
+
+fn consents_with(email: &str) -> String {
+    format!("SELECT count(*) FROM auth.consents WHERE email = '{email}'")
+}
+
+/// A new password in the same call as an address change ends every other waiting change, not the one just asked;
+/// a sign-in code of the same address is taken apart from the change's.
+#[tokio::test]
+async fn an_address_change_with_a_new_password_keeps_its_own_mails() {
+    let site = site().await;
+    const NEW: &str = "ana.moved@example.test";
+    ask_change(&site, NEW, json!({ "password": "a brand new long passphrase" })).await;
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    // A sign-in code of the same address neither hides the change's code nor is hidden by it.
+    site.age_mails().await;
+    let key = [("apikey", site.a.as_str())];
+    let host = api_host(&site.a);
+    let otp = json!({ "email": EMAIL, "create_user": false });
+    assert_eq!(site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(otp)).await.status, StatusCode::OK);
+    let (sign_in, _) = site.mail(EMAIL);
+    assert_ne!(sign_in, to_current);
+    let wrong = json!({ "email": EMAIL, "token": to_current, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(wrong)).await;
+    assert_eq!(r.body["code"], "otp_expired", "a change's code is no sign-in: {}", r.text);
+    let right = json!({ "email": EMAIL, "token": sign_in, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(right)).await;
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+    let r = confirm_change(&site, EMAIL, &to_current).await;
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
+    site.stack.teardown().await;
+}
+
+/// A banned account (the project's ban, then the person's) whose halves are both confirmed: `user_banned`, no
+/// session, no change.
+#[tokio::test]
+async fn a_banned_account_does_not_change_its_address() {
+    let site = site().await;
+    const NEW: &str = "ana.banned@example.test";
+    for ban in [
+        format!("UPDATE auth.consents SET banned_until = 'infinity' WHERE project_id = '{}'", site.a_id),
+        format!(
+            "UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day' WHERE email = '{EMAIL}'"
+        ),
+    ] {
+        site.age_mails().await;
+        ask_change(&site, NEW, json!({})).await;
+        let (to_new, _) = site.mail(NEW);
+        let (to_current, _) = site.mail(EMAIL);
+        assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+        let mut admin = site.stack.admin().await;
+        sqlx::query(sqlx::AssertSqlSafe(ban.clone())).execute(&mut admin).await.unwrap();
+        let r = confirm_change(&site, EMAIL, &to_current).await;
+        assert_eq!(r.body["code"], "user_banned", "{ban}: {}", r.text);
+        assert!(r.body["access_token"].is_null(), "{}", r.text);
+        assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 0, "{ban}");
+        sqlx::query("UPDATE auth.consents SET banned_until = NULL").execute(&mut admin).await.unwrap();
+        sqlx::query("UPDATE auth.users SET status = 'active', banned_until = NULL").execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+    }
+    site.stack.teardown().await;
+}
+
+/// Both halves confirmed at the same moment: one change, one session.
+#[tokio::test]
+async fn two_confirmations_at_once_make_one_change() {
+    let site = site().await;
+    const NEW: &str = "ana.race@example.test";
+    ask_change(&site, NEW, json!({})).await;
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    let (one, two) = tokio::join!(confirm_change(&site, NEW, &to_new), confirm_change(&site, EMAIL, &to_current));
+    let sessions = [&one, &two].iter().filter(|r| r.body["access_token"].is_string()).count();
+    let waits = [&one, &two].iter().filter(|r| r.body["code"] == "200").count();
+    assert_eq!((sessions, waits), (1, 1), "{} / {}", one.text, two.text);
+    assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
+    site.stack.teardown().await;
+}
