@@ -225,6 +225,10 @@ pub enum PasswordWay {
     Api,
     /// The workspace's pages: the person and their password.
     Pages,
+    /// A closed project's API: as [`Self::Api`], but the person only when
+    /// an account with the address is here, joined or waiting; a person
+    /// without one is an unknown address (auth.md `signup`, rule 5).
+    ApiClosed,
 }
 
 /// With `project`, the user reads `banned` while that project bans them.
@@ -249,7 +253,11 @@ pub async fn password_check(
                             AND NOT EXISTS (SELECT 1 FROM auth_private.challenges ch \
                                              WHERE ch.kind = 'signup' AND ch.project_id = $4::uuid \
                                                AND ch.user_id = c.user_id AND ch.consumed_at IS NULL)), \
-                        (SELECT u.id FROM auth.users u WHERE u.email = $1)) AS id), \
+                        (SELECT u.id FROM auth.users u \
+                          WHERE u.email = $1 \
+                            AND (NOT $6::boolean \
+                                 OR EXISTS (SELECT 1 FROM auth.consents w \
+                                             WHERE w.project_id = $4::uuid AND w.email = $1)))) AS id), \
               pw AS (SELECT hash, project_id FROM ( \
                        SELECT pp.hash, pp.project_id, 0 AS o FROM auth_private.project_passwords pp \
                         WHERE $5::boolean AND pp.project_id = $4::uuid AND pp.user_id = (SELECT id FROM who) \
@@ -272,8 +280,9 @@ pub async fn password_check(
                               WHERE kind = 'password_address' AND key = decode($3, 'hex') AND at > now() - interval '{window} minutes'))",
         user = user_json_in("$4::uuid"),
     );
-    let api = way == PasswordWay::Api;
-    conn.query_one(&sql, params![email, user_key, address_key, project, api]).await
+    let api = way != PasswordWay::Pages;
+    let closed = way == PasswordWay::ApiClosed;
+    conn.query_one(&sql, params![email, user_key, address_key, project, api, closed]).await
 }
 
 /// Counts a failed password attempt for the user (by email) and the address.
@@ -573,6 +582,8 @@ pub struct Opening<'a> {
     pub rehash: Option<&'a Rehash>,
     /// [`give_back_bans`] of the project, for an account made here.
     pub give_back: (String, Vec<Option<String>>),
+    /// The project takes new accounts; else only an account it has opens.
+    pub open: bool,
 }
 
 /// Opens a session ([`create_session`]) with the user's consent to the
@@ -583,13 +594,14 @@ pub struct Opening<'a> {
 pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<Granted>> {
     let (s, r) = (&o.session, &o.refresh);
     let parts = session_statements(s);
-    let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)");
+    let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)", o.open);
     let (refresh, refresh_params) = insert_refresh(r);
     let answer = format!(
         "SELECT jsonb_build_object({granted}, 'profile', {profile}) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
-          WHERE t.id = $1",
+          WHERE t.id = $1 \
+            AND EXISTS (SELECT 1 FROM auth.consents ac WHERE ac.user_id = t.user_id AND ac.project_id = t.project_id)",
         granted = token_granted(),
         profile = gotrue_user_json("t.project_id"),
     );
@@ -685,16 +697,36 @@ pub async fn consent(
     user: &User,
     project_id: Uuid,
     scopes: &str,
+    open: bool,
 ) -> DbResult<Consented> {
     let (give_back, params) = give_back_bans(macs, &user.email, Some(project_id));
     let results = conn
         .run(&[
-            statement(&consent_sql("true"), params![user.id, project_id, scopes, Uuid::now_v7()]),
+            statement(&consent_sql("true", open), params![user.id, project_id, scopes, Uuid::now_v7()]),
             statement(&give_back, params),
+            statement(
+                "SELECT jsonb_build_object('here', EXISTS (SELECT 1 FROM auth.consents \
+                                                            WHERE user_id = $1 AND project_id = $2 \
+                                                              AND withdrawn_at IS NULL))",
+                params![user.id, project_id],
+            ),
         ])
         .await?;
     let affected = |i: usize| results.get(i).map_or(0, crate::wsdb::affected);
-    Ok(Consented { told: affected(0) == 1, banned: affected(1) > 0 })
+    let here = results.get(2).map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    let here = here.and_then(|v| v["here"].as_bool()).unwrap_or(false);
+    Ok(Consented { told: affected(0) == 1, banned: affected(1) > 0, here })
+}
+
+/// Whether `user` has an account in `project` (withdrawn or not).
+pub async fn has_account(conn: &mut Conn, user: Uuid, project: Uuid) -> DbResult<bool> {
+    let found: Option<Value> = conn
+        .query_opt(
+            "SELECT jsonb_build_object('here', true) FROM auth.consents WHERE user_id = $1 AND project_id = $2",
+            params![user, project],
+        )
+        .await?;
+    Ok(found.is_some())
 }
 
 /// What [`consent`] did.
@@ -704,16 +736,23 @@ pub struct Consented {
     pub told: bool,
     /// A kept ban of the project came back to the account: it may not go on.
     pub banned: bool,
+    /// The person has an account in the project now (a closed project makes
+    /// none: auth.md `signup`).
+    pub here: bool,
 }
 
 /// The statement of [`consent`] (`$1` user, `$2` project, `$3` scopes, `$4`
-/// the event's id), recorded only when `only_if` holds.
-fn consent_sql(only_if: &str) -> String {
+/// the event's id), recorded only when `only_if` holds. The one place that
+/// makes an account for a person: without `open` (the project takes no new
+/// accounts) only one the project has is given again.
+fn consent_sql(only_if: &str, open: bool) -> String {
     format!(
         "WITH c AS (INSERT INTO auth.consents AS prior (user_id, project_id, scopes, subject) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), \
                            CASE WHEN {taken} THEN gen_random_uuid() END \
                      WHERE {only_if} \
+                       AND ({open} OR EXISTS (SELECT 1 FROM auth.consents e \
+                                               WHERE e.user_id = $1::uuid AND e.project_id = $2::uuid)) \
                     ON CONFLICT (user_id, project_id) DO UPDATE \
                        SET withdrawn_at = NULL, scopes = EXCLUDED.scopes, updated_at = now() \
                      WHERE prior.withdrawn_at IS NOT NULL RETURNING *) \

@@ -1984,3 +1984,61 @@ async fn a_typed_code_is_taken_where_it_belongs() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     site.stack.teardown().await;
 }
+
+/// auth.md `signup`: a closed project takes no new account in any way. A person of the workspace without an account
+/// there is an unknown address: their password is `invalid_credentials`, a mailed code makes no account. A person
+/// whose account waits there still comes in.
+#[tokio::test]
+async fn a_closed_project_takes_no_new_account() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    const OUTSIDER: &str = "outsider@example.test";
+    const AWAITED: &str = "awaited@example.test";
+    let hash = site.stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    for email in [OUTSIDER, AWAITED] {
+        let person = site.stack.user(email).await;
+        sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
+            .bind(person)
+            .bind(&hash)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+    // A stranger's sign-up (with PKCE, so an account waits) for AWAITED's address, then the project closes.
+    let challenge = s256(&"f".repeat(43));
+    let body = json!({ "email": AWAITED, "password": "violet lantern orbit seven", "code_challenge": challenge,
+                       "code_challenge_method": "s256" });
+    let r = site
+        .call(&api_host(&site.a), Method::POST, "/auth/v1/signup", &[("apikey", site.a.as_str())], Some(body))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let set = json!({ "api_auth": { "signup": "closed" } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let accounts = |email: &str| format!("SELECT count(*) FROM auth.consents WHERE email = '{email}'");
+
+    let r = site.password_at_a(OUTSIDER, PASSWORD).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("invalid_credentials")),
+        "{}",
+        r.text
+    );
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": OUTSIDER }))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    if let Some(mail) = mails.iter().rev().find(|m| m.to == OUTSIDER) {
+        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+        let verify = json!({ "email": OUTSIDER, "token": code.unwrap(), "type": "email" });
+        let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+        assert_ne!(r.status, StatusCode::OK, "a mailed code makes no account: {}", r.text);
+    }
+    assert_eq!(site.stack.scalar(&accounts(OUTSIDER)).await, 0, "no account was made");
+
+    let r = site.password_at_a(AWAITED, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "the account that waits is the project's: {}", r.text);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}

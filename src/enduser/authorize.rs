@@ -175,6 +175,18 @@ fn banned(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang, flow: &
     html(StatusCode::FORBIDDEN, page.render(title, &ctx.brand(Some(client))))
 }
 
+/// A closed project and a person without an account there (auth.md
+/// `signup`): "this app takes no new users".
+fn closed(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang, flow: &Flow) -> Response {
+    let mut page = Page::new(lang);
+    let title = page.t(T::SignIn);
+    page.h1(title);
+    page.error(Some(page.t(T::NoNewUsers)));
+    let fresh = Flow { fresh: true, ..flow.clone() };
+    page.link(&format!("/signin?flow={}", ctx.macs.flow(&fresh)), page.t(T::UseAnotherAccount));
+    html(StatusCode::FORBIDDEN, page.render(title, &ctx.brand(Some(client))))
+}
+
 /// Issues the authorization code of a signed-in, consented flow and sends
 /// the browser back to the app (with `cookies`, e.g. a new SSO session).
 pub async fn finish(
@@ -366,7 +378,9 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Ok(_) => {}
         Err(err) => return failure_page(&ctx, lang, err.into()),
     }
-    match store::consent(&mut conn, &ctx.macs, &session.user, project, &flow.scope).await {
+    let open = crate::enduser::takes_new_accounts(&client);
+    match store::consent(&mut conn, &ctx.macs, &session.user, project, &flow.scope, open).await {
+        Ok(consented) if !consented.here => return closed(&ctx, &client, lang, &flow),
         Ok(consented) => {
             if consented.told {
                 crate::enduser::relay::relay_soon(&state, ctx.tenant.workspace_id);

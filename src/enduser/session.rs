@@ -36,6 +36,8 @@ pub struct ForApp<'a> {
     pub client: &'a Client,
     pub env: EnvironmentKind,
     pub scope: &'a str,
+    /// The project takes new accounts ([`crate::enduser::takes_new_accounts`]).
+    pub open: bool,
 }
 
 /// An opened session: the token answer (OIDC shape, with a refresh token)
@@ -52,6 +54,9 @@ pub enum Refused {
     OverLimits,
     /// The project bans the user: the session just opened is ended again.
     Banned,
+    /// The project takes no new accounts and the user has none there:
+    /// nothing was written.
+    Closed,
     Failed(AppError),
 }
 
@@ -77,6 +82,10 @@ pub async fn complete(
 ) -> Result<Completed, Refused> {
     let keys = ctx.keys(state).await?;
     let user = proof.user;
+    // A closed project takes no new account (one round trip more, only then).
+    if !app.open && !store::has_account(conn, user.id, app.client.row.project_id).await? {
+        return Err(Refused::Closed);
+    }
     let limits = proof.limits.as_ref().map(|k| (k.user.as_str(), k.address.as_str()));
     // The session's own token is never handed out: no cookie on this path.
     let session_token = new_token()?;
@@ -110,6 +119,7 @@ pub async fn complete(
         },
         rehash: proof.rehash.as_ref(),
         give_back: store::give_back_bans(&ctx.macs, &user.email, Some(app.client.row.project_id)),
+        open: app.open,
     };
     let Some(granted) = store::open_session(conn, &opening).await? else {
         // Right password over the limit: counted and answered like a wrong one.

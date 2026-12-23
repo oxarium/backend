@@ -454,7 +454,14 @@ async fn open(
     .await?;
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
-    let consented = store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE).await?;
+    let consented =
+        store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE, crate::enduser::takes_new_accounts(client))
+            .await?;
+    if !consented.here {
+        // A closed project takes no new account: as an unknown address.
+        conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
+        return Err(Error::otp_expired());
+    }
     if consented.banned {
         // A ban kept for this address came back with the new account.
         conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
@@ -491,9 +498,15 @@ async fn signed_in(
     proof: Proof<'_>,
     env: EnvironmentKind,
 ) -> Result<Value, Error> {
-    match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE }).await {
+    let password = proof.amr == "pwd";
+    let open = crate::enduser::takes_new_accounts(client);
+    match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, done.granted.profile.ok_or(Error::session_not_found())?)),
         Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
+        // A closed project and a person without an account here: as an
+        // unknown address.
+        Err(Refused::Closed) if password => Err(Error::invalid_credentials()),
+        Err(Refused::Closed) => Err(Error::otp_expired()),
         Err(Refused::Banned) => Err(Error::banned()),
         Err(Refused::Failed(err)) => Err(err.into()),
     }
@@ -597,9 +610,11 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         return Err(Error::invalid_credentials());
     }
     let project = Some(client.row.project_id);
-    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, PasswordWay::Api)
-        .await?
-    {
+    // A closed project does not offer the password of a person without an
+    // account here: that address is unknown here (two hashes, as any).
+    let open = crate::enduser::takes_new_accounts(client);
+    let way = if open { PasswordWay::Api } else { PasswordWay::ApiClosed };
+    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, way).await? {
         PasswordOutcome::Valid { user, rehash, guess, keys, waits } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             // The person's own password goes first and takes over an
@@ -939,7 +954,9 @@ async fn verified_user(
             None => Err(Error::otp_expired()),
         };
     }
-    match store::user_by_verified_email(conn, &ctx.macs, &code.email, flow.n, "email", Some(project)).await? {
+    // Whether a person may be made is asked now, not when the mail went out.
+    let create = flow.n && signup_open(ctx, client);
+    match store::user_by_verified_email(conn, &ctx.macs, &code.email, create, "email", Some(project)).await? {
         Some(user) if user.active() => {
             match crate::enduser::member::join_waiting(conn, project, user.id, &user.email).await? {
                 Waiting::Banned | Waiting::Joined { banned: true } => Err(Error::banned()),

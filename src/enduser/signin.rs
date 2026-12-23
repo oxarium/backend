@@ -523,7 +523,7 @@ pub(crate) async fn check_password(
     // (rule 6). One that gets in costs one hash (auth.md "Cost per
     // operation"). The person's password went first: a stranger's sign-up
     // does not lock them out (rule 5).
-    if !verified.valid && way == store::PasswordWay::Api {
+    if !verified.valid && way != store::PasswordWay::Pages {
         let waiting = state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid;
         if waiting {
             return Ok(PasswordOutcome::NotConfirmed);
