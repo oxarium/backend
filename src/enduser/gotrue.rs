@@ -648,14 +648,22 @@ struct LinkFlow {
     /// The waiting sign-up (`auth_private.challenges`) this mail confirms.
     #[serde(default)]
     s: Option<Uuid>,
-    /// `recovery` for `resetPasswordForEmail`'s mail; none for the others.
+    /// `recovery` for `resetPasswordForEmail`'s mail, `email_change` for
+    /// one half of `updateUser({ email })`; none for the others.
     #[serde(default)]
     t: Option<String>,
+    /// The address change's challenge this mail confirms.
+    #[serde(default)]
+    x: Option<Uuid>,
 }
 
 impl LinkFlow {
     fn recovery(&self) -> bool {
         self.t.as_deref() == Some("recovery")
+    }
+
+    fn email_change(&self) -> bool {
+        self.t.as_deref() == Some("email_change")
     }
 
     /// The `type` it is taken with ("`type` picks, the row decides"): a
@@ -664,6 +672,9 @@ impl LinkFlow {
     fn takes(&self, kind: &str) -> bool {
         if self.recovery() {
             return kind == "recovery";
+        }
+        if self.email_change() {
+            return kind == "email_change";
         }
         match self.s {
             Some(_) => matches!(kind, "signup" | "email"),
@@ -675,6 +686,8 @@ impl LinkFlow {
     fn kind(&self) -> &'static str {
         if self.recovery() {
             "recovery"
+        } else if self.email_change() {
+            "email_change"
         } else if self.s.is_some() {
             "signup"
         } else {
@@ -755,6 +768,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             p: ctx.preview(),
             s: None,
             t: None,
+            x: None,
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -818,6 +832,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
             p: ctx.preview(),
             s: None,
             t: Some("recovery".to_owned()),
+            x: None,
         };
         let request = CodeRequest {
             code_id: Uuid::now_v7(),
@@ -918,6 +933,9 @@ async fn verified_user(
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
     }
+    if flow.email_change() {
+        return changed_address(conn, code, flow, client).await;
+    }
     // A sign-up's confirmation: outside (a typed code, a link), so the
     // account's address is confirmed and its waiting password starts, but
     // it joins no person (docs/auth-parity.md rule 2).
@@ -952,6 +970,42 @@ async fn verified_user(
     }
 }
 
+/// One half of `updateUser({ email })` confirmed (auth.md "`updateUser`"):
+/// while the other waits, GoTrue's `200 { msg, code: "200" }`; with both,
+/// the account takes the new address, confirmed outside, and leaves its
+/// person, as `updateUserById` (docs/auth-parity.md). An address that a
+/// person or an account here has changes nothing and nothing merges; the
+/// answer is the same as while the other half waits.
+async fn changed_address(conn: &mut Conn, code: &LiveCode, flow: &LinkFlow, client: &Client) -> Result<User, Error> {
+    let project = client.row.project_id;
+    let id = flow.x.ok_or(Error::otp_expired())?;
+    let half = store::confirm_change_half(conn, id, &code.email, project).await?.ok_or(Error::otp_expired())?;
+    let waits = || {
+        let msg = "Confirmation link accepted. Please proceed to confirm link sent to the other email";
+        Error::new(StatusCode::OK, "200", msg)
+    };
+    if !half.ready || store::address_taken(conn, project, &half.new_email).await? {
+        return Err(waits());
+    }
+    let holder = match crate::enduser::member::leave(conn, project, half.holder).await? {
+        crate::enduser::member::Left::Holder(holder) => holder,
+        crate::enduser::member::Left::Kept => half.holder,
+        crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
+    };
+    if !store::take_address(conn, project, holder, &half.new_email, client.id()).await? {
+        return Err(waits());
+    }
+    tracing::info!(%project, "an account took a new address");
+    Ok(User {
+        id: holder,
+        email: half.new_email,
+        email_verified: false,
+        name: None,
+        picture: None,
+        status: "active".to_owned(),
+    })
+}
+
 #[derive(Deserialize)]
 struct VerifyBody {
     email: Option<String>,
@@ -969,7 +1023,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
-        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery")) {
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery" | "email_change")) {
             return Err(Error::validation("Only email codes are supported"));
         }
         if let Some(token_hash) = b.token_hash.as_deref() {
@@ -1112,6 +1166,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE || err.status.is_server_error() => {
             failure_page(&ctx, lang, AppError::overloaded())
         }
+        Err(err) if err.code == "200" => message_page(&ctx, None, lang, StatusCode::OK, T::ConfirmOther),
         Err(err) if err.code == "user_banned" || err.code == "signup_disabled" => {
             message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::CannotSignIn)
         }
@@ -1267,6 +1322,7 @@ mod tests {
             p: Some(Uuid::now_v7()),
             s: None,
             t: None,
+            x: None,
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));

@@ -2135,3 +2135,40 @@ async fn only_an_account_here_gets_a_recovery_mail() {
     assert_eq!(site.stack.scalar(&live(EMAIL)).await, 1, "an account here gets one");
     site.stack.teardown().await;
 }
+
+/// auth.md "`updateUser`": `email` mails a code to the new address and to the current one; the first confirmation
+/// answers GoTrue's `{ msg, code: "200" }`, the second makes the change. A code is taken only with
+/// `type: email_change`.
+#[tokio::test]
+async fn an_address_change_needs_both_addresses() {
+    let site = site().await;
+    const NEW: &str = "ana.new@example.test";
+    let r = site.sign_in(&site.a, "").await;
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {access}");
+    let host = api_host(&site.a);
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "email": NEW }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!((r.body["email"].clone(), r.body["new_email"].clone()), (json!(EMAIL), json!(NEW)), "{}", r.text);
+    assert!(r.body["email_change_sent_at"].is_string(), "{}", r.text);
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    let key = [("apikey", site.a.as_str())];
+    let verify = |email: &str, token: &str, kind: &str| json!({ "email": email, "token": token, "type": kind });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(NEW, &to_new, "email"))).await;
+    assert_eq!(r.body["code"], "otp_expired", "the type picks: {}", r.text);
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(NEW, &to_new, "email_change"))).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::OK, json!("200")), "{}", r.text);
+    assert!(r.body["access_token"].is_null(), "no session after the first: {}", r.text);
+    let r =
+        site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(EMAIL, &to_current, "email_change"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap_or_else(|| panic!("a session: {}", r.text)).to_owned();
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.body["email"], NEW, "{}", r.text);
+    let r =
+        site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(EMAIL, &to_current, "email_change"))).await;
+    assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
+    site.stack.teardown().await;
+}

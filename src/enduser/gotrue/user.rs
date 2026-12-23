@@ -1,7 +1,7 @@
 //! `PUT /auth/v1/user` (`updateUser`, auth.md "`updateUser`").
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::response::Response;
 use http::StatusCode;
 use serde::Deserialize;
@@ -34,14 +34,19 @@ struct UpdateBody {
     phone: Option<String>,
 }
 
-pub(super) async fn update_user(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
-    match run(&state, &ctx, &raw_body).await {
+pub(super) async fn update_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    RawQuery(raw): RawQuery,
+    raw_body: Bytes,
+) -> Response {
+    match run(&state, &ctx, raw.as_deref(), &raw_body).await {
         Ok(user) => answer(StatusCode::OK, &user),
         Err(refused) => refused_answer(refused),
     }
 }
 
-async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refused> {
+async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u8]) -> Result<Value, Refused> {
     let (client, token) = bearer(state, ctx).await?;
     let b: UpdateBody = body(raw_body)?;
     // At a preview only `data` is written, to its own
@@ -57,9 +62,16 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
         let msg = "Phone logins are disabled";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "phone_provider_disabled", msg).into());
     }
-    if b.email.as_deref().is_some_and(|e| !e.is_empty()) {
-        return Err(Error::validation("Changing the email address is not available yet").into());
-    }
+    let new_email = match b.email.as_deref().filter(|e| !e.is_empty()) {
+        Some(asked) => Some(crate::enduser::web::email(asked).ok_or_else(|| {
+            Refused::from(Error::new(
+                StatusCode::BAD_REQUEST,
+                "email_address_invalid",
+                "Unable to validate email address: invalid format",
+            ))
+        })?),
+        None => None,
+    };
     let project = client.row.project_id;
     let password = b.password.filter(|p| !p.is_empty());
     let changes = match b.data {
@@ -84,6 +96,15 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
         }
         None => (None, None),
     };
+    // An address change only asks: two mails, written before the rest, so
+    // a refusal for the mail limits writes nothing else.
+    let mut asked_change = None;
+    if let Some(new) = new_email.filter(|new| look.email.as_deref() != Some(new.as_str())) {
+        let redirect =
+            super::redirect_of(ctx, &client, super::query(raw_query).get("redirect_to").map(String::as_str))?;
+        request_change(state, ctx, &client, token.user_id, &look, &new, redirect).await?;
+        asked_change = Some(new);
+    }
     let column = store::metadata_column(preview);
     let guard = store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb", column);
     let sign_out = super::sign_out_sql_if(&guard);
@@ -115,7 +136,13 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
-            store::Updated::Done(user) => {
+            store::Updated::Done(mut user) => {
+                if let Some(new) = &asked_change {
+                    let now = time::OffsetDateTime::now_utc();
+                    let now = now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+                    user["new_email"] = json!(new);
+                    user["email_change_sent_at"] = json!(now);
+                }
                 if hash.is_some()
                     && let Some(email) = &look.email
                 {
@@ -132,6 +159,71 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
     }
     let msg = "The user changed meanwhile; try again";
     Err(Error::new(StatusCode::CONFLICT, "conflict", msg).into())
+}
+
+/// `updateUser({ email })` (auth.md "`updateUser`"): a code and a link to
+/// the new address and, when the account has a confirmed one, to the
+/// current address too; the change is made when both are confirmed. The
+/// new address is not checked for conflicts now: every address gets the
+/// same answer until it confirmed.
+async fn request_change(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    sub: Uuid,
+    look: &store::PasswordChangeLook,
+    new: &str,
+    redirect: String,
+) -> Result<(), Refused> {
+    let current = look.email.as_deref().filter(|_| look.confirmed);
+    let (new_id, current_id) = {
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        store::request_email_change(&mut conn, client.row.project_id, sub, current, new).await?
+    };
+    let mut mails = vec![(new, new_id)];
+    if let (Some(current), Some(id)) = (current, current_id) {
+        mails.push((current, id));
+    }
+    for (to, id) in mails {
+        let flow = super::LinkFlow {
+            c: client.id().to_owned(),
+            r: redirect.clone(),
+            e: super::env_of(ctx).as_str().to_owned(),
+            ch: None,
+            n: false,
+            p: ctx.preview(),
+            s: None,
+            t: Some("email_change".to_owned()),
+            x: Some(id),
+        };
+        let request = signin::CodeRequest {
+            code_id: Uuid::now_v7(),
+            email: to,
+            purpose: mail::Purpose::EmailChange,
+            flow: &flow.encode(),
+            // Not bound to a browser; no browser hash matches it.
+            browser_hash: &crate::enduser::flow::token_hash(&crate::enduser::flow::new_token()?),
+            // The new address has no account yet; it gets its code.
+            allow_new: true,
+            // An address change's link lives 24 h (auth.md "Mails and their limits").
+            link_minutes: 24 * 60,
+            project: Some(client.row.project_id),
+            lang: ctx.lang(None),
+            app: &client.branding.app_name,
+            link_path: "/auth/v1/verify",
+            note: None,
+        };
+        match signin::mail_code(state, ctx, &request).await {
+            Ok(store::CodeWritten::Limited) => {
+                let msg = "Email rate limit exceeded";
+                return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "over_email_send_rate_limit", msg).into());
+            }
+            Ok(_) => {}
+            Err(signin::CodeError::Mail) => return Err(Error::unavailable().into()),
+            Err(signin::CodeError::App(err)) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 /// The account as the bearer call sees it, read once without a lock;

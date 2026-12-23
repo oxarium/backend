@@ -66,6 +66,8 @@ pub enum Purpose {
     SignIn,
     SignUp,
     Reset,
+    /// One half of an address change (`updateUser({ email })`).
+    EmailChange,
 }
 
 /// A paragraph a code mail opens with.
@@ -127,6 +129,16 @@ pub fn code_mail(sender: &Sender, m: &CodeMail<'_>) -> Mail {
             format!("Konfirmasi email Anda untuk {app}: {code}"),
             "Gunakan kode ini untuk membuat akun Anda di",
             "Jika Anda tidak meminta akun, abaikan email ini.",
+        ),
+        (Lang::En, Purpose::EmailChange) => (
+            format!("Confirm the change of your email for {app}: {code}"),
+            "Use this code to confirm the change of your email address for",
+            "If you did not ask for this, you can ignore this email; nothing changes until it is confirmed.",
+        ),
+        (Lang::Id, Purpose::EmailChange) => (
+            format!("Konfirmasi perubahan email Anda untuk {app}: {code}"),
+            "Gunakan kode ini untuk mengonfirmasi perubahan alamat email Anda di",
+            "Jika Anda tidak memintanya, abaikan email ini; tidak ada yang berubah sebelum kedua alamat dikonfirmasi.",
         ),
         (Lang::Id, Purpose::Reset) => (
             format!("Atur ulang kata sandi {app}: {code}"),

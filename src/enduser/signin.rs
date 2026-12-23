@@ -730,7 +730,7 @@ async fn send_code(
     purpose: Purpose,
 ) -> Result<store::CodeWritten, CodeError> {
     let intent = match purpose {
-        Purpose::SignIn => "signin",
+        Purpose::SignIn | Purpose::EmailChange => "signin",
         Purpose::SignUp => "signup",
         Purpose::Reset => "reset",
     };
@@ -805,7 +805,7 @@ pub(crate) async fn mail_code(
     let link_token = BASE64URL_NOPAD.encode(&link_token);
     let hex = data_encoding::HEXLOWER;
     let db_purpose = match r.purpose {
-        Purpose::SignIn | Purpose::SignUp => "signin",
+        Purpose::SignIn | Purpose::SignUp | Purpose::EmailChange => "signin",
         Purpose::Reset => "password",
     };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;

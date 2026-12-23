@@ -95,6 +95,8 @@ pub enum T {
     BadCode,
     CannotSignIn,
     NoNewUsers,
+    /// One half of an address change is confirmed; the other waits.
+    ConfirmOther,
     UseAnotherAccount,
     TooMany,
     Expired,
@@ -202,6 +204,8 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, CannotSignIn) => "Akun ini tidak dapat masuk.",
         (Lang::En, NoNewUsers) => "This app takes no new users.",
         (Lang::Id, NoNewUsers) => "Aplikasi ini tidak menerima pengguna baru.",
+        (Lang::En, ConfirmOther) => "Confirmed. Now open the link sent to your other address.",
+        (Lang::Id, ConfirmOther) => "Terkonfirmasi. Sekarang buka tautan yang dikirim ke alamat Anda yang lain.",
         (Lang::En, UseAnotherAccount) => "Use another account",
         (Lang::Id, UseAnotherAccount) => "Pakai akun lain",
         (Lang::En, TooMany) => "Too many attempts. Wait a few minutes and try again.",

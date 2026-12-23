@@ -1661,6 +1661,9 @@ pub struct PasswordChangeLook {
     /// The session began with a sign-in within the last ten minutes (a
     /// refresh is no sign-in).
     pub recent: bool,
+    /// Its address was confirmed (an anonymous account's was not).
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// Reads [`PasswordChangeLook`]; `None` when the session or the account
@@ -1675,6 +1678,7 @@ pub async fn password_change_look(
     let sql = format!(
         "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
                                    'recent', s.auth_time > now() - interval '10 minutes', \
+                                   'confirmed', c.email_confirmed_at IS NOT NULL, \
                                    'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
                                    'metadata', CASE WHEN $4::boolean THEN coalesce(c.preview_user_metadata, '{{}}') \
                                                     ELSE coalesce(c.user_metadata, '{{}}') END) \
@@ -1806,6 +1810,132 @@ pub async fn update_account(
     }
     let user = results.last().map(rows::<BearerUser>).transpose()?.and_then(|r| r.into_iter().next());
     Ok(user.map_or(Updated::Gone, |found| Updated::Done(found.user)))
+}
+
+/// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):
+/// `email_change_new` to `new` and, when the account has a confirmed
+/// address, `email_change_current` to `current`; both of one request (`pair`
+/// in `data`), 24 h. A request replaces the account's waiting one. Answers
+/// their ids, the new one's first.
+pub async fn request_email_change(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    current: Option<&str>,
+    new: &str,
+) -> DbResult<(Uuid, Option<Uuid>)> {
+    let (pair, new_id) = (Uuid::now_v7().to_string(), Uuid::now_v7());
+    let current_id = current.map(|_| Uuid::now_v7());
+    // The account's row as it is now, by its id (`sub`).
+    let row =
+        format!("(SELECT c.user_id FROM auth.consents c WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid)");
+    let insert = format!(
+        "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, data, expires_at) \
+         SELECT $3::uuid, $4::text, $1::uuid, {row}, $5::text, jsonb_build_object('pair', $6::text), \
+                now() + interval '24 hours'"
+    );
+    let delete = format!(
+        "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = {row} \
+            AND kind IN ('email_change_current', 'email_change_new')"
+    );
+    let mut statements = vec![
+        statement(&delete, params![project, sub]),
+        statement(&insert, params![project, sub, new_id, "email_change_new", new, pair.clone()]),
+    ];
+    if let (Some(id), Some(current)) = (current_id, current) {
+        statements.push(statement(&insert, params![project, sub, id, "email_change_current", current, pair.clone()]));
+    }
+    conn.run(&statements).await?;
+    Ok((new_id, current_id))
+}
+
+/// What confirming one half of an address change did.
+#[derive(Debug, Deserialize)]
+pub struct ChangeHalf {
+    /// The account's `auth.users` row (a person or a holder).
+    pub holder: Uuid,
+    /// The address it changes to.
+    pub new_email: String,
+    /// Every half of the request is confirmed now.
+    pub ready: bool,
+}
+
+/// Uses up the challenge `id` of an address change, mailed to `email` for
+/// `project`. The halves of its request are locked first, so of two
+/// confirmations at once the second sees the first. `None` when it is not
+/// live.
+pub async fn confirm_change_half(
+    conn: &mut Conn,
+    id: Uuid,
+    email: &str,
+    project: Uuid,
+) -> DbResult<Option<ChangeHalf>> {
+    let lock = "SELECT 1 FROM auth_private.challenges \
+                 WHERE data ->> 'pair' = (SELECT data ->> 'pair' FROM auth_private.challenges WHERE id = $1) \
+                   AND kind IN ('email_change_current', 'email_change_new') \
+                 ORDER BY id FOR UPDATE";
+    let done = "WITH done AS ( \
+                  UPDATE auth_private.challenges SET consumed_at = now() \
+                   WHERE id = $1 AND email = $2 AND project_id = $3 \
+                     AND kind IN ('email_change_current', 'email_change_new') \
+                     AND consumed_at IS NULL AND expires_at > now() \
+                  RETURNING id, user_id, data ->> 'pair' AS pair) \
+                SELECT jsonb_build_object( \
+                         'holder', d.user_id, \
+                         'new_email', (SELECT o.email FROM auth_private.challenges o \
+                                        WHERE o.data ->> 'pair' = d.pair AND o.kind = 'email_change_new'), \
+                         'ready', NOT EXISTS (SELECT 1 FROM auth_private.challenges o \
+                                               WHERE o.data ->> 'pair' = d.pair AND o.id <> d.id \
+                                                 AND o.kind IN ('email_change_current', 'email_change_new') \
+                                                 AND o.consumed_at IS NULL)) \
+                  FROM done d";
+    let results = conn.run(&[statement(lock, params![id]), statement(done, params![id, email, project])]).await?;
+    Ok(results.last().map(rows::<ChangeHalf>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Whether `email` is taken for an address change in `project`: a person
+/// has it, or an account here (docs/auth-parity.md: nothing merges).
+pub async fn address_taken(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<bool> {
+    #[derive(Deserialize)]
+    struct Taken {
+        taken: bool,
+    }
+    let taken: Taken = conn
+        .query_one(
+            "SELECT jsonb_build_object('taken', \
+                      EXISTS (SELECT 1 FROM auth.users WHERE email = $2) \
+                      OR EXISTS (SELECT 1 FROM auth.consents WHERE project_id = $1 AND email = $2))",
+            params![project, email],
+        )
+        .await?;
+    Ok(taken.taken)
+}
+
+/// The account of `holder` (now a holder, after it left its person) in
+/// `project` takes `new`, confirmed outside: nobody vouches for it beyond
+/// the mail (rule 3). The codes and links of this client that wait for the
+/// old address end. An anonymous account is one no more.
+pub async fn take_address(conn: &mut Conn, project: Uuid, holder: Uuid, new: &str, client: &str) -> DbResult<bool> {
+    let results = conn
+        .run(&[
+            statement(
+                "UPDATE auth_private.codes SET consumed_at = now() \
+                  WHERE email = (SELECT email FROM auth.consents WHERE project_id = $1 AND user_id = $2) \
+                    AND consumed_at IS NULL AND flow LIKE 'gotrue|%' \
+                    AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $3::text",
+                params![project, holder, client],
+            ),
+            statement(
+                "UPDATE auth.consents SET email = $3, email_confirmed_at = now(), confirmed_by = 'outside', \
+                                          is_anonymous = false, \
+                                          updated_at = now() \
+                  WHERE project_id = $1 AND user_id = $2 \
+                    AND NOT EXISTS (SELECT 1 FROM auth.consents o WHERE o.project_id = $1 AND o.email = $3)",
+                params![project, holder, new],
+            ),
+        ])
+        .await?;
+    Ok(results.last().is_some_and(|r| affected(r) == 1))
 }
 
 /// The metadata `updateUser({ data })` writes: a preview's own, kept apart

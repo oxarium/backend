@@ -193,6 +193,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         p: ctx.preview(),
         s: challenge,
         t: None,
+        x: None,
     };
     let signup_mail = |challenge| mail(state, ctx, &client, &email, flow(Some(challenge)), Purpose::SignUp);
     if look.person && pkce.is_none() {
@@ -319,6 +320,7 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
         p: ctx.preview(),
         s: challenge,
         t: None,
+        x: None,
     };
     mail(state, ctx, &client, &email, flow, purpose).await
 }
