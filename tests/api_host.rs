@@ -15,6 +15,7 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use oxarium_backend::enduser::keys::{KeyKind, Signer};
 use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
+use sqlx::Connection;
 use tower::ServiceExt;
 use uuid::Uuid;
 
