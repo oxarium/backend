@@ -2136,9 +2136,13 @@ async fn managed_variables_and_rotation_restart() {
     app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
         .await
         .assert(StatusCode::CONFLICT, "rotation_in_progress");
-    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app", "immediately": true }))
-        .await
-        .assert(StatusCode::NO_CONTENT, "");
+    app.post(
+        &format!("/v1/databases/{db_id}/credentials/rotate"),
+        owner,
+        json!({ "role": "app", "immediately": true }),
+    )
+    .await
+    .assert(StatusCode::NO_CONTENT, "");
     let list = app.get(&format!("/v1/environments/{prod}/deployments"), owner).await;
     assert_eq!(list.body["data"].as_array().unwrap().len(), 4, "{}", list.text);
     let again = list.body["data"][0].clone();

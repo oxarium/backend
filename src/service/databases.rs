@@ -2360,7 +2360,8 @@ async fn add_project_role(
         write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
     }
     if own_login {
-        write_preview_login(conn, state, audit, db, project_id, &role, "first_preview").await?;
+        write_preview_login(conn, state, audit, db, project_id, &role, "first_preview", false, Asker::Maintenance)
+            .await?;
     } else {
         for env in previews {
             write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
