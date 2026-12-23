@@ -164,7 +164,8 @@ impl Cluster {
         let spec = &routers[0]["spec"];
         assert_eq!(spec["image"], ROUTER_IMAGE);
         assert_eq!(spec["network"], "host");
-        assert!(spec["env"].as_object().unwrap().is_empty(), "the router is configured by its snapshot: {spec}");
+        // Everything else the router learns from its snapshot.
+        assert_eq!(spec["env"], json!({ "OXARIUM_HTTP_ROUTER_MEMORY_BYTES": (256_i64 << 20).to_string() }), "{spec}");
         let ports: Vec<(i64, &str)> = spec["host_ports"]
             .as_array()
             .unwrap()

@@ -3191,7 +3191,8 @@ async fn a_payment_confirmed_after_its_account_ended_grants_nothing() {
     let dana = shop.account("dana@example.com").await;
     let mut open = Vec::new();
     for (i, product) in ["course", "pro"].into_iter().enumerate() {
-        let (created, path) = shop.checkout(json!({ "product": product, "user_id": dana }), &format!("late-{i}")).await;
+        let (created, path) =
+            shop.checkout(json!({ "product": product, "user_id": dana }), &format!("late-payment-{i}")).await;
         let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
         assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
         let id = created["payment"]["id"].as_str().unwrap().to_owned();
