@@ -12,6 +12,7 @@
 
 pub mod access;
 pub mod config;
+pub mod ending;
 pub mod jobs;
 pub mod ledger;
 pub mod links;
@@ -21,6 +22,8 @@ pub mod payments;
 pub mod provider;
 pub mod runtime;
 pub mod schema;
+
+pub use ending::end_accounts;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -65,9 +68,12 @@ pub async fn money_of(state: &AppState, workspace_id: Uuid, owner: &SecretKeyOwn
     }
 }
 
-/// The ref of the workspace's Workspace DB once the billing schema is in it:
-/// `409 auth_disabled` without end-user sign-in, `409 database_not_ready`
-/// while the database or its migrations are not there yet.
+/// The ref of the workspace's Workspace DB once the billing schema is in it,
+/// up to the last migration billing reads
+/// ([`crate::db::migrations::ENDED_ACCOUNTS`]: lists and events name an
+/// ended account through `auth_private.ended_accounts`): `409 auth_disabled`
+/// without end-user sign-in, `409 database_not_ready` while the database or
+/// its migrations are not there yet.
 pub async fn workspace_db_ref(state: &AppState, workspace_id: Uuid) -> AppResult<String> {
     if let Some(cached) = state.billing.refs.get(&workspace_id) {
         return Ok(cached);
@@ -77,7 +83,8 @@ pub async fn workspace_db_ref(state: &AppState, workspace_id: Uuid) -> AppResult
     if !enabled {
         return Err(AppError::auth_disabled());
     }
-    match crate::repo::enduser::workspace_database(&state.db, workspace_id, schema::LATEST).await? {
+    let migration = crate::db::migrations::ENDED_ACCOUNTS;
+    match crate::repo::enduser::workspace_database(&state.db, workspace_id, migration).await? {
         Some((db_ref, status, true)) if status == "ready" => {
             state.billing.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
             Ok(db_ref)
