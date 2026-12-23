@@ -35,3 +35,12 @@ pub async fn objects(
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::objects(&state, &caller, path_id(&project_id)?, query).await?))
 }
+
+pub async fn advice(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+    Query(query): Query<ObjectsQuery>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(service::advice(&state, &caller, path_id(&project_id)?, query).await?))
+}

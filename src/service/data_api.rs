@@ -167,18 +167,163 @@ pub async fn objects(
 ) -> AppResult<DataApiObjectList> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
+    let db_ref = environment_db(state, project.id, &query).await?;
+    let setting = repo::data_api::get_or_default(&state.db, project.id).await?;
+    let (data, truncated, rls_tables) = crate::db::data_api::objects(state, &db_ref, &setting.schemas).await?;
+    Ok(DataApiObjectList { data: data.into_iter().map(crate::db::data_api::public).collect(), truncated, rls_tables })
+}
+
+/// The database of one of the project's environments (`environment_id` of the query).
+async fn environment_db(state: &AppState, project_id: Uuid, query: &ObjectsQuery) -> AppResult<String> {
     let environment_id = match query.environment_id.as_deref() {
         None | Some("") => return Err(AppError::field("environment_id", "required")),
         Some(raw) => raw.parse::<Uuid>().map_err(|_| AppError::field("environment_id", "invalid_format"))?,
     };
-    let environments = repo::data_api::environments(&state.db, project.id).await?;
+    let environments = repo::data_api::environments(&state.db, project_id).await?;
     let env = environments.iter().find(|e| e.environment_id == environment_id).ok_or_else(AppError::not_found)?;
-    let Some(db_ref) = env.db_ref.as_deref() else {
-        return Err(AppError::database_not_ready("This environment has no database."));
-    };
+    env.db_ref.clone().ok_or_else(|| AppError::database_not_ready("This environment has no database."))
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct DataApiAdvice {
+    pub rule: &'static str,
+    pub level: &'static str,
+    pub schema: String,
+    pub object: String,
+    pub policy: Option<String>,
+    pub column: Option<String>,
+    pub fix: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DataApiAdviceList {
+    pub data: Vec<DataApiAdvice>,
+}
+
+const ADVICE_MAX: usize = 500;
+
+/// Findings about the policies, views and functions of one environment (docs/data-api.md
+/// section 6), errors first.
+pub async fn advice(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    query: ObjectsQuery,
+) -> AppResult<DataApiAdviceList> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::DataApiRead, project.id)?;
+    let db_ref = environment_db(state, project.id, &query).await?;
     let setting = repo::data_api::get_or_default(&state.db, project.id).await?;
-    let (data, truncated, rls_tables) = crate::db::data_api::objects(state, db_ref, &setting.schemas).await?;
-    Ok(DataApiObjectList { data, truncated, rls_tables })
+    let (objects, _, _) = crate::db::data_api::objects(state, &db_ref, &setting.schemas).await?;
+    Ok(DataApiAdviceList { data: advise(&objects, setting.server_bypasses_rls == Some(true)) })
+}
+
+/// `"name"`, with inner quotes doubled.
+fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Calls of the helpers that a policy runs for every row: those not inside `(SELECT …)`.
+fn calls_per_row(expr: &str) -> bool {
+    ["auth.uid()", "auth.jwt()", "auth.role()", "auth.email()"]
+        .iter()
+        .any(|call| expr.matches(call).count() > expr.matches(&format!("SELECT {call}")).count())
+}
+
+/// The advisor's rules over the catalogue rows of [`crate::db::data_api::objects`].
+pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<DataApiAdvice> {
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().map(str::to_owned);
+    let mut out = Vec::new();
+    for o in objects {
+        let schema = text(o, "schema").unwrap_or_default();
+        let name = text(o, "name").unwrap_or_default();
+        let kind = o["kind"].as_str().unwrap_or_default();
+        let qualified = format!("{}.{}", ident(&schema), ident(&name));
+        let object = match o["signature"].as_str() {
+            Some(signature) if kind == "function" => format!("{name}({signature})"),
+            _ => name.clone(),
+        };
+        let mut push = |rule: &'static str, level: &'static str, policy: Option<String>, fix: Option<String>| {
+            out.push(DataApiAdvice {
+                rule,
+                level,
+                schema: schema.clone(),
+                object: object.clone(),
+                policy,
+                column: None,
+                fix,
+            });
+        };
+        match (o["reason"].as_str(), kind) {
+            (Some("rls_off"), _) => {
+                let rule = if o["_partition"] == true { "partition_without_rls" } else { "table_without_rls" };
+                push(rule, "info", None, Some(format!("ALTER TABLE {qualified} ENABLE ROW LEVEL SECURITY;")));
+            }
+            (Some("not_security_invoker"), _) => push(
+                "view_skips_rls",
+                "info",
+                None,
+                Some(format!("ALTER VIEW {qualified} SET (security_invoker = true);")),
+            ),
+            (None, "function") if o["_definer"] == true => push("function_skips_rls", "warning", None, None),
+            _ => {}
+        }
+        let policies = o["policies"].as_array().cloned().unwrap_or_default();
+        if o["rls"] == true && !server_bypasses_rls {
+            let for_server = policies.iter().any(|p| {
+                p["permissive"] == true
+                    && p["roles"].as_array().is_some_and(|r| r.iter().any(|r| r == "app" || r == "public"))
+            });
+            if !for_server {
+                push(
+                    "no_policy_for_server",
+                    "warning",
+                    None,
+                    Some(format!(
+                        "CREATE POLICY app_server ON {qualified} AS PERMISSIVE FOR ALL TO app USING (true) WITH CHECK (true);"
+                    )),
+                );
+            }
+        }
+        for p in &policies {
+            let policy = text(p, "name");
+            let using = text(p, "using").unwrap_or_default();
+            let check = text(p, "check").unwrap_or_default();
+            let roles: Vec<&str> =
+                p["roles"].as_array().map(|r| r.iter().filter_map(|r| r.as_str()).collect()).unwrap_or_default();
+            let visitors = roles.iter().any(|r| matches!(*r, "anon" | "authenticated" | "public"));
+            if using.contains("user_metadata") || check.contains("user_metadata") {
+                push("policy_reads_user_metadata", "error", policy.clone(), None);
+            }
+            let command = p["command"].as_str().unwrap_or_default();
+            let always = |e: &str| e.trim() == "true";
+            if visitors && p["permissive"] == true {
+                match command {
+                    "update" | "delete" | "all" if always(&using) => {
+                        push("policy_always_true", "error", policy.clone(), None)
+                    }
+                    "insert" if always(&check) => push("policy_always_true", "warning", policy.clone(), None),
+                    _ => {}
+                }
+            }
+            if calls_per_row(&using) || calls_per_row(&check) {
+                push("policy_calls_auth_per_row", "warning", policy.clone(), None);
+            }
+            if roles == ["public"] {
+                push("policy_without_role", "info", policy.clone(), None);
+            }
+        }
+    }
+    let rank = |level: &str| match level {
+        "error" => 0,
+        "warning" => 1,
+        _ => 2,
+    };
+    out.sort_by(|a, b| {
+        (rank(a.level), &a.schema, &a.object, a.rule).cmp(&(rank(b.level), &b.schema, &b.object, b.rule))
+    });
+    out.truncate(ADVICE_MAX);
+    out
 }
 
 /// The request applied to the setting, or the field errors.
@@ -426,6 +571,60 @@ mod tests {
         assert!(first_switch_on(&base, &good));
         let decided = DataApiUpdate { server_bypasses_rls: Some(false), ..good };
         assert!(!first_switch_on(&base, &decided));
+    }
+
+    #[test]
+    fn the_advisor_names_what_it_should() {
+        let objects = vec![
+            json!({ "schema": "public", "name": "open", "kind": "table", "signature": null, "reason": "rls_off",
+                    "rls": false, "policies": [], "_partition": false, "_definer": false }),
+            json!({ "schema": "public", "name": "part_1", "kind": "table", "signature": null, "reason": "rls_off",
+                    "rls": false, "policies": [], "_partition": true, "_definer": false }),
+            json!({ "schema": "public", "name": "v", "kind": "view", "signature": null, "reason": "not_security_invoker",
+                    "rls": null, "policies": [], "_partition": false, "_definer": false }),
+            json!({ "schema": "public", "name": "f", "kind": "function", "signature": "uuid", "reason": null,
+                    "rls": null, "policies": [], "_partition": false, "_definer": true }),
+            json!({ "schema": "public", "name": "notes", "kind": "table", "signature": null, "reason": null, "rls": true,
+                    "_partition": false, "_definer": false, "policies": [
+                { "name": "wide", "command": "update", "permissive": true, "roles": ["authenticated"], "using": "true", "check": null },
+                { "name": "meta", "command": "select", "permissive": true, "roles": ["authenticated"],
+                  "using": "((auth.jwt() -> 'user_metadata'::text) ->> 'role'::text) = 'admin'::text", "check": null },
+                { "name": "own", "command": "select", "permissive": true, "roles": ["public"],
+                  "using": "(owner = auth.uid())", "check": null },
+                { "name": "fast", "command": "select", "permissive": true, "roles": ["authenticated"],
+                  "using": "(owner = ( SELECT auth.uid() AS uid))", "check": null },
+                { "name": "add", "command": "insert", "permissive": true, "roles": ["anon"], "using": null, "check": "true" },
+                { "name": "read", "command": "select", "permissive": true, "roles": ["anon"], "using": "true", "check": null },
+            ] }),
+        ];
+        let found = advise(&objects, true);
+        let names: Vec<(&str, &str, Option<&str>)> =
+            found.iter().map(|a| (a.rule, a.object.as_str(), a.policy.as_deref())).collect();
+        assert_eq!(
+            names,
+            [
+                ("policy_always_true", "notes", Some("wide")),
+                ("policy_reads_user_metadata", "notes", Some("meta")),
+                ("function_skips_rls", "f(uuid)", None),
+                ("policy_always_true", "notes", Some("add")),
+                ("policy_calls_auth_per_row", "notes", Some("meta")),
+                ("policy_calls_auth_per_row", "notes", Some("own")),
+                ("policy_without_role", "notes", Some("own")),
+                ("table_without_rls", "open", None),
+                ("partition_without_rls", "part_1", None),
+                ("view_skips_rls", "v", None),
+            ],
+            "{found:#?}"
+        );
+        assert_eq!(found[7].fix.as_deref(), Some(r#"ALTER TABLE "public"."open" ENABLE ROW LEVEL SECURITY;"#));
+        // The app's server obeys RLS: a table without a policy for it is named. "own" is for PUBLIC.
+        assert!(!advise(&objects, false).iter().any(|a| a.rule == "no_policy_for_server"));
+        let only_visitors = vec![
+            json!({ "schema": "public", "name": "t", "kind": "table", "reason": null, "rls": true,
+            "policies": [{ "name": "p", "command": "select", "permissive": true, "roles": ["authenticated"], "using": "true", "check": null }] }),
+        ];
+        let found = advise(&only_visitors, false);
+        assert_eq!(found.iter().map(|a| a.rule).collect::<Vec<_>>(), ["no_policy_for_server"]);
     }
 
     #[test]

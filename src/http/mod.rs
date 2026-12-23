@@ -248,6 +248,7 @@ fn api_routes() -> Router<AppState> {
         // the Data API's setting (docs/data-api.md section 3)
         .route("/v1/projects/{project_id}/data-api", get(data_api::get).patch(data_api::patch))
         .route("/v1/projects/{project_id}/data-api/objects", get(data_api::objects))
+        .route("/v1/projects/{project_id}/data-api/advice", get(data_api::advice))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/projects/{project_id}/users", get(users::list_project))
         .route("/v1/workspaces/{workspace_id}/users", get(users::list_workspace))

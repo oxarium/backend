@@ -43,7 +43,8 @@ fn literal(name: &str) -> String {
 }
 
 /// One JSON object per table, view and function of the exposed schemas, by schema and name, as
-/// `DataApiObject` (docs/data-api.md section 2). The privileges are what `anon` and
+/// `DataApiObject` (docs/data-api.md section 2) plus `_partition` and `_definer` for the advisor
+/// ([`public`] takes them out). The privileges are what `anon` and
 /// `authenticated` hold, `PUBLIC`'s counted as theirs; a role that does not exist yet (the API
 /// was never on) holds what switching on gives: the defaults, where the condition holds.
 fn objects_sql(schemas: &[String]) -> String {
@@ -53,7 +54,7 @@ fn objects_sql(schemas: &[String]) -> String {
          r AS (SELECT r.rolname, r.oid FROM pg_catalog.pg_roles r WHERE r.rolname IN ('anon', 'authenticated')), \
          ext AS (SELECT d.objid, d.classid FROM pg_catalog.pg_depend d WHERE d.deptype = 'e'), \
          rel AS ( \
-           SELECT s.nspname, c.oid, c.relname, c.relkind, c.relrowsecurity, \
+           SELECT s.nspname, c.oid, c.relname, c.relkind, c.relrowsecurity, c.relispartition, \
                   CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned_table' WHEN 'v' THEN 'view' \
                        WHEN 'm' THEN 'materialized_view' ELSE 'foreign_table' END AS kind, \
                   coalesce(pg_catalog.array_to_string(c.reloptions, ',') ~* 'security_invoker=(true|on|yes|1)', false) AS invoker, \
@@ -87,7 +88,7 @@ fn objects_sql(schemas: &[String]) -> String {
               AND NOT EXISTS (SELECT 1 FROM ext WHERE ext.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND ext.objid = c.oid) \
          ), \
          fn AS ( \
-           SELECT s.nspname, f.oid, f.proname, pg_catalog.pg_get_function_identity_arguments(f.oid) AS signature, \
+           SELECT s.nspname, f.oid, f.proname, f.prosecdef, pg_catalog.pg_get_function_identity_arguments(f.oid) AS signature, \
                   f.prosecdef AND NOT coalesce(EXISTS (SELECT 1 FROM pg_catalog.unnest(f.proconfig) cfg WHERE cfg LIKE 'search\\_path=%'), false) AS path_open, \
                   (SELECT coalesce(pg_catalog.array_agg(DISTINCT 'execute'::text), '{{}}') FROM pg_catalog.aclexplode(f.proacl) x \
                     WHERE x.privilege_type = 'EXECUTE' AND x.grantee = (SELECT r.oid FROM r WHERE r.rolname = 'anon')) AS anon, \
@@ -105,7 +106,7 @@ fn objects_sql(schemas: &[String]) -> String {
                        WHEN rel.relkind = 'v' AND NOT rel.invoker THEN 'not_security_invoker' \
                        WHEN NOT d.never_on AND rel.anon = '{{}}' AND rel.authenticated = '{{}}' THEN 'revoked' END AS reason, \
                   CASE WHEN rel.relkind IN ('r', 'p') THEN rel.relrowsecurity END AS rls, \
-                  rel.permits, rel.policies, \
+                  rel.permits, rel.policies, rel.relispartition AS partition, false AS definer, \
                   CASE WHEN d.never_on THEN ARRAY['select', 'insert', 'update', 'delete'] ELSE rel.anon END AS anon, \
                   CASE WHEN d.never_on THEN ARRAY['select', 'insert', 'update', 'delete'] ELSE rel.authenticated END AS authenticated \
              FROM rel, defaults d \
@@ -113,13 +114,14 @@ fn objects_sql(schemas: &[String]) -> String {
            SELECT fn.nspname, fn.proname, 'function', fn.signature, \
                   CASE WHEN fn.path_open THEN 'search_path_not_fixed' \
                        WHEN fn.anon = '{{}}' AND fn.authenticated = '{{}}' THEN 'not_switched_on' END, \
-                  NULL, true, '[]'::json, fn.anon, fn.authenticated \
+                  NULL, true, '[]'::json, false, fn.prosecdef, fn.anon, fn.authenticated \
              FROM fn \
          ) \
          SELECT pg_catalog.json_build_object( \
                   'schema', o.schema, 'name', o.name, 'kind', o.kind, 'signature', o.signature, \
                   'state', CASE WHEN o.reason IS NOT NULL THEN 'closed' WHEN o.rls AND NOT o.permits THEN 'no_policy' ELSE 'open' END, \
                   'reason', o.reason, 'rls', o.rls, 'policies', o.policies, \
+                  '_partition', o.partition, '_definer', o.definer, \
                   'anon', CASE WHEN o.reason IS NULL THEN o.anon ELSE '{{}}' END, \
                   'authenticated', CASE WHEN o.reason IS NULL THEN o.authenticated ELSE '{{}}' END)::text \
            FROM o ORDER BY o.schema, o.name, o.signature NULLS FIRST LIMIT {limit}",
@@ -162,4 +164,12 @@ pub async fn objects(
     tokio::time::timeout(Duration::from_secs(15), work)
         .await
         .unwrap_or_else(|_| Err(AppError::database_not_ready("The database did not answer in time.")))
+}
+
+/// An object as the API answers it: without the advisor's own fields.
+pub fn public(mut object: serde_json::Value) -> serde_json::Value {
+    if let Some(map) = object.as_object_mut() {
+        map.retain(|key, _| !key.starts_with('_'));
+    }
+    object
 }

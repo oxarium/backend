@@ -5320,6 +5320,18 @@ async fn the_data_api_switch_reaches_the_spec() {
     );
     assert_eq!(object("open_items")["anon"], json!([]));
     assert_eq!(object("item_view")["reason"], "not_security_invoker");
+    assert!(object("notes").get("_partition").is_none(), "the advisor's fields stay inside");
+    let advice = app.get(&format!("{path}/advice?environment_id={prod}"), auth).await;
+    advice.assert(StatusCode::OK, "");
+    let found: Vec<(String, String)> = advice.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["rule"].as_str().unwrap().to_owned(), a["object"].as_str().unwrap().to_owned()))
+        .collect();
+    for want in [("table_without_rls", "open_items"), ("view_skips_rls", "item_view")] {
+        assert!(found.contains(&(want.0.to_owned(), want.1.to_owned())), "{want:?}: {}", advice.text);
+    }
     app.get(&format!("{path}/objects"), auth).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
     app.get(&format!("{path}/objects?environment_id={}", Uuid::now_v7()), auth).await.assert(StatusCode::NOT_FOUND, "");
 
