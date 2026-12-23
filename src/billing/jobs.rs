@@ -296,8 +296,7 @@ pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize>
     let mut released = Vec::new();
     let mut sent = 0;
     for row in &rows {
-        let capped = sender.instance
-            && (limits.mail_minute.check(&workspace_id).is_err() || limits.mail_day.check(&workspace_id).is_err());
+        let capped = sender.instance && !limits.mail(workspace_id);
         let handed = !capped && {
             let paragraphs: Vec<&str> = row.body_text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
             let mail =

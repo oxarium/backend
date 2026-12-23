@@ -47,8 +47,14 @@ struct Answer {
 /// A workspace with password and email codes on, projects A and B, a preview `pr-7` of A, and a
 /// person with a password and an account in both.
 async fn site() -> Site {
+    site_with(|_| {}).await
+}
+
+/// [`site`] with more of the server's settings.
+async fn site_with(more: impl FnOnce(&mut std::collections::HashMap<String, String>)) -> Site {
     let stack = Stack::start_with(|vars| {
         vars.insert("MAIL_CAPTURE".into(), "on".into());
+        more(vars);
     })
     .await;
     let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
@@ -310,7 +316,11 @@ async fn only_the_host_decides_the_project() {
 /// Test 5: a flood at A's host leaves B's sign-in working.
 #[tokio::test]
 async fn a_flood_at_one_project_leaves_the_others_their_sign_in() {
-    let site = site().await;
+    // The cloud's rate: a self-hosted server has none.
+    let site = site_with(|vars| {
+        vars.insert("AUTH_REQUESTS_PER_SECOND".into(), "200".into());
+    })
+    .await;
     let host_a = api_host(&site.a);
     // 300 at once, from many addresses: more than A's half of the workspace's rate.
     let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
@@ -400,8 +410,8 @@ async fn a_preview_and_production_share_nothing_but_the_accounts() {
     );
     let r = site.call(&host, Method::POST, &otp, &[("apikey", site.a.as_str())], Some(json!({ "email": EMAIL }))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
-    // Secret keys, production's or the preview's own, open no sign-in here.
-    for secret in [&site.a_secret, &site.preview_secret] {
+    // Production's secret key is unknown here; the preview's own is the app's server.
+    for (secret, expected) in [(&site.a_secret, StatusCode::UNAUTHORIZED), (&site.preview_secret, StatusCode::OK)] {
         let path = format!("{preview}/auth/v1/token?grant_type=password");
         let r = site
             .call(
@@ -412,7 +422,7 @@ async fn a_preview_and_production_share_nothing_but_the_accounts() {
                 Some(json!({ "email": EMAIL, "password": PASSWORD })),
             )
             .await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+        assert_eq!(r.status, expected, "{}", r.text);
     }
     // Each address lists its own keys.
     let jwks = |prefix: &'static str| {
@@ -2348,5 +2358,66 @@ async fn a_taken_address_is_told_and_nothing_changes() {
     let mails = site.stack.app.state.mailer.captured();
     let told = mails.iter().rev().find(|m| m.to == TAKEN).expect("a mail");
     assert!(told.subject.starts_with("This email address already has an account"), "{}", told.subject);
+    site.stack.teardown().await;
+}
+
+/// `Sb-Forwarded-For` with the project's secret key names the person's address for the limits per address; with the
+/// publishable key it is ignored, so it cannot get around the 20 password failures of an address. A browser's
+/// secret key is refused, and anything but one address is `400`.
+#[tokio::test]
+async fn only_the_secret_key_names_the_persons_address() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let path = "/auth/v1/token?grant_type=password";
+    let wrong = |i: usize| json!({ "email": format!("nobody{i}@example.test"), "password": "not the password" });
+    let from = "198.51.100.20:40000";
+    for i in 0..20 {
+        let r =
+            site.call_from(from, &host, Method::POST, path, &[("apikey", site.a.as_str())], Some(wrong(i).to_string()));
+        assert_eq!(r.await.status, StatusCode::BAD_REQUEST, "failure {i}");
+    }
+    let named = [("apikey", site.a.as_str()), ("sb-forwarded-for", "192.0.2.44")];
+    let r = site.call_from(from, &host, Method::POST, path, &named, Some(wrong(20).to_string())).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the publishable key names no address: {}", r.text);
+    // The app's server, with its secret key, speaks for another person.
+    let server = [("apikey", site.a_secret.as_str()), ("sb-forwarded-for", "192.0.2.44")];
+    let right = json!({ "email": EMAIL, "password": PASSWORD }).to_string();
+    let r = site.call_from(from, &host, Method::POST, path, &server, Some(right.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let session_ip = "SELECT count(*) FROM auth_private.sessions WHERE ip LIKE '192.0.2.44%'";
+    assert_eq!(site.stack.scalar(session_ip).await, 1, "the session has the person's address");
+    for bad in ["192.0.2.44, 192.0.2.45", "not an address", ""] {
+        let headers = [("apikey", site.a_secret.as_str()), ("sb-forwarded-for", bad)];
+        let r = site.call_from(from, &host, Method::POST, path, &headers, Some(right.clone())).await;
+        assert_eq!((r.status, r.body["code"].clone()), (StatusCode::BAD_REQUEST, json!("validation_failed")), "{bad}");
+    }
+    let browser = [("apikey", site.a_secret.as_str()), ("origin", "https://app.example.test")];
+    let r = site.call_from("198.51.100.21:40000", &host, Method::POST, path, &browser, Some(right)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a secret key from a browser: {}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A refresh token that fails is not a guess: an app's server sends those of all its users from one address. An
+/// unknown PKCE code is one: 30 a minute, then `429`.
+#[tokio::test]
+async fn only_guesses_block_an_address_at_token() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let from = "198.51.100.30:40000";
+    for i in 0..40 {
+        let body = json!({ "refresh_token": format!("not-a-token-{i}") }).to_string();
+        let path = "/auth/v1/token?grant_type=refresh_token";
+        let r = site.call_from(from, &host, Method::POST, path, &key, Some(body)).await;
+        assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS, "refresh {i}: {}", r.text);
+    }
+    let verifier = "v".repeat(43);
+    let mut blocked = false;
+    for i in 0..31 {
+        let body = json!({ "auth_code": format!("{i:0>43}"), "code_verifier": verifier }).to_string();
+        let r = site.call_from(from, &host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(body)).await;
+        blocked |= r.status == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(blocked, "unknown codes are guesses");
     site.stack.teardown().await;
 }

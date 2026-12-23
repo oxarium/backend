@@ -54,27 +54,37 @@ pub fn address_bytes(ip: IpAddr) -> Vec<u8> {
     }
 }
 
-/// The in-memory limits of one replica.
+/// Requests of one project's API host (or of one workspace on its own
+/// host) running or waiting on this replica.
+pub const IN_FLIGHT_OWNER: i64 = 1_024;
+/// Requests running or waiting on the sign-in listener of this replica.
+pub const IN_FLIGHT_LISTENER: i64 = 2_048;
+
+/// The in-memory limits of one replica (auth.md "Limits"). Valid calls are
+/// not counted: only failures, sign-ups, page loads per address, and the
+/// work in flight.
 pub struct Limits {
-    /// `/authorize`, `/signin` page loads and form posts: 60 a minute per address.
+    /// `/authorize`, `/signin` page loads and form posts: 600 a minute per address.
     pub pages: Limiter<(Uuid, IpAddr)>,
-    /// `/token`, `/revoke` per client: 600 a minute.
-    pub token_client: Limiter<(Uuid, String)>,
     /// `/token` failures per address: 30 a minute, then `429` for a minute.
     token_failures: Limiter<IpAddr>,
     token_blocked: TtlCache<IpAddr, ()>,
-    /// Sign-ups per address: 10 an hour.
+    /// Sign-ups per address: 100 an hour.
     pub signups: Limiter<IpAddr>,
-    /// Anonymous sign-ins per address: 30 an hour.
+    /// Anonymous sign-ins per address: 100 an hour.
     pub anonymous: Limiter<IpAddr>,
-    /// Every auth request of a workspace: 200 a second (protects its DB).
-    pub workspace: Limiter<Uuid>,
+    /// Every auth request of a workspace per second (`AUTH_REQUESTS_PER_SECOND`;
+    /// `None`: no rate, a self-hosted server's default).
+    pub workspace: Option<Limiter<Uuid>>,
     /// Every request to one project's API host: half the workspace's, so an
     /// app under load or attack leaves the others their sign-in.
-    pub api_host: Limiter<Uuid>,
-    /// Emails per workspace on the instance's sender: 100 a minute, 2 000 a day.
-    pub mail_minute: Limiter<Uuid>,
-    pub mail_day: Limiter<Uuid>,
+    pub api_host: Option<Limiter<Uuid>>,
+    /// Emails per workspace on the instance's sender (`AUTH_MAILS_PER_MINUTE`,
+    /// `AUTH_MAILS_PER_DAY`; `None`: no number).
+    mail_minute: Option<Limiter<Uuid>>,
+    mail_day: Option<Limiter<Uuid>>,
+    /// Requests in flight per owner (project or workspace) and on the listener.
+    flights: Arc<Mutex<Flights>>,
     /// Trips per (workspace, limit) in the current clock hour.
     trips: std::sync::Mutex<Trips>,
     /// Password checks in flight per (workspace, user key) on this replica.
@@ -100,6 +110,36 @@ impl Drop for Guess {
     }
 }
 
+#[derive(Default)]
+struct Flights {
+    owners: HashMap<Uuid, i64>,
+    listener: i64,
+}
+
+/// A request in flight ([`Limits::fly`]); it lands when dropped.
+pub struct Flight {
+    flights: Arc<Mutex<Flights>>,
+    owner: Uuid,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        flights.listener -= 1;
+        if let Some(n) = flights.owners.get_mut(&self.owner) {
+            *n -= 1;
+            if *n <= 0 {
+                flights.owners.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// A limiter allowing `n` per `window`, or none for `0`.
+fn per(n: u32, window: Duration) -> Option<Limiter<Uuid>> {
+    (n > 0).then(|| Limiter::new(n, window / n))
+}
+
 /// (workspace, limit) → (clock hour, trips in it).
 type Trips = std::collections::HashMap<(Uuid, &'static str), (i64, u32)>;
 
@@ -107,25 +147,67 @@ type Trips = std::collections::HashMap<(Uuid, &'static str), (i64, u32)>;
 pub const TRIP_THRESHOLD: u32 = 50;
 
 impl Default for Limits {
+    /// The cloud's numbers.
     fn default() -> Self {
-        Self {
-            pages: Limiter::new(60, Duration::from_secs(1)),
-            token_client: Limiter::new(600, Duration::from_millis(100)),
-            token_failures: Limiter::new(30, Duration::from_secs(2)),
-            token_blocked: TtlCache::new(Duration::from_secs(60), 100_000),
-            signups: Limiter::new(10, Duration::from_secs(360)),
-            anonymous: Limiter::new(30, Duration::from_secs(120)),
-            workspace: Limiter::new(200, Duration::from_millis(5)),
-            api_host: Limiter::new(100, Duration::from_millis(10)),
-            mail_minute: Limiter::new(100, Duration::from_millis(600)),
-            mail_day: Limiter::new(2_000, Duration::from_millis(43_200)),
-            trips: std::sync::Mutex::default(),
-            guesses: Arc::default(),
-        }
+        Self::new(200, 100, 2_000)
     }
 }
 
 impl Limits {
+    /// `rate`: requests of a workspace per second, its project's API host
+    /// half; mails per minute and per day on the instance's sender. `0` is
+    /// no number.
+    pub fn new(rate: u32, mails_per_minute: u32, mails_per_day: u32) -> Self {
+        Self {
+            pages: Limiter::new(600, Duration::from_millis(100)),
+            token_failures: Limiter::new(30, Duration::from_secs(2)),
+            token_blocked: TtlCache::new(Duration::from_secs(60), 100_000),
+            signups: Limiter::new(100, Duration::from_secs(36)),
+            anonymous: Limiter::new(100, Duration::from_secs(36)),
+            workspace: per(rate, Duration::from_secs(1)),
+            api_host: per(rate.div_ceil(2), Duration::from_secs(1)),
+            mail_minute: per(mails_per_minute, Duration::from_secs(60)),
+            mail_day: per(mails_per_day, Duration::from_secs(86_400)),
+            trips: std::sync::Mutex::default(),
+            guesses: Arc::default(),
+            flights: Arc::default(),
+        }
+    }
+
+    /// The instance's limits as configured (edition defaults).
+    pub fn of(config: &crate::config::Config) -> Self {
+        let (auth, cloud) = (&config.auth, config.cloud());
+        Self::new(auth.requests_per_second(cloud), auth.mails_per_minute(cloud), auth.mails_per_day(cloud))
+    }
+
+    /// One more mail of the workspace through the instance's sender: `false`
+    /// when the minute's or the day's number is reached.
+    pub fn mail(&self, workspace_id: Uuid) -> bool {
+        let under = |limiter: &Option<Limiter<Uuid>>| limiter.as_ref().is_none_or(|l| l.check(&workspace_id).is_ok());
+        under(&self.mail_minute) && under(&self.mail_day)
+    }
+
+    /// Enters a request of `owner` (a project on its API host, else the
+    /// workspace): `Err(limit)` when the owner's or the listener's requests
+    /// in flight are full. Entries exist only while something is in flight.
+    pub fn fly(&self, owner: Uuid) -> Result<Flight, &'static str> {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if flights.listener >= IN_FLIGHT_LISTENER {
+            return Err("in_flight");
+        }
+        let n = flights.owners.entry(owner).or_insert(0);
+        if *n >= IN_FLIGHT_OWNER {
+            return Err("in_flight");
+        }
+        *n += 1;
+        flights.listener += 1;
+        Ok(Flight { flights: self.flights.clone(), owner })
+    }
+
+    /// Requests in flight on this replica (tests, metrics).
+    pub fn in_flight(&self) -> i64 {
+        self.flights.lock().unwrap_or_else(PoisonError::into_inner).listener
+    }
     /// Counts a trip of `limit` for the workspace: `true` on exactly the
     /// [`TRIP_THRESHOLD`]th of the clock hour (auth.md "Limits").
     /// `owner` is the workspace, or the project of a project's limit.
@@ -179,21 +261,47 @@ impl Limits {
         let hour = time::OffsetDateTime::now_utc().unix_timestamp() / 3600;
         self.trips.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, (h, _)| *h == hour);
         self.pages.prune();
-        self.token_client.prune();
         self.token_failures.prune();
         self.token_blocked.purge_expired();
         self.signups.prune();
         self.anonymous.prune();
-        self.workspace.prune();
-        self.api_host.prune();
-        self.mail_minute.prune();
-        self.mail_day.prune();
+        for limiter in [&self.workspace, &self.api_host, &self.mail_minute, &self.mail_day].into_iter().flatten() {
+            limiter.prune();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_in_flight_are_bounded_per_owner_and_listener() {
+        let limits = Limits::new(0, 0, 0);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let held: Vec<Flight> = (0..IN_FLIGHT_OWNER).filter_map(|_| limits.fly(a).ok()).collect();
+        assert_eq!(held.len() as i64, IN_FLIGHT_OWNER);
+        assert_eq!(limits.fly(a).err(), Some("in_flight"), "the project's are full");
+        let others: Vec<Flight> = (0..IN_FLIGHT_OWNER).filter_map(|_| limits.fly(b).ok()).collect();
+        assert_eq!(others.len() as i64, IN_FLIGHT_LISTENER - IN_FLIGHT_OWNER);
+        assert_eq!(limits.fly(Uuid::from_u128(3)).err(), Some("in_flight"), "the listener's are full");
+        drop(held);
+        assert_eq!(limits.in_flight(), IN_FLIGHT_OWNER);
+        assert!(limits.fly(a).is_ok(), "a landed request gives its place back");
+        drop(others);
+        assert!(limits.flights.lock().map(|f| f.owners.len() <= 1).unwrap_or(false), "no entry stays behind");
+    }
+
+    #[test]
+    fn zero_is_no_number() {
+        let limits = Limits::new(0, 0, 0);
+        assert!(limits.workspace.is_none() && limits.api_host.is_none());
+        let ws = Uuid::from_u128(9);
+        assert!((0..10_000).all(|_| limits.mail(ws)), "no mail limit");
+        let cloud = Limits::default();
+        assert!((0..100).all(|_| cloud.mail(ws)));
+        assert!(!cloud.mail(ws), "the 101st mail of a minute");
+    }
 
     #[test]
     fn ipv6_counts_per_64() {

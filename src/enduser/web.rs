@@ -13,6 +13,7 @@ use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use uuid::Uuid;
 
+use crate::crypto::looks_like_secret_key;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, Macs};
@@ -21,6 +22,7 @@ use crate::enduser::limits::address_key;
 use crate::enduser::pages::{Brand, Lang, Page, T, html};
 use crate::enduser::{ApiHost, Tenant, clients};
 use crate::error::{AppError, AppResult};
+use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
 
 /// Largest form body of the pages and of `/token`.
@@ -40,6 +42,9 @@ pub struct Ctx {
     /// The project's API host the request came to (GoTrue's calls), with the
     /// environment its path named; `None` on a sign-in host.
     pub api: Option<ApiHost>,
+    /// `apikey` is this environment's own secret key, not sent by a browser:
+    /// the call is the app's server.
+    pub server_key: Option<Arc<SecretKeyOwner>>,
 }
 
 impl FromRequestParts<AppState> for Ctx {
@@ -51,27 +56,82 @@ impl FromRequestParts<AppState> for Ctx {
         // One project's API host first: when it is over its half, the
         // workspace's budget is not spent on it.
         if let Some(api) = parts.extensions.get::<ApiHost>()
-            && let Err(err) = state.enduser.limits.api_host.check(&api.project.project_id)
+            && let Some(limiter) = &state.enduser.limits.api_host
+            && let Err(err) = limiter.check(&api.project.project_id)
         {
             crate::enduser::limit_tripped_at(state, tenant.workspace_id, Some(api.project.project_id), "api_host");
             return Err(err.into_response());
         }
-        // Every auth request of a workspace (auth.md: protects its database).
-        if let Err(err) = state.enduser.limits.workspace.check(&tenant.workspace_id) {
+        // Every auth request of a workspace (auth.md: protects its database);
+        // no rate on a self-hosted server unless its operator sets one.
+        if let Some(limiter) = &state.enduser.limits.workspace
+            && let Err(err) = limiter.check(&tenant.workspace_id)
+        {
             crate::enduser::limit_tripped(state, tenant.workspace_id, "workspace");
             return Err(err.into_response());
         }
         let key = flow::runtime_key(state).await.map_err(IntoResponse::into_response)?;
-        let raw_ip = crate::http::extract::client_ip(parts, state);
+        let mut raw_ip = crate::http::extract::client_ip(parts, state);
+        let api = parts.extensions.get::<ApiHost>().cloned();
+        let server_key = match &api {
+            Some(api) => server_key(state, api, &parts.headers, address_key(raw_ip)).await?,
+            None => None,
+        };
+        // An app's server names the person's address (auth.md "Limits"):
+        // only with its secret key, otherwise anybody could send it, and
+        // then ignored. One address; anything else is refused.
+        if server_key.is_some()
+            && let Some(named) = parts.headers.get("sb-forwarded-for")
+        {
+            match named.to_str().ok().map(str::trim).and_then(|v| v.parse::<IpAddr>().ok()) {
+                Some(ip) => raw_ip = Some(ip),
+                None => return Err(crate::enduser::gotrue::invalid_forwarded_for()),
+            }
+        }
         Ok(Self {
             macs: Macs::new(key, tenant.workspace_id),
             tenant,
             ip: address_key(raw_ip),
             raw_ip,
             headers: parts.headers.clone(),
-            api: parts.extensions.get::<ApiHost>().cloned(),
+            api,
+            server_key,
         })
     }
+}
+
+/// The owner of `apikey` when it is the secret key of the API host's project
+/// and of the environment its path named, and no browser sent it. At a
+/// blocked address only a key the cache knows counts, at no database; an
+/// unknown secret key is a failure of the address.
+async fn server_key(
+    state: &AppState,
+    api: &ApiHost,
+    headers: &HeaderMap,
+    ip: IpAddr,
+) -> Result<Option<Arc<SecretKeyOwner>>, Response> {
+    let Some(key) = headers.get("apikey").and_then(|v| v.to_str().ok()).filter(|k| looks_like_secret_key(k)) else {
+        return Ok(None);
+    };
+    if headers.contains_key(http::header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+        return Ok(None);
+    }
+    let owner = if state.enduser.limits.token_blocked(ip) {
+        crate::enduser::api::cached_owner(state, key)
+    } else {
+        let found = crate::enduser::api::key_owner(state, key).await.map_err(IntoResponse::into_response)?;
+        if found.is_none() {
+            state.enduser.limits.token_failed(ip);
+        }
+        found
+    };
+    Ok(owner.filter(|o| {
+        o.project_id == api.project.project_id
+            && match &api.preview {
+                Some((environment, _)) => o.environment_id == *environment,
+                None => o.environment_kind == "production",
+            }
+    }))
 }
 
 impl Ctx {

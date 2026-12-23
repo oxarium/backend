@@ -1375,11 +1375,35 @@ pub struct AuthConfig {
     /// `AUTH_GOOGLE_ISSUER`: where Google sign-in finds its provider
     /// (discovery under it); `None` is Google. Dev and tests only.
     pub google_issuer: Option<String>,
+    /// `AUTH_REQUESTS_PER_SECOND`, `AUTH_MAILS_PER_MINUTE`,
+    /// `AUTH_MAILS_PER_DAY` as set; `None`: the edition's default
+    /// ([`AuthConfig::requests_per_second`] and the others). `0`: no number.
+    pub requests_per_second_set: Option<u32>,
+    pub mails_per_minute_set: Option<u32>,
+    pub mails_per_day_set: Option<u32>,
 }
 
 impl AuthConfig {
     pub fn configured(&self) -> bool {
         self.domain.is_some()
+    }
+
+    /// Sign-in and server API requests of a workspace per second (auth.md
+    /// "Limits"): 200 in the cloud, no rate (`0`) on a self-hosted server.
+    pub fn requests_per_second(&self, cloud: bool) -> u32 {
+        self.requests_per_second_set.unwrap_or(if cloud { 200 } else { 0 })
+    }
+
+    /// Mails of a workspace through the instance's sender per minute: 100,
+    /// 300 on a self-hosted server.
+    pub fn mails_per_minute(&self, cloud: bool) -> u32 {
+        self.mails_per_minute_set.unwrap_or(if cloud { 100 } else { 300 })
+    }
+
+    /// The same per day: 2 000, no number (`0`) on a self-hosted server,
+    /// whose sender is the operator's own.
+    pub fn mails_per_day(&self, cloud: bool) -> u32 {
+        self.mails_per_day_set.unwrap_or(if cloud { 2_000 } else { 0 })
     }
 }
 
@@ -1485,7 +1509,14 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
         },
         None => None,
     };
+    let mut set = |name: &str| get(name).map(|raw| parse_num(Some(raw), 0u32, 0..=1_000_000, name, errors));
+    let requests_per_second_set = set("AUTH_REQUESTS_PER_SECOND");
+    let mails_per_minute_set = set("AUTH_MAILS_PER_MINUTE");
+    let mails_per_day_set = set("AUTH_MAILS_PER_DAY");
     AuthConfig {
+        requests_per_second_set,
+        mails_per_minute_set,
+        mails_per_day_set,
         domain,
         bind_addr,
         mail,

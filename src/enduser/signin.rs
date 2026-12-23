@@ -788,7 +788,7 @@ pub(crate) async fn mail_code(
     let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(CodeError::Mail) };
     if sender.instance {
         let ws = ctx.tenant.workspace_id;
-        if state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err() {
+        if !state.enduser.limits.mail(ws) {
             crate::enduser::limit_tripped(state, ws, "mail");
             return Ok(store::CodeWritten::Used);
         }

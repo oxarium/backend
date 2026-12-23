@@ -22,6 +22,9 @@ use tower_http::catch_panic::CatchPanicLayer;
 use crate::enduser::{
     ApiHost, Tenant, api_label_of_host, api_preview, api_project, api_url, key_set, slug_of_host, tenant,
 };
+use uuid::Uuid;
+
+use crate::enduser::limits::Flight;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
@@ -122,7 +125,7 @@ async fn track_event(
 async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
-            ApiLookup::Found(api) => api_host(*api, req, next).await,
+            ApiLookup::Found(api) => api_host(&state, *api, req, next).await,
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -140,6 +143,10 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     }
     match tenant(&state, &slug).await {
         Ok(Some(found)) => {
+            let _flight = match fly(&state, found.workspace_id, None) {
+                Ok(flight) => flight,
+                Err(response) => return response,
+            };
             req.extensions_mut().insert(found);
             // A preview's secret key sees only the accounts that signed in
             // at a preview, on every route: decided here, before any handler.
@@ -234,13 +241,28 @@ async fn api_lookup(
 
 /// A request [`api_route`] found a project for. No cookie is read or set
 /// here.
-async fn api_host(api: ApiHost, mut req: Request, next: Next) -> Response {
+async fn api_host(state: &AppState, api: ApiHost, mut req: Request, next: Next) -> Response {
+    let _flight = match fly(state, api.project.tenant.workspace_id, Some(api.project.project_id)) {
+        Ok(flight) => flight,
+        Err(response) => return response,
+    };
     req.headers_mut().remove(http::header::COOKIE);
     req.extensions_mut().insert(api.project.tenant.clone());
     req.extensions_mut().insert(api);
     let mut response = next.run(req).await;
     response.headers_mut().remove(http::header::SET_COOKIE);
     response
+}
+
+/// Enters a request into the requests in flight of its project (on its API
+/// host) or of its workspace (on the workspace's own host), and of the
+/// listener (auth.md "Limits"): before any handler reads its body, so what
+/// waits is bounded. Over the bound `503 overloaded` with `Retry-After`.
+fn fly(state: &AppState, workspace_id: Uuid, project_id: Option<Uuid>) -> Result<Flight, Response> {
+    state.enduser.limits.fly(project_id.unwrap_or(workspace_id)).map_err(|limit| {
+        crate::enduser::limit_tripped_at(state, workspace_id, project_id, limit);
+        AppError::overloaded().into_response()
+    })
 }
 
 /// `Access-Control-Allow-Origin: *` and the preflight of the endpoints

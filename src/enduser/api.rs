@@ -63,11 +63,19 @@ impl FromRequestParts<AppState> for ServerKey {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let tenant = parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(AppError::not_found)?;
         let ip = address_key(crate::http::extract::client_ip(parts, state));
-        if state.enduser.limits.token_blocked(ip) {
-            return Err(AppError::rate_limited(60));
-        }
         let key =
             crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
+        // A blocked address: a key the cache knows goes on (an app's server
+        // speaks for many people); anything else is refused at no database.
+        if state.enduser.limits.token_blocked(ip) {
+            return match key
+                .and_then(|key| cached_owner(state, key))
+                .filter(|owner| owner.workspace_id == tenant.workspace_id)
+            {
+                Some(owner) => Ok(ServerKey(owner)),
+                None => Err(AppError::rate_limited(60)),
+            };
+        }
         let found = match key {
             Some(key) => key_owner(state, key).await?,
             None => None,
@@ -80,6 +88,21 @@ impl FromRequestParts<AppState> for ServerKey {
             }
         }
     }
+}
+
+/// The environment of a secret key from the cache alone: `None` when it is
+/// unknown or not cached.
+pub fn cached_owner(state: &AppState, key: &str) -> Option<Arc<SecretKeyOwner>> {
+    if !looks_like_secret_key(key) {
+        return None;
+    }
+    state.billing.secret_keys.get(&sha256(key.as_bytes())).flatten()
+}
+
+/// Whether `key` is, from the cache alone, a secret key of the project
+/// `project_ref` of the workspace: what passes a blocked address at `/token`.
+pub fn known_key(state: &AppState, workspace_id: Uuid, project_ref: &str, key: &str) -> bool {
+    cached_owner(state, key).is_some_and(|o| o.workspace_id == workspace_id && o.project_ref == project_ref)
 }
 
 /// The environment a secret key belongs to, from a cache of 10 seconds.

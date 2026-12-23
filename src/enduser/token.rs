@@ -325,21 +325,33 @@ async fn authenticate(
         }
         None => (form.get("client_id").cloned().unwrap_or_default(), form.get("client_secret").cloned(), false),
     };
+    // A blocked address: only the project's own secret key, known from the
+    // cache, goes on (an app's server speaks for many people); anything
+    // else is refused here, at no database and no hash (auth.md "Limits").
+    if state.enduser.limits.token_blocked(ctx.ip)
+        && !secret
+            .as_deref()
+            .is_some_and(|s| crate::enduser::api::known_key(state, ctx.tenant.workspace_id, &client_id, s))
+    {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_failures");
+        return Err(OAuthError::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many failed requests"));
+    }
+    // A wrong client or secret is a guess: counted against the address.
+    let counted = |err: OAuthError| {
+        state.enduser.limits.token_failed(ctx.ip);
+        err
+    };
     if let Some(body_id) = form.get("client_id")
         && used_basic
         && *body_id != client_id
     {
         return Err(OAuthError { basic: true, ..OAuthError::invalid_client() });
     }
-    let fail = || OAuthError { basic: used_basic, ..OAuthError::invalid_client() };
+    let fail = || counted(OAuthError { basic: used_basic, ..OAuthError::invalid_client() });
     if client_id.is_empty() {
         return Err(fail());
     }
     let client = web::client_of(state, ctx, &client_id).await?.ok_or_else(fail)?;
-    if let Err(err) = state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, client_id.clone())) {
-        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_client");
-        return Err(OAuthError::from(err));
-    }
     let Some(secret) = secret else { return Ok(Caller { client, confidential: false }) };
     if !looks_like_secret_key(&secret) {
         return Err(fail());
@@ -375,18 +387,18 @@ fn success(answer: Value) -> Response {
 }
 
 /// `POST /token`.
+/// Only a wrong client or secret, an unknown code and a wrong
+/// `code_verifier` count as failures of the address ([`authenticate`],
+/// [`redeem`]); a refresh token that is unknown, expired, ended or reused
+/// does not: nobody guesses 256 bits, and an app's server sends the tokens
+/// of all its users from one address (auth.md "Limits").
 pub async fn token(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let started = Instant::now();
-    if state.enduser.limits.token_blocked(ctx.ip) {
-        crate::enduser::limit_tripped(&state, ctx.tenant.workspace_id, "token_failures");
-        return OAuthError::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many failed requests").into_response();
-    }
     match token_inner(&state, &ctx, &body).await {
         Ok(answer) => success(answer),
+        // A blocked address is told at once: it holds nothing in flight.
+        Err(err) if err.status == StatusCode::TOO_MANY_REQUESTS => err.into_response(),
         Err(err) => {
-            if err.status != StatusCode::SERVICE_UNAVAILABLE {
-                state.enduser.limits.token_failed(ctx.ip);
-            }
             tokio::time::sleep_until((started + FAILURE_FLOOR).into()).await;
             err.into_response()
         }
@@ -441,16 +453,23 @@ pub(crate) async fn redeem(
     redirect_uri: Option<&str>,
     verifier: &str,
 ) -> Result<(Value, Granted), OAuthError> {
+    // An unknown code and a wrong verifier are guesses: counted against the
+    // address.
+    let guess = || {
+        state.enduser.limits.token_failed(ctx.ip);
+        OAuthError::invalid_grant()
+    };
     if !is_token(code) || !is_verifier(verifier) {
-        return Err(OAuthError::invalid_grant());
+        return Err(guess());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let granted = store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env())
-        .await?
-        .ok_or_else(OAuthError::invalid_grant)?;
+    let granted = store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env()).await?.ok_or_else(guess)?;
     let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
     let pkce_ok =
         granted.code_challenge.as_deref().is_some_and(|c| bool::from(c.as_bytes().ct_eq(challenge.as_bytes())));
+    if !pkce_ok {
+        return Err(guess());
+    }
     let valid = pkce_ok
         && !granted.expired
         && granted.client_id == caller.client.id()

@@ -193,6 +193,11 @@ impl IntoResponse for Error {
     }
 }
 
+/// `Sb-Forwarded-For` with the secret key that is not one address.
+pub(crate) fn invalid_forwarded_for() -> Response {
+    Error::validation("Sb-Forwarded-For must be one IP address").into_response()
+}
+
 /// A JSON answer that the envelope leaves as it is, never cached.
 fn answer(status: StatusCode, body: &Value) -> Response {
     let mut response = (status, axum::Json(body)).into_response();
@@ -238,23 +243,21 @@ async fn cors(req: Request, next: Next) -> Response {
 // ------------------------------------------------------------------ requests
 
 /// The project of the API host, when the `apikey` header is its
-/// publishable key (its ref, whatever the host's label). Another project's
-/// key is answered like an unknown one; so is a secret key (no call here
-/// takes one yet).
+/// publishable key (its ref, whatever the host's label) or this
+/// environment's own secret key. Another project's key is answered like an
+/// unknown one; so is a secret key a browser sent.
 async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
     let unknown = || Error::new(StatusCode::UNAUTHORIZED, "invalid_api_key", "Invalid API key");
     let key = ctx.headers.get("apikey").and_then(|v| v.to_str().ok()).unwrap_or("");
     let Some(api) = &ctx.api else { return Err(unknown()) };
-    if key != api.project.project_ref {
+    // The publishable key, or this environment's own secret key from the
+    // app's server ([`Ctx::server_key`]: none sent by a browser).
+    if key != api.project.project_ref && ctx.server_key.is_none() {
         return Err(unknown());
     }
-    let client = web::client_of(state, ctx, key).await?.ok_or_else(unknown)?;
+    let client = web::client_of(state, ctx, &api.project.project_ref).await?.ok_or_else(unknown)?;
     if client.row.project_id != api.project.project_id {
         return Err(unknown());
-    }
-    if let Err(err) = state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, key.to_owned())) {
-        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_client");
-        return Err(err.into());
     }
     Ok(client)
 }
@@ -523,21 +526,17 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
             "password" => password(&state, &ctx, &client, b).await,
             "refresh_token" => {
                 let presented = b.refresh_token.unwrap_or_default();
-                let refreshed = token::refresh(&state, &ctx, &caller(client), &presented, true).await;
-                let (tokens, user) = refreshed.inspect_err(|err| {
-                    // A valid token of a banned account is no guess.
-                    if err.parts().0 == StatusCode::BAD_REQUEST && !err.is_banned() {
-                        state.enduser.limits.token_failed(ctx.ip);
-                    }
-                })?;
+                // A refresh token that fails is not counted: nobody guesses
+                // 256 bits (auth.md "Limits").
+                let (tokens, user) = token::refresh(&state, &ctx, &caller(client), &presented, true).await?;
                 Ok(gotrue_session(tokens, user.ok_or(Error::session_not_found())?))
             }
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
                 let redeemed = token::redeem(&state, &ctx, &caller(Arc::clone(&client)), &code, None, &verifier).await;
                 let (tokens, granted) = redeemed.map_err(|err| match Error::from(err) {
+                    // Counted by `redeem` when it was a guess.
                     e if e.code == "refresh_token_not_found" => {
-                        state.enduser.limits.token_failed(ctx.ip);
                         Error::new(StatusCode::BAD_REQUEST, "flow_state_not_found", "Invalid flow state")
                     }
                     e => e,

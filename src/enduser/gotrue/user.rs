@@ -387,9 +387,7 @@ async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
     };
     let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(Error::unavailable().into()) };
     let ws = ctx.tenant.workspace_id;
-    if sender.instance
-        && (state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err())
-    {
+    if sender.instance && !state.enduser.limits.mail(ws) {
         crate::enduser::limit_tripped(state, ws, "mail");
         return Ok(());
     }

@@ -149,6 +149,10 @@ impl AppState {
         let config_mail = (config.auth.mail_capture, config.auth.mail_dir.clone());
         let wsdb = crate::wsdb::WsDb::new(config.billing.workspace_db_pool, config.billing.workspace_db_connections);
         let turns = crate::turns::Turns::new(config.db_max_connections);
+        let enduser = crate::enduser::EndUser {
+            limits: crate::enduser::limits::Limits::of(&config),
+            ..crate::enduser::EndUser::default()
+        };
         Ok(Self(Arc::new(AppInner {
             db,
             turns,
@@ -167,7 +171,7 @@ impl AppState {
             fleet,
             databases,
             compute: crate::compute::Compute::default(),
-            enduser: crate::enduser::EndUser::default(),
+            enduser,
             webhooks: crate::webhooks::Webhooks::default(),
             imports: Arc::default(),
             billing: crate::billing::Billing::default(),

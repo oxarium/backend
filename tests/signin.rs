@@ -1028,10 +1028,10 @@ async fn brute_force_against_passwords_is_stopped() {
     }
     assert_eq!(attempt("203.0.113.14:1", "fajar@example.test", PASSWORD).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(asked(&site), 1, "one a day");
-    // Page loads per address: 60 a minute.
+    // Page loads per address: 600 a minute.
     let mut flood = Browser::new("203.0.113.99:1");
     let mut limited = false;
-    for _ in 0..70 {
+    for _ in 0..610 {
         if site.get(&mut flood, &site.authorize_path("")).await.status == StatusCode::TOO_MANY_REQUESTS {
             limited = true;
             break;
