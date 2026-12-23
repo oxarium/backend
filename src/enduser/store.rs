@@ -1929,8 +1929,9 @@ pub async fn confirm_change_half(
                          'new_email', CASE WHEN d.kind = 'email_change_new' THEN d.email \
                                            ELSE (SELECT o.email FROM auth_private.challenges o \
                                                   WHERE o.id = d.other) END, \
-                         'ready', NOT EXISTS (SELECT 1 FROM auth_private.challenges o \
-                                               WHERE o.id = d.other AND o.consumed_at IS NULL), \
+                         'ready', d.other IS NULL \
+                                  OR EXISTS (SELECT 1 FROM auth_private.challenges o \
+                                              WHERE o.id = d.other AND o.consumed_at IS NOT NULL), \
                          'old_email', (SELECT c.email FROM auth.consents c \
                                         WHERE c.user_id = d.user_id AND c.project_id = $3), \
                          'banned', coalesce((SELECT {PERSON_STATUS} = 'banned' OR NOT ({act}) \
