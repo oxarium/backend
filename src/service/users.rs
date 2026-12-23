@@ -265,11 +265,12 @@ pub async fn erase(
     if confirm.as_deref() != Some(email.as_str()) {
         return Err(AppError::field("confirm_email", "mismatch"));
     }
-    let projects = users::erase(&mut conn, user_id).await?.ok_or_else(AppError::not_found)?;
+    let erased = users::erase(&mut conn, user_id).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
-    // Their analytics too (insights.md "Erasure tombstones").
-    crate::analytics::erasure::request(&state.db, workspace_id, &user_id.to_string()).await?;
+    // Their analytics too, one erasure per account (insights.md "Who erases").
+    crate::analytics::erasure::request_accounts(&state.db, workspace_id, &erased.accounts).await?;
     relay::relay_soon(state, workspace_id);
+    let projects = erased.projects;
     audit(state, caller, workspace_id, "user.deleted", user_id, json!({ "projects_told": projects })).await
 }
 

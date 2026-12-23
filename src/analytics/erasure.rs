@@ -21,10 +21,38 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub async fn request(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid, user_id: &str) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO analytics_erasures (workspace_id, user_id) VALUES ($1, $2) \
-         ON CONFLICT (workspace_id, user_id) DO UPDATE SET requested_at = now(), done_at = NULL, tries = 0, last_error = NULL",
+         ON CONFLICT (workspace_id, project_id, user_id) \
+         DO UPDATE SET requested_at = now(), done_at = NULL, tries = 0, last_error = NULL",
     )
     .bind(workspace_id)
     .bind(user_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Erases each account's analytics, `(project, sub)`, in that project's environments only: a
+/// `sub` is unique in its project, and another project may know somebody else by it.
+pub async fn request_accounts(
+    db: impl sqlx::PgExecutor<'_>,
+    workspace_id: Uuid,
+    accounts: &[crate::enduser::users::ErasedAccount],
+) -> sqlx::Result<()> {
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let projects: Vec<Uuid> = accounts.iter().map(|a| a.project_id).collect();
+    let ids: Vec<String> = accounts.iter().map(|a| a.id.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO analytics_erasures (workspace_id, project_id, user_id) \
+         SELECT $1, a.project_id, a.user_id FROM unnest($2::uuid[], $3::text[]) a (project_id, user_id) \
+           JOIN projects p ON p.id = a.project_id AND p.workspace_id = $1 \
+         ON CONFLICT (workspace_id, project_id, user_id) \
+         DO UPDATE SET requested_at = now(), done_at = NULL, tries = 0, last_error = NULL",
+    )
+    .bind(workspace_id)
+    .bind(&projects)
+    .bind(&ids)
     .execute(db)
     .await
     .map(|_| ())
@@ -111,8 +139,8 @@ async fn ask(shard: &super::shards::Shard, path: &str, body: Option<Value>) -> R
 /// Sends each pending erasure to the shards owning (or receiving) an environment of its
 /// workspace; marks it done once every one says so. Returns how many finished.
 async fn deliver_erasures(state: &AppState, map: &super::shards::ShardMap) -> Result<usize, crate::error::AppError> {
-    let pending: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT workspace_id, user_id FROM analytics_erasures WHERE done_at IS NULL \
+    let pending: Vec<Erasure> = sqlx::query_as(
+        "SELECT workspace_id, project_id, user_id FROM analytics_erasures WHERE done_at IS NULL \
           AND (tries < 5 OR requested_at < now() - make_interval(mins => LEAST(tries, 60))) \
           ORDER BY requested_at LIMIT 50",
     )
@@ -124,29 +152,34 @@ async fn deliver_erasures(state: &AppState, map: &super::shards::ShardMap) -> Re
 /// Nightly: erasures done in the last 30 days go out again, so a shard that gained an
 /// environment of the workspace since (a move, a rebuild) tombstones it too.
 pub async fn resend_recent(state: &AppState, map: &super::shards::ShardMap) -> Result<usize, crate::error::AppError> {
-    let recent: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT workspace_id, user_id FROM analytics_erasures WHERE done_at > now() - interval '30 days' LIMIT 5000",
+    let recent: Vec<Erasure> = sqlx::query_as(
+        "SELECT workspace_id, project_id, user_id FROM analytics_erasures \
+          WHERE done_at > now() - interval '30 days' LIMIT 5000",
     )
     .fetch_all(&state.db)
     .await?;
     send_erasures(state, map, recent, false).await
 }
 
+/// An erasure: the workspace, the project (`None`: all of the workspace's), the user's id.
+type Erasure = (Uuid, Option<Uuid>, String);
+
 /// `record`: count tries and mark done (pending ones).
 async fn send_erasures(
     state: &AppState,
     map: &super::shards::ShardMap,
-    erasures: Vec<(Uuid, String)>,
+    erasures: Vec<Erasure>,
     record: bool,
 ) -> Result<usize, crate::error::AppError> {
     let mut finished = 0;
-    for (workspace_id, user_id) in erasures {
+    for (workspace_id, project_id, user_id) in erasures {
         let places: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
             "SELECT p.environment_id, p.shard_id, p.target_shard_id FROM analytics_placements p \
                JOIN environments e ON e.id = p.environment_id JOIN projects pr ON pr.id = e.project_id \
-              WHERE pr.workspace_id = $1",
+              WHERE pr.workspace_id = $1 AND ($2::uuid IS NULL OR pr.id = $2)",
         )
         .bind(workspace_id)
+        .bind(project_id)
         .fetch_all(&state.db)
         .await?;
         let mut by_shard: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
@@ -175,20 +208,25 @@ async fn send_erasures(
         if !record {
             finished += usize::from(all_done);
         } else if all_done {
-            sqlx::query("UPDATE analytics_erasures SET done_at = now(), last_error = NULL WHERE workspace_id = $1 AND user_id = $2")
-                .bind(workspace_id)
-                .bind(&user_id)
-                .execute(&state.db)
-                .await?;
+            sqlx::query(
+                "UPDATE analytics_erasures SET done_at = now(), last_error = NULL \
+                  WHERE workspace_id = $1 AND user_id = $2 AND project_id IS NOT DISTINCT FROM $3",
+            )
+            .bind(workspace_id)
+            .bind(&user_id)
+            .bind(project_id)
+            .execute(&state.db)
+            .await?;
             finished += 1;
         } else {
             sqlx::query(
                 "UPDATE analytics_erasures SET tries = tries + 1, last_error = left($3, 500) \
-                  WHERE workspace_id = $1 AND user_id = $2",
+                  WHERE workspace_id = $1 AND user_id = $2 AND project_id IS NOT DISTINCT FROM $4",
             )
             .bind(workspace_id)
             .bind(&user_id)
             .bind(error)
+            .bind(project_id)
             .execute(&state.db)
             .await?;
         }

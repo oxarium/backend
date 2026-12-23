@@ -974,11 +974,17 @@ pub async fn delete(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
     }
     let user_id = me.session.user.id;
-    let projects = match users::erase(&mut me.conn, user_id).await {
-        Ok(told) => told.unwrap_or(0),
+    let erased = match users::erase(&mut me.conn, user_id).await {
+        Ok(erased) => erased,
         Err(err) => return failure_page(&ctx, me.lang, err.into()),
     };
     relay::relay_soon(&state, ctx.tenant.workspace_id);
+    let accounts = erased.as_ref().map_or(&[][..], |e| e.accounts.as_slice());
+    // Their analytics too, one erasure per account (insights.md "Who erases").
+    if let Err(err) = crate::analytics::erasure::request_accounts(&state.db, ctx.tenant.workspace_id, accounts).await {
+        tracing::error!(error = %err, "analytics erasure of a self-deletion was not recorded");
+    }
+    let projects = erased.map_or(0, |e| e.projects);
     // The actor columns know accounts, tokens and the system: an end user
     // is recorded as `system` named "end user", with `metadata.actor`.
     let actor = crate::domain::Actor::from_columns("system", None, "end user".to_owned());

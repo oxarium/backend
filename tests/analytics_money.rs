@@ -257,6 +257,17 @@ async fn erasures_and_purges_reach_the_shards_until_done() {
     oxarium_backend::analytics::erasure::tick(&app.state).await;
     assert_eq!(shard.lock().unwrap().dropped, [staging]);
     assert_eq!(count(&app, "SELECT count(*) FROM analytics_drops").await, 0);
+
+    // An account's erasure covers its own project's environments only: another project may know
+    // somebody else by the same id.
+    let (_, other) = app.create_project(&owner.auth, ws, "Other").await;
+    forward.map.resolve(&app.state.db, &app.state.keyring, other).await.unwrap().unwrap();
+    let sub = Uuid::now_v7();
+    let account = oxarium_backend::enduser::users::ErasedAccount { project_id: project, id: sub };
+    oxarium_backend::analytics::erasure::request_accounts(&app.state.db, ws, &[account]).await.unwrap();
+    oxarium_backend::analytics::erasure::tick(&app.state).await;
+    let last = shard.lock().unwrap().erased.last().unwrap().clone();
+    assert_eq!((last["user_id"].clone(), last["environment_ids"].clone()), (json!(sub.to_string()), json!([site])));
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
