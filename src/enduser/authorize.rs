@@ -358,8 +358,14 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         return deny(&ctx, &flow, "access_denied");
     }
     match store::consent(&mut conn, &ctx.macs, &session.user, client.row.project_id, &flow.scope).await {
-        Ok(true) => crate::enduser::relay::relay_soon(&state, ctx.tenant.workspace_id),
-        Ok(false) => {}
+        Ok(consented) => {
+            if consented.told {
+                crate::enduser::relay::relay_soon(&state, ctx.tenant.workspace_id);
+            }
+            if consented.banned {
+                return banned(&ctx, &client, lang, &flow);
+            }
+        }
         Err(err) => return failure_page(&ctx, lang, err.into()),
     }
     finish(&ctx, &mut conn, &flow, &client, &session, &[]).await

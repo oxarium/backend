@@ -2199,3 +2199,96 @@ async fn withdrawing_refuses_the_projects_tokens_at_once() {
     assert!(b.sso().is_some() && site.get(&mut b, "/account").await.status == StatusCode::OK);
     site.stack.teardown().await;
 }
+
+/// docs/auth-parity.md "A ban outlives what its user deletes", at the pages: an erasure keeps a lasting ban; signing
+/// up again with a code, or with Google, gets it back. A ban that ended meanwhile gives nothing back.
+#[tokio::test]
+async fn an_erasure_does_not_lift_a_ban() {
+    let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
+    let site =
+        Site::open_with(&[("AUTH_GOOGLE_ISSUER", google.issuer()), ("OUTBOUND_ALLOW_HOSTS", google.host())]).await;
+    let ws = site.stack.owner.workspace_id;
+    let settings = json!({
+        "enabled": true, "slug": "kopi", "signup": "open",
+        "methods": { "google": true, "email_code": true, "password": true },
+        "google": { "client_id": "cid.apps.googleusercontent.com", "client_secret": "google-secret-value" },
+    });
+    let r = site.stack.app.put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings).await;
+    r.assert(StatusCode::OK, "");
+    let mut admin = site.stack.admin().await;
+    let banned_then_gone = |email: &'static str, until: &'static str| {
+        let site = &site;
+        async move {
+            site.signed_up("198.51.100.90:5000", email).await;
+            let mut admin = site.stack.admin().await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE auth.users SET status = 'banned', banned_until = {until} WHERE email = '{email}'"
+            )))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+            // A banned person cannot open their account page: the workspace's erasure, the same `users::erase`.
+            let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE email = $1")
+                .bind(email)
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+            let r = site
+                .stack
+                .app
+                .delete_json(
+                    &format!("/v1/workspaces/{}/users/{id}", site.stack.owner.workspace_id),
+                    &site.stack.owner.auth,
+                    json!({ "confirm_email": email }),
+                )
+                .await;
+            assert!(r.status.is_success(), "{}", r.text);
+        }
+    };
+    let status =
+        |email: &'static str| site.stack.text(format!("SELECT status FROM auth.users WHERE email = '{email}'"));
+
+    // A code at the pages.
+    banned_then_gone("kim@example.test", "now() + interval '1 day'").await;
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.kept_bans").await, 1);
+    let mut b = Browser::new("198.51.100.91:5000");
+    let r = site.sign_up(&mut b, "kim@example.test").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(status("kim@example.test").await, "banned");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.kept_bans").await, 0);
+
+    // Google at the pages.
+    banned_then_gone("gil@example.test", "NULL").await;
+    let mut g = Browser::new("198.51.100.92:5000");
+    let page = site.start(&mut g).await;
+    let r = site
+        .post_form(
+            Some(&mut g),
+            "/signin/google",
+            &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))],
+            None,
+        )
+        .await;
+    let back = google.approve(&r.location(), "g-900", "gil@example.test", true);
+    let r = site.get(&mut g, &format!("/signin/google/callback?{back}")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(status("gil@example.test").await, "banned");
+    let until: Option<String> =
+        sqlx::query_scalar("SELECT banned_until::text FROM auth.users WHERE email = 'gil@example.test'")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(until, None, "a ban without end stays one");
+
+    // A ban that ended meanwhile gives nothing back.
+    banned_then_gone("old@example.test", "now() + interval '1 day'").await;
+    sqlx::query("UPDATE auth_private.kept_bans SET banned_until = now() - interval '1 second'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut o = Browser::new("198.51.100.93:5000");
+    let r = site.sign_up(&mut o, "old@example.test").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(status("old@example.test").await, "active");
+    site.stack.teardown().await;
+}

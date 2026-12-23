@@ -756,3 +756,73 @@ async fn a_sign_in_waits_for_a_pending_schema() {
     restore.await.unwrap();
     site.stack.teardown().await;
 }
+
+/// docs/auth-parity.md "A ban outlives what its user deletes": an erasure keeps each ban that lasts, by a keyed hash of
+/// the address only; a sign-up at a project's API with a code gets the person's ban back, then the project's.
+#[tokio::test]
+async fn a_sign_up_at_the_api_gets_the_bans_back_an_erasure_kept() {
+    let site = site().await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let mut admin = site.stack.admin().await;
+    let person: Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE email = $1")
+        .bind(EMAIL)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day' WHERE id = $1")
+        .bind(person)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth.consents SET banned_until = 'infinity', banned_reason = 'spam' WHERE project_id = $1")
+        .bind(site.a_id)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let r = app
+        .delete_json(&format!("/v1/workspaces/{ws}/users/{person}"), &owner.auth, json!({ "confirm_email": EMAIL }))
+        .await;
+    assert!(r.status.is_success(), "{}", r.text);
+    let kept: Vec<(Option<Uuid>, i32)> = sqlx::query_as(
+        "SELECT project_id, octet_length(address_hash) FROM auth_private.kept_bans ORDER BY project_id NULLS FIRST",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(kept, [(None, 32), (Some(site.a_id), 32)], "the person's and A's; B banned nothing");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users").await, 0);
+
+    let host = api_host(&site.a);
+    let sign_up = || async {
+        let r = site
+            .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": EMAIL })))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let (code, _) = site.mail(EMAIL);
+        let verify = json!({ "email": EMAIL, "token": code, "type": "email" });
+        site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await
+    };
+    // The person comes back banned by the workspace.
+    let r = sign_up().await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("user_banned")), "{}", r.text);
+    let status: String = sqlx::query_scalar("SELECT status FROM auth.users WHERE email = $1")
+        .bind(EMAIL)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(status, "banned");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.kept_bans").await, 1, "given back once");
+
+    // Lifted by the workspace: the account at A comes back banned by A.
+    sqlx::query("UPDATE auth.users SET status = 'active', banned_until = NULL").execute(&mut admin).await.unwrap();
+    let r = sign_up().await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("user_banned")), "{}", r.text);
+    let until: String = sqlx::query_scalar("SELECT banned_until::text FROM auth.consents WHERE project_id = $1")
+        .bind(site.a_id)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(until, "infinity");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.kept_bans").await, 0);
+    site.stack.teardown().await;
+}

@@ -340,7 +340,12 @@ async fn open(
     .await?;
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
-    store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE).await?;
+    let consented = store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE).await?;
+    if consented.banned {
+        // A ban kept for this address came back with the new account.
+        conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
+        return Err(Error::banned());
+    }
     let code = new_token()?;
     store::create_grant(
         conn,

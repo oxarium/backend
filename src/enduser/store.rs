@@ -606,14 +606,15 @@ pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
 /// statement, so both or neither happen. A withdrawn consent is given
 /// again: the mark goes, the account (id, ban, metadata) is the same, and
 /// the project is told again with `user.created`, since it got nothing
-/// about the person meanwhile. Returns whether it was first or given again.
+/// about the person meanwhile. A ban kept for the address of this project
+/// is given back ([`give_back_bans`]).
 pub async fn consent(
     conn: &mut Conn,
     macs: &super::flow::Macs,
     user: &User,
     project_id: Uuid,
     scopes: &str,
-) -> DbResult<bool> {
+) -> DbResult<Consented> {
     let (give_back, params) = give_back_bans(macs, &user.email, Some(project_id));
     let results = conn
         .run(&[
@@ -621,7 +622,17 @@ pub async fn consent(
             statement(&give_back, params),
         ])
         .await?;
-    Ok(results.first().is_some_and(|r| crate::wsdb::affected(r) == 1))
+    let affected = |i: usize| results.get(i).map_or(0, crate::wsdb::affected);
+    Ok(Consented { told: affected(0) == 1, banned: affected(1) > 0 })
+}
+
+/// What [`consent`] did.
+#[derive(Debug, Clone, Copy)]
+pub struct Consented {
+    /// The project was told (`user.created`): the consent was new or given again.
+    pub told: bool,
+    /// A kept ban of the project came back to the account: it may not go on.
+    pub banned: bool,
 }
 
 /// The statement of [`consent`] (`$1` user, `$2` project, `$3` scopes, `$4`
