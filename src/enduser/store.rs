@@ -215,16 +215,44 @@ pub async fn user_by_verified_email(
     Ok(results.last().map(rows::<User>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
-/// Records an event of kind `kind` (`EndUserEvent.kind`) for every account
-/// of the person `$1`, in the statement list of the change. `by` and `way`
-/// go into its data. All three are constants of the code, never request
-/// text.
-pub(crate) fn person_event(kind: &'static str, by: &'static str, way: Option<&'static str>) -> String {
+/// The one statement that records an event: kind `kind`
+/// (`EndUserEvent.kind`) for each account `(project_id, user_id)` of
+/// `accounts`, after the CTEs `with` (each ending in `, `). `by` and `way`
+/// go into its data. Each account keeps its newest 100 events: older ones
+/// go in the same statement (the index on the account serves it), so no
+/// sweep reads the table. `kind`, `by` and `way` are constants of the
+/// code, never request text.
+pub(crate) fn add_event(
+    with: &str,
+    accounts: &str,
+    kind: &'static str,
+    by: &'static str,
+    way: Option<&'static str>,
+) -> String {
     let way = way.map_or(String::new(), |w| format!(", 'way', '{w}'"));
+    // The new row is not visible to the DELETE: 99 old ones stay with it.
     format!(
-        "INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
-         SELECT gen_random_uuid(), c.project_id, c.user_id, '{kind}', jsonb_build_object('by', '{by}'{way}) \
-           FROM auth.consents c WHERE c.user_id = $1::uuid"
+        "WITH {with}ev AS (INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
+                     SELECT gen_random_uuid(), a.project_id, a.user_id, '{kind}', \
+                            jsonb_build_object('by', '{by}'{way}) \
+                       FROM ({accounts}) a RETURNING project_id, user_id) \
+         DELETE FROM auth_private.account_events e \
+          USING (SELECT DISTINCT project_id, user_id FROM ev) a \
+          WHERE e.project_id = a.project_id AND e.user_id = a.user_id \
+            AND e.id IN (SELECT x.id FROM auth_private.account_events x \
+                          WHERE x.project_id = a.project_id AND x.user_id = a.user_id \
+                          ORDER BY x.at DESC OFFSET 99)"
+    )
+}
+
+/// [`add_event`] for every account of the person `$1`.
+pub(crate) fn person_event(kind: &'static str, by: &'static str, way: Option<&'static str>) -> String {
+    add_event(
+        "",
+        "SELECT c.project_id, c.user_id FROM auth.consents c WHERE c.user_id = $1::uuid",
+        kind,
+        by,
+        way,
     )
 }
 
@@ -916,12 +944,6 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     };
     let codes = purge("codes", "expires_at", "< now() - interval '1 hour'");
     let challenges = purge("challenges", "expires_at", "< now() - interval '1 hour'");
-    // The newest 100 events of an account stay.
-    let events = "DELETE FROM auth_private.account_events WHERE id = ANY(ARRAY( \
-                    SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY project_id, user_id \
-                                                                  ORDER BY at DESC) AS n \
-                                      FROM auth_private.account_events) e \
-                     WHERE n > 100 LIMIT 1000))";
     let grants = purge("grants", "expires_at", "< now() - interval '1 hour'");
     let refresh = purge("refresh_tokens", "expires_at", "< now()");
     let sessions = purge("sessions", "expires_at", "< now()");
@@ -940,7 +962,6 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         statement(&sessions, Vec::new()),
         statement(&attempts, Vec::new()),
         statement(&challenges, Vec::new()),
-        statement(events, Vec::new()),
     ])
     .await
     .map(|_| ())
