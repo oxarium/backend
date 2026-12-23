@@ -599,8 +599,13 @@ impl Config {
         ));
         let request_timeout_secs =
             parse_num(get("REQUEST_TIMEOUT_SECS"), 30, 1..=300, "REQUEST_TIMEOUT_SECS", &mut errors);
-        let password_hash_concurrency =
-            parse_num(get("PASSWORD_HASH_CONCURRENCY"), 1, 1..=64, "PASSWORD_HASH_CONCURRENCY", &mut errors);
+        let password_hash_concurrency = parse_num(
+            get("PASSWORD_HASH_CONCURRENCY"),
+            default_hash_concurrency(),
+            1..=64,
+            "PASSWORD_HASH_CONCURRENCY",
+            &mut errors,
+        );
         let max_in_flight = parse_num(get("API_MAX_IN_FLIGHT"), 256, 1..=100_000, "API_MAX_IN_FLIGHT", &mut errors);
 
         let dashboard_dir = get("DASHBOARD_DIR").map(PathBuf::from);
@@ -1618,6 +1623,12 @@ fn parse_bool(value: Option<String>, default: bool, name: &str, errors: &mut Vec
             default
         }
     }
+}
+
+/// One hash at a time per CPU core the process may use (cgroup quota
+/// included), at most 4 by default: each hash holds ~7 MiB while it runs.
+fn default_hash_concurrency() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(1, 4)
 }
 
 fn parse_num<T>(

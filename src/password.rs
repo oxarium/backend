@@ -7,7 +7,7 @@
 //! first successful sign-in replaces them with Argon2id.
 //!
 //! Each hash needs ~7 MiB, so hashing runs on the blocking pool behind a
-//! small semaphore (`PASSWORD_HASH_CONCURRENCY`, default 1) with a short
+//! small semaphore (`PASSWORD_HASH_CONCURRENCY`, default one per core up to 4) with a short
 //! queue of `QUEUE_PER_PERMIT` waiters per permit. When the queue is full
 //! the request fails at once with `503 overloaded` and `Retry-After`, so a
 //! login burst can neither grow memory nor pile up unbounded waiters.
