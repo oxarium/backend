@@ -144,8 +144,8 @@ impl PasswordService {
     /// Takes one hashing slot until the returned permit is dropped, so a
     /// test can line requests up behind it without timing them.
     #[doc(hidden)]
-    pub async fn hold_slot(&self) -> OwnedSemaphorePermit {
-        self.permits.clone().acquire_owned().await.expect("the hashing semaphore is never closed")
+    pub async fn hold_slot(&self) -> AppResult<OwnedSemaphorePermit> {
+        self.permits.clone().acquire_owned().await.map_err(AppError::internal)
     }
 
     /// Hashes made or verified since start.

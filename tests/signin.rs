@@ -1886,7 +1886,7 @@ async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(S
     let mut admin = site.stack.admin().await;
     sqlx::query("DELETE FROM auth_private.attempts").execute(&mut admin).await.unwrap();
     let hashed = state.passwords.hashes();
-    let slot = state.passwords.hold_slot().await;
+    let slot = state.passwords.hold_slot().await.unwrap();
     let post = |password: String| {
         let mut browser = b.clone();
         let mut pairs = base.to_vec();
@@ -1898,9 +1898,13 @@ async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(S
     };
     let wrong = futures_util::future::join_all((0..5).map(|i| post(format!("wrong guess number {i}"))));
     let right = async {
-        while state.enduser.limits.guesses_in_flight() < 5 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        let lined_up = async {
+            while state.enduser.limits.guesses_in_flight() < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let within = tokio::time::timeout(std::time::Duration::from_secs(30), lined_up).await;
+        assert!(within.is_ok(), "{path}: five guesses in flight within 30 s");
         let status = post(PASSWORD.to_owned()).await;
         assert_eq!(state.passwords.hashes() - hashed, 0, "{path}: nothing was hashed while the slot was held");
         drop(slot);

@@ -260,7 +260,7 @@ async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
     let (stack, key, email) = site(&[("TEST_ARGON2", "64,1,1")]).await;
     let state = stack.app.state.clone();
     let hashed = state.passwords.hashes();
-    let slot = state.passwords.hold_slot().await;
+    let slot = state.passwords.hold_slot().await.unwrap();
     let wrong: Vec<_> = (0..5)
         .map(|i| {
             let (state, key, email) = (state.clone(), key.clone(), email.clone());
@@ -270,10 +270,13 @@ async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
             })
         })
         .collect();
-    while state.enduser.limits.guesses_in_flight() < 5 {
-        assert!(!wrong.iter().any(|t| t.is_finished()), "a guess ended before it was counted");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let lined_up = async {
+        while state.enduser.limits.guesses_in_flight() < 5 {
+            assert!(!wrong.iter().any(|t| t.is_finished()), "a guess ended before it was counted");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), lined_up).await.expect("five guesses in flight within 30 s");
 
     // The right password, sixth: refused at once, without a hash.
     let (status, body) = sign_in(&state, "203.0.113.9:40000", &key, &email, PASSWORD).await;
