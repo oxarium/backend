@@ -332,10 +332,17 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
     let valid = if check.user_failures >= USER_FAILURES || too_long {
         false
     } else {
-        match state.passwords.verify(password, check.hash).await {
+        // No connection is held while hashing (auth.md "Cost per operation").
+        drop(conn);
+        let verified = match state.passwords.verify(password, check.hash).await {
             Ok(v) => v.valid,
             Err(err) => return failure_page(&ctx, c.lang, err),
-        }
+        };
+        conn = match connect(&state, ctx.tenant.workspace_id).await {
+            Ok(conn) => conn,
+            Err(err) => return failure_page(&ctx, c.lang, err),
+        };
+        verified
     };
     if !valid {
         if let Err(err) = store::password_failed(&mut conn, &user_key, &address_key).await {

@@ -381,7 +381,9 @@ async fn signed_in(
 
 /// What a password check found.
 pub(crate) enum PasswordOutcome {
-    Valid(store::User),
+    /// Right password. `rehash` replaces a hash with older parameters; the
+    /// caller stores it with the sign-in's write.
+    Valid { user: store::User, rehash: Option<String> },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -392,17 +394,24 @@ pub(crate) enum PasswordOutcome {
 
 /// Checks an email and password against the limits of auth.md: unknown users
 /// cost the same hashing work, failures are counted per user and address,
-/// and an older hash is replaced.
+/// and an older hash is made again (returned, not stored).
+///
+/// No connection is held while hashing (auth.md "Cost per operation"): the
+/// check reads with one, gives it back, hashes, and only a failure takes one
+/// again to count itself. A burst of sign-ins waits in the hashing queue,
+/// not in the workspace's few connections.
 pub(crate) async fn check_password(
     state: &AppState,
     ctx: &Ctx,
-    conn: &mut Conn,
     email: &str,
     password: String,
 ) -> AppResult<PasswordOutcome> {
     let user_key = failure_key("password_user", email.as_bytes());
     let address_key = failure_key("password_address", &address_bytes(ctx.ip));
-    let check = store::password_check(conn, email, &user_key, &address_key).await?;
+    let check = {
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        store::password_check(&mut conn, email, &user_key, &address_key).await?
+    };
     if check.address_failures >= ADDRESS_FAILURES {
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_address");
         return Ok(PasswordOutcome::TooMany);
@@ -417,11 +426,12 @@ pub(crate) async fn check_password(
     let verified = state.passwords.verify(password.clone(), stored).await?;
     let known = check.user.is_some();
     let Some(user) = check.user.filter(|_| verified.valid) else {
-        store::password_failed(conn, &user_key, &address_key).await?;
+        let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+        store::password_failed(&mut conn, &user_key, &address_key).await?;
         // The failure that locks the user out: one "was this you?" a day.
         if known
             && check.user_failures + 1 == USER_FAILURES
-            && store::lockout_notice_claim(conn, &user_key).await.unwrap_or(false)
+            && store::lockout_notice_claim(&mut conn, &user_key).await.unwrap_or(false)
         {
             crate::enduser::notices::locked_out(state, &ctx.tenant, ctx.lang(None), email);
         }
@@ -430,13 +440,15 @@ pub(crate) async fn check_password(
     if !user.active() {
         return Ok(PasswordOutcome::Inactive);
     }
-    if verified.needs_rehash
-        && let Ok(hash) = state.passwords.hash(password).await
-        && let Err(err) = store::rehash(conn, user.id, &hash).await
-    {
-        tracing::warn!(error = %err, "password rehash failed");
+    let mut rehash = None;
+    if verified.needs_rehash {
+        match state.passwords.hash(password).await {
+            Ok(hash) => rehash = Some(hash),
+            // The old hash stays; it still verifies.
+            Err(err) => tracing::warn!(error = %err, "password rehash failed"),
+        }
     }
-    Ok(PasswordOutcome::Valid(user))
+    Ok(PasswordOutcome::Valid { user, rehash })
 }
 
 /// `POST /signin/password`.
@@ -457,17 +469,22 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     if password.is_empty() || password.len() > PASSWORD_MAX * 4 {
         return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
     }
-    let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
-        Ok(conn) => conn,
-        Err(err) => return failure_page(&ctx, c.lang, err),
-    };
-    let user = match check_password(&state, &ctx, &mut conn, &email, password).await {
-        Ok(PasswordOutcome::Valid(user)) => user,
+    let (user, rehash) = match check_password(&state, &ctx, &email, password).await {
+        Ok(PasswordOutcome::Valid { user, rehash }) => (user, rehash),
         Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
         Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
+    let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
+        Ok(conn) => conn,
+        Err(err) => return failure_page(&ctx, c.lang, err),
+    };
+    if let Some(hash) = rehash
+        && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
+    {
+        tracing::warn!(error = %err, "password rehash failed");
+    }
     signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
 }
 

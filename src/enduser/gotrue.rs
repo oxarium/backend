@@ -416,9 +416,14 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     if password.is_empty() || password.len() > signin::PASSWORD_MAX * 4 {
         return Err(Error::invalid_credentials());
     }
-    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    match signin::check_password(state, ctx, &mut conn, &email, password).await? {
-        PasswordOutcome::Valid(user) => {
+    match signin::check_password(state, ctx, &email, password).await? {
+        PasswordOutcome::Valid { user, rehash } => {
+            let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+            if let Some(hash) = rehash
+                && let Err(err) = store::rehash(&mut conn, user.id, &hash).await
+            {
+                tracing::warn!(error = %err, "password rehash failed");
+            }
             let env = origin_env(ctx, client);
             signed_in(state, ctx, &mut conn, client, &user, "pwd", env).await
         }
