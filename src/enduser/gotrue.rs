@@ -940,11 +940,12 @@ async fn verified_user(
     // it joins no person (docs/auth-parity.md rule 2).
     if let Some(signup) = flow.s {
         // Contested: the session opens, neither password starts, and a mail
-        // offers to set one.
-        let contested = store::signup_contested(conn, signup).await?;
+        // offers to set one; not when the link carries the PKCE challenge
+        // of a sign-up of this account, whose exchange starts its own.
+        let offer = store::signup_offer(conn, signup, flow.ch.as_deref()).await?;
         return match store::confirm_signup(conn, signup, project, &code.email).await? {
             Some(user) if user.active() => {
-                if contested {
+                if offer {
                     let (lang, app) = (ctx.lang(None), &client.branding.app_name);
                     crate::enduser::notices::set_a_password(state, &ctx.tenant, lang, &code.email, app);
                 }

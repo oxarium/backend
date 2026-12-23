@@ -1820,21 +1820,26 @@ pub async fn nonce_attempt(conn: &mut Conn, email: &str, flow: &str) -> DbResult
     Ok(live.map(|l| (l.id, l.code_hash)))
 }
 
-/// Whether the sign-up challenge `id` was contested (two sign-ups with
-/// different passwords).
-pub async fn signup_contested(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
+/// Whether confirming the sign-up challenge `id` should offer to choose a
+/// password: it was contested (two sign-ups with different passwords), and
+/// the link does not carry `pkce`, the PKCE challenge of a sign-up of this
+/// account, whose exchange inside starts its own password.
+pub async fn signup_offer(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbResult<bool> {
     #[derive(Deserialize)]
-    struct Contested {
-        contested: bool,
+    struct Offer {
+        offer: bool,
     }
-    let found: Option<Contested> = conn
+    let found: Option<Offer> = conn
         .query_opt(
-            "SELECT jsonb_build_object('contested', contested) FROM auth_private.challenges \
-              WHERE id = $1 AND kind = 'signup'",
-            params![id],
+            "SELECT jsonb_build_object('offer', ch.contested AND NOT EXISTS ( \
+                      SELECT 1 FROM auth_private.challenges o \
+                       WHERE o.kind = 'signup' AND o.project_id = ch.project_id AND o.user_id = ch.user_id \
+                         AND o.pkce_challenge = $2::text)) \
+               FROM auth_private.challenges ch WHERE ch.id = $1 AND ch.kind = 'signup'",
+            params![id, pkce],
         )
         .await?;
-    Ok(found.is_some_and(|f| f.contested))
+    Ok(found.is_some_and(|f| f.offer))
 }
 
 /// Writes the account's `user_metadata` and commits the block that

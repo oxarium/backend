@@ -1904,6 +1904,9 @@ async fn a_contested_sign_up_finished_inside_starts_its_own() {
             .await
             .unwrap();
     assert_eq!(data, r#"{"who": "second"}"#);
+    let mails = site.stack.app.state.mailer.captured();
+    let offer = mails.iter().any(|m| m.to == BOTH && m.subject.starts_with("Choose a password"));
+    assert!(!offer, "a link that will be exchanged inside offers nothing");
     admin.close().await.ok();
     site.stack.teardown().await;
 }
