@@ -467,15 +467,15 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
           WHERE user_id = $1 AND project_id = $3 AND {OPENED}",
         preview = preview_seen("$4"),
     );
+    let rehash = o.rehash.map(|rehash| rehash.statement(s.user_id, Some(s.id)));
     let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     statements.extend([
         statement(&consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
         statement(&seen, params![s.user_id, s.id, r.project_id, r.env]),
         statement(&refresh, refresh_params),
     ]);
-    if let Some(rehash) = o.rehash {
-        let (sql, params) = rehash.statement(s.user_id, Some(s.id));
-        statements.push(statement(&sql, params));
+    if let Some((sql, params)) = &rehash {
+        statements.push(statement(sql, params.clone()));
     }
     statements.push(statement(&answer, params![r.id]));
     let results = conn.run(&statements).await?;
