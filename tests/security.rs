@@ -135,7 +135,7 @@ impl Shop {
 
     /// A pending manual transfer: `(payment id, checkout page path)`.
     async fn transfer(&self, key: &str) -> (String, String) {
-        let user = self.stack.user(&format!("{key}@example.com")).await;
+        let user = self.stack.account(self.project, &format!("{key}@example.com")).await;
         let req = Request::post("/v1/checkouts")
             .header("host", HOST)
             .header("authorization", format!("Bearer {}", self.key))
