@@ -570,6 +570,31 @@ pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid) -> DbRes
     .await
 }
 
+/// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
+pub const GOTRUE_USER_JSON: &str = "jsonb_build_object('id', u.id, 'aud', 'authenticated', 'role', 'authenticated', \
+                 'email', u.email, 'phone', '', \
+                 'email_confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
+                 'confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
+                 'last_sign_in_at', u.last_seen_at, \
+                 'app_metadata', jsonb_build_object('provider', 'email', 'providers', \
+                    COALESCE((SELECT jsonb_agg(DISTINCT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END) \
+                                FROM auth.identities i WHERE i.user_id = u.id), '[\"email\"]'::jsonb)), \
+                 'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)), \
+                 'identities', '[]'::jsonb, 'created_at', u.created_at, 'updated_at', u.updated_at, \
+                 'is_anonymous', false)";
+
+/// GoTrue's user object of an active user; with `session_id`, only while
+/// that session lasts.
+pub async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid>) -> DbResult<Option<Value>> {
+    let sql = format!(
+        "SELECT {GOTRUE_USER_JSON} FROM auth.users u \
+          WHERE u.id = $1 AND u.status = 'active' \
+            AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM auth_private.sessions s \
+                                              WHERE s.id = $2 AND s.user_id = u.id AND s.expires_at > now()))"
+    );
+    conn.query_opt::<Value>(&sql, params![user_id, session_id]).await
+}
+
 /// Deletes what expired (codes, authorization codes, sessions with their
 /// tokens, failure rows), a bounded number per table and call.
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {

@@ -268,29 +268,9 @@ fn redirect_of(client: &Client, asked: Option<&str>) -> Result<(String, Environm
 
 // ------------------------------------------------------------------ sessions
 
-/// GoTrue's user object (auth.md "`supabase-js` compatibility").
-async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid>) -> Result<Option<Value>, Error> {
-    let sql = "SELECT jsonb_build_object('id', u.id, 'aud', 'authenticated', 'role', 'authenticated', \
-                 'email', u.email, 'phone', '', \
-                 'email_confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
-                 'confirmed_at', CASE WHEN u.email_verified THEN u.created_at END, \
-                 'last_sign_in_at', u.last_seen_at, \
-                 'app_metadata', jsonb_build_object('provider', 'email', 'providers', \
-                    COALESCE((SELECT jsonb_agg(DISTINCT CASE WHEN i.provider = 'password' THEN 'email' ELSE i.provider END) \
-                                FROM auth.identities i WHERE i.user_id = u.id), '[\"email\"]'::jsonb)), \
-                 'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)), \
-                 'identities', '[]'::jsonb, 'created_at', u.created_at, 'updated_at', u.updated_at, \
-                 'is_anonymous', false) \
-               FROM auth.users u \
-              WHERE u.id = $1 AND u.status = 'active' \
-                AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM auth_private.sessions s \
-                                                  WHERE s.id = $2 AND s.user_id = u.id AND s.expires_at > now()))";
-    Ok(conn.query_opt::<Value>(sql, params![user_id, session_id]).await?)
-}
-
 /// The OIDC answer of [`token`] as a GoTrue session.
 async fn session_of(conn: &mut Conn, mut tokens: Value, user_id: Uuid) -> Result<Value, Error> {
-    let user = gotrue_user(conn, user_id, None).await?.ok_or(Error::session_not_found())?;
+    let user = store::gotrue_user(conn, user_id, None).await?.ok_or(Error::session_not_found())?;
     let expires_in = tokens["expires_in"].as_i64().unwrap_or(token::TOKEN_TTL_S);
     if let Some(map) = tokens.as_object_mut() {
         map.remove("id_token");
@@ -753,7 +733,7 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
     let result = async {
         let (_, token) = bearer(&state, &ctx).await?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        gotrue_user(&mut conn, token.user_id, Some(token.session_id)).await?.ok_or(Error::session_not_found())
+        store::gotrue_user(&mut conn, token.user_id, Some(token.session_id)).await?.ok_or(Error::session_not_found())
     };
     reply(result.await)
 }
