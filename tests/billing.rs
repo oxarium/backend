@@ -2898,7 +2898,7 @@ async fn a_preview_has_balances_of_its_own() {
     assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
     app.delete(&format!("/v1/environments/{preview}"), &owner.auth).await.assert(StatusCode::NO_CONTENT, "");
     let reference = r.body["payment"]["reference"].as_str().unwrap();
-    shop.hook(&connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+    shop.hook(connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
     let late = r.body["payment"]["id"].as_str().unwrap();
     assert_eq!(shop.count(&is_paid(late)).await, 1, "the late top-up is paid");
     assert_eq!(real().await, before, "production's balances and entries after the late payment");
