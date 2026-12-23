@@ -384,6 +384,7 @@ async fn open_session(
                 user_agent: ctx.user_agent(),
                 replaces: replaced.as_deref(),
                 under_limits,
+                project_id: None,
             },
         )
         .await?;

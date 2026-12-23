@@ -334,6 +334,7 @@ async fn open(
             user_agent: ctx.user_agent(),
             replaces: None,
             under_limits: None,
+            project_id: Some(client.row.project_id),
         },
     )
     .await?;

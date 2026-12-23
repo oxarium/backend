@@ -94,6 +94,7 @@ pub async fn complete(
             user_agent: ctx.user_agent(),
             replaces: None,
             under_limits: limits,
+            project_id: Some(app.client.row.project_id),
         },
         refresh: NewRefresh {
             id: Uuid::now_v7(),

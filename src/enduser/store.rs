@@ -380,6 +380,9 @@ pub struct NewSession<'a> {
     /// because the hash ran without a connection, and parallel failures may
     /// have been written meanwhile (a burst cannot pass the limit).
     pub under_limits: Option<(&'a str, &'a str)>,
+    /// The project of a session opened at its API: no cookie of the pages
+    /// finds it. `None`: the person's single sign-on of the pages.
+    pub project_id: Option<Uuid>,
 }
 
 /// The statements that open session `s`, in this order: the session (only
@@ -393,9 +396,9 @@ fn session_statements(s: &NewSession<'_>) -> [(String, Vec<Option<String>>); 3] 
     let (user_key, address_key) = s.under_limits.unzip();
     // `key = NULL` counts nothing: without keys the session always opens.
     let insert = format!(
-        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at) \
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
-                now() + interval '{days} days' \
+                now() + interval '{days} days', $9::uuid \
           WHERE (SELECT count(*) FROM auth_private.attempts \
                   WHERE kind = 'password_user' AND key = decode($7, 'hex') \
                     AND at > now() - interval '{window} minutes') < {user_failures} \
@@ -404,7 +407,10 @@ fn session_statements(s: &NewSession<'_>) -> [(String, Vec<Option<String>>); 3] 
                     AND at > now() - interval '{window} minutes') < {address_failures}"
     );
     [
-        (insert, params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key]),
+        (
+            insert,
+            params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
+        ),
         (
             format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"),
             params![s.replaces, s.id],
@@ -507,7 +513,7 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
             statement(
                 &format!(
                     "UPDATE auth_private.sessions SET last_seen_at = now(), expires_at = now() + interval '{days} days' \
-                      WHERE token_hash = decode($1, 'hex') AND expires_at > now() \
+                      WHERE token_hash = decode($1, 'hex') AND expires_at > now() AND project_id IS NULL \
                         AND last_seen_at < now() - interval '1 hour'"
                 ),
                 params![token_hash],
@@ -519,7 +525,7 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
                                                   WHERE c.user_id = u.id AND c.project_id = $2), \
                             'project_banned', {banned}) \
                        FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now()",
+                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now() AND s.project_id IS NULL",
                     banned = project_banned("$2::uuid"),
                 ),
                 params![token_hash, project],
