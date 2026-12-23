@@ -315,42 +315,51 @@ pub enum Ended {
     HeldBilling,
 }
 
-/// The statements that end what `user` (a person or a holder) has in
-/// `project` (`$1` project, `$2` user), for one pipeline (docs/auth-parity.md
-/// "How ending is stored"): the account leaves one row in
+/// The statements that end what each of `users` (persons or holders) has
+/// in `project`, `keys[i]` the key of `users[i]`'s account, for one
+/// pipeline (docs/auth-parity.md "How ending is stored"): each account
+/// leaves one row in
 /// `ended_accounts` under `key`, its id never to be given out again in the
 /// project; then the account and every row of the project's tables under
 /// the user go, also old rows of an earlier account, so that a next account
 /// finds none of them; the user's sessions of the project's API; and a
 /// holder with nothing left. What stays for the books is billing's, moved to
 /// `key` by its own statements (see [`end_account`]).
-pub fn end_statements(project: Uuid, user: Uuid, key: Uuid) -> Vec<(String, Vec<Option<String>>)> {
+pub fn end_statements(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(String, Vec<Option<String>>)> {
+    // `$2`: the users, `$3`: their keys, in the same order, as text lists.
+    let list = |ids: &[Uuid]| ids.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",");
+    let (users, keys) = (list(users), list(keys));
+    const USERS: &str = "string_to_array($2, ',')::uuid[]";
     let mut statements = vec![
-        ("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE".to_owned(), params![user]),
+        (
+            "SELECT 1 FROM auth.users WHERE id = ANY(string_to_array($1, ',')::uuid[]) ORDER BY id FOR UPDATE"
+                .to_owned(),
+            params![users],
+        ),
+        // No ON CONFLICT: an id given out twice must fail aloud, or billing's
+        // rows would move to a key without a row.
         (
             "INSERT INTO auth_private.ended_accounts (key, project_id, account_id) \
-             SELECT $3, project_id, coalesce(subject, user_id) FROM auth.consents \
-              WHERE project_id = $1 AND user_id = $2 ON CONFLICT DO NOTHING"
+             SELECT k.key, c.project_id, coalesce(c.subject, c.user_id) \
+               FROM unnest(string_to_array($2, ',')::uuid[], string_to_array($3, ',')::uuid[]) AS k (user_id, key) \
+               JOIN auth.consents c ON c.user_id = k.user_id AND c.project_id = $1"
                 .to_owned(),
-            params![project, user, key],
+            params![project, users, keys],
         ),
     ];
-    for table in PROJECT_TABLES.iter().filter(|t| !t.starts_with("billing.")) {
-        statements
-            .push((format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"), params![project, user]));
-    }
-    for sql in [
-        "DELETE FROM auth_private.sessions WHERE project_id = $1 AND user_id = $2",
-        "DELETE FROM auth.user_attributes WHERE project_id = $1 AND user_id = $2",
-        "DELETE FROM auth.consents WHERE project_id = $1 AND user_id = $2",
-    ] {
-        statements.push((sql.to_owned(), params![project, user]));
+    let tables = PROJECT_TABLES.iter().filter(|t| !t.starts_with("billing."));
+    let others = ["auth_private.sessions", "auth.user_attributes", "auth.consents"];
+    for table in tables.chain(others.iter()) {
+        statements.push((
+            format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = ANY({USERS})"),
+            params![project, users],
+        ));
     }
     statements.push((
-        "DELETE FROM auth.users u WHERE u.id = $1 AND u.email IS NULL \
-            AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1)"
+        "DELETE FROM auth.users u WHERE u.id = ANY(string_to_array($1, ',')::uuid[]) AND u.email IS NULL \
+            AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)"
             .to_owned(),
-        params![user],
+        params![users],
     ));
     statements
 }
@@ -395,7 +404,7 @@ pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult
         tracing::warn!(%project, %user, "account not ended: billing rows of the project cannot end with it yet");
         return Ok(Ended::HeldBilling);
     }
-    run(conn, &end_statements(project, user, Uuid::now_v7())).await?;
+    run(conn, &end_statements(project, &[user], &[Uuid::now_v7()])).await?;
     conn.commit().await?;
     Ok(Ended::Ended)
 }
