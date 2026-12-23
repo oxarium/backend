@@ -1725,8 +1725,7 @@ pub struct AccountUpdate<'a> {
     /// The account's id (the token's `sub`) and the token's session.
     pub sub: Uuid,
     pub session: Uuid,
-    /// The `auth.users` row of the account, its address and the client.
-    pub holder: Uuid,
+    /// The account's address and the client.
     pub email: &'a str,
     pub client: &'a str,
     /// The new password's hash, if any.
@@ -1765,13 +1764,17 @@ pub async fn update_account(
     let column = metadata_column(u.preview);
     let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb", column);
     let lock = session_lock_sql(column);
+    // The account's row as it is now: an account that joined its person
+    // inside after the read has no holder any more.
+    let row =
+        format!("(SELECT c.user_id FROM auth.consents c WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid)");
     let password = format!(
         "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
-         SELECT $1::uuid, $5::uuid, $6::text, 'user' WHERE {guard} \
+         SELECT $1::uuid, {row}, $5::text, 'user' WHERE {guard} \
          ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'user', updated_at = now()"
     );
     let waiting = format!(
-        "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = $5::uuid \
+        "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = {row} \
             AND kind IN ('email_change_current', 'email_change_new', 'reauthentication') AND {guard}"
     );
     let recovery = format!(
@@ -1786,9 +1789,9 @@ pub async fn update_account(
     let answer = gotrue_user_sql();
     let mut statements = vec![statement(&lock, params![u.project, u.sub, u.session, read])];
     if let Some(hash) = u.hash {
-        statements.push(statement(&password, params![u.project, u.sub, u.session, read, u.holder, hash]));
+        statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
         statements.extend(sign_out);
-        statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, u.holder]));
+        statements.push(statement(&waiting, params![u.project, u.sub, u.session, read]));
         statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
     }
     if let Some(new) = u.metadata {

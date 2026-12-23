@@ -106,7 +106,6 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
             project,
             sub: token.user_id,
             session: token.session_id,
-            holder: look.holder,
             email: look.email.as_deref().unwrap_or_default(),
             client: client.id(),
             hash: hash.as_deref(),
