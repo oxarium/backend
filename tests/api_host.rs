@@ -1376,3 +1376,39 @@ async fn recovery_is_a_mailed_sign_in_of_its_own_type() {
     assert_eq!(site.stack.scalar(&person).await, 1, "the address is proven: a person");
     site.stack.teardown().await;
 }
+
+/// The `token` of the mailed link, as `verifyOtp({ token_hash, type })` sends it.
+fn link_token(link: &str) -> String {
+    let url = url::Url::parse(link).unwrap();
+    url.query_pairs().find(|(k, _)| k == "token").map(|(_, v)| v.into_owned()).expect("a token")
+}
+
+/// auth.md "`token_hash`": the link's token completes a link asked for with PKCE without the verifier, and is then
+/// outside: the sign-up's password works and the account does not join. Its `type` follows the row.
+#[tokio::test]
+async fn a_token_hash_completes_a_link_outside() {
+    let site = site().await;
+    const HASHED: &str = "hashed@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let body = json!({ "email": HASHED, "password": PASSWORD, "code_challenge": challenge,
+                       "code_challenge_method": "s256" });
+    assert_eq!(site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await.status, StatusCode::OK);
+    let (_, link) = site.mail(HASHED);
+    let token = link_token(&link);
+    let wrong = json!({ "token_hash": token, "type": "recovery" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(wrong)).await;
+    assert_eq!(r.body["code"], "otp_expired", "{}", r.text);
+    let right = json!({ "token_hash": token, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(right)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(site.password_at_a(HASHED, PASSWORD).await.status, StatusCode::OK, "the password works");
+    let person = format!("SELECT count(*) FROM auth.users WHERE email = '{HASHED}'");
+    assert_eq!(site.stack.scalar(&person).await, 0, "outside: no join");
+    let again = json!({ "token_hash": token, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(again)).await;
+    assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
+    site.stack.teardown().await;
+}

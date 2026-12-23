@@ -903,17 +903,24 @@ async fn verified_user(
 struct VerifyBody {
     email: Option<String>,
     token: Option<String>,
+    /// The mailed link's `token` (`verifyOtp({ token_hash, type })`).
+    token_hash: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
 
-/// `POST /auth/v1/verify` `{ email, token, type }`: the 6-digit code.
+/// `POST /auth/v1/verify` `{ email, token, type }`: the 6-digit code; or
+/// `{ token_hash, type }`: the mailed link's token, which needs no PKCE
+/// verifier and is then a confirmation outside (auth.md "`token_hash`").
 async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
         if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery")) {
             return Err(Error::validation("Only email codes are supported"));
+        }
+        if let Some(token_hash) = b.token_hash.as_deref() {
+            return by_token_hash(&state, &ctx, &client, token_hash, b.kind.as_deref().unwrap_or("")).await;
         }
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::otp_expired())?;
         let code = b.token.as_deref().map(str::trim).unwrap_or("");
@@ -936,6 +943,24 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
+}
+
+/// `verifyOtp({ token_hash, type })`: the link's token, used up as the link
+/// page's form uses it, for this host's project only. No PKCE: outside.
+async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str, kind: &str) -> Result<Value, Error> {
+    let (code_id, secret) = signin::parse_link(token).ok_or(Error::otp_expired())?;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let live = attempt(&mut conn, Some(code_id), None).await?.ok_or(Error::otp_expired())?;
+    let expected = HEXLOWER.encode(&sha256(&secret));
+    if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
+        return Err(Error::otp_expired());
+    }
+    let flow = LinkFlow::decode(&live.flow)
+        .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
+        .ok_or(Error::otp_expired())?;
+    let user = verified_user(&mut conn, ctx, &live, &flow, client.row.project_id).await?;
+    let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
+    signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
 /// `GET /auth/v1/verify?token=…`: asks before using the link, so a mail
