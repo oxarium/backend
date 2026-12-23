@@ -128,6 +128,15 @@ fn user_json_in(project: &str) -> String {
     )
 }
 
+/// [`USER_JSON`] of a token's user in `project`: a holder has no address of
+/// its own, so it reads its account's (`""` for an anonymous account).
+fn token_user_json(project: &str) -> String {
+    format!(
+        "({USER_JSON} || jsonb_build_object('email', coalesce(u.email, \
+             (SELECT ue.email FROM auth.consents ue WHERE ue.user_id = u.id AND ue.project_id = {project}), '')))"
+    )
+}
+
 pub(crate) const USER_JSON: &str = concat!(
     "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
                         'name', u.name, 'picture', u.picture_url, 'status', ",
@@ -1193,8 +1202,9 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -
          RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
-                     'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
+                     'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
                      'project_banned', {banned}, {account}, 'profile', {profile})",
+        user = token_user_json("g.project_id"),
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),
         account = token_account("g.project_id"),
@@ -1268,8 +1278,9 @@ fn token_granted() -> String {
     format!(
         "'family_id', t.family_id, 'client_id', t.client_id, 'project_id', t.project_id, 'session_id', t.session_id, \
          'scope', t.scope, 'env', t.env, 'expired', t.expires_at <= now() OR s.expires_at <= now(), \
-         'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
+         'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
          'project_banned', {banned}, {account}",
+        user = token_user_json("t.project_id"),
         attrs = visible_attributes("u.id", "t.project_id", true),
         banned = project_banned("t.project_id"),
         account = token_account("t.project_id"),
