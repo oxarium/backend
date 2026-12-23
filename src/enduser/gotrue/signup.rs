@@ -97,6 +97,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         Some(Value::Object(map)) => Value::Object(map),
         Some(_) => return Err(Error::validation("data must be an object").into()),
     };
+    if !crate::enduser::token::user_metadata_fits(&metadata) {
+        return Err(Error::validation("data is larger than a token carries").into());
+    }
     let Some(raw_email) = b.email.as_deref().filter(|e| !e.is_empty()) else {
         if b.password.as_deref().is_some_and(|p| !p.is_empty()) {
             return Err(Error::validation("To sign up, please provide your email").into());
@@ -143,8 +146,11 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     let same = state.passwords.verify(password, waiting_hash).await?.valid;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let preview = env_of(ctx) == EnvironmentKind::Preview;
+    // A sign-up that waits keeps its `data` in its challenge: the account
+    // takes it only when the sign-up is confirmed (and not contested).
+    let nothing = json!({});
     let mut account =
-        NewAccount { project, email: Some(&email), metadata: &metadata, password_hash: None, scopes: SCOPE, preview };
+        NewAccount { project, email: Some(&email), metadata: &nothing, password_hash: None, scopes: SCOPE, preview };
 
     if !confirm {
         // Confirmations off: a session at once, for an address nobody
@@ -153,6 +159,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
             return Err(refuse("user_already_exists", "User already registered"));
         }
         account.password_hash = Some(&hash);
+        account.metadata = &metadata;
         let made = store::create_account(&mut conn, &ctx.macs, &account)
             .await?
             .ok_or_else(|| refuse("user_already_exists", "User already registered"))?;

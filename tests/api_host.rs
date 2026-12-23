@@ -984,7 +984,11 @@ fn signup_shape(v: &Value, email: &str) -> Value {
 
 impl Site {
     async fn signup(&self, email: &str, password: &str) -> Answer {
-        let body = json!({ "email": email, "password": password, "data": { "plan": "free" } });
+        self.signup_with(email, password, json!({ "plan": "free" })).await
+    }
+
+    async fn signup_with(&self, email: &str, password: &str, data: Value) -> Answer {
+        let body = json!({ "email": email, "password": password, "data": data });
         self.call(&api_host(&self.a), Method::POST, "/auth/v1/signup", &[("apikey", self.a.as_str())], Some(body)).await
     }
 
@@ -1042,10 +1046,22 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     let joined: i64 = site.stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE email = '{NEW}'")).await;
     assert_eq!(joined, 0, "no person: the account did not join");
 
-    // Two parties: neither password starts.
-    assert_eq!(site.signup(OTHER, PASSWORD).await.status, StatusCode::OK);
+    let metadata = |email: &'static str| {
+        format!(
+            "SELECT user_metadata::text FROM auth.consents WHERE project_id = '{}' AND email = '{email}'",
+            site.a_id
+        )
+    };
+    let mut admin = site.stack.admin().await;
+    let kept: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(NEW))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(kept, r#"{"plan": "free"}"#, "the confirmed sign-up's data");
+
+    // Two parties: neither password starts, neither one's data is taken.
+    assert_eq!(site.signup_with(OTHER, PASSWORD, json!({ "who": "first" })).await.status, StatusCode::OK);
+    let waiting: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OTHER))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(waiting, "{}", "a sign-up that waits keeps its data in its challenge");
     site.age_mails().await;
-    assert_eq!(site.signup(OTHER, SECOND).await.status, StatusCode::OK);
+    assert_eq!(site.signup_with(OTHER, SECOND, json!({ "who": "second" })).await.status, StatusCode::OK);
     let (code, _) = site.mail(OTHER);
     let verify = json!({ "email": OTHER, "token": code, "type": "email" });
     let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
@@ -1053,11 +1069,33 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     for password in [PASSWORD, SECOND] {
         assert_eq!(site.password_at_a(OTHER, password).await.status, StatusCode::BAD_REQUEST, "{password}");
     }
+    let taken: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OTHER))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(taken, "{}", "a contested sign-up takes neither one's data");
+
+    // A stranger's sign-up waits; the address's owner signs in with a mailed code and gets nothing of it.
+    const OWNER: &str = "owner@example.test";
+    assert_eq!(site.signup_with(OWNER, PASSWORD, json!({ "role": "admin" })).await.status, StatusCode::OK);
+    site.age_mails().await;
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": OWNER })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(OWNER);
+    let verify = json!({ "email": OWNER, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["user_metadata"].get("role"), None, "{}", r.text);
+    let owned: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OWNER))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(owned, "{}");
+    assert_eq!(site.password_at_a(OWNER, PASSWORD).await.status, StatusCode::BAD_REQUEST, "the stranger's password");
 
     // Refusals.
     let r = site.signup("third@example.test", "short").await;
     assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("weak_password")));
     assert_eq!(r.body["weak_password"]["reasons"], json!(["length"]), "{}", r.text);
+    let big = json!({ "bio": "x".repeat(2000) });
+    let r = site.signup_with("third@example.test", PASSWORD, big).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::BAD_REQUEST, json!("validation_failed")), "{}", r.text);
     let r = site.signup("not an address", PASSWORD).await;
     assert_eq!(r.body["code"], "email_address_invalid", "{}", r.text);
     let r = site.signup(NEW, PASSWORD).await;
