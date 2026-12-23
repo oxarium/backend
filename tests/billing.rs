@@ -2883,7 +2883,9 @@ async fn a_preview_has_balances_of_its_own() {
             cost[which] = (cost[which].0.min(after.0 - before.0), cost[which].1.min(after.1 - before.1));
         }
     }
-    assert_eq!(cost, [(1, 1), (1, 1)], "a debit (round trips, commits): production, preview");
+    // One round trip each. (The commit counter counts by command tag, and a debit is one SELECT whose
+    // writes are in its CTEs: it reads 0 here although the debit commits.)
+    assert_eq!(cost.map(|c| c.0), [1, 1], "a debit's round trips: production, preview");
     // From here production changes no more.
     let before = real().await;
     let r = ask(preview_key.clone(), Method::GET, format!("/v1/users/{person}/balances"), None, "preview-0004").await;
@@ -2941,53 +2943,22 @@ async fn a_preview_has_balances_of_its_own() {
     shop.close().await;
 }
 
-/// billing.md "previews have balances of their own": a live payment's money is real, always. A
-/// top-up of a workspace ledger paid through the workspace's live connection and confirmed after its
-/// project was deleted credits the real balance, not a preview's.
+/// A live payment of a project that was deleted meanwhile is real money (a test payment of it is the
+/// previews' only by its environment): a live connection never reaches the simulated provider, so
+/// the decision is checked where it is made.
 #[tokio::test]
 async fn a_live_payment_confirmed_after_its_project_went_is_real_money() {
+    use oxarium_backend::billing::{ledger::Money, model::Mode};
     let shop = Shop::open().await;
-    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
-    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
-    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
-    shop.product(json!({ "key": "credits", "name": "Credits", "kind": "top_up",
-                         "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
-        .await;
-    let r = app
-        .put(
-            &format!("/v1/workspaces/{ws}/billing/connections/xendit/test"),
-            &owner.auth,
-            json!({ "methods": ["virtual_account", "qris"],
-                    "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    let connection = r.body["id"].as_str().unwrap().to_owned();
-    // The simulated provider knows only a development key: the connection is made live by hand.
-    sqlx::query("UPDATE billing_connections SET mode = 'live' WHERE id = $1")
-        .bind(Uuid::parse_str(&connection).unwrap())
-        .execute(&app.db)
-        .await
-        .unwrap();
-    let person = shop.account("vera@example.com").await;
-    let (created, path) =
-        shop.checkout(json!({ "product": "credits", "user_id": person, "amount": 50_000 }), "live-0001").await;
-    assert_eq!(created["payment"]["mode"], "live", "{created}");
-    let id = created["payment"]["id"].as_str().unwrap().to_owned();
-    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
-    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
-    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
-
-    let r = app
-        .delete_json(&format!("/v1/projects/{}", shop.project), &owner.auth, json!({ "confirm_name": "Acme Shop" }))
-        .await;
+    let (app, owner) = (&shop.stack.app, &shop.stack.owner);
+    let (project, production) = (shop.project, shop.environment);
+    let r =
+        app.delete_json(&format!("/v1/projects/{project}"), &owner.auth, json!({ "confirm_name": "Acme Shop" })).await;
     assert!(r.status.is_success(), "{}", r.text);
-    shop.hook(&connection, &shop.providers.pay(&reference)).await.assert(StatusCode::OK, "");
-    let paid = format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND status = 'paid'");
-    assert_eq!(shop.count(&paid).await, 1);
-    let real = format!("SELECT coalesce(sum(balance), 0)::bigint FROM ledger.accounts WHERE user_id = '{person}'");
-    assert_eq!(shop.count(&real).await, 500, "the real balance");
-    assert_eq!(shop.count("SELECT count(*) FROM ledger.preview_accounts").await, 0);
+    let money = |mode| oxarium_backend::repo::billing::money_of_payment(&app.db, project, production, mode);
+    assert_eq!(money(Mode::Live).await.unwrap(), Money::Real, "a live payment is real money");
+    // A test payment of a project that has no production any more is never real.
+    assert_ne!(money(Mode::Test).await.unwrap(), Money::Real);
     shop.close().await;
 }
 
@@ -3081,5 +3052,233 @@ async fn an_ended_account_leaves_its_payments_under_a_key() {
     .await;
     assert!(refused.is_err(), "entries stay append-only");
     drop(admin);
+    shop.close().await;
+}
+
+/// A paid test top-up of 50,000 (500 credits) for `user` of the shop's project; the payment's id.
+async fn paid_top_up(shop: &Shop, connection: &str, product: &str, user: Uuid, key: &str) -> String {
+    let (created, path) = shop.checkout(json!({ "product": product, "user_id": user, "amount": 50_000 }), key).await;
+    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+    let reference = created["payment"]["reference"].as_str().unwrap();
+    shop.hook(connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+    created["payment"]["id"].as_str().unwrap().to_owned()
+}
+
+/// A full refund of the payment, as the console records one.
+async fn refund_all(shop: &Shop, id: &str) {
+    use oxarium_backend::billing::{ledger::Money, payments};
+    let cause = payments::Cause { source: "admin", detail: None, review: None, payment_ref: None };
+    let mut conn =
+        oxarium_backend::billing::connect(&shop.stack.app.state, shop.stack.owner.workspace_id).await.unwrap();
+    let id = Uuid::parse_str(id).unwrap();
+    let done = payments::refund(&mut conn, id, 50_000, &cause, None, None, Money::Real).await.unwrap();
+    assert!(done.is_some(), "refunded");
+}
+
+/// billing.md "Refunds": the refund of a top-up of a shared ledger takes the credit back from the user
+/// its own entry credited while they exist (a shared balance stays with the person when the account
+/// leaves or ends), else from the payment's user (after joining the holder is gone). Of a project's
+/// own ledger of an ended account nothing can be taken back, and the history says so.
+#[tokio::test]
+async fn a_refund_takes_the_credit_back_from_whoever_holds_it() {
+    use oxarium_backend::enduser::member::{self, Ended, Left};
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    let body = json!({ "name": "gems", "unit": "gem", "scope": "project", "project_id": shop.project,
+                       "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    for ledger in ["credits", "gems"] {
+        shop.product(json!({ "key": ledger, "name": ledger, "kind": "top_up",
+                             "top_up": { "ledger": ledger, "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
+            .await;
+    }
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    let balance = |ledger: &str, user: Uuid| {
+        format!(
+            "SELECT coalesce((SELECT balance FROM ledger.accounts WHERE ledger = '{ledger}' AND user_id = '{user}'), -1)"
+        )
+    };
+    let project = shop.project;
+
+    // Leaving: the payment goes with the account to its holder, the shared balance stays.
+    let ana = shop.account("ana@example.com").await;
+    let paid = paid_top_up(&shop, &connection, "credits", ana, "leave-0001").await;
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    let left = member::leave(&mut conn, project, ana).await.unwrap();
+    drop(conn);
+    let Left::Holder(holder) = left else { panic!("a holder: {left:?}") };
+    let moved = format!("SELECT count(*) FROM billing.payments WHERE id = '{paid}' AND user_id = '{holder}'");
+    assert_eq!(shop.count(&moved).await, 1, "the payment went with the account");
+    assert_eq!(shop.count(&balance("credits", ana)).await, 500);
+    refund_all(&shop, &paid).await;
+    assert_eq!(shop.count(&balance("credits", ana)).await, 0, "taken back from the person after leaving");
+    assert_eq!(shop.count(&balance("credits", holder)).await, -1, "the holder is never debited");
+
+    // Ending: the payments are under the ending's key, the shared balance stays with the person.
+    let ben = shop.account("ben@example.com").await;
+    let paid = paid_top_up(&shop, &connection, "credits", ben, "end-0001").await;
+    let gems = paid_top_up(&shop, &connection, "gems", ben, "end-0002").await;
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    assert_eq!(member::end_account(&mut conn, project, ben).await.unwrap(), Ended::Ended);
+    drop(conn);
+    assert_eq!(shop.count(&balance("credits", ben)).await, 500);
+    refund_all(&shop, &paid).await;
+    assert_eq!(shop.count(&balance("credits", ben)).await, 0, "taken back from the person after ending");
+    // The project's own balance was written off with the account: nothing to take back, said so.
+    refund_all(&shop, &gems).await;
+    let said = format!(
+        "SELECT count(*) FROM billing.payment_events WHERE payment_id = '{gems}' \
+          AND detail LIKE '%no credit was taken back: the user or the ledger no longer exists'"
+    );
+    assert_eq!(shop.count(&said).await, 1);
+
+    // Joining: the holder's balance and payment go to the person, the holder is gone.
+    let holder = shop.account("holder@example.com").await;
+    let paid = paid_top_up(&shop, &connection, "credits", holder, "join-0001").await;
+    let cara = shop.stack.user("cara@example.com").await;
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    member::join(&mut conn, project, holder, cara, true).await.unwrap();
+    drop(conn);
+    assert_eq!(shop.count(&format!("SELECT count(*) FROM auth.users WHERE id = '{holder}'")).await, 0);
+    assert_eq!(shop.count(&balance("credits", cara)).await, 500);
+    refund_all(&shop, &paid).await;
+    assert_eq!(shop.count(&balance("credits", cara)).await, 0, "taken back from the person after joining");
+
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    assert_eq!(
+        oxarium_backend::billing::ledger::integrity_failures(&mut conn, true).await.unwrap(),
+        Vec::<String>::new()
+    );
+    drop(conn);
+    shop.close().await;
+}
+
+/// billing.md "A payment confirmed after its account ended": it grants nothing, and the history says
+/// why.
+#[tokio::test]
+async fn a_payment_confirmed_after_its_account_ended_grants_nothing() {
+    use oxarium_backend::enduser::member::{self, Ended};
+    let shop = Shop::open().await;
+    shop.allow_test().await;
+    for (key, kind) in [("course", "one_time"), ("pro", "subscription")] {
+        let mut product = json!({ "key": key, "name": key, "kind": kind, "amount": 250_000, "entitlement": key });
+        if kind == "one_time" {
+            product["access_days"] = json!(30);
+        } else {
+            product["interval"] = json!("month");
+        }
+        shop.product(product).await;
+    }
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    let dana = shop.account("dana@example.com").await;
+    let mut open = Vec::new();
+    for (i, product) in ["course", "pro"].into_iter().enumerate() {
+        let (created, path) = shop.checkout(json!({ "product": product, "user_id": dana }), &format!("late-{i}")).await;
+        let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+        assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+        let id = created["payment"]["id"].as_str().unwrap().to_owned();
+        open.push((id, created["payment"]["reference"].as_str().unwrap().to_owned()));
+    }
+    let mut conn =
+        oxarium_backend::billing::connect(&shop.stack.app.state, shop.stack.owner.workspace_id).await.unwrap();
+    assert_eq!(member::end_account(&mut conn, shop.project, dana).await.unwrap(), Ended::Ended);
+    drop(conn);
+    let outbox = "SELECT count(*) FROM billing.outbox WHERE type LIKE 'subscription.%'";
+    let before = shop.count(outbox).await;
+
+    for (id, reference) in &open {
+        shop.hook(&connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+        let paid = format!(
+            "SELECT count(*) FROM billing.payments p JOIN auth_private.ended_accounts ea ON ea.key = p.user_id \
+              WHERE p.id = '{id}' AND p.status = 'paid' AND ea.account_id = '{dana}'"
+        );
+        assert_eq!(shop.count(&paid).await, 1, "paid, under the ending's key");
+        let said = format!(
+            "SELECT count(*) FROM billing.payment_events WHERE payment_id = '{id}' \
+              AND detail = 'paid, but nothing was granted: the account no longer exists'"
+        );
+        assert_eq!(shop.count(&said).await, 1);
+    }
+    assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements").await, 0);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.subscriptions").await, 0, "no subscription of nobody");
+    assert_eq!(shop.count(outbox).await, before, "no subscription event to the project");
+    shop.close().await;
+}
+
+/// One account's entries and subscriptions are read by their indexes: the account's ids are found
+/// first (the person's, or an ended account's key), never by a coalesce over the joins.
+#[tokio::test]
+async fn one_accounts_entries_and_subscriptions_are_read_by_their_index() {
+    use sqlx::{Connection, Row};
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    let user = shop.account("vera@example.com").await;
+    let (project, env) = (shop.project, shop.environment);
+    // 20,000 rows of other users in each, so that reading by any other index would cost.
+    shop.exec(&format!(
+        "INSERT INTO billing.subscriptions (id, project_id, environment_id, user_id, product_id, interval, \
+                                            entitlement, current_period_end) \
+         SELECT gen_random_uuid(), '{project}', '{env}', gen_random_uuid(), gen_random_uuid(), 'month', 'x', now() \
+           FROM generate_series(1, 20000); \
+         INSERT INTO ledger.entries (id, ledger, user_id, direction, amount, balance_after, idempotency_key, \
+                                     request_hash, reason, actor) \
+         SELECT gen_random_uuid(), 'credits', gen_random_uuid(), 'credit', 1, 1, 'plan-' || g, '\\x00', 'x', 'test' \
+           FROM generate_series(1, 20000) g; \
+         ANALYZE billing.subscriptions; ANALYZE ledger.entries"
+    ))
+    .await;
+    let entries =
+        oxarium_backend::billing::ledger::entries_of_project_sql(oxarium_backend::billing::ledger::Money::Real);
+    let subscriptions = oxarium_backend::billing::access::subscriptions_named_sql();
+    let checks = [
+        (
+            "entries",
+            entries,
+            format!("EXECUTE q('credits', '{project}', '{user}', NULL, 100)"),
+            "entries_ledger_user_idx",
+        ),
+        (
+            "subscriptions",
+            subscriptions,
+            format!("EXECUTE q('{project}', NULL, NULL, '{user}', NULL, 100)"),
+            "subscriptions_user_idx",
+        ),
+    ];
+    for (name, sql, execute, index) in checks {
+        let mut admin = shop.stack.admin().await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET enable_seqscan = off; PREPARE q AS {sql}")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("EXPLAIN {execute}")))
+            .fetch_all(&mut admin)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>(0))
+            .collect();
+        admin.close().await.ok();
+        assert!(plan.join("\n").contains(index), "{name}: {}", plan.join("\n"));
+    }
     shop.close().await;
 }
