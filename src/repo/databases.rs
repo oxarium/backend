@@ -93,6 +93,8 @@ pub struct DatabaseRow {
     pub roles: Vec<String>,
     /// Workspace DB: each project role's project (`{"<role>": {"project_id", "project_name"}}`).
     pub user_projects: sqlx::types::Json<std::collections::BTreeMap<String, UserProject>>,
+    /// Roles whose previous password still works (role → its end, RFC 3339).
+    pub previous_until: sqlx::types::Json<std::collections::BTreeMap<String, String>>,
 }
 
 /// The project a Workspace DB role belongs to (database.md "What `Database.connection` shows").
@@ -129,7 +131,12 @@ macro_rules! database_select {
                                                                             'project_name', cp.name)) \
                           FROM database_credentials c JOIN projects cp ON cp.id = c.project_id \
                           WHERE c.database_id = d.id AND c.role <> 'platform' AND c.role !~ '_preview$'), \
-                         '{}'::jsonb) AS user_projects \
+                         '{}'::jsonb) AS user_projects, \
+                COALESCE((SELECT jsonb_object_agg(c.role, to_char(c.previous_until AT TIME ZONE 'UTC', \
+                                                                  'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) \
+                          FROM database_credentials c \
+                          WHERE c.database_id = d.id AND c.previous_until > now()), \
+                         '{}'::jsonb) AS previous_until \
          FROM databases d \
          LEFT JOIN instances i ON i.id = d.instance_id \
          LEFT JOIN nodes n ON n.id = i.node_id \
@@ -736,6 +743,122 @@ pub async fn upsert_credential(db: impl PgExecutor<'_>, c: &NewCredential<'_>) -
     .map(|_| ())
 }
 
+/// A role's salt and iterations, and whether its previous password still works, with the row
+/// locked for the rotation. `None`: the role has no credentials yet.
+pub async fn lock_credential(
+    conn: &mut PgConnection,
+    database_id: Uuid,
+    role: &str,
+) -> Result<Option<(i32, Vec<u8>, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT iterations, salt, coalesce(previous_until > now(), false) FROM database_credentials \
+         WHERE database_id = $1 AND role = $2 FOR UPDATE",
+    )
+    .bind(database_id)
+    .bind(role)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Replaces a role's credentials (a rotation). `keep_until`: the current keys move to
+/// `previous` until then (the right-hand sides read the row as it was); `None` drops them, and
+/// any older previous, at once. The old password itself is overwritten either way.
+pub async fn rotate_credential(
+    db: impl PgExecutor<'_>,
+    c: &NewCredential<'_>,
+    keep_until: Option<OffsetDateTime>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE database_credentials SET \
+           previous_client_key_key_id = CASE WHEN $10::timestamptz IS NULL THEN NULL ELSE client_key_key_id END, \
+           previous_client_key_sealed = CASE WHEN $10::timestamptz IS NULL THEN NULL ELSE client_key_sealed END, \
+           previous_stored_key = CASE WHEN $10::timestamptz IS NULL THEN NULL ELSE stored_key END, \
+           previous_server_key = CASE WHEN $10::timestamptz IS NULL THEN NULL ELSE server_key END, \
+           previous_until = $10::timestamptz, \
+           previous_waits = CASE WHEN $10::timestamptz IS NULL THEN NULL ELSE '{}'::jsonb END, \
+           password_key_id = $3, password_sealed = $4, client_key_key_id = $5, client_key_sealed = $6, \
+           iterations = $7, salt = $8, stored_key = $9, server_key = $11, rotated_at = now() \
+         WHERE database_id = $1 AND role = $2",
+    )
+    .bind(c.database_id)
+    .bind(c.role)
+    .bind(&c.password.key_id)
+    .bind(&c.password.blob)
+    .bind(&c.client_key.key_id)
+    .bind(&c.client_key.blob)
+    .bind(i32::try_from(c.keys.iterations).unwrap_or(4096))
+    .bind(&c.keys.salt)
+    .bind(c.keys.stored_key.as_slice())
+    .bind(keep_until)
+    .bind(c.keys.server_key.as_slice())
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// The environments a rotation waits for, each with its `variables_version` as now (the
+/// first that holds the new value): written after the managed variables.
+pub async fn set_previous_waits(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    role: &str,
+    environment_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE database_credentials SET previous_waits = coalesce(( \
+             SELECT jsonb_object_agg(v.environment_id::text, v.variables) FROM environment_versions v \
+             WHERE v.environment_id = ANY($3)), '{}'::jsonb) \
+         WHERE database_id = $1 AND role = $2 AND previous_until IS NOT NULL",
+    )
+    .bind(database_id)
+    .bind(role)
+    .bind(environment_ids)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Ends the previous keys whose time is up, or which nothing runs with any more: no instance,
+/// service runtime (what a sleeping service wakes with) or open deployment of the environments
+/// the rotation waits for took a `variables_version` older than the new value's. A release
+/// command, a cron run and a one-off are instances too. A deployment that has not taken its
+/// variables yet takes the new ones. Answers the databases whose routes change.
+pub async fn end_previous(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE database_credentials c SET previous_client_key_key_id = NULL, previous_client_key_sealed = NULL, \
+                previous_stored_key = NULL, previous_server_key = NULL, previous_until = NULL, previous_waits = NULL \
+         WHERE c.previous_until IS NOT NULL AND (c.previous_until <= now() OR NOT EXISTS ( \
+             SELECT 1 FROM jsonb_each_text(c.previous_waits) w (environment_id, version) \
+             WHERE EXISTS (SELECT 1 FROM instances i JOIN deployments d ON d.id = i.deployment_id \
+                           WHERE i.environment_id = w.environment_id::uuid \
+                             AND coalesce(d.variables_version, -1) < w.version::bigint) \
+                OR EXISTS (SELECT 1 FROM service_runtimes r \
+                           WHERE r.environment_id = w.environment_id::uuid AND r.deployment_id IS NOT NULL \
+                             AND r.variables_version < w.version::bigint) \
+                OR EXISTS (SELECT 1 FROM deployments d \
+                           WHERE d.environment_id = w.environment_id::uuid \
+                             AND d.status NOT IN ('ready', 'failed', 'canceled', 'superseded') \
+                             AND d.variables_version < w.version::bigint))) \
+         RETURNING c.database_id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// The earliest end of a previous password that waits for this environment's restart.
+pub async fn previous_until_of_environment(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT min(previous_until) FROM database_credentials \
+         WHERE previous_until > now() AND previous_waits ? $1::uuid::text",
+    )
+    .bind(environment_id)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn delete_project_credential(
     db: impl PgExecutor<'_>,
     database_id: Uuid,
@@ -971,6 +1094,12 @@ pub struct RouteRow {
     pub salt: Option<Vec<u8>>,
     pub stored_key: Option<Vec<u8>>,
     pub server_key: Option<Vec<u8>>,
+    /// During a rotation (until `previous_until`, read at build time).
+    pub previous_client_key_key_id: Option<String>,
+    pub previous_client_key_sealed: Option<Vec<u8>>,
+    pub previous_stored_key: Option<Vec<u8>>,
+    pub previous_server_key: Option<Vec<u8>>,
+    pub previous_until: Option<OffsetDateTime>,
     pub traffic: Option<Value>,
 }
 
@@ -980,9 +1109,16 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 CASE WHEN d.status = 'ready' AND i.state = 'sleeping' THEN 'sleeping' ELSE d.status END AS status, \
                 d.tier, d.instance_id, i.node_id, i.address, n.overlay_address, \
                 c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key, \
-                d.traffic \
+                p.client_key_key_id AS previous_client_key_key_id, p.client_key_sealed AS previous_client_key_sealed, \
+                p.stored_key AS previous_stored_key, p.server_key AS previous_server_key, \
+                p.until AS previous_until, d.traffic \
          FROM databases d LEFT JOIN instances i ON i.id = d.instance_id LEFT JOIN nodes n ON n.id = i.node_id \
          LEFT JOIN database_credentials c ON c.database_id = d.id \
+         LEFT JOIN LATERAL (SELECT c.previous_client_key_key_id AS client_key_key_id, \
+                                   c.previous_client_key_sealed AS client_key_sealed, \
+                                   c.previous_stored_key AS stored_key, c.previous_server_key AS server_key, \
+                                   c.previous_until AS until \
+                            WHERE c.previous_until > now()) p ON true \
          WHERE d.status <> 'deleting' \
            AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id AND w.status = 'pending_deletion') \
          ORDER BY d.id, c.role",

@@ -22,8 +22,8 @@ use crate::db::model::{
     CreateDbSessionRequest, Database, DbSession, DbSessionCreated, Extension as ExtensionView, Grant,
     MaintenanceRequest, MigrationFilesRequest, MigrationResult, MoveDatabaseRequest, PutAccessRequest, QueryRequest,
     RestoreNewRequest, RestoreRequest, RevealCredentialsRequest, RevealedCredentials, RotateCredentialsRequest,
-    UpdateDatabaseRequest, WorkspaceDatabaseAccess, effective_time, effective_xid, present, present_admin,
-    restore_window,
+    RotatePreviewLoginRequest, UpdateDatabaseRequest, WorkspaceDatabaseAccess, effective_time, effective_xid, present,
+    present_admin, restore_window,
 };
 use crate::db::scram::{self, ScramKeys};
 use crate::db::user_migrations::{self, MigrationPlan};
@@ -147,7 +147,10 @@ pub struct Minted {
 }
 
 pub fn mint(state: &AppState, database_id: Uuid, role: &str) -> AppResult<Minted> {
-    let cred = scram::new_credential()?;
+    seal_minted(state, database_id, role, scram::new_credential()?)
+}
+
+fn seal_minted(state: &AppState, database_id: Uuid, role: &str, cred: scram::NewCredential) -> AppResult<Minted> {
     let password_sealed = state.keyring.seal(cred.password.as_bytes(), Aad::DbPassword { database_id, role })?;
     let client_key_sealed = state.keyring.seal(&cred.keys.client_key, Aad::DbClientKey { database_id, role })?;
     Ok(Minted { password: cred.password, keys: cred.keys, password_sealed, client_key_sealed })
@@ -173,6 +176,88 @@ pub(crate) async fn store_credential(
     )
     .await?;
     Ok(())
+}
+
+/// How long the old password works after a rotation at the latest (database.md "A rotation does
+/// not interrupt the app"); maintenance ends it earlier once nothing runs with it.
+const PREVIOUS_FOR: time::Duration = time::Duration::hours(24);
+
+/// Who rotates: a person or a token gets `409 rotation_in_progress` while the previous password
+/// still works; maintenance skips the login and comes back later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asker {
+    Caller,
+    Maintenance,
+}
+
+fn rotation_in_progress() -> AppError {
+    AppError::conflict(
+        ErrorCode::RotationInProgress,
+        "The previous password still works until the app has restarted. Rotate with immediately to end it now.",
+    )
+}
+
+/// The one rotation of every login (app, migration, a project's role, a preview login): a new
+/// password with the current salt and iterations, so one SCRAM exchange checks both. The current
+/// keys become `previous` for [`PREVIOUS_FOR`] (until [`wait_for`] finds nothing running with
+/// them), unless `immediately`, which also ends an older previous. A role without credentials
+/// gets its first. `Ok(None)`: maintenance found a rotation in progress and skips.
+async fn rotate_login(
+    conn: &mut PgConnection,
+    state: &AppState,
+    database_id: Uuid,
+    role: &str,
+    project_id: Option<Uuid>,
+    immediately: bool,
+    asker: Asker,
+) -> AppResult<Option<Minted>> {
+    let Some((iterations, salt, rotating)) = repo::databases::lock_credential(&mut *conn, database_id, role).await?
+    else {
+        let minted = mint(state, database_id, role)?;
+        store_credential(conn, database_id, role, project_id, &minted).await?;
+        return Ok(Some(minted));
+    };
+    if rotating && !immediately {
+        return match asker {
+            Asker::Maintenance => Ok(None),
+            Asker::Caller => Err(rotation_in_progress()),
+        };
+    }
+    let iterations = u32::try_from(iterations).map_err(AppError::internal)?;
+    let minted = seal_minted(state, database_id, role, scram::new_credential_with(&salt, iterations)?)?;
+    let keep_until = (!immediately).then(|| OffsetDateTime::now_utc() + PREVIOUS_FOR);
+    let credential = NewCredential {
+        database_id,
+        role,
+        project_id,
+        password: &minted.password_sealed,
+        client_key: &minted.client_key_sealed,
+        keys: &minted.keys,
+    };
+    if !repo::databases::rotate_credential(&mut *conn, &credential, keep_until).await? {
+        return Err(AppError::internal(format_args!("credential {role} of {database_id} vanished")));
+    }
+    Ok(Some(minted))
+}
+
+/// After the managed variables hold the new value: the environments whose instances must all
+/// have restarted before the previous password ends (no-op without a previous).
+async fn wait_for(conn: &mut PgConnection, database_id: Uuid, role: &str, environment_ids: &[Uuid]) -> AppResult<()> {
+    repo::databases::set_previous_waits(conn, database_id, role, environment_ids).await?;
+    Ok(())
+}
+
+/// Maintenance: previous passwords whose time is up, or that nothing runs with any more, end;
+/// routers then end the connections opened with them.
+pub async fn end_previous_passwords(state: &AppState) {
+    match repo::databases::end_previous(&state.db).await {
+        Ok(ended) if ended.is_empty() => {}
+        Ok(ended) => {
+            tracing::info!(count = ended.len(), "previous database passwords ended");
+            crate::db::routes::changed(state).await;
+        }
+        Err(err) => tracing::warn!(error = %err, "ending previous database passwords failed"),
+    }
 }
 
 async fn write_managed(
@@ -1531,14 +1616,20 @@ pub async fn rotate(
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
     let role = parse_rotate_role(req.role.as_deref())?;
+    let immediately = req.immediately.unwrap_or(false);
     let audit = AuditCtx::from_caller(caller);
     if gate == Gate::Approval {
-        let detail = format!("rotate the {role} password");
-        let h = hold_for(&row, ApprovalAction::DatabaseCredentialsRotate, detail, json!({ "role": role }))?;
+        let detail = if immediately {
+            format!("rotate the {role} password and end the old one now")
+        } else {
+            format!("rotate the {role} password")
+        };
+        let params = json!({ "role": role, "immediately": immediately });
+        let h = hold_for(&row, ApprovalAction::DatabaseCredentialsRotate, detail, params)?;
         return Ok(Outcome::HeldForApproval(Box::new(hold(state, &audit, h).await?)));
     }
     let mut tx = state.db.begin().await?;
-    let effects = rotate_locked(&mut tx, state, &audit, row.id, role, None).await?;
+    let effects = rotate_locked(&mut tx, state, &audit, row.id, role, immediately, None).await?;
     effects.commit(state, tx).await?;
     Ok(Outcome::Applied(()))
 }
@@ -1597,14 +1688,16 @@ async fn rotate_locked(
     audit: &AuditCtx,
     database_id: Uuid,
     role: DbRole,
+    immediately: bool,
     approval_id: Option<Uuid>,
 ) -> AppResult<Effects> {
     let row = repo::databases::lock_one(conn, database_id).await?.ok_or_else(AppError::not_found)?;
     if row.status == "deleting" {
         return Err(AppError::not_found());
     }
-    let minted = mint(state, row.id, role.as_str())?;
-    store_credential(conn, row.id, role.as_str(), None, &minted).await?;
+    let minted = rotate_login(conn, state, row.id, role.as_str(), None, immediately, Asker::Caller)
+        .await?
+        .ok_or_else(rotation_in_progress)?;
     let mut restart = Vec::new();
     if let (DatabaseKind::Project, Some(env)) = (row.kind, row.environment_id) {
         let key = if role == DbRole::App { "DATABASE_URL" } else { "DATABASE_MIGRATION_URL" };
@@ -1613,9 +1706,10 @@ async fn rotate_locked(
         // The environment's services connect with the old value until they restart.
         restart.push(env);
     }
+    wait_for(conn, row.id, role.as_str(), &restart).await?;
     let bumped = controller::respec(conn, state, row.id).await?;
-    audit_db(conn, audit, &row, "database.credentials_rotated", json!({ "role": role, "approval_id": approval_id }))
-        .await?;
+    let meta = json!({ "role": role, "immediately": immediately, "approval_id": approval_id });
+    audit_db(conn, audit, &row, "database.credentials_rotated", meta).await?;
     Ok(Effects { bumped, routes_changed: true, restart, ..Effects::default() })
 }
 
@@ -2114,7 +2208,8 @@ pub async fn apply_approved(
         }
         ApprovalAction::DatabaseCredentialsRotate => {
             let role = parse_rotate_role(params.get("role").and_then(Value::as_str))?;
-            rotate_locked(conn, state, audit, database_id, role, approval).await?
+            let immediately = params.get("immediately").and_then(Value::as_bool).unwrap_or(false);
+            rotate_locked(conn, state, audit, database_id, role, immediately, approval).await?
         }
         ApprovalAction::DatabaseExtensionAdd => {
             let ext = parse_extension(params.get("name").and_then(Value::as_str).unwrap_or_default())?;
@@ -2325,7 +2420,20 @@ pub async fn on_environment_created(
             "due"
         };
         let audit = AuditCtx::system();
-        return set_preview_login(conn, state, &audit, &row, project_id, &role, Some(environment_id), cause).await;
+        let created = Some(environment_id);
+        return set_preview_login(
+            conn,
+            state,
+            &audit,
+            &row,
+            project_id,
+            &role,
+            created,
+            cause,
+            false,
+            Asker::Maintenance,
+        )
+        .await;
     }
     let password = role_password(conn, state, database_id, &role).await?;
     let url = spec::connection_url(&role, &row.db_ref, &password);
@@ -2356,28 +2464,54 @@ async fn set_preview_login(
     project_role: &str,
     created: Option<Uuid>,
     cause: &'static str,
+    immediately: bool,
+    asker: Asker,
 ) -> AppResult<Effects> {
     let first = repo::databases::preview_login(&mut *conn, db.id, project_id).await?.is_none();
-    let previews = write_preview_login(conn, state, audit, db, project_id, project_role, cause).await?;
-    let mut restart = previews.clone();
-    // Previews older than this one (`created`) held the project's password until now.
-    if first && previews.iter().any(|env| Some(*env) != created) {
-        let minted = mint(state, db.id, project_role)?;
-        store_credential(conn, db.id, project_role, Some(project_id), &minted).await?;
-        let url = spec::connection_url(project_role, &db.db_ref, &minted.password);
-        for env in repo::databases::project_environments_of(&mut *conn, project_id, false).await? {
+    let Some(previews) =
+        write_preview_login(conn, state, audit, db, project_id, project_role, cause, immediately, asker).await?
+    else {
+        // A rotation in progress: a new preview gets the current password, the others keep theirs.
+        if let Some(env) = created {
+            let role = format!("{project_role}{}", spec::PREVIEW_SUFFIX);
+            let password = role_password(conn, state, db.id, &role).await?;
+            let url = spec::connection_url(&role, &db.db_ref, &password);
             write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
-            restart.push(env);
         }
+        return Ok(Effects::default());
+    };
+    let mut restart = previews.clone();
+    // Previews older than this one (`created`) held the project's password until now. Its old
+    // password ends when production and those previews have restarted (once: the first time).
+    if first && previews.iter().any(|env| Some(*env) != created) {
+        // Only an earlier rotation of this kind leaves a previous on the project's role: then
+        // the previews must not keep production's password either, so it ends now.
+        let minted =
+            match rotate_login(conn, state, db.id, project_role, Some(project_id), false, Asker::Maintenance).await? {
+                Some(minted) => minted,
+                None => rotate_login(conn, state, db.id, project_role, Some(project_id), true, Asker::Maintenance)
+                    .await?
+                    .ok_or_else(|| AppError::internal("an immediate rotation was skipped"))?,
+            };
+        let url = spec::connection_url(project_role, &db.db_ref, &minted.password);
+        let production = repo::databases::project_environments_of(&mut *conn, project_id, false).await?;
+        for env in &production {
+            write_managed(conn, state, *env, "WORKSPACE_DATABASE_URL", &url).await?;
+            restart.push(*env);
+        }
+        let waits: Vec<Uuid> = production.iter().chain(previews.iter()).copied().collect();
+        wait_for(conn, db.id, project_role, &waits).await?;
         audit_rotated(conn, audit, db, project_id, "project", "previews_held_its_password").await?;
     }
     let bumped = controller::respec(conn, state, db.id).await?;
     Ok(Effects { bumped, routes_changed: true, restart, ..Effects::default() })
 }
 
-/// Stores a new password for the project's preview login (made if missing) and writes it into
-/// each of the project's previews, which it returns.
-/// Audited as `database.credentials_rotated` (`role: preview`, `cause`), in the caller's transaction.
+/// Rotates the project's preview login (made if missing) and writes the new password into each
+/// of the project's previews, which it returns; `None` when maintenance skips a rotation in
+/// progress. Audited as `database.credentials_rotated` (`role: preview`, `cause`), in the
+/// caller's transaction.
+#[allow(clippy::too_many_arguments)]
 async fn write_preview_login(
     conn: &mut PgConnection,
     state: &AppState,
@@ -2386,18 +2520,23 @@ async fn write_preview_login(
     project_id: Uuid,
     project_role: &str,
     cause: &'static str,
-) -> AppResult<Vec<Uuid>> {
+    immediately: bool,
+    asker: Asker,
+) -> AppResult<Option<Vec<Uuid>>> {
     let (database_id, db_ref) = (db.id, db.db_ref.as_str());
     let role = format!("{project_role}{}", spec::PREVIEW_SUFFIX);
-    let minted = mint(state, database_id, &role)?;
-    store_credential(conn, database_id, &role, Some(project_id), &minted).await?;
+    let Some(minted) = rotate_login(conn, state, database_id, &role, Some(project_id), immediately, asker).await?
+    else {
+        return Ok(None);
+    };
     let url = spec::connection_url(&role, db_ref, &minted.password);
     let previews = repo::databases::project_environments_of(&mut *conn, project_id, true).await?;
     for env in &previews {
         write_managed(conn, state, *env, "WORKSPACE_DATABASE_URL", &url).await?;
     }
+    wait_for(conn, database_id, &role, &previews).await?;
     audit_rotated(conn, audit, db, project_id, "preview", cause).await?;
-    Ok(previews)
+    Ok(Some(previews))
 }
 
 /// `database.credentials_rotated` for a project's login in the Workspace DB (never the secret).
@@ -2424,6 +2563,7 @@ async fn renew_preview_login(
     workspace_id: Uuid,
     project_id: Uuid,
     force: bool,
+    immediately: bool,
     cause: &'static str,
 ) -> AppResult<bool> {
     let mut tx = state.db.begin().await?;
@@ -2454,23 +2594,32 @@ async fn renew_preview_login(
     } else {
         cause
     };
-    let effects = set_preview_login(&mut tx, state, audit, &row, project_id, &role, None, cause).await?;
+    // The endpoint answers `409 rotation_in_progress`; a deploy or maintenance tries again later.
+    let asker = if force { Asker::Caller } else { Asker::Maintenance };
+    let effects =
+        set_preview_login(&mut tx, state, audit, &row, project_id, &role, None, cause, immediately, asker).await?;
     effects.commit(state, tx).await?;
     Ok(true)
 }
 
 /// Before a preview deploy: the preview login's password every 30 days.
 pub async fn before_preview_deploy(state: &AppState, workspace_id: Uuid, project_id: Uuid) -> AppResult<()> {
-    renew_preview_login(state, &AuditCtx::system(), workspace_id, project_id, false, "due").await.map(|_| ())
+    renew_preview_login(state, &AuditCtx::system(), workspace_id, project_id, false, false, "due").await.map(|_| ())
 }
 
 /// `POST /v1/projects/{id}/workspace-database/rotate-preview` (admin+): a new password for the
 /// project's preview login. Production's login is not touched.
-pub async fn rotate_preview_login(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<()> {
+pub async fn rotate_preview_login(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    req: RotatePreviewLoginRequest,
+) -> AppResult<()> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DatabaseAdmin, project.id)?;
     let audit = AuditCtx::from_caller(caller);
-    if !renew_preview_login(state, &audit, project.workspace_id, project.id, true, "requested").await? {
+    let immediately = req.immediately.unwrap_or(false);
+    if !renew_preview_login(state, &audit, project.workspace_id, project.id, true, immediately, "requested").await? {
         return Err(AppError::not_found());
     }
     Ok(())
@@ -2497,7 +2646,21 @@ pub async fn on_preview_deleted(
         return Ok(Effects::default());
     }
     let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
-    set_preview_login(conn, state, &AuditCtx::system(), &row, project_id, &role, None, "last_preview_deleted").await
+    // Nobody needs the old password of the last preview: it ends now.
+    let audit = AuditCtx::system();
+    set_preview_login(
+        conn,
+        state,
+        &audit,
+        &row,
+        project_id,
+        &role,
+        None,
+        "last_preview_deleted",
+        true,
+        Asker::Maintenance,
+    )
+    .await
 }
 
 /// Maintenance: previews that existed before previews had a login of their own get one (and
@@ -2532,7 +2695,8 @@ pub async fn preview_logins_tick(state: &AppState) {
         }
         moved += 1;
         if let Err(err) =
-            renew_preview_login(state, &AuditCtx::system(), workspace_id, project_id, false, "previews_moved").await
+            renew_preview_login(state, &AuditCtx::system(), workspace_id, project_id, false, false, "previews_moved")
+                .await
         {
             tracing::warn!(error = %err, %project_id, "preview logins: could not give the previews their login");
         }

@@ -15,11 +15,11 @@ use uuid::Uuid;
 use crate::db::model::{
     AdminListQuery, AdminUpdateDatabaseRequest, CreateDbSessionRequest, MaintenanceRequest, MoveDatabaseRequest,
     PutAccessRequest, QueryRequest, RestoreNewRequest, RestoreRequest, RevealCredentialsRequest,
-    RotateCredentialsRequest, UpdateDatabaseRequest,
+    RotateCredentialsRequest, RotatePreviewLoginRequest, UpdateDatabaseRequest,
 };
 use crate::db::{control, tunnel};
 use crate::error::{AppError, AppResult};
-use crate::http::extract::{ApiJson, Auth, OperatorAuth};
+use crate::http::extract::{ApiJson, Auth, OperatorAuth, OptionalJson};
 use crate::http::handlers::path_id;
 use crate::models::DataList;
 use crate::principal::Principal;
@@ -232,9 +232,10 @@ pub async fn rotate_preview(
     State(state): State<AppState>,
     Auth(caller): Auth,
     Path(project_id): Path<String>,
+    OptionalJson(req): OptionalJson<RotatePreviewLoginRequest>,
 ) -> AppResult<StatusCode> {
     caller.recent(&state).await?;
-    service::rotate_preview_login(&state, &caller, path_id(&project_id)?).await?;
+    service::rotate_preview_login(&state, &caller, path_id(&project_id)?, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

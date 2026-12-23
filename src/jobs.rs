@@ -50,6 +50,8 @@ pub async fn run_once(state: &AppState) {
     crate::db::controller::respec_learned(state).await;
     // Previews from before previews had a Workspace DB login of their own.
     crate::service::databases::preview_logins_tick(state).await;
+    // Old passwords after a rotation: their time is up, or nothing runs with them any more.
+    crate::service::databases::end_previous_passwords(state).await;
     crate::platform::maintenance(state).await;
     state.limits.prune();
     state.sessions.purge_expired();

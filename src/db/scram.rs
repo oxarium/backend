@@ -112,6 +112,15 @@ pub fn new_credential() -> AppResult<NewCredential> {
     Ok(NewCredential { password, keys })
 }
 
+/// A new password with the salt and iterations of the current one: during a rotation one SCRAM
+/// exchange checks both (database.md "A rotation does not interrupt the app"). The passwords are
+/// random, so a shared salt gives a guess at the verifiers nothing.
+pub fn new_credential_with(salt: &[u8], iterations: u32) -> AppResult<NewCredential> {
+    let password = new_db_password()?;
+    let keys = ScramKeys::derive(&password, salt, iterations);
+    Ok(NewCredential { password, keys })
+}
+
 /// What a SCRAM client proves knowledge of.
 pub enum ClientSecret<'a> {
     Password(&'a str),

@@ -221,6 +221,17 @@ struct RoleKey {
     client_key: String,
     /// Lets routers verify the upstream's server signature (extension).
     server_key: String,
+    /// During a rotation: the old key, for a Postgres that has not got the new verifier yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<PreviousRoleKey>,
+}
+
+#[derive(Serialize)]
+struct PreviousRoleKey {
+    client_key: String,
+    server_key: String,
+    #[serde(with = "time::serde::rfc3339")]
+    until: OffsetDateTime,
 }
 
 #[derive(Serialize)]
@@ -229,6 +240,17 @@ struct Scram {
     salt: String,
     stored_key: String,
     server_key: String,
+    /// During a rotation: the old password's keys (same salt and iterations), accepted until `until`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<PreviousScram>,
+}
+
+#[derive(Serialize)]
+struct PreviousScram {
+    stored_key: String,
+    server_key: String,
+    #[serde(with = "time::serde::rfc3339")]
+    until: OffsetDateTime,
 }
 
 #[derive(Serialize)]
@@ -301,6 +323,7 @@ fn scram(iterations: i32, salt: &[u8], stored_key: &[u8], server_key: &[u8]) -> 
         salt: BASE64.encode(salt),
         stored_key: BASE64.encode(stored_key),
         server_key: BASE64.encode(server_key),
+        previous: None,
     }
 }
 
@@ -359,22 +382,45 @@ fn add_credential(
         return Ok(());
     }
     let client_key = state.keyring.open(&key_id, &sealed, Aad::DbClientKey { database_id: row.id, role: &role })?;
+    // The old keys were sealed as current ones and moved as they are.
+    let previous = match (
+        row.previous_client_key_key_id,
+        row.previous_client_key_sealed,
+        row.previous_stored_key,
+        row.previous_server_key,
+        row.previous_until,
+    ) {
+        (Some(key_id), Some(sealed), Some(stored_key), Some(server_key), Some(until)) => {
+            let client_key =
+                state.keyring.open(&key_id, &sealed, Aad::DbClientKey { database_id: row.id, role: &role })?;
+            Some((client_key, stored_key, server_key, until))
+        }
+        _ => None,
+    };
     route.roles.insert(
         role.clone(),
-        RoleKey { client_key: BASE64.encode(&client_key), server_key: BASE64.encode(&server_key) },
+        RoleKey {
+            client_key: BASE64.encode(&client_key),
+            server_key: BASE64.encode(&server_key),
+            previous: previous.as_ref().map(|(client_key, _, server_key, until)| PreviousRoleKey {
+                client_key: BASE64.encode(client_key),
+                server_key: BASE64.encode(server_key),
+                until: *until,
+            }),
+        },
     );
     // `platform` has an upstream key (trusted mode on the `control`
     // listener) and no login: nothing on the `pg` listener may use it.
     if role == spec::PLATFORM_ROLE {
         return Ok(());
     }
-    route.logins.push(Login {
-        user: role.clone(),
-        mode: mode_of(&role),
-        scram: scram(iterations, &salt, &stored_key, &server_key),
-        role,
-        expires_at: None,
+    let mut login_scram = scram(iterations, &salt, &stored_key, &server_key);
+    login_scram.previous = previous.map(|(_, stored_key, server_key, until)| PreviousScram {
+        stored_key: BASE64.encode(&stored_key),
+        server_key: BASE64.encode(&server_key),
+        until,
     });
+    route.logins.push(Login { user: role.clone(), mode: mode_of(&role), scram: login_scram, role, expires_at: None });
     Ok(())
 }
 

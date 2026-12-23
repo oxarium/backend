@@ -1144,7 +1144,17 @@ async fn fail(
         repo::compute::set_route_status(&mut *conn, rt.id, "active").await?;
         cx.routes = true;
     }
-    let detail = (!detail.is_empty()).then_some(detail);
+    // A restart after a rotation failed: the app goes on with the old password, for so long
+    // (database.md "A rotation does not interrupt the app").
+    let mut detail = detail.to_owned();
+    if d.is_rotation_restart()
+        && let Some(until) = repo::databases::previous_until_of_environment(&mut *conn, world.env.id).await?
+    {
+        let until = until.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+        let note = format!("The app goes on with the old database password until {until} at the latest.");
+        detail = if detail.is_empty() { note } else { format!("{detail}\n{note}") };
+    }
+    let detail = (!detail.is_empty()).then_some(detail.as_str());
     let changed = repo::compute::set_deployment_status(
         &mut *conn,
         d.id,

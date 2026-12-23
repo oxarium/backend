@@ -20,6 +20,9 @@ pub struct Connection {
     /// Workspace DB: the project of each role in `users` (empty for a project DB).
     pub user_projects: BTreeMap<String, UserProject>,
     pub variables: Vec<&'static str>,
+    /// Logins whose previous password still works after a rotation, by the key of `users`, and
+    /// until when at the latest (RFC 3339).
+    pub previous_until: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -267,6 +270,15 @@ pub fn present(row: &DatabaseRow) -> Database {
                 DatabaseKind::Project => BTreeMap::new(),
             },
             variables: managed_variables(row.kind),
+            previous_until: {
+                let users = users(row, &row.roles);
+                row.previous_until
+                    .0
+                    .iter()
+                    .filter(|(role, _)| users.contains_key(*role))
+                    .map(|(r, u)| (r.clone(), u.clone()))
+                    .collect()
+            },
         },
         backup: BackupInfo {
             mode: spec::backup_mode(row.tier),
@@ -465,6 +477,14 @@ pub struct RestoreNewRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct RotateCredentialsRequest {
     pub role: Option<String>,
+    /// The password leaked: no `previous` (database.md "A rotation does not interrupt the app").
+    pub immediately: Option<bool>,
+}
+
+/// `POST /v1/projects/{id}/workspace-database/rotate-preview` (the body is optional).
+#[derive(Debug, Default, Deserialize)]
+pub struct RotatePreviewLoginRequest {
+    pub immediately: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
