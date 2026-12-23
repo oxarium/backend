@@ -50,7 +50,10 @@ for _ in $(seq 60); do
 	docker exec "$name-db" pg_isready -U postgres -q 2>/dev/null && break
 	sleep 1
 done
-docker exec "$name-db" psql -U postgres -q -c 'CREATE SCHEMA IF NOT EXISTS auth' >/dev/null
+# GoTrue names its tables without a schema: its role finds them through the
+# search path, as Supabase's own auth role does.
+docker exec "$name-db" psql -U postgres -q -c 'CREATE SCHEMA IF NOT EXISTS auth' \
+	-c 'ALTER ROLE postgres SET search_path = auth, public' >/dev/null
 
 # Port first, so the links in GoTrue's mail point at the published address.
 port=$(node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
