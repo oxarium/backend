@@ -357,7 +357,7 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     if form.get("decision").map(String::as_str) != Some("allow") {
         return deny(&ctx, &flow, "access_denied");
     }
-    match store::consent(&mut conn, session.user.id, client.row.project_id, &flow.scope).await {
+    match store::consent(&mut conn, &ctx.macs, &session.user, client.row.project_id, &flow.scope).await {
         Ok(true) => crate::enduser::relay::relay_soon(&state, ctx.tenant.workspace_id),
         Ok(false) => {}
         Err(err) => return failure_page(&ctx, lang, err.into()),

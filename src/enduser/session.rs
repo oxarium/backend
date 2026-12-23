@@ -109,6 +109,7 @@ pub async fn complete(
             confidential: false,
         },
         rehash: proof.rehash.as_ref(),
+        give_back: store::give_back_bans(&ctx.macs, &user.email, Some(app.client.row.project_id)),
     };
     let Some(granted) = store::open_session(conn, &opening).await? else {
         // Right password over the limit: counted and answered like a wrong one.

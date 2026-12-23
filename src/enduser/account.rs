@@ -993,7 +993,7 @@ pub async fn delete(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
     }
     let user_id = me.session.user.id;
-    let erased = match users::erase(&mut me.conn, user_id).await {
+    let erased = match users::erase(&mut me.conn, &ctx.macs, user_id).await {
         Ok(erased) => erased,
         Err(err) => return failure_page(&ctx, me.lang, err.into()),
     };

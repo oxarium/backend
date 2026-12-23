@@ -502,10 +502,42 @@ pub async fn email_of(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<String>
 /// every project the user consented to gets `user.deleted` with the id
 /// only. Returns how many projects were told, `None` when there is no
 /// such user.
-pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Erased>> {
+pub async fn erase(conn: &mut Conn, macs: &crate::enduser::flow::Macs, user_id: Uuid) -> DbResult<Option<Erased>> {
+    /// A ban that still lasts: the person's (`project` none) or an account's.
+    #[derive(serde::Deserialize)]
+    struct Lasting {
+        project: Option<Uuid>,
+        email: String,
+        until: String,
+    }
     let announce = events_sql("user.deleted", "c.user_id = $1", true);
-    let results = conn
+    // The bans outlive the erasure (docs/auth-parity.md "A ban outlives what
+    // its user deletes"): read under the lock, kept in the same transaction.
+    let lasting = format!(
+        "SELECT jsonb_build_object('project', NULL, 'email', u.email, \
+                                   'until', coalesce(u.banned_until, 'infinity')::text) \
+           FROM auth.users u WHERE u.id = $1 AND u.email IS NOT NULL AND {PERSON_STATUS} = 'banned' \
+         UNION ALL \
+         SELECT jsonb_build_object('project', c.project_id, 'email', c.email, 'until', c.banned_until::text) \
+           FROM auth.consents c WHERE c.user_id = $1 AND c.email IS NOT NULL AND c.banned_until > now()"
+    );
+    let found = conn
         .run(&[
+            statement("BEGIN", Vec::new()),
+            statement("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE", params![user_id]),
+            statement(&lasting, params![user_id]),
+        ])
+        .await?;
+    let lasting = found.last().map(rows::<Lasting>).transpose()?.unwrap_or_default();
+    let keep = "INSERT INTO auth_private.kept_bans (project_id, address_hash, banned_until) \
+                VALUES ($1::uuid, decode($2, 'hex'), $3::timestamptz) \
+                ON CONFLICT ((coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid)), address_hash) \
+                DO UPDATE SET banned_until = greatest(kept_bans.banned_until, EXCLUDED.banned_until)";
+    let mut statements: Vec<_> = lasting
+        .iter()
+        .map(|b| statement(keep, params![b.project, macs.kept_ban(b.project, &b.email), b.until]))
+        .collect();
+    statements.extend([
             statement(
                 "SELECT jsonb_build_object('projects', (SELECT count(*) FROM auth.consents WHERE user_id = $1), \
                           'accounts', coalesce((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id, \
@@ -520,9 +552,11 @@ pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Erased>> {
                 params![user_id],
             ),
             statement("DELETE FROM auth.users WHERE id = $1", params![user_id]),
-        ])
-        .await?;
-    Ok(results.first().map(rows::<Erased>).transpose()?.and_then(|r| r.into_iter().next()))
+    ]);
+    let kept = lasting.len();
+    let results = conn.run(&statements).await?;
+    conn.commit().await?;
+    Ok(results.get(kept).map(rows::<Erased>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
 /// What an erasure ended: how many projects were told, and each account

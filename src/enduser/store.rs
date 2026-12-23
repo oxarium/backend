@@ -279,33 +279,83 @@ pub async fn rehash(conn: &mut Conn, user_id: Uuid, rehash: &Rehash) -> DbResult
     conn.execute(&sql, params).await.map(|_| ())
 }
 
+/// Gives a ban kept for `address` back (docs/auth-parity.md "A ban
+/// outlives what its user deletes"): with `project` `None` the
+/// workspace's to the person with the address, else that project's to
+/// their account there. For the pipeline that made the person or the
+/// account, after it was made; a row goes once it is given back, a longer
+/// ban stays. The one place that reads `auth_private.kept_bans`.
+pub(crate) fn give_back_bans(
+    macs: &super::flow::Macs,
+    address: &str,
+    project: Option<Uuid>,
+) -> (String, Vec<Option<String>>) {
+    let gone = "DELETE FROM auth_private.kept_bans d USING given \
+                 WHERE d.project_id IS NOT DISTINCT FROM given.project_id AND d.address_hash = given.address_hash";
+    let Some(project) = project else {
+        return (
+            format!(
+                "WITH given AS ( \
+               UPDATE auth.users u SET status = 'banned', updated_at = now(), \
+                      banned_until = CASE WHEN {PERSON_STATUS} = 'banned' \
+                                           AND (u.banned_until IS NULL OR u.banned_until >= k.banned_until) \
+                                          THEN u.banned_until \
+                                          ELSE nullif(k.banned_until, 'infinity') END \
+                 FROM auth_private.kept_bans k \
+                WHERE u.email = $1 AND k.project_id IS NULL AND k.address_hash = decode($2, 'hex') \
+                  AND k.banned_until > now() \
+               RETURNING k.project_id, k.address_hash) \
+             {gone}"
+            ),
+            params![address, macs.kept_ban(None, address)],
+        );
+    };
+    (
+        format!(
+            "WITH given AS ( \
+                   UPDATE auth.consents c SET banned_until = greatest(c.banned_until, k.banned_until), \
+                          updated_at = now() \
+                     FROM auth_private.kept_bans k \
+                    WHERE c.user_id = (SELECT id FROM auth.users WHERE email = $1) AND c.project_id = $3 \
+                      AND k.project_id = $3 AND k.address_hash = decode($2, 'hex') AND k.banned_until > now() \
+                   RETURNING k.project_id, k.address_hash) \
+                 {gone}"
+        ),
+        params![address, macs.kept_ban(Some(project), address), project],
+    )
+}
+
 /// The user of a verified email: found, or created when `create` (sign-up
-/// allowed). The email is verified from now on and the identity recorded.
+/// allowed). The email is verified from now on and the identity recorded,
+/// and a ban kept for the address is given back.
 pub async fn user_by_verified_email(
     conn: &mut Conn,
+    macs: &super::flow::Macs,
     email: &str,
     create: bool,
     provider: &str,
 ) -> DbResult<Option<User>> {
-    let results = conn
-        .run(&[
-            statement(
-                "INSERT INTO auth.users (id, email, email_verified) SELECT $1::uuid, $2::text, true WHERE $3::boolean \
-                 ON CONFLICT (email) DO NOTHING",
-                params![Uuid::now_v7(), email, create],
-            ),
-            statement(
-                "UPDATE auth.users SET email_verified = true, updated_at = now() WHERE email = $1 AND NOT email_verified",
-                params![email],
-            ),
-            statement(
-                "INSERT INTO auth.identities (user_id, provider, subject) SELECT id, $2::text, $1::text FROM auth.users \
-                 WHERE email = $1 ON CONFLICT DO NOTHING",
-                params![email, provider],
-            ),
-            statement(&format!("SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1"), params![email]),
-        ])
-        .await?;
+    let given = give_back_bans(macs, email, None);
+    let mut statements = vec![
+        statement(
+            "INSERT INTO auth.users (id, email, email_verified) SELECT $1::uuid, $2::text, true WHERE $3::boolean \
+             ON CONFLICT (email) DO NOTHING",
+            params![Uuid::now_v7(), email, create],
+        ),
+        statement(
+            "UPDATE auth.users SET email_verified = true, updated_at = now() WHERE email = $1 AND NOT email_verified",
+            params![email],
+        ),
+        statement(
+            "INSERT INTO auth.identities (user_id, provider, subject) SELECT id, $2::text, $1::text FROM auth.users \
+             WHERE email = $1 ON CONFLICT DO NOTHING",
+            params![email, provider],
+        ),
+    ];
+    statements.push(statement(&given.0, given.1.clone()));
+    let select = format!("SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1");
+    statements.push(statement(&select, params![email]));
+    let results = conn.run(&statements).await?;
     Ok(results.last().map(rows::<User>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
@@ -451,6 +501,8 @@ pub struct Opening<'a> {
     pub refresh: NewRefresh<'a>,
     /// A new hash of the checked password (made with older parameters).
     pub rehash: Option<&'a Rehash>,
+    /// [`give_back_bans`] of the project, for an account made here.
+    pub give_back: (String, Vec<Option<String>>),
 }
 
 /// Opens a session ([`create_session`]) with the user's consent to the
@@ -480,6 +532,7 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
     let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     statements.extend([
         statement(&consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
+        statement(&o.give_back.0, o.give_back.1.clone()),
         statement(&seen, params![s.user_id, s.id, r.project_id, r.env]),
         statement(&refresh, refresh_params),
     ]);
@@ -553,8 +606,21 @@ pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
 /// again: the mark goes, the account (id, ban, metadata) is the same, and
 /// the project is told again with `user.created`, since it got nothing
 /// about the person meanwhile. Returns whether it was first or given again.
-pub async fn consent(conn: &mut Conn, user_id: Uuid, project_id: Uuid, scopes: &str) -> DbResult<bool> {
-    Ok(conn.execute(&consent_sql("true"), params![user_id, project_id, scopes, Uuid::now_v7()]).await? == 1)
+pub async fn consent(
+    conn: &mut Conn,
+    macs: &super::flow::Macs,
+    user: &User,
+    project_id: Uuid,
+    scopes: &str,
+) -> DbResult<bool> {
+    let (give_back, params) = give_back_bans(macs, &user.email, Some(project_id));
+    let results = conn
+        .run(&[
+            statement(&consent_sql("true"), params![user.id, project_id, scopes, Uuid::now_v7()]),
+            statement(&give_back, params),
+        ])
+        .await?;
+    Ok(results.first().is_some_and(|r| crate::wsdb::affected(r) == 1))
 }
 
 /// The statement of [`consent`] (`$1` user, `$2` project, `$3` scopes, `$4`
@@ -1097,7 +1163,8 @@ pub async fn sync_project_roles(
 }
 
 /// Deletes what expired (codes, authorization codes, sessions with their
-/// tokens, failure rows), a bounded number per table and call.
+/// tokens, failure rows, kept bans that are over), a bounded number per
+/// table and call.
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let purge = |table: &str, column: &str, condition: &str| {
@@ -1111,6 +1178,8 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let grants = purge("grants", "expires_at", "< now() - interval '1 hour'");
     let refresh = purge("refresh_tokens", "expires_at", "< now()");
     let sessions = purge("sessions", "expires_at", "< now()");
+    // A kept ban that is over gives nothing back any more.
+    let kept_bans = purge("kept_bans", "banned_until", "<= now()");
     // A lockout notice's row (one email per user per day) stays its day.
     let attempts = purge(
         "attempts",
@@ -1126,6 +1195,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         statement(&sessions, Vec::new()),
         statement(&attempts, Vec::new()),
         statement(&challenges, Vec::new()),
+        statement(&kept_bans, Vec::new()),
     ])
     .await
     .map(|_| ())

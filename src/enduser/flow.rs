@@ -84,6 +84,12 @@ impl Macs {
 
     fn mac(&self, purpose: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
         let mut out = [0u8; MAC_LEN];
+        out.copy_from_slice(&self.full_mac(purpose, parts)[..MAC_LEN]);
+        out
+    }
+
+    fn full_mac(&self, purpose: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        let mut out = [0u8; 32];
         // HMAC accepts keys of any length.
         if let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key) {
             mac.update(purpose);
@@ -92,9 +98,20 @@ impl Macs {
                 mac.update(&(part.len() as u64).to_be_bytes());
                 mac.update(part);
             }
-            out.copy_from_slice(&mac.finalize().into_bytes()[..MAC_LEN]);
+            out.copy_from_slice(&mac.finalize().into_bytes());
         }
         out
+    }
+
+    /// The hash of a kept ban (docs/auth-parity.md "A ban outlives what its
+    /// user deletes"), hex: of the project (`None`: the workspace's ban)
+    /// and the address in lower case, under the instance's key, which is
+    /// not in the Workspace DB, with a purpose of its own, so that no other
+    /// MAC of the runtime is one.
+    pub fn kept_ban(&self, project: Option<Uuid>, address: &str) -> String {
+        let project = project.map(|p| p.into_bytes().to_vec()).unwrap_or_default();
+        let address = address.trim().to_lowercase();
+        data_encoding::HEXLOWER.encode(&self.full_mac(b"kept_ban", &[&project, address.as_bytes()]))
     }
 
     /// `payload.mac`, both base64url.

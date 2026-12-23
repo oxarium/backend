@@ -154,7 +154,7 @@ async fn finish(
         Ok(conn) => conn,
         Err(err) => return failure_page(ctx, c.lang, err),
     };
-    match known(&mut conn, &person, c.signup_open(ctx)).await {
+    match known(&mut conn, &ctx.macs, &person, c.signup_open(ctx)).await {
         Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() => {
             signed_in(state, ctx, &mut conn, c, &user, "fed").await
         }
@@ -177,15 +177,16 @@ enum Known {
     Closed,
 }
 
-/// Finds the identity's user; creates the user (email verified as Google
-/// says) when the email is unknown and sign-up is open.
-async fn known(conn: &mut Conn, p: &Person, signup_open: bool) -> AppResult<Known> {
+/// Finds the identity's user (the person's Google, not an account's);
+/// creates the user (email verified as Google says) when the email is
+/// unknown and sign-up is open, and gives a ban kept for it back.
+async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool) -> AppResult<Known> {
     let found: Value = conn
         .query_one(
             &format!(
                 "SELECT jsonb_build_object( \
                    'linked', (SELECT {USER_JSON} FROM auth.identities i JOIN auth.users u ON u.id = i.user_id \
-                               WHERE i.provider = 'google' AND i.subject = $1), \
+                               WHERE i.provider = 'google' AND i.subject = $1 AND i.project_id IS NULL), \
                    'exists', EXISTS (SELECT 1 FROM auth.users WHERE email = $2))"
             ),
             params![p.subject, p.email],
@@ -200,25 +201,28 @@ async fn known(conn: &mut Conn, p: &Person, signup_open: bool) -> AppResult<Know
     if !signup_open {
         return Ok(Known::Closed);
     }
-    let created: Option<User> = conn
-        .query_opt(
-            &format!(
-                "WITH u AS (INSERT INTO auth.users (id, email, email_verified, name, picture_url) \
-                            VALUES ($1, $2, $3::boolean, $4, $5) ON CONFLICT (email) DO NOTHING \
-                            RETURNING id, email, email_verified, name, picture_url, status, banned_until), \
-                      i AS (INSERT INTO auth.identities (user_id, provider, subject) \
-                            SELECT id, 'google', $6 FROM u ON CONFLICT DO NOTHING) \
-                 SELECT {USER_JSON} FROM u"
-            ),
-            params![Uuid::now_v7(), p.email, p.email_verified, p.name, p.picture, p.subject],
-        )
-        .await?;
+    let id = Uuid::now_v7();
+    let given = store::give_back_bans(macs, &p.email, None);
+    let mut statements = vec![crate::wsdb::statement(
+        "WITH u AS (INSERT INTO auth.users (id, email, email_verified, name, picture_url) \
+                    VALUES ($1, $2, $3::boolean, $4, $5) ON CONFLICT (email) DO NOTHING RETURNING id) \
+         INSERT INTO auth.identities (user_id, provider, subject) SELECT id, 'google', $6 FROM u \
+         ON CONFLICT DO NOTHING",
+        params![id, p.email, p.email_verified, p.name, p.picture, p.subject],
+    )];
+    statements.push(crate::wsdb::statement(&given.0, given.1.clone()));
+    let select = format!("SELECT {USER_JSON} FROM auth.users u WHERE u.id = $1");
+    statements.push(crate::wsdb::statement(&select, params![id]));
+    let results = conn.run(&statements).await?;
+    let created = results.last().map(crate::wsdb::rows::<User>).transpose()?.and_then(|r| r.into_iter().next());
     // Created in the meantime by another sign-in: prove it like any other.
     Ok(created.map_or(Known::Exists, Known::Created))
 }
 
-/// Stores the Google identity for the account of `email` and returns that
-/// user; `None` when the account has another Google identity already.
+/// Stores the Google identity for the person of `email` and returns that
+/// user; `None` when the identity is another person's. A person may have
+/// more than one Google login (docs/auth-parity.md "One address, one
+/// account").
 async fn link(conn: &mut Conn, p: &Person) -> AppResult<Option<User>> {
     let results = conn
         .run(&[
@@ -237,7 +241,7 @@ async fn link(conn: &mut Conn, p: &Person) -> AppResult<Option<User>> {
             crate::wsdb::statement(
                 &format!(
                     "SELECT {USER_JSON} FROM auth.identities i JOIN auth.users u ON u.id = i.user_id \
-                      WHERE i.provider = 'google' AND i.subject = $1 AND u.email = $2"
+                      WHERE i.provider = 'google' AND i.subject = $1 AND i.project_id IS NULL AND u.email = $2"
                 ),
                 params![p.subject, p.email],
             ),

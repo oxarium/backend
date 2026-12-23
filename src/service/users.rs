@@ -270,7 +270,8 @@ pub async fn erase(
     if confirm.as_deref() != Some(email.as_str()) {
         return Err(AppError::field("confirm_email", "mismatch"));
     }
-    let erased = users::erase(&mut conn, user_id).await?.ok_or_else(AppError::not_found)?;
+    let macs = crate::enduser::flow::Macs::new(crate::enduser::flow::runtime_key(state).await?, workspace_id);
+    let erased = users::erase(&mut conn, &macs, user_id).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
     // Their analytics too, one erasure per account (insights.md "Who erases").
     crate::analytics::erasure::request_accounts(&state.db, workspace_id, &erased.accounts).await?;

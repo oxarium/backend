@@ -340,7 +340,7 @@ async fn open(
     .await?;
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
-    store::consent(conn, user.id, client.row.project_id, SCOPE).await?;
+    store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE).await?;
     let code = new_token()?;
     store::create_grant(
         conn,
@@ -606,11 +606,11 @@ async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Resu
 }
 
 /// After a valid link or code: the user (created when allowed), active.
-async fn verified_user(conn: &mut Conn, code: &LiveCode, flow: &LinkFlow) -> Result<User, Error> {
+async fn verified_user(conn: &mut Conn, ctx: &Ctx, code: &LiveCode, flow: &LinkFlow) -> Result<User, Error> {
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
     }
-    match store::user_by_verified_email(conn, &code.email, flow.n, "email").await? {
+    match store::user_by_verified_email(conn, &ctx.macs, &code.email, flow.n, "email").await? {
         Some(user) if user.active() => Ok(user),
         Some(_) => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
         None => Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "signup_disabled", "Signups not allowed")),
@@ -646,7 +646,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
-        let user = verified_user(&mut conn, &live, &flow).await?;
+        let user = verified_user(&mut conn, &ctx, &live, &flow).await?;
         let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
@@ -721,7 +721,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         if !ours || !client.redirect_in(&flow.r, ctx.preview()) {
             return Err(Error::otp_expired());
         }
-        let user = verified_user(&mut conn, &live, &flow).await?;
+        let user = verified_user(&mut conn, &ctx, &live, &flow).await?;
         let location = match &flow.ch {
             Some(challenge) => {
                 let code = open(&ctx, &mut conn, &client, &user, "otp", flow.env(), &flow.r, challenge).await?;
