@@ -533,14 +533,14 @@ async fn a_hosted_sign_in_at_a_preview_is_nothing_at_production() {
     .await
     .unwrap();
     admin.close().await.ok();
+    let host = api_host(&site.a);
     let redeem = || {
-        site.call(
-            &api_host(&site.a),
-            Method::POST,
-            "/auth/v1/token?grant_type=pkce",
-            &[("apikey", site.a.as_str())],
-            Some(json!({ "auth_code": code, "code_verifier": verifier })),
-        )
+        let (site, host) = (&site, &host);
+        async move {
+            let headers = [("apikey", site.a.as_str())];
+            let body = json!({ "auth_code": code, "code_verifier": verifier });
+            site.call(host, Method::POST, "/auth/v1/token?grant_type=pkce", &headers, Some(body)).await
+        }
     };
     let r = redeem().await;
     assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("flow_state_not_found")), "{}", r.text);
