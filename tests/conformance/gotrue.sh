@@ -16,14 +16,19 @@ node_image=node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a482
 callback=https://app.example.test/auth/callback
 
 cleanup() {
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		# GoTrue's own log, with the throwaway secrets masked.
+		docker logs --tail 60 "$name-auth" 2>&1 | sed -e "s/${db_password:-^$}/***/g" -e "s/${jwt_secret:-^$}/***/g" >&2 || true
+	fi
 	docker rm -f "$name-auth" "$name-db" "$name-mail" >/dev/null 2>&1 || true
 	docker network rm "$name" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
-
 # Throwaway secrets, made fresh per run and never written down.
 db_password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 jwt_secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 jwt() {
 	JWT_SECRET=$jwt_secret ROLE=$1 node -e '
 		const c = require("node:crypto");
@@ -71,9 +76,12 @@ curl -fsS "$base/health" >/dev/null
 
 email_pw=ana@example.test
 password='a long and unusual pass'
-curl -fsS -o /dev/null -X POST "$base/admin/users" \
+made=$(curl -sS --fail-with-body -X POST "$base/admin/users" \
 	-H "Authorization: Bearer $service_key" -H 'content-type: application/json' \
-	-d "{\"email\":\"$email_pw\",\"password\":\"$password\",\"email_confirm\":true}"
+	-d "{\"email\":\"$email_pw\",\"password\":\"$password\",\"email_confirm\":true}") || {
+	echo "creating the password user failed: $made" >&2
+	exit 1
+}
 
 mail_port=$(docker port "$name-mail" 8025/tcp | head -1 | sed 's/.*://')
 cd "$here"
