@@ -1,0 +1,20 @@
+[package]
+name = "oxa-data"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.94"
+publish = false
+description = "Data API (/rest/v1): PostgREST's dialect, planned into SQL with every value a parameter"
+
+# Not a member of the backend's build: the backend never links it.
+[workspace]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
