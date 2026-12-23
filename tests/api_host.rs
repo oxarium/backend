@@ -1412,3 +1412,135 @@ async fn a_token_hash_completes_a_link_outside() {
     assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
     site.stack.teardown().await;
 }
+
+/// auth.md "Sign-up": every sign-up leaves a password that waits, so the answers after it tell nothing. For a new
+/// address, one whose sign-up waits, an account here with and without a password, a person elsewhere and a banned
+/// account, with and without PKCE: `signUp`, then `signInWithPassword` with that password and with another one, then
+/// `resend`, all answer the same.
+#[tokio::test]
+async fn after_a_sign_up_every_address_answers_alike() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let older = site.stack.app.state.passwords.hash("an older password here".to_owned()).await.unwrap();
+    // An account of project A without a person: `password` its own, `banned` a ban here.
+    let account = |email: String, password: Option<String>, banned: bool| {
+        let site = &site;
+        async move {
+            let mut admin = site.stack.admin().await;
+            let holder = Uuid::now_v7();
+            sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)")
+                .bind(holder)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO auth.consents (user_id, project_id, email, email_confirmed_at, confirmed_by, \
+                                            banned_until) \
+                 VALUES ($1, $2, $3, now(), 'outside', CASE WHEN $4 THEN now() + interval '1 day' END)",
+            )
+            .bind(holder)
+            .bind(site.a_id)
+            .bind(&email)
+            .bind(banned)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+            if let Some(hash) = password {
+                sqlx::query(
+                    "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($1, $2, $3)",
+                )
+                .bind(site.a_id)
+                .bind(holder)
+                .bind(hash)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            }
+        }
+    };
+    let mut seen = Vec::new();
+    let mut n = 0;
+    for pkce in [false, true] {
+        for kind in ["new", "waiting", "account-password", "account-bare", "person-elsewhere", "banned"] {
+            n += 1;
+            let email = format!("{kind}-{pkce}@example.test");
+            let peer = format!("198.51.100.{n}:4000");
+            match kind {
+                "waiting" => {
+                    let body = json!({ "email": email, "password": "a first stranger's pass" });
+                    let other = format!("198.51.100.{}:4000", n + 100);
+                    let r = site
+                        .call_from(
+                            &other,
+                            &host,
+                            Method::POST,
+                            "/auth/v1/signup",
+                            &[("apikey", site.a.as_str())],
+                            Some(body.to_string()),
+                        )
+                        .await;
+                    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+                    site.age_mails().await;
+                }
+                "account-password" => account(email.clone(), Some(older.clone()), false).await,
+                "account-bare" => account(email.clone(), None, false).await,
+                "banned" => account(email.clone(), None, true).await,
+                "person-elsewhere" => {
+                    site.stack.user(&email).await;
+                }
+                _ => {}
+            }
+            let mut body = json!({ "email": email, "password": PASSWORD });
+            if pkce {
+                body["code_challenge"] = json!("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+                body["code_challenge_method"] = json!("s256");
+            }
+            let call = |path: &'static str, body: Value| {
+                let (site, host, peer) = (&site, host.clone(), peer.clone());
+                async move {
+                    site.call_from(
+                        &peer,
+                        &host,
+                        Method::POST,
+                        path,
+                        &[("apikey", site.a.as_str())],
+                        Some(body.to_string()),
+                    )
+                    .await
+                }
+            };
+            let signup = call("/auth/v1/signup", body).await;
+            let token = "/auth/v1/token?grant_type=password";
+            let right = call(token, json!({ "email": email, "password": PASSWORD })).await;
+            let wrong = call(token, json!({ "email": email, "password": "not the one at all" })).await;
+            site.age_mails().await;
+            let resend = call("/auth/v1/resend", json!({ "type": "signup", "email": email })).await;
+            let answers = (
+                signup.status,
+                right.status,
+                right.body["code"].clone(),
+                wrong.status,
+                wrong.body["code"].clone(),
+                resend.status,
+                resend.body.clone(),
+            );
+            seen.push((email.clone(), answers));
+        }
+    }
+    let first = seen[0].1.clone();
+    assert_eq!(
+        first,
+        (
+            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
+            json!("email_not_confirmed"),
+            StatusCode::BAD_REQUEST,
+            json!("invalid_credentials"),
+            StatusCode::OK,
+            json!({})
+        ),
+        "{seen:#?}"
+    );
+    assert!(seen.iter().all(|(_, a)| *a == first), "{seen:#?}");
+    site.stack.teardown().await;
+}

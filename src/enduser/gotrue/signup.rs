@@ -145,7 +145,10 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     // address has. The check is against the newest waiting password, else a
     // dummy.
     let hash = state.passwords.hash(password.clone()).await?;
-    let waiting_hash = look.waiting.as_ref().and_then(|w| w.hash.clone());
+    let waiting_hash = match &look.waiting {
+        Some(waiting) => waiting.hash.clone(),
+        None => look.newest_hash.clone(),
+    };
     let same = state.passwords.verify(password, waiting_hash).await?.valid;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let preview = env_of(ctx) == EnvironmentKind::Preview;
@@ -188,6 +191,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     if look.person && pkce.is_none() {
         // Without PKCE nothing could tell the person from a stranger as the
         // mail comes back: the mail holds a sign-in for the person instead.
+        // The password waits without an account, so that trying it answers
+        // as for a new address (auth.md "Sign-up").
+        store::park_signup(&mut conn, project, &email, &hash).await?;
         mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
     } else if let Some(waiting) = &look.waiting {
         if same {
@@ -209,7 +215,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
             signup_mail(challenge).await?;
         }
     } else if look.account {
-        // An account here: nothing changes; the mail offers a sign-in.
+        // An account here: nothing changes; the mail offers a sign-in. The
+        // password waits without an account, as above.
+        store::park_signup(&mut conn, project, &email, &hash).await?;
         mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
     } else if let Some(made) = store::create_account(&mut conn, &ctx.macs, &account).await? {
         let challenge = Uuid::now_v7();
@@ -227,6 +235,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         return Ok(user_answer(made.id, &email, &metadata));
     } else {
         // Made in the meantime by another call: as for a known address.
+        store::park_signup(&mut conn, project, &email, &hash).await?;
         mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
     }
     Ok(user_answer(Uuid::now_v7(), &email, &metadata))
@@ -284,11 +293,14 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
         "signup" => store::renew_signup(&mut conn, client.row.project_id, &email).await?,
         _ => None,
     };
-    let Some(challenge) = waiting else {
+    let Some(renewed) = waiting else {
         // Nothing to send: the call is counted all the same, so a second one
         // answers 429 for this address as for one that waits.
         return if store::count_mail_call(&mut conn, &email).await? { Ok(()) } else { Err(too_soon()) };
     };
+    // A password that waits without an account: the sign-in mail again.
+    let (challenge, purpose) =
+        if renewed.bound { (Some(renewed.id), Purpose::SignUp) } else { (None, Purpose::SignIn) };
     let flow = LinkFlow {
         c: client.id().to_owned(),
         r: redirect,
@@ -296,10 +308,10 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
         ch: pkce,
         n: false,
         p: ctx.preview(),
-        s: Some(challenge),
+        s: challenge,
         t: None,
     };
-    mail(state, ctx, &client, &email, flow, Purpose::SignUp).await
+    mail(state, ctx, &client, &email, flow, purpose).await
 }
 
 fn too_soon() -> Refused {

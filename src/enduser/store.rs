@@ -416,6 +416,13 @@ pub async fn user_by_verified_email(
         ),
     ];
     statements.push(statement(&given.0, given.1.clone()));
+    // A sign-in with proof here ends the password that waits for the
+    // address without an account (auth.md "Sign-up").
+    statements.push(statement(
+        "DELETE FROM auth_private.challenges WHERE kind = 'signup' AND project_id = $1::uuid AND email = $2 \
+            AND user_id IS NULL",
+        params![project, email],
+    ));
     let select = format!("SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1");
     statements.push(statement(&select, params![email]));
     let results = conn.run(&statements).await?;
@@ -873,8 +880,11 @@ pub async fn consume_code(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
 pub struct SignupLook {
     /// An account of the project has the address (also a waiting one).
     pub account: bool,
-    /// The sign-up that waits for the address, if any.
+    /// The sign-up that waits for the address with an account, if any.
     pub waiting: Option<WaitingSignup>,
+    /// The newest waiting password of the address here, with an account or
+    /// without (the one hash of the attempt checks it).
+    pub newest_hash: Option<String>,
     /// A person of the workspace has the address.
     pub person: bool,
     /// Over the address's mail limits (read before the rest, the same for
@@ -899,8 +909,12 @@ pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResul
                                               'hash', ch.password_hash, 'contested', ch.contested) \
                          FROM auth_private.challenges ch \
                         WHERE ch.kind = 'signup' AND ch.project_id = $1 AND ch.email = $2 \
-                          AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                          AND ch.user_id IS NOT NULL AND ch.consumed_at IS NULL AND ch.expires_at > now() \
                         ORDER BY ch.created_at DESC LIMIT 1), \
+           'newest_hash', (SELECT ch.password_hash FROM auth_private.challenges ch \
+                            WHERE ch.kind = 'signup' AND ch.project_id = $1 AND ch.email = $2 \
+                              AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                            ORDER BY ch.created_at DESC LIMIT 1), \
            'account', EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = $1 AND c.email = $2), \
            'person', EXISTS (SELECT 1 FROM auth.users u WHERE u.email = $2))"
     );
@@ -1041,26 +1055,52 @@ pub async fn create_signup(conn: &mut Conn, s: &NewSignup<'_>, contest: bool) ->
     .map(|_| ())
 }
 
+/// A renewed sign-up ([`renew_signup`]).
+#[derive(Debug, Deserialize)]
+pub struct Renewed {
+    pub id: Uuid,
+    /// It has an account (else it waits without one: `resend` sends the
+    /// sign-in mail again).
+    pub bound: bool,
+}
+
 /// `resend` of a sign-up: the newest waiting one of the address in
 /// `project` lives seven days from now, with the same password and
-/// metadata. Its id, or `None` when none waits.
-pub async fn renew_signup(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<Option<Uuid>> {
-    #[derive(Deserialize)]
-    struct Renewed {
-        id: Uuid,
-    }
-    let renewed: Option<Renewed> = conn
-        .query_opt(
-            "UPDATE auth_private.challenges SET expires_at = now() + interval '7 days' \
+/// metadata. `None` when none waits.
+pub async fn renew_signup(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<Option<Renewed>> {
+    conn.query_opt(
+        "UPDATE auth_private.challenges SET expires_at = now() + interval '7 days' \
               WHERE id = (SELECT id FROM auth_private.challenges \
                            WHERE kind = 'signup' AND project_id = $1 AND email = $2 \
                              AND consumed_at IS NULL AND expires_at > now() \
                            ORDER BY created_at DESC LIMIT 1) \
-             RETURNING jsonb_build_object('id', id)",
+             RETURNING jsonb_build_object('id', id, 'bound', user_id IS NOT NULL)",
+        params![project, email],
+    )
+    .await
+}
+
+/// The password of a sign-up for an address that has an account here or a
+/// person (auth.md "Sign-up": every sign-up leaves a password that waits),
+/// so that trying it answers as for a new address: a challenge without an
+/// account, which no code or link starts. One per project and address: a
+/// new sign-up replaces it. It ends after seven days, or when the address
+/// signs in here with proof ([`user_by_verified_email`]).
+pub async fn park_signup(conn: &mut Conn, project: Uuid, email: &str, hash: &str) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "DELETE FROM auth_private.challenges \
+              WHERE kind = 'signup' AND project_id = $1 AND email = $2 AND user_id IS NULL",
             params![project, email],
-        )
-        .await?;
-    Ok(renewed.map(|r| r.id))
+        ),
+        statement(
+            "INSERT INTO auth_private.challenges (id, kind, project_id, email, password_hash, expires_at) \
+             VALUES ($1, 'signup', $2, $3, $4, now() + interval '7 days')",
+            params![Uuid::now_v7(), project, email, hash],
+        ),
+    ])
+    .await
+    .map(|_| ())
 }
 
 /// A mailed link exchanged with PKCE by the browser that asked is a
