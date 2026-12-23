@@ -145,6 +145,8 @@ pub async fn delete(state: &AppState, caller: &Caller, project_id: Uuid, req: Co
     )
     .await?;
     crate::analytics::erasure::record_drops(&mut tx, crate::analytics::erasure::Scope::Project(project.id)).await?;
+    // Its accounts end too, in batches by the minute job (docs/auth-parity.md).
+    crate::enduser::project_end::record(&mut tx, project.workspace_id, project.id).await?;
     repo::projects::delete(&mut *tx, project.id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "project"))?;

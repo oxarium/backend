@@ -34,6 +34,7 @@ pub mod mail;
 pub mod member;
 pub mod notices;
 pub mod pages;
+pub mod project_end;
 pub mod relay;
 pub mod runtime;
 pub mod schema;
@@ -530,6 +531,7 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = crate::repo::enduser::delete_expired_secret_keys(&state.db).await {
         tracing::warn!(error = %err, "secret key expiry failed");
     }
+    project_end::tick(state).await;
 }
 
 /// Counts a tripped limit of the workspace and, on the 50th of the hour,
