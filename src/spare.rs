@@ -1,6 +1,7 @@
-//! The control-plane pool keeps what its traffic needs plus one spare
-//! connection and gives the rest back: each idle Postgres server process
-//! holds ~5–12 MB of caches (1 GB servers).
+//! The control-plane pool keeps what its traffic needs (plus one spare
+//! connection in a pool of more than [`SMALL_POOL`]) and gives the rest
+//! back: a connection that has worked holds ~9 MiB of its server's memory
+//! within a minute (1 GB servers).
 //!
 //! sqlx hands idle connections out oldest first, so light periodic work keeps
 //! every connection of a past burst warm, and `idle_timeout` never fires.
@@ -10,9 +11,9 @@
 //!
 //! - **demand** is the number of connections in use, averaged over `over`
 //!   (an exponential average of the exact count between events);
-//! - a connection that comes back is closed when another one already waits
-//!   idle as the spare, the pool holds more than `ceil(demand) + SPARE`, and
-//!   the connection is older than `min_age`.
+//! - a connection that comes back is closed ([`stays`]) when the spares
+//!   already wait idle, the pool holds more than `ceil(demand)` plus the
+//!   spares, and the connection is older than `min_age`.
 //!
 //! A burst keeps its connections while they are busy and for `min_age`
 //! after, a steady load raises the demand and keeps its connections (no
@@ -26,8 +27,23 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
-/// Idle connections kept beyond the demand.
-pub const SPARE: u32 = 1;
+/// The largest pool that keeps no spare (the default of `DB_MAX_CONNECTIONS`).
+pub const SMALL_POOL: u32 = 5;
+
+/// Idle connections kept beyond the demand: none in a small pool, where
+/// background work takes turns (`turns.rs`) and a request that finds every
+/// connection busy opens one; one above.
+pub fn spare(max_connections: u32) -> u32 {
+    u32::from(max_connections > SMALL_POOL)
+}
+
+/// Whether a connection that comes back to the pool stays open: `size`
+/// counts it, `idle` does not, `demand` is the average in use.
+pub fn stays(max_connections: u32, size: u32, idle: u32, demand: f64, age: Duration, min_age: Duration) -> bool {
+    let spare = spare(max_connections);
+    let wanted = (demand.ceil() as u32).saturating_add(spare).max(1);
+    idle < spare || size <= wanted || age < min_age
+}
 
 /// The demand of one pool, fed by its hooks ([`options`]).
 pub struct Demand {
@@ -46,7 +62,7 @@ struct Average {
 }
 
 impl Demand {
-    /// Production: `Demand::new(Duration::from_secs(60), Duration::from_secs(60))`.
+    /// Production: `Demand::new(Duration::from_secs(60), Duration::from_secs(10))`.
     pub fn new(over: Duration, min_age: Duration) -> Arc<Self> {
         Arc::new(Self {
             pool: OnceLock::new(),
@@ -117,8 +133,7 @@ impl Demand {
         let idle = u32::try_from(pool.num_idle()).unwrap_or(u32::MAX);
         // The returning connection still counts as in use; from now on it does not.
         let mean = self.step(in_use(&pool).saturating_sub(1));
-        let wanted = (mean.ceil() as u32).saturating_add(SPARE).max(1);
-        let keep = idle < SPARE || size <= wanted || age < self.min_age;
+        let keep = stays(pool.options().get_max_connections(), size, idle, mean, age, self.min_age);
         if !keep {
             self.closed.fetch_add(1, Ordering::Relaxed);
         }
@@ -165,6 +180,23 @@ mod tests {
         assert!(mean > 2.5 && mean <= 3.0, "{mean}");
         std::thread::sleep(Duration::from_millis(300));
         assert!(demand.step(0) < 0.5);
+    }
+
+    #[test]
+    fn a_small_pool_keeps_no_spare_and_a_large_one_keeps_one() {
+        let (old, young, min_age) = (Duration::from_secs(30), Duration::from_secs(3), Duration::from_secs(10));
+        // Pool of 5, demand ~1: a second connection goes back once it is old enough.
+        assert!(!stays(5, 2, 1, 0.8, old, min_age));
+        assert!(stays(5, 2, 1, 0.8, young, min_age), "younger than min_age");
+        assert!(stays(5, 1, 0, 0.0, old, min_age), "the last one stays");
+        assert!(stays(5, 2, 1, 1.2, old, min_age), "demand above one keeps two");
+        assert_eq!(spare(1), 0);
+        assert_eq!(spare(5), 0);
+        // Pool of 20: one idle spare beyond the demand.
+        assert_eq!(spare(6), 1);
+        assert!(stays(20, 2, 0, 0.8, old, min_age), "no spare waits yet");
+        assert!(stays(20, 2, 1, 0.8, old, min_age), "demand 1 plus the spare");
+        assert!(!stays(20, 3, 2, 0.8, old, min_age));
     }
 
     #[test]
