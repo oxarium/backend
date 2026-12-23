@@ -53,6 +53,38 @@ pub fn user_object(project: &str) -> String {
 /// where it has none. Every id a project sees or sends is this one.
 pub const ACCOUNT_ID: &str = "coalesce(c.subject, c.user_id)";
 
+/// The person of the account `id` of `project` (SQL expressions), or null
+/// when the project has no such account. Served by the index
+/// `consents_project_subject_key`.
+pub fn person_of(project: &str, id: &str) -> String {
+    format!(
+        "(SELECT ac.user_id FROM auth.consents ac \
+           WHERE ac.project_id = {project} AND coalesce(ac.subject, ac.user_id) = {id})"
+    )
+}
+
+/// The person an id names: the id itself when `project` is null (the
+/// console's API, which names persons), else the person of that project's
+/// account [`person_of`].
+pub fn person_named(project: &str, id: &str) -> String {
+    format!("CASE WHEN {project} IS NULL THEN {id} ELSE {} END", person_of(project, id))
+}
+
+/// The id of the person `person`'s account in `project`, or null when they
+/// have none there.
+pub fn account_id_of(project: &str, person: &str) -> String {
+    format!(
+        "(SELECT coalesce(ac.subject, ac.user_id) FROM auth.consents ac \
+           WHERE ac.project_id = {project} AND ac.user_id = {person})"
+    )
+}
+
+/// The id an answer names: the person's when `project` is null, else that
+/// project's account's id [`account_id_of`].
+pub fn id_for(project: &str, person: &str) -> String {
+    format!("CASE WHEN {project} IS NULL THEN {person} ELSE {} END", account_id_of(project, person))
+}
+
 /// Escapes `%`, `_` and `\` for a `LIKE` prefix.
 pub fn like_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + 1);
@@ -204,26 +236,25 @@ pub async fn writable(
     project_id: Option<Uuid>,
     require_consent: bool,
 ) -> DbResult<Writable> {
-    let sql = "SELECT jsonb_build_object( \
-           'person', CASE WHEN $4::boolean \
-                          THEN (SELECT c.user_id FROM auth.consents c \
-                                 WHERE coalesce(c.subject, c.user_id) = $1 AND c.project_id = $3::uuid) \
+    let person = person_of("$3::uuid", "$1");
+    let sql = format!(
+        "SELECT jsonb_build_object( \
+           'person', CASE WHEN $4::boolean THEN {person} \
                           ELSE (SELECT u.id FROM auth.users u WHERE u.id = $1) END, \
-           'visible', CASE WHEN $4::boolean \
-                           THEN EXISTS (SELECT 1 FROM auth.consents c \
-                                         WHERE coalesce(c.subject, c.user_id) = $1 AND c.project_id = $3::uuid) \
+           'visible', CASE WHEN $4::boolean THEN {person} IS NOT NULL \
                            ELSE EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $1) END, \
            'definitions', COALESCE((SELECT jsonb_agg(d.def) FROM ( \
                SELECT DISTINCT ON (a.name) jsonb_build_object('id', a.id, 'name', a.name, 'type', a.type, \
                         'scope', a.scope, 'project_id', a.project_id, 'writable_by', a.writable_by, \
                         'validation', a.validation, \
                         'pattern_ok', CASE WHEN a.validation ? 'pattern' AND jsonb_typeof(r.value) = 'string' \
-                                           THEN (r.value #>> '{}') ~ ('^(?:' || (a.validation ->> 'pattern') || ')$') END) AS def \
+                                           THEN (r.value #>> '{{}}') ~ ('^(?:' || (a.validation ->> 'pattern') || ')$') END) AS def \
                  FROM jsonb_each($2::jsonb) r \
                  JOIN auth.attributes a ON a.name = r.key AND (a.scope = 'workspace' OR a.project_id = $3::uuid) \
-                ORDER BY a.name, a.scope = 'project' DESC) d), '[]'::jsonb))";
+                ORDER BY a.name, a.scope = 'project' DESC) d), '[]'::jsonb))"
+    );
     let requested = Value::Object(requested.clone()).to_string();
-    conn.query_one(sql, params![user_id, requested, project_id, require_consent]).await
+    conn.query_one(&sql, params![user_id, requested, project_id, require_consent]).await
 }
 
 /// Writes checked values (in one transaction) and, when something changed,
@@ -412,16 +443,15 @@ pub async fn email_of(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<String>
 /// every project the user consented to gets `user.deleted` with the id
 /// only. Returns how many projects were told, `None` when there is no
 /// such user.
-pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<i64>> {
-    #[derive(serde::Deserialize)]
-    struct Told {
-        projects: i64,
-    }
+pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Erased>> {
     let announce = events_sql("user.deleted", "c.user_id = $1", true);
     let results = conn
         .run(&[
             statement(
-                "SELECT jsonb_build_object('projects', (SELECT count(*) FROM auth.consents WHERE user_id = $1)) \
+                "SELECT jsonb_build_object('projects', (SELECT count(*) FROM auth.consents WHERE user_id = $1), \
+                          'accounts', coalesce((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id, \
+                                                                                      'id', coalesce(c.subject, c.user_id))) \
+                                                  FROM auth.consents c WHERE c.user_id = $1), '[]'::jsonb)) \
                   FROM auth.users WHERE id = $1",
                 params![user_id],
             ),
@@ -433,8 +463,21 @@ pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<i64>> {
             statement("DELETE FROM auth.users WHERE id = $1", params![user_id]),
         ])
         .await?;
-    let told = results.first().map(rows::<Told>).transpose()?.and_then(|r| r.into_iter().next());
-    Ok(told.map(|t| t.projects))
+    Ok(results.first().map(rows::<Erased>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// What an erasure ended: how many projects were told, and each account
+/// `(project, id)`, read in the transaction that deletes them.
+#[derive(Debug, serde::Deserialize)]
+pub struct Erased {
+    pub projects: i64,
+    pub accounts: Vec<ErasedAccount>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ErasedAccount {
+    pub project_id: Uuid,
+    pub id: Uuid,
 }
 
 /// Everything stored about a user, as JSON (UU PDP; the admin's export and

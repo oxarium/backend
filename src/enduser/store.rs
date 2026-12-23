@@ -9,6 +9,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::enduser::users::ACCOUNT_ID;
 use crate::params;
 use crate::wsdb::{Conn, DbResult, affected, rows, statement};
 
@@ -871,10 +872,10 @@ pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str) -> DbRes
 pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uuid) -> DbResult<Option<User>> {
     conn.query_opt(
         &format!(
-            "SELECT {USER_JSON} || jsonb_build_object('id', {TOKEN_ACCOUNT_ID}, 'email', coalesce(c.email, u.email), \
+            "SELECT {USER_JSON} || jsonb_build_object('id', {ACCOUNT_ID}, 'email', coalesce(c.email, u.email), \
                                                       'email_verified', c.email_confirmed_at IS NOT NULL) \
                FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {TOKEN_ACCOUNT_ID} = $1 \
+               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
               WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
                 AND (c.banned_until IS NULL OR c.banned_until <= now())"
         ),
@@ -882,10 +883,6 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
     )
     .await
 }
-
-/// The account id (`sub`) of the consent `c`: its subject, or the person's
-/// id where it has none.
-const TOKEN_ACCOUNT_ID: &str = "coalesce(c.subject, c.user_id)";
 
 /// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
 pub fn gotrue_user_json(project: &str) -> String {
@@ -916,7 +913,7 @@ pub async fn gotrue_user(
     let sql = format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR {banned}) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-           JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {TOKEN_ACCOUNT_ID} = $1 \
+           JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
           WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted'",
         user = gotrue_user_json("$3::uuid"),
         banned = project_banned("$3::uuid"),

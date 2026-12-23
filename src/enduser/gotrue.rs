@@ -775,8 +775,8 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         let (user, project, sid) = (token.user_id, client.row.project_id, token.session_id);
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         // `$1` is the token's `sub`, the account's id; the rows hold the person's.
-        let wide = "WITH who AS (SELECT c.user_id FROM auth.consents c \
-                                  WHERE c.project_id = $2::uuid AND coalesce(c.subject, c.user_id) = $1::uuid), \
+        let wide = format!(
+            "WITH who AS (SELECT {} AS user_id), \
                          mine AS (DELETE FROM auth_private.refresh_tokens \
                                    WHERE user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
                                      AND ($4::boolean OR session_id <> $3::uuid) \
@@ -785,20 +785,20 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
                      WHERE s.user_id = (SELECT user_id FROM who) \
                        AND (s.id IN (SELECT session_id FROM mine) OR ($4::boolean AND s.id = $3::uuid)) \
                        AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
-                                        WHERE t.session_id = s.id AND t.project_id <> $2)";
+                                        WHERE t.session_id = s.id AND t.project_id <> $2)",
+            crate::enduser::users::person_of("$2::uuid", "$1::uuid")
+        );
         match scope.as_str() {
             "local" => {
-                conn.execute(
-                    "DELETE FROM auth_private.sessions WHERE id = $1 AND user_id = \
-                       (SELECT c.user_id FROM auth.consents c \
-                         WHERE c.project_id = $3::uuid AND coalesce(c.subject, c.user_id) = $2::uuid)",
-                    params![sid, user, project],
-                )
-                .await?;
+                let local = format!(
+                    "DELETE FROM auth_private.sessions WHERE id = $1 AND user_id = {}",
+                    crate::enduser::users::person_of("$3::uuid", "$2::uuid")
+                );
+                conn.execute(&local, params![sid, user, project]).await?;
             }
             "global" | "others" => {
                 let everywhere = scope == "global";
-                conn.run(&[statement(wide, params![user, project, sid, everywhere])]).await?;
+                conn.run(&[statement(&wide, params![user, project, sid, everywhere])]).await?;
             }
             _ => return Err(Error::validation("scope must be local, global or others")),
         }
