@@ -460,7 +460,7 @@ pub async fn user_balances(
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceBillingDataRead)?;
     ensure_ledger(state)?;
-    balances_of_user(state, workspace_id, user_id, None).await
+    balances_of_user(state, workspace_id, user_id, None, ledger::Money::Real).await
 }
 
 /// `for_project`: only the ledgers that project may read (the server API).
@@ -469,12 +469,13 @@ pub async fn balances_of_user(
     workspace_id: Uuid,
     user_id: Uuid,
     for_project: Option<Uuid>,
+    money: ledger::Money,
 ) -> AppResult<Vec<UserLedgerBalance>> {
     let ledgers = repo::ledgers::list(&state.db, workspace_id).await?;
     if ledgers.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ledger::user_balances(&mut connect(state, workspace_id).await?, user_id, for_project).await?;
+    let rows = ledger::user_balances(&mut connect(state, workspace_id).await?, user_id, for_project, money).await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -623,6 +624,7 @@ pub async fn adjust(
             payment_id: None,
             emit: true,
             named_in: None,
+            money: ledger::Money::Real,
         },
     )
     .await?;

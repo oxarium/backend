@@ -49,6 +49,22 @@ pub fn ensure_ledger(state: &AppState) -> AppResult<()> {
     if state.config.billing.ledger { Ok(()) } else { Err(AppError::ledger_not_enabled()) }
 }
 
+/// Whose money a secret key's ledger calls use: the real ledgers with
+/// production's key, the project's previews' with a preview's, once the
+/// Workspace DB has their tables. Until then a preview's key is refused as
+/// before (`403 not_in_preview`): it must never reach the real balances.
+pub async fn money_of(state: &AppState, workspace_id: Uuid, owner: &SecretKeyOwner) -> AppResult<ledger::Money> {
+    let money = ledger::Money::of_environment(&owner.environment_kind, owner.project_id, owner.environment_id);
+    if money.is_real() {
+        return Ok(money);
+    }
+    let migration = crate::db::migrations::PREVIEW_LEDGERS;
+    match crate::repo::enduser::workspace_database(&state.db, workspace_id, migration).await? {
+        Some((_, _, true)) => Ok(money),
+        _ => Err(AppError::not_in_preview()),
+    }
+}
+
 /// The ref of the workspace's Workspace DB once the billing schema is in it:
 /// `409 auth_disabled` without end-user sign-in, `409 database_not_ready`
 /// while the database or its migrations are not there yet.

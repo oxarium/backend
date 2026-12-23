@@ -30,7 +30,7 @@ use crate::error::{AppError, AppResult, ErrorCode};
 use crate::http::IDEMPOTENCY_KEY;
 use crate::http::extract::ApiJson;
 use crate::repo;
-use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
+use crate::repo::enduser::SecretKeyOwner;
 use crate::service::billing::checkout::{self, CheckoutRequest, Notified};
 use crate::service::billing::{admin, settings};
 use crate::service::ledgers::{self as ledgers_service, MoveRequest};
@@ -244,8 +244,10 @@ async fn user_balances(
     Path(user_id): Path<String>,
 ) -> AppResult<Response> {
     ensure_ledger(&state)?;
+    let money = crate::billing::money_of(&state, tenant.workspace_id, &owner).await?;
     let data =
-        ledgers_service::balances_of_user(&state, tenant.workspace_id, id(&user_id)?, Some(owner.project_id)).await?;
+        ledgers_service::balances_of_user(&state, tenant.workspace_id, id(&user_id)?, Some(owner.project_id), money)
+            .await?;
     Ok(Json(json!({ "data": data })).into_response())
 }
 
@@ -258,8 +260,8 @@ async fn ledger_move(
     direction: Direction,
     req: MoveRequest,
 ) -> AppResult<Json<Entry>> {
-    owner.writes_to_production()?;
     ensure_ledger(&state)?;
+    let money = crate::billing::money_of(&state, tenant.workspace_id, &owner).await?;
     state.billing.ledger_rate.check(&owner.project_id)?;
     let _slot = state.billing.ledger_slot(owner.project_id)?;
     let key = ledgers_service::idempotency_key(idempotency_key(&headers))?;
@@ -274,6 +276,7 @@ async fn ledger_move(
         return Err(AppError::forbidden().with_detail("Only payments and admins credit this ledger."));
     }
     let origin = Origin::Project(owner.project_id);
+    let emit_move = money.is_real() && def.project_id.is_none();
     let mut conn = connect(&state, tenant.workspace_id).await?;
     let outcome = ledger::post(
         &mut conn,
@@ -289,9 +292,11 @@ async fn ledger_move(
             reference: moved.reference.as_deref(),
             payment_id: None,
             // Other projects hear about a shared ledger; a project's own
-            // ledger has no one else to tell.
-            emit: def.project_id.is_none(),
+            // ledger has no one else to tell, and neither has a preview's
+            // balance.
+            emit: emit_move,
             named_in: Some(owner.project_id),
+            money,
         },
     )
     .await?;
@@ -299,7 +304,7 @@ async fn ledger_move(
     let replayed = outcome.replayed();
     if !replayed {
         crate::billing::touch_entries(&state, tenant.workspace_id).await;
-        if def.project_id.is_none() {
+        if emit_move {
             crate::billing::jobs::relay_soon(&state, tenant.workspace_id);
         }
     }
@@ -360,10 +365,18 @@ async fn ledger_entries(
     if !def.in_scope_of(owner.project_id) {
         return Err(AppError::not_found());
     }
+    let money = crate::billing::money_of(&state, tenant.workspace_id, &owner).await?;
     let mut conn = connect(&state, tenant.workspace_id).await?;
-    let rows =
-        ledger::entries_of_project(&mut conn, &def.name, owner.project_id, user_id, page.before, page.fetch_limit())
-            .await?;
+    let rows = ledger::entries_of_project(
+        &mut conn,
+        &def.name,
+        owner.project_id,
+        user_id,
+        page.before,
+        page.fetch_limit(),
+        money,
+    )
+    .await?;
     let data: Vec<Entry> = rows.into_iter().map(|row| Entry::from_row(row, false, false)).collect();
     Ok(Json(Page::from_rows(data, page, |e| e.id)))
 }

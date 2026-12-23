@@ -769,6 +769,7 @@ pub async fn settle(
     id: Uuid,
     cause: &Cause<'_>,
     mail: Option<&Mail<'_>>,
+    money: ledger::Money,
 ) -> AppResult<Option<PaymentRow>> {
     let review = cause.review.map(serde_json::to_string).transpose().map_err(AppError::internal)?;
     let opened = conn
@@ -809,6 +810,7 @@ pub async fn settle(
                         payment_id: Some(row.id),
                         emit: true,
                         named_in: None,
+                        money,
                     },
                 )
                 .await;
@@ -980,6 +982,7 @@ pub async fn refund(
     cause: &Cause<'_>,
     request_key: Option<&str>,
     mail: Option<&Mail<'_>>,
+    money: ledger::Money,
 ) -> AppResult<Option<Refunded>> {
     let opened = conn
         .run(&[
@@ -1042,6 +1045,7 @@ pub async fn refund(
                         payment_id: Some(row.id),
                         emit: true,
                         named_in: None,
+                        money,
                     },
                 )
                 .await;

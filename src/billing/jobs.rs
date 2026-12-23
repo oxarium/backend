@@ -495,7 +495,12 @@ pub async fn integrity(state: &AppState) -> AppResult<()> {
                     continue;
                 }
             };
-            ledger::integrity_failures(&mut conn).await?
+            let previews = crate::db::migrations::PREVIEW_LEDGERS;
+            let previews = matches!(
+                repo::enduser::workspace_database(&state.db, workspace_id, previews).await?,
+                Some((_, _, true))
+            );
+            ledger::integrity_failures(&mut conn, previews).await?
         };
         let newly = repo::ledgers::record_integrity(&state.db, workspace_id, &failed).await?;
         for name in &newly {

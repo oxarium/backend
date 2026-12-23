@@ -21,7 +21,7 @@ use crate::enduser::{self, Tenant};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
 use crate::repo;
 use crate::repo::billing::{ConnectionRow, ProductRow};
-use crate::repo::enduser::{OfEnvironment, SecretKeyOwner};
+use crate::repo::enduser::SecretKeyOwner;
 use crate::service::billing::products::credit_for;
 use crate::service::billing::{connections, settings};
 use crate::state::AppState;
@@ -311,9 +311,11 @@ pub async fn create(
         .filter(|p| p.active)
         .ok_or_else(|| AppError::not_found().with_detail("No active product with this key."))?;
     let kind = ProductKind::parse(&product.kind).ok_or_else(|| AppError::internal("unknown product kind"))?;
-    // A top-up paid in a preview is a test; the balance is production's.
+    // A top-up paid in a preview credits the previews' balance (its
+    // settlement chooses by the payment's environment); it waits for their
+    // tables like every other ledger call of a preview.
     if kind == ProductKind::TopUp {
-        owner.writes_to_production()?;
+        crate::billing::money_of(state, owner.workspace_id, owner).await?;
     }
     if user_id.is_none() && kind != ProductKind::OneTime {
         return Err(AppError::user_required());
@@ -810,8 +812,9 @@ pub async fn settle(
     // A platform payment's invoice mail (platform::invoices) is its receipt: one mail, not two.
     let platform = is_platform(state, payment).await?;
     let mail = if platform { None } else { Some(Mail { subject: &subject, body: &body }) };
+    let money = repo::billing::money_of_payment(&state.db, payment.project_id, payment.environment_id).await?;
     let mut conn = connect(state, workspace_id).await?;
-    let paid = payments::settle(&mut conn, payment.id, cause, mail.as_ref()).await?;
+    let paid = payments::settle(&mut conn, payment.id, cause, mail.as_ref(), money).await?;
     drop(conn);
     if paid.is_some() {
         crate::billing::jobs::relay_soon(state, workspace_id);
@@ -858,7 +861,8 @@ pub async fn refund(
     );
     let mut conn = connect(state, workspace_id).await?;
     let mail = Mail { subject: &subject, body: &body };
-    let done = payments::refund(&mut conn, payment.id, total, cause, request_key, Some(&mail)).await?;
+    let money = repo::billing::money_of_payment(&state.db, payment.project_id, payment.environment_id).await?;
+    let done = payments::refund(&mut conn, payment.id, total, cause, request_key, Some(&mail), money).await?;
     drop(conn);
     if done.is_some() {
         crate::billing::jobs::relay_soon(state, workspace_id);

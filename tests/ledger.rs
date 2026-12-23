@@ -372,7 +372,7 @@ async fn concurrent_moves_lose_and_double_nothing() {
     }
     drop(admin);
     let conn = &mut oxarium_backend::billing::connect(&stack.app.state, ws).await.unwrap();
-    assert_eq!(oxarium_backend::billing::ledger::integrity_failures(conn).await.unwrap(), Vec::<String>::new());
+    assert_eq!(oxarium_backend::billing::ledger::integrity_failures(conn, true).await.unwrap(), Vec::<String>::new());
     stack.teardown().await;
 }
 
@@ -472,5 +472,108 @@ async fn overload_is_shed_with_503_and_the_balance_stays_exact() {
             .await,
         0
     );
+    stack.teardown().await;
+}
+
+/// docs/auth-parity.md section 4: `move_balances` moves an account's balances by entries, real money
+/// and the previews' alike. Joining moves every balance of the holder and writes off a debt nobody
+/// vouched for; a second run changes nothing; leaving moves only the project's own ledgers; an
+/// account that ends has those written off while a shared balance stays with the person. Every
+/// balance still equals the sum of its entries.
+#[tokio::test]
+async fn balances_move_with_an_account_by_entries() {
+    use oxarium_backend::billing::ledger::{BalanceMove, move_balances};
+    let stack = Stack::start().await;
+    let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
+    let (project, _) = app.create_project(&owner.auth, ws, "shop").await;
+    define(&stack, json!({ "name": "credits", "unit": "credit" })).await.assert(StatusCode::CREATED, "");
+    for name in ["gems", "debt"] {
+        let body = json!({ "name": name, "unit": "unit", "scope": "project", "project_id": project,
+                           "allow_negative": true });
+        define(&stack, body).await.assert(StatusCode::CREATED, "");
+    }
+    let users = stack.users(3).await;
+    let (holder, person, next) = (users[0], users[1], users[2]);
+    for (i, (ledger, user, direction, amount)) in [
+        ("credits", holder, "credit", 30),
+        ("gems", holder, "credit", 7),
+        ("debt", holder, "debit", 4),
+        ("credits", person, "credit", 10),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = adjust(app, &owner.auth, ws, ledger, Some(&format!("seed-{i:04}")), mv(user, direction, amount)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    // A balance of the project's previews, with its entry.
+    let mut admin = stack.admin().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO ledger.preview_accounts (project_id, ledger, user_id, balance) \
+                  VALUES ('{project}', 'credits', '{holder}', 12); \
+             INSERT INTO ledger.preview_entries (id, project_id, ledger, user_id, direction, amount, balance_after, \
+                                                 idempotency_key, request_hash, reason, actor) \
+                  VALUES (uuidv7(), '{project}', 'credits', '{holder}', 'credit', 12, 12, 'seed-preview', '\\x00', \
+                          'seed', 'test')"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    drop(admin);
+    let run = move |from: Uuid, to: Option<Uuid>, how: BalanceMove| async move {
+        let moves = move_balances(project, from, to, how);
+        let statements: Vec<_> =
+            moves.iter().map(|(sql, params)| oxarium_backend::wsdb::statement(sql, params.clone())).collect();
+        let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+        conn.run(&statements).await.unwrap();
+    };
+    let s = &stack;
+    let balance = move |table: &'static str, ledger: &'static str, user: Uuid| async move {
+        s.scalar(&format!(
+            "SELECT coalesce((SELECT balance FROM ledger.{table} WHERE ledger = '{ledger}' AND user_id = '{user}'), 0)"
+        ))
+        .await
+    };
+    let entries = move || {
+        s.scalar("SELECT (SELECT count(*) FROM ledger.entries) + (SELECT count(*) FROM ledger.preview_entries)")
+    };
+
+    // Joining, nobody vouched: the debt is written off, the rest moves.
+    let before = entries().await;
+    run(holder, Some(person), BalanceMove::Join { vouched: false }).await;
+    assert_eq!((balance("accounts", "credits", person).await, balance("accounts", "gems", person).await), (40, 7));
+    assert_eq!(balance("accounts", "debt", person).await, 0, "a debt nobody vouched for does not move");
+    assert_eq!(balance("preview_accounts", "credits", person).await, 12);
+    for (table, ledger) in
+        [("accounts", "credits"), ("accounts", "gems"), ("accounts", "debt"), ("preview_accounts", "credits")]
+    {
+        assert_eq!(balance(table, ledger, holder).await, 0, "{table} {ledger}");
+    }
+    // Out of four balances and into three: seven entries, none changed.
+    assert_eq!(entries().await, before + 7);
+    let write_off = "SELECT count(*) FROM ledger.entries WHERE ledger = 'debt' AND direction = 'credit' \
+                     AND reason LIKE 'Written off:%'";
+    assert_eq!(stack.scalar(write_off).await, 1);
+    let shared = format!(
+        "SELECT count(DISTINCT reference) FROM ledger.entries WHERE ledger = 'credits' AND actor = 'account move' \
+          AND user_id IN ('{holder}', '{person}')"
+    );
+    assert_eq!(stack.scalar(&shared).await, 1, "both sides of a move share one reference");
+    // The same move again: nothing.
+    run(holder, Some(person), BalanceMove::Join { vouched: false }).await;
+    assert_eq!(entries().await, before + 7);
+
+    // Leaving: the project's own ledgers go to the new holder, the shared one stays.
+    run(person, Some(next), BalanceMove::Leave).await;
+    assert_eq!((balance("accounts", "gems", next).await, balance("accounts", "credits", next).await), (7, 0));
+    assert_eq!(balance("accounts", "credits", person).await, 40);
+    // Ending: written off in the project's own ledgers, the shared balance stays.
+    run(next, None, BalanceMove::End).await;
+    assert_eq!(balance("accounts", "gems", next).await, 0);
+    run(person, None, BalanceMove::End).await;
+    assert_eq!(balance("accounts", "credits", person).await, 40, "a shared balance stays with the person");
+
+    let conn = &mut oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    assert_eq!(oxarium_backend::billing::ledger::integrity_failures(conn, true).await.unwrap(), Vec::<String>::new());
     stack.teardown().await;
 }

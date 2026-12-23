@@ -116,6 +116,14 @@ async fn sweep(
                         let mut conn = connect(state, ws).await?;
                         store::purge_expired(&mut conn).await?;
                         store::sync_project_roles(&mut conn, &roles, previews, production).await?;
+                        let ledgers = crate::db::migrations::PREVIEW_LEDGERS;
+                        if matches!(
+                            crate::repo::enduser::workspace_database(&state.db, ws, ledgers).await?,
+                            Some((_, _, true))
+                        ) {
+                            let keep = crate::repo::billing::projects_with_previews(&state.db, ws).await?;
+                            crate::billing::ledger::drop_preview_balances(&mut conn, &keep).await?;
+                        }
                     }
                     Ok(n)
                 };

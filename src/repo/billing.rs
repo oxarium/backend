@@ -73,12 +73,42 @@ pub async fn active_workspaces(db: impl PgExecutor<'_>, limit: i64) -> Result<Ve
     .await
 }
 
-/// (environment, project) of every environment of the workspace.
+/// (environment, project) of every production environment of the workspace.
 pub async fn workspace_environments(
     db: impl PgExecutor<'_>,
     workspace_id: Uuid,
 ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, project_id FROM environments WHERE workspace_id = $1")
+    // Ledger events without an environment are of real money: production's
+    // endpoints hear of them, never a preview's (billing.md).
+    sqlx::query_as("SELECT id, project_id FROM environments WHERE workspace_id = $1 AND kind = 'production'")
+        .bind(workspace_id)
+        .fetch_all(db)
+        .await
+}
+
+/// The project's production environment (`None`: none, which a payment's
+/// money then reads as a preview's).
+pub async fn production_environment(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND kind = 'production'")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// A payment's money: real only when it was made in its project's
+/// production environment; a preview's, or one that is gone, otherwise.
+pub async fn money_of_payment(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    environment_id: Uuid,
+) -> Result<crate::billing::ledger::Money, sqlx::Error> {
+    let production = production_environment(db, project_id).await?;
+    Ok(crate::billing::ledger::Money::of_payment(project_id, environment_id, production))
+}
+
+/// Projects of the workspace that have a preview now.
+pub async fn projects_with_previews(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT DISTINCT project_id FROM environments WHERE workspace_id = $1 AND kind <> 'production'")
         .bind(workspace_id)
         .fetch_all(db)
         .await
