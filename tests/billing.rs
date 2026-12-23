@@ -140,6 +140,11 @@ impl Shop {
         r.body
     }
 
+    /// A person with an account in the shop's project.
+    async fn account(&self, email: &str) -> Uuid {
+        self.stack.account(self.project, email).await
+    }
+
     async fn count(&self, sql: &str) -> i64 {
         self.stack.scalar(sql).await
     }
@@ -172,7 +177,7 @@ fn midtrans() -> Value {
 #[tokio::test]
 async fn a_rupiah_notice_never_settles_a_dollar_payment() {
     let shop = Shop::open().await;
-    let alice = shop.stack.user("alice@example.com").await;
+    let alice = shop.account("alice@example.com").await;
     let connection = shop.connect("midtrans", "test", midtrans()).await;
     shop.allow_test().await;
     shop.product(json!({ "key": "tiny", "name": "Tiny", "kind": "one_time", "amount": 2_000 })).await;
@@ -192,7 +197,7 @@ async fn a_rupiah_notice_never_settles_a_dollar_payment() {
 async fn midtrans_qris_from_checkout_to_refund() {
     let shop = Shop::open().await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
-    let alice = shop.stack.user("alice@example.com").await;
+    let alice = shop.account("alice@example.com").await;
     shop.product(json!({ "key": "pro", "name": "Pro <plan>", "kind": "one_time", "amount": 150_000,
                          "entitlement": "pro", "access_days": 30 }))
         .await;
@@ -409,7 +414,7 @@ async fn xendit_virtual_account_tops_up_a_ledger() {
     let shop = Shop::open().await;
     let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
     shop.allow_test().await;
-    let bob = shop.stack.user("bob@example.com").await;
+    let bob = shop.account("bob@example.com").await;
     app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, json!({ "name": "credits", "unit": "credit" }))
         .await
         .assert(StatusCode::CREATED, "");
@@ -564,7 +569,7 @@ async fn stripe_subscription_renews_reminds_and_ends() {
     let shop = Shop::open().await;
     let (app, owner) = (&shop.stack.app, &shop.stack.owner);
     shop.allow_test().await;
-    let carol = shop.stack.user("carol@example.com").await;
+    let carol = shop.account("carol@example.com").await;
     let product = shop
         .product(json!({ "key": "team", "name": "Team", "kind": "subscription", "amount": 99_000,
                          "interval": "month", "entitlement": "team", "grace_days": 3 }))
@@ -758,7 +763,7 @@ fn multipart(name: &str, content_type: &str, bytes: &[u8]) -> (String, Vec<u8>) 
 async fn manual_transfer_is_reviewed_by_an_admin() {
     let shop = Shop::open().await;
     let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
-    let dave = shop.stack.user("dave@example.com").await;
+    let dave = shop.account("dave@example.com").await;
     shop.product(
         json!({ "key": "course", "name": "Course", "kind": "one_time", "amount": 250_000, "entitlement": "course" }),
     )
@@ -939,7 +944,7 @@ async fn reconciliation_finds_what_notifications_missed() {
     let shop = Shop::open().await;
     let (app, ws) = (&shop.stack.app, shop.stack.owner.workspace_id);
     shop.allow_test().await;
-    let erin = shop.stack.user("erin@example.com").await;
+    let erin = shop.account("erin@example.com").await;
     shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
     shop.connect("midtrans", "test", midtrans()).await;
     let start = async |key: &str, method: &str| -> (String, String) {
@@ -1054,7 +1059,7 @@ async fn a_foreign_transaction_under_our_reference_never_pays_us() {
     let shop = Shop::open().await;
     let (app, ws) = (&shop.stack.app, shop.stack.owner.workspace_id);
     shop.allow_test().await;
-    let erin = shop.stack.user("erin@example.com").await;
+    let erin = shop.account("erin@example.com").await;
     shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
     let xendit = shop
         .connect(
@@ -1192,7 +1197,7 @@ async fn a_lost_transaction_write_still_ends_paid_once() {
     let shop = Shop::open().await;
     let (app, ws) = (&shop.stack.app, shop.stack.owner.workspace_id);
     shop.allow_test().await;
-    let erin = shop.stack.user("erin@example.com").await;
+    let erin = shop.account("erin@example.com").await;
     shop.product(json!({ "key": "ebook", "name": "E-book", "kind": "one_time", "amount": 40_000 })).await;
     let xendit = shop
         .connect(
@@ -1307,6 +1312,7 @@ async fn measure_checkout_and_debit_latency() {
         .await
         .assert(StatusCode::CREATED, "");
     let users = shop.stack.users(50).await;
+    shop.stack.join(shop.project, &users).await;
     for (i, user) in users.iter().enumerate() {
         let path = format!("/v1/workspaces/{ws}/ledgers/credits/adjust");
         let body = json!({ "user_id": user, "direction": "credit", "amount": 1_000_000, "reason": "seed" });
@@ -2307,7 +2313,7 @@ async fn live_payments_and_refunds_become_analytics_events() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let (stored, server) = analytics_shard(&socket);
     let worker = oxarium_backend::analytics::spawn_worker(&app.state);
-    let dave = shop.stack.user("dave@example.com").await;
+    let dave = shop.account("dave@example.com").await;
     shop.product(json!({ "key": "course", "name": "Course", "kind": "one_time", "amount": 250_000 })).await;
     let bank = json!({ "methods": ["manual_transfer"], "bank": { "name": "BCA", "account_number": "1234567890", "account_holder": "PT Acme" } });
     shop.connect("manual", "live", bank).await;
@@ -2359,4 +2365,221 @@ async fn live_payments_and_refunds_become_analytics_events() {
     server.abort();
     shop.close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An answer without the id of the request it answered.
+fn without_request_id(mut body: Value) -> Value {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("request_id");
+    }
+    body
+}
+
+/// A project names its own accounts, and sees no others (billing.md): an app knows its user by the
+/// account's id, which here is not the person's, and that id is the only one in its answers and
+/// webhooks. Another project's key, with that id or with the person's, gets on every route that takes
+/// a user the answer of an id that does not exist, writes nothing, and hears of no entry.
+#[tokio::test]
+async fn a_project_names_its_own_accounts_and_reaches_no_others() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    // Projects may credit this ledger, so a credit reaches the user check.
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    shop.product(json!({ "key": "credits", "name": "Credits", "kind": "top_up",
+                         "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
+        .await;
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    // The person, with an account in the shop whose id is its own.
+    let person = shop.account("vera@example.com").await;
+    let sub = Uuid::now_v7();
+    shop.exec(&format!("UPDATE auth.consents SET subject = '{sub}' WHERE user_id = '{person}'")).await;
+
+    // The walk, with the account's id only.
+    let (created, path) =
+        shop.checkout(json!({ "product": "credits", "user_id": sub, "amount": 50_000 }), "walk-0001").await;
+    assert_eq!(created["payment"]["user_id"], json!(sub), "{created}");
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+    assert_eq!(
+        shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await.status,
+        StatusCode::SEE_OTHER
+    );
+    shop.hook(&connection, &shop.providers.pay(&reference)).await.assert(StatusCode::OK, "");
+    let payment = shop.payment(&id).await;
+    assert_eq!((&payment["status"], &payment["user_id"]), (&json!("paid"), &json!(sub)), "{payment}");
+    let debit = json!({ "user_id": sub, "amount": 20, "reason": "render", "reference": "job-1" });
+    let r = shop.api(Method::POST, "/v1/ledgers/credits/debit", Some(debit), Some("walk-0002")).await;
+    assert_eq!((r.status, &r.body["user_id"], &r.body["balance_after"]), (StatusCode::OK, &json!(sub), &json!(480)));
+    let credit = json!({ "user_id": sub, "amount": 5, "reason": "bonus" });
+    let r = shop.api(Method::POST, "/v1/ledgers/credits/credit", Some(credit), Some("walk-0003")).await;
+    assert_eq!((r.status, &r.body["balance_after"]), (StatusCode::OK, &json!(485)), "{}", r.text);
+    let mut answers = vec![created.to_string(), payment.to_string()];
+    for path in [
+        format!("/v1/users/{sub}/balances"),
+        format!("/v1/ledgers/credits/entries?user_id={sub}"),
+        "/v1/ledgers/credits/entries".to_owned(),
+        format!("/v1/payments?user_id={sub}"),
+        format!("/v1/users/{sub}/entitlements"),
+        format!("/v1/users/{sub}/subscriptions"),
+    ] {
+        let r = shop.api(Method::GET, &path, None, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        answers.push(r.text);
+    }
+    assert_eq!(serde_json::from_str::<Value>(&answers[2]).unwrap()["data"][0]["balance"], 485, "{}", answers[2]);
+    let entries: Value = serde_json::from_str(&answers[3]).unwrap();
+    assert_eq!(entries["data"].as_array().unwrap().len(), 3, "{entries}");
+    assert!(entries["data"].as_array().unwrap().iter().all(|e| e["user_id"] == json!(sub)), "{entries}");
+    assert_eq!(serde_json::from_str::<Value>(&answers[5]).unwrap()["data"][0]["user_id"], json!(sub));
+    shop.stack.events("%").await;
+    let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM webhook_events WHERE environment_id = $1")
+        .bind(shop.environment)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+    assert!(bodies.iter().any(|b| b.contains("payment.paid") && b.contains(&sub.to_string())), "{bodies:?}");
+    answers.extend(bodies);
+    for answer in &answers {
+        assert!(!answer.contains(&person.to_string()), "the person's id is in an answer: {answer}");
+    }
+
+    // Another project of the workspace, with its own key and a webhook endpoint.
+    let (other, other_env) = app.create_project(&owner.auth, ws, "Other").await;
+    let r = app.post_empty(&format!("/v1/environments/{other_env}/auth/secret-key/rotate"), &owner.auth).await;
+    let other_key = r.body["secret_key"].as_str().unwrap().to_owned();
+    shop.stack.hook(other_env, &format!("{}/hook", shop.providers.url)).await;
+    let other_path = format!("/v1/projects/{other}/products");
+    let product = json!({ "key": "credits", "name": "Credits", "kind": "top_up",
+                          "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } });
+    app.post(&other_path, &owner.auth, product).await.assert(StatusCode::CREATED, "");
+    // It takes payments too, so that its checkout gets as far as the user.
+    let settings = json!({ "allow_test_in_production": true });
+    let r = app.patch(&format!("/v1/projects/{other}/billing/settings"), &owner.auth, settings).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let xendit = json!({ "methods": ["virtual_account"],
+                         "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } });
+    let r = app.put(&format!("/v1/projects/{other}/billing/connections/xendit/test"), &owner.auth, xendit).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ask = |method: Method, path: String, body: Option<Value>, key: &'static str| {
+        let mut req = shop.request(method, &path, Some(&other_key)).header("idempotency-key", key);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
+        shop.send(req)
+    };
+    // Every route of the server API that takes a user; the test fails when a route is added and not
+    // sorted here.
+    let takes_user = [
+        "/v1/checkouts",
+        "/v1/payments",
+        "/v1/users/{user_id}/entitlements",
+        "/v1/users/{user_id}/subscriptions",
+        "/v1/users/{user_id}/balances",
+        "/v1/ledgers/{ledger}/credit",
+        "/v1/ledgers/{ledger}/debit",
+        "/v1/ledgers/{ledger}/entries",
+    ];
+    let takes_none = [
+        "/v1/payments/{payment_id}",
+        "/webhooks/{connection_id}",
+        "/pay/{token}",
+        "/pay/{token}/method",
+        "/pay/{token}/status",
+        "/pay/{token}/qr",
+        "/pay/{token}/proof",
+        "/receipts/{token}",
+        "/renew/{token}",
+    ];
+    let source = include_str!("../src/billing/runtime.rs");
+    let routes: Vec<&str> =
+        source.split(".route(\"").skip(1).filter_map(|rest| rest.split('"').next()).collect::<Vec<_>>();
+    for route in &routes {
+        assert!(takes_user.contains(route) || takes_none.contains(route), "sort {route} into the lists of this test");
+    }
+    let (entries_before, payments_before) = (
+        shop.count("SELECT count(*) FROM ledger.entries").await,
+        shop.count("SELECT count(*) FROM billing.payments").await,
+    );
+    let unknown = Uuid::now_v7();
+    let calls = |who: Uuid| {
+        vec![
+            (
+                Method::POST,
+                "/v1/checkouts".to_owned(),
+                Some(json!({ "product": "credits", "user_id": who, "amount": 50_000 })),
+            ),
+            (Method::GET, format!("/v1/payments?user_id={who}"), None),
+            (Method::GET, format!("/v1/users/{who}/entitlements"), None),
+            (Method::GET, format!("/v1/users/{who}/subscriptions"), None),
+            (Method::GET, format!("/v1/users/{who}/balances"), None),
+            (
+                Method::POST,
+                "/v1/ledgers/credits/credit".to_owned(),
+                Some(json!({ "user_id": who, "amount": 1, "reason": "x" })),
+            ),
+            (
+                Method::POST,
+                "/v1/ledgers/credits/debit".to_owned(),
+                Some(json!({ "user_id": who, "amount": 1, "reason": "x" })),
+            ),
+            (Method::GET, format!("/v1/ledgers/credits/entries?user_id={who}"), None),
+        ]
+    };
+    assert_eq!(calls(unknown).len(), takes_user.len());
+    let mut expected = Vec::new();
+    for (method, path, body) in calls(unknown) {
+        let r = ask(method, path.clone(), body, "other-0001").await;
+        expected.push((r.status, without_request_id(r.body)));
+    }
+    for who in [sub, person] {
+        for (i, (method, path, body)) in calls(who).into_iter().enumerate() {
+            let r = ask(method, path.clone(), body, "other-0001").await;
+            let got = (r.status, without_request_id(r.body.clone()));
+            assert_eq!(got, expected[i], "{path} with {who}: {}", r.text);
+        }
+    }
+    // All of the workspace's entries: none of them is the other project's account's.
+    let r = ask(Method::GET, "/v1/ledgers/credits/entries".to_owned(), None, "other-0001").await;
+    assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.entries").await, entries_before);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, payments_before);
+    // The person's own id is not an id at the shop either.
+    let r = shop.api(Method::GET, &format!("/v1/users/{person}/balances"), None, None).await;
+    assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
+    // A new entry of the person's is told to the shop only, without the reason of another party.
+    let adjust = json!({ "user_id": person, "direction": "credit", "amount": 7, "reason": "goodwill" });
+    let mut req =
+        common::build(Method::POST, &format!("/v1/workspaces/{ws}/ledgers/credits/adjust"), &owner.auth, Some(adjust));
+    req.headers_mut().insert("idempotency-key", "adjust-0001".parse().unwrap());
+    let r = app.send(req).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    shop.stack.events("%").await;
+    let told = |env: Uuid| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT body FROM webhook_events WHERE environment_id = $1 AND type LIKE 'ledger.%'",
+        )
+        .bind(env)
+        .fetch_all(&app.db)
+    };
+    assert!(told(other_env).await.unwrap().is_empty(), "no ledger event at a project without the account");
+    let shop_told = told(shop.environment).await.unwrap();
+    let last: Value = serde_json::from_str(shop_told.iter().find(|b| b.contains("\"amount\":7")).unwrap()).unwrap();
+    let entry = &last["data"]["entry"];
+    assert_eq!(
+        (&entry["user_id"], &entry["reason"], &entry["actor"]),
+        (&json!(sub), &Value::Null, &Value::Null),
+        "{last}"
+    );
+    assert!(last["data"].get("origin_project_id").is_none(), "{last}");
+    shop.close().await;
 }

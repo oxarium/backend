@@ -38,7 +38,7 @@ async fn definitions_adjustments_and_reads() {
     .await;
     let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
     // An endpoint that wants every event: adjustments reach its queue.
-    let (_, environment) = app.create_project(&owner.auth, ws, "Listener").await;
+    let (listener, environment) = app.create_project(&owner.auth, ws, "Listener").await;
     stack.hook(environment, "http://127.0.0.1:9/hook").await;
     let base = format!("/v1/workspaces/{ws}/ledgers");
 
@@ -64,6 +64,8 @@ async fn definitions_adjustments_and_reads() {
 
     let alice = stack.user("alice@example.com").await;
     let bob = stack.user("bob@example.com").await;
+    // Their entries' events go to the projects where they have an account.
+    stack.join(listener, &[alice, bob]).await;
 
     // The key is required and well formed; the body is validated.
     adjust(app, &owner.auth, ws, "credits", None, mv(alice, "credit", 100))

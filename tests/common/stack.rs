@@ -298,6 +298,26 @@ impl Stack {
         ids
     }
 
+    /// Accounts of `project` for these people (`auth.consents`): what a
+    /// project's server API and webhooks name; nobody else is theirs.
+    pub async fn join(&self, project: Uuid, people: &[Uuid]) {
+        let mut admin = self.admin().await;
+        sqlx::query("INSERT INTO auth.consents (user_id, project_id) SELECT unnest($1::uuid[]), $2")
+            .bind(people)
+            .bind(project)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        admin.close().await.ok();
+    }
+
+    /// A person with an account in `project` (its id there is theirs).
+    pub async fn account(&self, project: Uuid, email: &str) -> Uuid {
+        let id = self.user(email).await;
+        self.join(project, &[id]).await;
+        id
+    }
+
     /// Subscribes an endpoint of `environment` to every event, so that
     /// billing's events stay visible in the webhook queue.
     pub async fn hook(&self, environment: Uuid, url: &str) {
