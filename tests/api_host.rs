@@ -166,12 +166,24 @@ impl Site {
             .await
     }
 
-    /// The code and the link of the newest mail to `to`.
+    /// The code and the link of the newest mail to `to` that has them: a notice after it (a changed password)
+    /// is passed over.
     fn mail(&self, to: &str) -> (String, String) {
-        let mail = self.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == to).expect("a mail");
-        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+        let code_of =
+            |text: &str| text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+        let mail = self
+            .stack
+            .app
+            .state
+            .mailer
+            .captured()
+            .into_iter()
+            .rev()
+            .find(|m| m.to == to && code_of(&m.text).is_some())
+            .expect("a mail with a code");
+        let code = code_of(&mail.text).expect("a code").to_owned();
         let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
-        (code.expect("a code").to_owned(), link.expect("a link").to_owned())
+        (code, link.expect("a link").to_owned())
     }
 }
 
