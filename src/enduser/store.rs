@@ -701,6 +701,25 @@ pub async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid
 
 /// Deletes what expired (codes, authorization codes, sessions with their
 /// tokens, failure rows), a bounded number per table and call.
+/// Makes `auth.project_roles` the control plane's list of the projects'
+/// roles: what the views filter by. A role not in it sees no account. Writes
+/// nothing when the list is unchanged.
+pub async fn sync_project_roles(conn: &mut Conn, roles: &[(String, Uuid)]) -> DbResult<()> {
+    const LISTED: &str = "jsonb_to_recordset($1::jsonb) AS r(role text, project_id uuid)";
+    let list: Vec<Value> =
+        roles.iter().map(|(role, project)| serde_json::json!({ "role": role, "project_id": project })).collect();
+    let list = Value::Array(list);
+    let gone = format!(
+        "DELETE FROM auth.project_roles pr \
+          WHERE NOT EXISTS (SELECT 1 FROM {LISTED} WHERE r.role = pr.role AND r.project_id = pr.project_id)"
+    );
+    let new = format!(
+        "INSERT INTO auth.project_roles (role, project_id) SELECT r.role, r.project_id FROM {LISTED} \
+          ON CONFLICT DO NOTHING"
+    );
+    conn.run(&[statement(&gone, params![list]), statement(&new, params![list])]).await.map(|_| ())
+}
+
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let purge = |table: &str, column: &str, condition: &str| {

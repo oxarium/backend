@@ -3124,6 +3124,18 @@ async fn system_migrations_are_queued_in_order_and_their_sql_runs() {
 }
 
 /// `SELECT count(*) FROM <table>` as `role`; `None` when refused.
+/// The rows of `sql` as `role`, one JSON object per line, or the error.
+async fn read_as(conn: &mut PgConnection, role: &str, sql: &str) -> Result<String, String> {
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}"))).execute(&mut *tx).await.unwrap();
+    let rows: Result<Vec<String>, sqlx::Error> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT row_to_json(q)::text FROM ({sql}) q")))
+            .fetch_all(&mut *tx)
+            .await;
+    tx.rollback().await.ok();
+    rows.map(|r| r.join("\n")).map_err(|e| e.to_string())
+}
+
 async fn count_as(conn: &mut PgConnection, role: &str, table: &str) -> Option<i64> {
     let mut tx = conn.begin().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}"))).execute(&mut *tx).await.unwrap();
@@ -3143,7 +3155,7 @@ async fn run_system_migrations(c: &Cluster, db_ref: &str) -> Vec<String> {
             .replace("oxarium_system", &format!("oxr_{db_ref}_system"))
             .replace(" TO migration", &format!(" TO {}", pg_role(db_ref, "migration")))
             .replace("AUTHORIZATION migration", &format!("AUTHORIZATION {}", pg_role(db_ref, "migration")));
-        for role in ["platform", "readonly", "migration", "app"] {
+        for role in ["platform", "readonly", "migration", "app", "auth_reader"] {
             sql = sql
                 .replace(&format!("\"{role}\""), &format!("\"{}\"", pg_role(db_ref, role)))
                 .replace(&format!("'{role}'"), &format!("'{}'", pg_role(db_ref, role)));
@@ -3303,7 +3315,8 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::enduser::schema::ACCOUNTS,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
-            oxarium_backend::db::migrations::VIEWS_BARRIER
+            oxarium_backend::db::migrations::VIEWS_BARRIER,
+            oxarium_backend::db::migrations::VIEWS_PROJECTS
         ]
     );
     assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
@@ -3418,6 +3431,122 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         assert_eq!(count_as(&mut admin, &readonly, table).await, None, "no grant to readonly on {table}");
         assert_eq!(count_as(&mut admin, &platform, table).await, Some(1), "{table}");
     }
+
+    // A project's login reads the accounts of its project only: project A
+    // has ana and the holder; project B has bob, who is nowhere in A, and
+    // wrote an entry for ana in a shared ledger.
+    let (other, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let (role_a, role_b) = (format!("project_a{db_ref}"), format!("project_b{db_ref}"));
+    let reader = pg_role(&db_ref, "auth_reader");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role_a} NOLOGIN; CREATE ROLE {role_b} NOLOGIN; GRANT {reader} TO {role_a}, {role_b}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let attribute = Uuid::now_v7();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!(
+            "INSERT INTO auth.project_roles (role, project_id) \
+                  VALUES ('{role_a}', '{project}'), ('{role_b}', '{other}'); \
+             INSERT INTO auth.users (id, email, email_verified) VALUES ('{bob}', 'b-only@example.com', true); \
+             INSERT INTO auth.consents (user_id, project_id) VALUES ('{bob}', '{other}'), ('{user_id}', '{other}'); \
+             INSERT INTO auth.attributes (id, name, type, scope) VALUES ('{attribute}', 'level', 'json', 'workspace'); \
+             INSERT INTO auth.user_attributes (user_id, attribute_id, value) \
+                  VALUES ('{user_id}', '{attribute}', '1'), ('{bob}', '{attribute}', '\"secret-b-value\"'); \
+             INSERT INTO ledger.definitions (name, scope) VALUES ('coins', 'workspace'); \
+             INSERT INTO ledger.accounts (ledger, user_id, balance) \
+                  VALUES ('coins', '{user_id}', 5), ('coins', '{bob}', 7); \
+             INSERT INTO ledger.entries (id, ledger, user_id, direction, amount, balance_after, idempotency_key, \
+                                         request_hash, reason, reference, project_id, actor) \
+                  VALUES ('{}', 'coins', '{user_id}', 'credit', 5, 5, 'k1', '\\x00', 'b-reason', 'b-reference', \
+                          '{other}', 'test'), \
+                         ('{}', 'coins', '{bob}', 'credit', 7, 7, 'k2', '\\x00', 'b-reason', 'b-reference', \
+                          '{other}', 'test')",
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let (bob_text, other_text) = (bob.to_string(), other.to_string());
+    let marks_of_b = ["b-only", "secret-b-value", "b-reason", "b-reference", &bob_text, &other_text];
+    for view in [
+        "auth.users_view",
+        "auth.user_attributes_view",
+        "auth.project_users_view",
+        "ledger.balances_view",
+        "ledger.entries_view",
+    ] {
+        let all = read_as(&mut admin, &role_a, &format!("SELECT * FROM {view}")).await.unwrap();
+        assert!(!all.is_empty(), "{view}: project A reads its own");
+        for b in &marks_of_b {
+            assert!(!all.contains(b), "{view} shows project B's {b}: {all}");
+        }
+        // Casting every column in the reader's own condition: an error names
+        // only a value of A.
+        let columns = read_as(
+            &mut admin,
+            &platform,
+            &format!(
+                "SELECT attname::text AS name FROM pg_attribute WHERE attrelid = '{view}'::regclass AND attnum > 0"
+            ),
+        )
+        .await
+        .unwrap();
+        for column in columns.lines() {
+            let column: Value = serde_json::from_str(column).unwrap();
+            let column = column["name"].as_str().unwrap();
+            let answer =
+                read_as(&mut admin, &role_a, &format!("SELECT 1 FROM {view} WHERE ({column})::text::int = 0")).await;
+            let text = answer.unwrap_or_else(|e| e);
+            for b in &marks_of_b {
+                assert!(!text.contains(b), "{view}.{column} leaks project B's {b}: {text}");
+            }
+        }
+    }
+    let ana_in_b = read_as(&mut admin, &role_b, "SELECT reason, reference, project_id FROM ledger.entries_view").await;
+    assert!(ana_in_b.unwrap().contains("b-reason"), "B reads its own entries in full");
+    let masked = "SELECT reason, reference, payment_id, project_id FROM ledger.entries_view";
+    assert_eq!(
+        read_as(&mut admin, &role_a, masked).await.unwrap(),
+        r#"{"reason":null,"reference":null,"payment_id":null,"project_id":null}"#,
+        "another project's entry: amounts only"
+    );
+    let people = read_as(&mut admin, &readonly, "SELECT email FROM auth.users_view ORDER BY email").await.unwrap();
+    assert_eq!(people, "{\"email\":\"ana@example.com\"}\n{\"email\":\"b-only@example.com\"}", "people, no holder");
+    let unnamed = format!("project_c{db_ref}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {unnamed} NOLOGIN; GRANT {reader} TO {unnamed}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let unnamed_reads = read_as(&mut admin, &unnamed, "SELECT * FROM auth.users_view").await.unwrap();
+    assert_eq!(unnamed_reads, "", "a role no project names reads no account");
+    // Lookups by id and by address still use the account indexes.
+    for (lookup, index) in [
+        (format!("id = '{user_id}'"), "consents_project_subject_key"),
+        ("email = 'ana@example.com'".to_owned(), "consents_project_email_key"),
+    ] {
+        let mut tx = admin.begin().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role_a}; SET LOCAL enable_seqscan = off")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN SELECT * FROM auth.users_view WHERE {lookup}")))
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        tx.rollback().await.ok();
+        assert!(plan.join("\n").contains(index), "{lookup}: {plan:?}");
+    }
+    let roles = format!("{role_a}, {role_b}, {unnamed}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {roles}; DROP ROLE {roles}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
     let readonly_member: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT pg_has_role('{readonly}', 'pg_read_all_data', 'member')"
     )))
@@ -3455,7 +3584,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         }
     }
     let mut conn = PgConnection::connect(&c.router.pg.admin_url).await.unwrap();
-    for name in ["admin", "system", "platform"] {
+    for name in ["admin", "system", "platform", "auth_reader"] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pg_database(&db_ref))))
             .execute(&mut conn)
             .await

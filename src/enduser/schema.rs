@@ -571,3 +571,88 @@ RESET ROLE;
 
 /// Name of [`ACCOUNTS_SQL`].
 pub const ACCOUNTS: &str = "auth_0005_accounts";
+
+/// What a project's login reads in the Workspace DB: the accounts of its own
+/// project and nothing of another (auth-parity 8.2).
+///
+/// - A `project_<ref>` role sees the accounts of the project that
+///   `auth.project_roles` names for it, by their subject, with the
+///   account's address, status and times; a role it does not name sees
+///   none. `app` and `readonly` (the workspace's own logins) see the
+///   people, as before.
+/// - Attribute values, balances and ledger entries only of those accounts;
+///   of an entry another project wrote in a shared ledger, the amounts but
+///   not `reason`, `reference`, `payment_id` or `project_id`.
+/// - The group `auth_reader` holds the reads; the node agent makes every
+///   project role a member (its own grants are reset on each apply).
+///
+/// Same columns as before, so `CREATE OR REPLACE` keeps what tenants built
+/// on them; every view stays a security barrier.
+pub const PROJECT_VIEWS_SQL: &str = r#"
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_reader') THEN
+        CREATE ROLE "auth_reader" NOLOGIN NOINHERIT;
+    END IF;
+END
+$$;
+
+SET LOCAL ROLE oxarium_system;
+
+CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
+           c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
+           CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
+           c.last_seen_at
+      FROM auth.consents c JOIN auth.users u ON u.id = c.user_id
+     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
+    UNION ALL
+    SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
+      FROM auth.users u
+     WHERE u.email IS NOT NULL AND current_user::text !~ '^project_';
+
+CREATE OR REPLACE VIEW auth.user_attributes_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
+      FROM auth.consents c
+      JOIN auth.user_attributes ua ON ua.user_id = c.user_id
+      JOIN auth.attributes a ON a.id = ua.attribute_id
+     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
+       AND (a.scope = 'workspace' OR a.project_id = c.project_id)
+    UNION ALL
+    SELECT ua.user_id, a.name, ua.value
+      FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
+     WHERE a.scope = 'workspace' AND current_user::text !~ '^project_';
+
+CREATE OR REPLACE VIEW auth.project_users_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, c.granted_at AS first_seen_at, c.last_seen_at
+      FROM auth.consents c
+     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text);
+
+CREATE OR REPLACE VIEW ledger.balances_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, a.ledger, a.balance, a.updated_at
+      FROM auth.consents c
+      JOIN ledger.accounts a ON a.user_id = c.user_id
+      JOIN ledger.definitions d ON d.name = a.ledger
+     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
+       AND (d.scope = 'workspace' OR d.project_id = c.project_id);
+
+CREATE OR REPLACE VIEW ledger.entries_view WITH (security_barrier = true) AS
+    SELECT e.id, e.ledger, coalesce(c.subject, c.user_id) AS user_id, e.direction, e.amount, e.balance_after,
+           CASE WHEN e.project_id = c.project_id THEN e.reason END AS reason,
+           CASE WHEN e.project_id = c.project_id THEN e.reference END AS reference,
+           CASE WHEN e.project_id = c.project_id THEN e.payment_id END AS payment_id,
+           CASE WHEN e.project_id = c.project_id THEN e.project_id END AS project_id,
+           e.created_at
+      FROM auth.consents c
+      JOIN ledger.entries e ON e.user_id = c.user_id
+      JOIN ledger.definitions d ON d.name = e.ledger
+     WHERE c.project_id = (SELECT pr.project_id FROM auth.project_roles pr WHERE pr.role = current_user::text)
+       AND (d.scope = 'workspace' OR d.project_id = c.project_id);
+
+RESET ROLE;
+
+GRANT USAGE ON SCHEMA auth, billing, ledger TO "auth_reader";
+GRANT SELECT ON auth.users_view, auth.user_attributes_view, auth.project_users_view,
+    ledger.balances_view, ledger.entries_view,
+    billing.payments_view, billing.subscriptions_view, billing.entitlements_view TO "auth_reader";
+"#;

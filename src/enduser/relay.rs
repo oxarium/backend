@@ -7,8 +7,9 @@
 //! - and by one background task per replica ([`spawn`]) that sweeps every
 //!   workspace with sign-in enabled whose Workspace DB is awake, a few at a
 //!   time, backing off from databases that fail, and stops cleanly on
-//!   shutdown. Every tenth sweep it also deletes expired codes, sessions
-//!   and failure rows there.
+//!   shutdown. Every tenth sweep, the first included, it also deletes
+//!   expired codes, sessions and failure rows there, and brings
+//!   `auth.project_roles` (what the views filter by) up to date.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -101,8 +102,10 @@ async fn sweep(
                 let result = async {
                     let n = relay_workspace(state, ws).await?;
                     if purge {
+                        let roles = crate::repo::enduser::project_roles(&state.db, ws).await?;
                         let mut conn = connect(state, ws).await?;
                         store::purge_expired(&mut conn).await?;
+                        store::sync_project_roles(&mut conn, &roles).await?;
                     }
                     Ok(n)
                 };
@@ -147,7 +150,7 @@ pub fn spawn(state: &AppState, mut stop: watch::Receiver<bool>) -> tokio::task::
                 return;
             }
             sweeps = sweeps.wrapping_add(1);
-            let moved = sweep(&state, &mut backoff, sweeps.is_multiple_of(PURGE_EVERY), &stop).await;
+            let moved = sweep(&state, &mut backoff, sweeps % PURGE_EVERY == 1, &stop).await;
             if moved > 0 {
                 tracing::debug!(moved, "auth outbox rows relayed");
             }
