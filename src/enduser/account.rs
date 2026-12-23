@@ -196,7 +196,8 @@ async fn overview(conn: &mut Conn, user_id: Uuid) -> AppResult<Overview> {
                   FROM auth_private.sessions s WHERE s.user_id = $1 AND s.expires_at > now() \
                  ORDER BY s.last_seen_at DESC LIMIT {SESSIONS_SHOWN}) l), '[]'::jsonb), \
            'consents', COALESCE((SELECT jsonb_agg(jsonb_build_object('project_id', c.project_id) ORDER BY c.granted_at) \
-                                   FROM auth.consents c WHERE c.user_id = $1), '[]'::jsonb))"
+                                   FROM auth.consents c WHERE c.user_id = $1 AND {consented}), '[]'::jsonb))",
+        consented = users::consented("c"),
     );
     Ok(conn.query_one(&sql, params![user_id]).await?)
 }
@@ -899,9 +900,11 @@ pub async fn revoke_session(State(state): State<AppState>, ctx: Ctx, body: Bytes
     }
 }
 
-/// `POST /account/consents/withdraw` (`project_id`): the project's refresh
-/// tokens of the user end and it gets `user.disconnected` (auth.md
-/// "Consent").
+/// `POST /account/consents/withdraw` (`project_id`): the project's
+/// tokens, sessions and waiting codes of the user end and it gets
+/// `user.disconnected` (auth.md "Consent"). The account stays, marked
+/// (docs/auth-parity.md "Withdrawing is not deleting"): its id, ban and
+/// metadata are there when the person enters again.
 pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let (form, _, mut me) = match post(&state, &ctx, &body).await {
         Ok(p) => p,
@@ -917,10 +920,26 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         .run(&[
             statement(&announce, params![user_id, project_id]),
             statement(
+                "UPDATE auth.consents SET withdrawn_at = now(), updated_at = now() \
+                  WHERE user_id = $1 AND project_id = $2 AND withdrawn_at IS NULL",
+                params![user_id, project_id],
+            ),
+            statement(
                 "DELETE FROM auth_private.refresh_tokens WHERE user_id = $1 AND project_id = $2",
                 params![user_id, project_id],
             ),
-            statement("DELETE FROM auth.consents WHERE user_id = $1 AND project_id = $2", params![user_id, project_id]),
+            statement(
+                "DELETE FROM auth_private.sessions WHERE user_id = $1 AND project_id = $2",
+                params![user_id, project_id],
+            ),
+            statement(
+                "DELETE FROM auth_private.grants WHERE user_id = $1 AND project_id = $2",
+                params![user_id, project_id],
+            ),
+            statement(
+                "DELETE FROM auth_private.challenges WHERE user_id = $1 AND project_id = $2",
+                params![user_id, project_id],
+            ),
         ])
         .await;
     match result {

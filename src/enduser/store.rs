@@ -82,11 +82,14 @@ fn account_fields(project: &str) -> String {
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
                    'created_at', c.granted_at, 'last_sign_in_at', c.last_seen_at, 'updated_at', c.updated_at, \
                    'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
-                   'user_metadata', jsonb_strip_nulls(jsonb_build_object('name', u.name, 'picture', u.picture_url)) \
+                   'user_metadata', jsonb_strip_nulls(jsonb_build_object( \
+                                        'name', CASE WHEN {open} THEN u.name END, \
+                                        'picture', CASE WHEN {open} THEN u.picture_url END)) \
                                     || coalesce(c.user_metadata, '{{}}'::jsonb), \
                    'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
+        open = format_args!("(c.user_id IS NULL OR {})", super::users::consented("c")),
     )
 }
 
@@ -522,11 +525,12 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
                 &format!(
                     "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, \
                             'consented', EXISTS (SELECT 1 FROM auth.consents c \
-                                                  WHERE c.user_id = u.id AND c.project_id = $2), \
+                                                  WHERE c.user_id = u.id AND c.project_id = $2 AND {consented}), \
                             'project_banned', {banned}) \
                        FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
                       WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now() AND s.project_id IS NULL",
                     banned = project_banned("$2::uuid"),
+                    consented = super::users::consented("c"),
                 ),
                 params![token_hash, project],
             ),
@@ -545,7 +549,10 @@ pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
 
 /// Records the user's consent to a project; the first one announces the
 /// user to the project (`user.created`, auth.md "Webhooks") in the same
-/// statement, so both or neither happen. Returns whether it was the first.
+/// statement, so both or neither happen. A withdrawn consent is given
+/// again: the mark goes, the account (id, ban, metadata) is the same, and
+/// the project is told again with `user.created`, since it got nothing
+/// about the person meanwhile. Returns whether it was first or given again.
 pub async fn consent(conn: &mut Conn, user_id: Uuid, project_id: Uuid, scopes: &str) -> DbResult<bool> {
     Ok(conn.execute(&consent_sql("true"), params![user_id, project_id, scopes, Uuid::now_v7()]).await? == 1)
 }
@@ -554,9 +561,11 @@ pub async fn consent(conn: &mut Conn, user_id: Uuid, project_id: Uuid, scopes: &
 /// the event's id), recorded only when `only_if` holds.
 fn consent_sql(only_if: &str) -> String {
     format!(
-        "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes) \
+        "WITH c AS (INSERT INTO auth.consents AS old (user_id, project_id, scopes) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' ') WHERE {only_if} \
-                    ON CONFLICT DO NOTHING RETURNING user_id) \
+                    ON CONFLICT (user_id, project_id) DO UPDATE \
+                       SET withdrawn_at = NULL, scopes = EXCLUDED.scopes, updated_at = now() \
+                     WHERE old.withdrawn_at IS NOT NULL RETURNING user_id) \
          INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
          SELECT $4::uuid, 'user.created', $2::uuid, u.id, jsonb_build_object('subject', u.email, 'data', jsonb_build_object('user', \
                 {USER_JSON} || jsonb_build_object('attributes', {attrs}))) \

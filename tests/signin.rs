@@ -2074,3 +2074,52 @@ async fn a_preview_token_writes_no_attribute() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     site.stack.teardown().await;
 }
+
+/// docs/auth-parity.md "Withdrawing is not deleting": the account stays, marked; its ban stays with it, and entering
+/// again is the same account with the same id, also one whose id came from an import (`consents.subject`).
+#[tokio::test]
+async fn withdrawing_keeps_the_account_its_ban_and_its_id() {
+    let site = Site::open().await;
+    let (mut b, _) = site.signed_up("198.51.100.80:5000", "wren@example.test").await;
+    let mut admin = site.stack.admin().await;
+    let imported = uuid::Uuid::now_v7();
+    sqlx::query(
+        "UPDATE auth.consents SET subject = $1, user_metadata = '{\"plan\": \"gold\"}', banned_until = 'infinity' \
+          WHERE project_id = $2",
+    )
+    .bind(imported)
+    .bind(site.project)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let csrf = site.get(&mut b, "/account").await.field("csrf");
+    let id = site.project.to_string();
+    let r =
+        site.post_form(Some(&mut b), "/account/consents/withdraw", &[("csrf", &csrf), ("project_id", &id)], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let marked = "SELECT count(*) FROM auth.consents WHERE withdrawn_at IS NOT NULL";
+    assert_eq!(site.stack.scalar(marked).await, 1, "the account stays, marked");
+    assert!(site.events().await.iter().any(|e| e == "user.disconnected"));
+
+    // Entering again: the project's ban is still there.
+    let r = site.get(&mut b, &site.authorize_path("")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "banned as before: {}", r.text);
+
+    // Lifted, then entering again asks for the consent and gives back the same account.
+    sqlx::query("UPDATE auth.consents SET banned_until = NULL").execute(&mut admin).await.unwrap();
+    let at = site.get(&mut b, &site.authorize_path("")).await;
+    let back = site.consent(&mut b, &at).await;
+    let tokens = site.exchange(&back.redirect_query()["code"], VERIFIER).await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.text);
+    let claims = site.claims(tokens.json()["access_token"].as_str().unwrap()).await;
+    assert_eq!(claims["sub"], imported.to_string(), "the imported id");
+    assert_eq!(site.stack.scalar(marked).await, 0, "the mark is gone");
+    let kept: String = sqlx::query_scalar("SELECT user_metadata ->> 'plan' FROM auth.consents WHERE project_id = $1")
+        .bind(site.project)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(kept, "gold", "its metadata");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.consents").await, 1, "one account");
+    site.stack.teardown().await;
+}

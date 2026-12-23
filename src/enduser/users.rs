@@ -32,13 +32,37 @@ pub fn attributes_sql(user: &str, project: &str) -> String {
     )
 }
 
+/// The attributes of an account of `project` whose consent may have been
+/// withdrawn (`open`: SQL that is true while it has not): its project's
+/// own, and the workspace's only while `open`.
+fn account_attributes_sql(user: &str, project: &str, open: &str) -> String {
+    format!(
+        "COALESCE((SELECT jsonb_object_agg(a.name, COALESCE(ua.value, a.default_value) ORDER BY a.scope = 'project') \
+                     FROM auth.attributes a \
+                     LEFT JOIN auth.user_attributes ua ON ua.attribute_id = a.id AND ua.user_id = {user} \
+                    WHERE ((a.scope = 'workspace' AND {open}) OR a.project_id = {project}) \
+                      AND COALESCE(ua.value, a.default_value) IS NOT NULL), '{{}}'::jsonb)"
+    )
+}
+
+/// The account row `c` has the person's consent: it has not been
+/// withdrawn (docs/auth-parity.md "Withdrawing is not deleting"). The one
+/// place that says what consented means; `c` is the row's alias.
+pub fn consented(c: &str) -> String {
+    format!("{c}.withdrawn_at IS NULL")
+}
+
 /// The user object of `u` (an `auth.users` row) for `project`: the
 /// account's id, address, confirmation, status and the time it came to
 /// the project, never the person's (docs/auth-parity.md rule 6); the
-/// person's only where the project has no account of them.
+/// person's only where the project has no account of them. Of an account
+/// whose consent was withdrawn, no name, picture or shared attribute.
 pub fn user_object(project: &str) -> String {
+    let open = format!("(a.user_id IS NULL OR {})", consented("a"));
     format!(
-        "jsonb_build_object('name', u.name, 'picture', u.picture_url, 'attributes', {attrs}) \
+        "(SELECT jsonb_build_object('name', CASE WHEN {open} THEN u.name END, \
+                                   'picture', CASE WHEN {open} THEN u.picture_url END, 'attributes', {attrs}) \
+               FROM (SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project}) \
          || (SELECT jsonb_build_object('id', coalesce(a.subject, u.id), 'email', coalesce(a.email, u.email), \
                       'email_verified', CASE WHEN a.user_id IS NULL THEN u.email_verified \
                                              ELSE a.email_confirmed_at IS NOT NULL END, \
@@ -46,7 +70,7 @@ pub fn user_object(project: &str) -> String {
                                      ELSE {PERSON_STATUS} END, \
                       'created_at', coalesce(a.granted_at, u.created_at)) \
                FROM (SELECT 1) one LEFT JOIN auth.consents a ON a.user_id = u.id AND a.project_id = {project})",
-        attrs = attributes_sql("u.id", project)
+        attrs = account_attributes_sql("u.id", project, &open)
     )
 }
 
@@ -341,12 +365,18 @@ pub fn updated_events(condition: &str) -> String {
 
 /// An `INSERT` of `event` into the outbox for every consent `c` (joined
 /// with its user `u`) matching `condition`; `id_only` sends only the id
-/// (`user.deleted`), else the user object as that project sees it.
+/// (`user.deleted`), else the user object as that project sees it, and
+/// only to projects the user has not withdrawn from: those get nothing
+/// new about the person but their deletion.
 pub fn events_sql(event: &str, condition: &str, id_only: bool) -> String {
-    let (subject, user) = if id_only {
-        (format!("({ACCOUNT_ID})::text"), format!("jsonb_build_object('id', {ACCOUNT_ID})"))
+    let (subject, user, condition) = if id_only {
+        (format!("({ACCOUNT_ID})::text"), format!("jsonb_build_object('id', {ACCOUNT_ID})"), condition.to_owned())
     } else {
-        ("coalesce(c.email, u.email)".to_owned(), user_object("c.project_id"))
+        (
+            "coalesce(c.email, u.email)".to_owned(),
+            user_object("c.project_id"),
+            format!("({condition}) AND {}", consented("c")),
+        )
     };
     format!(
         "INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
