@@ -89,7 +89,7 @@ jobs:
         run: cargo test --locked --all-targets --no-run
       # The cloud journey has its own workflow (journey.yml); tests/acme.rs skips without Pebble.
       - name: Tests
-        run: cargo test --locked --all-targets -- --skip cloud_journey
+        run: cargo test --locked --all-targets --no-fail-fast -- --skip cloud_journey
 
   # Auth conformance (tests/conformance.rs): one supabase-js script against a throwaway GoTrue
   # v2.200.0 and against the sign-in host; status, error code and JSON shape per call.
@@ -155,7 +155,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked --all-targets
+        run: cargo test --locked --all-targets --no-fail-fast
 
   analytics:
     runs-on: ubuntu-24.04
@@ -175,4 +175,4 @@ jobs:
       - name: Clippy
         run: sh scripts/cargo.sh clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: sh scripts/cargo.sh test --locked --all-targets
+        run: sh scripts/cargo.sh test --locked --all-targets --no-fail-fast
