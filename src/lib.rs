@@ -35,6 +35,7 @@ pub mod ratelimit;
 pub mod repo;
 pub mod server;
 pub mod service;
+pub mod spare;
 pub mod state;
 pub mod status;
 pub mod telemetry;
@@ -46,7 +47,7 @@ pub mod wsdb;
 use std::time::Duration;
 
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 
 use crate::config::Config;
 
@@ -64,49 +65,19 @@ fn startup_migrator() -> sqlx::migrate::Migrator {
 }
 
 /// Opens the connection pool, retrying for up to `wait` while the database
-/// comes up.
+/// comes up. The pool keeps its demand plus one spare connection (`spare.rs`).
 pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Error> {
+    let demand = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(60));
     let pool =
-        connect_url(&config.database_url, config.db_max_connections, config.db_connection_lifetime, wait).await?;
-    tokio::spawn(shrink_idle(pool.clone(), Duration::from_secs(10), 6));
+        connect_url(&config.database_url, &demand, config.db_max_connections, config.db_connection_lifetime, wait)
+            .await?;
+    demand.attach(&pool);
     Ok(pool)
-}
-
-/// Closes idle connections the pool has not needed for `every * samples`
-/// (one minute in production), keeping one idle spare.
-///
-/// sqlx's `idle_timeout` alone never fires under light periodic work: idle
-/// connections are handed out oldest first, so jobs that run every few
-/// seconds touch each connection in turn and none stays idle a full minute.
-/// The pool then holds `DB_MAX_CONNECTIONS` server processes (~12 MB each)
-/// forever after one burst. Here, the fewest idle connections seen over the
-/// window are connections no caller needed, and all but one are closed.
-/// Ends when the pool is closed.
-pub async fn shrink_idle(pool: PgPool, every: Duration, samples: u32) {
-    let mut fewest = usize::MAX;
-    let mut seen = 0;
-    while !pool.is_closed() {
-        tokio::time::sleep(every).await;
-        fewest = fewest.min(pool.num_idle());
-        seen += 1;
-        if seen < samples {
-            continue;
-        }
-        for _ in 1..fewest {
-            match pool.try_acquire() {
-                Some(conn) => {
-                    let _ = conn.close().await;
-                }
-                None => break,
-            }
-        }
-        fewest = usize::MAX;
-        seen = 0;
-    }
 }
 
 async fn connect_url(
     url: &str,
+    demand: &std::sync::Arc<spare::Demand>,
     max_connections: u32,
     lifetime: Duration,
     wait: Duration,
@@ -115,15 +86,12 @@ async fn connect_url(
     let options = options.application_name("oxarium-backend");
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let attempt = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .min_connections(1)
+        let attempt = spare::options(demand, max_connections)
             // Waits out a control-database restart (self-host.md): sqlx keeps
             // reconnecting with backoff until then.
             .acquire_timeout(Duration::from_secs(15))
-            // Each idle server process holds ~5-12 MB of caches: an idle
-            // pool shrinks back to one within a minute (1 GB servers). Under
-            // light periodic work `shrink_idle` does it (see there).
+            // A pool with no traffic at all gives back its connections here;
+            // under light periodic work `spare.rs` does it.
             .idle_timeout(Duration::from_secs(60))
             // A busy connection's server process keeps every relation and plan it has seen
             // cached (several MB): replacing it after `lifetime` starts those over.
@@ -150,7 +118,9 @@ async fn connect_url(
 pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> Result<(), String> {
     match config.migration_database_url.as_deref() {
         Some(url) => {
-            let owner = connect_url(url, 2, Duration::from_secs(1800), wait)
+            // A short-lived pool: its demand is never attached, so it keeps every connection.
+            let unattached = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(60));
+            let owner = connect_url(url, &unattached, 2, Duration::from_secs(1800), wait)
                 .await
                 .map_err(|e| format!("migration database: {e}"))?;
             startup_migrator().run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
