@@ -125,7 +125,7 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
                 Ok::<_, AppError>((conn, session))
             };
             match found.await {
-                Ok((conn, Some(session))) if session.user.active() && !session.project_banned => Some((conn, session)),
+                Ok((conn, Some(session))) if session.user.active() => Some((conn, session)),
                 Ok(_) => None,
                 Err(err) => return failure_page(&ctx, lang, err),
             }
@@ -140,6 +140,12 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
         flow.fresh = true;
     }
     match session {
+        Some((_, session)) if session.project_banned => {
+            if none {
+                return fail("access_denied", "the account may not sign in to this app");
+            }
+            banned(&ctx, &client, lang)
+        }
         Some((mut conn, session)) => {
             if session.consented && !prompt.contains(&"consent") {
                 return finish(&ctx, &mut conn, &flow, &client, &session, &[]).await;
@@ -152,6 +158,13 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
         None if none => fail("login_required", "the user is not signed in"),
         None => see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
     }
+}
+
+/// The person proved who they are, but this project bans the account: they
+/// are told so in the project's look, and no code is issued (an app would
+/// only see `invalid_grant`).
+fn banned(ctx: &Ctx, client: &Client, lang: crate::enduser::pages::Lang) -> Response {
+    message_page(ctx, Some(client), lang, StatusCode::FORBIDDEN, T::CannotSignIn)
 }
 
 /// Issues the authorization code of a signed-in, consented flow and sends
@@ -233,6 +246,8 @@ pub async fn continue_flow(
         Err(err) => return failure_page(ctx, lang, err),
     };
     match store::session(conn, &token_hash(sso_token), Some(client.row.project_id)).await {
+        // The SSO cookie stays: the person is signed in to other projects.
+        Ok(Some(session)) if session.project_banned => web::with_cookies(banned(ctx, &client, lang), cookies),
         Ok(Some(session)) if session.consented => finish(ctx, conn, flow, &client, &session, cookies).await,
         Ok(Some(_)) => see_other(&format!("/consent?flow={}", ctx.macs.flow(flow)), cookies),
         Ok(None) => message_page(ctx, Some(&client), lang, StatusCode::BAD_REQUEST, T::Expired),
@@ -257,7 +272,7 @@ async fn current_session(state: &AppState, ctx: &Ctx, project: Uuid) -> AppResul
     let Some(token) = ctx.sso_token() else { return Ok(None) };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let session = store::session(&mut conn, &token_hash(&token), Some(project)).await?;
-    Ok(session.filter(|s| s.user.active() && !s.project_banned).map(|s| (conn, s, token)))
+    Ok(session.filter(|s| s.user.active()).map(|s| (conn, s, token)))
 }
 
 /// `GET /consent?flow=…` (AU-04): what the project will receive.
@@ -272,6 +287,7 @@ pub async fn consent_page(State(state): State<AppState>, ctx: Ctx, RawQuery(quer
     };
     let lang = ctx.lang(Some(&flow));
     match current_session(&state, &ctx, client.row.project_id).await {
+        Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang),
         Ok(Some(_)) => {}
         Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
         Err(err) => return failure_page(&ctx, lang, err),
@@ -326,6 +342,7 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
     };
     let lang = ctx.lang(Some(&flow));
     let (mut conn, session, _) = match current_session(&state, &ctx, client.row.project_id).await {
+        Ok(Some((_, session, _))) if session.project_banned => return banned(&ctx, &client, lang),
         Ok(Some(found)) => found,
         Ok(None) => return see_other(&format!("/signin?flow={}", ctx.macs.flow(&flow)), &[]),
         Err(err) => return failure_page(&ctx, lang, err),
