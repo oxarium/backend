@@ -2964,3 +2964,96 @@ async fn a_live_payment_confirmed_after_its_project_went_is_real_money() {
     assert_eq!(shop.count("SELECT count(*) FROM ledger.preview_accounts").await, 0);
     shop.close().await;
 }
+
+/// docs/auth-parity.md "How ending is stored": an account's payment, and the entries of the project's
+/// own ledger, move to the ending's key, and the project's server API names the account's id for them;
+/// its entitlement and the project's own balance go; its shared balance stays with the person.
+#[tokio::test]
+async fn an_ended_account_leaves_its_payments_under_a_key() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    let body = json!({ "name": "gems", "unit": "gem", "scope": "project", "project_id": shop.project,
+                       "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    shop.product(json!({ "key": "course", "name": "Course", "kind": "one_time", "amount": 250_000,
+                         "entitlement": "course" }))
+        .await;
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    let person = shop.account("vera@example.com").await;
+    let account = Uuid::now_v7();
+    shop.exec(&format!("UPDATE auth.consents SET subject = '{account}' WHERE user_id = '{person}'")).await;
+    let (created, path) = shop.checkout(json!({ "product": "course", "user_id": account }), "end-0001").await;
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+    shop.hook(&connection, &shop.providers.pay(&reference)).await.assert(StatusCode::OK, "");
+    for (i, ledger) in ["credits", "gems"].into_iter().enumerate() {
+        let credit = json!({ "user_id": account, "amount": 5, "reason": "bonus" });
+        let path = format!("/v1/ledgers/{ledger}/credit");
+        let r = shop.api(Method::POST, &path, Some(credit), Some(&format!("end-credit-{i}"))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements").await, 1);
+
+    // The ending, as the account's own ending writes it: its key first, then billing's statements,
+    // then the account goes.
+    let key = Uuid::now_v7();
+    shop.exec(&format!(
+        "INSERT INTO auth_private.ended_accounts (key, project_id, account_id) VALUES ('{key}', '{}', '{account}')",
+        shop.project
+    ))
+    .await;
+    let ended = oxarium_backend::billing::end_accounts(shop.project, &[person], &[key]);
+    let statements: Vec<_> =
+        ended.iter().map(|(sql, params)| oxarium_backend::wsdb::statement(sql, params.clone())).collect();
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    conn.run(&statements).await.unwrap();
+    drop(conn);
+    shop.exec(&format!("DELETE FROM auth.consents WHERE user_id = '{person}'")).await;
+
+    let under_key = format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND user_id = '{key}'");
+    assert_eq!(shop.count(&under_key).await, 1, "the payment stays for the books, under the key");
+    assert_eq!(shop.count("SELECT count(*) FROM billing.entitlements").await, 0);
+    let gems = format!("SELECT count(*) FROM ledger.entries WHERE ledger = 'gems' AND user_id = '{key}'");
+    assert_eq!(shop.count(&gems).await, 2, "the credit and its write-off, under the key");
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.accounts WHERE ledger = 'gems'").await, 0);
+    let shared = format!("SELECT balance FROM ledger.accounts WHERE ledger = 'credits' AND user_id = '{person}'");
+    assert_eq!(shop.count(&shared).await, 5, "a shared balance stays with the person");
+    // The project's server API names the account that ended.
+    let payment = shop.payment(&id).await;
+    assert_eq!(payment["user_id"], json!(account), "{payment}");
+    let r = shop.api(Method::GET, "/v1/ledgers/gems/entries", None, None).await;
+    let entries = r.body["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{}", r.text);
+    assert!(entries.iter().all(|e| e["user_id"] == json!(account)), "{}", r.text);
+    for answer in [payment.to_string(), r.text.clone()] {
+        assert!(!answer.contains(&key.to_string()), "the key is never shown: {answer}");
+    }
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    assert_eq!(
+        oxarium_backend::billing::ledger::integrity_failures(&mut conn, true).await.unwrap(),
+        Vec::<String>::new()
+    );
+    drop(conn);
+    // A change of an entry other than this one is still refused.
+    let mut admin = shop.stack.admin().await;
+    let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE ledger.entries SET amount = amount + 1 WHERE user_id = '{key}'"
+    )))
+    .execute(&mut admin)
+    .await;
+    assert!(refused.is_err(), "entries stay append-only");
+    drop(admin);
+    shop.close().await;
+}
