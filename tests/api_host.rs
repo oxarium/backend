@@ -1452,6 +1452,61 @@ async fn a_token_hash_completes_a_link_outside() {
     let again = json!({ "token_hash": token, "type": "signup" });
     let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(again)).await;
     assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
+    // `{ token_hash, type }` and nothing else: an address or a code beside it is refused, and uses nothing up.
+    assert_eq!(site.signup("other-hashed@example.test", PASSWORD).await.status, StatusCode::OK);
+    let token = link_token(&site.mail("other-hashed@example.test").1);
+    for extra in [json!({ "email": EMAIL }), json!({ "token": "123456" })] {
+        let mut body = json!({ "token_hash": token, "type": "signup" });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await;
+        assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")));
+    }
+    let meta = json!({ "token_hash": token, "type": "signup", "gotrue_meta_security": {} });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(meta)).await;
+    assert_eq!(r.status, StatusCode::OK, "the client's own field is no field of the request: {}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md "At a preview's address": `updateUser({ data })` at a preview is kept apart and shown over production's
+/// metadata only at previews; anything else there is `403 not_in_preview` and writes no `data` either.
+#[tokio::test]
+async fn a_previews_data_stays_with_the_previews() {
+    let site = site().await;
+    const PREVIEW: &str = "/preview/pr-7";
+    let host = api_host(&site.a);
+    let r = site.sign_in(&site.a, "").await;
+    let production = r.body["access_token"].as_str().unwrap().to_owned();
+    let r = site.sign_in(&site.a, PREVIEW).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let preview = r.body["access_token"].as_str().unwrap().to_owned();
+    let put = |prefix: &str, access: &str, body: Value| {
+        let path = format!("{prefix}/auth/v1/user");
+        let bearer = format!("Bearer {access}");
+        let site = &site;
+        let host = host.clone();
+        async move {
+            let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+            site.call(&host, Method::PUT, &path, &headers, Some(body)).await
+        }
+    };
+    let r = put("", &production, json!({ "data": { "theme": "dark", "plan": "free" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = put(PREVIEW, &preview, json!({ "data": { "theme": "light" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        (r.body["user_metadata"]["theme"].clone(), r.body["user_metadata"]["plan"].clone()),
+        (json!("light"), json!("free"))
+    );
+    let r = put(PREVIEW, &preview, json!({ "data": { "theme": "blue" }, "password": "another long passphrase" })).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::FORBIDDEN, json!("not_in_preview")), "{}", r.text);
+    let r = site.get_user(&site.a, PREVIEW, &preview).await;
+    assert_eq!(r.body["user_metadata"]["theme"], "light", "nothing written by a refused call: {}", r.text);
+    let r = site.get_user(&site.a, "", &production).await;
+    assert_eq!(r.body["user_metadata"]["theme"], "dark", "production does not see it: {}", r.text);
+    let claims = claims_of(&site.sign_in(&site.a, PREVIEW).await.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["user_metadata"]["theme"], "light", "a preview's token shows it: {claims}");
+    let claims = claims_of(&site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["user_metadata"]["theme"], "dark", "{claims}");
     site.stack.teardown().await;
 }
 

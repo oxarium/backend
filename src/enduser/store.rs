@@ -56,7 +56,7 @@ pub(crate) fn project_banned(project: &str) -> String {
 /// phone, metadata and anonymity, the session's level, and its methods with
 /// their times, newest first (GoTrue's `amr`). `provider` and `providers`
 /// in `app_metadata` are ours.
-fn token_account(project: &str) -> String {
+fn token_account(project: &str, preview: &str) -> String {
     format!(
         "'account', {account}, \
          'aal', s.aal, \
@@ -65,7 +65,7 @@ fn token_account(project: &str) -> String {
                                      'method', CASE m WHEN 'pwd' THEN 'password' WHEN 'fed' THEN 'oauth' ELSE m END, \
                                      'timestamp', floor(extract(epoch FROM s.auth_time))::bigint)) \
                                      FROM unnest(s.amr) m), '[]'::jsonb) END",
-        account = account_fields(project),
+        account = account_fields(project, preview),
     )
 }
 
@@ -75,8 +75,10 @@ fn token_account(project: &str) -> String {
 /// `app_metadata`, and its own times: when it came to this project and
 /// last signed in here, never the person's, which would tell one project
 /// about another (docs/auth-parity.md rule 6). With a
-/// session `s` (null where there is none) it is that session's view.
-fn account_fields(project: &str) -> String {
+/// session `s` (null where there is none) it is that session's view. Where
+/// `preview` (SQL) holds, a preview's own `data` shows over the account's
+/// (`preview_user_metadata`, auth.md "At a preview's address").
+fn account_fields(project: &str, preview: &str) -> String {
     format!(
         "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), \
                    'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
@@ -86,7 +88,9 @@ fn account_fields(project: &str) -> String {
                    'user_metadata', jsonb_strip_nulls(jsonb_build_object( \
                                         'name', CASE WHEN {open} THEN u.name END, \
                                         'picture', CASE WHEN {open} THEN u.picture_url END)) \
-                                    || coalesce(c.user_metadata, '{{}}'::jsonb), \
+                                    || coalesce(c.user_metadata, '{{}}'::jsonb) \
+                                    || CASE WHEN {preview} THEN coalesce(c.preview_user_metadata, '{{}}'::jsonb) \
+                                            ELSE '{{}}'::jsonb END, \
                    'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
@@ -603,7 +607,7 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
           WHERE t.id = $1 \
             AND EXISTS (SELECT 1 FROM auth.consents ac WHERE ac.user_id = t.user_id AND ac.project_id = t.project_id)",
         granted = token_granted(),
-        profile = gotrue_user_json("t.project_id"),
+        profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
     );
     let seen = format!(
         "UPDATE auth.consents SET last_seen_at = now(), {preview} \
@@ -1397,8 +1401,8 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -
         user = token_user_json("g.project_id"),
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),
-        account = token_account("g.project_id"),
-        profile = gotrue_user_json("g.project_id"),
+        account = token_account("g.project_id", "g.env = 'preview'"),
+        profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env]).await? {
         return Ok(Some(granted));
@@ -1473,7 +1477,7 @@ fn token_granted() -> String {
         user = token_user_json("t.project_id"),
         attrs = visible_attributes("u.id", "t.project_id", true),
         banned = project_banned("t.project_id"),
-        account = token_account("t.project_id"),
+        account = token_account("t.project_id", "t.env = 'preview'"),
     )
 }
 
@@ -1511,7 +1515,7 @@ pub async fn lock_refresh(
            JOIN auth_private.sessions s ON s.id = t.session_id \
           WHERE t.token_hash = decode($1, 'hex') AND ($3::text IS NULL OR t.env = $3::text) FOR UPDATE OF t",
         granted = token_granted(),
-        profile = gotrue_user_json("t.project_id"),
+        profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
     );
     let results =
         conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile, env])]).await?;
@@ -1595,12 +1599,12 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
 }
 
 /// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
-pub fn gotrue_user_json(project: &str) -> String {
+pub fn gotrue_user_json(project: &str, preview: &str) -> String {
     format!(
         "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', {identities}) \
          || {account}",
         identities = identities_json(project),
-        account = account_fields(project),
+        account = account_fields(project, preview),
     )
 }
 
@@ -1645,7 +1649,8 @@ fn identities_json(project: &str) -> String {
 pub struct PasswordChangeLook {
     /// A ban (the person's or the project's) keeps it out.
     pub banned: bool,
-    /// Its own `user_metadata` (`{}` when none).
+    /// Its own `user_metadata`, at a preview its `preview_user_metadata`
+    /// (`{}` when none): what `updateUser({ data })` merges into.
     pub metadata: Value,
     /// The `auth.users` row of the account (a person or a holder).
     pub holder: Uuid,
@@ -1665,12 +1670,14 @@ pub async fn password_change_look(
     project: Uuid,
     sub: Uuid,
     session: Uuid,
+    preview: bool,
 ) -> DbResult<Option<PasswordChangeLook>> {
     let sql = format!(
         "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
                                    'recent', s.auth_time > now() - interval '10 minutes', \
                                    'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
-                                   'metadata', coalesce(c.user_metadata, '{{}}'::jsonb)) \
+                                   'metadata', CASE WHEN $4::boolean THEN coalesce(c.preview_user_metadata, '{{}}') \
+                                                    ELSE coalesce(c.user_metadata, '{{}}') END) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
            LEFT JOIN auth_private.project_passwords pp ON pp.project_id = $1 AND pp.user_id = c.user_id \
@@ -1678,32 +1685,32 @@ pub async fn password_change_look(
         act = super::users::may_act(Some("$2")),
         consented = super::users::consented("c"),
     );
-    conn.query_opt(&sql, params![project, sub, session]).await
+    conn.query_opt(&sql, params![project, sub, session, preview]).await
 }
 
 /// SQL that holds while the session `s` of the account `sub` of project
 /// `p` lasts, the account has not withdrawn, and, unless `read` is NULL,
-/// its `user_metadata` is still `read` (all SQL expressions). Every write
+/// its metadata `column` is still `read` (all SQL expressions). Every write
 /// of a bearer call stands under it, after the session row was locked in
 /// the same transaction ([`update_account`]).
-pub fn session_guard(p: &str, sub: &str, s: &str, read: &str) -> String {
+pub fn session_guard(p: &str, sub: &str, s: &str, read: &str, column: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM auth_private.sessions gs \
                    JOIN auth.consents gc ON gc.user_id = gs.user_id AND gc.project_id = {p} \
                                         AND coalesce(gc.subject, gc.user_id) = {sub} \
                   WHERE gs.id = {s} AND gs.expires_at > now() AND {consented} \
-                    AND ({read} IS NULL OR coalesce(gc.user_metadata, '{{}}'::jsonb) = {read}))",
+                    AND ({read} IS NULL OR coalesce(gc.{column}, '{{}}'::jsonb) = {read}))",
         consented = super::users::consented("gc"),
     )
 }
 
 /// The lock that opens every write of a bearer call: the session row and
 /// the account's, `$1` project, `$2` sub, `$3` session, `$4` the metadata
-/// read (or NULL); answers whether the metadata is still that.
-fn session_lock_sql() -> String {
+/// read (or NULL); answers whether the metadata `column` is still that.
+fn session_lock_sql(column: &str) -> String {
     format!(
         "SELECT jsonb_build_object('same', $4::jsonb IS NULL \
-                                           OR coalesce(c.user_metadata, '{{}}'::jsonb) = $4::jsonb) \
+                                           OR coalesce(c.{column}, '{{}}'::jsonb) = $4::jsonb) \
            FROM auth_private.sessions s \
            JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid \
           WHERE s.id = $3::uuid AND s.expires_at > now() AND {consented} \
@@ -1727,6 +1734,9 @@ pub struct AccountUpdate<'a> {
     /// The metadata as it was read, and as it is to be written.
     pub read: Option<&'a Value>,
     pub metadata: Option<&'a Value>,
+    /// At a preview: the metadata is `preview_user_metadata`, and nothing
+    /// else is written (the caller sends no hash).
+    pub preview: bool,
 }
 
 /// What [`update_account`] did.
@@ -1752,8 +1762,9 @@ pub async fn update_account(
     sign_out: Option<crate::db::pgwire::Statement<'_>>,
 ) -> DbResult<Updated> {
     let read = u.read.map(Value::to_string);
-    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb");
-    let lock = session_lock_sql();
+    let column = metadata_column(u.preview);
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb", column);
+    let lock = session_lock_sql(column);
     let password = format!(
         "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
          SELECT $1::uuid, $5::uuid, $6::text, 'user' WHERE {guard} \
@@ -1769,7 +1780,7 @@ pub async fn update_account(
             AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $6::text AND {guard}"
     );
     let metadata = format!(
-        "UPDATE auth.consents c SET user_metadata = $5::jsonb, updated_at = now() \
+        "UPDATE auth.consents c SET {column} = $5::jsonb, updated_at = now() \
           WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid AND {guard}"
     );
     let answer = gotrue_user_sql();
@@ -1783,7 +1794,7 @@ pub async fn update_account(
     if let Some(new) = u.metadata {
         statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
     }
-    statements.push(statement(&answer, params![u.sub, u.session, u.project]));
+    statements.push(statement(&answer, params![u.sub, u.session, u.project, u.preview]));
     let results = conn.run(&statements).await?;
     let same = results.first().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
     let Some(same) = same else { return Ok(Updated::Gone) };
@@ -1792,6 +1803,12 @@ pub async fn update_account(
     }
     let user = results.last().map(rows::<BearerUser>).transpose()?.and_then(|r| r.into_iter().next());
     Ok(user.map_or(Updated::Gone, |found| Updated::Done(found.user)))
+}
+
+/// The metadata `updateUser({ data })` writes: a preview's own, kept apart
+/// (auth.md "At a preview's address"), or the account's.
+pub fn metadata_column(preview: bool) -> &'static str {
+    if preview { "preview_user_metadata" } else { "user_metadata" }
 }
 
 /// What [`unlink_identity`] did.
@@ -1816,8 +1833,8 @@ pub async fn unlink_identity(conn: &mut Conn, project: Uuid, sub: Uuid, session:
         found: bool,
         removed: bool,
     }
-    let lock = session_lock_sql();
-    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb");
+    let lock = session_lock_sql("user_metadata");
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb", "user_metadata");
     let delete = format!(
         "WITH target AS ( \
                 SELECT i.id, i.user_id FROM auth.identities i \
@@ -1915,18 +1932,20 @@ pub async fn gotrue_user(
     sub: Uuid,
     session_id: Uuid,
     project_id: Uuid,
+    preview: bool,
 ) -> DbResult<Option<BearerUser>> {
-    conn.query_opt(&gotrue_user_sql(), params![sub, session_id, project_id]).await
+    conn.query_opt(&gotrue_user_sql(), params![sub, session_id, project_id, preview]).await
 }
 
-/// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project.
+/// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project,
+/// `$4` at a preview.
 fn gotrue_user_sql() -> String {
     format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
           WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
-        user = gotrue_user_json("$3::uuid"),
+        user = gotrue_user_json("$3::uuid", "$4::boolean"),
         act = super::users::may_act(Some("$1")),
         consented = super::users::consented("c"),
     )

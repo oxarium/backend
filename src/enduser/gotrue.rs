@@ -973,6 +973,14 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::validation("Only email codes are supported"));
         }
         if let Some(token_hash) = b.token_hash.as_deref() {
+            // `{ token_hash, type }`, nothing else (auth.md "`POST /verify`"):
+            // an address or a code beside the token does not pick another
+            // account or flow. The client's `gotrue_meta_security` is no field
+            // of the request.
+            let fields: serde_json::Map<String, Value> = serde_json::from_slice(&raw_body).unwrap_or_default();
+            if fields.keys().any(|k| !matches!(k.as_str(), "token_hash" | "type" | "gotrue_meta_security")) {
+                return Err(Error::validation("token_hash is sent with type and nothing else"));
+            }
             return by_token_hash(&state, &ctx, &client, token_hash, b.kind.as_deref().unwrap_or("")).await;
         }
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::otp_expired())?;
@@ -1161,7 +1169,8 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
     let result = async {
         let (client, token) = bearer(&state, &ctx).await?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        match store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id).await? {
+        let preview = ctx.preview().is_some();
+        match store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id, preview).await? {
             Some(found) if found.banned => Err(Error::banned_bearer()),
             Some(found) => Ok(found.user),
             None => Err(Error::session_not_found()),

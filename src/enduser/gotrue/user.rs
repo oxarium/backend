@@ -44,9 +44,13 @@ pub(super) async fn update_user(State(state): State<AppState>, ctx: Ctx, raw_bod
 async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refused> {
     let (client, token) = bearer(state, ctx).await?;
     let b: UpdateBody = body(raw_body)?;
-    // A preview's `data` goes to `consents.preview_user_metadata`, which
-    // does not exist yet: until it does, a preview changes nothing.
-    if ctx.preview().is_some() {
+    // At a preview only `data` is written, to its own
+    // `preview_user_metadata`; anything else refuses the whole call (auth.md
+    // "At a preview's address").
+    let preview = ctx.preview().is_some();
+    let sent = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
+    if preview && (sent(&b.password) || sent(&b.email) || sent(&b.phone) || sent(&b.nonce) || sent(&b.current_password))
+    {
         return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
     }
     if b.phone.as_deref().is_some_and(|p| !p.is_empty()) {
@@ -63,7 +67,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
         Some(Value::Null) | None => None,
         Some(_) => return Err(Error::validation("data must be an object").into()),
     };
-    let mut look = read_look(state, ctx, project, token.user_id, token.session_id).await?;
+    let mut look = read_look(state, ctx, project, token.user_id, token.session_id, preview).await?;
     // Every refusal comes before the hash; the hash is made without a
     // connection held, and written with the rest in one transaction.
     if let Some(changes) = &changes
@@ -80,7 +84,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
         }
         None => (None, None),
     };
-    let sign_out = super::sign_out_sql_if(&store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb"));
+    let column = store::metadata_column(preview);
+    let guard = store::session_guard("$2::uuid", "$1::uuid", "$3::uuid", "$6::jsonb", column);
+    let sign_out = super::sign_out_sql_if(&guard);
     // Another call may change the metadata between the read and the write:
     // then it is read and merged once more.
     for _ in 0..2 {
@@ -106,6 +112,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
             hash: hash.as_deref(),
             read: read.as_ref(),
             metadata: merged.as_ref(),
+            preview,
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
@@ -120,7 +127,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refu
             store::Updated::Gone => return Err(Error::session_not_found().into()),
             store::Updated::Changed => {
                 drop(conn);
-                look = read_look(state, ctx, project, token.user_id, token.session_id).await?;
+                look = read_look(state, ctx, project, token.user_id, token.session_id, preview).await?;
             }
         }
     }
@@ -137,9 +144,10 @@ async fn read_look(
     project: Uuid,
     sub: Uuid,
     session: Uuid,
+    preview: bool,
 ) -> Result<store::PasswordChangeLook, Refused> {
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    match store::password_change_look(&mut conn, project, sub, session).await? {
+    match store::password_change_look(&mut conn, project, sub, session, preview).await? {
         Some(look) if look.banned => Err(Error::banned_bearer().into()),
         Some(look) => Ok(look),
         None => Err(Error::session_not_found().into()),
@@ -261,7 +269,7 @@ async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
         return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
     }
     let project = client.row.project_id;
-    let look = read_look(state, ctx, project, token.user_id, token.session_id).await?;
+    let look = read_look(state, ctx, project, token.user_id, token.session_id, false).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let Some(email) = look.email else {
         let msg = "Reauthentication requires the user to have an email or a phone number";
@@ -350,12 +358,12 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
     }
     let project = client.row.project_id;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project).await? {
+    let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
         Some(found) if found.banned => return Err(Error::banned_bearer().into()),
         Some(found) => found.user,
         None => return Err(Error::session_not_found().into()),
     };
-    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id)
+    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id, false)
         .await?
         .ok_or(Error::session_not_found())?;
     let identities = user["identities"].as_array().cloned().unwrap_or_default();
