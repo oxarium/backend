@@ -1807,6 +1807,17 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     assert!(m.sso().is_some());
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE provider = 'google'").await, 3);
 
+    // A project's ban: Google proved who it is, so the page says so, and no code is issued.
+    let ban = format!("UPDATE auth.consents SET banned_until = 'infinity' WHERE project_id = '{}'", site.project);
+    sqlx::query(sqlx::AssertSqlSafe(ban)).execute(&mut admin).await.unwrap();
+    let grants = site.stack.scalar("SELECT count(*) FROM auth_private.grants").await;
+    let mut l3 = Browser::new("198.51.100.89:5000");
+    let r = go(&site, &google, &mut l3, "g-200", "lia@example.test", true).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert!(r.text.contains("This account cannot sign in."), "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.grants").await, grants, "no code");
+    sqlx::query("UPDATE auth.consents SET banned_until = NULL").execute(&mut admin).await.unwrap();
+
     // An unverified Google email never links; with sign-up closed nobody new gets in.
     let r = go(&site, &google, &mut Browser::new("198.51.100.87:5000"), "g-400", "made@example.test", false).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -1962,5 +1973,63 @@ async fn every_password_check_counts_the_guesses_in_flight() {
     let base = [field(&page, "csrf"), field(&page, "flow"), field(&page, "link")];
     guess_beyond_the_limit(&site, &l, "/signin/google/link", &base).await;
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE subject = 'g-300'").await, 0);
+    site.stack.teardown().await;
+}
+
+#[tokio::test]
+async fn a_project_ban_is_told_after_every_way_in() {
+    let site = Site::open().await;
+    let email = "budi@example.test";
+    let (mut b, tokens) = site.signed_up("198.51.100.90:5000", email).await;
+    let mut admin = site.stack.admin().await;
+    let ban = format!("UPDATE auth.consents SET banned_until = 'infinity' WHERE project_id = '{}'", site.project);
+    sqlx::query(sqlx::AssertSqlSafe(ban)).execute(&mut admin).await.unwrap();
+    let grants = || site.stack.scalar("SELECT count(*) FROM auth_private.grants");
+    let before = grants().await;
+    let told = |r: &Page| {
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+        assert!(r.text.contains("This account cannot sign in."), "{}", r.text);
+    };
+
+    // An existing session: told, or access_denied to the app without a page.
+    told(&site.get(&mut b, &site.authorize_path("")).await);
+    let r = site.get(&mut b, &site.authorize_path("&prompt=none")).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(r.redirect_query().get("error").map(String::as_str), Some("access_denied"), "{}", r.location());
+
+    // An email code.
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '2 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut c = Browser::new("198.51.100.91:5000");
+    let page = site.start(&mut c).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let sent = site
+        .post_form(
+            Some(&mut c),
+            "/signin/email",
+            &[("csrf", &csrf), ("flow", &flow), ("intent", "signin"), ("email", email)],
+            None,
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text);
+    let code = site.code_to(email).expect("a code was mailed");
+    let r = site
+        .post_form(
+            Some(&mut c),
+            "/signin/code",
+            &[("csrf", &csrf), ("flow", &flow), ("code_id", &sent.field("code_id")), ("code", &code)],
+            None,
+        )
+        .await;
+    told(&r);
+    assert!(c.sso().is_some(), "signed in as a person; only this project refuses");
+
+    // The consent page, and the refresh token.
+    told(&site.get(&mut c, &format!("/consent?flow={flow}")).await);
+    let r = site.refresh(tokens["refresh_token"].as_str().unwrap()).await;
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(grants().await, before, "no code was issued");
     site.stack.teardown().await;
 }
