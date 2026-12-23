@@ -271,6 +271,8 @@ pub async fn extension_in_use(state: &AppState, db_ref: &str, ext: crate::domain
                                AND (x.refclassid, x.refobjid) IN (SELECT classid, objid FROM members)))::text",
         ext.as_str()
     );
+    // It holds one of the router's session connections like any console query.
+    let _turn = turn(db_ref).await?;
     let work = async {
         let mut conn = open(state, db_ref, "readonly").await?;
         let result = conn.run(&[&sql], 0, 1, 1024).await.map_err(map_error)?;
@@ -354,6 +356,8 @@ fn kind_name(relkind: &str) -> &'static str {
 }
 
 pub async fn schema(state: &AppState, db_ref: &str) -> AppResult<DatabaseSchema> {
+    // It holds one of the router's session connections like any console query.
+    let _turn = turn(db_ref).await?;
     let work = async {
         let mut conn = open(state, db_ref, "readonly").await?;
         let names = conn.run(&[SCHEMAS_SQL], 0, 10_000, RESULT_MAX_BYTES).await.map_err(map_error)?;
