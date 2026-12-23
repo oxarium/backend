@@ -2837,6 +2837,11 @@ async fn a_preview_has_balances_of_its_own() {
     let paid = pay(r.body.clone()).await;
     let is_paid = |id: &str| format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND status = 'paid'");
     assert_eq!(shop.count(&is_paid(&paid)).await, 1, "the preview's top-up is paid");
+    // A test payment's receipt counts in its own series, not the real receipts'.
+    let numbered =
+        format!("SELECT count(*) FROM billing.payments WHERE id = '{paid}' AND receipt_number LIKE '%/TEST/%'");
+    assert_eq!(shop.count(&numbered).await, 1);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.counters WHERE name LIKE 'receipt:%'").await, 0);
     let balance = "SELECT balance FROM ledger.preview_accounts WHERE ledger = 'credits'";
     assert_eq!(shop.count(balance).await, 500);
     let credit = json!({ "user_id": person, "amount": 5, "reason": "bonus" });

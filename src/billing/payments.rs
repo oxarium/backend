@@ -659,18 +659,22 @@ UPDATE billing.payments p SET status = 'paid', paid_at = now(), updated_at = now
 RETURNING to_jsonb(p)";
 
 /// The next receipt number of the project and year, a receipt row, and the
-/// number on the payment. $1 payment, $2 receipt id.
+/// number on the payment. $1 payment, $2 receipt id. Test payments count in
+/// a series of their own (`<prefix>/TEST/<year>/…`): they never take a
+/// number of the real receipts.
 const RECEIPT_SQL: &str = "\
 WITH p AS (SELECT * FROM billing.payments WHERE id = $1::uuid), \
 n AS ( \
     INSERT INTO billing.counters (project_id, name, value) \
-    SELECT p.project_id, 'receipt:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY'), 1 FROM p \
+    SELECT p.project_id, CASE WHEN p.mode = 'test' THEN 'test_receipt:' ELSE 'receipt:' END \
+               || to_char(now() AT TIME ZONE 'UTC', 'YYYY'), 1 FROM p \
     ON CONFLICT (project_id, name) DO UPDATE SET value = billing.counters.value + 1 \
     RETURNING value \
 ), r AS ( \
     INSERT INTO billing.receipts (id, payment_id, project_id, kind, number, amount) \
     SELECT $2::uuid, p.id, p.project_id, 'receipt', \
-           split_part(p.reference, '-', 1) || '/' || to_char(now() AT TIME ZONE 'UTC', 'YYYY') || '/' \
+           split_part(p.reference, '-', 1) || CASE WHEN p.mode = 'test' THEN '/TEST/' ELSE '/' END \
+               || to_char(now() AT TIME ZONE 'UTC', 'YYYY') || '/' \
                || lpad(n.value::text, 6, '0'), \
            p.amount \
       FROM p, n \
@@ -926,20 +930,23 @@ pub struct Refunded {
     pub clawed_back: i64,
 }
 
-/// A credit note with the next number, and the refund row.
+/// A credit note with the next number, and the refund row; a test payment's
+/// in the test series (`<prefix>/TEST/CN/<year>/…`).
 /// $1 payment, $2 note id, $3 refund id, $4 amount, $5 reason, $6 source,
 /// $7 request key.
 const CREDIT_NOTE_SQL: &str = "\
 WITH p AS (SELECT * FROM billing.payments WHERE id = $1::uuid), \
 n AS ( \
     INSERT INTO billing.counters (project_id, name, value) \
-    SELECT p.project_id, 'credit_note:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY'), 1 FROM p \
+    SELECT p.project_id, CASE WHEN p.mode = 'test' THEN 'test_credit_note:' ELSE 'credit_note:' END \
+               || to_char(now() AT TIME ZONE 'UTC', 'YYYY'), 1 FROM p \
     ON CONFLICT (project_id, name) DO UPDATE SET value = billing.counters.value + 1 \
     RETURNING value \
 ), r AS ( \
     INSERT INTO billing.receipts (id, payment_id, project_id, kind, number, amount, receipt_id) \
     SELECT $2::uuid, p.id, p.project_id, 'credit_note', \
-           split_part(p.reference, '-', 1) || '/CN/' || to_char(now() AT TIME ZONE 'UTC', 'YYYY') || '/' \
+           split_part(p.reference, '-', 1) || CASE WHEN p.mode = 'test' THEN '/TEST/CN/' ELSE '/CN/' END \
+               || to_char(now() AT TIME ZONE 'UTC', 'YYYY') || '/' \
                || lpad(n.value::text, 6, '0'), \
            $4::bigint, \
            (SELECT o.id FROM billing.receipts o WHERE o.payment_id = p.id AND o.kind = 'receipt' LIMIT 1) \
