@@ -265,6 +265,24 @@ fn pointer(p: &str) -> bool {
     p.starts_with('/') && p.len() <= 200 && !p.chars().any(char::is_control)
 }
 
+/// An optional https endpoint of a custom record, or `field` when it is wrong.
+fn endpoint<'a>(value: Option<&'a String>, field: &'static str) -> Result<Option<Cow<'a, str>>, Invalid> {
+    match value {
+        Some(url) if https(url) => Ok(Some(Cow::Borrowed(url.as_str()))),
+        Some(_) => Err(Invalid(field)),
+        None => Ok(None),
+    }
+}
+
+/// An optional JSON pointer of a custom record, or `field` when it is wrong.
+fn optional<'a>(value: Option<&'a String>, field: &'static str) -> Result<Option<Cow<'a, str>>, Invalid> {
+    match value {
+        Some(p) if pointer(p) => Ok(Some(Cow::Borrowed(p.as_str()))),
+        Some(_) => Err(Invalid(field)),
+        None => Ok(None),
+    }
+}
+
 impl Custom {
     /// The record, or the first field that is wrong.
     pub fn record(&self) -> Result<Record<'_>, Invalid> {
@@ -284,17 +302,10 @@ impl Custom {
             "oauth2" => Kind::OAuth2,
             _ => return Err(Invalid("kind")),
         };
-        let endpoint = |value: &Option<String>, field: &'static str| -> Result<Option<Cow<'_, str>>, Invalid> {
-            match value.as_deref() {
-                Some(url) if https(url) => Ok(Some(Cow::Borrowed(url))),
-                Some(_) => Err(Invalid(field)),
-                None => Ok(None),
-            }
-        };
-        let issuer = endpoint(&self.issuer, "issuer")?;
-        let authorization = endpoint(&self.authorization_endpoint, "authorization_endpoint")?;
-        let token = endpoint(&self.token_endpoint, "token_endpoint")?;
-        let userinfo = endpoint(&self.userinfo_endpoint, "userinfo_endpoint")?;
+        let issuer = endpoint(self.issuer.as_ref(), "issuer")?;
+        let authorization = endpoint(self.authorization_endpoint.as_ref(), "authorization_endpoint")?;
+        let token = endpoint(self.token_endpoint.as_ref(), "token_endpoint")?;
+        let userinfo = endpoint(self.userinfo_endpoint.as_ref(), "userinfo_endpoint")?;
         match kind {
             Kind::Oidc if issuer.is_none() => return Err(Invalid("issuer")),
             Kind::OAuth2 if authorization.is_none() => return Err(Invalid("authorization_endpoint")),
@@ -308,22 +319,15 @@ impl Custom {
         {
             return Err(Invalid("scopes"));
         }
-        let optional = |value: &Option<String>, field: &'static str| -> Result<Option<Cow<'_, str>>, Invalid> {
-            match value.as_deref() {
-                Some(p) if pointer(p) => Ok(Some(Cow::Borrowed(p))),
-                Some(_) => Err(Invalid(field)),
-                None => Ok(None),
-            }
-        };
         if !pointer(&self.sub) {
             return Err(Invalid("claims.sub"));
         }
         let claims = Claims {
             sub: Cow::Borrowed(&self.sub),
-            email: optional(&self.email, "claims.email")?,
-            email_verified: optional(&self.email_verified, "claims.email_verified")?,
-            name: optional(&self.name_claim, "claims.name")?,
-            picture: optional(&self.picture, "claims.picture")?,
+            email: optional(self.email.as_ref(), "claims.email")?,
+            email_verified: optional(self.email_verified.as_ref(), "claims.email_verified")?,
+            name: optional(self.name_claim.as_ref(), "claims.name")?,
+            picture: optional(self.picture.as_ref(), "claims.picture")?,
         };
         // Capped at `verified`, and that needs a flag to read.
         let trust = match self.email_trust.as_str() {
