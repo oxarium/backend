@@ -1704,3 +1704,42 @@ async fn update_user_changes_the_accounts_password() {
     admin.close().await.ok();
     site.stack.teardown().await;
 }
+
+/// auth.md "The user" and "Identities": the user object lists the account's `email` identity; `unlinkIdentity` needs
+/// manual linking, refuses the last way in and an unknown id.
+#[tokio::test]
+async fn identities_list_the_account_and_the_last_way_in_stays() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let user = site.get_user(&site.a, "", &access).await;
+    let identities = user.body["identities"].as_array().cloned().unwrap_or_default();
+    assert_eq!(identities.len(), 1, "{}", user.text);
+    assert_eq!((identities[0]["provider"].clone(), identities[0]["email"].clone()), (json!("email"), json!(EMAIL)));
+    let id = identities[0]["identity_id"].as_str().unwrap().to_owned();
+    let again = site.get_user(&site.a, "", &access).await;
+    assert_eq!(again.body["identities"][0]["identity_id"], json!(id), "the same id every time");
+
+    let host = api_host(&site.a);
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let unlink = |id: String| {
+        let (site, host) = (&site, host.clone());
+        let headers = headers;
+        async move { site.call(&host, Method::DELETE, &format!("/auth/v1/user/identities/{id}"), &headers, None).await }
+    };
+    let code = |r: &Answer| (r.status, r.body["code"].clone());
+    let r = unlink(id.clone()).await;
+    assert_eq!(code(&r), (StatusCode::NOT_FOUND, json!("manual_linking_disabled")), "{}", r.text);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = unlink(id.clone()).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("single_identity_not_deletable")), "{}", r.text);
+    let r = unlink(Uuid::now_v7().to_string()).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("identity_not_found")), "{}", r.text);
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.body["identities"].as_array().map(Vec::len), Some(1), "nothing went");
+    site.stack.teardown().await;
+}

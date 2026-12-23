@@ -1510,10 +1510,58 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
 /// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
 pub fn gotrue_user_json(project: &str) -> String {
     format!(
-        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', '[]'::jsonb) \
+        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', {identities}) \
          || {account}",
+        identities = identities_json(project),
         account = account_fields(project),
     )
+}
+
+/// `identities` of GoTrue's user object (auth.md "The user"): one per way
+/// in of the account of `u` in `project`, `email` for its address first,
+/// then its own providers; never the person's. `identity_data` is `sub`,
+/// `email`, `email_verified`, `phone_verified` over the metadata, as
+/// GoTrue. The `email` identity has no row: its `identity_id` is made from
+/// the account's id, so it stays the same.
+fn identities_json(project: &str) -> String {
+    format!(
+        "(SELECT coalesce(jsonb_agg(x ORDER BY x ->> 'provider' <> 'email', x ->> 'created_at'), '[]'::jsonb) \
+            FROM (SELECT jsonb_build_object( \
+                           'identity_id', md5('email:' || {ACCOUNT_ID}::text)::uuid, 'id', {ACCOUNT_ID}, \
+                           'user_id', {ACCOUNT_ID}, 'provider', 'email', 'email', c.email, \
+                           'identity_data', coalesce(c.user_metadata, '{{}}'::jsonb) \
+                                            || jsonb_build_object('sub', {ACCOUNT_ID}::text, 'email', c.email, \
+                                                                  'email_verified', c.email_confirmed_at IS NOT NULL, \
+                                                                  'phone_verified', false), \
+                           'last_sign_in_at', c.last_seen_at, 'created_at', c.granted_at, 'updated_at', c.updated_at) \
+                    FROM auth.consents c \
+                   WHERE c.user_id = u.id AND c.project_id = {project} AND c.email IS NOT NULL AND {consented} \
+                  UNION ALL \
+                  SELECT jsonb_build_object( \
+                           'identity_id', i.id, 'id', i.subject, 'user_id', {ACCOUNT_ID}, 'provider', i.provider, \
+                           'email', i.email, \
+                           'identity_data', i.data || jsonb_build_object('sub', i.subject, 'email', i.email), \
+                           'last_sign_in_at', i.last_sign_in_at, 'created_at', i.created_at, \
+                           'updated_at', i.updated_at) \
+                    FROM auth.identities i \
+                    JOIN auth.consents c ON c.user_id = i.user_id AND c.project_id = {project} AND {consented} \
+                   WHERE i.user_id = u.id AND i.project_id = {project} \
+                     AND i.provider NOT IN ('email', 'password')) ids(x))",
+        consented = super::users::consented("c"),
+    )
+}
+
+/// `unlinkIdentity`: removes the account's own identity `id` of a provider
+/// (never the person's, never `email` or `password`). Whether one went.
+pub async fn delete_account_identity(conn: &mut Conn, project: Uuid, holder: Uuid, id: Uuid) -> DbResult<bool> {
+    let gone = conn
+        .execute(
+            "DELETE FROM auth.identities WHERE id = $1 AND project_id = $2 AND user_id = $3 \
+                AND provider NOT IN ('email', 'password')",
+            params![id, project, holder],
+        )
+        .await?;
+    Ok(gone == 1)
 }
 
 /// `updateUser({ data })`: opens a transaction block and locks the account

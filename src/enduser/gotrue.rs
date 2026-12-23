@@ -73,6 +73,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/verify/link", post(link))
         .route("/auth/v1/user", get(user).put(user::update_user))
         .route("/auth/v1/reauthenticate", get(user::reauthenticate))
+        .route("/auth/v1/user/identities/{id}", axum::routing::delete(user::unlink_identity))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
         .route("/auth/v1/settings", get(settings))

@@ -1,7 +1,7 @@
 //! `PUT /auth/v1/user` (`updateUser`, auth.md "`updateUser`").
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::Response;
 use http::StatusCode;
 use serde::Deserialize;
@@ -313,6 +313,59 @@ async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
     };
     let message = mail::plain_mail(&sender, &email, subject, &[intro, valid], Some(&code));
     state.mailer.send(message, Priority::Code).map_err(|_| AppError::database_unavailable())?;
+    Ok(())
+}
+
+/// `DELETE /auth/v1/user/identities/{id}` (`unlinkIdentity`, auth.md
+/// "Identities"): removes a way in of the account, never the person's.
+/// The last way in (no password, no other identity) stays: `422
+/// single_identity_not_deletable`; so does `email` while the account has
+/// its address: `422 validation_failed`.
+pub(super) async fn unlink_identity(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>) -> Response {
+    match unlink(&state, &ctx, &id).await {
+        Ok(()) => answer(StatusCode::OK, &json!({})),
+        Err(refused) => refused_answer(refused),
+    }
+}
+
+async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
+    let (client, token) = bearer(state, ctx).await?;
+    if ctx.preview().is_some() {
+        return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
+    }
+    if !client.row.manual_linking {
+        return Err(Error::new(StatusCode::NOT_FOUND, "manual_linking_disabled", "Manual linking is disabled").into());
+    }
+    let project = client.row.project_id;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project).await? {
+        Some(found) if found.banned => return Err(Error::banned_bearer().into()),
+        Some(found) => found.user,
+        None => return Err(Error::session_not_found().into()),
+    };
+    let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id)
+        .await?
+        .ok_or(Error::session_not_found())?;
+    let identities = user["identities"].as_array().cloned().unwrap_or_default();
+    let not_found = || -> Refused {
+        Error::new(StatusCode::UNPROCESSABLE_ENTITY, "identity_not_found", "Identity doesn't exist").into()
+    };
+    let wanted = Uuid::try_parse(id).map_err(|_| not_found())?;
+    let wanted_text = wanted.to_string();
+    let Some(identity) = identities.iter().find(|i| i["identity_id"].as_str() == Some(wanted_text.as_str())) else {
+        return Err(not_found());
+    };
+    if identities.len() <= 1 && look.hash.is_none() {
+        let msg = "User must have at least 1 identity after unlinking";
+        return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "single_identity_not_deletable", msg).into());
+    }
+    if identity["provider"] == "email" {
+        let msg = "The email identity stays as long as the account has its email address";
+        return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", msg).into());
+    }
+    if !store::delete_account_identity(&mut conn, project, look.holder, wanted).await? {
+        return Err(not_found());
+    }
     Ok(())
 }
 
