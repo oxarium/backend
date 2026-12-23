@@ -889,3 +889,41 @@ async fn a_code_at_the_api_joins_the_account_that_waits_for_the_address() {
     admin.close().await.ok();
     site.stack.teardown().await;
 }
+
+/// docs/auth-parity.md rule 3: a code at a project's API is the first proof of an unproven person's address too, and
+/// ends their password and their identities of before.
+#[tokio::test]
+async fn a_code_at_the_api_ends_what_was_set_before_the_first_proof() {
+    let site = site().await;
+    const UNPROVEN: &str = "unproven@example.test";
+    let mut admin = site.stack.admin().await;
+    let person = Uuid::now_v7();
+    for sql in [
+        "INSERT INTO auth.users (id, email, email_verified) VALUES ($1, $2, false)",
+        "INSERT INTO auth_private.passwords (user_id, hash) SELECT $1, 'set by whoever typed the address' \
+          WHERE $2::text IS NOT NULL",
+        "INSERT INTO auth.identities (user_id, provider, subject) SELECT $1, 'github', $2",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(person).bind(UNPROVEN).execute(&mut admin).await.unwrap();
+    }
+    let host = api_host(&site.a);
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": UNPROVEN })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(UNPROVEN);
+    let verify = json!({ "email": UNPROVEN, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let left: (i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM auth_private.passwords WHERE user_id = $1), \
+                (SELECT count(*) FROM auth.identities WHERE user_id = $1 AND provider = 'github'), \
+                (SELECT email_verified FROM auth.users WHERE id = $1)",
+    )
+    .bind(person)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(left, (0, 0, true));
+    site.stack.teardown().await;
+}

@@ -47,6 +47,19 @@ pub const LEDGER_TABLES: &[&str] =
 /// Events already written for delivery: they stay as they were told.
 pub const SENT_TABLES: &[&str] = &["auth_private.outbox", "billing.outbox"];
 
+/// What a stranger may have set on a user whose address nobody proved, by
+/// `user_id` (docs/auth-parity.md rule 3): ended when an account nobody
+/// vouched for joins, and when a person's address is proven the first time
+/// (`store::user_by_verified_email`). One list, so that a table added later
+/// (factors) is ended in both.
+pub const STRANGER_TABLES: &[&str] = &[
+    "auth.identities",
+    "auth_private.project_passwords",
+    "auth_private.passwords",
+    "auth_private.sessions",
+    "auth_private.challenges",
+];
+
 /// Which way an account moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -75,14 +88,11 @@ pub fn move_statements(
         vec![("SELECT 1 FROM auth.users WHERE id IN ($1, $2) ORDER BY id FOR UPDATE".to_owned(), params![from, to])];
     if direction == (Direction::Join { vouched: false }) {
         // Rule 3: an account that was not vouched for loses what anybody may
-        // have set on it, before it becomes the person's.
-        // A holder's sessions are all of this account.
-        for table in ["auth.identities", "auth_private.project_passwords"] {
-            out.push((format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"), params![project, from]));
-        }
-        // Its waiting codes too: a stranger's address change or link would
-        // otherwise finish after the join.
-        for table in ["auth_private.sessions", "auth_private.passwords", "auth_private.challenges"] {
+        // have set on it, before it becomes the person's: a holder holds
+        // this account only, so all of its rows of these tables are the
+        // account's; its sessions, and its waiting challenges (a stranger's
+        // address change or link would otherwise finish after the join).
+        for table in STRANGER_TABLES {
             out.push((format!("DELETE FROM {table} WHERE user_id = $1"), params![from]));
         }
     }

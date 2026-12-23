@@ -327,6 +327,25 @@ pub(crate) fn give_back_bans(
     )
 }
 
+/// Marks the address `$1` proven and, the first time, ends the person's
+/// [`super::member::STRANGER_TABLES`] rows and the address's waiting codes,
+/// in one statement.
+fn first_proof_sql() -> String {
+    let ends: String = super::member::STRANGER_TABLES
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("d{i} AS (DELETE FROM {t} x USING proven WHERE x.user_id = proven.id), "))
+        .collect();
+    format!(
+        "WITH proven AS (UPDATE auth.users SET email_verified = true, updated_at = now() \
+                          WHERE email = $1 AND NOT email_verified RETURNING id), \
+              {ends}\
+              codes AS (DELETE FROM auth_private.codes c USING proven \
+                         WHERE c.email = $1 AND c.consumed_at IS NULL) \
+         SELECT count(*) FROM proven"
+    )
+}
+
 /// The user of a verified email: found, or created when `create` (sign-up
 /// allowed). The email is verified from now on and the identity recorded,
 /// and a ban kept for the address is given back.
@@ -351,10 +370,11 @@ pub async fn user_by_verified_email(
              ON CONFLICT (email) DO NOTHING",
             params![Uuid::now_v7(), email, create, project],
         ),
-        statement(
-            "UPDATE auth.users SET email_verified = true, updated_at = now() WHERE email = $1 AND NOT email_verified",
-            params![email],
-        ),
+        // The first proof of the address ends what was set before it
+        // (docs/auth-parity.md rule 3): whoever typed the address then may
+        // not own it. The code in use is consumed already; an ordinary
+        // sign-in (proven before) changes nothing here.
+        statement(&first_proof_sql(), params![email]),
         statement(
             "INSERT INTO auth.identities (user_id, provider, subject) SELECT id, $2::text, $1::text FROM auth.users \
              WHERE email = $1 ON CONFLICT DO NOTHING",
