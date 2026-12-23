@@ -163,16 +163,22 @@ pub async fn password_failed(conn: &mut Conn, user_key: &str, address_key: &str)
 }
 
 /// Claims the user's "was this you?" email of the day (auth.md "Limits"):
-/// `true` when none was sent in the last 24 h.
+/// `true` when none was sent in the last 24 h. Guesses sent together may
+/// claim at once: a lock on the key, held to the end of this one round
+/// trip's transaction, lets the second see the first one's row.
 pub async fn lockout_notice_claim(conn: &mut Conn, user_key: &str) -> DbResult<bool> {
-    conn.execute(
-        "INSERT INTO auth_private.attempts (kind, key) SELECT 'lockout_notice', decode($1, 'hex') \
-          WHERE NOT EXISTS (SELECT 1 FROM auth_private.attempts WHERE kind = 'lockout_notice' \
-                              AND key = decode($1, 'hex') AND at > now() - interval '1 day')",
-        params![user_key],
-    )
-    .await
-    .map(|n| n == 1)
+    let results = conn
+        .run(&[
+            statement("SELECT pg_advisory_xact_lock(hashtextextended('lockout_notice:' || $1, 0))", params![user_key]),
+            statement(
+                "INSERT INTO auth_private.attempts (kind, key) SELECT 'lockout_notice', decode($1, 'hex') \
+                  WHERE NOT EXISTS (SELECT 1 FROM auth_private.attempts WHERE kind = 'lockout_notice' \
+                                      AND key = decode($1, 'hex') AND at > now() - interval '1 day')",
+                params![user_key],
+            ),
+        ])
+        .await?;
+    Ok(results.last().is_some_and(|r| affected(r) == 1))
 }
 
 /// Replaces an Argon2 hash that used older parameters.

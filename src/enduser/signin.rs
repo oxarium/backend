@@ -486,8 +486,10 @@ pub(crate) async fn check_password(
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         store::password_failed(&mut conn, &user_key, &address_key).await?;
         // The failure that locks the user out: one "was this you?" a day.
+        // Guesses sent together all read the same count before their hash,
+        // so those in flight count too.
         if known
-            && check.user_failures + 1 == USER_FAILURES
+            && check.user_failures + ahead + 1 >= USER_FAILURES
             && store::lockout_notice_claim(&mut conn, &user_key).await.unwrap_or(false)
         {
             crate::enduser::notices::locked_out(state, &ctx.tenant, ctx.lang(None), email);

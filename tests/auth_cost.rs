@@ -256,6 +256,13 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     let counted = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await;
     assert!((1..=5).contains(&hashed), "hashed {hashed}, counted {counted}");
     assert_eq!(counted, hashed, "every hashed guess was counted");
+    // Sent at once, they still tell the owner once.
+    let notices = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'lockout_notice'").await;
+    if counted == 5 {
+        assert_eq!(notices, 1, "one 'was this you?' for five guesses at once");
+    } else {
+        assert!(notices <= 1, "at most one a day");
+    }
     stack.teardown().await;
 }
 
