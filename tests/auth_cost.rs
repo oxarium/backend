@@ -256,12 +256,15 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     }
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, signed_in);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, signed_in);
-    // At most the limit was hashed, and every wrong guess hashed was
-    // counted; the others were refused before hashing, without counting.
+    // At most the limit of wrong guesses was hashed, each counted; every
+    // other hash is the sign-in (once it signed in, it is no failure, so one
+    // more wrong guess may still fit under the limit). The rest were
+    // refused before hashing, without counting.
     let hashed = i64::try_from(state.passwords.hashes() - hashed_before).unwrap();
     let counted = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await;
-    assert!((1..=5).contains(&hashed), "hashed {hashed}, counted {counted}, signed in {signed_in}");
-    assert_eq!(counted, hashed - signed_in, "every wrong guess hashed was counted");
+    let seen = format!("hashed {hashed}, counted {counted}, signed in {signed_in}");
+    assert!((1..=5).contains(&counted), "{seen}");
+    assert_eq!(hashed, counted + signed_in, "every hash is a counted failure or the sign-in: {seen}");
     // Sent at once, they still tell the owner once.
     let notices = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'lockout_notice'").await;
     if counted == 5 {
