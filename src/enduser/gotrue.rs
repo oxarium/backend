@@ -263,24 +263,6 @@ fn methods(ctx: &Ctx, client: &Client) -> Methods {
     client.methods(Methods::of(&ctx.tenant.settings))
 }
 
-/// Whether an account of `project` waits for `email` without a person.
-async fn account_waits(state: &AppState, ctx: &Ctx, project: Uuid, email: &str) -> Result<bool, Error> {
-    #[derive(Deserialize)]
-    struct Waits {
-        waits: bool,
-    }
-    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let w: Waits = conn
-        .query_one(
-            "SELECT jsonb_build_object('waits', EXISTS (SELECT 1 FROM auth.consents c \
-                                                        JOIN auth.users h ON h.id = c.user_id \
-                                                       WHERE c.project_id = $1 AND c.email = $2 AND h.email IS NULL))",
-            params![project, email],
-        )
-        .await?;
-    Ok(w.waits)
-}
-
 /// Whether the project's API creates accounts: its own `signup`, else the
 /// workspace's (auth.md "Phase A client calls (A4)").
 fn signup_open(ctx: &Ctx, client: &Client) -> bool {
@@ -782,11 +764,11 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             flow: &flow.encode(),
             // Not bound to a browser (auth.md); no browser hash matches it.
             browser_hash: &token_hash(&new_token()?),
-            // An account that waits here for the address (no person yet)
-            // may sign in although sign-up is closed: no sign-up. The
-            // answer is the same either way (rule 6).
-            allow_new: flow.n || account_waits(&state, &ctx, client.row.project_id, &email).await?,
+            // Without sign-up only an address with an account here, joined
+            // or waiting, gets a code; the answer is the same (rule 6).
+            allow_new: flow.n,
             link_minutes: store::CODE_MINUTES,
+            project: Some(client.row.project_id),
             lang,
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
@@ -843,11 +825,12 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
             purpose: Purpose::Reset,
             flow: &flow.encode(),
             browser_hash: &token_hash(&new_token()?),
-            // A person with the address, or an account that waits for it
-            // here; nobody else gets a mail (the call is counted all the same).
-            allow_new: account_waits(&state, &ctx, client.row.project_id, &email).await?,
+            // Only an address with an account here, joined or waiting; nobody
+            // else gets a mail (the call is counted all the same).
+            allow_new: false,
             // A recovery link lives an hour (auth.md "Mails and their limits").
             link_minutes: 60,
+            project: Some(client.row.project_id),
             lang: ctx.lang(None),
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",

@@ -795,6 +795,10 @@ pub struct NewCode<'a> {
     /// How long the link lives (`expires_at`): sign-up 24 h, recovery 1 h,
     /// a sign-in [`CODE_MINUTES`]. The typed code lives [`CODE_MINUTES`].
     pub link_minutes: i32,
+    /// At a project's API: without `allow_new`, only an address with an
+    /// account in this project (joined or waiting) gets a live code; none:
+    /// any person of the workspace (the pages).
+    pub project: Option<Uuid>,
 }
 
 /// The mail limits of an address (auth.md "Mails and their limits"): one
@@ -847,7 +851,9 @@ pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<CodeWritt
          SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), \
                 decode($6::text, 'hex'), $7::text, now() + make_interval(mins => $9::int), \
                 CASE WHEN NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
-                      AND ($8::boolean OR EXISTS (SELECT 1 FROM auth.users WHERE email = $2)) \
+                      AND ($8::boolean \
+                           OR ($10::uuid IS NULL AND EXISTS (SELECT 1 FROM auth.users WHERE email = $2)) \
+                           OR EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = $10::uuid AND c.email = $2)) \
                      THEN NULL ELSE now() END \
           WHERE {allowed} \
          RETURNING jsonb_build_object('live', consumed_at IS NULL)",
@@ -865,7 +871,8 @@ pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<CodeWritt
                 c.browser_hash,
                 c.flow,
                 c.allow_new,
-                c.link_minutes
+                c.link_minutes,
+                c.project
             ],
         )
         .await?;

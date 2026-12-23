@@ -298,6 +298,7 @@ async fn send_nonce(state: &AppState, ctx: &Ctx) -> Result<(), Refused> {
             flow: &flow,
             allow_new: true,
             link_minutes: store::CODE_MINUTES,
+            project: Some(project),
         },
     )
     .await?;

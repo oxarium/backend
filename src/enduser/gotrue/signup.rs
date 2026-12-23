@@ -384,6 +384,7 @@ async fn mail(
         allow_new: true,
         // A sign-up's link lives 24 h, a sign-in's as long as its code.
         link_minutes: if purpose == Purpose::SignUp { 24 * 60 } else { store::CODE_MINUTES },
+        project: Some(client.row.project_id),
         lang: ctx.lang(None),
         app: &client.branding.app_name,
         link_path: "/auth/v1/verify",

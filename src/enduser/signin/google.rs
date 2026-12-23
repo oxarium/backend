@@ -426,6 +426,7 @@ async fn send_code(
             // makes the person (`link_verify`).
             allow_new: c.signup_open(ctx),
             link_minutes: store::CODE_MINUTES,
+            project: None,
         },
     )
     .await?;

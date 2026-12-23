@@ -745,6 +745,7 @@ async fn send_code(
             browser_hash: &token_hash(pre),
             allow_new: purpose != Purpose::Reset && c.signup_open(ctx),
             link_minutes: store::CODE_MINUTES,
+            project: None,
             lang: c.lang,
             app: c.app_name(ctx),
             link_path: "/signin/link",
@@ -767,6 +768,8 @@ pub(crate) struct CodeRequest<'a> {
     pub allow_new: bool,
     /// How long the link lives ([`store::NewCode::link_minutes`]).
     pub link_minutes: i32,
+    /// [`store::NewCode::project`].
+    pub project: Option<Uuid>,
     pub lang: Lang,
     pub app: &'a str,
     /// Path of the magic link on the sign-in host (`?token=` is appended).
@@ -818,6 +821,7 @@ pub(crate) async fn mail_code(
             flow: r.flow,
             allow_new: r.allow_new,
             link_minutes: r.link_minutes,
+            project: r.project,
         },
     )
     .await?;

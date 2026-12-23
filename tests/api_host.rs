@@ -2045,3 +2045,29 @@ async fn a_closed_project_takes_no_new_account() {
     admin.close().await.ok();
     site.stack.teardown().await;
 }
+
+/// auth.md "Recovery" and rule 6: `recover`, and `signInWithOtp` without new sign-ups, mail only an address with an
+/// account in this project. A person of the workspace without one gets no code and the same answer.
+#[tokio::test]
+async fn only_an_account_here_gets_a_recovery_mail() {
+    let site = site().await;
+    const ELSEWHERE: &str = "elsewhere@example.test";
+    site.stack.user(ELSEWHERE).await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let live = |email: &str| {
+        format!("SELECT count(*) FROM auth_private.codes WHERE email = '{email}' AND consumed_at IS NULL")
+    };
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": ELSEWHERE }))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar(&live(ELSEWHERE)).await, 0, "no recovery code for a person without an account here");
+    site.age_mails().await;
+    let otp = json!({ "email": ELSEWHERE, "create_user": false });
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(otp)).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar(&live(ELSEWHERE)).await, 0, "no sign-in code without sign-up either");
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.stack.scalar(&live(EMAIL)).await, 1, "an account here gets one");
+    site.stack.teardown().await;
+}
