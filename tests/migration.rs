@@ -185,7 +185,8 @@ async fn seed_source_with(extra: &str) -> Source {
     let mut admin = PgConnection::connect(&pg.admin_url).await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET password_encryption = 'scram-sha-256'; CREATE ROLE {name} LOGIN PASSWORD '{SOURCE_PASSWORD}'; \
-         DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
+         DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;"
     )))
     .execute(&mut admin)
     .await
