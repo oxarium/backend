@@ -2269,3 +2269,21 @@ async fn two_confirmations_at_once_make_one_change() {
     assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
     site.stack.teardown().await;
 }
+
+/// `@supabase/ssr` asks an address change with PKCE: both mails carry the challenge, and the half that completes
+/// the change answers with `?code=` for the browser that asked.
+#[tokio::test]
+async fn an_address_change_with_pkce_ends_in_a_code() {
+    let site = site().await;
+    const NEW: &str = "ana.pkce@example.test";
+    let verifier = "a-verifier-of-the-browser-that-asked-for-the-change-0123456789";
+    let pkce = json!({ "code_challenge": s256(verifier), "code_challenge_method": "s256" });
+    ask_change(&site, NEW, pkce).await;
+    let (to_new, _) = site.mail(NEW);
+    assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+    let r = site.exchange_link(EMAIL, verifier).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(site.get_user(&site.a, "", &access).await.body["email"], NEW);
+    site.stack.teardown().await;
+}

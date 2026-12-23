@@ -32,6 +32,9 @@ struct UpdateBody {
     nonce: Option<String>,
     email: Option<String>,
     phone: Option<String>,
+    /// PKCE for an address change's links (`@supabase/ssr` sends it).
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
 }
 
 pub(super) async fn update_user(
@@ -103,7 +106,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     if let Some(new) = new_email.filter(|new| look.email.as_deref() != Some(new.as_str())) {
         let redirect =
             super::redirect_of(ctx, &client, super::query(raw_query).get("redirect_to").map(String::as_str))?;
-        keep = request_change(state, ctx, &client, (token.user_id, token.session_id), &look, &new, redirect).await?;
+        let pkce = super::pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())?;
+        let to = Target { redirect, pkce };
+        keep = request_change(state, ctx, &client, (token.user_id, token.session_id), &look, &new, to).await?;
         asked_change = Some(new);
     }
     let column = store::metadata_column(preview);
@@ -163,6 +168,13 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
     Err(Error::new(StatusCode::CONFLICT, "conflict", msg).into())
 }
 
+/// Where an address change's links lead: the redirect, and the PKCE
+/// challenge of the browser that asked, if any.
+struct Target {
+    redirect: String,
+    pkce: Option<String>,
+}
+
 /// `updateUser({ email })` (auth.md "`updateUser`"): a code and a link to
 /// the new address and, when the account has a confirmed one, to the
 /// current address too; the change is made when both are confirmed. The
@@ -175,7 +187,7 @@ async fn request_change(
     (sub, session): (Uuid, Uuid),
     look: &store::PasswordChangeLook,
     new: &str,
-    redirect: String,
+    to: Target,
 ) -> Result<Vec<Uuid>, Refused> {
     let current = look.email.as_deref().filter(|_| look.confirmed);
     let (new_id, current_id) = {
@@ -192,9 +204,11 @@ async fn request_change(
     for (to, id) in mails {
         let flow = super::LinkFlow {
             c: client.id().to_owned(),
-            r: redirect.clone(),
+            r: to.redirect.clone(),
             e: super::env_of(ctx).as_str().to_owned(),
-            ch: None,
+            // Both mails carry it; the half that completes the change opens
+            // the session with `?code=` for the browser that asked.
+            ch: to.pkce.clone(),
             n: false,
             p: ctx.preview(),
             s: None,
