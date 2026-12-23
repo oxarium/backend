@@ -137,14 +137,14 @@ async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppRe
         environments: environments
             .iter()
             .map(|env| {
-                let (state, state_reason) = environment_state(row.enabled, env);
+                let (env_state, state_reason) = environment_state(row.enabled, env);
                 DataApiEnvironment {
                     environment_id: env.environment_id,
                     name: env.name.clone(),
                     kind: env.kind.clone(),
                     database_id: env.database_id,
                     url: environment_url(state, label.as_deref(), env),
-                    state,
+                    state: env_state,
                     state_reason,
                 }
             })
