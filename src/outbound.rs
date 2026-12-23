@@ -221,6 +221,8 @@ async fn resolve(allow: &[String], host: &str, port: u16) -> Result<(SocketAddr,
 /// Returns the stream and whether the operator exempted `host[:port]`
 /// (`OUTBOUND_ALLOW_HOSTS`): only then may a caller go without TLS.
 pub async fn connect(state: &AppState, host: &str, port: u16) -> Result<(TcpStream, bool), FetchError> {
+    // Another server: a background pass gives its turn back first (`turns.rs`).
+    crate::turns::outside();
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let (addr, exempt) = resolve(&state.config.outbound_allow, host, port).await?;
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -270,12 +272,16 @@ pub fn tls_with_roots(extra: Vec<CertificateDer<'static>>) -> Result<TlsConnecto
 /// Whether the control plane would call `url` now: scheme, no credentials,
 /// and every address the name resolves to is public (or exempt).
 pub async fn check(state: &AppState, url: &str) -> Result<(), FetchError> {
+    // Another server: a background pass gives its turn back first (`turns.rs`).
+    crate::turns::outside();
     let url: url::Url = url.parse().map_err(|_| FetchError::Url("not a URL"))?;
     target(&state.config.outbound_allow, &url).await.map(|_| ())
 }
 
 /// Sends `request`. Redirects are returned, not followed.
 pub async fn fetch(state: &AppState, request: Request<'_>) -> Result<Response, FetchError> {
+    // Another server: a background pass gives its turn back first (`turns.rs`).
+    crate::turns::outside();
     let timeout = request.timeout;
     tokio::time::timeout(timeout, send(&state.config.outbound_allow, request)).await.map_err(|_| FetchError::Timeout)?
 }
@@ -327,6 +333,8 @@ async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchE
 /// chose itself (an HTTP router's `internal` listener), with `Host` taken
 /// from the URL. No name is resolved; redirects are returned.
 pub async fn fetch_at(addr: SocketAddr, request: Request<'_>) -> Result<Response, FetchError> {
+    // Another server: a background pass gives its turn back first (`turns.rs`).
+    crate::turns::outside();
     let timeout = request.timeout;
     let call = async {
         let url: url::Url = request.url.parse().map_err(|_| FetchError::Url("not a URL"))?;

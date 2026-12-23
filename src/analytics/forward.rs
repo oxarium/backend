@@ -583,6 +583,8 @@ pub async fn call_as(
     body: Option<Bytes>,
     timeout: Duration,
 ) -> Result<ShardAnswer, String> {
+    // Another server: a background pass gives its turn back first (`turns.rs`).
+    crate::turns::outside();
     let mut request = hyper::Request::builder().method(method).uri(path).header(hyper::header::HOST, "oxa-analytics");
     if body.is_some() {
         request = request.header(hyper::header::CONTENT_TYPE, content_type);

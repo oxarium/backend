@@ -20,8 +20,15 @@
 //!   and go on without waiting, inside the turn already held.
 //! - A turn is given back when it is dropped, also when the pass fails or is
 //!   refused a connection.
+//! - The ways out to other servers call [`outside`] first (`outbound`, the
+//!   S3 client, the analytics forwarder, Workspace DB connections, password
+//!   hashes): it ends the turn of the task that calls, so a pass never makes
+//!   the others wait on a slow server. The rest of that pass runs without a
+//!   turn; it does not take one again, so it never waits for a turn while it
+//!   holds row locks another pass may wait for.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -36,15 +43,23 @@ pub struct Turns {
     size: usize,
 }
 
-/// One turn, given back when dropped.
+/// One turn, given back when dropped (or earlier, by [`outside`]).
 #[must_use = "a turn is given back when it is dropped"]
 pub struct Turn {
+    /// The task and the number of its turn, when it runs in a task: the permit is in [`HOLDERS`].
+    held: Option<(Id, u64)>,
+    /// The permit, outside a task.
     _permit: Option<OwnedSemaphorePermit>,
-    task: Option<Id>,
 }
 
-/// The tasks that hold a turn now.
-static HOLDERS: Mutex<Option<HashSet<Id>>> = Mutex::new(None);
+/// The tasks that hold a turn now, with the number of the turn and its permit.
+static HOLDERS: Mutex<Option<HashMap<Id, (u64, OwnedSemaphorePermit)>>> = Mutex::new(None);
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+fn holders<T>(f: impl FnOnce(&mut HashMap<Id, (u64, OwnedSemaphorePermit)>) -> T) -> T {
+    let mut guard = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+    f(guard.get_or_insert_with(HashMap::new))
+}
 
 impl Turns {
     /// `max_connections.div_ceil(5)` turns, at least one.
@@ -66,26 +81,28 @@ impl Turns {
     /// Waits for a turn.
     pub async fn take(&self) -> Turn {
         let task = tokio::task::try_id();
-        if let Some(task) = task
-            && holds(task)
-        {
+        if task.is_some_and(holds) {
             if cfg!(debug_assertions) {
                 panic!("a second background turn in one task: it would wait for itself");
             }
             tracing::error!("a second background turn in one task; going on in the first");
-            return Turn { _permit: None, task: None };
+            return Turn { held: None, _permit: None };
         }
         // The semaphore is never closed.
         let permit = self.permits.clone().acquire_owned().await.ok();
-        if let Some(task) = task {
-            HOLDERS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashSet::new).insert(task);
+        match (task, permit) {
+            (Some(task), Some(permit)) => {
+                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+                holders(|h| h.insert(task, (number, permit)));
+                Turn { held: Some((task, number)), _permit: None }
+            }
+            (_, permit) => Turn { held: None, _permit: permit },
         }
-        Turn { _permit: permit, task }
     }
 }
 
 fn holds(task: Id) -> bool {
-    HOLDERS.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|holders| holders.contains(&task))
+    holders(|h| h.contains_key(&task))
 }
 
 /// Whether the current task holds a turn.
@@ -93,12 +110,21 @@ pub fn held() -> bool {
     tokio::task::try_id().is_some_and(holds)
 }
 
+/// Ends the current task's turn, if it holds one: call before talking to
+/// another server, hashing a password or sleeping.
+pub fn outside() {
+    if let Some(task) = tokio::task::try_id() {
+        let ended = holders(|h| h.remove(&task));
+        drop(ended);
+    }
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(task) = self.task
-            && let Some(holders) = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
-        {
-            holders.remove(&task);
+        if let Some((task, number)) = self.held {
+            let ended =
+                holders(|h| if h.get(&task).is_some_and(|(held, _)| *held == number) { h.remove(&task) } else { None });
+            drop(ended);
         }
     }
 }
@@ -125,6 +151,27 @@ mod tests {
             assert!(held());
             assert_eq!(inner.available(), 0);
             drop(turn);
+            assert!(!held());
+        })
+        .await
+        .unwrap();
+        assert_eq!(turns.available(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_outside_ends_the_turn_and_a_later_one_is_its_own() {
+        let turns = Arc::new(Turns::new(5));
+        let inner = turns.clone();
+        tokio::spawn(async move {
+            let first = inner.take().await;
+            outside();
+            assert!(!held());
+            assert_eq!(inner.available(), 1, "given back before the call");
+            // Not nested: the first one ended.
+            let second = inner.take().await;
+            drop(first);
+            assert!(held(), "dropping the ended turn leaves the new one");
+            drop(second);
             assert!(!held());
         })
         .await
