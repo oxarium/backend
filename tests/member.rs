@@ -105,11 +105,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
 
     // Leaving, with a ban of the person that still lasts: a holder of its own takes the account,
     // the person keeps the other project, and the ban is on both.
-    sqlx::query("UPDATE auth.users SET banned_until = now() + interval '1 day', banned_reason = 'spam' WHERE id = $1")
-        .bind(person)
-        .execute(&mut admin)
-        .await
-        .unwrap();
+    oxarium_backend::enduser::users::set_ban(&mut conn, person, Some("spam")).await.unwrap().unwrap();
     let Left::Holder(new) = member::leave(&mut conn, p, person).await.unwrap() else { panic!("a holder") };
     let row: (Uuid, Option<Uuid>) = sqlx::query_as(
         "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'vera@example.test'",
@@ -119,13 +115,14 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     .await
     .unwrap();
     assert_eq!(row, (new, Some(holder)), "the same account id, a new holder");
-    let banned: bool = sqlx::query_scalar("SELECT banned_until > now() FROM auth.users WHERE id = $1")
-        .bind(new)
-        .fetch_one(&mut admin)
-        .await
-        .unwrap();
+    let banned: bool =
+        sqlx::query_scalar("SELECT status = 'banned' AND banned_reason = 'spam' FROM auth.users WHERE id = $1")
+            .bind(new)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
     assert!(banned, "the ban goes along");
-    let banned: bool = sqlx::query_scalar("SELECT banned_until > now() FROM auth.users WHERE id = $1")
+    let banned: bool = sqlx::query_scalar("SELECT status = 'banned' FROM auth.users WHERE id = $1")
         .bind(person)
         .fetch_one(&mut admin)
         .await
@@ -148,6 +145,30 @@ async fn an_account_joins_and_leaves_with_its_rows() {
         .unwrap();
     assert_eq!(kept, 1, "the other project stays the person's");
 
+    // A ban that ended goes nowhere: the holder is active, not banned for good.
+    let ended = stack.user("ended@example.test").await;
+    stack.join(p, &[ended]).await;
+    stack.join(q, &[ended]).await;
+    sqlx::query("UPDATE auth.users SET status = 'banned', banned_until = now() - interval '1 day' WHERE id = $1")
+        .bind(ended)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let Left::Holder(free) = member::leave(&mut conn, p, ended).await.unwrap() else { panic!("a holder") };
+    let status: (String, Option<String>) =
+        sqlx::query_as("SELECT status, banned_until::text FROM auth.users WHERE id = $1")
+            .bind(free)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(status, ("active".to_owned(), None));
+
+    // A person with a lasting ban keeps their address: the account gets a holder.
+    let banned = stack.user("banned@example.test").await;
+    stack.join(p, &[banned]).await;
+    oxarium_backend::enduser::users::set_ban(&mut conn, banned, Some("spam")).await.unwrap().unwrap();
+    assert!(matches!(member::leave(&mut conn, p, banned).await.unwrap(), Left::Holder(_)));
+
     // A person with nothing but this account is not left: the row loses its address.
     assert_eq!(member::leave(&mut conn, p, alone).await.unwrap(), Left::Kept);
     let email: Option<String> = sqlx::query_scalar("SELECT email FROM auth.users WHERE id = $1")
@@ -157,6 +178,35 @@ async fn an_account_joins_and_leaves_with_its_rows() {
         .unwrap();
     assert_eq!(email, None);
     assert_eq!(member::leave(&mut conn, q, alone).await.unwrap(), Left::NoAccount);
+
+    // Not vouched for: what a stranger may have started ends before the join, waiting codes too.
+    let stranger = Uuid::now_v7();
+    let target = stack.user("owner@example.test").await;
+    sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)")
+        .bind(stranger)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by) \
+         VALUES ($1, $2, 'owner@example.test', 'outside')",
+        "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, expires_at) \
+         VALUES (gen_random_uuid(), 'email_change_new', $2, $1, 'thief@example.test', now() + interval '1 day')",
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($2, $1, 'stranger')",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(stranger).bind(q).execute(&mut admin).await.unwrap();
+    }
+    member::join(&mut conn, q, stranger, target, false).await.unwrap();
+    for table in ["auth_private.challenges", "auth_private.project_passwords"] {
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE user_id IN ($1, $2)")))
+                .bind(stranger)
+                .bind(target)
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "{table}: nothing of the stranger's goes along");
+    }
     drop(conn);
     admin.close().await.ok();
     stack.teardown().await;

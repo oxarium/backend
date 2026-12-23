@@ -71,7 +71,9 @@ pub fn move_statements(
         for table in ["auth.identities", "auth_private.project_passwords"] {
             out.push((format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"), params![project, from]));
         }
-        for table in ["auth_private.sessions", "auth_private.passwords"] {
+        // Its waiting codes too: a stranger's address change or link would
+        // otherwise finish after the join.
+        for table in ["auth_private.sessions", "auth_private.passwords", "auth_private.challenges"] {
             out.push((format!("DELETE FROM {table} WHERE user_id = $1"), params![from]));
         }
     }
@@ -83,7 +85,7 @@ pub fn move_statements(
     ));
     // Sessions of this project, and those only its tokens hang on.
     out.push((
-        "UPDATE auth_private.sessions s SET user_id = $3 \
+        "UPDATE auth_private.sessions s SET user_id = $3, project_id = $1 \
           WHERE s.user_id = $2 \
             AND (s.project_id = $1 \
                  OR (s.project_id IS NULL \
@@ -163,9 +165,18 @@ pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vo
 
 /// "Nothing but this account" (docs/auth-parity.md "How leaving is stored"):
 /// no other project, no password, identity or shared attribute of the
-/// workspace, and no balance in a ledger that the workspace shares. SQL with
+/// workspace, no balance in a ledger that the workspace shares, and no ban of
+/// the person that still lasts (the address would be free of it). SQL with
 /// `$1` the person and `$2` the project.
-pub const NOTHING_BUT_THIS_ACCOUNT: &str = "\
+pub fn nothing_but_this_account() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $1 AND {status} = 'banned') AND {rest}",
+        status = crate::enduser::store::PERSON_STATUS,
+        rest = NOTHING_ELSE
+    )
+}
+
+const NOTHING_ELSE: &str = "\
     NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1 AND c.project_id <> $2) \
     AND NOT EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = $1) \
     AND NOT EXISTS (SELECT 1 FROM auth.identities i WHERE i.user_id = $1 AND i.project_id IS NULL) \
@@ -188,43 +199,57 @@ pub enum Left {
 /// Makes the account of `project` leave `person`. A ban of the person that
 /// still lasts goes along, and stays with the person too: a project's key
 /// must not lift what the workspace decided by changing an address. Two
-/// round trips, one transaction.
+/// round trips, one transaction: the lock first, then the question, so that
+/// the answer is read after the lock was granted.
 pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Left> {
     #[derive(serde::Deserialize)]
     struct Found {
         account: bool,
         alone: bool,
     }
-    conn.begin().await?;
-    let found: Found = conn
-        .query_one(
-            &format!(
-                "SELECT jsonb_build_object( \
-                   'account', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2), \
-                   'alone', {NOTHING_BUT_THIS_ACCOUNT}) \
-                   FROM (SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE) locked"
-            ),
-            params![person, project],
-        )
+    let ask = format!(
+        "SELECT jsonb_build_object( \
+           'account', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2), \
+           'alone', {})",
+        nothing_but_this_account()
+    );
+    let results = conn
+        .run(&[
+            statement("BEGIN", Vec::new()),
+            statement("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE", params![person]),
+            statement(&ask, params![person, project]),
+        ])
         .await?;
-    if !found.account {
+    let found = results.last().map(crate::wsdb::rows::<Found>).transpose()?.and_then(|r| r.into_iter().next());
+    let Some(found) = found.filter(|f| f.account) else {
         conn.rollback().await?;
         return Ok(Left::NoAccount);
-    }
+    };
     if found.alone {
-        conn.execute("UPDATE auth.users SET email = NULL, updated_at = now() WHERE id = $1", params![person]).await?;
+        // The row is the holder now; its sessions are the account's.
+        conn.run(&[
+            statement("UPDATE auth.users SET email = NULL, updated_at = now() WHERE id = $1", params![person]),
+            statement(
+                "UPDATE auth_private.sessions SET project_id = $2 WHERE user_id = $1 AND project_id IS NULL",
+                params![person, project],
+            ),
+        ])
+        .await?;
         conn.commit().await?;
         return Ok(Left::Kept);
     }
     let holder = Uuid::now_v7();
+    // Only a ban that still lasts goes along, with all three columns.
+    let lasting = format!("{} = 'banned'", crate::enduser::store::PERSON_STATUS);
     let mut statements = vec![(
-        "INSERT INTO auth.users (id, email, email_verified, status, banned_reason, banned_until) \
-         SELECT $1, NULL, false, \
-                CASE WHEN p.status = 'banned' THEN 'banned' ELSE 'active' END, \
-                CASE WHEN p.status = 'banned' OR p.banned_until > now() THEN p.banned_reason END, \
-                CASE WHEN p.banned_until > now() THEN p.banned_until END \
-           FROM auth.users p WHERE p.id = $2"
-            .to_owned(),
+        format!(
+            "INSERT INTO auth.users (id, email, email_verified, status, banned_reason, banned_until) \
+             SELECT $1, NULL, false, \
+                    CASE WHEN {lasting} THEN 'banned' ELSE 'active' END, \
+                    CASE WHEN {lasting} THEN u.banned_reason END, \
+                    CASE WHEN {lasting} THEN u.banned_until END \
+               FROM auth.users u WHERE u.id = $2",
+        ),
         params![holder, person],
     )];
     statements.extend(move_statements(project, person, holder, Direction::Leave));
