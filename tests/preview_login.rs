@@ -37,6 +37,22 @@ fn login_of(url: &str) -> (String, String) {
     (user.split_once('.').unwrap().0.to_owned(), password.to_owned())
 }
 
+/// `database.credentials_rotated` of the project: (actor type, role, cause), oldest first.
+async fn rotations(app: &TestApp, project: Uuid) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT actor_type, metadata->>'role', metadata->>'cause' FROM audit_events \
+          WHERE action = 'database.credentials_rotated' AND project_id = $1 ORDER BY id",
+    )
+    .bind(project)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap()
+}
+
+fn event(actor: &str, role: &str, cause: &str) -> (String, String, String) {
+    (actor.to_owned(), role.to_owned(), cause.to_owned())
+}
+
 /// The project's entry in the Workspace DB's spec.
 async fn spec_entry(stack: &Stack, role: &str) -> Value {
     stack.pass().await;
@@ -103,6 +119,15 @@ async fn previews_read_with_a_login_of_their_own() {
     let after = spec_entry(&stack, &role).await;
     assert_ne!(after["preview_verifier"].as_str().unwrap(), rotated_verifier);
     assert_eq!(variable(app, prod).await, production);
+    // Each way is audited, in its own transaction, the platform's as `system`.
+    assert_eq!(
+        rotations(app, project).await,
+        [
+            event("system", "preview", "first_preview"),
+            event("account", "preview", "requested"),
+            event("system", "preview", "last_preview_deleted"),
+        ]
+    );
 
     stack.teardown().await;
 }
@@ -140,6 +165,11 @@ async fn earlier_previews_get_the_login_and_production_a_new_password() {
     // Once: the next tick finds nothing to do.
     oxarium_backend::service::databases::preview_logins_tick(&app.state).await;
     assert_eq!(variable(app, prod).await, now);
+    let events = rotations(app, project).await;
+    assert_eq!(
+        events[events.len() - 2..],
+        [event("system", "preview", "previews_moved"), event("system", "project", "previews_held_its_password")]
+    );
 
     stack.teardown().await;
 }
@@ -174,5 +204,48 @@ async fn an_older_agent_gets_no_preview_login_until_it_knows_one() {
     let role = login_of(&production).0;
     assert_eq!(login_of(&variable(app, preview).await).0, format!("{role}_preview"));
     assert_ne!(login_of(&variable(app, prod).await).1, login_of(&production).1);
+    stack.teardown().await;
+}
+
+/// Whether every stored spec of the Workspace DB carries a `preview_verifier`.
+async fn stored(stack: &Stack) -> bool {
+    let specs: Vec<Value> = sqlx::query_scalar("SELECT spec FROM instances WHERE database_id = $1")
+        .bind(stack.db_id)
+        .fetch_all(&stack.app.db)
+        .await
+        .unwrap();
+    assert!(!specs.is_empty());
+    specs
+        .iter()
+        .all(|s| s["workspace"]["projects"].as_array().unwrap().iter().any(|p| p["preview_verifier"].is_string()))
+}
+
+/// A login that exists while its node's agent does not know it yet (its first instance landed on
+/// an older node): after the agent's update, maintenance builds the spec again with it.
+#[tokio::test]
+async fn an_agent_update_brings_the_preview_login_into_the_spec() {
+    let stack = Stack::start().await;
+    let app = &stack.app;
+    let owner = &stack.owner.auth;
+    let (project, _) = app.create_project(owner, stack.owner.workspace_id, "shop").await;
+    app.create_environment(owner, project, "pr-1").await;
+    oxarium_backend::db::controller::respec_learned(&app.state).await;
+    assert!(stored(&stack).await, "the agent knows the field");
+
+    sqlx::query("UPDATE nodes SET agent_version = '0.2.0'").execute(&app.db).await.unwrap();
+    oxarium_backend::db::controller::respec_learned(&app.state).await;
+    assert!(!stored(&stack).await, "an older agent would refuse the whole spec");
+    oxarium_backend::db::controller::respec_learned(&app.state).await;
+    assert!(!stored(&stack).await);
+
+    sqlx::query("UPDATE nodes SET agent_version = '0.3.0'").execute(&app.db).await.unwrap();
+    oxarium_backend::db::controller::respec_learned(&app.state).await;
+    assert!(stored(&stack).await, "built again once the agent knows the field");
+    let behind: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE specs_built_for IS DISTINCT FROM agent_version")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(behind, 0);
     stack.teardown().await;
 }

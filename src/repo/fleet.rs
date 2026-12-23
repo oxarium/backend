@@ -248,6 +248,30 @@ pub async fn notify_scheduler(conn: &mut PgConnection) -> Result<(), sqlx::Error
 /// writes instance or operation rows must hold their nodes' locks before it
 /// touches them, or the two deadlock. `FOR NO KEY UPDATE` is the lock an
 /// `UPDATE` of non-key columns takes, so it does not block foreign-key checks.
+/// Nodes whose agent reports another version than their database specs were last built for
+/// (`specs_built_for`, [`crate::db::controller::respec_learned`]).
+pub async fn specs_out_of_date(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, agent_version FROM nodes \
+          WHERE status <> 'removed' AND agent_version IS NOT NULL AND specs_built_for IS DISTINCT FROM agent_version \
+          ORDER BY id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Records that the node's database specs were built for `version`; nothing when the node has
+/// reported yet another version since.
+pub async fn set_specs_built_for(db: impl PgExecutor<'_>, id: Uuid, version: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE nodes SET specs_built_for = $2 WHERE id = $1 AND agent_version = $2")
+        .bind(id)
+        .bind(version)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// The agent versions of nodes (a node that never reported one is missing).
 pub async fn agent_versions(
     db: impl PgExecutor<'_>,

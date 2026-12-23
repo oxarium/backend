@@ -116,6 +116,39 @@ pub async fn plan_changed(state: &AppState, workspace_id: Uuid) -> AppResult<()>
     Ok(())
 }
 
+/// Maintenance: the database specs of nodes whose agent reports another version than they were
+/// built for. A field that older agents refuse goes only to an agent that knows it
+/// ([`crate::fleet::agent_knows`]: `preview_verifier`, later `data_api`), and nothing else would
+/// build the spec again after the agent's update, so this does, for every such field at once.
+pub async fn respec_learned(state: &AppState) {
+    let nodes = match repo::fleet::specs_out_of_date(&state.db, 20).await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            tracing::warn!(error = %err, "respec after agent updates: listing failed");
+            return;
+        }
+    };
+    for (node_id, version) in nodes {
+        let done: AppResult<()> = async {
+            for database_id in repo::databases::on_node(&state.db, node_id).await? {
+                let mut tx = state.db.begin().await?;
+                match repo::databases::lock_one(&mut tx, database_id).await? {
+                    Some(row) if row.status != "deleting" => {}
+                    _ => continue,
+                }
+                let bumped = respec(&mut tx, state, database_id).await?;
+                Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
+            }
+            repo::fleet::set_specs_built_for(&state.db, node_id, &version).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = done {
+            tracing::warn!(%node_id, error = ?err, "respec after an agent update failed");
+        }
+    }
+}
+
 /// Rebuilds the specs of a database's instances (its row locked by the
 /// caller); returns the bumped node generations.
 pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid) -> AppResult<Vec<(Uuid, i64)>> {

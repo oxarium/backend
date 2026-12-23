@@ -1210,6 +1210,16 @@ pub struct DbInstanceRow {
     pub generation_since: OffsetDateTime,
 }
 
+/// The databases with an instance on a node.
+pub async fn on_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT database_id FROM instances WHERE node_id = $1 AND database_id IS NOT NULL ORDER BY 1",
+    )
+    .bind(node_id)
+    .fetch_all(db)
+    .await
+}
+
 pub async fn instances_of(conn: &mut PgConnection, database_id: Uuid) -> Result<Vec<DbInstanceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, node_id, volume_id, generation, desired_state, state, state_generation, message, address, spec, \

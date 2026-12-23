@@ -46,6 +46,8 @@ pub async fn run_once(state: &AppState) {
     crate::analytics::digest::tick(state).await;
     crate::service::analytics_delivery::tick(state).await;
     crate::imports::maintenance(state).await;
+    // Specs again for agents that learned a field (before the preview logins, which wait for it).
+    crate::db::controller::respec_learned(state).await;
     // Previews from before previews had a Workspace DB login of their own.
     crate::service::databases::preview_logins_tick(state).await;
     crate::platform::maintenance(state).await;
