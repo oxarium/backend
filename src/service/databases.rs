@@ -1065,6 +1065,7 @@ pub async fn update(
             json!({
                 "tier": { "from": row.tier, "to": sizing.tier },
                 "memory_bytes": { "from": row.memory_bytes, "to": sizing.memory_bytes },
+                "sleep_after_s": { "from": row.sleep_after_s, "to": sizing.sleep_after_s },
             }),
         )
         .await?;
@@ -1100,7 +1101,7 @@ fn does_not_fit(row: &DatabaseRow, change: &SizeChange) -> AppError {
 /// self-hosted servers only, and only from an operator; checked before
 /// anything is stored.
 async fn size_change(state: &AppState, caller: &Caller, req: &UpdateDatabaseRequest) -> AppResult<Option<SizeChange>> {
-    if req.memory_bytes.is_none() && req.tier.is_none() {
+    if req.memory_bytes.is_none() && req.tier.is_none() && req.sleep_after_s.is_none() {
         return Ok(None);
     }
     if state.config.cloud() || state.config.platform.enabled {
@@ -1108,6 +1109,9 @@ async fn size_change(state: &AppState, caller: &Caller, req: &UpdateDatabaseRequ
         let mut plan = Validator::new();
         if req.memory_bytes.is_some() {
             plan.error("memory_bytes", "follows_plan");
+        }
+        if req.sleep_after_s.is_some() {
+            plan.error("sleep_after_s", "follows_plan");
         }
         if req.tier.is_some() {
             plan.error("tier", "follows_plan");
@@ -1135,8 +1139,13 @@ async fn size_change(state: &AppState, caller: &Caller, req: &UpdateDatabaseRequ
     if req.memory_bytes.is_some_and(|m| !(134_217_728..=34_359_738_368).contains(&m)) {
         v.error("memory_bytes", "out_of_range");
     }
+    if let Some(Some(s)) = req.sleep_after_s
+        && !(60..=86_400).contains(&s)
+    {
+        v.error("sleep_after_s", "out_of_range");
+    }
     v.finish()?;
-    Ok(Some(SizeChange { tier, memory_bytes: req.memory_bytes, sleep_after_s: None }))
+    Ok(Some(SizeChange { tier, memory_bytes: req.memory_bytes, sleep_after_s: req.sleep_after_s }))
 }
 
 async fn audit_db(

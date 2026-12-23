@@ -427,6 +427,9 @@ pub struct UpdateDatabaseRequest {
     /// Self-hosted servers, operators only (database.md "Self-hosted servers").
     pub memory_bytes: Option<i64>,
     pub tier: Option<String>,
+    /// Self-hosted servers, operators only, as `memory_bytes`. `Some(None)`: never sleeps.
+    #[serde(default, deserialize_with = "double_option")]
+    pub sleep_after_s: Option<Option<i64>>,
 }
 
 /// `POST /v1/databases/{id}/connection/reveal`: exactly one of the two.
