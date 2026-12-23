@@ -3662,6 +3662,46 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     .await
     .unwrap();
     assert_eq!(filled, [Some(production), Some(production)], "both logins of the project");
+    // An app asks for one user's grants on every request: with many other
+    // users' grants, production's login still reads by the index.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!(
+            "INSERT INTO billing.entitlements (id, project_id, environment_id, user_id, entitlement, source) \
+             SELECT gen_random_uuid(), '{project}', '{production}', gen_random_uuid(), 'pro', 'manual' \
+               FROM generate_series(1, 20000)"
+        ),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::raw_sql("ANALYZE billing.entitlements; ANALYZE auth.consents; ANALYZE auth.project_roles")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role_a}"))).execute(&mut *tx).await.unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN SELECT entitlement FROM billing.entitlements_view WHERE user_id = '{user_id}'"
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    let plan = plan.join("\n");
+    assert!(plan.contains("entitlements_user_idx"), "by the index: {plan}");
+    assert!(!plan.contains("Seq Scan on entitlements"), "not the whole table: {plan}");
+    assert_eq!(
+        read_as(
+            &mut admin,
+            &role_a,
+            &format!("SELECT entitlement FROM billing.entitlements_view WHERE user_id = '{user_id}'")
+        )
+        .await
+        .unwrap(),
+        "{\"entitlement\":\"pro\"}",
+        "still ana's own"
+    );
 
     // Bans: a person's that ended a minute ago reads `active`, one without
     // an end stays `banned`, and a project's own shows in that project only.
