@@ -17,6 +17,7 @@ pub mod http_router;
 pub mod providers;
 pub mod router;
 pub mod s3;
+pub mod sign_in_host;
 pub mod stack;
 pub mod web;
 
