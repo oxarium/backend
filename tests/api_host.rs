@@ -1,6 +1,6 @@
 //! The project's API host (auth.md "The project's API host"): `<ref>.<APPS_DOMAIN>` serves GoTrue's
 //! calls for one project; the host decides the project and `/preview/<name>` the environment, and
-//! nothing else does. The six tests of the contract, and the mailed link's page.
+//! nothing else does. The seven tests of the contract, and the mailed link's page.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -472,5 +472,87 @@ async fn the_mailed_link_page_is_used_from_its_own_origin_only() {
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     let location = r.headers["location"].to_str().unwrap();
     assert!(location.starts_with(CALLBACK), "{location}");
+    site.stack.teardown().await;
+}
+
+/// Test 7, first part: what the hosted pages store for a sign-in at a preview's redirect URI (a
+/// plain hash, `env = 'preview'`) is unknown at production's address, and is neither used up nor
+/// revoked there; production's own still work.
+#[tokio::test]
+async fn a_hosted_sign_in_at_a_preview_is_nothing_at_production() {
+    let site = site().await;
+    let signed_in = site.sign_in(&site.a, "").await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.text);
+    let refresh = signed_in.body["refresh_token"].as_str().unwrap().to_owned();
+    let hash = oxarium_backend::enduser::flow::token_hash(&refresh);
+    let set_env = |table: &'static str, column: &'static str, hash: String, env: &'static str| {
+        let site = &site;
+        async move {
+            let mut admin = site.stack.admin().await;
+            let sql = format!("UPDATE auth_private.{table} SET env = $2 WHERE {column} = decode($1, 'hex')");
+            let done = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(hash).bind(env).execute(&mut admin).await.unwrap();
+            assert_eq!(done.rows_affected(), 1);
+        }
+    };
+
+    // A refresh token.
+    set_env("refresh_tokens", "token_hash", hash.clone(), "preview").await;
+    let unknown = site.refresh(&site.a, "", "0123456789abcdef0123456789abcdef0123456789a").await;
+    let r = site.refresh(&site.a, "", &refresh).await;
+    assert_eq!((r.status, &r.body["code"]), (unknown.status, &unknown.body["code"]), "{}", r.text);
+    let kept = site
+        .stack
+        .scalar(&format!("SELECT count(*) FROM auth_private.refresh_tokens WHERE token_hash = decode('{hash}', 'hex')"))
+        .await;
+    assert_eq!(kept, 1, "nothing revoked");
+    set_env("refresh_tokens", "token_hash", hash.clone(), "production").await;
+    let r = site.refresh(&site.a, "", &refresh).await;
+    assert_eq!(r.status, StatusCode::OK, "production's own: {}", r.text);
+
+    // An authorization code, as the hosted pages store it, on the sign-in's session.
+    let code = "codecodecodecodecodecodecodecodecodecodecod";
+    let verifier = "verifier-verifier-verifier-verifier-verifier";
+    let challenge = BASE64URL_NOPAD.encode(&<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
+    let code_hash = oxarium_backend::enduser::flow::token_hash(code);
+    let mut admin = site.stack.admin().await;
+    sqlx::query(
+        "INSERT INTO auth_private.grants (code_hash, family_id, client_id, project_id, redirect_uri, code_challenge, \
+                                          user_id, session_id, scope, env, expires_at) \
+         SELECT decode($1, 'hex'), $2, $3, t.project_id, $4, $5, t.user_id, t.session_id, \
+                'openid email profile offline_access attributes', 'preview', now() + interval '60 seconds' \
+           FROM auth_private.refresh_tokens t WHERE t.token_hash = decode($6, 'hex')",
+    )
+    .bind(&code_hash)
+    .bind(Uuid::now_v7())
+    .bind(&site.a)
+    .bind(CALLBACK)
+    .bind(&challenge)
+    .bind(&hash)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.ok();
+    let redeem = || {
+        site.call(
+            &api_host(&site.a),
+            Method::POST,
+            "/auth/v1/token?grant_type=pkce",
+            &[("apikey", site.a.as_str())],
+            Some(json!({ "auth_code": code, "code_verifier": verifier })),
+        )
+    };
+    let r = redeem().await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("flow_state_not_found")), "{}", r.text);
+    let unused = site
+        .stack
+        .scalar(&format!(
+            "SELECT count(*) FROM auth_private.grants WHERE code_hash = decode('{code_hash}', 'hex') \
+              AND consumed_at IS NULL"
+        ))
+        .await;
+    assert_eq!(unused, 1, "not used up");
+    set_env("grants", "code_hash", code_hash.clone(), "production").await;
+    let r = redeem().await;
+    assert_eq!(r.status, StatusCode::OK, "production's own: {}", r.text);
     site.stack.teardown().await;
 }

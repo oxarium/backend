@@ -685,11 +685,13 @@ pub struct Account {
 
 /// Uses an authorization code up and returns it, unless it was used before
 /// (then every token issued from it is revoked: RFC 6749 4.1.2) or does
-/// not exist.
-pub async fn redeem_grant(conn: &mut Conn, code_hash: &str) -> DbResult<Option<Granted>> {
+/// not exist. With `env`, a code of another environment does not exist:
+/// it is neither used up nor are its tokens revoked.
+pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -> DbResult<Option<Granted>> {
     let sql = format!(
         "UPDATE auth_private.grants g SET consumed_at = now() FROM auth.users u, auth_private.sessions s \
-          WHERE g.code_hash = decode($1, 'hex') AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
+          WHERE g.code_hash = decode($1, 'hex') AND ($2::text IS NULL OR g.env = $2::text) \
+            AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
          RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
@@ -700,13 +702,14 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str) -> DbResult<Option<G
         account = token_account("g.project_id"),
         profile = gotrue_user_json("g.project_id"),
     );
-    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash]).await? {
+    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env]).await? {
         return Ok(Some(granted));
     }
     conn.execute(
         "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-           (SELECT family_id FROM auth_private.grants WHERE code_hash = decode($1, 'hex'))",
-        params![code_hash],
+           (SELECT family_id FROM auth_private.grants \
+             WHERE code_hash = decode($1, 'hex') AND ($2::text IS NULL OR env = $2::text))",
+        params![code_hash, env],
     )
     .await?;
     Ok(None)
@@ -792,8 +795,14 @@ pub struct Presented {
 /// Opens a transaction and locks the refresh token of `token_hash`, in one
 /// round trip; with `profile`, GoTrue's user object comes along. The caller
 /// ends the transaction ([`rotate`], [`revoke_family`] or
-/// [`Conn::commit`]).
-pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, profile: bool) -> DbResult<Option<Presented>> {
+/// [`Conn::commit`]). With `env`, a token of another environment is not
+/// found.
+pub async fn lock_refresh(
+    conn: &mut Conn,
+    token_hash: &str,
+    env: Option<&str>,
+    profile: bool,
+) -> DbResult<Option<Presented>> {
     let sql = format!(
         "SELECT jsonb_build_object('id', t.id, 'confidential', t.confidential, \
                   'rotated_for', EXTRACT(EPOCH FROM now() - t.rotated_at), 'reply_key_id', t.reply_key_id, \
@@ -801,11 +810,12 @@ pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, profile: bool) -> D
                   'profile', CASE WHEN $2::boolean THEN {profile} END) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
-          WHERE t.token_hash = decode($1, 'hex') FOR UPDATE OF t",
+          WHERE t.token_hash = decode($1, 'hex') AND ($3::text IS NULL OR t.env = $3::text) FOR UPDATE OF t",
         granted = token_granted(),
         profile = gotrue_user_json("t.project_id"),
     );
-    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile])]).await?;
+    let results =
+        conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile, env])]).await?;
     Ok(results.last().map(rows::<Presented>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
@@ -856,11 +866,12 @@ pub async fn revoke_family(conn: &mut Conn, family_id: Uuid, session_id: Option<
 }
 
 /// RFC 7009: revokes the family of a refresh token of `client_id`.
-pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str) -> DbResult<u64> {
+pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str, env: Option<&str>) -> DbResult<u64> {
     conn.execute(
         "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-           (SELECT family_id FROM auth_private.refresh_tokens WHERE token_hash = decode($1, 'hex') AND client_id = $2)",
-        params![token_hash, client_id],
+           (SELECT family_id FROM auth_private.refresh_tokens \
+             WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND ($3::text IS NULL OR env = $3::text))",
+        params![token_hash, client_id, env],
     )
     .await
 }

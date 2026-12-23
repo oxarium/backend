@@ -109,6 +109,15 @@ impl Ctx {
         })
     }
 
+    /// The environment a code or a refresh token must have to be known
+    /// here: the path's on an API host, whatever it is on the sign-in host.
+    /// A hosted sign-in at a preview's redirect URI stores plain hashes
+    /// with `env = 'preview'`, so the hash alone would let production's
+    /// address redeem it.
+    pub fn grant_env(&self) -> Option<&'static str> {
+        self.api_env().map(EnvironmentKind::as_str)
+    }
+
     /// The stored hash of a refresh token or an authorization code made
     /// here: a preview's are bound to that preview, so they are unknown at
     /// production and at every other preview, and production's to no

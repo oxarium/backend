@@ -432,7 +432,9 @@ pub(crate) async fn redeem(
         return Err(OAuthError::invalid_grant());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let granted = store::redeem_grant(&mut conn, &ctx.bound_hash(code)).await?.ok_or_else(OAuthError::invalid_grant)?;
+    let granted = store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env())
+        .await?
+        .ok_or_else(OAuthError::invalid_grant)?;
     let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
     let pkce_ok =
         granted.code_challenge.as_deref().is_some_and(|c| bool::from(c.as_bytes().ct_eq(challenge.as_bytes())));
@@ -499,7 +501,8 @@ pub(crate) async fn refresh(
     }
     let keys = ctx.keys(state).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(mut presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), profile).await? else {
+    let Some(mut presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), ctx.grant_env(), profile).await?
+    else {
         conn.rollback().await?;
         return Err(OAuthError::invalid_grant());
     };
@@ -572,7 +575,7 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         let caller = authenticate(&state, &ctx, &form).await?;
         if let Some(token) = form.get("token").filter(|t| is_token(t)) {
             let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-            store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id()).await?;
+            store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id(), ctx.grant_env()).await?;
         }
         Ok::<_, OAuthError>(())
     };
