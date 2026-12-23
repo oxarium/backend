@@ -86,9 +86,17 @@ made=$(curl -sS --fail-with-body -X POST "$base/admin/users" \
 	exit 1
 }
 
+email_code=citra@example.test
+made=$(curl -sS --fail-with-body -X POST "$base/admin/users" \
+	-H "Authorization: Bearer $service_key" -H 'content-type: application/json' \
+	-d "{\"email\":\"$email_code\",\"email_confirm\":true}") || {
+	echo "creating the code user failed: $made" >&2
+	exit 1
+}
+
 mail_port=$(docker port "$name-mail" 8025/tcp | head -1 | sed 's/.*://')
 cd "$here"
 TARGET=gotrue SB_URL="$base" SB_KEY="$anon_key" SERVICE_KEY="$service_key" \
 	MAIL_URL="http://127.0.0.1:$mail_port/mail" CALLBACK="$callback" \
-	PASSWORD="$password" EMAIL_PW="$email_pw" OUT="$out" node run.mjs
+	PASSWORD="$password" EMAIL_PW="$email_pw" EMAIL_CODE="$email_code" OUT="$out" node run.mjs
 echo "recorded $out"

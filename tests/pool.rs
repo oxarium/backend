@@ -46,7 +46,7 @@ async fn light_work(pool: &PgPool, rounds: usize) {
 #[tokio::test]
 async fn the_pool_keeps_its_demand_and_one_spare() {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL (see scripts/test.sh)");
-    let name = format!("pool-test-{}", uuid::Uuid::new_v4().simple());
+    let name = format!("pool-test-{}", uuid::Uuid::now_v7().simple());
     let options: PgConnectOptions = url.parse::<PgConnectOptions>().unwrap().application_name(&name);
     let mut probe = PgConnection::connect(&url).await.unwrap();
 

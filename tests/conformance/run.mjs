@@ -15,6 +15,8 @@
 //   CALLBACK     a registered redirect URI
 //   PASSWORD     the password of EMAIL_PW, a confirmed user that exists before the run
 //   EMAIL_PW     see PASSWORD
+//   EMAIL_CODE   a confirmed user without a password that exists before the run
+//                (GoTrue mails a new address a link only, an existing one a code)
 //   RUN          a label added to every other address (default "1")
 //   OUT          where the recording goes (default stdout)
 //
@@ -213,13 +215,13 @@ async function record() {
 		['exchangeCodeForSession: used code', 'served', () => ctx.link.auth.exchangeCodeForSession(ctx.code ?? 'none')],
 		['otp (code): send', 'served', async () => {
 			ctx.otp = anon();
-			return ctx.otp.auth.signInWithOtp({ email: addr('code') });
+			return ctx.otp.auth.signInWithOtp({ email: env.EMAIL_CODE });
 		}],
 		['verifyOtp email: wrong code', 'served', async () => {
-			ctx.mail = await mail(addr('code'));
-			return ctx.otp.auth.verifyOtp({ email: addr('code'), token: ctx.mail.code === '000000' ? '111111' : '000000', type: 'email' });
+			ctx.mail = await mail(env.EMAIL_CODE);
+			return ctx.otp.auth.verifyOtp({ email: env.EMAIL_CODE, token: ctx.mail.code === '000000' ? '111111' : '000000', type: 'email' });
 		}],
-		['verifyOtp email', 'served', () => ctx.otp.auth.verifyOtp({ email: addr('code'), token: ctx.mail.code ?? '', type: 'email' })],
+		['verifyOtp email', 'served', () => ctx.otp.auth.verifyOtp({ email: env.EMAIL_CODE, token: ctx.mail.code ?? '', type: 'email' })],
 		['signOut local', 'served', () => ctx.otp.auth.signOut({ scope: 'local' })],
 		['otp (implicit): send and open the link', 'served', async () => {
 			ctx.implicit = anon();
