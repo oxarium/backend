@@ -60,7 +60,9 @@ pub struct Claims<'a> {
     pub sub: Cow<'a, str>,
     pub email: Option<Cow<'a, str>>,
     pub email_verified: Option<Cow<'a, str>>,
-    pub name: Option<Cow<'a, str>>,
+    /// Tried in order: the first that is a non-empty string (GitHub's
+    /// `name` and Discord's `global_name` may be null).
+    pub name: Vec<Cow<'a, str>>,
     pub picture: Option<Cow<'a, str>>,
 }
 
@@ -94,14 +96,14 @@ fn claims(
     sub: &'static str,
     email: Option<&'static str>,
     verified: Option<&'static str>,
-    name: Option<&'static str>,
+    name: &[&'static str],
     picture: Option<&'static str>,
 ) -> Claims<'static> {
     Claims {
         sub: b(sub),
         email: email.map(b),
         email_verified: verified.map(b),
-        name: name.map(b),
+        name: name.iter().copied().map(b).collect(),
         picture: picture.map(b),
     }
 }
@@ -118,7 +120,7 @@ pub fn preset(key: &str) -> Option<Record<'static>> {
         userinfo_endpoint: None,
         scopes: scopes.iter().copied().map(b).collect(),
         client_auth: ClientAuth::Post,
-        claims: claims("/sub", Some("/email"), Some("/email_verified"), Some("/name"), Some("/picture")),
+        claims: claims("/sub", Some("/email"), Some("/email_verified"), &["/name"], Some("/picture")),
         trust: EmailTrust::Verified,
         quirk: None,
     };
@@ -133,7 +135,7 @@ pub fn preset(key: &str) -> Option<Record<'static>> {
             userinfo_endpoint: Some(b(endpoints[2])),
             scopes: scopes.iter().copied().map(b).collect(),
             client_auth: ClientAuth::Post,
-            claims: claims("/id", Some("/email"), None, Some("/name"), None),
+            claims: claims("/id", Some("/email"), None, &["/name"], None),
             trust: EmailTrust::Verified,
             quirk: None,
         };
@@ -145,13 +147,13 @@ pub fn preset(key: &str) -> Option<Record<'static>> {
         },
         "apple" => Record {
             client_auth: ClientAuth::AppleJwt,
-            claims: claims("/sub", Some("/email"), Some("/email_verified"), None, None),
+            claims: claims("/sub", Some("/email"), Some("/email_verified"), &[], None),
             trust: EmailTrust::Authoritative,
             quirk: Some(Quirk::AppleFormPost),
             ..oidc("apple", "Apple", "https://appleid.apple.com", &["openid", "name", "email"])
         },
         "microsoft" => Record {
-            claims: claims("/sub", Some("/email"), None, Some("/name"), None),
+            claims: claims("/sub", Some("/email"), None, &["/name"], None),
             quirk: Some(Quirk::MicrosoftTenant),
             ..oidc(
                 "microsoft",
@@ -162,7 +164,7 @@ pub fn preset(key: &str) -> Option<Record<'static>> {
         },
         "linkedin" => oidc("linkedin", "LinkedIn", "https://www.linkedin.com/oauth", &["openid", "email", "profile"]),
         "github" => Record {
-            claims: claims("/id", None, None, Some("/name"), Some("/avatar_url")),
+            claims: claims("/id", None, None, &["/name", "/login"], Some("/avatar_url")),
             quirk: Some(Quirk::GitHubEmails),
             ..oauth2(
                 "github",
@@ -177,20 +179,22 @@ pub fn preset(key: &str) -> Option<Record<'static>> {
         },
         // Facebook gives an address only when it is verified.
         "facebook" => Record {
-            claims: claims("/id", Some("/email"), None, Some("/name"), Some("/picture/data/url")),
+            claims: claims("/id", Some("/email"), None, &["/name"], Some("/picture/data/url")),
             ..oauth2(
                 "facebook",
                 "Facebook",
                 [
-                    "https://www.facebook.com/v19.0/dialog/oauth",
-                    "https://graph.facebook.com/v19.0/oauth/access_token",
-                    "https://graph.facebook.com/v19.0/me?fields=id,name,email,picture",
+                    // No version: the app's own default, as a version ends
+                    // after about two years.
+                    "https://www.facebook.com/dialog/oauth",
+                    "https://graph.facebook.com/oauth/access_token",
+                    "https://graph.facebook.com/me?fields=id,name,email,picture",
                 ],
                 &["email", "public_profile"],
             )
         },
         "discord" => Record {
-            claims: claims("/id", Some("/email"), Some("/verified"), Some("/global_name"), None),
+            claims: claims("/id", Some("/email"), Some("/verified"), &["/global_name", "/username"], None),
             ..oauth2(
                 "discord",
                 "Discord",
@@ -204,7 +208,7 @@ pub fn preset(key: &str) -> Option<Record<'static>> {
         },
         // X gives no address: never proof of one.
         "x" => Record {
-            claims: claims("/data/id", None, None, Some("/data/name"), Some("/data/profile_image_url")),
+            claims: claims("/data/id", None, None, &["/data/name"], Some("/data/profile_image_url")),
             client_auth: ClientAuth::Basic,
             trust: EmailTrust::Never,
             ..oauth2(
@@ -326,7 +330,7 @@ impl Custom {
             sub: Cow::Borrowed(&self.sub),
             email: optional(self.email.as_ref(), "claims.email")?,
             email_verified: optional(self.email_verified.as_ref(), "claims.email_verified")?,
-            name: optional(self.name_claim.as_ref(), "claims.name")?,
+            name: optional(self.name_claim.as_ref(), "claims.name")?.into_iter().collect(),
             picture: optional(self.picture.as_ref(), "claims.picture")?,
         };
         // Capped at `verified`, and that needs a flag to read.
@@ -375,6 +379,13 @@ mod tests {
             assert_eq!(r.trust == EmailTrust::Authoritative, matches!(key, "google" | "apple"), "{key}");
         }
         assert_eq!(preset("x").map(|r| r.trust), Some(EmailTrust::Never));
+        let names = |key: &str| preset(key).map(|r| r.claims.name.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(names("github"), Some(vec!["/name".to_owned(), "/login".to_owned()]));
+        assert_eq!(names("discord"), Some(vec!["/global_name".to_owned(), "/username".to_owned()]));
+        let facebook = preset("facebook").map(|r| [r.authorization_endpoint, r.token_endpoint, r.userinfo_endpoint]);
+        for endpoint in facebook.into_iter().flatten().flatten() {
+            assert!(!endpoint.contains("/v1") && !endpoint.contains("/v2"), "no version: {endpoint}");
+        }
         assert!(preset("custom-x").is_none());
     }
 

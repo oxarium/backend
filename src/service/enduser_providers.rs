@@ -16,6 +16,9 @@ use crate::error::{AppResult, FieldError};
 use crate::repo::enduser::{ProviderRow, WorkspaceAuthRow};
 use crate::state::AppState;
 
+/// The most entries `providers` may have.
+pub const MAX_PROVIDERS: usize = 20;
+
 /// Apple's signing key, as the settings send it.
 #[derive(Debug, Default, Deserialize)]
 pub struct AppleUpdate {
@@ -121,6 +124,10 @@ pub fn plan(
     errors: &mut Vec<FieldError>,
 ) -> Planned {
     let mut planned = Planned::default();
+    if list.len() > MAX_PROVIDERS {
+        errors.push(FieldError::new("providers", "too_many"));
+        return planned;
+    }
     let mut seen = HashSet::new();
     for (i, entry) in list.iter().enumerate() {
         let mut err =
@@ -186,6 +193,23 @@ pub fn plan(
             if let Err(providers::Invalid(field)) = custom.record() {
                 err(field, "invalid_format");
                 continue;
+            }
+            // The stored secret goes only where it went before: a custom
+            // record whose kind, issuer or token endpoint changes needs its
+            // secret again, or whoever may change the settings could send it
+            // to an address of their own.
+            let moved = stored.and_then(|r| r.custom.as_ref()).is_some_and(|old| {
+                old["kind"] != json!(custom.kind)
+                    || old["issuer"] != json!(custom.issuer)
+                    || old["token_endpoint"] != json!(custom.token_endpoint)
+            });
+            let new_secret = planned.secrets.iter().any(|s| s.row == index && s.field == Field::ClientSecret);
+            if moved && !new_secret {
+                row.secret_key_id = None;
+                row.secret_sealed = None;
+                if stored.is_some_and(|r| r.secret_sealed.is_some()) {
+                    err("client_secret", "required");
+                }
             }
             row.custom = Some(json!({
                 "name": custom.name.trim(), "kind": custom.kind, "issuer": custom.issuer,
@@ -306,6 +330,20 @@ pub fn views(issuer: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRo
 mod tests {
     use super::*;
 
+    fn custom_entry() -> ProviderUpdate {
+        ProviderUpdate {
+            key: "custom-acme".into(),
+            enabled: false,
+            name: Some("Acme".into()),
+            kind: Some("oidc".into()),
+            issuer: Some("https://id.acme.example".into()),
+            scopes: Some(vec!["openid".into()]),
+            claims: Some(ClaimsUpdate { sub: Some("/sub".into()), ..Default::default() }),
+            email_trust: Some("never".into()),
+            ..Default::default()
+        }
+    }
+
     fn entry(key: &str) -> ProviderUpdate {
         ProviderUpdate { key: key.to_owned(), enabled: true, client_id: Some("id".into()), ..Default::default() }
     }
@@ -324,6 +362,26 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(planned.rows[0].secret_sealed, Some(vec![1]));
         assert_eq!(planned.google.map(|g| g.enabled), Some(true));
+
+        let moved = ProviderRow {
+            key: "custom-acme".into(),
+            secret_sealed: Some(vec![1]),
+            custom: Some(json!({ "kind": "oidc", "issuer": "https://id.acme.example", "token_endpoint": null })),
+            ..Default::default()
+        };
+        let mut acme = custom_entry();
+        acme.issuer = Some("https://id.elsewhere.example".into());
+        let mut errors = Vec::new();
+        let planned = plan(ws, &[moved.clone()], &[acme], &mut errors);
+        assert!(errors.iter().any(|e| e.field == "providers[0].client_secret"), "{errors:?}");
+        assert_eq!(planned.rows[0].secret_sealed, None, "the stored secret does not follow a new issuer");
+        let mut errors = Vec::new();
+        let planned = plan(ws, &[moved], &[custom_entry()], &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(planned.rows[0].secret_sealed, Some(vec![1]), "the same issuer keeps it");
+        let mut errors = Vec::new();
+        plan(ws, &[], &(0..21).map(|i| entry(&format!("custom-p{i}"))).collect::<Vec<_>>(), &mut errors);
+        assert!(errors.iter().any(|e| e.field == "providers" && e.code == "too_many"), "{errors:?}");
 
         for (list, field) in [
             (vec![entry("discord")], "providers[0].client_secret"),
