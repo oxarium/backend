@@ -786,7 +786,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         .collect();
     repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
-    record_database_reports(&mut tx, node_id, &postgres, &report.volumes).await?;
+    record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
     let mut builds_changed = false;
     for i in report.instances.iter().filter(|i| i.build.is_some()) {
@@ -871,6 +871,7 @@ async fn record_database_reports(
     node_id: Uuid,
     postgres: &[(Uuid, Value, PostgresReport)],
     volumes: &[VolumeReport],
+    usage: &Value,
 ) -> AppResult<()> {
     let blocks: Vec<repo::databases::PostgresReport<'_>> = postgres
         .iter()
@@ -934,6 +935,31 @@ async fn record_database_reports(
             .event(workspace_id, "database.disk_high")
             .resource(repo::audit::Resource::new("database", database_id, &db_ref))
             .meta(json!({ "instance_id": change.instance_id, "node_id": node_id, "size_bytes": size }));
+        if let Some(project_id) = project_id {
+            event = event.project(project_id);
+        }
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+    // The server's disk is almost full (fleet-protocol.md "A disk that is almost full stops
+    // writes before Postgres does"): the database is read-only, one audit event per crossing.
+    for change in changes.iter().filter(|c| !c.disk_full_before && c.disk_full_after) {
+        let Some((database_id, workspace_id, project_id, db_ref)) =
+            repo::databases::served_by(&mut *conn, change.instance_id).await?
+        else {
+            continue;
+        };
+        let audit = AuditCtx::system();
+        let mut event = audit
+            .event(workspace_id, "database.disk_full")
+            .resource(repo::audit::Resource::new("database", database_id, &db_ref))
+            // The server's disk, which its owner has to free: not the database's quota.
+            .meta(json!({
+                "disk": "server",
+                "disk_bytes_used": usage.get("disk_bytes_used"),
+                "disk_bytes_available": usage.get("disk_bytes_available"),
+                "instance_id": change.instance_id,
+                "node_id": node_id,
+            }));
         if let Some(project_id) = project_id {
             event = event.project(project_id);
         }

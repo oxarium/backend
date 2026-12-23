@@ -129,6 +129,9 @@ struct ReportedPostgres {
     crash_loop: bool,
     #[serde(default)]
     disk_high: bool,
+    /// The server's disk, not the quota: read-only until there is room (`over_quota` too).
+    #[serde(default)]
+    disk_full: bool,
     #[serde(default, with = "time::serde::rfc3339::option")]
     restart_at: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option")]
@@ -229,6 +232,7 @@ pub fn present(row: &DatabaseRow) -> Database {
     }
     let status_message = row.status_message.clone().or_else(|| match status.as_str() {
         _ if crash_loop => Some("crash_loop".to_owned()),
+        "ready" | "sleeping" if pg.disk_full => Some("disk_full".to_owned()),
         "ready" | "sleeping" if pg.over_quota => Some("over_quota".to_owned()),
         "ready" | "sleeping" if pg.disk_high => Some("disk_high".to_owned()),
         "ready" | "sleeping" if pg.archive_failing => Some("archive_failing".to_owned()),
