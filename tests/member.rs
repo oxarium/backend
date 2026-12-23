@@ -417,3 +417,48 @@ async fn a_deleted_projects_accounts_end_in_batches() {
     admin.close().await.ok();
     stack.teardown().await;
 }
+
+/// docs/auth-parity.md "How ending is stored": an id is never given out twice in a project. After a leave the account
+/// keeps the person's id, so the person's next account there gets one of its own instead of failing on the key.
+#[tokio::test]
+async fn a_person_whose_account_left_comes_back_with_a_new_id() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let (p, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let (q, _) = app.create_project(&owner.auth, owner.workspace_id, "Blog").await;
+    let person = stack.user("noa@example.test").await;
+    stack.join(p, &[person]).await;
+    stack.join(q, &[person]).await;
+    let mut conn = oxarium_backend::enduser::connect(&stack.app.state, owner.workspace_id).await.unwrap();
+    let Left::Holder(holder) = member::leave(&mut conn, p, person).await.unwrap() else { panic!("a holder") };
+    let mut admin = stack.admin().await;
+    // The left account's address changed (by the project's key, say): the person's address is free there.
+    sqlx::query("UPDATE auth.consents SET email = 'noa.shop@example.test' WHERE user_id = $1")
+        .bind(holder)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let macs = oxarium_backend::enduser::flow::Macs::new([3; 32], owner.workspace_id);
+    let user = oxarium_backend::enduser::store::User {
+        id: person,
+        email: "noa@example.test".to_owned(),
+        email_verified: true,
+        name: None,
+        picture: None,
+        status: "active".to_owned(),
+    };
+    oxarium_backend::enduser::store::consent(&mut conn, &macs, &user, p, "openid").await.unwrap();
+    let ids: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT user_id, coalesce(subject, user_id) FROM auth.consents WHERE project_id = $1 ORDER BY granted_at",
+    )
+    .bind(p)
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_eq!(ids[0], (holder, person), "the left account keeps its id");
+    assert_eq!(ids[1].0, person);
+    assert_ne!(ids[1].1, person, "the new account has an id of its own");
+    admin.close().await.ok();
+    stack.teardown().await;
+}

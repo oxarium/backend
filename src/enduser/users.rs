@@ -95,6 +95,21 @@ pub(crate) fn user_object_from(accounts: &str, project: &str) -> String {
     )
 }
 
+/// Whether the account id `id` is taken in `project` (SQL expressions): an
+/// account of the project has it, or an ended one had it
+/// (docs/auth-parity.md "How ending is stored"). Whoever makes an account
+/// asks it (entering a project, `createUser({ id })`, an import): a person
+/// whose own id is taken gets a `subject` of their own; a given id that is
+/// taken is refused.
+pub fn id_taken(project: &str, id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM auth.consents t \
+                   WHERE t.project_id = {project} AND coalesce(t.subject, t.user_id) = {id}) \
+          OR EXISTS (SELECT 1 FROM auth_private.ended_accounts e \
+                      WHERE e.project_id = {project} AND e.account_id = {id}))"
+    )
+}
+
 /// The id (`sub`) of the account `c`: its subject, or the person's id
 /// where it has none. Every id a project sees or sends is this one.
 pub const ACCOUNT_ID: &str = "coalesce(c.subject, c.user_id)";
