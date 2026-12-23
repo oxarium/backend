@@ -531,6 +531,9 @@ async fn project_settings_and_secret_keys() {
         (json!({ "disabled_methods": ["sms"] }), "disabled_methods[0]"),
         // The only method of the workspace cannot be turned off.
         (json!({ "disabled_methods": ["email_code"] }), "disabled_methods"),
+        (json!({ "api_auth": { "signup": "maybe" } }), "api_auth.signup"),
+        (json!({ "api_auth": { "password_min_length": 6 } }), "api_auth.password_min_length"),
+        (json!({ "api_auth": { "email_link": "https://elsewhere.example/confirm" } }), "api_auth.email_link"),
     ] {
         let r = app.patch(&path, &owner.auth, body.clone()).await;
         r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
@@ -564,6 +567,28 @@ async fn project_settings_and_secret_keys() {
     assert_eq!(r.body["branding"]["app_name"], "Shop!");
     assert_eq!(r.body["oidc"]["redirect_uris"].as_array().unwrap().len(), 2);
     assert_eq!(r.body["users"], json!({ "total": 0, "new_7d": 0, "active_7d": 0, "banned": 0 }));
+
+    // The API host's settings: GoTrue's defaults but the length; the mailed links' address is a redirect URI.
+    assert_eq!(
+        r.body["api_auth"],
+        json!({ "signup": null, "confirm_email": true, "anonymous": false, "manual_linking": false,
+                "secure_password_change": false, "password_min_length": 10, "email_link": null })
+    );
+    let link = "https://shop.example/auth/callback";
+    let set =
+        json!({ "api_auth": { "signup": "closed", "anonymous": true, "password_min_length": 12, "email_link": link } });
+    let r = app.patch(&path, &owner.auth, set).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["api_auth"]["signup"], "closed");
+    assert_eq!(r.body["api_auth"]["anonymous"], true);
+    assert_eq!(r.body["api_auth"]["password_min_length"], 12);
+    assert_eq!(r.body["api_auth"]["email_link"], link);
+    let r = app.patch(&path, &owner.auth, json!({ "redirect_uris": ["http://localhost:3000/auth/callback"] })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert!(r.text.contains("email_link_removed"), "{}", r.text);
+    let r = app.patch(&path, &owner.auth, json!({ "api_auth": { "signup": null, "email_link": null } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["api_auth"]["signup"], Value::Null);
 
     // Rotation: a new key, the old one valid for 24 h more.
     let before = current_key_hash(&app, production).await;

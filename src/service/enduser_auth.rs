@@ -748,6 +748,47 @@ pub struct ProjectAuth {
     /// dashboard can skip the project's users and billing while preparing.
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
+    pub api_auth: ProjectApiAuth,
+}
+
+/// What the project's API host allows (auth.md "Phase A client calls (A4)").
+#[derive(Debug, Serialize)]
+pub struct ProjectApiAuth {
+    /// `open`, `closed`, or null: the workspace's setting.
+    pub signup: Option<String>,
+    pub confirm_email: bool,
+    pub anonymous: bool,
+    pub manual_linking: bool,
+    pub secure_password_change: bool,
+    pub password_min_length: i32,
+    pub email_link: Option<String>,
+}
+
+impl ProjectApiAuth {
+    fn of(row: &ProjectAuthRow) -> Self {
+        Self {
+            signup: row.signup.clone(),
+            confirm_email: row.confirm_email,
+            anonymous: row.anonymous,
+            manual_linking: row.manual_linking,
+            secure_password_change: row.secure_password_change,
+            password_min_length: row.password_min_length,
+            email_link: row.email_link.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ProjectApiAuthUpdate {
+    #[serde(default, deserialize_with = "double_option")]
+    pub signup: Option<Option<String>>,
+    pub confirm_email: Option<bool>,
+    pub anonymous: Option<bool>,
+    pub manual_linking: Option<bool>,
+    pub secure_password_change: Option<bool>,
+    pub password_min_length: Option<i32>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub email_link: Option<Option<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -772,6 +813,41 @@ pub struct ProjectAuthUpdate {
     pub branding: Option<BrandingUpdate>,
     pub redirect_uris: Option<Vec<String>>,
     pub post_logout_redirect_uris: Option<Vec<String>>,
+    pub api_auth: Option<ProjectApiAuthUpdate>,
+}
+
+/// Applies `update` to `row`; `email_link` must be one of the redirect URIs
+/// as they are after this request.
+fn api_auth_update(row: &mut ProjectAuthRow, update: &ProjectApiAuthUpdate, errors: &mut Vec<FieldError>) {
+    match update.signup.as_ref().map(Option::as_deref) {
+        Some(Some(v @ ("open" | "closed"))) => row.signup = Some(v.to_owned()),
+        Some(Some(_)) => errors.push(FieldError::new("api_auth.signup", "invalid_value")),
+        Some(None) => row.signup = None,
+        None => {}
+    }
+    for (value, slot) in [
+        (update.confirm_email, &mut row.confirm_email),
+        (update.anonymous, &mut row.anonymous),
+        (update.manual_linking, &mut row.manual_linking),
+        (update.secure_password_change, &mut row.secure_password_change),
+    ] {
+        if let Some(value) = value {
+            *slot = value;
+        }
+    }
+    if let Some(n) = update.password_min_length {
+        if (10..=128).contains(&n) {
+            row.password_min_length = n;
+        } else {
+            errors.push(FieldError::new("api_auth.password_min_length", "out_of_range"));
+        }
+    }
+    match &update.email_link {
+        Some(Some(link)) if row.redirect_uris.iter().any(|u| u == link) => row.email_link = Some(link.clone()),
+        Some(Some(_)) => errors.push(FieldError::new("api_auth.email_link", "not_a_redirect_uri")),
+        Some(None) => row.email_link = None,
+        None => {}
+    }
 }
 
 async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<ProjectAuth> {
@@ -804,6 +880,7 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
         },
         state: ready,
         state_reason: reason,
+        api_auth: ProjectApiAuth::of(row),
     })
 }
 
@@ -851,8 +928,9 @@ pub async fn patch_project(
     req: ProjectAuthUpdate,
 ) -> AppResult<ProjectAuth> {
     let (project, access) = project_access(state, caller, project_id).await?;
-    // Where production users are sent is a production setting (admin+).
-    let action = if req.redirect_uris.is_some() || req.post_logout_redirect_uris.is_some() {
+    // Where production users are sent, and who may get in through the API,
+    // are production settings (admin+).
+    let action = if req.redirect_uris.is_some() || req.post_logout_redirect_uris.is_some() || req.api_auth.is_some() {
         Action::ProjectAuthWriteProduction
     } else {
         Action::ProjectAuthWrite
@@ -921,6 +999,13 @@ pub async fn patch_project(
         row.post_logout_redirect_uris = uri_list("post_logout_redirect_uris", uris, &mut errors);
         changed.push("post_logout_redirect_uris");
     }
+    if let Some(update) = &req.api_auth {
+        api_auth_update(&mut row, update, &mut errors);
+        changed.push("api_auth");
+    } else if row.email_link.as_ref().is_some_and(|link| !row.redirect_uris.contains(link)) {
+        // The redirect URIs changed: the mailed links' address must stay one of them.
+        errors.push(FieldError::new("redirect_uris", "email_link_removed"));
+    }
     if !errors.is_empty() {
         return Err(AppError::validation(errors));
     }
@@ -936,6 +1021,7 @@ pub async fn patch_project(
                 "redirect_uris": row.redirect_uris,
                 "post_logout_redirect_uris": row.post_logout_redirect_uris,
                 "disabled_methods": row.disabled_methods,
+                "api_auth": ProjectApiAuth::of(&row),
             })),
     )
     .await?;
