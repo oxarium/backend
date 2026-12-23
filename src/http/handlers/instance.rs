@@ -35,6 +35,7 @@ pub async fn put(
     Path(raw): Path<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> AppResult<impl IntoResponse> {
+    op.caller.recent(&state).await?;
     let group = group(&raw)?;
     let view =
         instance_settings::put(&state, &op.caller, op.account.account_id, &op.account.email, group, &body).await?;
@@ -46,6 +47,7 @@ pub async fn delete(
     op: OperatorAuth,
     Path(raw): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    op.caller.recent(&state).await?;
     instance_settings::delete(&state, &op.caller, group(&raw)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }

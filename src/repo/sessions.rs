@@ -17,6 +17,7 @@ pub struct SessionLookup {
     pub name: String,
     pub last_seen_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
+    pub confirmed_at: OffsetDateTime,
     pub mfa_enabled: bool,
     pub operator: bool,
     pub privileged: bool,
@@ -31,8 +32,8 @@ pub async fn insert(
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO sessions (id, account_id, token_hash, expires_at, ip, user_agent) \
-         VALUES ($1, $2, $3, now() + make_interval(days => $4), $5, $6)",
+        "INSERT INTO sessions (id, account_id, token_hash, expires_at, ip, user_agent, confirmed_at) \
+         VALUES ($1, $2, $3, now() + make_interval(days => $4), $5, $6, now())",
     )
     .bind(id)
     .bind(account_id)
@@ -48,7 +49,8 @@ pub async fn insert(
 /// Looks up a live session (absolute and idle expiry enforced in SQL).
 pub async fn lookup(db: impl PgExecutor<'_>, token_hash: &[u8; 32]) -> Result<Option<SessionLookup>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id AS session_id, s.account_id, a.email, a.name, s.last_seen_at, s.expires_at, a.mfa_enabled, \
+        "SELECT s.id AS session_id, s.account_id, a.email, a.name, s.last_seen_at, s.expires_at, s.confirmed_at, \
+                a.mfa_enabled, \
                 EXISTS (SELECT 1 FROM operators o WHERE o.account_id = a.id) AS operator, \
                 EXISTS (SELECT 1 FROM memberships m WHERE m.account_id = a.id AND m.role IN ('owner', 'admin')) \
                     AS privileged \
@@ -59,6 +61,26 @@ pub async fn lookup(db: impl PgExecutor<'_>, token_hash: &[u8; 32]) -> Result<Op
     .bind(&token_hash[..])
     .bind(IDLE_TTL_DAYS)
     .fetch_optional(db)
+    .await
+}
+
+/// A recent sign-in for this session (`POST /v1/auth/confirm`): the time it was stored.
+pub async fn confirm(db: impl PgExecutor<'_>, session_id: Uuid) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    sqlx::query_scalar("UPDATE sessions SET confirmed_at = now() WHERE id = $1 RETURNING confirmed_at")
+        .bind(session_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Whether the session signed in or confirmed in the last `minutes`, as stored and by the
+/// database's clock (another replica may have confirmed it since it was cached).
+pub async fn confirmed_within(db: impl PgExecutor<'_>, session_id: Uuid, minutes: i32) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND confirmed_at > now() - make_interval(mins => $2))",
+    )
+    .bind(session_id)
+    .bind(minutes)
+    .fetch_one(db)
     .await
 }
 

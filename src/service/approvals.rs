@@ -95,6 +95,10 @@ async fn lock_pending(
 pub async fn approve(state: &AppState, caller: &Caller, approval_id: Uuid) -> AppResult<Approval> {
     let (approval, access) = approval_access(state, caller, approval_id).await?;
     require_for(&access, Action::ApprovalDecide, approval.resource.project_id)?;
+    // Counted by what it approves (README "Recent sign-in").
+    if approval.action.needs_recent_sign_in() {
+        caller.recent(state).await?;
+    }
     let audit = AuditCtx::from_caller(caller);
 
     let (mut tx, locked) = lock_pending(state, approval_id).await?;

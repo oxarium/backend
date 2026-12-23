@@ -303,6 +303,12 @@ impl ApprovalAction {
         )
     }
 
+    /// Approving these outlives the approver's session (README "Recent sign-in"): a credential
+    /// that stays valid.
+    pub fn needs_recent_sign_in(self) -> bool {
+        matches!(self, ApprovalAction::DatabaseCredentialsRotate)
+    }
+
     /// Approving these runs nothing: the requester retries with `X-Approval-Id`.
     pub fn is_retry_gated(self) -> bool {
         matches!(

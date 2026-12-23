@@ -8,8 +8,8 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 
 use crate::error::AppResult;
 use crate::http::cookies::{clear_session, set_session, with_cookie};
-use crate::http::extract::{ApiJson, Auth, Client, MaybeSession, OptionalJson};
-use crate::service::auth::{self, LoginMfaRequest, LoginRequest, SetupRequest, SignedIn};
+use crate::http::extract::{ApiJson, Auth, Client, Human, MaybeSession, OptionalJson};
+use crate::service::auth::{self, ConfirmRequest, LoginMfaRequest, LoginRequest, SetupRequest, SignedIn};
 use crate::service::console_signin::{self, EmailLinkRequest, EmailLinkVerifyRequest, Outcome, Start};
 use crate::service::invitations::{self, AcceptInvitationRequest};
 use crate::service::tokens;
@@ -47,6 +47,17 @@ pub async fn login_mfa(
 ) -> AppResult<Response> {
     let out = auth::login_mfa(&state, &meta, session.cookie.as_deref(), req).await?;
     Ok(signed_in(&state, StatusCode::OK, out))
+}
+
+/// `POST /v1/auth/confirm` (session only: API tokens cannot confirm).
+pub async fn confirm(
+    State(state): State<AppState>,
+    Client(meta): Client,
+    human: Human,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> AppResult<StatusCode> {
+    auth::confirm(&state, &meta, &human.account, req).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn logout(State(state): State<AppState>, session: MaybeSession) -> AppResult<Response> {

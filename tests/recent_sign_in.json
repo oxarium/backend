@@ -1,0 +1,65 @@
+{
+ "about": "Operations that need a recent sign-in, from openapi.yaml (scripts/gen_recent_sign_in.py).",
+ "operations": [
+  {
+   "method": "POST",
+   "path": "/v1/approvals/{approval_id}/approve"
+  },
+  {
+   "method": "DELETE",
+   "path": "/v1/databases/{database_id}"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/databases/{database_id}/connection/reveal"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/databases/{database_id}/credentials/rotate"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/environments/{environment_id}/auth/secret-key/rotate"
+  },
+  {
+   "method": "DELETE",
+   "path": "/v1/instance/settings/{group}"
+  },
+  {
+   "method": "PUT",
+   "path": "/v1/instance/settings/{group}"
+  },
+  {
+   "method": "DELETE",
+   "path": "/v1/projects/{project_id}"
+  },
+  {
+   "method": "DELETE",
+   "path": "/v1/projects/{project_id}/users/{user_id}"
+  },
+  {
+   "method": "DELETE",
+   "path": "/v1/workspaces/{workspace_id}"
+  },
+  {
+   "method": "PUT",
+   "path": "/v1/workspaces/{workspace_id}/auth"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/workspaces/{workspace_id}/invitations"
+  },
+  {
+   "method": "PATCH",
+   "path": "/v1/workspaces/{workspace_id}/members/{account_id}"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/workspaces/{workspace_id}/tokens"
+  },
+  {
+   "method": "DELETE",
+   "path": "/v1/workspaces/{workspace_id}/users/{user_id}"
+  }
+ ]
+}

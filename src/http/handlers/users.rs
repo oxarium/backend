@@ -46,6 +46,7 @@ pub async fn erase(
     Path((workspace_id, user_id)): Path<(String, String)>,
     ApiJson(req): ApiJson<EraseRequest>,
 ) -> AppResult<impl IntoResponse> {
+    caller.recent(&state).await?;
     service::erase(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }

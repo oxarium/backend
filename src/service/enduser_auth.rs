@@ -549,6 +549,21 @@ async fn provision_environment(
     Ok(())
 }
 
+/// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
+/// domain changes, or a new secret comes. Not the sign-up mode or the notifications.
+fn changes_ways_in(current: &WorkspaceAuthRow, next: &WorkspaceAuthRow, new_secret: bool, slug_changes: bool) -> bool {
+    new_secret
+        || slug_changes
+        || current.method_google != next.method_google
+        || current.method_email_code != next.method_email_code
+        || current.method_password != next.method_password
+        || current.google_client_id != next.google_client_id
+        || current.sender_from != next.sender_from
+        || current.smtp_host != next.smtp_host
+        || current.smtp_port != next.smtp_port
+        || current.smtp_username != next.smtp_username
+}
+
 pub async fn put_workspace(
     state: &AppState,
     caller: &Caller,
@@ -582,6 +597,11 @@ pub async fn put_workspace(
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
     let (mut row, google_secret, smtp_password) = apply_update(state, &current, &req)?;
+    // The whole document comes each time: ask for a recent sign-in only when it really changes who
+    // can sign in as the users (README "Recent sign-in").
+    if changes_ways_in(&current, &row, google_secret.is_some() || smtp_password.is_some(), slug_changes) {
+        caller.recent(state).await?;
+    }
     if let Some(secret) = google_secret {
         let sealed =
             state.keyring.seal(secret.as_bytes(), Aad::AuthSecret { workspace_id, name: "google_client_secret" })?;

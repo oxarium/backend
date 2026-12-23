@@ -40,6 +40,18 @@ pub fn mfa_required(require_mfa: bool, mfa_enabled: bool, operator: bool, privil
 }
 
 impl AccountRow {
+    /// README "Recent sign-in": the second factor when it is on (the password alone is refused),
+    /// else the password, else a new sign-in.
+    pub fn confirm_with(&self) -> &'static str {
+        if self.mfa_enabled {
+            "totp"
+        } else if self.password_hash != crate::password::NO_PASSWORD {
+            "password"
+        } else {
+            "sign_in"
+        }
+    }
+
     pub fn to_model(&self, require_mfa: bool) -> Account {
         Account {
             id: self.id,
@@ -48,6 +60,7 @@ impl AccountRow {
             mfa_enabled: self.mfa_enabled,
             mfa_required: mfa_required(require_mfa, self.mfa_enabled, self.operator, self.privileged),
             operator: self.operator,
+            confirm_with: self.confirm_with(),
             created_at: self.created_at,
         }
     }

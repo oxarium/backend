@@ -106,6 +106,7 @@ pub async fn delete(
     Path(database_id): Path<String>,
     ApiJson(req): ApiJson<ConfirmNameRequest>,
 ) -> AppResult<StatusCode> {
+    caller.recent(&state).await?;
     service::delete(&state, &caller, path_id(&database_id)?, req.confirm_name.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -221,6 +222,7 @@ pub async fn rotate(
     Path(database_id): Path<String>,
     ApiJson(req): ApiJson<RotateCredentialsRequest>,
 ) -> AppResult<Response> {
+    caller.recent(&state).await?;
     Ok(held_empty(service::rotate(&state, &caller, path_id(&database_id)?, req).await?))
 }
 
@@ -231,6 +233,7 @@ pub async fn reveal(
     Path(database_id): Path<String>,
     ApiJson(req): ApiJson<RevealCredentialsRequest>,
 ) -> AppResult<Response> {
+    caller.recent(&state).await?;
     let revealed = service::reveal(&state, &caller, path_id(&database_id)?, req).await?;
     Ok(([(http::header::CACHE_CONTROL, "no-store"), (http::header::PRAGMA, "no-cache")], Json(revealed))
         .into_response())

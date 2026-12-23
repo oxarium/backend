@@ -16,6 +16,9 @@ pub struct AccountPrincipal {
     /// WS-04: unsafe requests outside `/v1/auth/*` and `/v1/me/*` answer
     /// `403 mfa_setup_required` (computed at lookup, cached like the session).
     pub mfa_required: bool,
+    /// The session's last sign-in or confirmation (README "Recent sign-in"), as cached: it may be
+    /// older than the row, never newer.
+    pub confirmed_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug)]

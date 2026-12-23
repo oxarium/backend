@@ -57,6 +57,7 @@ pub async fn delete(
     Path(workspace_id): Path<String>,
     ApiJson(req): ApiJson<ConfirmNameRequest>,
 ) -> AppResult<impl IntoResponse> {
+    caller.recent(&state).await?;
     let workspace = workspaces::delete(&state, &caller, path_id(&workspace_id)?, req).await?;
     Ok((StatusCode::ACCEPTED, Json(workspace)))
 }
@@ -122,6 +123,9 @@ pub async fn change_member_role(
     Path((workspace_id, account_id)): Path<(String, String)>,
     ApiJson(req): ApiJson<RoleRequest>,
 ) -> AppResult<impl IntoResponse> {
+    if members::gives_admin(req.role.as_deref()) {
+        caller.recent(&state).await?;
+    }
     Ok(Json(members::change_role(&state, &caller, path_id(&workspace_id)?, path_id(&account_id)?, req).await?))
 }
 
@@ -150,6 +154,9 @@ pub async fn create_invitation(
     Path(workspace_id): Path<String>,
     ApiJson(req): ApiJson<CreateInvitationRequest>,
 ) -> AppResult<impl IntoResponse> {
+    if members::gives_admin(req.role.as_deref()) {
+        caller.recent(&state).await?;
+    }
     Ok((StatusCode::CREATED, Json(invitations::create(&state, &caller, path_id(&workspace_id)?, req).await?)))
 }
 
@@ -178,6 +185,7 @@ pub async fn create_token(
     Path(workspace_id): Path<String>,
     ApiJson(req): ApiJson<CreateTokenRequest>,
 ) -> AppResult<impl IntoResponse> {
+    human.caller.recent(&state).await?;
     let created = tokens::create(&state, &human.account, &human.caller, path_id(&workspace_id)?, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }

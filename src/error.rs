@@ -20,6 +20,7 @@ pub enum ErrorCode {
     Unauthenticated,
     InvalidCredentials,
     MfaInvalid,
+    RecentSignInRequired,
     SessionExpired,
     CsrfRejected,
     Forbidden,
@@ -126,6 +127,7 @@ impl ErrorCode {
             Self::Unauthenticated => "unauthenticated",
             Self::InvalidCredentials => "invalid_credentials",
             Self::MfaInvalid => "mfa_invalid",
+            Self::RecentSignInRequired => "recent_sign_in_required",
             Self::SessionExpired => "session_expired",
             Self::CsrfRejected => "csrf_rejected",
             Self::Forbidden => "forbidden",
@@ -445,6 +447,16 @@ impl AppError {
 
     pub fn mfa_invalid() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, ErrorCode::MfaInvalid, "The verification code is invalid.")
+    }
+
+    /// An action that outlives the session, without a sign-in or a confirmation in the last 10
+    /// minutes (README "Recent sign-in").
+    pub fn recent_sign_in_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::RecentSignInRequired,
+            "Confirm it is you: sign in again or confirm within the last 10 minutes.",
+        )
     }
 
     pub fn forbidden() -> Self {

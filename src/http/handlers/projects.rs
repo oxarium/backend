@@ -61,6 +61,7 @@ pub async fn delete(
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<ConfirmNameRequest>,
 ) -> AppResult<StatusCode> {
+    caller.recent(&state).await?;
     projects::delete(&state, &caller, path_id(&project_id)?, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }

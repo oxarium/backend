@@ -86,6 +86,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/auth/oauth/{provider}/callback", get(auth::oauth_callback))
         .route("/v1/auth/email-link", post(auth::email_link))
         .route("/v1/auth/email-link/verify", post(auth::email_link_verify))
+        .route("/v1/auth/confirm", post(auth::confirm))
         .route("/v1/auth/logout", post(auth::logout))
         .route("/v1/auth/token", get(auth::token_info))
         .route("/v1/invitations/{token}", get(auth::preview_invitation))

@@ -20,6 +20,11 @@ pub struct RoleRequest {
     pub role: Option<String>,
 }
 
+/// Inviting or making an owner or admin gives another way in (README "Recent sign-in").
+pub fn gives_admin(raw: Option<&str>) -> bool {
+    raw.and_then(Role::parse).is_some_and(|r| matches!(r, Role::Owner | Role::Admin))
+}
+
 pub fn parse_role(v: &mut Validator, raw: Option<&str>) -> Role {
     match v.required("role", raw) {
         Some(raw) => Role::parse(raw).unwrap_or_else(|| {

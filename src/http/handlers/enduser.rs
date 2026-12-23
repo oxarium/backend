@@ -58,5 +58,6 @@ pub async fn rotate_secret_key(
     Auth(caller): Auth,
     Path(environment_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    caller.recent(&state).await?;
     Ok(Json(service::rotate_secret_key(&state, &caller, path_id(&environment_id)?).await?))
 }

@@ -31,6 +31,8 @@ pub struct Account {
     pub mfa_required: bool,
     /// Instance operator (manages servers).
     pub operator: bool,
+    /// How it confirms a recent sign-in: `totp`, `password` or `sign_in` (neither).
+    pub confirm_with: &'static str,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }

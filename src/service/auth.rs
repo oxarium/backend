@@ -14,7 +14,7 @@ use crate::crypto::{
 use crate::domain::{Actor, Role};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::models::{LoginResponse, LoginStatus, SetupResponse};
-use crate::principal::{AccountPrincipal, TokenPrincipal};
+use crate::principal::{AccountPrincipal, Caller, Principal, TokenPrincipal};
 use crate::repo::{self, accounts::AccountRow, audit::Resource};
 use crate::service::{AuditCtx, ClientMeta};
 use crate::state::{AppState, CachedSession};
@@ -382,6 +382,7 @@ pub async fn authenticate_session(state: &AppState, cookie_value: &str) -> AppRe
                         row.operator,
                         row.privileged,
                     ),
+                    confirmed_at: row.confirmed_at,
                 },
                 last_seen_at: row.last_seen_at,
                 expires_at: row.expires_at,
@@ -405,6 +406,133 @@ pub async fn authenticate_session(state: &AppState, cookie_value: &str) -> AppRe
         });
     }
     Ok(cached.principal)
+}
+
+// ------------------------------------------------------------------ recent sign-in
+
+/// How long a sign-in or a confirmation counts, in minutes (README "Recent sign-in").
+pub const RECENT_SIGN_IN_MINUTES: i32 = 10;
+
+impl Caller {
+    /// The guard of an action that outlives the session (README "Recent sign-in"), called at the
+    /// start of the operation, before anything is read about its target: `403
+    /// recent_sign_in_required` without a sign-in or a confirmation of this session in the last
+    /// 10 minutes. API tokens cannot confirm; their handlers make these actions human-only for
+    /// them or let them wait for an approval, and the approval is then guarded.
+    pub async fn recent(&self, state: &AppState) -> AppResult<()> {
+        match &self.principal {
+            Principal::Account(account) => recent_sign_in(state, account).await,
+            Principal::Token(_) => Ok(()),
+        }
+    }
+}
+
+/// The cached time may only refuse wrongly: before a refusal the row is read again.
+pub async fn recent_sign_in(state: &AppState, account: &AccountPrincipal) -> AppResult<()> {
+    if OffsetDateTime::now_utc() - account.confirmed_at < Duration::minutes(i64::from(RECENT_SIGN_IN_MINUTES)) {
+        return Ok(());
+    }
+    if repo::sessions::confirmed_within(&state.db, account.session_id, RECENT_SIGN_IN_MINUTES).await? {
+        return Ok(());
+    }
+    Err(AppError::recent_sign_in_required())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ConfirmRequest {
+    pub code: Option<String>,
+    pub password: Option<String>,
+}
+
+/// `POST /v1/auth/confirm`: a recent sign-in for this session. With two-step verification on, a
+/// TOTP or recovery code (the password alone is refused); else the password; an account with
+/// neither signs in again. Wrong answers count against the sign-in's limits and are audited.
+pub async fn confirm(
+    state: &AppState,
+    meta: &ClientMeta,
+    session: &AccountPrincipal,
+    req: ConfirmRequest,
+) -> AppResult<()> {
+    let account =
+        repo::accounts::find_by_id(&state.db, session.account_id).await?.ok_or_else(AppError::session_expired)?;
+    let with = account.confirm_with();
+    let mut v = Validator::new();
+    match with {
+        "totp" => {
+            if req.password.is_some() {
+                v.error("password", "not_allowed");
+            }
+            if let Some(code) = v.required("code", req.code.as_deref())
+                && !(6..=32).contains(&code.chars().count())
+            {
+                v.error("code", "invalid_format");
+            }
+        }
+        "password" => {
+            if req.code.is_some() {
+                v.error("code", "not_allowed");
+            }
+            v.password("password", req.password.as_deref(), 1);
+        }
+        _ => {
+            return Err(AppError::new(
+                http::StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                "This account has neither a second factor nor a password: sign in again to confirm.",
+            ));
+        }
+    }
+    v.finish()?;
+    if let Some(ip) = meta.ip {
+        state.limits.login_ip.check(&ip)?;
+    }
+    let audit = AuditCtx::new(Actor::account(account.id, &account.name), meta.ip);
+    let mut tx = state.db.begin().await?;
+    let method = if with == "totp" {
+        state.limits.mfa_account.check(&account.id)?;
+        let code = req.code.unwrap_or_default();
+        match check_second_factor(state, &mut tx, &account, &code).await? {
+            Some(factor) => factor.as_str(),
+            None => {
+                repo::audit::insert_for_account(
+                    &mut *tx,
+                    account.id,
+                    &audit.event(None, "account.confirm_failed").meta(json!({ "reason": "invalid_mfa_code" })),
+                )
+                .await?;
+                tx.commit().await?;
+                return Err(AppError::mfa_invalid());
+            }
+        }
+    } else {
+        state.limits.login_email.check(&sha256(account.email.as_bytes()))?;
+        let password = req.password.unwrap_or_default();
+        // The same bounded hash queue as the sign-in.
+        let verification = state.passwords.verify(password, Some(account.password_hash.clone())).await?;
+        if !verification.valid {
+            repo::audit::insert_for_account(
+                &mut *tx,
+                account.id,
+                &audit.event(None, "account.confirm_failed").meta(json!({ "reason": "invalid_password" })),
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(AppError::invalid_credentials());
+        }
+        "password"
+    };
+    repo::sessions::confirm(&mut *tx, session.session_id).await?.ok_or_else(AppError::session_expired)?;
+    repo::audit::insert_for_account(
+        &mut *tx,
+        account.id,
+        &audit.event(None, "account.confirmed").meta(json!({ "method": method })),
+    )
+    .await?;
+    tx.commit().await?;
+    // The next request reads the new time.
+    let session_id = session.session_id;
+    state.sessions.remove_where(|cached| cached.principal.session_id == session_id);
+    Ok(())
 }
 
 /// Resolves a bearer token (`401 unauthenticated` otherwise). Effective scopes
