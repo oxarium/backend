@@ -36,6 +36,17 @@ async fn a_new_key_is_public_an_hour_before_it_signs() {
     let rows = format!("SELECT count(*) FROM auth_project_signing_keys WHERE project_id = '{project}'");
     assert_eq!(count(&app, &rows).await, 1);
     let token = first.signer.sign(&json!({ "sub": "x", "exp": 4_000_000_000i64 })).unwrap();
+    // A first key whose time has not come on this clock (another replica's is ahead) still signs.
+    let (late, _) = app.create_project(&owner.auth, owner.workspace_id, "Late").await;
+    keys::load_project(state, late, KeyKind::Production).await.unwrap();
+    exec(
+        &app,
+        &format!(
+            "UPDATE auth_project_signing_keys SET signs_from = now() + interval '2 seconds' WHERE project_id = '{late}'"
+        ),
+    )
+    .await;
+    assert!(keys::load_project(state, late, KeyKind::Production).await.is_ok(), "the only key signs");
     // The previews' key is another key.
     let preview = keys::load_project(state, project, KeyKind::Preview).await.unwrap();
     assert_ne!(preview.signer.kid, first.signer.kid);

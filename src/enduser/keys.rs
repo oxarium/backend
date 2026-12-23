@@ -227,9 +227,12 @@ pub async fn load_project(state: &AppState, project_id: Uuid, kind: KeyKind) -> 
         rows = repo::enduser::project_signing_keys(&state.db, project_id, kind.as_str()).await?;
     }
     let now = OffsetDateTime::now_utc();
+    // When no key's time has come (this replica's clock is behind the one
+    // that made the first key), the oldest signs: nobody has replaced it.
     let current = rows
         .iter()
         .find(|row| row.signs_from <= now)
+        .or_else(|| rows.last())
         .ok_or_else(|| AppError::internal(format_args!("project {project_id} has no {} key", kind.as_str())))?;
     let aad = Aad::AuthProjectSigningKey { project_id, kid: &current.kid, preview: kind == KeyKind::Preview };
     let pkcs8 = state.keyring.open(&current.private_key_id, &current.private_sealed, aad)?;
