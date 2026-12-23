@@ -643,8 +643,9 @@ pub const ACCOUNT_EVENTS: &str = "auth_0006_account_events";
 ///   person until they enter again, which clears it.
 /// - `auth_private.kept_bans`: a ban that still lasts when the person is
 ///   erased, by a keyed hash of the address (the key is not in this
-///   database), `project_id` null for the workspace's. A new person or
-///   account of that address starts banned until `banned_until`.
+///   database), `project_id` null for the workspace's: no id, no address,
+///   no reason. A new person or account of that address starts banned
+///   until `banned_until`.
 /// - `auth.identities`: `id` is the primary key; `(provider, subject)` and
 ///   `(user_id, provider)` stop being unique, so a person's identity and
 ///   their account's of the same provider can both exist.
@@ -659,7 +660,6 @@ CREATE TABLE IF NOT EXISTS auth_private.kept_bans (
     project_id    uuid,
     address_hash  bytea NOT NULL CHECK (octet_length(address_hash) = 32),
     banned_until  timestamptz NOT NULL,
-    banned_reason text CHECK (banned_reason IS NULL OR char_length(banned_reason) <= 500),
     kept_at       timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS kept_bans_key ON auth_private.kept_bans
