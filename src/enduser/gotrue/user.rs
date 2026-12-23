@@ -201,7 +201,7 @@ async fn request_change(
     if let (Some(current), Some(id)) = (current, current_id) {
         mails.push((current, id));
     }
-    for (to, id) in mails {
+    for (address, id) in mails {
         let flow = super::LinkFlow {
             c: client.id().to_owned(),
             r: to.redirect.clone(),
@@ -217,7 +217,7 @@ async fn request_change(
         };
         let request = signin::CodeRequest {
             code_id: Uuid::now_v7(),
-            email: to,
+            email: address,
             purpose: mail::Purpose::EmailChange,
             flow: &flow.encode(),
             // Not bound to a browser; no browser hash matches it.
