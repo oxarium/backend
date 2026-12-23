@@ -2128,16 +2128,26 @@ async fn managed_variables_and_rotation_restart() {
         assert!(!answer.contains(&password(&url)) && !answer.contains(&password(rotated)), "{answer}");
     }
     assert!(answers[2].contains("service.restarted"), "{}", answers[2]);
-    // While a deployment is in progress no second restart is queued.
+    // A deployment that is only queued keeps its place: the serving release
+    // restarts now with the new value, and the queued one takes it too.
     let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
     r.assert(StatusCode::CREATED, "");
     app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
         .await
         .assert(StatusCode::NO_CONTENT, "");
     let list = app.get(&format!("/v1/environments/{prod}/deployments"), owner).await;
-    assert_eq!(list.body["data"].as_array().unwrap().len(), 3, "{}", list.text);
+    assert_eq!(list.body["data"].as_array().unwrap().len(), 4, "{}", list.text);
+    let again = list.body["data"][0].clone();
+    assert_eq!(again["source"]["kind"], "restart", "{}", list.text);
+    assert_eq!(again["created_by"]["type"], "system");
+    assert_eq!(c.finish(uuid_at(&again, "/id")).await["status"], "ready");
     assert_eq!(c.finish(r.id_at("/id")).await["status"], "ready");
     assert_eq!(c.runtime(prod, "web").await["config_stale"], false, "the release took the rotated value");
+    let desired = c.desired(&c.node).await;
+    let serving = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", 2));
+    let serving = serving.expect("the queued release serves");
+    let second = serving["spec"]["secret_env"]["DATABASE_URL"].as_str().unwrap();
+    assert!(second != url && second != rotated, "served with the second rotation's value");
 }
 
 async fn deployments(app: &TestApp) -> i64 {
