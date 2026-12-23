@@ -341,8 +341,14 @@ async fn a_ban_holds_in_its_project_only_and_ends_when_it_ends() {
     ws_exec(&stack, ban_a, &user, &project_b.to_string()).await;
     let (status, body) = sign_in(&state, peer, &key_a, &email, PASSWORD).await;
     assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("user_banned")), "{body}");
+    // A's access token from before the ban is refused at once; B's is not.
+    let (status, body) = get_user(&state, peer, &key_a, first_a["access_token"].as_str().unwrap()).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("user_banned")), "{body}");
+    let (status, body) = get_user(&state, peer, &key_b, first_b["access_token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "B's getUser: {body}");
+    // A's refresh says why, to the holder of a valid refresh token.
     let (status, body) = refresh(&state, peer, &key_a, first_a["refresh_token"].as_str().unwrap()).await;
-    assert_ne!(status, StatusCode::OK, "A's refresh: {body}");
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("user_banned")), "{body}");
     let a_tokens = format!(
         "SELECT count(*) FROM auth_private.refresh_tokens WHERE user_id = '{user}' AND project_id <> '{project_b}'"
     );
