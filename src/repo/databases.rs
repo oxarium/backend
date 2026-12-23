@@ -123,11 +123,12 @@ macro_rules! database_select {
                 w.name AS workspace_name, p.name AS project_name, e.name AS environment_name, \
                 e.kind AS environment_kind, \
                 ARRAY(SELECT c.role FROM database_credentials c WHERE c.database_id = d.id AND c.role <> 'platform' \
-                      ORDER BY c.role) AS roles, \
+                        AND c.role !~ '_preview$' ORDER BY c.role) AS roles, \
                 COALESCE((SELECT jsonb_object_agg(c.role, jsonb_build_object('project_id', c.project_id, \
                                                                             'project_name', cp.name)) \
                           FROM database_credentials c JOIN projects cp ON cp.id = c.project_id \
-                          WHERE c.database_id = d.id AND c.role <> 'platform'), '{}'::jsonb) AS user_projects \
+                          WHERE c.database_id = d.id AND c.role <> 'platform' AND c.role !~ '_preview$'), \
+                         '{}'::jsonb) AS user_projects \
          FROM databases d \
          LEFT JOIN instances i ON i.id = d.instance_id \
          LEFT JOIN nodes n ON n.id = i.node_id \
@@ -470,11 +471,49 @@ pub async fn workspace_projects(db: impl PgExecutor<'_>, workspace_id: Uuid) -> 
         .await
 }
 
-pub async fn project_environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 ORDER BY id")
+/// Whether every instance of a database runs on a node whose agent knows the preview login.
+/// Without instances yet: `true`, as the spec of an instance is built for its node (an older
+/// agent gets no `preview_verifier`, so previews then fail closed instead of reading with
+/// production's password).
+pub async fn preview_logins_ready(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<bool, sqlx::Error> {
+    let versions: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT n.agent_version FROM instances i JOIN nodes n ON n.id = i.node_id WHERE i.database_id = $1",
+    )
+    .bind(database_id)
+    .fetch_all(db)
+    .await?;
+    Ok(versions.iter().all(|v| crate::fleet::agent_knows(v.as_deref(), crate::fleet::PREVIEW_VERIFIER_SINCE)))
+}
+
+/// A project's environments of one kind (preview or not).
+pub async fn project_environments_of(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    preview: bool,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND (kind = 'preview') = $2 ORDER BY id")
         .bind(project_id)
+        .bind(preview)
         .fetch_all(db)
         .await
+}
+
+/// Projects of a live Workspace DB that have preview environments and no preview login yet
+/// (they existed before previews had one, or the node's agent did not know it yet):
+/// (database, workspace, project).
+pub async fn previews_without_login(db: impl PgExecutor<'_>) -> Result<Vec<(Uuid, Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.workspace_id, c.project_id FROM database_credentials c \
+           JOIN databases d ON d.id = c.database_id AND d.kind = 'workspace' AND d.status <> 'deleting' \
+          WHERE c.project_id IS NOT NULL AND c.role !~ '_preview$' \
+            AND EXISTS (SELECT 1 FROM environments e WHERE e.project_id = c.project_id AND e.kind = 'preview') \
+            AND NOT EXISTS (SELECT 1 FROM database_credentials x \
+                             WHERE x.database_id = c.database_id AND x.project_id = c.project_id \
+                               AND x.role ~ '_preview$') \
+          ORDER BY d.id, c.project_id",
+    )
+    .fetch_all(db)
+    .await
 }
 
 /// The live Workspace DB of a workspace, locked (hooks on project and
@@ -509,11 +548,29 @@ pub async fn project_role(
     database_id: Uuid,
     project_id: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT role FROM database_credentials WHERE database_id = $1 AND project_id = $2")
-        .bind(database_id)
-        .bind(project_id)
-        .fetch_optional(db)
-        .await
+    sqlx::query_scalar(
+        "SELECT role FROM database_credentials WHERE database_id = $1 AND project_id = $2 AND role !~ '_preview$'",
+    )
+    .bind(database_id)
+    .bind(project_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// A project's preview login in the Workspace DB and when its password was set.
+pub async fn preview_login(
+    db: impl PgExecutor<'_>,
+    database_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<(String, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT role, rotated_at FROM database_credentials \
+          WHERE database_id = $1 AND project_id = $2 AND role ~ '_preview$'",
+    )
+    .bind(database_id)
+    .bind(project_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn delete_credentials(db: impl PgExecutor<'_>, database_id: Uuid) -> Result<(), sqlx::Error> {
@@ -683,11 +740,15 @@ pub async fn delete_project_credential(
     database_id: Uuid,
     project_id: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("DELETE FROM database_credentials WHERE database_id = $1 AND project_id = $2 RETURNING role")
-        .bind(database_id)
-        .bind(project_id)
-        .fetch_optional(db)
-        .await
+    // The project role and its preview login go together; the answer is the project role.
+    let roles: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM database_credentials WHERE database_id = $1 AND project_id = $2 RETURNING role",
+    )
+    .bind(database_id)
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+    Ok(roles.into_iter().find(|r| !r.ends_with("_preview")))
 }
 
 pub async fn set_grants(
@@ -696,12 +757,16 @@ pub async fn set_grants(
     project_id: Uuid,
     grants: &Value,
 ) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query("UPDATE database_credentials SET grants = $3 WHERE database_id = $1 AND project_id = $2")
-        .bind(database_id)
-        .bind(project_id)
-        .bind(grants)
-        .execute(db)
-        .await?;
+    // The preview login's grants are derived from these by the node (SELECT only).
+    let done = sqlx::query(
+        "UPDATE database_credentials SET grants = $3 WHERE database_id = $1 AND project_id = $2 \
+          AND role !~ '_preview$'",
+    )
+    .bind(database_id)
+    .bind(project_id)
+    .bind(grants)
+    .execute(db)
+    .await?;
     Ok(done.rows_affected() == 1)
 }
 

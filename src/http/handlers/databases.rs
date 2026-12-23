@@ -226,6 +226,18 @@ pub async fn rotate(
     Ok(held_empty(service::rotate(&state, &caller, path_id(&database_id)?, req).await?))
 }
 
+/// `POST /v1/projects/{id}/workspace-database/rotate-preview`: a new password for the project's
+/// preview login (a credential: it needs a recent sign-in).
+pub async fn rotate_preview(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+) -> AppResult<StatusCode> {
+    caller.recent(&state).await?;
+    service::rotate_preview_login(&state, &caller, path_id(&project_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One user's password and URL; never cached (database.md "Revealing a password").
 pub async fn reveal(
     State(state): State<AppState>,

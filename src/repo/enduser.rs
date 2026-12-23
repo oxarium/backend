@@ -628,7 +628,8 @@ pub async fn sessions_revoked(db: impl PgExecutor<'_>, database_id: Uuid) -> Res
 pub async fn project_roles(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.role, c.project_id FROM database_credentials c JOIN databases d ON d.id = c.database_id \
-          WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting' AND c.project_id IS NOT NULL",
+          WHERE d.workspace_id = $1 AND d.kind = 'workspace' AND d.status <> 'deleting' AND c.project_id IS NOT NULL \
+            AND c.role !~ '_preview$'",
     )
     .bind(workspace_id)
     .fetch_all(db)

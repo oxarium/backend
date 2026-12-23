@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 use crate::crypto::{Aad, sha256};
 use crate::domain::EnvironmentKind;
-use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, unique_violation};
 use crate::repo::environments::EnvironmentRef;
 use crate::repo::{self, audit::Resource};
@@ -128,7 +127,9 @@ pub async fn find_or_create(
         name,
         kind: EnvironmentKind::Preview,
     };
-    crate::service::databases::on_environment_created(&mut tx, state, env.workspace_id, env.project_id, env.id).await?;
+    let created =
+        crate::service::databases::on_environment_created(&mut tx, state, env.workspace_id, env.project_id, env.id)
+            .await?;
     crate::service::enduser_auth::on_environment_created(&mut tx, state, env.workspace_id, env.project_id, env.id)
         .await?;
     // Variables: copied once, from the environment the project names.
@@ -143,7 +144,7 @@ pub async fn find_or_create(
         }
     }
     // A database when production has one (free tier, sleeps).
-    let mut effects = Effects::default();
+    let mut effects = created;
     let with_database = state.config.databases.enabled()
         && repo::databases::live_count(&mut *tx, None, None, Some(production.id)).await? > 0;
     if with_database {
@@ -180,6 +181,8 @@ pub async fn remove(state: &AppState, audit: &AuditCtx, environment_id: Uuid, re
     repo::environments::delete(&mut *tx, env.id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "environment"))?;
+    effects
+        .merge(crate::service::databases::on_preview_deleted(&mut tx, state, env.workspace_id, env.project_id).await?);
     repo::audit::insert(
         &mut *tx,
         &audit

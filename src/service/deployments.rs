@@ -524,6 +524,10 @@ pub async fn create(
         }
         None => env_ref,
     };
+    if env_ref.kind == EnvironmentKind::Preview {
+        // The preview login's password every 30 days, at the next preview deploy.
+        crate::service::databases::before_preview_deploy(state, env_ref.workspace_id, env_ref.project_id).await?;
+    }
     if let Some(build) = upload {
         return create_build(state, caller.principal.is_token(), &audit, &env_ref, build, git).await;
     }

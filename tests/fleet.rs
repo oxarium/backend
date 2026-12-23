@@ -406,7 +406,7 @@ async fn reports_drive_readiness_and_health_with_audited_transitions() {
     let ready = node(&app, &owner, node_id).await;
     assert_eq!((ready["status"].as_str(), ready["health"].as_str()), (Some("ready"), Some("healthy")));
     assert_eq!(ready["usage"]["load1"], 0.25);
-    assert_eq!(ready["agent_version"], "0.2.0-sim");
+    assert_eq!(ready["agent_version"], "0.3.0-sim");
     // Becoming ready changes the desired state (status), so the generation moves.
     assert!(agent.desired(generation, 0).await.status == 200);
 

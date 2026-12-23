@@ -102,7 +102,8 @@ async fn every_marked_operation_needs_a_recent_sign_in() {
         let body = match (method.as_str(), template.as_str()) {
             ("POST", "/v1/approvals/{approval_id}/approve")
             | ("POST", "/v1/environments/{environment_id}/auth/secret-key/rotate")
-            | ("DELETE", "/v1/instance/settings/{group}") => None,
+            | ("DELETE", "/v1/instance/settings/{group}")
+            | ("POST", "/v1/projects/{project_id}/workspace-database/rotate-preview") => None,
             ("DELETE", "/v1/workspaces/{workspace_id}") => Some(json!({ "confirm_name": "Acme" })),
             ("DELETE", "/v1/projects/{project_id}") => Some(json!({ "confirm_name": "shop" })),
             ("DELETE", "/v1/databases/{database_id}") => Some(json!({ "confirm_name": stack.db_ref })),

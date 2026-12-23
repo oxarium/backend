@@ -182,7 +182,7 @@ impl SimAgent {
             "token": token,
             "csr_pem": csr_pem(&self.key),
             "hostname": hostname,
-            "agent_version": "0.2.0-sim",
+            "agent_version": "0.3.0-sim",
             "os": "linux",
             "arch": "x86_64",
             "capacity": { "cpu_millis": 4000, "memory_bytes": 8_i64 << 30, "disk_bytes": 100_i64 << 30 },
@@ -215,7 +215,7 @@ impl SimAgent {
     pub fn report_body(observed: i64, instances: Value, operations: Value) -> Value {
         json!({
             "observed_generation": observed,
-            "agent_version": "0.2.0-sim",
+            "agent_version": "0.3.0-sim",
             "usage": {
                 "cpu_millis_used": 250, "memory_bytes_used": 1_i64 << 30, "memory_bytes_available": 7_i64 << 30,
                 "disk_bytes_used": 5_i64 << 30, "disk_bytes_available": 95_i64 << 30, "load1": 0.25

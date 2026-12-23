@@ -327,11 +327,13 @@ pub async fn create(state: &AppState, caller: &Caller, project_id: Uuid, req: Im
             .meta(json!({ "kind": env.kind, "import_id": id })),
     )
     .await?;
-    crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id).await?;
+    let created =
+        crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
+            .await?;
     crate::service::enduser_auth::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
         .await?;
     let env_ref = repo::environments::get_ref(&mut *tx, env.id).await?.ok_or_else(AppError::not_found)?;
-    let mut effects = crate::effects::Effects::default();
+    let mut effects = created;
     if parsed.supabase.is_some() {
         effects.merge(crate::service::databases::create_for_preview(&mut tx, state, &audit, &env_ref).await?);
     }

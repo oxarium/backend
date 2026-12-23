@@ -132,6 +132,10 @@ fn verifying(init: &Value) -> bool {
     matches!(init.get("mode").and_then(Value::as_str), Some("verify" | "dump"))
 }
 
+/// The suffix of a project's preview login (`project_<ref>_preview`, database.md "Previews have a
+/// Workspace DB login of their own").
+pub const PREVIEW_SUFFIX: &str = "_preview";
+
 pub struct SpecInput<'a> {
     pub db: &'a DatabaseRow,
     pub credentials: &'a [CredentialRow],
@@ -142,6 +146,9 @@ pub struct SpecInput<'a> {
     /// Full backups the agent keeps: [`RETAIN_FULL`], or the plan's
     /// `download_days` with platform billing on (database.md "Retention by plan").
     pub retain_full: u32,
+    /// The node's agent knows `preview_verifier` ([`crate::fleet::PREVIEW_VERIFIER_SINCE`]).
+    /// Without it a preview login stays out of the spec, and the node drops that role.
+    pub preview_logins: bool,
 }
 
 /// Builds a spec (without the storage secrets).
@@ -155,8 +162,19 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         if cred.role == PLATFORM_ROLE {
             continue;
         }
+        // A preview login travels as its project's `preview_verifier`: the node derives its name.
+        if cred.role.starts_with("project_") && cred.role.ends_with(PREVIEW_SUFFIX) {
+            continue;
+        }
         if cred.role.starts_with("project_") {
-            projects.push(json!({ "role": cred.role, "verifier": cred.verifier(), "grants": cred.grants }));
+            let mut project = json!({ "role": cred.role, "verifier": cred.verifier(), "grants": cred.grants });
+            let preview = format!("{}{PREVIEW_SUFFIX}", cred.role);
+            if input.preview_logins
+                && let Some(p) = input.credentials.iter().find(|c| c.role == preview)
+            {
+                project["preview_verifier"] = json!(p.verifier());
+            }
+            projects.push(project);
         } else {
             roles.push(json!({ "name": cred.role, "verifier": cred.verifier() }));
         }

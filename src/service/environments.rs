@@ -73,10 +73,12 @@ pub async fn create(
             .meta(json!({ "kind": env.kind })),
     )
     .await?;
-    crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id).await?;
+    let effects =
+        crate::service::databases::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
+            .await?;
     crate::service::enduser_auth::on_environment_created(&mut tx, state, project.workspace_id, project.id, env.id)
         .await?;
-    tx.commit().await?;
+    effects.commit(state, tx).await?;
     Ok(env)
 }
 
@@ -96,7 +98,7 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
     }
     let mut tx = state.db.begin().await?;
     // Its app instances leave their nodes with it.
-    let effects = crate::service::compute::on_owner_deleting(&mut tx, None, None, Some(env.id)).await?;
+    let mut effects = crate::service::compute::on_owner_deleting(&mut tx, None, None, Some(env.id)).await?;
     if repo::databases::live_count(&mut *tx, None, None, Some(env.id)).await? > 0 {
         return Err(crate::service::databases::has_databases("environment"));
     }
@@ -104,6 +106,11 @@ pub async fn delete(state: &AppState, caller: &Caller, environment_id: Uuid) -> 
     repo::environments::delete(&mut *tx, env.id)
         .await
         .map_err(|err| crate::service::databases::map_owner_delete(err, "environment"))?;
+    if env.kind == EnvironmentKind::Preview {
+        effects.merge(
+            crate::service::databases::on_preview_deleted(&mut tx, state, env.workspace_id, env.project_id).await?,
+        );
+    }
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(
         &mut *tx,

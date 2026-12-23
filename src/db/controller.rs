@@ -131,6 +131,8 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
     repo::fleet::lock_nodes(conn, &nodes.into_iter().collect::<Vec<_>>()).await?;
     // Read after the node locks: an ingress refresh holds them until it commits.
     let ingress = repo::databases::stored_ingress(&mut *conn).await?;
+    let versions =
+        repo::fleet::agent_versions(&mut *conn, &instances.iter().map(|i| i.node_id).collect::<Vec<_>>()).await?;
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     let retain_full = retain_full_of(windows);
     let mut changed = BTreeSet::new();
@@ -143,6 +145,10 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
             storage: state.config.databases.backup.as_ref(),
             init: spec::stored_init(&inst.spec),
             retain_full,
+            preview_logins: crate::fleet::agent_knows(
+                versions.get(&inst.node_id).map(String::as_str),
+                crate::fleet::PREVIEW_VERIFIER_SINCE,
+            ),
         });
         if repo::databases::set_instance_spec(conn, inst.id, &spec, cpu, memory).await? {
             changed.insert(inst.node_id);
@@ -166,6 +172,7 @@ pub(super) async fn create_instance(
     let volume_id = Uuid::now_v7();
     let windows = plan_windows(state, row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
+    let versions = repo::fleet::agent_versions(&mut *conn, &[node_id]).await?;
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
@@ -174,6 +181,10 @@ pub(super) async fn create_instance(
         storage: state.config.databases.backup.as_ref(),
         init,
         retain_full: retain_full_of(windows),
+        preview_logins: crate::fleet::agent_knows(
+            versions.get(&node_id).map(String::as_str),
+            crate::fleet::PREVIEW_VERIFIER_SINCE,
+        ),
     });
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     repo::databases::insert_instance(

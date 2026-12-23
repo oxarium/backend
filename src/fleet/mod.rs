@@ -35,6 +35,23 @@ use crate::ratelimit::Limiter;
 use crate::repo;
 use crate::state::AppState;
 use agent::PeerCache;
+
+/// The first agent version that knows `workspace.projects[].preview_verifier`. An older agent
+/// refuses the whole spec (unknown fields are refused), so the field goes only to a node whose
+/// agent knows it (fleet-protocol.md).
+pub const PREVIEW_VERIFIER_SINCE: (u64, u64, u64) = (0, 3, 0);
+
+/// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
+/// suffix) is at least `since`. An unknown or unreadable version knows nothing new.
+pub fn agent_knows(version: Option<&str>, since: (u64, u64, u64)) -> bool {
+    let Some(version) = version else { return false };
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten(), parts.next()) {
+        (Some(major), Some(minor), Some(patch), None) => (major, minor, patch) >= since,
+        _ => false,
+    }
+}
 use ipam::Ipam;
 use pki::FleetCa;
 use tls::ServerCertResolver;
@@ -237,5 +254,22 @@ pub async fn peers_changed(state: &AppState) {
     if let Err(err) = bumped {
         tracing::warn!(error = %err, "peer-set version bump failed; the scheduler propagates anyway");
         state.fleet.owe_peers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_knows_a_field_from_its_version_on() {
+        let since = PREVIEW_VERIFIER_SINCE;
+        for known in ["0.3.0", "0.3.0-sim", "0.3.1", "0.10.0", "1.0.0+build.7"] {
+            assert!(agent_knows(Some(known), since), "{known}");
+        }
+        for unknown in ["0.2.0", "0.2.9-sim", "0.3", "0.3.0.1", "v0.3.0", "", "x.y.z"] {
+            assert!(!agent_knows(Some(unknown), since), "{unknown}");
+        }
+        assert!(!agent_knows(None, since));
     }
 }

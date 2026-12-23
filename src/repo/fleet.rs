@@ -248,6 +248,19 @@ pub async fn notify_scheduler(conn: &mut PgConnection) -> Result<(), sqlx::Error
 /// writes instance or operation rows must hold their nodes' locks before it
 /// touches them, or the two deadlock. `FOR NO KEY UPDATE` is the lock an
 /// `UPDATE` of non-key columns takes, so it does not block foreign-key checks.
+/// The agent versions of nodes (a node that never reported one is missing).
+pub async fn agent_versions(
+    db: impl PgExecutor<'_>,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, String>, sqlx::Error> {
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, agent_version FROM nodes WHERE id = ANY($1) AND agent_version IS NOT NULL")
+            .bind(ids)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn lock_nodes(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());

@@ -1466,7 +1466,7 @@ async fn restore_new_locked(
             .meta(json!({ "kind": env.kind, "restored_from": src.id })),
     )
     .await?;
-    on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
+    let created = on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
     crate::service::enduser_auth::on_environment_created(conn, state, workspace_id, project_id, env.id).await?;
     let env = repo::environments::get_ref(&mut *conn, env.id).await?.ok_or_else(AppError::not_found)?;
 
@@ -1475,6 +1475,7 @@ async fn restore_new_locked(
     let key = state.keyring.open(&key_id, &blob, Aad::DbBackupKey { database_id: src.id })?;
     let mut effects =
         insert_project_database(conn, state, audit, &env, id, &db_ref, requester, approval_id, tier, &key).await?;
+    effects.merge(created);
     let effective = effective_of(&src, target)?;
     let params = restore_params(
         json!({ "target": target, "from": src.id }),
@@ -2243,8 +2244,8 @@ pub async fn ensure_platform_credential(
     Ok(true)
 }
 
-/// Creates a project's role in the Workspace DB and writes
-/// `WORKSPACE_DATABASE_URL` into each of its environments.
+/// Creates a project's role in the Workspace DB and writes `WORKSPACE_DATABASE_URL` into each of
+/// its environments: previews get their own login when the database's nodes know it.
 async fn add_project_role(
     conn: &mut PgConnection,
     state: &AppState,
@@ -2256,8 +2257,17 @@ async fn add_project_role(
     let minted = mint(state, database_id, &role)?;
     store_credential(conn, database_id, &role, Some(project_id), &minted).await?;
     let url = spec::connection_url(&role, db_ref, &minted.password);
-    for env in repo::databases::project_environments(&mut *conn, project_id).await? {
+    let previews = repo::databases::project_environments_of(&mut *conn, project_id, true).await?;
+    let own_login = !previews.is_empty() && repo::databases::preview_logins_ready(&mut *conn, database_id).await?;
+    for env in repo::databases::project_environments_of(&mut *conn, project_id, false).await? {
         write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
+    }
+    if own_login {
+        write_preview_login(conn, state, database_id, db_ref, project_id, &role).await?;
+    } else {
+        for env in previews {
+            write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
+        }
     }
     Ok(())
 }
@@ -2278,25 +2288,219 @@ pub async fn on_project_created(
     Ok(Effects { bumped, routes_changed: true, ..Effects::default() })
 }
 
-/// Hook (inside the environment-create transaction): the project's
-/// `WORKSPACE_DATABASE_URL`.
+/// Hook (inside the environment-create transaction): the project's `WORKSPACE_DATABASE_URL`.
+/// Production gets the project's role; a preview its preview login (database.md "Previews have a
+/// Workspace DB login of their own"), made the first time and renewed when it is due.
 pub async fn on_environment_created(
     conn: &mut PgConnection,
     state: &AppState,
     workspace_id: Uuid,
     project_id: Uuid,
     environment_id: Uuid,
-) -> AppResult<()> {
+) -> AppResult<Effects> {
     let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await? else {
-        return Ok(());
+        return Ok(Effects::default());
     };
     let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
     let Some(role) = repo::databases::project_role(&mut *conn, database_id, project_id).await? else {
-        return Ok(());
+        return Ok(Effects::default());
     };
+    let kind = repo::environments::get_ref(&mut *conn, environment_id).await?.map(|e| e.kind);
+    // Until the node's agent knows the preview login, previews read with the project's role as
+    // before; maintenance moves them over once it does ([`preview_logins_tick`]).
+    if kind == Some(EnvironmentKind::Preview) && repo::databases::preview_logins_ready(&mut *conn, database_id).await? {
+        if let Some((preview, set_at)) = repo::databases::preview_login(&mut *conn, database_id, project_id).await?
+            && !preview_password_due(set_at)
+        {
+            let password = role_password(conn, state, database_id, &preview).await?;
+            let url = spec::connection_url(&preview, &row.db_ref, &password);
+            write_managed(conn, state, environment_id, "WORKSPACE_DATABASE_URL", &url).await?;
+            return Ok(Effects::default());
+        }
+        return set_preview_login(conn, state, &row, project_id, &role, Some(environment_id)).await;
+    }
     let password = role_password(conn, state, database_id, &role).await?;
     let url = spec::connection_url(&role, &row.db_ref, &password);
-    write_managed(conn, state, environment_id, "WORKSPACE_DATABASE_URL", &url).await
+    write_managed(conn, state, environment_id, "WORKSPACE_DATABASE_URL", &url).await?;
+    Ok(Effects::default())
+}
+
+// ------------------------------------------------------------------ preview logins
+
+/// The preview login's password is renewed after this many days, at the next preview deploy.
+const PREVIEW_PASSWORD_DAYS: i64 = 30;
+
+fn preview_password_due(set_at: OffsetDateTime) -> bool {
+    OffsetDateTime::now_utc() - set_at > time::Duration::days(PREVIEW_PASSWORD_DAYS)
+}
+
+/// A new password for the project's preview login (made if missing), written into each of the
+/// project's previews, which restart. Production's login stays as it is, except the first time
+/// for a project that already had previews: they held production's password until now, so it
+/// gets a new one too, and production restarts with it.
+async fn set_preview_login(
+    conn: &mut PgConnection,
+    state: &AppState,
+    db: &DatabaseRow,
+    project_id: Uuid,
+    project_role: &str,
+    created: Option<Uuid>,
+) -> AppResult<Effects> {
+    let first = repo::databases::preview_login(&mut *conn, db.id, project_id).await?.is_none();
+    let previews = write_preview_login(conn, state, db.id, &db.db_ref, project_id, project_role).await?;
+    let mut restart = previews.clone();
+    // Previews older than this one (`created`) held the project's password until now.
+    if first && previews.iter().any(|env| Some(*env) != created) {
+        let minted = mint(state, db.id, project_role)?;
+        store_credential(conn, db.id, project_role, Some(project_id), &minted).await?;
+        let url = spec::connection_url(project_role, &db.db_ref, &minted.password);
+        for env in repo::databases::project_environments_of(&mut *conn, project_id, false).await? {
+            write_managed(conn, state, env, "WORKSPACE_DATABASE_URL", &url).await?;
+            restart.push(env);
+        }
+    }
+    let bumped = controller::respec(conn, state, db.id).await?;
+    Ok(Effects { bumped, routes_changed: true, restart, ..Effects::default() })
+}
+
+/// Stores a new password for the project's preview login (made if missing) and writes it into
+/// each of the project's previews, which it returns.
+async fn write_preview_login(
+    conn: &mut PgConnection,
+    state: &AppState,
+    database_id: Uuid,
+    db_ref: &str,
+    project_id: Uuid,
+    project_role: &str,
+) -> AppResult<Vec<Uuid>> {
+    let role = format!("{project_role}{}", spec::PREVIEW_SUFFIX);
+    let minted = mint(state, database_id, &role)?;
+    store_credential(conn, database_id, &role, Some(project_id), &minted).await?;
+    let url = spec::connection_url(&role, db_ref, &minted.password);
+    let previews = repo::databases::project_environments_of(&mut *conn, project_id, true).await?;
+    for env in &previews {
+        write_managed(conn, state, *env, "WORKSPACE_DATABASE_URL", &url).await?;
+    }
+    Ok(previews)
+}
+
+/// The project's preview login with a new password, in its own transaction: when it is due (a
+/// preview deploy) or always (`force`, the rotation endpoint). `Ok(false)`: the project has no
+/// Workspace DB role.
+async fn renew_preview_login(state: &AppState, workspace_id: Uuid, project_id: Uuid, force: bool) -> AppResult<bool> {
+    let mut tx = state.db.begin().await?;
+    let Some(database_id) = repo::databases::lock_workspace_database(&mut tx, workspace_id).await? else {
+        return Ok(false);
+    };
+    let Some(role) = repo::databases::project_role(&mut *tx, database_id, project_id).await? else {
+        return Ok(false);
+    };
+    if !repo::databases::preview_logins_ready(&mut *tx, database_id).await? {
+        if force {
+            return Err(AppError::conflict(
+                ErrorCode::Conflict,
+                "The server of the Workspace DB needs a newer agent before previews can have a login of their own.",
+            ));
+        }
+        return Ok(true);
+    }
+    if !force
+        && let Some((_, set_at)) = repo::databases::preview_login(&mut *tx, database_id, project_id).await?
+        && !preview_password_due(set_at)
+    {
+        return Ok(true);
+    }
+    let row = repo::databases::get(&mut *tx, database_id).await?.ok_or_else(AppError::not_found)?;
+    let effects = set_preview_login(&mut tx, state, &row, project_id, &role, None).await?;
+    effects.commit(state, tx).await?;
+    Ok(true)
+}
+
+/// Before a preview deploy: the preview login's password every 30 days.
+pub async fn before_preview_deploy(state: &AppState, workspace_id: Uuid, project_id: Uuid) -> AppResult<()> {
+    renew_preview_login(state, workspace_id, project_id, false).await.map(|_| ())
+}
+
+/// `POST /v1/projects/{id}/workspace-database/rotate-preview` (admin+): a new password for the
+/// project's preview login. Production's login is not touched.
+pub async fn rotate_preview_login(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<()> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::DatabaseAdmin, project.id)?;
+    if !renew_preview_login(state, project.workspace_id, project.id, true).await? {
+        return Err(AppError::not_found());
+    }
+    let audit = AuditCtx::from_caller(caller);
+    repo::audit::insert(
+        &state.db,
+        &audit
+            .event(Some(project.workspace_id), "database.credentials_rotated")
+            .resource(Resource::new("project", project.id, &project.name))
+            .project(project.id)
+            .meta(json!({ "role": "preview" })),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Hook (inside the environment-delete transaction, after the row is gone): when the project's
+/// last preview goes, its login gets a new password nobody holds.
+pub async fn on_preview_deleted(
+    conn: &mut PgConnection,
+    state: &AppState,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> AppResult<Effects> {
+    if !repo::databases::project_environments_of(&mut *conn, project_id, true).await?.is_empty() {
+        return Ok(Effects::default());
+    }
+    let Some(database_id) = repo::databases::lock_workspace_database(conn, workspace_id).await? else {
+        return Ok(Effects::default());
+    };
+    let Some(role) = repo::databases::project_role(&mut *conn, database_id, project_id).await? else {
+        return Ok(Effects::default());
+    };
+    if repo::databases::preview_login(&mut *conn, database_id, project_id).await?.is_none() {
+        return Ok(Effects::default());
+    }
+    let row = repo::databases::get(&mut *conn, database_id).await?.ok_or_else(AppError::not_found)?;
+    set_preview_login(conn, state, &row, project_id, &role, None).await
+}
+
+/// Maintenance: previews that existed before previews had a login of their own get one (and
+/// restart), and the project's role a new password for production.
+pub async fn preview_logins_tick(state: &AppState) {
+    /// Projects moved over per pass.
+    const PER_PASS: usize = 20;
+    let due = match repo::databases::previews_without_login(&state.db).await {
+        Ok(due) => due,
+        Err(err) => {
+            tracing::warn!(error = %err, "preview logins: listing failed");
+            return;
+        }
+    };
+    // Once per database, so a database whose node is not ready yet does not hold up the others.
+    let mut ready = std::collections::HashMap::new();
+    let mut moved = 0;
+    for (database_id, workspace_id, project_id) in due {
+        if moved == PER_PASS {
+            break;
+        }
+        let is_ready = match ready.get(&database_id) {
+            Some(known) => *known,
+            None => {
+                let known = repo::databases::preview_logins_ready(&state.db, database_id).await.unwrap_or(false);
+                ready.insert(database_id, known);
+                known
+            }
+        };
+        if !is_ready {
+            continue;
+        }
+        moved += 1;
+        if let Err(err) = renew_preview_login(state, workspace_id, project_id, false).await {
+            tracing::warn!(error = %err, %project_id, "preview logins: could not give the previews their login");
+        }
+    }
 }
 
 /// Hook (before a project is deleted): refuses while it has databases;

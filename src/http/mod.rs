@@ -244,6 +244,7 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/workspaces/{workspace_id}/auth", get(enduser::get_workspace).put(enduser::put_workspace))
         .route("/v1/workspaces/{workspace_id}/auth/sender/dns", get(enduser::sender_dns))
         .route("/v1/projects/{project_id}/auth", get(enduser::get_project).patch(enduser::patch_project))
+        .route("/v1/projects/{project_id}/workspace-database/rotate-preview", post(databases::rotate_preview))
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/projects/{project_id}/users", get(users::list_project))
         .route("/v1/workspaces/{workspace_id}/users", get(users::list_workspace))
