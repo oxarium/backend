@@ -1952,9 +1952,6 @@ pub async fn sync_project_roles(
     conn.run(&statements).await.map(|_| ())
 }
 
-/// Deletes what expired (codes, authorization codes, sessions with their
-/// tokens, failure rows, kept bans that are over), a bounded number per
-/// table and call.
 /// A sign-up waits seven days, then it goes with an account that has
 /// nothing else (auth.md "Sign-up"): an account without a person or an
 /// address of its own (a holder), never confirmed, not anonymous, without
@@ -1982,6 +1979,9 @@ fn waited_out_sql() -> String {
     )
 }
 
+/// Deletes what expired (codes, authorization codes, sessions with their
+/// tokens, failure rows, kept bans that are over), a bounded number per
+/// table and call.
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let purge = |table: &str, column: &str, condition: &str| {

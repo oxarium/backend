@@ -116,8 +116,6 @@ const RESERVED_LABELS: &[&str] = &[
     "oidc",
 ];
 
-/// `^[a-z][a-z0-9-]{0,29}[a-z0-9]$` and not reserved: the label of a
-/// workspace's sign-in host (auth.md "Hosts").
 /// Whether a project gives an account to a person of the workspace who
 /// enters it the first time: not when the project is `closed` (auth.md
 /// `signup`, docs/auth-parity.md rule 5). The workspace's `invite_only`
@@ -127,6 +125,8 @@ pub fn takes_new_accounts(client: &clients::Client) -> bool {
     client.row.signup.as_deref() != Some("closed")
 }
 
+/// `^[a-z][a-z0-9-]{0,29}[a-z0-9]$` and not reserved: the label of a
+/// workspace's sign-in host (auth.md "Hosts").
 pub fn is_sign_in_label(slug: &str) -> bool {
     let bytes = slug.as_bytes();
     (2..=31).contains(&bytes.len())
