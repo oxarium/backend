@@ -420,7 +420,9 @@ pub struct FailureKeys {
     pub address: String,
 }
 
-/// What a password check found.
+/// What a password check found. One lives for one request and is matched
+/// at once; a box would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
     /// caller stores it with the sign-in's write, and keeps `guess` until
