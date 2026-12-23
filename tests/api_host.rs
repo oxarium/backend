@@ -1735,7 +1735,6 @@ async fn identities_list_the_account_and_the_last_way_in_stays() {
     let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
     let unlink = |id: String| {
         let (site, host) = (&site, host.clone());
-        let headers = headers;
         async move { site.call(&host, Method::DELETE, &format!("/auth/v1/user/identities/{id}"), &headers, None).await }
     };
     let code = |r: &Answer| (r.status, r.body["code"].clone());
