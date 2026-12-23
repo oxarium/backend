@@ -79,7 +79,56 @@ struct OutboxRow {
     project_id: Option<Uuid>,
     environment_id: Option<Uuid>,
     payload: serde_json::Value,
+    /// The person's accounts: project id → the id that project knows them by.
+    #[serde(default)]
+    accounts: std::collections::HashMap<Uuid, Uuid>,
 }
+
+/// The event as one project receives it (billing.md "A project names its own
+/// accounts, and sees no others"): every `user_id` in it is that project's
+/// account's id, null when the person has no account there. A ledger entry
+/// keeps its amounts only: no reason, reference, payment, project, actor,
+/// or which project made it.
+fn as_project_sees(row: &OutboxRow, project_id: Uuid) -> serde_json::Value {
+    let account = row.accounts.get(&project_id).copied();
+    let mut payload = row.payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("origin_project_id");
+        for (name, value) in object.iter_mut() {
+            let Some(inner) = value.as_object_mut() else { continue };
+            if inner.contains_key("user_id") {
+                inner.insert("user_id".to_owned(), json!(account));
+            }
+            if name == "entry" {
+                let made_here = inner.get("project_id").and_then(serde_json::Value::as_str)
+                    == Some(project_id.to_string().as_str());
+                inner.retain(|key, _| ENTRY_FIELDS.contains(&key.as_str()));
+                if !made_here {
+                    for key in ["reason", "reference", "payment_id", "project_id", "actor"] {
+                        inner.insert(key.to_owned(), serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+    }
+    payload
+}
+
+/// What a ledger event's entry may carry.
+const ENTRY_FIELDS: &[&str] = &[
+    "id",
+    "ledger",
+    "user_id",
+    "direction",
+    "amount",
+    "balance_after",
+    "created_at",
+    "reason",
+    "reference",
+    "payment_id",
+    "project_id",
+    "actor",
+];
 
 /// How long a change waits for others before its relay runs.
 const RELAY_DELAY: Duration = Duration::from_millis(500);
@@ -100,7 +149,11 @@ pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usi
     let rows: Vec<OutboxRow> = conn
         .query(
             "SELECT jsonb_build_object('id', o.id, 'type', o.type, 'project_id', o.project_id, \
-                                       'environment_id', o.environment_id, 'payload', o.payload) \
+                                       'environment_id', o.environment_id, 'payload', o.payload, \
+                                       'accounts', coalesce((SELECT jsonb_object_agg(ac.project_id, \
+                                                                                     coalesce(ac.subject, ac.user_id)) \
+                                                               FROM auth.consents ac WHERE ac.user_id = o.user_id), \
+                                                             '{}'::jsonb)) \
                FROM billing.outbox o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
             params![RELAY_BATCH as i64],
         )
@@ -110,7 +163,7 @@ pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usi
         return Ok(0);
     }
     let mut queue = state.db.begin().await?;
-    let environments = if rows.iter().any(|row| row.environment_id.is_none()) {
+    let environments = if rows.iter().any(|row| row.environment_id.is_none() || row.project_id.is_none()) {
         repo::billing::workspace_environments(&mut *queue, workspace_id).await?
     } else {
         Vec::new()
@@ -126,23 +179,29 @@ pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usi
             .get("origin_project_id")
             .and_then(serde_json::Value::as_str)
             .and_then(|id| Uuid::try_parse(id).ok());
-        let targets: Vec<Uuid> = match row.environment_id {
-            Some(environment_id) => vec![environment_id],
-            None => environments
+        let targets: Vec<(Uuid, Uuid)> = match (row.environment_id, row.project_id) {
+            (Some(environment_id), Some(project_id)) => vec![(environment_id, project_id)],
+            (Some(environment_id), None) => {
+                environments.iter().filter(|(environment, _)| *environment == environment_id).copied().collect()
+            }
+            (None, _) => environments
                 .iter()
                 .filter(|(_, project_id)| row.project_id.is_none_or(|own| own == *project_id))
-                // Not to the project that made the entry itself.
+                // Only to projects with an account of the person, and not to
+                // the project that made the entry itself.
+                .filter(|(_, project_id)| row.accounts.contains_key(project_id))
                 .filter(|(_, project_id)| origin != Some(*project_id))
-                .map(|(environment_id, _)| *environment_id)
+                .copied()
                 .collect(),
         };
-        for environment_id in targets {
+        for (environment_id, project_id) in targets {
+            let data = as_project_sees(row, project_id);
             let event = crate::webhooks::NewEvent {
                 id: Some(crate::webhooks::outbox::event_id_for(row.id, environment_id)),
                 event_type: &row.event_type,
                 environment_id,
                 subject,
-                data: &row.payload,
+                data: &data,
             };
             crate::webhooks::enqueue(&mut queue, &event).await?;
         }
