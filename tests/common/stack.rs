@@ -173,7 +173,7 @@ impl Stack {
             .assert(200, "");
         self.pass().await;
         let names = self.run_system_migrations().await;
-        assert_eq!(names.last().map(String::as_str), Some(oxarium_backend::billing::schema::LATEST), "{names:?}");
+        assert_eq!(names.last().map(String::as_str), Some(oxarium_backend::db::migrations::VIEWS_PROJECTS), "{names:?}");
         self.sync_routes().await;
     }
 
@@ -187,7 +187,7 @@ impl Stack {
                 .replace("oxarium_system", &format!("oxr_{db_ref}_system"))
                 .replace(" TO migration", &format!(" TO {}", pg_role(db_ref, "migration")))
                 .replace("AUTHORIZATION migration", &format!("AUTHORIZATION {}", pg_role(db_ref, "migration")));
-            for role in ["platform", "readonly", "migration", "app"] {
+            for role in ["platform", "readonly", "migration", "app", "auth_reader"] {
                 sql = sql
                     .replace(&format!("\"{role}\""), &format!("\"{}\"", pg_role(db_ref, role)))
                     .replace(&format!("'{role}'"), &format!("'{}'", pg_role(db_ref, role)));
