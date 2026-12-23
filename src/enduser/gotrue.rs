@@ -64,6 +64,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/token", post(token_grant))
         .route("/auth/v1/otp", post(otp))
         .route("/auth/v1/signup", post(signup::signup))
+        .route("/auth/v1/resend", post(signup::resend))
         .route("/auth/v1/verify", get(link_page).post(verify_otp))
         .route("/auth/v1/verify/link", post(link))
         .route("/auth/v1/user", get(user))

@@ -128,12 +128,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     let confirm = client.row.confirm_email;
     // Counted before anything is looked up: the same for every address.
     if confirm && store::mail_too_soon(&mut conn, &email).await? {
-        return Err(Error::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "over_email_send_rate_limit",
-            "Email rate limit exceeded",
-        )
-        .into());
+        return Err(too_soon());
     }
     // Always one hash: the time does not tell what the address has.
     let hash = state.passwords.hash(password.clone()).await?;
@@ -226,6 +221,80 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
     }
     Ok(user_answer(Uuid::now_v7(), &email, &metadata))
+}
+
+#[derive(Deserialize)]
+struct ResendBody {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    email: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+}
+
+/// `POST /auth/v1/resend?redirect_to=` (`resend`): a new code and link for
+/// the sign-up that waits for the address, with its password and
+/// metadata; `{}` whether one waits or not. `email_change` waits for
+/// `updateUser({ email })` and sends nothing yet.
+pub(super) async fn resend(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    RawQuery(raw): RawQuery,
+    raw_body: Bytes,
+) -> Response {
+    match resend_run(&state, &ctx, raw.as_deref(), &raw_body).await {
+        Ok(()) => answer(StatusCode::OK, &json!({})),
+        Err(Refused::Gotrue(err)) => err.into_response(),
+        Err(Refused::Weak(..)) => Error::validation("Unable to resend").into_response(),
+    }
+}
+
+async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) -> Result<(), Refused> {
+    let client = client(state, ctx).await?;
+    let b: ResendBody = body(raw_body)?;
+    let kind = b.kind.as_deref().unwrap_or("");
+    if !matches!(kind, "signup" | "email_change") {
+        return Err(Error::validation("Missing one of these types: signup, email_change").into());
+    }
+    if kind == "email_change" && ctx.preview().is_some() {
+        return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview").into());
+    }
+    let email = b
+        .email
+        .as_deref()
+        .and_then(web::email)
+        .ok_or_else(|| refuse("email_address_invalid", "Unable to validate email address: invalid format"))?;
+    let redirect = redirect_of(ctx, &client, query(raw).get("redirect_to").map(String::as_str))?;
+    let pkce = pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())?;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    // Counted before anything is looked up: the same for every address.
+    if store::mail_too_soon(&mut conn, &email).await? {
+        return Err(too_soon());
+    }
+    if kind != "signup" {
+        return Ok(());
+    }
+    let Some(challenge) = store::renew_signup(&mut conn, client.row.project_id, &email).await? else {
+        return Ok(());
+    };
+    let flow = LinkFlow {
+        c: client.id().to_owned(),
+        r: redirect,
+        e: env_of(ctx).as_str().to_owned(),
+        ch: pkce,
+        n: false,
+        p: ctx.preview(),
+        s: Some(challenge),
+    };
+    mail(state, ctx, &client, &email, flow, Purpose::SignUp).await
+}
+
+fn too_soon() -> Refused {
+    Refused::Gotrue(Error::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "over_email_send_rate_limit",
+        "Email rate limit exceeded",
+    ))
 }
 
 /// The holder of a new account as the session needs it.

@@ -954,6 +954,28 @@ pub async fn create_signup(conn: &mut Conn, s: &NewSignup<'_>) -> DbResult<()> {
     .map(|_| ())
 }
 
+/// `resend` of a sign-up: the newest waiting one of the address in
+/// `project` lives seven days from now, with the same password and
+/// metadata. Its id, or `None` when none waits.
+pub async fn renew_signup(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<Option<Uuid>> {
+    #[derive(Deserialize)]
+    struct Renewed {
+        id: Uuid,
+    }
+    let renewed: Option<Renewed> = conn
+        .query_opt(
+            "UPDATE auth_private.challenges SET expires_at = now() + interval '7 days' \
+              WHERE id = (SELECT id FROM auth_private.challenges \
+                           WHERE kind = 'signup' AND project_id = $1 AND email = $2 \
+                             AND consumed_at IS NULL AND expires_at > now() \
+                           ORDER BY created_at DESC LIMIT 1) \
+             RETURNING jsonb_build_object('id', id)",
+            params![project, email],
+        )
+        .await?;
+    Ok(renewed.map(|r| r.id))
+}
+
 /// A second sign-up with another password: two parties may be signing up,
 /// and a confirmation outside starts no password of the address's waiting
 /// sign-ups in `project`.

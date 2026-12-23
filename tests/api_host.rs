@@ -1096,3 +1096,32 @@ async fn account_id(site: &Site, email: &str) -> Uuid {
         .await
         .unwrap()
 }
+
+/// auth.md "Sign-up": `resend` renews the sign-up that waits, with its password; for an address without one it is the
+/// same `{}` and sends nothing.
+#[tokio::test]
+async fn resend_renews_the_sign_up_that_waits() {
+    let site = site().await;
+    const LATE: &str = "late@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    assert_eq!(site.signup(LATE, PASSWORD).await.status, StatusCode::OK);
+    let resend = |email: &str| json!({ "type": "signup", "email": email });
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(LATE))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "a mail went a moment ago: {}", r.text);
+    site.age_mails().await;
+    for email in [LATE, "nobody@example.test"] {
+        let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(email))).await;
+        assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{email}: {}", r.text);
+    }
+    let nobody = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'nobody@example.test'").await;
+    assert_eq!(nobody, 0);
+    let codes = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'late@example.test'").await;
+    assert_eq!(codes, 2, "a new code");
+    let (code, _) = site.mail(LATE);
+    let verify = json!({ "email": LATE, "token": code, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.password_at_a(LATE, PASSWORD).await.status, StatusCode::OK, "the first password works");
+    site.stack.teardown().await;
+}
