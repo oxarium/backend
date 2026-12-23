@@ -11,6 +11,7 @@ pub mod attributes;
 pub mod auth;
 pub mod billing;
 pub mod compute;
+pub mod data_api;
 pub mod databases;
 pub mod enduser;
 pub mod github;

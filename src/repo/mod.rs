@@ -17,6 +17,7 @@ pub mod autoscale;
 pub mod billing;
 pub mod builds;
 pub mod compute;
+pub mod data_api;
 pub mod databases;
 pub mod domains;
 pub mod enduser;

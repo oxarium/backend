@@ -104,6 +104,11 @@ pub enum Action {
     ProjectAuthWriteProduction,
     /// Rotate an environment's secret key: admins, humans only.
     AuthSecretKeyRotate,
+    /// Read the project's Data API setting, what it opens and its advice.
+    DataApiRead,
+    /// Switch the Data API on or off, or change its settings: admins, humans only
+    /// (docs/data-api.md section 3).
+    DataApiWrite,
     /// List and read a project's end users (auth.md "Permissions": personal data).
     EndUserRead,
     /// The same for the whole workspace: the user list and one user's detail.
@@ -274,6 +279,8 @@ fn rule(action: Action) -> Rule {
         ProjectAuthWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Project),
         ProjectAuthWriteProduction => r(Admin, TokenRule::Scope(Scope::AuthWrite), Project),
         AuthSecretKeyRotate => r(Admin, Denied, Project),
+        DataApiRead => r(Viewer, TokenRule::Scope(Scope::DatabasesRead), Project),
+        DataApiWrite => r(Admin, Denied, Project),
         EndUserRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Project),
         WorkspaceEndUserRead => r(Developer, TokenRule::Scope(Scope::AuthRead), Workspace),
         EndUserAttributesWrite => r(Developer, TokenRule::Scope(Scope::AuthWrite), Workspace),

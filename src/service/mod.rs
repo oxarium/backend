@@ -18,6 +18,7 @@ pub mod auth;
 pub mod billing;
 pub mod compute;
 pub mod console_signin;
+pub mod data_api;
 pub mod databases;
 pub mod deployments;
 pub mod domains;

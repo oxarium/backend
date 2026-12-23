@@ -123,7 +123,8 @@ macro_rules! database_select {
                 w.name AS workspace_name, p.name AS project_name, e.name AS environment_name, \
                 e.kind AS environment_kind, \
                 ARRAY(SELECT c.role FROM database_credentials c WHERE c.database_id = d.id AND c.role <> 'platform' \
-                        AND c.role !~ '_preview$' ORDER BY c.role) AS roles, \
+                        AND c.role !~ '_preview$' AND c.role NOT IN ('authenticator', 'oxa_service') \
+                        ORDER BY c.role) AS roles, \
                 COALESCE((SELECT jsonb_object_agg(c.role, jsonb_build_object('project_id', c.project_id, \
                                                                             'project_name', cp.name)) \
                           FROM database_credentials c JOIN projects cp ON cp.id = c.project_id \

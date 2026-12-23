@@ -1,0 +1,149 @@
+//! The Data API's setting (`project_data_api`, docs/data-api.md section 3) and what the control
+//! plane reads about the project's databases for it.
+
+use sqlx::{FromRow, PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// The setting of one project. [`DataApiRow::defaults`] for a project that never had a row.
+#[derive(Debug, Clone, FromRow)]
+pub struct DataApiRow {
+    pub project_id: Uuid,
+    pub enabled: bool,
+    pub enabled_at: Option<OffsetDateTime>,
+    pub enabled_by_type: Option<String>,
+    pub enabled_by_id: Option<Uuid>,
+    pub enabled_by_name: Option<String>,
+    pub schemas: Vec<String>,
+    pub auto_rls: bool,
+    pub server_bypasses_rls: Option<bool>,
+    pub max_rows: i32,
+    pub anon_exact_count: bool,
+}
+
+impl DataApiRow {
+    pub fn defaults(project_id: Uuid) -> Self {
+        Self {
+            project_id,
+            enabled: false,
+            enabled_at: None,
+            enabled_by_type: None,
+            enabled_by_id: None,
+            enabled_by_name: None,
+            schemas: vec!["public".to_owned()],
+            auto_rls: true,
+            server_bypasses_rls: None,
+            max_rows: 1000,
+            anon_exact_count: true,
+        }
+    }
+}
+
+const COLUMNS: &str = "project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, schemas, \
+                       auto_rls, server_bypasses_rls, max_rows, anon_exact_count";
+
+pub async fn get(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<DataApiRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM project_data_api WHERE project_id = $1")))
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+/// The setting, or the defaults.
+pub async fn get_or_default(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<DataApiRow, sqlx::Error> {
+    Ok(get(db, project_id).await?.unwrap_or_else(|| DataApiRow::defaults(project_id)))
+}
+
+pub async fn put(conn: &mut PgConnection, row: &DataApiRow) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO project_data_api (project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, \
+                                       schemas, auto_rls, server_bypasses_rls, max_rows, anon_exact_count) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (project_id) DO UPDATE SET \
+           enabled = EXCLUDED.enabled, enabled_at = EXCLUDED.enabled_at, enabled_by_type = EXCLUDED.enabled_by_type, \
+           enabled_by_id = EXCLUDED.enabled_by_id, enabled_by_name = EXCLUDED.enabled_by_name, \
+           schemas = EXCLUDED.schemas, auto_rls = EXCLUDED.auto_rls, \
+           server_bypasses_rls = EXCLUDED.server_bypasses_rls, max_rows = EXCLUDED.max_rows, \
+           anon_exact_count = EXCLUDED.anon_exact_count, updated_at = now()",
+    )
+    .bind(row.project_id)
+    .bind(row.enabled)
+    .bind(row.enabled_at)
+    .bind(&row.enabled_by_type)
+    .bind(row.enabled_by_id)
+    .bind(&row.enabled_by_name)
+    .bind(&row.schemas)
+    .bind(row.auto_rls)
+    .bind(row.server_bypasses_rls)
+    .bind(row.max_rows)
+    .bind(row.anon_exact_count)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// The project's own databases (production's and the previews'), not deleted, by id.
+pub async fn project_databases(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM databases WHERE project_id = $1 AND kind = 'project' AND deleted_at IS NULL \
+           AND status <> 'deleting' ORDER BY id",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Takes the Data API's two logins of a database away: they are minted again, new, when its spec is
+/// built next with the API on (a switch-on, a restore), and stay away while it is off.
+pub async fn delete_logins(conn: &mut PgConnection, database_id: Uuid) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM database_credentials WHERE database_id = $1 AND role IN ('authenticator', 'oxa_service')")
+        .bind(database_id)
+        .execute(conn)
+        .await
+        .map(|r| r.rows_affected())
+}
+
+/// The servers of the project's database instances and their agent versions: (hostname, version).
+pub async fn node_versions(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT n.hostname, n.agent_version FROM databases d \
+           JOIN instances i ON i.database_id = d.id \
+           JOIN nodes n ON n.id = i.node_id \
+          WHERE d.project_id = $1 AND d.kind = 'project' AND d.deleted_at IS NULL AND d.status <> 'deleting' \
+          ORDER BY n.hostname",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
+/// One environment of the project with its database and what the serving instance reports.
+#[derive(Debug, FromRow)]
+pub struct EnvironmentState {
+    pub environment_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub database_id: Option<Uuid>,
+    pub db_ref: Option<String>,
+    /// `postgres.data_api.state` of the serving instance.
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<EnvironmentState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id AS environment_id, e.name, e.kind::text AS kind, d.id AS database_id, d.db_ref, \
+                i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error \
+           FROM environments e \
+           LEFT JOIN databases d ON d.environment_id = e.id AND d.kind = 'project' AND d.deleted_at IS NULL \
+           LEFT JOIN instances i ON i.id = d.instance_id \
+          WHERE e.project_id = $1 \
+          ORDER BY e.kind <> 'production', e.name, e.id",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}

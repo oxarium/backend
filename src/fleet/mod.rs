@@ -40,6 +40,9 @@ use agent::PeerCache;
 /// refuses the whole spec (unknown fields are refused), so the field goes only to a node whose
 /// agent knows it (fleet-protocol.md).
 pub const PREVIEW_VERIFIER_SINCE: (u64, u64, u64) = (0, 3, 0);
+/// The first agent version that knows `data_api` and `roles[].bypass_rls` in a project database's
+/// spec (fleet-protocol.md "Data API in a project's database").
+pub const DATA_API_SINCE: (u64, u64, u64) = (0, 4, 0);
 
 /// Whether an agent reporting `version` (`major.minor.patch`, with an optional `-…` or `+…`
 /// suffix) is at least `since`. An unknown or unreadable version knows nothing new.

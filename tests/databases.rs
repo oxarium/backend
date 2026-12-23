@@ -5221,3 +5221,150 @@ async fn self_hosted_operators_size_a_database_from_its_settings() {
     let _ = other;
     c.drop_test_databases().await;
 }
+
+/// The postgres spec of the project database `db_ref` as the node is sent it.
+async fn project_spec(c: &Cluster, db_ref: &str) -> Value {
+    let desired = c.db_node.desired(0, 0).await.body;
+    postgres_instances(&desired)
+        .into_iter()
+        .find(|i| i["spec"]["ref"] == db_ref)
+        .map(|i| i["spec"].clone())
+        .unwrap_or_else(|| panic!("{db_ref} not in {desired}"))
+}
+
+fn spec_role<'a>(spec: &'a Value, name: &str) -> &'a Value {
+    spec["roles"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {spec}"))
+}
+
+#[tokio::test]
+async fn the_data_api_switch_reaches_the_spec() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let path = format!("/v1/projects/{project}/data-api");
+    let logins = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM database_credentials WHERE database_id = $1 AND role IN ('authenticator', 'oxa_service')",
+        )
+        .bind(id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+    };
+
+    let r = app.get(&path, auth).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["enabled"], false);
+    assert_eq!(r.body["schemas"], json!(["public"]));
+    assert_eq!(r.body["server_bypasses_rls"], Value::Null);
+    assert_eq!(r.body["max_rows"], 1000);
+    let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+    assert_eq!(prod_env.unwrap()["state"], "off", "{}", r.text);
+
+    // An agent that does not know the Data API: nothing changes.
+    app.patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": false }))
+        .await
+        .assert(StatusCode::CONFLICT, "data_api_not_ready");
+    assert!(spec_role(&project_spec(&c, &db_ref).await, "readonly").get("bypass_rls").is_none());
+    sqlx::query("UPDATE nodes SET agent_version = '0.4.0'").execute(&app.owner_db).await.unwrap();
+
+    // Bad settings.
+    for (body, field) in [
+        (json!({}), "enabled"),
+        (json!({ "schemas": ["public", "public"] }), "schemas[1]"),
+        (json!({ "schemas": ["pg_catalog"] }), "schemas[0]"),
+        (json!({ "schemas": ["auth"] }), "schemas[0]"),
+        (json!({ "max_rows": 10001 }), "max_rows"),
+    ] {
+        let r = app.patch(&path, auth, body.clone()).await;
+        r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+        assert_eq!(r.body["errors"][0]["field"], field, "{body}: {}", r.text);
+    }
+
+    // Production has a table with RLS: the switch asks about the app's server.
+    c.query(
+        auth,
+        id,
+        json!({ "sql": "CREATE TABLE notes (id int); ALTER TABLE notes ENABLE ROW LEVEL SECURITY", "read_only": false }),
+    )
+    .await;
+    let rls = c
+        .query(auth, id, json!({ "sql": "SELECT count(*) FROM pg_class WHERE relrowsecurity AND relname = 'notes'" }))
+        .await;
+    if rls.body["rows"][0][0] != "1" {
+        // One statement per query: make the table first, then switch RLS on.
+        c.query(auth, id, json!({ "sql": "CREATE TABLE notes (id int)", "read_only": false }))
+            .await
+            .assert(StatusCode::OK, "");
+        c.query(auth, id, json!({ "sql": "ALTER TABLE notes ENABLE ROW LEVEL SECURITY", "read_only": false }))
+            .await
+            .assert(StatusCode::OK, "");
+    }
+    let r = app.patch(&path, auth, json!({ "enabled": true })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(r.body["errors"][0], json!({ "field": "server_bypasses_rls", "code": "required" }), "{}", r.text);
+    assert_eq!(logins().await, 0);
+
+    let r = app
+        .patch(&path, auth, json!({ "enabled": true, "server_bypasses_rls": false, "schemas": ["public", "api"] }))
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["enabled"], true);
+    assert_eq!(r.body["enabled_by"]["type"], "account");
+    assert_eq!(r.body["server_bypasses_rls"], false);
+    let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+    assert_eq!(prod_env.unwrap()["state"], "preparing", "{}", r.text);
+    assert_eq!(logins().await, 2);
+    let spec = project_spec(&c, &db_ref).await;
+    assert_eq!(spec["data_api"]["schemas"], json!(["public", "api"]), "{spec}");
+    assert_eq!(spec["data_api"]["auto_rls"], true);
+    for key in ["authenticator_verifier", "service_verifier"] {
+        assert!(spec["data_api"][key].as_str().unwrap().starts_with("SCRAM-SHA-256$"), "{spec}");
+    }
+    assert_ne!(spec["data_api"]["authenticator_verifier"], spec["data_api"]["service_verifier"]);
+    for name in ["authenticator", "oxa_service"] {
+        assert!(spec["roles"].as_array().unwrap().iter().all(|r| r["name"] != name), "{spec}");
+    }
+    assert_eq!(spec_role(&spec, "readonly")["bypass_rls"], true, "the console reads every row");
+    assert!(spec_role(&spec, "app").get("bypass_rls").is_none());
+    let first = spec["data_api"]["authenticator_verifier"].clone();
+    // The logins are not routed before the Data API's own listener.
+    let routes = c.sync_routes().await;
+    let text = route(&routes, &db_ref).to_string();
+    assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "{text}");
+
+    // The app's server bypassing RLS.
+    app.patch(&path, auth, json!({ "server_bypasses_rls": true })).await.assert(StatusCode::OK, "");
+    let spec = project_spec(&c, &db_ref).await;
+    assert_eq!(spec_role(&spec, "app")["bypass_rls"], true);
+    assert_eq!(spec["data_api"]["authenticator_verifier"], first, "a change of settings keeps the login");
+
+    // Off: the logins go, the setting of the app's server stays.
+    app.patch(&path, auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
+    assert_eq!(logins().await, 0);
+    let spec = project_spec(&c, &db_ref).await;
+    assert!(spec.get("data_api").is_none(), "{spec}");
+    assert_eq!(spec_role(&spec, "app")["bypass_rls"], true);
+    let r = app.get(&path, auth).await;
+    assert_eq!(r.body["server_bypasses_rls"], true);
+    assert_eq!(r.body["enabled_by"], Value::Null);
+
+    // On again: a new password for authenticator.
+    app.patch(&path, auth, json!({ "enabled": true })).await.assert(StatusCode::OK, "");
+    let spec = project_spec(&c, &db_ref).await;
+    assert_ne!(spec["data_api"]["authenticator_verifier"], first);
+
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND project_id = $1 ORDER BY id",
+    )
+    .bind(project)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(actions, ["data_api.enabled", "data_api.updated", "data_api.disabled", "data_api.enabled"]);
+    c.drop_test_databases().await;
+}

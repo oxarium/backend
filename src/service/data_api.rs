@@ -1,0 +1,415 @@
+//! The Data API's setting (docs/data-api.md section 3, openapi.yaml tag `data-api`): one switch for
+//! the project, every environment. The node agent brings it into each database
+//! (fleet-protocol.md "Data API in a project's database").
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::Actor;
+use crate::effects::Effects;
+use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::policy::Action;
+use crate::principal::Caller;
+use crate::repo::data_api::{DataApiRow, EnvironmentState};
+use crate::repo::{self, audit::Resource, projects::ProjectRow};
+use crate::service::AuditCtx;
+use crate::service::projects::project_access;
+use crate::state::AppState;
+
+/// Schemas that are never exposed (docs/data-api.md section 2), as the agent refuses them.
+const NEVER_EXPOSED: &[&str] =
+    &["auth", "auth_private", "billing", "ledger", "extensions", "information_schema", "_platform"];
+const SCHEMAS_MAX: usize = 8;
+const ERROR_MAX_CHARS: usize = 300;
+
+#[derive(Debug, Serialize)]
+pub struct DataApi {
+    pub project_id: Uuid,
+    pub enabled: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub enabled_at: Option<OffsetDateTime>,
+    pub enabled_by: Option<Actor>,
+    pub publishable_key: String,
+    pub schemas: Vec<String>,
+    pub auto_rls: bool,
+    pub server_bypasses_rls: Option<bool>,
+    pub max_rows: i32,
+    pub anon_exact_count: bool,
+    pub environments: Vec<DataApiEnvironment>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DataApiEnvironment {
+    pub environment_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub database_id: Option<Uuid>,
+    /// The project's API host is not served yet: null until it is.
+    pub url: Option<String>,
+    pub state: &'static str,
+    pub state_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataApiUpdate {
+    pub enabled: Option<bool>,
+    pub schemas: Option<Vec<String>>,
+    pub auto_rls: Option<bool>,
+    pub server_bypasses_rls: Option<bool>,
+    pub max_rows: Option<i64>,
+    pub anon_exact_count: Option<bool>,
+}
+
+impl DataApiUpdate {
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.schemas.is_none()
+            && self.auto_rls.is_none()
+            && self.server_bypasses_rls.is_none()
+            && self.max_rows.is_none()
+            && self.anon_exact_count.is_none()
+    }
+}
+
+/// A schema name the agent accepts: plain lower case, not Postgres's, not the platform's.
+pub fn exposable_schema(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+        && !name.starts_with("pg_")
+        && !NEVER_EXPOSED.contains(&name)
+}
+
+/// One environment's state: `off` while the switch is off, `preparing` until its database reports
+/// the roles, functions and triggers, `failed` with the agent's sentence.
+fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Option<String>) {
+    if env.database_id.is_none() {
+        return ("no_database", None);
+    }
+    if !enabled {
+        return ("off", None);
+    }
+    match env.state.as_deref() {
+        Some("on") => ("on", None),
+        Some("failed") => {
+            let reason = env.error.as_deref().map(|e| e.chars().take(ERROR_MAX_CHARS).collect());
+            ("failed", reason.or_else(|| Some("The Data API could not be set up in this database.".to_owned())))
+        }
+        _ => ("preparing", None),
+    }
+}
+
+async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppResult<DataApi> {
+    let environments = repo::data_api::environments(&state.db, project.id).await?;
+    Ok(DataApi {
+        project_id: project.id,
+        enabled: row.enabled,
+        enabled_at: row.enabled_at,
+        enabled_by: row
+            .enabled_by_type
+            .as_deref()
+            .map(|kind| Actor::from_columns(kind, row.enabled_by_id, row.enabled_by_name.clone().unwrap_or_default())),
+        publishable_key: project.project_ref.clone(),
+        schemas: row.schemas.clone(),
+        auto_rls: row.auto_rls,
+        server_bypasses_rls: row.server_bypasses_rls,
+        max_rows: row.max_rows,
+        anon_exact_count: row.anon_exact_count,
+        environments: environments
+            .iter()
+            .map(|env| {
+                let (state, state_reason) = environment_state(row.enabled, env);
+                DataApiEnvironment {
+                    environment_id: env.environment_id,
+                    name: env.name.clone(),
+                    kind: env.kind.clone(),
+                    database_id: env.database_id,
+                    url: None,
+                    state,
+                    state_reason,
+                }
+            })
+            .collect(),
+    })
+}
+
+pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResult<DataApi> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::DataApiRead, project.id)?;
+    let row = repo::data_api::get_or_default(&state.db, project.id).await?;
+    view(state, &project, &row).await
+}
+
+/// The request applied to the setting, or the field errors.
+fn apply(before: &DataApiRow, req: &DataApiUpdate) -> Result<DataApiRow, Vec<FieldError>> {
+    let mut errors = Vec::new();
+    let mut after = before.clone();
+    if req.is_empty() {
+        errors.push(FieldError::new("enabled", "required"));
+    }
+    if let Some(enabled) = req.enabled {
+        after.enabled = enabled;
+    }
+    if let Some(schemas) = &req.schemas {
+        if schemas.is_empty() {
+            errors.push(FieldError::new("schemas", "required"));
+        } else if schemas.len() > SCHEMAS_MAX {
+            errors.push(FieldError::new("schemas", "too_many"));
+        }
+        let mut list: Vec<String> = Vec::with_capacity(schemas.len());
+        for (i, name) in schemas.iter().enumerate() {
+            if !exposable_schema(name) {
+                errors.push(FieldError::new(format!("schemas[{i}]"), "not_allowed"));
+            } else if list.contains(name) {
+                errors.push(FieldError::new(format!("schemas[{i}]"), "duplicate"));
+            } else {
+                list.push(name.clone());
+            }
+        }
+        after.schemas = list;
+    }
+    if let Some(auto_rls) = req.auto_rls {
+        after.auto_rls = auto_rls;
+    }
+    if let Some(bypass) = req.server_bypasses_rls {
+        after.server_bypasses_rls = Some(bypass);
+    }
+    if let Some(max_rows) = req.max_rows {
+        match i32::try_from(max_rows) {
+            Ok(n) if (1..=10_000).contains(&n) => after.max_rows = n,
+            _ => errors.push(FieldError::new("max_rows", "out_of_range")),
+        }
+    }
+    if let Some(count) = req.anon_exact_count {
+        after.anon_exact_count = count;
+    }
+    if errors.is_empty() { Ok(after) } else { Err(errors) }
+}
+
+/// What opens data and so needs a recent sign-in (openapi.yaml): switching on, a schema exposed
+/// that was not, the app's server bypassing RLS. Everything that closes does not: switching off
+/// has to be quick in an emergency.
+fn opens(before: &DataApiRow, after: &DataApiRow) -> bool {
+    (after.enabled && !before.enabled)
+        || (after.enabled && after.schemas.iter().any(|s| !before.schemas.contains(s)))
+        || (after.server_bypasses_rls == Some(true) && before.server_bypasses_rls != Some(true))
+}
+
+/// The first switch-on without `server_bypasses_rls`: production's tables decide.
+fn first_switch_on(before: &DataApiRow, req: &DataApiUpdate) -> bool {
+    req.enabled == Some(true)
+        && !before.enabled
+        && before.server_bypasses_rls.is_none()
+        && req.server_bypasses_rls.is_none()
+}
+
+/// Production's tables with RLS: `None` when production's database cannot be read; 0 without a
+/// database.
+async fn production_rls_tables(state: &AppState, project_id: Uuid) -> AppResult<Option<i64>> {
+    let environments = repo::data_api::environments(&state.db, project_id).await?;
+    let Some(production) = environments.iter().find(|e| e.kind == "production") else {
+        return Ok(Some(0));
+    };
+    let Some(db_ref) = production.db_ref.as_deref() else {
+        return Ok(Some(0));
+    };
+    match crate::db::data_api::rls_tables(state, db_ref).await {
+        Ok(n) => Ok(Some(n)),
+        Err(err) => {
+            tracing::info!(%project_id, error = %err, "data api: production's tables could not be read");
+            Ok(None)
+        }
+    }
+}
+
+pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: DataApiUpdate) -> AppResult<DataApi> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::DataApiWrite, project.id)?;
+    let current = repo::data_api::get_or_default(&state.db, project.id).await?;
+    let planned = apply(&current, &req).map_err(AppError::validation)?;
+    if opens(&current, &planned) {
+        caller.recent(state).await?;
+    }
+    // Read before the lock: it may take seconds.
+    let rls_tables =
+        if first_switch_on(&current, &req) { production_rls_tables(state, project.id).await? } else { None };
+
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    let before = repo::data_api::get_or_default(&mut *tx, project.id).await?;
+    let mut after = apply(&before, &req).map_err(AppError::validation)?;
+    let opening = opens(&before, &after);
+    if opening && !opens(&current, &planned) {
+        caller.recent(state).await?;
+    }
+    if after.enabled && after.server_bypasses_rls.is_none() {
+        // Only production's own answer, read for this very switch-on, decides it without the caller.
+        match rls_tables {
+            Some(0) => after.server_bypasses_rls = Some(true),
+            _ => return Err(AppError::validation(vec![FieldError::new("server_bypasses_rls", "required")])),
+        }
+    }
+    if opening || (after.enabled && after.auto_rls != before.auto_rls) {
+        let versions = repo::data_api::node_versions(&mut *tx, project.id).await?;
+        if let Some((hostname, _)) = versions
+            .iter()
+            .find(|(_, version)| !crate::fleet::agent_knows(version.as_deref(), crate::fleet::DATA_API_SINCE))
+        {
+            return Err(AppError::conflict(
+                ErrorCode::DataApiNotReady,
+                format!("The server {hostname} needs an agent update before the Data API can change there."),
+            ));
+        }
+    }
+    let turning_on = after.enabled && !before.enabled;
+    if turning_on {
+        let actor = caller.actor();
+        after.enabled_at = Some(OffsetDateTime::now_utc());
+        after.enabled_by_type = Some(actor.kind.as_str().to_owned());
+        after.enabled_by_id = actor.id;
+        after.enabled_by_name = Some(actor.name);
+    } else if !after.enabled {
+        after.enabled_at = None;
+        after.enabled_by_type = None;
+        after.enabled_by_id = None;
+        after.enabled_by_name = None;
+    }
+    repo::data_api::put(&mut tx, &after).await?;
+
+    // What the databases' specs carry: the switch, schemas, auto-RLS, the logins, `bypass_rls`.
+    let respec = after.enabled != before.enabled
+        || after.schemas != before.schemas
+        || after.auto_rls != before.auto_rls
+        || after.server_bypasses_rls != before.server_bypasses_rls;
+    let mut bumped = Vec::new();
+    if respec {
+        for database_id in repo::data_api::project_databases(&mut *tx, project.id).await? {
+            if repo::databases::lock_one(&mut tx, database_id).await?.is_none() {
+                continue;
+            }
+            if turning_on {
+                // `authenticator`'s password is new at every switch-on (docs/data-api.md section 3).
+                repo::data_api::delete_logins(&mut tx, database_id).await?;
+            }
+            bumped.extend(crate::db::controller::respec(&mut tx, state, database_id).await?);
+        }
+    }
+
+    let action = match (before.enabled, after.enabled) {
+        (false, true) => "data_api.enabled",
+        (true, false) => "data_api.disabled",
+        _ => "data_api.updated",
+    };
+    let mut changed = Vec::new();
+    for (name, differs) in [
+        ("enabled", after.enabled != before.enabled),
+        ("schemas", after.schemas != before.schemas),
+        ("auto_rls", after.auto_rls != before.auto_rls),
+        ("server_bypasses_rls", after.server_bypasses_rls != before.server_bypasses_rls),
+        ("max_rows", after.max_rows != before.max_rows),
+        ("anon_exact_count", after.anon_exact_count != before.anon_exact_count),
+    ] {
+        if differs {
+            changed.push(name);
+        }
+    }
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(project.workspace_id), action)
+            .resource(Resource::new("project", project.id, &project.name))
+            .project(project.id)
+            .meta(json!({
+                "changed": changed,
+                "enabled": after.enabled,
+                "schemas": after.schemas,
+                "auto_rls": after.auto_rls,
+                "server_bypasses_rls": after.server_bypasses_rls,
+                "max_rows": after.max_rows,
+                "anon_exact_count": after.anon_exact_count,
+            })),
+    )
+    .await?;
+    Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
+    view(state, &project, &after).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> DataApiRow {
+        DataApiRow::defaults(Uuid::nil())
+    }
+
+    #[test]
+    fn schema_names_as_the_agent_takes_them() {
+        for ok in ["public", "api", "_v2", "shop_1"] {
+            assert!(exposable_schema(ok), "{ok}");
+        }
+        for bad in ["", "Public", "1api", "pg_temp", "auth", "_platform", "information_schema", "a-b", "a b"] {
+            assert!(!exposable_schema(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_opens_needs_a_recent_sign_in() {
+        let off = row();
+        let on = DataApiRow { enabled: true, server_bypasses_rls: Some(false), ..row() };
+        assert!(opens(&off, &on));
+        assert!(!opens(&on, &off), "switching off is quick");
+        let more = DataApiRow { schemas: vec!["public".into(), "api".into()], ..on.clone() };
+        assert!(opens(&on, &more));
+        assert!(!opens(&more, &on), "a schema taken out closes");
+        let bypass = DataApiRow { server_bypasses_rls: Some(true), ..on.clone() };
+        assert!(opens(&on, &bypass));
+        assert!(!opens(&bypass, &on));
+    }
+
+    #[test]
+    fn updates_are_checked() {
+        let base = row();
+        assert!(apply(&base, &DataApiUpdate::default()).is_err(), "an empty body");
+        let bad = DataApiUpdate {
+            schemas: Some(vec!["public".into(), "public".into(), "pg_catalog".into()]),
+            max_rows: Some(0),
+            ..DataApiUpdate::default()
+        };
+        let errors = apply(&base, &bad).unwrap_err();
+        let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
+        assert_eq!(fields, ["schemas[1]", "schemas[2]", "max_rows"]);
+        let good = DataApiUpdate { enabled: Some(true), max_rows: Some(50), ..DataApiUpdate::default() };
+        let after = apply(&base, &good).unwrap();
+        assert!(after.enabled && after.max_rows == 50 && after.schemas == ["public"]);
+        assert!(first_switch_on(&base, &good));
+        let decided = DataApiUpdate { server_bypasses_rls: Some(false), ..good };
+        assert!(!first_switch_on(&base, &decided));
+    }
+
+    #[test]
+    fn environment_states() {
+        let env = |db: bool, state: Option<&str>| EnvironmentState {
+            environment_id: Uuid::nil(),
+            name: "production".into(),
+            kind: "production".into(),
+            database_id: db.then(Uuid::nil),
+            db_ref: None,
+            state: state.map(str::to_owned),
+            error: None,
+        };
+        assert_eq!(environment_state(true, &env(false, None)).0, "no_database");
+        assert_eq!(environment_state(false, &env(true, Some("on"))).0, "off");
+        assert_eq!(environment_state(true, &env(true, None)).0, "preparing");
+        assert_eq!(environment_state(true, &env(true, Some("off"))).0, "preparing");
+        assert_eq!(environment_state(true, &env(true, Some("on"))).0, "on");
+        let (state, reason) = environment_state(true, &env(true, Some("failed")));
+        assert_eq!(state, "failed");
+        assert!(reason.is_some());
+    }
+}

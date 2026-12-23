@@ -18,10 +18,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::{migrations, spec, window};
-use crate::domain::{Actor, DatabaseTier, NodeHealth, NodeStatus, Pool};
+use crate::domain::{Actor, DatabaseKind, DatabaseTier, NodeHealth, NodeStatus, Pool};
 use crate::error::{AppError, AppResult};
 use crate::fleet::scheduler::{SchedNode, place_database};
-use crate::repo::databases::{DatabaseRow, DbInstanceRow};
+use crate::repo::data_api::DataApiRow;
+use crate::repo::databases::{CredentialRow, DatabaseRow, DbInstanceRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::state::AppState;
@@ -160,6 +161,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
         return Ok(Vec::new());
     }
     let credentials = repo::databases::credentials(&mut *conn, database_id).await?;
+    let (data_api, credentials) = data_api_of(conn, state, &row, credentials).await?;
     let nodes: BTreeSet<Uuid> = instances.iter().map(|i| i.node_id).collect();
     repo::fleet::lock_nodes(conn, &nodes.into_iter().collect::<Vec<_>>()).await?;
     // Read after the node locks: an ingress refresh holds them until it commits.
@@ -182,12 +184,47 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
                 versions.get(&inst.node_id).map(String::as_str),
                 crate::fleet::PREVIEW_VERIFIER_SINCE,
             ),
+            data_api_known: crate::fleet::agent_knows(
+                versions.get(&inst.node_id).map(String::as_str),
+                crate::fleet::DATA_API_SINCE,
+            ),
+            data_api: data_api.as_ref(),
         });
         if repo::databases::set_instance_spec(conn, inst.id, &spec, cpu, memory).await? {
             changed.insert(inst.node_id);
         }
     }
     Ok(repo::fleet::bump_generations(conn, &changed.into_iter().collect::<Vec<_>>(), false).await?)
+}
+
+/// The project's Data API setting for a project database, and its credentials as they are after
+/// the two logins were minted (the API is on and they are missing: a switch-on or a restore took
+/// them away) or taken away (the API is off). A Workspace DB has neither.
+async fn data_api_of(
+    conn: &mut PgConnection,
+    state: &AppState,
+    row: &DatabaseRow,
+    credentials: Vec<CredentialRow>,
+) -> AppResult<(Option<DataApiRow>, Vec<CredentialRow>)> {
+    let Some(project_id) = row.project_id.filter(|_| row.kind == DatabaseKind::Project) else {
+        return Ok((None, credentials));
+    };
+    let setting = repo::data_api::get(&mut *conn, project_id).await?;
+    let on = setting.as_ref().is_some_and(|s| s.enabled);
+    let missing: Vec<&str> =
+        spec::DATA_API_LOGINS.into_iter().filter(|login| !credentials.iter().any(|c| c.role == *login)).collect();
+    if on && !missing.is_empty() {
+        for login in missing {
+            let minted = crate::service::databases::mint(state, row.id, login)?;
+            crate::service::databases::store_credential(&mut *conn, row.id, login, None, &minted).await?;
+        }
+    } else if on || missing.len() == spec::DATA_API_LOGINS.len() {
+        return Ok((setting, credentials));
+    } else {
+        repo::data_api::delete_logins(&mut *conn, row.id).await?;
+    }
+    let credentials = repo::databases::credentials(&mut *conn, row.id).await?;
+    Ok((setting, credentials))
 }
 
 /// Creates an instance (and its volume) on `node_id`, whose row the caller
@@ -199,7 +236,12 @@ pub(super) async fn create_instance(
     node_id: Uuid,
     init: Value,
 ) -> AppResult<Uuid> {
+    if spec::restoring(&init) {
+        // A restore may bring back an old login: the Data API's are new after it.
+        repo::data_api::delete_logins(&mut *conn, row.id).await?;
+    }
     let credentials = repo::databases::credentials(&mut *conn, row.id).await?;
+    let (data_api, credentials) = data_api_of(conn, state, row, credentials).await?;
     let ingress = repo::databases::stored_ingress(&mut *conn).await?;
     let id = Uuid::now_v7();
     let volume_id = Uuid::now_v7();
@@ -218,6 +260,11 @@ pub(super) async fn create_instance(
             versions.get(&node_id).map(String::as_str),
             crate::fleet::PREVIEW_VERIFIER_SINCE,
         ),
+        data_api_known: crate::fleet::agent_knows(
+            versions.get(&node_id).map(String::as_str),
+            crate::fleet::DATA_API_SINCE,
+        ),
+        data_api: data_api.as_ref(),
     });
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     repo::databases::insert_instance(

@@ -354,6 +354,10 @@ fn add_credential(
     if role == spec::PLATFORM_ROLE && !with_platform {
         return Ok(());
     }
+    // The Data API's logins: only for the Data API's own listener, which is not built yet.
+    if spec::DATA_API_LOGINS.contains(&role.as_str()) {
+        return Ok(());
+    }
     let client_key = state.keyring.open(&key_id, &sealed, Aad::DbClientKey { database_id: row.id, role: &role })?;
     route.roles.insert(
         role.clone(),

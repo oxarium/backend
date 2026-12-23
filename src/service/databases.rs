@@ -153,7 +153,7 @@ pub fn mint(state: &AppState, database_id: Uuid, role: &str) -> AppResult<Minted
     Ok(Minted { password: cred.password, keys: cred.keys, password_sealed, client_key_sealed })
 }
 
-async fn store_credential(
+pub(crate) async fn store_credential(
     conn: &mut PgConnection,
     database_id: Uuid,
     role: &str,

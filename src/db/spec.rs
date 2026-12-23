@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::config::BackupStorage;
 use crate::domain::{DatabaseKind, DatabaseTier};
+use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow};
 
 pub const DATABASE_NAME: &str = "main";
@@ -18,6 +19,10 @@ pub const DATABASE_NAME: &str = "main";
 /// (auth.md "Workspace DB changes"): member of `oxarium_system`, reachable
 /// only through a router's `control` listener in trusted mode.
 pub const PLATFORM_ROLE: &str = "platform";
+/// The Data API's two logins in a project database (docs/data-api.md section 2). They travel as
+/// `data_api`'s verifiers, never as roles, and no router listener offers them before the Data
+/// API's own.
+pub const DATA_API_LOGINS: [&str; 2] = ["authenticator", "oxa_service"];
 pub const HOST: &str = "db.oxarium.internal";
 pub const PORT: u16 = 5432;
 /// Full backups kept (both tiers: daily keeps 7, pitr has a 7-day window).
@@ -126,6 +131,12 @@ pub fn init_dump(key_prefix: &str, database_id: Uuid, backup: &str, upload_url: 
     })
 }
 
+/// A restore of the database's own or another's backups: the Data API's logins are new after it
+/// (docs/data-api.md section 3).
+pub fn restoring(init: &Value) -> bool {
+    init.get("mode").and_then(Value::as_str) == Some("restore")
+}
+
 /// A throwaway copy (a verification or a download): it never sleeps and
 /// takes no client traffic.
 fn verifying(init: &Value) -> bool {
@@ -149,14 +160,24 @@ pub struct SpecInput<'a> {
     /// The node's agent knows `preview_verifier` ([`crate::fleet::PREVIEW_VERIFIER_SINCE`]).
     /// Without it a preview login stays out of the spec, and the node drops that role.
     pub preview_logins: bool,
+    /// The node's agent knows `data_api` and `roles[].bypass_rls`
+    /// ([`crate::fleet::DATA_API_SINCE`]). Without it neither is sent: an older agent refuses the
+    /// whole spec for an unknown field.
+    pub data_api_known: bool,
+    /// The project's Data API setting (project databases only).
+    pub data_api: Option<&'a DataApiRow>,
 }
 
 /// Builds a spec (without the storage secrets).
 pub fn build(input: &SpecInput<'_>) -> Value {
     let db = input.db;
+    let project_db = db.kind == DatabaseKind::Project && input.data_api_known;
     let mut roles = Vec::new();
     let mut projects = Vec::new();
     for cred in input.credentials {
+        if DATA_API_LOGINS.contains(&cred.role.as_str()) {
+            continue;
+        }
         // The auth runtime's role is created by a system migration
         // (`auth_0001_platform_role`), not by the node's role convergence.
         if cred.role == PLATFORM_ROLE {
@@ -176,9 +197,32 @@ pub fn build(input: &SpecInput<'_>) -> Value {
             }
             projects.push(project);
         } else {
-            roles.push(json!({ "name": cred.role, "verifier": cred.verifier() }));
+            let mut role = json!({ "name": cred.role, "verifier": cred.verifier() });
+            // The console's table view reads every row in a project database; the app's own
+            // server by the project's `server_bypasses_rls` (database.md, `app` and row level
+            // security).
+            let bypass = project_db
+                && match cred.role.as_str() {
+                    "readonly" => true,
+                    "app" => input.data_api.is_some_and(|s| s.server_bypasses_rls == Some(true)),
+                    _ => false,
+                };
+            if bypass {
+                role["bypass_rls"] = json!(true);
+            }
+            roles.push(role);
         }
     }
+    // Only with both logins: a database whose logins are not minted yet stays off until they are.
+    let data_api = input.data_api.filter(|s| s.enabled && project_db && !verifying(&input.init)).and_then(|s| {
+        let verifier = |name: &str| input.credentials.iter().find(|c| c.role == name).map(CredentialRow::verifier);
+        Some(json!({
+            "schemas": s.schemas,
+            "auto_rls": s.auto_rls,
+            "authenticator_verifier": verifier(DATA_API_LOGINS[0])?,
+            "service_verifier": verifier(DATA_API_LOGINS[1])?,
+        }))
+    });
     let workspace = match db.kind {
         DatabaseKind::Workspace => json!({ "projects": projects }),
         DatabaseKind::Project => Value::Null,
@@ -199,7 +243,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     if let Some(limit) = db.write_limit_bytes.filter(|l| *l < db.quota_bytes && !verifying(&input.init)) {
         volume["write_limit_bytes"] = json!(limit);
     }
-    json!({
+    let mut spec = json!({
         "database_id": db.id,
         "ref": db.db_ref,
         "kind": db.kind,
@@ -221,7 +265,11 @@ pub fn build(input: &SpecInput<'_>) -> Value {
             "storage": storage,
         },
         "init": input.init,
-    })
+    });
+    if let Some(data_api) = data_api {
+        spec["data_api"] = data_api;
+    }
+    spec
 }
 
 /// The same spec with a new `init` kept from the stored one (respecs keep

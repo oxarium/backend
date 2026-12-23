@@ -47,6 +47,8 @@ pub enum ErrorCode {
     DatabaseExists,
     DatabaseBusy,
     DatabaseNotReady,
+    /// A server of the project's databases runs an agent that does not know the Data API yet.
+    DataApiNotReady,
     QueryFailed,
     /// An analytics query over its time or size limit (insights.md "Answers").
     QueryTooLarge,
@@ -154,6 +156,7 @@ impl ErrorCode {
             Self::ImportInProgress => "import_in_progress",
             Self::ImportNotReady => "import_not_ready",
             Self::DatabaseNotReady => "database_not_ready",
+            Self::DataApiNotReady => "data_api_not_ready",
             Self::QueryFailed => "query_failed",
             Self::ExtensionNotAllowed => "extension_not_allowed",
             Self::ExtensionInUse => "extension_in_use",
