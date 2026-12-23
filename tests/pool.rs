@@ -277,10 +277,10 @@ async fn set_local_and_transaction_locks_end_with_their_transaction() {
         }
         let after: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&db).await.unwrap();
         assert_eq!(after, before, "SET LOCAL outlived its transaction (commit: {commit})");
+        // One statement in a transaction of its own: nothing stays held on the owner's pool.
         let free: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_lock(424242)").fetch_one(&app.owner_db).await.unwrap();
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(424242)").fetch_one(&app.owner_db).await.unwrap();
         assert!(free, "the transaction lock outlived its transaction (commit: {commit})");
-        sqlx::query("SELECT pg_advisory_unlock(424242)").execute(&app.owner_db).await.unwrap();
     }
     db.close().await;
 }

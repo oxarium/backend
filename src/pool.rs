@@ -112,6 +112,21 @@ struct Stack {
     /// Replacements the keeper opened for connections that were in use when
     /// their lifetime passed: that many come back to be closed.
     owed: u32,
+    /// When each connection in use was opened: the keeper replaces one past its lifetime while
+    /// it is in use too (under a steady load a connection is on the stack only for moments).
+    out: Vec<Instant>,
+}
+
+impl Stack {
+    fn lend(&mut self, born: Instant) {
+        self.out.push(born);
+    }
+
+    fn back(&mut self, born: Instant) {
+        if let Some(i) = self.out.iter().position(|b| *b == born) {
+            self.out.swap_remove(i);
+        }
+    }
 }
 
 struct Ready {
@@ -212,37 +227,26 @@ impl Db {
             Err(_) => return Err(sqlx::Error::PoolTimedOut),
         };
         // Counted in use from here on; the slot gives it back if this future is dropped.
-        let mut slot = Slot { db: self.clone(), permit: Some(permit), counted: true };
+        let mut slot = Slot { db: self.clone(), permit: Some(permit), counted: true, lent: None };
         self.stack().in_use += 1;
         loop {
-            let ready = {
-                let mut stack = self.stack();
-                let ready = stack.ready.pop();
-                // Old, and its replacement is already open: it closes now, without a ping (so
-                // a caller that gives up during that ping cannot leave `owed` one too high).
-                if let Some(old) = ready.as_ref()
-                    && old.born.elapsed() >= settings.lifetime
-                    && stack.owed > 0
-                {
-                    stack.owed -= 1;
-                    drop(stack);
-                    drop(ready);
+            let ready = self.stack().ready.pop();
+            let Some(mut ready) = ready else { break };
+            if ready.since.elapsed() > settings.ping_after {
+                // While its ping runs it counts as gone: a caller that gives up now closes it.
+                let was_owed = self.forget_old(ready.born, &settings);
+                if let Err(err) = ready.conn.ping().await {
+                    tracing::debug!(error = %err, "a ready database connection failed its ping; closed");
                     continue;
                 }
-                ready
-            };
-            let Some(mut ready) = ready else { break };
-            if ready.since.elapsed() > settings.ping_after
-                && let Err(err) = ready.conn.ping().await
-            {
-                tracing::debug!(error = %err, "a ready database connection failed its ping; closed");
-                self.forget_old(ready.born, &settings);
-                continue;
+                if was_owed {
+                    self.stack().owed += 1;
+                }
             }
-            return Ok(Conn { conn: Some(ready.conn), born: ready.born, slot: Some(slot.take()), closes: false });
+            return Ok(self.lend(ready.conn, ready.born, &mut slot));
         }
         match tokio::time::timeout_at(deadline, self.open_one()).await {
-            Ok(Ok((conn, born))) => Ok(Conn { conn: Some(conn), born, slot: Some(slot.take()), closes: false }),
+            Ok(Ok((conn, born))) => Ok(self.lend(conn, born, &mut slot)),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(sqlx::Error::PoolTimedOut),
         }
@@ -257,11 +261,22 @@ impl Db {
 
     /// A connection that closes instead of being given back went away while
     /// a replacement was owed for it: that one is no longer owed.
-    fn forget_old(&self, born: Instant, settings: &Settings) {
-        if born.elapsed() >= settings.lifetime {
-            let mut stack = self.stack();
-            stack.owed = stack.owed.saturating_sub(1);
+    /// Whether one was owed.
+    fn forget_old(&self, born: Instant, settings: &Settings) -> bool {
+        if born.elapsed() < settings.lifetime {
+            return false;
         }
+        let mut stack = self.stack();
+        let owed = stack.owed > 0;
+        stack.owed = stack.owed.saturating_sub(1);
+        owed
+    }
+
+    fn lend(&self, conn: PoolConnection<Postgres>, born: Instant, slot: &mut Slot) -> Conn {
+        self.stack().lend(born);
+        let mut slot = slot.take();
+        slot.lent = Some(born);
+        Conn { conn: Some(conn), born, slot: Some(slot), closes: false }
     }
 
     /// The fast way back: on the stack at once.
@@ -270,6 +285,7 @@ impl Db {
         let old = born.elapsed() >= settings.lifetime;
         let mut stack = self.stack();
         stack.in_use = stack.in_use.saturating_sub(1);
+        stack.back(born);
         if self.is_closed() || (old && stack.owed > 0) {
             if old {
                 stack.owed = stack.owed.saturating_sub(1);
@@ -440,8 +456,14 @@ impl Db {
         loop {
             {
                 let mut stack = self.stack();
-                let ready_old = stack.ready.iter().filter(|r| r.born.elapsed() >= settings.lifetime).count();
-                if self.is_closed() || ready_old == 0 || stack.opening > 0 {
+                let old = |born: &Instant| born.elapsed() >= settings.lifetime;
+                let ready_old = stack.ready.iter().filter(|r| old(&r.born)).count();
+                let lent_old = stack.out.iter().filter(|b| old(*b)).count();
+                // Old ones not yet covered by a replacement (`owed`), ready or in use.
+                let uncovered = (ready_old + lent_old).saturating_sub(stack.owed as usize);
+                // sqlx's pool holds one more than ours: room for one replacement at a time.
+                let full = stack.open() > settings.max_connections;
+                if self.is_closed() || uncovered == 0 || stack.opening > 0 || full {
                     return;
                 }
                 stack.opening += 1;
@@ -521,12 +543,15 @@ struct Slot {
     db: Db,
     permit: Option<OwnedSemaphorePermit>,
     counted: bool,
+    /// The connection it was lent with (`Stack::out`).
+    lent: Option<Instant>,
 }
 
 impl Slot {
     fn take(&mut self) -> Self {
-        let taken = Self { db: self.db.clone(), permit: self.permit.take(), counted: self.counted };
+        let taken = Self { db: self.db.clone(), permit: self.permit.take(), counted: self.counted, lent: self.lent };
         self.counted = false;
+        self.lent = None;
         taken
     }
 
@@ -542,6 +567,9 @@ impl Drop for Slot {
         if self.counted {
             let mut stack = self.db.stack();
             stack.in_use = stack.in_use.saturating_sub(1);
+            if let Some(born) = self.lent {
+                stack.back(born);
+            }
         }
     }
 }
