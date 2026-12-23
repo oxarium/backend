@@ -3316,7 +3316,8 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
             oxarium_backend::db::migrations::VIEWS_BARRIER,
-            oxarium_backend::db::migrations::VIEWS_PROJECTS
+            oxarium_backend::db::migrations::VIEWS_PROJECTS,
+            oxarium_backend::db::migrations::VIEWS_PREVIEW
         ]
     );
     assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
@@ -3544,6 +3545,35 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         let rows = read_as(&mut admin, &stranger, &format!("SELECT * FROM {view}")).await;
         assert_eq!(rows.as_deref(), Ok(""), "{view} as a role of neither kind");
     }
+    // A preview login reads only the accounts that signed in on a preview.
+    let preview = format!("{role_a}_preview");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {preview} NOLOGIN; GRANT {reader} TO {preview}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!("INSERT INTO auth.project_roles (role, project_id, preview) VALUES ('{preview}', '{project}', true)"),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    for view in ["auth.users_view", "auth.project_users_view", "ledger.balances_view", "ledger.entries_view"] {
+        let rows = read_as(&mut admin, &preview, &format!("SELECT * FROM {view}")).await;
+        assert_eq!(rows.as_deref(), Ok(""), "{view}: nobody signed in on a preview yet");
+    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!("UPDATE auth.consents SET preview_seen_at = now() WHERE user_id = '{holder}'"),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let seen = read_as(&mut admin, &preview, "SELECT id FROM auth.users_view").await.unwrap();
+    assert_eq!(seen, format!("{{\"id\":\"{holder}\"}}"), "only the account seen on a preview");
+    let full = read_as(&mut admin, &role_a, "SELECT count(*) AS n FROM auth.users_view").await.unwrap();
+    assert_eq!(full, "{\"n\":2}", "production still reads every account of A");
+
     // Lookups by id and by address still use the account indexes.
     for (lookup, index) in [
         (format!("id = '{user_id}'"), "consents_project_subject_key"),
@@ -3562,7 +3592,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         tx.rollback().await.ok();
         assert!(plan.join("\n").contains(index), "{lookup}: {plan:?}");
     }
-    let roles = format!("{role_a}, {role_b}, {unnamed}, {stranger}");
+    let roles = format!("{role_a}, {role_b}, {unnamed}, {stranger}, {preview}");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {roles}; DROP ROLE {roles}")))
         .execute(&mut admin)
         .await

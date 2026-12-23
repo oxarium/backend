@@ -682,3 +682,106 @@ GRANT SELECT ON auth.users_view, auth.user_attributes_view, auth.project_users_v
     ledger.balances_view, ledger.entries_view,
     billing.payments_view, billing.subscriptions_view, billing.entitlements_view TO "auth_reader";
 "#;
+
+/// Preview logins (database.md "Previews have a Workspace DB login of their
+/// own"): `auth.project_roles` names a project's preview role beside its
+/// own (`preview`), and an account that signed in through a preview
+/// environment has `consents.preview_seen_at`. For a preview role every
+/// view shows only such accounts of its project; a payment without an
+/// account is not shown to it. Everything else as in [`PROJECT_VIEWS_SQL`].
+pub const PREVIEW_VIEWS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth.project_roles ADD COLUMN IF NOT EXISTS preview boolean NOT NULL DEFAULT false;
+ALTER TABLE auth.project_roles DROP CONSTRAINT IF EXISTS project_roles_project_id_key;
+CREATE UNIQUE INDEX IF NOT EXISTS project_roles_project_key ON auth.project_roles (project_id, preview);
+ALTER TABLE auth.consents ADD COLUMN IF NOT EXISTS preview_seen_at timestamptz;
+
+CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
+           c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
+           CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
+           c.last_seen_at
+      FROM auth.project_roles pr
+      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+      JOIN auth.users u ON u.id = c.user_id
+     WHERE pr.role = current_user::text
+    UNION ALL
+    SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
+      FROM auth.users u
+     WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly');
+
+CREATE OR REPLACE VIEW auth.user_attributes_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
+      FROM auth.project_roles pr
+      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+      JOIN auth.user_attributes ua ON ua.user_id = c.user_id
+      JOIN auth.attributes a ON a.id = ua.attribute_id
+     WHERE pr.role = current_user::text
+       AND (a.scope = 'workspace' OR a.project_id = c.project_id)
+    UNION ALL
+    SELECT ua.user_id, a.name, ua.value
+      FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
+     WHERE a.scope = 'workspace' AND current_user::text IN ('app', 'readonly');
+
+CREATE OR REPLACE VIEW auth.project_users_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, c.granted_at AS first_seen_at, c.last_seen_at
+      FROM auth.project_roles pr
+      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+     WHERE pr.role = current_user::text;
+
+CREATE OR REPLACE VIEW ledger.balances_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, a.ledger, a.balance, a.updated_at
+      FROM auth.project_roles pr
+      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+      JOIN ledger.accounts a ON a.user_id = c.user_id
+      JOIN ledger.definitions d ON d.name = a.ledger
+     WHERE pr.role = current_user::text
+       AND (d.scope = 'workspace' OR d.project_id = c.project_id);
+
+CREATE OR REPLACE VIEW ledger.entries_view WITH (security_barrier = true) AS
+    SELECT e.id, e.ledger, coalesce(c.subject, c.user_id) AS user_id, e.direction, e.amount, e.balance_after,
+           CASE WHEN e.project_id = c.project_id THEN e.reason END AS reason,
+           CASE WHEN e.project_id = c.project_id THEN e.reference END AS reference,
+           CASE WHEN e.project_id = c.project_id THEN e.payment_id END AS payment_id,
+           CASE WHEN e.project_id = c.project_id THEN e.project_id END AS project_id,
+           e.created_at
+      FROM auth.project_roles pr
+      JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+      JOIN ledger.entries e ON e.user_id = c.user_id
+      JOIN ledger.definitions d ON d.name = e.ledger
+     WHERE pr.role = current_user::text
+       AND (d.scope = 'workspace' OR d.project_id = c.project_id);
+
+CREATE OR REPLACE VIEW billing.payments_view WITH (security_barrier = true) AS
+    SELECT p.id, p.environment_id, p.reference, p.status, p.mode, p.amount, p.refunded_amount, p.currency, p.method,
+           p.provider, p.product_id, p.product_key, p.kind, coalesce(c.subject, c.user_id) AS user_id, p.metadata,
+           p.created_at, p.paid_at
+      FROM auth.project_roles pr
+      JOIN billing.payments p ON p.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = p.user_id AND c.project_id = p.project_id
+     WHERE pr.role = current_user::text
+       AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL);
+
+CREATE OR REPLACE VIEW billing.subscriptions_view WITH (security_barrier = true) AS
+    SELECT s.id, s.environment_id, coalesce(c.subject, c.user_id) AS user_id, s.product_id, s.status, s.interval,
+           s.started_at, s.current_period_end, s.canceled_at
+      FROM auth.project_roles pr
+      JOIN billing.subscriptions s ON s.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id
+     WHERE pr.role = current_user::text
+       AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL);
+
+CREATE OR REPLACE VIEW billing.entitlements_view WITH (security_barrier = true) AS
+    SELECT coalesce(c.subject, c.user_id) AS user_id, e.entitlement,
+           CASE WHEN bool_or(e.expires_at IS NULL) THEN NULL ELSE max(e.expires_at) END AS expires_at
+      FROM auth.project_roles pr
+      JOIN billing.entitlements e ON e.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = e.project_id
+     WHERE pr.role = current_user::text
+       AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+       AND e.revoked_at IS NULL AND (e.expires_at IS NULL OR e.expires_at > now())
+     GROUP BY coalesce(c.subject, c.user_id), e.entitlement;
+
+RESET ROLE;
+"#;

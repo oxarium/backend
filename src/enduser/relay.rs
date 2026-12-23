@@ -103,9 +103,14 @@ async fn sweep(
                     let n = relay_workspace(state, ws).await?;
                     if purge {
                         let roles = crate::repo::enduser::project_roles(&state.db, ws).await?;
+                        let previews = crate::db::migrations::VIEWS_PREVIEW;
+                        let previews = matches!(
+                            crate::repo::enduser::workspace_database(&state.db, ws, previews).await?,
+                            Some((_, _, true))
+                        );
                         let mut conn = connect(state, ws).await?;
                         store::purge_expired(&mut conn).await?;
-                        store::sync_project_roles(&mut conn, &roles).await?;
+                        store::sync_project_roles(&mut conn, &roles, previews).await?;
                     }
                     Ok(n)
                 };
