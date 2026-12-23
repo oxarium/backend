@@ -68,10 +68,11 @@ impl FromRequestParts<AppState> for ServerKey {
         // A blocked address: a key the cache knows goes on (an app's server
         // speaks for many people); anything else is refused at no database.
         if state.enduser.limits.token_blocked(ip) {
-            return match key
-                .and_then(|key| cached_owner(state, key))
-                .filter(|owner| owner.workspace_id == tenant.workspace_id)
-            {
+            let owner = match key {
+                Some(key) => owner_at_blocked(state, key).await?,
+                None => None,
+            };
+            return match owner.filter(|owner| owner.workspace_id == tenant.workspace_id) {
                 Some(owner) => Ok(ServerKey(owner)),
                 None => Err(AppError::rate_limited(60)),
             };
@@ -90,19 +91,22 @@ impl FromRequestParts<AppState> for ServerKey {
     }
 }
 
-/// The environment of a secret key from the cache alone: `None` when it is
-/// unknown or not cached.
-pub fn cached_owner(state: &AppState, key: &str) -> Option<Arc<SecretKeyOwner>> {
-    if !looks_like_secret_key(key) {
-        return None;
+/// The environment of a secret key sent from a blocked address: only a key
+/// found valid in the last hour is looked up (the normal way, so a revoked
+/// one is found revoked); anything else is `None` at no database.
+pub async fn owner_at_blocked(state: &AppState, key: &str) -> AppResult<Option<Arc<SecretKeyOwner>>> {
+    if !looks_like_secret_key(key) || state.billing.valid_keys.get(&sha256(key.as_bytes())).is_none() {
+        return Ok(None);
     }
-    state.billing.secret_keys.get(&sha256(key.as_bytes())).flatten()
+    key_owner(state, key).await
 }
 
-/// Whether `key` is, from the cache alone, a secret key of the project
-/// `project_ref` of the workspace: what passes a blocked address at `/token`.
-pub fn known_key(state: &AppState, workspace_id: Uuid, project_ref: &str, key: &str) -> bool {
-    cached_owner(state, key).is_some_and(|o| o.workspace_id == workspace_id && o.project_ref == project_ref)
+/// Whether `key` is a secret key of the project `project_ref` of the
+/// workspace, sent from a blocked address ([`owner_at_blocked`]): what
+/// passes it at `/token`.
+pub async fn known_key(state: &AppState, workspace_id: Uuid, project_ref: &str, key: &str) -> AppResult<bool> {
+    let owner = owner_at_blocked(state, key).await?;
+    Ok(owner.is_some_and(|o| o.workspace_id == workspace_id && o.project_ref == project_ref))
 }
 
 /// The environment a secret key belongs to, from a cache of 10 seconds.
@@ -113,6 +117,10 @@ pub async fn key_owner(state: &AppState, key: &str) -> AppResult<Option<Arc<Secr
     }
     let epoch = state.billing.secret_keys.epoch();
     let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
+    if found.is_some() {
+        let keys = &state.billing.valid_keys;
+        keys.insert_if_epoch(keys.epoch(), hash, ());
+    }
     state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
     Ok(found)
 }

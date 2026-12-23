@@ -102,8 +102,8 @@ impl FromRequestParts<AppState> for Ctx {
 
 /// The owner of `apikey` when it is the secret key of the API host's project
 /// and of the environment its path named, and no browser sent it. At a
-/// blocked address only a key the cache knows counts, at no database; an
-/// unknown secret key is a failure of the address.
+/// blocked address only a key found valid in the last hour is looked up;
+/// an unknown secret key is a failure of the address.
 async fn server_key(
     state: &AppState,
     api: &ApiHost,
@@ -117,7 +117,7 @@ async fn server_key(
         return Ok(None);
     }
     let owner = if state.enduser.limits.token_blocked(ip) {
-        crate::enduser::api::cached_owner(state, key)
+        crate::enduser::api::owner_at_blocked(state, key).await.map_err(IntoResponse::into_response)?
     } else {
         let found = crate::enduser::api::key_owner(state, key).await.map_err(IntoResponse::into_response)?;
         if found.is_none() {

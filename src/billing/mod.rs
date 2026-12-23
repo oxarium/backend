@@ -25,16 +25,16 @@ pub mod schema;
 
 pub use ending::end_accounts;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 
 use crate::cache::TtlCache;
 use crate::error::{AppError, AppResult};
 use crate::ratelimit::Limiter;
+use crate::repo::billing::ConnectionRow;
 use crate::repo::enduser::SecretKeyOwner;
 use crate::repo::ledgers::LedgerRow;
 use crate::state::AppState;
@@ -114,9 +114,6 @@ pub async fn connect(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
     Ok(state.wsdb.acquire(state, &db_ref).await?)
 }
 
-/// Ledger operations one project may have in flight (billing.md "Limits").
-const LEDGER_CONCURRENCY: usize = 50;
-
 /// What this replica caches and limits for billing.
 pub struct Billing {
     /// Workspace → ref of its Workspace DB with the billing schema, 30 s.
@@ -126,27 +123,34 @@ pub struct Billing {
     /// SHA-256 of a secret key → its environment (`None`: no such key),
     /// 10 s: a revoked key stops working within that.
     pub secret_keys: TtlCache<[u8; 32], Option<Arc<SecretKeyOwner>>>,
+    /// SHA-256 of the secret keys found valid in the last hour: at a blocked
+    /// address only these are looked up (auth.md "Limits").
+    pub valid_keys: TtlCache<[u8; 32], ()>,
     /// Workspaces whose `billing_workspaces` row was touched lately: one
     /// write per workspace and minute, not one per operation.
     touched: TtlCache<(Uuid, &'static str), ()>,
     /// The key of checkout and receipt links (an instance secret).
     pub link_key: OnceCell<[u8; 32]>,
-    /// Checkouts per project: 600 a minute.
-    pub checkout_rate: Limiter<Uuid>,
-    /// Ledger operations per project: 100 a second.
-    pub ledger_rate: Limiter<Uuid>,
+    /// Checkouts per project: 600 a minute, in the cloud (billing.md
+    /// "Limits"); a self-hosted server has no rate (`None`).
+    pub checkout_rate: Option<Limiter<Uuid>>,
+    /// Ledger operations per project: 100 a second, in the cloud. A ledger
+    /// call is otherwise one of the project's requests in flight.
+    pub ledger_rate: Option<Limiter<Uuid>>,
     /// Provider notifications per connection, counted once the signature
-    /// is verified (a forger cannot spend the real provider's): 100 a second.
-    pub notify_rate: Limiter<Uuid>,
-    /// Notifications per workspace before the connection is known: bounds
-    /// the lookups made for made-up connection ids (200 a second).
-    pub notify_workspace_rate: Limiter<Uuid>,
+    /// is verified (a forger cannot spend the real provider's): 100 a
+    /// second, in the cloud.
+    pub notify_rate: Option<Limiter<Uuid>>,
+    /// Payment connections by id (`None`: no such enabled connection), 60 s:
+    /// a notification is read only for a known one.
+    pub connections: TtlCache<Uuid, Option<Arc<ConnectionRow>>>,
+    /// Payments with a proof upload running on this replica: one at a time.
+    uploads: Arc<Mutex<std::collections::HashSet<Uuid>>>,
     /// Pay and receipt pages per client address: 120, then 2 a second.
     pub page_rate: Limiter<std::net::IpAddr>,
     /// QR images per payment token (each a provider fetch): 10, then one
     /// per 30 s.
     pub qr_rate: Limiter<String>,
-    ledger_slots: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
     /// Provider calls of the timers in flight (at most 8).
     pub provider_calls: Arc<Semaphore>,
     ticks: std::sync::atomic::AtomicU64,
@@ -159,29 +163,55 @@ pub struct Billing {
 }
 
 impl Default for Billing {
+    /// The cloud's rates.
     fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+/// A proof upload of one payment running ([`Billing::upload`]).
+pub struct Upload {
+    uploads: Arc<Mutex<std::collections::HashSet<Uuid>>>,
+    payment_id: Uuid,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.uploads.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.payment_id);
+    }
+}
+
+impl Billing {
+    /// `cloud`: the rates that count valid calls exist only there.
+    pub fn new(cloud: bool) -> Self {
+        let rate = |burst, period| cloud.then(|| Limiter::new(burst, period));
         Self {
             refs: TtlCache::new(Duration::from_secs(30), 10_000),
             ledgers: TtlCache::new(Duration::from_secs(5), 10_000),
             secret_keys: TtlCache::new(Duration::from_secs(10), 10_000),
+            valid_keys: TtlCache::new(Duration::from_secs(3_600), 100_000),
             touched: TtlCache::new(Duration::from_secs(60), 10_000),
             link_key: OnceCell::new(),
-            checkout_rate: Limiter::new(600, Duration::from_millis(100)),
-            ledger_rate: Limiter::new(100, Duration::from_millis(10)),
-            notify_rate: Limiter::new(100, Duration::from_millis(10)),
-            notify_workspace_rate: Limiter::new(200, Duration::from_millis(5)),
+            checkout_rate: rate(600, Duration::from_millis(100)),
+            ledger_rate: rate(100, Duration::from_millis(10)),
+            notify_rate: rate(100, Duration::from_millis(10)),
+            connections: TtlCache::new(Duration::from_secs(60), 10_000),
+            uploads: Arc::default(),
             page_rate: Limiter::new(120, Duration::from_millis(500)),
             qr_rate: Limiter::new(10, Duration::from_secs(30)),
-            ledger_slots: Mutex::new(HashMap::new()),
             provider_calls: Arc::new(Semaphore::new(8)),
             ticks: std::sync::atomic::AtomicU64::new(0),
             relaying: Mutex::new(std::collections::HashSet::new()),
             failing_transaction_writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
-}
 
-impl Billing {
+    /// The proof upload of a payment, unless one is running: one at a time.
+    pub fn upload(&self, payment_id: Uuid) -> Option<Upload> {
+        let fresh = self.uploads.lock().unwrap_or_else(PoisonError::into_inner).insert(payment_id);
+        fresh.then(|| Upload { uploads: Arc::clone(&self.uploads), payment_id })
+    }
+
     /// Takes one injected transaction-write failure, if any is left.
     pub fn take_write_failure(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -199,17 +229,14 @@ impl Billing {
         self.refs.purge_expired();
         self.ledgers.purge_expired();
         self.secret_keys.purge_expired();
+        self.valid_keys.purge_expired();
         self.touched.purge_expired();
-        self.checkout_rate.prune();
-        self.ledger_rate.prune();
-        self.notify_rate.prune();
-        self.notify_workspace_rate.prune();
+        for rate in [&self.checkout_rate, &self.ledger_rate, &self.notify_rate].into_iter().flatten() {
+            rate.prune();
+        }
+        self.connections.purge_expired();
         self.page_rate.prune();
         self.qr_rate.prune();
-        self.ledger_slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, slots| slots.available_permits() < LEDGER_CONCURRENCY);
     }
 
     /// The number of this maintenance pass (0, 1, 2, …).
@@ -220,19 +247,6 @@ impl Billing {
     /// A definition changed on this replica; others follow within 5 s.
     pub fn forget_ledger(&self, workspace_id: Uuid, name: &str) {
         self.ledgers.remove(&(workspace_id, name.to_owned()));
-    }
-
-    /// One of the project's 50 places for a ledger operation in flight;
-    /// `429` when all are taken.
-    pub fn ledger_slot(&self, project_id: Uuid) -> AppResult<OwnedSemaphorePermit> {
-        let slots = self
-            .ledger_slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(project_id)
-            .or_insert_with(|| Arc::new(Semaphore::new(LEDGER_CONCURRENCY)))
-            .clone();
-        slots.try_acquire_owned().map_err(|_| AppError::rate_limited(1))
     }
 
     /// Whether the caller is the one to schedule the workspace's outbox

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -26,6 +26,7 @@ use crate::billing::payments::{self, Filter, Payment};
 use crate::billing::{access, connect, ensure_ledger, ensure_ready};
 use crate::crypto::{looks_like_secret_key, sha256};
 use crate::enduser::Tenant;
+use crate::enduser::runtime::Unread;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::http::IDEMPOTENCY_KEY;
 use crate::http::extract::ApiJson;
@@ -42,28 +43,8 @@ const PROOF_MAX: usize = 5 * 1024 * 1024;
 const PROOF_BODY_MAX: usize = PROOF_MAX + 16 * 1024;
 /// Provider notifications (billing.md "Limits").
 const NOTIFICATION_MAX: usize = 256 * 1024;
-/// Bodies of these sizes read at once on this replica: proofs and
-/// notifications are buffered whole, and the sign-in listener's 2 048
-/// requests in flight must fit in its memory (4 × 5 MiB, 64 × 256 KiB).
-const PROOFS_AT_ONCE: usize = 4;
-const NOTIFICATIONS_AT_ONCE: usize = 64;
-
-fn at_once(n: usize) -> Arc<tokio::sync::Semaphore> {
-    Arc::new(tokio::sync::Semaphore::new(n))
-}
-
-/// At most the semaphore's number of these requests at once, taken before
-/// the body is read; over it `503 overloaded` with `Retry-After`.
-async fn few(
-    State(slots): State<Arc<tokio::sync::Semaphore>>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    match slots.try_acquire() {
-        Ok(_slot) => next.run(req).await,
-        Err(_) => AppError::overloaded().into_response(),
-    }
-}
+/// A proof is whole within this (auth.md "Limits"); other bodies within 30 s.
+const PROOF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
@@ -76,22 +57,12 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/ledgers/{ledger}/credit", post(ledger_credit))
         .route("/v1/ledgers/{ledger}/debit", post(ledger_debit))
         .route("/v1/ledgers/{ledger}/entries", get(ledger_entries))
-        .route(
-            "/webhooks/{connection_id}",
-            post(provider_notification)
-                .layer(DefaultBodyLimit::max(NOTIFICATION_MAX))
-                .layer(axum::middleware::from_fn_with_state(at_once(NOTIFICATIONS_AT_ONCE), few)),
-        )
+        .route("/webhooks/{connection_id}", post(provider_notification))
         .route("/pay/{token}", get(pay_page))
         .route("/pay/{token}/method", post(pay_method))
         .route("/pay/{token}/status", get(pay_status))
         .route("/pay/{token}/qr", get(pay_qr))
-        .route(
-            "/pay/{token}/proof",
-            post(pay_proof)
-                .layer(DefaultBodyLimit::max(PROOF_BODY_MAX))
-                .layer(axum::middleware::from_fn_with_state(at_once(PROOFS_AT_ONCE), few)),
-        )
+        .route("/pay/{token}/proof", post(pay_proof))
         .route("/receipts/{token}", get(receipt_page))
         .route("/renew/{token}", get(renew_page).post(renew_submit))
         .layer(axum::middleware::from_fn(crate::http::inflight::shed_pool_timeouts))
@@ -294,8 +265,9 @@ async fn ledger_move(
 ) -> AppResult<Json<Entry>> {
     ensure_ledger(&state)?;
     let money = crate::billing::money_of(&state, tenant.workspace_id, &owner).await?;
-    state.billing.ledger_rate.check(&owner.project_id)?;
-    let _slot = state.billing.ledger_slot(owner.project_id)?;
+    if let Some(rate) = &state.billing.ledger_rate {
+        rate.check(&owner.project_id)?;
+    }
     let key = ledgers_service::idempotency_key(idempotency_key(&headers))?;
     let moved = ledgers_service::validate_move(req, Some(direction), false)?;
     let def = ledgers_service::definition(&state, tenant.workspace_id, &name).await?;
@@ -419,20 +391,46 @@ async fn ledger_entries(
 /// references included: nothing to learn, nothing to retry); `503` when
 /// the Workspace DB or the provider's lookup is unavailable, so the
 /// provider sends it again.
+/// Looks first, reads later: the connection must be known before its body
+/// is read. A made-up id counts against the address (30 a minute, then
+/// `429` for a minute), never against the workspace, so a forger cannot
+/// make the real provider's notifications wait.
 async fn provider_notification(
     State(state): State<AppState>,
     Extension(tenant): Host,
+    Extension(unread): Extension<Unread>,
     Path(connection_id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
-    let Ok(connection_id) = Uuid::try_parse(&connection_id) else {
-        return Json(json!({ "received": true })).into_response();
+    let limits = &state.enduser.limits;
+    if limits.token_blocked(unread.ip()) {
+        return AppError::rate_limited(60).into_response();
+    }
+    let known = match Uuid::try_parse(&connection_id) {
+        Ok(id) => checkout::known_connection(&state, &tenant, id).await,
+        Err(_) => Ok(None),
     };
-    match checkout::notify(&state, &tenant, connection_id, &headers, &body).await {
+    let connection = match known {
+        Ok(Some(connection)) => connection,
+        Ok(None) => {
+            limits.token_failed(unread.ip());
+            tracing::info!(connection = %connection_id, "notification for an unknown connection ignored");
+            return Json(json!({ "received": true })).into_response();
+        }
+        Err(err) if err.code() == ErrorCode::DatabaseNotReady => {
+            return AppError::database_unavailable().into_response();
+        }
+        Err(err) => return err.into_response(),
+    };
+    let (body, _flight) = match unread.read(&state, body, NOTIFICATION_MAX, crate::http::bodies::DEADLINE).await {
+        Ok(read) => read,
+        Err(response) => return response,
+    };
+    match checkout::notify(&state, &tenant, &connection, &headers, &body).await {
         Ok(Notified::Applied) => Json(json!({ "received": true })).into_response(),
         Ok(Notified::Ignored(why)) => {
-            tracing::info!(connection = %connection_id, reason = why, "provider notification ignored");
+            tracing::info!(connection = %connection.id, reason = why, "provider notification ignored");
             Json(json!({ "received": true })).into_response()
         }
         // billing.md "Failures": while the billing schema is not there yet the
@@ -624,20 +622,41 @@ pub fn first_file<'a>(content_type: &str, body: &'a [u8]) -> Option<&'a [u8]> {
     None
 }
 
+/// Looks first, reads later: the payment must wait for a proof, and only
+/// one upload of it runs at a time, before its body (up to 5 MiB, within 5
+/// minutes) is read.
 async fn pay_proof(
     State(state): State<AppState>,
     Extension(tenant): Host,
+    Extension(unread): Extension<Unread>,
     Path(token): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
+    let payment = match admin::proof_wanted(&state, &tenant, &token).await {
+        Ok(payment) => payment,
+        Err(err) if err.code() == ErrorCode::Conflict => {
+            let refusal = Some("No more proofs can be added to this payment.");
+            return render(&state, &tenant, &token, refusal).await.unwrap_or_else(page_error);
+        }
+        Err(err) => return page_error(err),
+    };
+    let Some(_upload) = state.billing.upload(payment.id) else {
+        let refusal = Some("Another upload for this payment is still running.");
+        return render(&state, &tenant, &token, refusal).await.unwrap_or_else(page_error);
+    };
+    let (body, _flight) = match unread.read(&state, body, PROOF_BODY_MAX, PROOF_DEADLINE).await {
+        Ok(read) => read,
+        Err(response) => return response,
+    };
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let refusal = match first_file(content_type, &body) {
         None | Some([]) => Some("Choose a file to upload."),
         Some(file) if file.len() > PROOF_MAX => Some("The file is larger than 5 MB."),
         Some(file) => match sniff(file) {
             None => Some("Upload a JPEG, PNG or PDF file."),
-            Some((kind, extension)) => match admin::store_proof(&state, &tenant, &token, kind, extension, file).await {
+            Some((kind, extension)) => match admin::store_proof(&state, &tenant, &payment, kind, extension, file).await
+            {
                 Ok(()) => return see_other(&token),
                 Err(err) if err.code() == ErrorCode::Conflict => Some("No more proofs can be added to this payment."),
                 Err(err) => return page_error(err),

@@ -149,6 +149,7 @@ impl AppState {
         let config_mail = (config.auth.mail_capture, config.auth.mail_dir.clone());
         let wsdb = crate::wsdb::WsDb::new(config.billing.workspace_db_pool, config.billing.workspace_db_connections);
         let turns = crate::turns::Turns::new(config.db_max_connections);
+        let cloud = config.cloud();
         let enduser = crate::enduser::EndUser {
             limits: crate::enduser::limits::Limits::of(&config),
             ..crate::enduser::EndUser::default()
@@ -160,7 +161,7 @@ impl AppState {
             config,
             keyring,
             passwords,
-            limits: RateLimits::new(),
+            limits: RateLimits::new(cloud),
             sessions: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             tokens: TtlCache::new(AUTH_CACHE_TTL, AUTH_CACHE_CAPACITY),
             setup,
@@ -174,7 +175,7 @@ impl AppState {
             enduser,
             webhooks: crate::webhooks::Webhooks::default(),
             imports: Arc::default(),
-            billing: crate::billing::Billing::default(),
+            billing: crate::billing::Billing::new(cloud),
             wsdb,
             analytics: crate::analytics::Analytics::default(),
             mailer: crate::mailer::Mailer::new(config_mail.0, config_mail.1),

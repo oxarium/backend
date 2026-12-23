@@ -28,7 +28,6 @@ use crate::enduser::keys::{KeySet, claims_valid};
 use crate::enduser::store::{self, Granted, NewRefresh, User};
 use crate::enduser::web::{self, Ctx};
 use crate::error::AppError;
-use crate::repo;
 use crate::state::AppState;
 
 /// ID and access tokens live 10 minutes (auth.md "Tokens").
@@ -325,16 +324,18 @@ async fn authenticate(
         }
         None => (form.get("client_id").cloned().unwrap_or_default(), form.get("client_secret").cloned(), false),
     };
-    // A blocked address: only the project's own secret key, known from the
-    // cache, goes on (an app's server speaks for many people); anything
-    // else is refused here, at no database and no hash (auth.md "Limits").
-    if state.enduser.limits.token_blocked(ctx.ip)
-        && !secret
-            .as_deref()
-            .is_some_and(|s| crate::enduser::api::known_key(state, ctx.tenant.workspace_id, &client_id, s))
-    {
-        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_failures");
-        return Err(OAuthError::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many failed requests"));
+    // A blocked address: only the project's own secret key, found valid in
+    // the last hour, goes on (an app's server speaks for many people);
+    // anything else is refused here, at no database (auth.md "Limits").
+    if state.enduser.limits.token_blocked(ctx.ip) {
+        let known = match secret.as_deref() {
+            Some(secret) => crate::enduser::api::known_key(state, ctx.tenant.workspace_id, &client_id, secret).await?,
+            None => false,
+        };
+        if !known {
+            crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_failures");
+            return Err(OAuthError::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", "too many failed requests"));
+        }
     }
     // A wrong client or secret is a guess: counted against the address.
     let counted = |err: OAuthError| {
@@ -356,19 +357,7 @@ async fn authenticate(
     if !looks_like_secret_key(&secret) {
         return Err(fail());
     }
-    let hash = sha256(secret.as_bytes());
-    let owner = match state.billing.secret_keys.get(&hash) {
-        Some(cached) => cached,
-        None => {
-            let epoch = state.billing.secret_keys.epoch();
-            let found = repo::enduser::secret_key_owner(&state.db, &hash)
-                .await
-                .map_err(AppError::from)?
-                .map(std::sync::Arc::new);
-            state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
-            found
-        }
-    };
+    let owner = crate::enduser::api::key_owner(state, &secret).await?;
     // The lookup was by hash; the owner must be this client of this workspace.
     match owner {
         Some(o) if o.workspace_id == ctx.tenant.workspace_id && o.project_ref == client.row.project_ref => {

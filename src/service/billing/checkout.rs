@@ -3,6 +3,8 @@
 //! provider's own answer decides. Reconciliation is the same lookup on a
 //! timer.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -190,7 +192,9 @@ pub async fn renewal(state: &AppState, tenant: &Tenant, token: &str) -> AppResul
 pub async fn create_renewal(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<String> {
     let Renewal { subscription: sub, offer } = renewal(state, tenant, token).await?;
     let (product, _, currency) = offer.ok_or_else(|| AppError::not_found().with_detail("Renewal is not available."))?;
-    state.billing.checkout_rate.check(&sub.project_id)?;
+    if let Some(rate) = &state.billing.checkout_rate {
+        rate.check(&sub.project_id)?;
+    }
     let mut errors = Vec::new();
     let (amount, grants) = price(&product, None, &mut errors);
     if !errors.is_empty() {
@@ -263,7 +267,9 @@ pub async fn create(
     req: CheckoutRequest,
 ) -> AppResult<(Checkout, bool)> {
     ensure_ready(state)?;
-    state.billing.checkout_rate.check(&owner.project_id)?;
+    if let Some(rate) = &state.billing.checkout_rate {
+        rate.check(&owner.project_id)?;
+    }
     let key = key.map(|k| crate::service::ledgers::idempotency_key(Some(k))).transpose()?;
     let mut errors = Vec::new();
     let product_key = req.product.unwrap_or_default();
@@ -1012,31 +1018,49 @@ pub enum Notified {
     Ignored(&'static str),
 }
 
-/// `POST /webhooks/{connection_id}`: checks the signature, finds the
-/// payment, and looks its status up at the provider.
-pub async fn notify(
+/// The enabled payment connection `connection_id` of the workspace, from a
+/// cache of 60 s: a notification's body is read only for a known one.
+pub async fn known_connection(
     state: &AppState,
     tenant: &Tenant,
     connection_id: Uuid,
+) -> AppResult<Option<Arc<repo::billing::ConnectionRow>>> {
+    ensure_ready(state)?;
+    let found = match state.billing.connections.get(&connection_id) {
+        Some(cached) => cached,
+        None => {
+            let epoch = state.billing.connections.epoch();
+            let row =
+                repo::billing::connection(&state.db, connection_id).await?.filter(|row| row.enabled).map(Arc::new);
+            state.billing.connections.insert_if_epoch(epoch, connection_id, row.clone());
+            row
+        }
+    };
+    Ok(found.filter(|row| row.workspace_id == tenant.workspace_id))
+}
+
+/// `POST /webhooks/{connection_id}` of a known connection
+/// ([`known_connection`]): checks the signature, finds the payment, and
+/// looks its status up at the provider.
+pub async fn notify(
+    state: &AppState,
+    tenant: &Tenant,
+    connection: &repo::billing::ConnectionRow,
     headers: &http::HeaderMap,
     body: &[u8],
 ) -> AppResult<Notified> {
-    ensure_ready(state)?;
-    state.billing.notify_workspace_rate.check(&tenant.workspace_id)?;
-    let connection = match repo::billing::connection(&state.db, connection_id).await? {
-        Some(row) if row.workspace_id == tenant.workspace_id && row.enabled => row,
-        _ => return Ok(Notified::Ignored("unknown connection")),
-    };
     let Some(adapter) = ProviderKind::parse(&connection.provider).and_then(provider::provider) else {
         return Ok(Notified::Ignored("no notifications for this provider"));
     };
-    let credentials = connections::credentials(state, &connection)?;
+    let credentials = connections::credentials(state, connection)?;
     let notification = match adapter.verify(&credentials, headers, body, OffsetDateTime::now_utc()) {
         Ok(notification) => notification,
         Err(NotificationError::Unverified) => return Ok(Notified::Ignored("signature")),
         Err(NotificationError::Malformed) => return Ok(Notified::Ignored("malformed")),
     };
-    state.billing.notify_rate.check(&connection.id)?;
+    if let Some(rate) = &state.billing.notify_rate {
+        rate.check(&connection.id)?;
+    }
     let mut conn = connect(state, tenant.workspace_id).await?;
     let payment = match &notification.target {
         Target::Reference(reference) => payments::by_reference(&mut conn, reference).await?,

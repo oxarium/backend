@@ -119,6 +119,8 @@ pub enum ErrorCode {
     NodeRevoked,
     RateLimited,
     PayloadTooLarge,
+    /// 408: a request's body was not whole within its deadline.
+    RequestTimeout,
     /// 503: too many requests in flight, or the database pool is exhausted.
     Overloaded,
     Internal,
@@ -211,6 +213,7 @@ impl ErrorCode {
             Self::NodeRevoked => "node_revoked",
             Self::RateLimited => "rate_limited",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::RequestTimeout => "request_timeout",
             Self::Overloaded => "overloaded",
             Self::QueryTooLarge => "query_too_large",
             Self::Internal => "internal",
@@ -224,6 +227,7 @@ impl ErrorCode {
             403 => Self::Forbidden,
             404 => Self::NotFound,
             409 => Self::Conflict,
+            408 => Self::RequestTimeout,
             413 => Self::PayloadTooLarge,
             422 => Self::ValidationFailed,
             429 => Self::RateLimited,
@@ -677,6 +681,11 @@ impl AppError {
 
     pub fn payload_too_large() -> Self {
         Self::bare(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge)
+    }
+
+    /// `408`: the request's body was not whole within its deadline.
+    pub fn request_timeout() -> Self {
+        Self::bare(StatusCode::REQUEST_TIMEOUT, ErrorCode::RequestTimeout)
     }
 
     pub fn unsupported_media_type() -> Self {

@@ -75,8 +75,9 @@ pub struct RateLimits {
     pub webhook_send_endpoint: Limiter<Uuid>,
     /// Sender domain checks per workspace (two DoH lookups each).
     pub sender_dns_workspace: Limiter<Uuid>,
-    /// `POST /v1/events` per environment's secret key (insights.md "API").
-    pub events_key: Limiter<Uuid>,
+    /// `POST /v1/events` per environment's secret key (insights.md "API"),
+    /// in the cloud; a self-hosted server has no rate (`None`).
+    pub events_key: Option<Limiter<Uuid>>,
     /// Console email links per (hashed) address: 5 an hour (auth.md
     /// "Console accounts in the cloud edition").
     pub email_link_address: Limiter<[u8; 32]>,
@@ -90,7 +91,8 @@ pub struct RateLimits {
 }
 
 impl RateLimits {
-    pub fn new() -> Self {
+    /// `cloud`: the rates that count valid calls exist only there.
+    pub fn new(cloud: bool) -> Self {
         Self {
             login_ip: Limiter::new(20, Duration::from_secs(6)),
             login_email: Limiter::new(5, Duration::from_secs(30)),
@@ -103,7 +105,7 @@ impl RateLimits {
             alert_message_account: Limiter::new(30, Duration::from_secs(120)),
             webhook_send_endpoint: Limiter::new(10, Duration::from_secs(6)),
             sender_dns_workspace: Limiter::new(10, Duration::from_secs(6)),
-            events_key: Limiter::new(1000, Duration::from_millis(10)),
+            events_key: cloud.then(|| Limiter::new(1000, Duration::from_millis(10))),
             email_link_address: Limiter::new(5, Duration::from_secs(720)),
             email_link_ip: Limiter::new(20, Duration::from_secs(180)),
             reveal_account: Limiter::new(10, Duration::from_secs(60)),
@@ -124,7 +126,9 @@ impl RateLimits {
         self.webhook_send_endpoint.prune();
         self.sender_dns_workspace.prune();
         self.alert_message_account.prune();
-        self.events_key.prune();
+        if let Some(events) = &self.events_key {
+            events.prune();
+        }
         self.email_link_address.prune();
         self.email_link_ip.prune();
         self.reveal_account.prune();
@@ -133,8 +137,9 @@ impl RateLimits {
 }
 
 impl Default for RateLimits {
+    /// The cloud's.
     fn default() -> Self {
-        Self::new()
+        Self::new(true)
     }
 }
 

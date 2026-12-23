@@ -514,7 +514,8 @@ struct TokenBody {
 
 /// `POST /auth/v1/token?grant_type=password|refresh_token|pkce`.
 async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
-    if state.enduser.limits.token_blocked(ctx.ip) {
+    // The project's own secret key passes a blocked address (auth.md "Limits").
+    if ctx.server_key.is_none() && state.enduser.limits.token_blocked(ctx.ip) {
         crate::enduser::limit_tripped(&state, ctx.tenant.workspace_id, "token_failures");
         return Error::rate_limited().into_response();
     }

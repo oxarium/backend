@@ -71,7 +71,9 @@ pub async fn track(state: &AppState, workspace_id: Uuid, key: Option<&str>, body
     let Some(environment_id) = environment_of(state, workspace_id, key.unwrap_or("")).await? else {
         return Err(AppError::unauthenticated());
     };
-    state.limits.events_key.check(&environment_id)?;
+    if let Some(events) = &state.limits.events_key {
+        events.check(&environment_id)?;
+    }
     let req: TrackRequest = crate::http::extract::parse_json(body)?;
     let name = req.name.as_deref().unwrap_or("");
     if !is_event_name(name) || name == super::event::PAGEVIEW {

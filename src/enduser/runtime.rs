@@ -91,6 +91,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(track_event)
                 .layer(axum::extract::DefaultBodyLimit::max(crate::analytics::track::BODY_MAX)),
         )
+        // Matched routes only: the body is read, then the request flies.
+        .route_layer(from_fn_with_state(state.clone(), whole_then_fly))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(from_fn_with_state(state.clone(), resolve_tenant))
         .layer(CatchPanicLayer::custom(|_| AppError::internal("handler panicked").into_response()))
@@ -143,10 +145,6 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     }
     match tenant(&state, &slug).await {
         Ok(Some(found)) => {
-            let _flight = match fly(&state, found.workspace_id, None) {
-                Ok(flight) => flight,
-                Err(response) => return response,
-            };
             req.extensions_mut().insert(found);
             // A preview's secret key sees only the accounts that signed in
             // at a preview, on every route: decided here, before any handler.
@@ -242,10 +240,6 @@ async fn api_lookup(
 /// A request [`api_route`] found a project for. No cookie is read or set
 /// here.
 async fn api_host(state: &AppState, api: ApiHost, mut req: Request, next: Next) -> Response {
-    let _flight = match fly(state, api.project.tenant.workspace_id, Some(api.project.project_id)) {
-        Ok(flight) => flight,
-        Err(response) => return response,
-    };
     req.headers_mut().remove(http::header::COOKIE);
     req.extensions_mut().insert(api.project.tenant.clone());
     req.extensions_mut().insert(api);
@@ -256,13 +250,80 @@ async fn api_host(state: &AppState, api: ApiHost, mut req: Request, next: Next) 
 
 /// Enters a request into the requests in flight of its project (on its API
 /// host) or of its workspace (on the workspace's own host), and of the
-/// listener (auth.md "Limits"): before any handler reads its body, so what
-/// waits is bounded. Over the bound `503 overloaded` with `Retry-After`.
+/// listener (auth.md "Limits"). Over the bound `503 overloaded` with
+/// `Retry-After`.
 fn fly(state: &AppState, workspace_id: Uuid, project_id: Option<Uuid>) -> Result<Flight, Response> {
     state.enduser.limits.fly(project_id.unwrap_or(workspace_id)).map_err(|limit| {
         crate::enduser::limit_tripped_at(state, workspace_id, project_id, limit);
         AppError::overloaded().into_response()
     })
+}
+
+/// The most any route of the listener reads (axum's default); a route's own
+/// limit is smaller and still applies when its handler takes the body.
+const BODY_MAX: usize = 2 * 1024 * 1024;
+
+/// Routes that look before they read: their handler checks what it can
+/// without the body (a payment waiting for a proof, a known connection),
+/// then reads it with [`Unread::read`].
+fn reads_later(route: &str) -> bool {
+    matches!(route, "/pay/{token}/proof" | "/webhooks/{connection_id}")
+}
+
+/// A request whose body is still to be read, and whose place in flight is
+/// still to be taken (a request extension of the routes of [`reads_later`]).
+#[derive(Clone, Copy)]
+pub struct Unread {
+    ip: std::net::IpAddr,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+}
+
+impl Unread {
+    /// The address the limits count.
+    pub fn ip(&self) -> std::net::IpAddr {
+        self.ip
+    }
+
+    /// Reads the body whole (at most `limit` within `deadline`), then takes
+    /// the request's place in flight, held until the answer.
+    pub async fn read(
+        &self,
+        state: &AppState,
+        body: axum::body::Body,
+        limit: usize,
+        deadline: std::time::Duration,
+    ) -> Result<(axum::body::Bytes, Flight), Response> {
+        let bytes =
+            state.enduser.bodies.read(body, limit, self.ip, deadline).await.map_err(IntoResponse::into_response)?;
+        Ok((bytes, fly(state, self.workspace_id, self.project_id)?))
+    }
+}
+
+/// A request takes its place in flight once its body is whole (auth.md
+/// "Limits"): from then on only our own speed decides how long it holds it,
+/// and no client holds one by sending slowly. A body that is still arriving
+/// is counted apart ([`crate::http::bodies`]).
+async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let (workspace_id, project_id) = match parts.extensions.get::<ApiHost>() {
+        Some(api) => (api.project.tenant.workspace_id, Some(api.project.project_id)),
+        None => match parts.extensions.get::<Arc<Tenant>>() {
+            Some(tenant) => (tenant.workspace_id, None),
+            None => return AppError::not_found().into_response(),
+        },
+    };
+    let ip = crate::enduser::limits::address_key(crate::http::extract::client_ip(&parts, &state));
+    let unread = Unread { ip, workspace_id, project_id };
+    if parts.extensions.get::<axum::extract::MatchedPath>().is_some_and(|m| reads_later(m.as_str())) {
+        parts.extensions.insert(unread);
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    let (bytes, _flight) = match unread.read(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
+        Ok(read) => read,
+        Err(response) => return response,
+    };
+    next.run(Request::from_parts(parts, axum::body::Body::from(bytes))).await
 }
 
 /// `Access-Control-Allow-Origin: *` and the preflight of the endpoints

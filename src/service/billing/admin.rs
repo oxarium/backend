@@ -338,19 +338,31 @@ pub async fn mark_refunded(
 
 /// Stores an uploaded proof of the payment a checkout token names
 /// (checked by the caller: size, and the type from its content).
+/// The payment of a pay link when it waits for a proof (open, a manual
+/// transfer, fewer than 3): looked at before the upload's body is read.
+pub async fn proof_wanted(state: &AppState, tenant: &Tenant, token: &str) -> AppResult<PaymentRow> {
+    let payment = checkout::payment_of(state, tenant, Purpose::Checkout, token).await?;
+    if !payment.status.is_open() || payment.unique_code.is_none() || payment.proofs.len() >= 3 {
+        return Err(no_more_proofs());
+    }
+    Ok(payment)
+}
+
+fn no_more_proofs() -> AppError {
+    AppError::conflict(ErrorCode::Conflict, "No more proofs can be added to this payment.")
+}
+
+/// Stores a proof of `payment` ([`proof_wanted`]); refused when another
+/// upload took the last place or the payment closed meanwhile.
 pub async fn store_proof(
     state: &AppState,
     tenant: &Tenant,
-    token: &str,
+    payment: &PaymentRow,
     content_type: &str,
     extension: &str,
     file: &[u8],
 ) -> AppResult<()> {
-    let payment = checkout::payment_of(state, tenant, Purpose::Checkout, token).await?;
-    let full = || AppError::conflict(ErrorCode::Conflict, "No more proofs can be added to this payment.");
-    if !payment.status.is_open() || payment.unique_code.is_none() || payment.proofs.len() >= 3 {
-        return Err(full());
-    }
+    let full = no_more_proofs;
     let storage = crate::compute::logs::storage(state).ok_or_else(storage_unavailable)?;
     let key = format!("billing/{}/proofs/{}/{}.{extension}", tenant.workspace_id, payment.id, Uuid::now_v7());
     storage.put(&key, Bytes::copy_from_slice(file)).await.map_err(|err| {

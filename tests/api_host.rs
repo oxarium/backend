@@ -2413,11 +2413,116 @@ async fn only_guesses_block_an_address_at_token() {
     }
     let verifier = "v".repeat(43);
     let mut blocked = false;
-    for i in 0..31 {
+    for i in 0..32 {
         let body = json!({ "auth_code": format!("{i:0>43}"), "code_verifier": verifier }).to_string();
         let r = site.call_from(from, &host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(body)).await;
         blocked |= r.status == StatusCode::TOO_MANY_REQUESTS;
     }
     assert!(blocked, "unknown codes are guesses");
+    site.stack.teardown().await;
+}
+
+/// A request whose body never comes.
+fn slow(host: &str, method: Method, path: &str, peer: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut req =
+        Request::builder().method(method).uri(path).header("host", host).header("content-type", "application/json");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let body = Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    let mut req = req.body(body).unwrap();
+    req.extensions_mut().insert(PeerAddr(peer.parse::<SocketAddr>().unwrap()));
+    req
+}
+
+/// Slow bodies of one address hold no place of the project in flight: they are counted apart, one address at most a
+/// quarter of them, and the project's sign-in goes on for everybody else.
+#[tokio::test]
+async fn slow_bodies_of_one_address_do_not_hold_a_project() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let state = site.stack.app.state.clone();
+    let router = oxarium_backend::enduser::runtime::router(state.clone());
+    let path = "/auth/v1/token?grant_type=password";
+    let quarter = usize::try_from(oxarium_backend::http::bodies::ARRIVING_MAX / 4).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..quarter {
+        let req = slow(&host, Method::POST, path, "198.51.100.40:40000", &[("apikey", site.a.as_str())]);
+        held.push(tokio::spawn(router.clone().oneshot(req)));
+    }
+    for _ in 0..100 {
+        if state.enduser.bodies.arriving().0 >= i64::try_from(quarter).unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.enduser.bodies.arriving().0, i64::try_from(quarter).unwrap());
+    assert_eq!(state.enduser.limits.in_flight(), 0, "a body still arriving holds no place in flight");
+    let req = slow(&host, Method::POST, path, "198.51.100.40:40001", &[("apikey", site.a.as_str())]);
+    let over = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE, "the address's quarter is full");
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "everybody else signs in: {}", r.text);
+    for task in held {
+        task.abort();
+    }
+    site.stack.teardown().await;
+}
+
+/// A proof upload and a provider notification look before they read: a payment that waits for no proof, or a
+/// connection nobody has, is answered without its body, and made-up connection ids count against the address only.
+#[tokio::test]
+async fn proofs_and_notifications_look_before_they_read() {
+    let site = site().await;
+    let host = HOST;
+    let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
+    let wait = std::time::Duration::from_secs(5);
+    let req = slow(host, Method::POST, "/pay/not-a-token/proof", "198.51.100.41:40000", &[]);
+    let r = tokio::time::timeout(wait, router.clone().oneshot(req)).await;
+    assert!(r.is_ok(), "a proof nobody waits for is answered without its body");
+    let mut statuses = Vec::new();
+    for _ in 0..32 {
+        let path = format!("/webhooks/{}", Uuid::new_v4());
+        let req = slow(host, Method::POST, &path, "198.51.100.42:40000", &[]);
+        let r = tokio::time::timeout(wait, router.clone().oneshot(req)).await;
+        statuses.push(r.expect("answered without its body").unwrap().status());
+    }
+    assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS), "made-up ids are guesses of the address");
+    let path = format!("/webhooks/{}", Uuid::new_v4());
+    let req = slow(host, Method::POST, &path, "198.51.100.43:40000", &[]);
+    let r = tokio::time::timeout(wait, router.clone().oneshot(req)).await.expect("answered").unwrap();
+    assert_ne!(r.status(), StatusCode::TOO_MANY_REQUESTS, "another address is not blocked");
+    site.stack.teardown().await;
+}
+
+/// At a blocked address the app's own server still signs its people in after the key cache forgot its key; a made-up
+/// key is refused without a lookup.
+#[tokio::test]
+async fn a_blocked_address_still_knows_the_apps_server() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let state = site.stack.app.state.clone();
+    let from = "198.51.100.44:40000";
+    let path = "/auth/v1/token?grant_type=password";
+    let right = json!({ "email": EMAIL, "password": PASSWORD }).to_string();
+    let server = [("apikey", site.a_secret.as_str())];
+    let r = site.call_from(from, &host, Method::POST, path, &server, Some(right.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let key = [("apikey", site.a.as_str())];
+    let verifier = "v".repeat(43);
+    for i in 0..31 {
+        let body = json!({ "auth_code": format!("{i:0>43}"), "code_verifier": verifier }).to_string();
+        site.call_from(from, &host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(body)).await;
+    }
+    let r = site.call_from(from, &host, Method::POST, path, &key, Some(right.clone())).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the address is blocked: {}", r.text);
+    state.billing.secret_keys.remove_where(|_| true);
+    let r = site.call_from(from, &host, Method::POST, path, &server, Some(right.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "the app's server after the cache forgot its key: {}", r.text);
+    let cached = state.billing.secret_keys.len();
+    let made_up = format!("{}{}", &site.a_secret[..site.a_secret.len() - 4], "zzzz");
+    let r = site.call_from(from, &host, Method::POST, path, &[("apikey", made_up.as_str())], Some(right)).await;
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(state.billing.secret_keys.len(), cached, "a made-up key was not looked up");
     site.stack.teardown().await;
 }

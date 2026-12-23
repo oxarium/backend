@@ -313,6 +313,8 @@ pub struct EndUser {
     pub runtime_key: tokio::sync::OnceCell<[u8; 32]>,
     /// Brute-force limits of this replica.
     pub limits: limits::Limits,
+    /// Request bodies still arriving on the listener.
+    pub bodies: crate::http::bodies::Bodies,
     /// Workspaces with an outbox relay about to run on this replica.
     pub relaying: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     /// Requests waiting for a pending sign-in schema ([`connect`]).
@@ -334,6 +336,7 @@ impl Default for EndUser {
             waking: TtlCache::new(Duration::from_secs(30), 10_000),
             runtime_key: tokio::sync::OnceCell::new(),
             limits: limits::Limits::default(),
+            bodies: crate::http::bodies::Bodies::default(),
             relaying: std::sync::Mutex::new(std::collections::HashSet::new()),
             schema_waits: schema_wait::SchemaWaits::default(),
         }
