@@ -155,7 +155,7 @@ fn embeds_of_every_kind() {
     assert!(!p.sql.contains("json_agg"), "{}", p.sql);
     // A spread puts the columns of a to-one into the parent.
     let p = plan_on("posts", "select=title,...users(name)");
-    assert!(p.sql.contains(" AS s1 FROM ("), "{}", p.sql);
+    assert!(p.sql.contains(" AS s1, ("), "{}", p.sql);
     assert!(p.sql.contains(".s1)"), "{}", p.sql);
     // An order by a to-one embed.
     let p = plan_on("posts", "select=title,users(name)&order=users(name).desc");
