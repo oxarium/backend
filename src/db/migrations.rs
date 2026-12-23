@@ -189,6 +189,12 @@ $$;
         auth_only: true,
         sql: crate::enduser::schema::PRODUCTION_VIEWS_SQL,
     },
+    SystemMigration {
+        name: PREVIEW_LEDGERS,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::billing::schema::PREVIEW_LEDGERS_SQL,
+    },
 ];
 
 /// Name of the migration that makes every platform view a security barrier.
@@ -198,6 +204,10 @@ pub const VIEWS_PROJECTS: &str = "views_0002_projects";
 /// Name of the migration after which each login reads the payments of its own
 /// kind of environment (`auth.project_roles.production_environment_id`).
 pub const VIEWS_PRODUCTION: &str = "views_0003_production";
+/// Name of the migration that gives previews balances of their own
+/// (`ledger.preview_accounts`, `ledger.preview_entries`). Previews' ledger
+/// calls wait for it.
+pub const PREVIEW_LEDGERS: &str = "views_0004_preview_ledgers";
 
 /// The migrations a database of `kind` needs, in order (`auth`: the
 /// workspace has end-user sign-in enabled).
@@ -265,8 +275,8 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 15);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(VIEWS_PRODUCTION));
+        assert_eq!(count(DatabaseKind::Workspace, true), 16);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(PREVIEW_LEDGERS));
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.
         assert!(crate::enduser::schema::SIGN_IN < crate::billing::schema::LEDGER);

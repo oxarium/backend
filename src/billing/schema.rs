@@ -413,6 +413,109 @@ $$;
 RESET ROLE;
 "#;
 
+/// The previews' balances (billing.md "previews have balances of their own"):
+/// one balance per (project, ledger, user) that all the project's previews
+/// share, and their entries. A user's rows go with the user, a ledger's with
+/// the ledger, and those of a project when its last preview goes; otherwise
+/// entries are never changed. The ledger views of a preview login read these
+/// tables, production's login the real ones.
+pub const PREVIEW_LEDGERS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+CREATE TABLE IF NOT EXISTS ledger.preview_accounts (
+    project_id uuid NOT NULL,
+    ledger     text NOT NULL REFERENCES ledger.definitions (name) ON DELETE CASCADE,
+    user_id    uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    balance    bigint NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, ledger, user_id)
+) WITH (fillfactor = 80);
+CREATE INDEX IF NOT EXISTS preview_accounts_user_idx ON ledger.preview_accounts (user_id);
+CREATE INDEX IF NOT EXISTS preview_accounts_ledger_idx ON ledger.preview_accounts (ledger);
+
+CREATE TABLE IF NOT EXISTS ledger.preview_entries (
+    id              uuid PRIMARY KEY,
+    project_id      uuid NOT NULL,
+    ledger          text NOT NULL REFERENCES ledger.definitions (name) ON DELETE CASCADE,
+    user_id         uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
+    direction       text NOT NULL CHECK (direction IN ('credit', 'debit')),
+    amount          bigint NOT NULL CHECK (amount > 0),
+    balance_after   bigint NOT NULL,
+    idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 1 AND 160),
+    request_hash    bytea NOT NULL,
+    reason          text NOT NULL CHECK (char_length(reason) <= 200),
+    reference       text CHECK (reference IS NULL OR char_length(reference) <= 100),
+    payment_id      uuid,
+    actor           text NOT NULL CHECK (char_length(actor) <= 200),
+    forced          boolean NOT NULL DEFAULT false,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS preview_entries_idempotency_key ON ledger.preview_entries (idempotency_key);
+CREATE INDEX IF NOT EXISTS preview_entries_ledger_idx ON ledger.preview_entries (project_id, ledger, id DESC);
+CREATE INDEX IF NOT EXISTS preview_entries_ledger_user_idx
+    ON ledger.preview_entries (project_id, ledger, user_id, id DESC);
+CREATE INDEX IF NOT EXISTS preview_entries_user_idx ON ledger.preview_entries (user_id);
+CREATE INDEX IF NOT EXISTS preview_entries_def_idx ON ledger.preview_entries (ledger);
+-- Never changed; deleted only with their user, ledger or the project's last preview.
+DROP TRIGGER IF EXISTS preview_entries_append_only ON ledger.preview_entries;
+CREATE TRIGGER preview_entries_append_only BEFORE UPDATE ON ledger.preview_entries
+    FOR EACH ROW EXECUTE FUNCTION ledger.refuse_change();
+
+ALTER TABLE ledger.preview_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ledger.preview_entries ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON ledger.preview_accounts;
+CREATE POLICY oxarium_system_all ON ledger.preview_accounts TO oxarium_system USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS oxarium_system_all ON ledger.preview_entries;
+CREATE POLICY oxarium_system_all ON ledger.preview_entries TO oxarium_system USING (true) WITH CHECK (true);
+REVOKE ALL ON ledger.preview_accounts, ledger.preview_entries FROM PUBLIC;
+
+-- Same columns in the same order as before. Production's login reads the
+-- real balances, a preview's login those of its project's previews only.
+CREATE OR REPLACE VIEW ledger.balances_view WITH (security_barrier = true) AS
+    SELECT v.user_id, v.ledger, v.balance, v.updated_at FROM (
+        SELECT coalesce(c.subject, c.user_id) AS user_id, a.ledger, a.balance, a.updated_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN ledger.accounts a ON a.user_id = c.user_id
+          JOIN ledger.definitions d ON d.name = a.ledger
+         WHERE pr.role = current_user::text AND NOT pr.preview
+           AND (d.scope = 'workspace' OR d.project_id = c.project_id)
+        UNION ALL
+        SELECT coalesce(c.subject, c.user_id), a.ledger, a.balance, a.updated_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN ledger.preview_accounts a ON a.project_id = pr.project_id AND a.user_id = c.user_id
+         WHERE pr.role = current_user::text AND pr.preview
+    ) v;
+
+CREATE OR REPLACE VIEW ledger.entries_view WITH (security_barrier = true) AS
+    SELECT v.id, v.ledger, v.user_id, v.direction, v.amount, v.balance_after, v.reason, v.reference, v.payment_id,
+           v.project_id, v.created_at FROM (
+        SELECT e.id, e.ledger, coalesce(c.subject, c.user_id) AS user_id, e.direction, e.amount, e.balance_after,
+               CASE WHEN e.project_id = c.project_id THEN e.reason END AS reason,
+               CASE WHEN e.project_id = c.project_id THEN e.reference END AS reference,
+               CASE WHEN e.project_id = c.project_id THEN e.payment_id END AS payment_id,
+               CASE WHEN e.project_id = c.project_id THEN e.project_id END AS project_id,
+               e.created_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN ledger.entries e ON e.user_id = c.user_id
+          JOIN ledger.definitions d ON d.name = e.ledger
+         WHERE pr.role = current_user::text AND NOT pr.preview
+           AND (d.scope = 'workspace' OR d.project_id = c.project_id)
+        UNION ALL
+        SELECT e.id, e.ledger, coalesce(c.subject, c.user_id), e.direction, e.amount, e.balance_after,
+               e.reason, e.reference, e.payment_id, e.project_id, e.created_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN ledger.preview_entries e ON e.project_id = pr.project_id AND e.user_id = c.user_id
+         WHERE pr.role = current_user::text AND pr.preview
+    ) v;
+
+RESET ROLE;
+"#;
+
 /// Name of the last billing migration: billing works once it is recorded.
 pub const LATEST: &str = "billing_0002_billing";
 /// The ledger's migration.
