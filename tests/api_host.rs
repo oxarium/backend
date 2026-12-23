@@ -1564,7 +1564,7 @@ async fn after_a_sign_up_every_address_answers_alike() {
 #[tokio::test]
 async fn links_live_by_purpose_and_limits_count_per_purpose() {
     let site = site().await;
-    const LONG: &str = "long@example.test";
+    const LONG: &str = "lifetime@example.test";
     let host = api_host(&site.a);
     let key = [("apikey", site.a.as_str())];
     assert_eq!(site.signup(LONG, PASSWORD).await.status, StatusCode::OK);
