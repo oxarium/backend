@@ -1626,3 +1626,64 @@ async fn update_user_merges_data() {
     assert_eq!(r.body["user_metadata"]["plan"], "free", "{}", r.text);
     site.stack.teardown().await;
 }
+
+/// auth.md "Changing a password": the account's own password; weak and same are refused; it ends the other sessions and
+/// keeps the caller's; with `secure_password_change` it needs a recent sign-in or the right `current_password`.
+#[tokio::test]
+async fn update_user_changes_the_accounts_password() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    const KEEPER: &str = "keeper@example.test";
+    const SECOND: &str = "violet lantern orbit seven";
+    const THIRD: &str = "copper meadow falcon ninety";
+    const FOURTH: &str = "silver harbor maple thirty";
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.signup(KEEPER, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let other = site.password_at_a(KEEPER, PASSWORD).await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    let host = api_host(&site.a);
+    let put = |access: String, body: Value| {
+        let (site, host) = (&site, host.clone());
+        async move {
+            let bearer = format!("Bearer {access}");
+            let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+            site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(body)).await
+        }
+    };
+    let code = |r: &Answer| (r.status, r.body["code"].clone());
+    let r = put(access.clone(), json!({ "password": "short" })).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("weak_password")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": PASSWORD })).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("same_password")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": SECOND })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let refreshed = site.refresh(&site.a, "", other.body["refresh_token"].as_str().unwrap()).await;
+    assert_ne!(refreshed.status, StatusCode::OK, "the other session ended: {}", refreshed.text);
+    assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK, "the caller's stays");
+    assert_ne!(site.password_at_a(KEEPER, PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(site.password_at_a(KEEPER, SECOND).await.status, StatusCode::OK);
+
+    let set = json!({ "api_auth": { "secure_password_change": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.sessions SET auth_time = now() - interval '20 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let r = put(access.clone(), json!({ "password": THIRD })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("reauthentication_needed")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": THIRD, "current_password": "not the one at all" })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("current_password_mismatch")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": THIRD, "current_password": SECOND })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // A sign-in a moment ago is proof enough.
+    let fresh = site.password_at_a(KEEPER, THIRD).await;
+    let fresh = fresh.body["access_token"].as_str().unwrap().to_owned();
+    let r = put(fresh, json!({ "password": FOURTH })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}

@@ -1546,6 +1546,77 @@ pub async fn lock_account_metadata(
     Ok(locked.map(|l| l.metadata))
 }
 
+/// What `updateUser({ password })` needs of the account `sub` of
+/// `project` while session `session` lasts ([`password_change_look`]).
+#[derive(Debug, Deserialize)]
+pub struct PasswordChangeLook {
+    /// The `auth.users` row of the account (a person or a holder).
+    pub holder: Uuid,
+    /// Its address; none for an anonymous account.
+    pub email: Option<String>,
+    /// Its own password's hash, never the person's.
+    pub hash: Option<String>,
+    /// The session began with a sign-in within the last ten minutes (a
+    /// refresh is no sign-in).
+    pub recent: bool,
+}
+
+/// Reads [`PasswordChangeLook`]; `None` when the session or the account
+/// is gone.
+pub async fn password_change_look(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    session: Uuid,
+) -> DbResult<Option<PasswordChangeLook>> {
+    let sql = format!(
+        "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
+                                   'recent', s.auth_time > now() - interval '10 minutes') \
+           FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+           JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
+           LEFT JOIN auth_private.project_passwords pp ON pp.project_id = $1 AND pp.user_id = c.user_id \
+          WHERE s.id = $3 AND s.expires_at > now()"
+    );
+    conn.query_opt(&sql, params![project, sub, session]).await
+}
+
+/// `updateUser({ password })`, one transaction (auth.md "`updateUser`"):
+/// the account's own password (`set_by: user`); `sign_out` (the API's
+/// `signOut({ scope: "others" })` with its parameters) ends every other
+/// session of the account, a preview's too; a waiting address change and
+/// re-authentication of the account end, and so do the waiting recovery
+/// codes and links of its address at the API.
+pub async fn set_account_password(
+    conn: &mut Conn,
+    project: Uuid,
+    holder: Uuid,
+    email: &str,
+    hash: &str,
+    sign_out: crate::db::pgwire::Statement<'_>,
+) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+             VALUES ($1, $2, $3, 'user') \
+             ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'user', updated_at = now()",
+            params![project, holder, hash],
+        ),
+        sign_out,
+        statement(
+            "DELETE FROM auth_private.challenges WHERE project_id = $1 AND user_id = $2 \
+                AND kind IN ('email_change_current', 'email_change_new', 'reauthentication')",
+            params![project, holder],
+        ),
+        statement(
+            "UPDATE auth_private.codes SET consumed_at = now() \
+              WHERE email = $1 AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL",
+            params![email],
+        ),
+    ])
+    .await
+    .map(|_| ())
+}
+
 /// Writes the account's `user_metadata` and commits the block that
 /// [`lock_account_metadata`] opened.
 pub async fn write_account_metadata(conn: &mut Conn, project: Uuid, sub: Uuid, metadata: &Value) -> DbResult<()> {

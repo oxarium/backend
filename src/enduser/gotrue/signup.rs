@@ -41,7 +41,7 @@ struct SignupBody {
 }
 
 /// Why a sign-up is refused.
-enum Refused {
+pub(super) enum Refused {
     Gotrue(Error),
     /// `422 weak_password` with its reasons.
     Weak(Vec<&'static str>, usize),
@@ -73,8 +73,15 @@ pub(super) async fn signup(
 ) -> Response {
     match run(&state, &ctx, raw.as_deref(), &raw_body).await {
         Ok(body) => answer(StatusCode::OK, &body),
-        Err(Refused::Gotrue(err)) => err.into_response(),
-        Err(Refused::Weak(reasons, min)) => {
+        Err(refused) => refused_answer(refused),
+    }
+}
+
+/// The answer of a refused call; `422 weak_password` with its reasons.
+pub(super) fn refused_answer(refused: Refused) -> Response {
+    match refused {
+        Refused::Gotrue(err) => err.into_response(),
+        Refused::Weak(reasons, min) => {
             let msg = format!("Password should be at least {min} characters, common and guessable ones are refused.");
             answer(
                 StatusCode::UNPROCESSABLE_ENTITY,
