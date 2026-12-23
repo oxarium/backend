@@ -201,6 +201,12 @@ $$;
         auth_only: true,
         sql: crate::enduser::schema::WITHDRAWN_VIEWS_SQL,
     },
+    SystemMigration {
+        name: ENDED_ACCOUNTS,
+        workspace_only: true,
+        auth_only: true,
+        sql: crate::billing::schema::ENDED_ACCOUNTS_SQL,
+    },
 ];
 
 /// Name of the migration that makes every platform view a security barrier.
@@ -210,6 +216,10 @@ pub const VIEWS_PROJECTS: &str = "views_0002_projects";
 /// Name of the migration after which each login reads the payments of its own
 /// kind of environment (`auth.project_roles.production_environment_id`).
 pub const VIEWS_PRODUCTION: &str = "views_0003_production";
+/// Name of the migration after which what an ended account leaves for the
+/// books is under the ending's key (`auth_private.ended_accounts`), and the
+/// project's views show the account's id for it. Billing waits for it.
+pub const ENDED_ACCOUNTS: &str = "views_0006_ended_accounts";
 /// Name of the migration that gives previews balances of their own
 /// (`ledger.preview_accounts`, `ledger.preview_entries`). Previews' ledger
 /// calls wait for it.
@@ -281,8 +291,11 @@ mod tests {
         assert_eq!(count(DatabaseKind::Project, false), 1);
         assert_eq!(count(DatabaseKind::Project, true), 1);
         assert_eq!(count(DatabaseKind::Workspace, false), 3);
-        assert_eq!(count(DatabaseKind::Workspace, true), 17);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(crate::enduser::schema::WITHDRAWN_VIEWS));
+        assert_eq!(count(DatabaseKind::Workspace, true), 18);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some(ENDED_ACCOUNTS));
+        assert!(crate::enduser::schema::WITHDRAWN_VIEWS < ENDED_ACCOUNTS);
+        // Its views and trigger read `auth_private.ended_accounts`.
+        assert!(crate::enduser::schema::WITHDRAWN < ENDED_ACCOUNTS);
         assert!(PREVIEW_LEDGERS < crate::enduser::schema::WITHDRAWN_VIEWS);
         assert!(crate::billing::schema::LATEST < VIEWS_BARRIER);
         // Sign-in works once its own last migration is recorded; billing's come after it.

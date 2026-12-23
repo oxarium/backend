@@ -516,6 +516,98 @@ CREATE OR REPLACE VIEW ledger.entries_view WITH (security_barrier = true) AS
 RESET ROLE;
 "#;
 
+/// Ended accounts (docs/auth-parity.md "How ending is stored"): what stays
+/// for the books is moved from the person's id to the ending's key of
+/// `auth_private.ended_accounts`, and the project's views show the account's
+/// id for it. Entries stay append-only but for that one change: `user_id`
+/// alone, to a key of the ledger's own project, from an id that is no key.
+/// Same columns in the same order as before.
+pub const ENDED_ACCOUNTS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+CREATE OR REPLACE FUNCTION ledger.entries_guard() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'UPDATE'
+       AND (to_jsonb(NEW) - 'user_id') = (to_jsonb(OLD) - 'user_id')
+       AND NOT EXISTS (SELECT 1 FROM auth_private.ended_accounts o WHERE o.key = OLD.user_id)
+       AND EXISTS (SELECT 1 FROM auth_private.ended_accounts ea
+                     JOIN ledger.definitions d ON d.project_id = ea.project_id
+                    WHERE ea.key = NEW.user_id AND d.name = OLD.ledger) THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'ledger entries are append-only: a correction is a new entry'
+        USING ERRCODE = 'restrict_violation';
+END
+$fn$;
+DROP TRIGGER IF EXISTS entries_append_only ON ledger.entries;
+CREATE TRIGGER entries_append_only BEFORE UPDATE OR DELETE ON ledger.entries
+    FOR EACH ROW EXECUTE FUNCTION ledger.entries_guard();
+
+CREATE OR REPLACE VIEW billing.payments_view WITH (security_barrier = true) AS
+    SELECT p.id, p.environment_id, p.reference, p.status, p.mode, p.amount, p.refunded_amount, p.currency, p.method,
+           p.provider, p.product_id, p.product_key, p.kind, coalesce(c.subject, c.user_id, ea.account_id) AS user_id,
+           p.metadata, p.created_at, p.paid_at
+      FROM auth.project_roles pr
+      JOIN billing.payments p ON p.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = p.user_id AND c.project_id = p.project_id
+      LEFT JOIN auth_private.ended_accounts ea ON ea.key = p.user_id AND ea.project_id = p.project_id
+     WHERE pr.role = current_user::text
+       AND CASE WHEN pr.preview THEN p.environment_id <> pr.production_environment_id
+                ELSE p.environment_id = pr.production_environment_id END;
+
+CREATE OR REPLACE VIEW billing.subscriptions_view WITH (security_barrier = true) AS
+    SELECT s.id, s.environment_id, coalesce(c.subject, c.user_id, ea.account_id) AS user_id, s.product_id, s.status,
+           s.interval, s.started_at, s.current_period_end, s.canceled_at
+      FROM auth.project_roles pr
+      JOIN billing.subscriptions s ON s.project_id = pr.project_id
+      LEFT JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id
+      LEFT JOIN auth_private.ended_accounts ea ON ea.key = s.user_id AND ea.project_id = s.project_id
+     WHERE pr.role = current_user::text
+       AND CASE WHEN pr.preview THEN s.environment_id <> pr.production_environment_id
+                ELSE s.environment_id = pr.production_environment_id END;
+
+-- A third branch: the entries of ended accounts, by the project's own
+-- ledgers onto `entries_ledger_user_idx (ledger, user_id, id)`.
+CREATE OR REPLACE VIEW ledger.entries_view WITH (security_barrier = true) AS
+    SELECT v.id, v.ledger, v.user_id, v.direction, v.amount, v.balance_after, v.reason, v.reference, v.payment_id,
+           v.project_id, v.created_at FROM (
+        SELECT e.id, e.ledger, coalesce(c.subject, c.user_id) AS user_id, e.direction, e.amount, e.balance_after,
+               CASE WHEN e.project_id = c.project_id THEN e.reason END AS reason,
+               CASE WHEN e.project_id = c.project_id THEN e.reference END AS reference,
+               CASE WHEN e.project_id = c.project_id THEN e.payment_id END AS payment_id,
+               CASE WHEN e.project_id = c.project_id THEN e.project_id END AS project_id,
+               e.created_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN ledger.entries e ON e.user_id = c.user_id
+          JOIN ledger.definitions d ON d.name = e.ledger
+         WHERE pr.role = current_user::text AND NOT pr.preview
+           AND (d.scope = 'workspace' OR d.project_id = c.project_id)
+        UNION ALL
+        SELECT e.id, e.ledger, ea.account_id, e.direction, e.amount, e.balance_after,
+               CASE WHEN e.project_id = ea.project_id THEN e.reason END,
+               CASE WHEN e.project_id = ea.project_id THEN e.reference END,
+               CASE WHEN e.project_id = ea.project_id THEN e.payment_id END,
+               CASE WHEN e.project_id = ea.project_id THEN e.project_id END,
+               e.created_at
+          FROM auth.project_roles pr
+          JOIN auth_private.ended_accounts ea ON ea.project_id = pr.project_id
+          JOIN ledger.definitions d ON d.project_id = pr.project_id
+          JOIN ledger.entries e ON e.ledger = d.name AND e.user_id = ea.key
+         WHERE pr.role = current_user::text AND NOT pr.preview
+        UNION ALL
+        SELECT e.id, e.ledger, coalesce(c.subject, c.user_id), e.direction, e.amount, e.balance_after,
+               e.reason, e.reference, e.payment_id, e.project_id, e.created_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id
+          JOIN ledger.preview_entries e ON e.project_id = pr.project_id AND e.user_id = c.user_id
+         WHERE pr.role = current_user::text AND pr.preview
+    ) v;
+
+RESET ROLE;
+"#;
+
 /// Name of the last billing migration: billing works once it is recorded.
 pub const LATEST: &str = "billing_0002_billing";
 /// The ledger's migration.
