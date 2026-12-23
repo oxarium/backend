@@ -470,12 +470,13 @@ pub fn limits_view(state: &AppState, limits: &Limits) -> LimitsView {
         DatabaseTier::Paid => state.config.databases.paid,
     };
     let app = state.config.compute.tier(limits.service_tier());
+    let allowed = crate::limits::app(&state.config, limits.service_tier());
     let windows = crate::db::windows::of_plan(&limits.plan);
     LimitsView {
         size: catalog.default_for(&limits.plan).name.clone(),
         size_selectable: crate::compute::sizes::selectable(&limits.plan),
-        replicas_max: app.max_replicas,
-        concurrent_requests_per_service: (!limits.paid).then_some(crate::compute::routes::FREE_MAX_REQUESTS),
+        replicas_max: allowed.max_replicas,
+        concurrent_requests_per_service: allowed.max_requests,
         service_sleep_after_s: app.sleep_after_s,
         database_sleep_after_s: db.sleep_after_s,
         database_disk_bytes: db.quota_bytes,

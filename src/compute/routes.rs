@@ -368,7 +368,8 @@ struct Current {
     mount: Option<(String, String)>,
 }
 
-fn start(row: &RouteRow, v2: bool) -> Current {
+fn start(row: &RouteRow, config: &crate::config::Config) -> Current {
+    let v2 = config.analytics_v2.is_some();
     let tier = ServiceTier::parse(&row.tier).unwrap_or(ServiceTier::Free);
     let port = row.port.and_then(|p| u16::try_from(p).ok()).unwrap_or(DEFAULT_PORT);
     Current {
@@ -382,7 +383,7 @@ fn start(row: &RouteRow, v2: bool) -> Current {
             status: if row.suspended { "suspended".to_owned() } else { row.route_status.clone() },
             port,
             limits: Limits {
-                max_requests: (tier == ServiceTier::Free).then_some(FREE_MAX_REQUESTS),
+                max_requests: crate::limits::app(config, tier).max_requests,
                 max_body_bytes: MAX_BODY_BYTES,
                 response_head_timeout_s: RESPONSE_HEAD_TIMEOUT_S,
             },
@@ -485,7 +486,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
                 if let Some(done) = current.take() {
                     flush(&mut out, done)?;
                 }
-                current = Some(start(&row, state.config.analytics_v2.is_some()));
+                current = Some(start(&row, &state.config));
             }
             if let Some(c) = current.as_mut()
                 && let Some(upstream) = upstream_of(&row, c.service.port)

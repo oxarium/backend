@@ -62,12 +62,18 @@ pub fn tier_limits(config: &Config, tier: &str) -> TierLimits {
             sleep_after_s: db.sleep_after_s,
             backup: if paid { "pitr" } else { "daily" },
         },
-        compute: ComputeLimits {
-            max_cpu_millis: app.max_cpu_millis,
-            max_memory_bytes: app.max_memory_bytes,
-            max_replicas: app.max_replicas,
-            sleep_after_s: app.sleep_after_s,
-            max_concurrent_requests: (!paid).then_some(crate::compute::routes::FREE_MAX_REQUESTS),
+        compute: {
+            let allowed = crate::limits::app(
+                config,
+                if paid { crate::domain::ServiceTier::Paid } else { crate::domain::ServiceTier::Free },
+            );
+            ComputeLimits {
+                max_cpu_millis: allowed.max_cpu_millis,
+                max_memory_bytes: allowed.max_memory_bytes,
+                max_replicas: allowed.max_replicas,
+                sleep_after_s: app.sleep_after_s,
+                max_concurrent_requests: allowed.max_requests,
+            }
         },
     }
 }

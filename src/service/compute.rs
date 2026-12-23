@@ -615,8 +615,7 @@ fn parse_change(req: &UpdateRuntimeRequest, kind: ServiceKind) -> AppResult<Runt
 }
 
 /// What the service's tier allows (`422 tier_limit_exceeded`).
-fn check_tier(compute: &ComputeConfig, tier: ServiceTier, change: &RuntimeChange) -> AppResult<()> {
-    let limits = compute.tier(tier);
+fn check_tier(limits: crate::limits::AppLimits, change: &RuntimeChange) -> AppResult<()> {
     let mut errors = Vec::new();
     if change.replicas.is_some_and(|n| n > limits.max_replicas) {
         errors.push(FieldError::tier_limit("replicas", Some(i64::from(limits.max_replicas))));
@@ -630,7 +629,7 @@ fn check_tier(compute: &ComputeConfig, tier: ServiceTier, change: &RuntimeChange
         errors.push(FieldError::tier_limit("resources.memory_bytes", Some(limits.max_memory_bytes)));
     }
     // A tier that sleeps allows at most its own idle time, and never "never".
-    if let (true, Some(most)) = (change.set_sleep, limits.sleep_after_s)
+    if let (true, Some(most)) = (change.set_sleep, limits.longest_sleep_s)
         && change.sleep_after_s.is_none_or(|s| s > most)
     {
         errors.push(FieldError::tier_limit("sleep_after_s", Some(i64::from(most))));
@@ -780,7 +779,7 @@ async fn apply_change(
     extra: Value,
 ) -> AppResult<Effects> {
     let rt = repo::compute::runtime(&mut *conn, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
-    check_tier(&state.config.compute, rt.tier, change)?;
+    check_tier(crate::limits::app(&state.config, rt.tier), change)?;
     // Replicas from 0 start the service: the account's active Free projects.
     if rt.replicas == 0
         && change.replicas.is_some_and(|n| n > 0)
@@ -849,7 +848,7 @@ pub async fn update_runtime(
     let rt = repo::compute::runtime(&state.db, env.id, service_id).await?.ok_or_else(AppError::not_found)?;
     let mut change = parse_change(&req, rt.kind)?;
     size_change(state, &env, &rt, &req, &mut change).await?;
-    check_tier(&state.config.compute, rt.tier, &change)?;
+    check_tier(crate::limits::app(&state.config, rt.tier), &change)?;
     let audit = AuditCtx::from_caller(caller);
     if !change.is_empty() {
         if token_on_production(caller, env.kind) {
@@ -1183,7 +1182,7 @@ pub async fn admin_update_runtime(
     let tier_changed = new_tier != rt.tier;
     let settings = repo::compute::RuntimeSettings {
         tier: new_tier,
-        replicas: rt.replicas.min(limits.max_replicas),
+        replicas: rt.replicas.min(crate::limits::app(&state.config, new_tier).max_replicas),
         cpu_millis: cpu.unwrap_or(if tier_changed { limits.cpu_millis } else { rt.cpu_millis }),
         memory_bytes: memory.unwrap_or(if tier_changed { limits.memory_bytes } else { rt.memory_bytes }),
         sleep_after_s: if tier_changed { limits.sleep_after_s } else { rt.sleep_after_s },
@@ -1493,7 +1492,7 @@ pub(crate) async fn apply_plan(
         };
         let settings = repo::compute::RuntimeSettings {
             tier,
-            replicas: rt.replicas.min(defaults.max_replicas),
+            replicas: rt.replicas.min(crate::limits::app(&state.config, tier).max_replicas),
             cpu_millis: size.map_or(rt.cpu_millis, |s| s.cpu_millis),
             memory_bytes: size.map_or(rt.memory_bytes, |s| s.memory_bytes),
             sleep_after_s: defaults.sleep_after_s,

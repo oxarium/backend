@@ -34,11 +34,7 @@ pub const BASE_BACKUP_INTERVAL_H: u32 = 24;
 /// self-hosted server sets no number of its own (the most a route may say; the router's own caps
 /// decide), the cloud 200 on Free and 1 000 on Pro.
 pub fn max_clients(edition: Edition, tier: DatabaseTier) -> u32 {
-    match (edition, tier) {
-        (Edition::SelfHost, _) => 100_000,
-        (Edition::Cloud, DatabaseTier::Free) => 200,
-        (Edition::Cloud, DatabaseTier::Paid) => 1_000,
-    }
+    crate::limits::database_of(edition, tier, 0).max_clients
 }
 
 /// `daily` (free) or `pitr` (paid).
