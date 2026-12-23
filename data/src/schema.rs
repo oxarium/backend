@@ -1,17 +1,22 @@
 //! The schema cache the planner reads: the relations a caller may reach, their columns, unique
 //! keys and foreign keys. The service fills it from the catalogue, one per project and role (a
-//! closed object is not in it); the tests build it in code.
+//! closed object is not in it); the tests build it in code. Views carry no foreign keys yet
+//! (relationships of views are a known difference).
 
 use std::collections::HashMap;
 
 /// Type oids the planner names (`pg_type.oid`; fixed for built-in types).
 pub mod oid {
+    pub const BYTEA: u32 = 17;
     pub const INT8: u32 = 20;
     pub const INT4: u32 = 23;
     pub const TEXT: u32 = 25;
     pub const JSON: u32 = 114;
     pub const JSON_ARRAY: u32 = 199;
     pub const TEXT_ARRAY: u32 = 1009;
+    pub const BPCHAR: u32 = 1042;
+    pub const VARCHAR: u32 = 1043;
+    pub const TSVECTOR: u32 = 3614;
     pub const REGCONFIG: u32 = 3734;
     pub const JSONB: u32 = 3802;
     pub const JSONB_ARRAY: u32 = 3807;

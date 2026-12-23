@@ -1,0 +1,163 @@
+{
+ "about": "Embeds and column types that PostgREST and the Data API must answer alike. The answers of PostgREST decide; nothing here says what they are.",
+ "schema": [
+  "CREATE TABLE people (id integer PRIMARY KEY, name text NOT NULL, manager_id integer REFERENCES people (id), tags text[], address jsonb, bio text)",
+  "CREATE TABLE messages (id integer PRIMARY KEY, sender_id integer NOT NULL REFERENCES people (id), receiver_id integer NOT NULL REFERENCES people (id), body text NOT NULL)",
+  "CREATE TABLE notes (id integer PRIMARY KEY, person_id integer REFERENCES people (id), body text)"
+ ],
+ "rows": {
+  "people": [
+   {
+    "id": 1,
+    "name": "Ada",
+    "manager_id": null,
+    "tags": [
+     "boss",
+     "ops"
+    ],
+    "address": {
+     "city": "Lyon"
+    },
+    "bio": "Runs the cats team"
+   },
+   {
+    "id": 2,
+    "name": "Ben",
+    "manager_id": 1,
+    "tags": [
+     "ops"
+    ],
+    "address": {
+     "city": "Graz"
+    },
+    "bio": "Feeds the cats"
+   },
+   {
+    "id": 3,
+    "name": "Cy",
+    "manager_id": 1,
+    "tags": [],
+    "address": null,
+    "bio": null
+   }
+  ],
+  "messages": [
+   {
+    "id": 1,
+    "sender_id": 1,
+    "receiver_id": 2,
+    "body": "hello"
+   },
+   {
+    "id": 2,
+    "sender_id": 2,
+    "receiver_id": 1,
+    "body": "hi back"
+   }
+  ],
+  "notes": [
+   {
+    "id": 1,
+    "person_id": 2,
+    "body": "a note"
+   }
+  ]
+ },
+ "cases": [
+  {
+   "point": "5 a key's column names the embed",
+   "path": "/messages",
+   "query": "select=body,from:sender_id(name),to:receiver_id(name)"
+  },
+  {
+   "point": "5 the column without an alias is the key",
+   "path": "/messages",
+   "query": "select=body,sender_id(name)"
+  },
+  {
+   "point": "5 the constraint names the embed",
+   "path": "/messages",
+   "query": "select=body,messages_sender_id_fkey(name)"
+  },
+  {
+   "point": "5 two keys to one table without a name",
+   "path": "/messages",
+   "query": "select=body,people(name)"
+  },
+  {
+   "point": "5 the hint picks one of two keys",
+   "path": "/people",
+   "query": "select=name,messages!sender_id(body)"
+  },
+  {
+   "point": "6 a table that refers to itself: its name is the children",
+   "path": "/people",
+   "query": "select=name,people(name)"
+  },
+  {
+   "point": "6 the key's column is the parent",
+   "path": "/people",
+   "query": "select=name,manager_id(name)"
+  },
+  {
+   "point": "6 table!column is the children",
+   "path": "/people",
+   "query": "select=name,people!manager_id(name)"
+  },
+  {
+   "point": "7 a filter by the table's name on an aliased embed",
+   "path": "/people",
+   "query": "select=name,written:notes(body)&notes.body=eq.a%20note"
+  },
+  {
+   "point": "7 an order and a limit by the alias",
+   "path": "/people",
+   "query": "select=name,reports:people(name)&reports.order=name.desc&reports.limit=1"
+  },
+  {
+   "point": "8 an empty embed is not in the answer",
+   "path": "/people",
+   "query": "select=name,notes()&notes=not.is.null"
+  },
+  {
+   "point": "8 is.null on an empty embed",
+   "path": "/people",
+   "query": "select=name,notes()&notes=is.null"
+  },
+  {
+   "point": "8 not.is.null inside a tree",
+   "path": "/people",
+   "query": "select=name,notes()&or=(notes.not.is.null,id.eq.3)"
+  },
+  {
+   "point": "9 a JSON path on an array column",
+   "path": "/people",
+   "query": "select=name,first:tags->>0&tags->>0=eq.ops"
+  },
+  {
+   "point": "9 a JSON path on a JSON column",
+   "path": "/people",
+   "query": "select=name,address->>city&address->>city=eq.Lyon"
+  },
+  {
+   "point": "10 full-text search on text with a configuration",
+   "path": "/people",
+   "query": "bio=fts(english).cat"
+  },
+  {
+   "point": "10 full-text search on text without one",
+   "path": "/people",
+   "query": "bio=plfts.cats"
+  },
+  {
+   "point": "10 web search on a JSON column",
+   "path": "/people",
+   "query": "address=wfts(simple).lyon"
+  },
+  {
+   "point": "11 a pager's pages",
+   "path": "/people",
+   "query": "select=name&order=id&limit=1&offset=1"
+  }
+ ]
+}

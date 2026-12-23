@@ -33,6 +33,8 @@ fn fixture() -> Schema {
     let comments = add(rel("comments", &[("id", INT4), ("post_id", INT4), ("body", TEXT)], &[&["id"]]));
     let profiles = add(rel("profiles", &[("user_id", INT4), ("bio", TEXT)], &[&["user_id"]]));
     let tags = add(rel("tags", &[("id", INT4), ("label", TEXT)], &[&["id"]]));
+    let messages =
+        add(rel("messages", &[("id", INT4), ("sender_id", INT4), ("receiver_id", INT4), ("text", TEXT)], &[&["id"]]));
     let post_tags = add(rel("post_tags", &[("post_id", INT4), ("tag_id", INT4)], &[&["post_id", "tag_id"]]));
     let wide: Vec<(String, (u32, u32))> = (0..60).map(|i| (format!("c{i}"), INT4)).collect();
     let wide: Vec<(&str, (u32, u32))> = wide.iter().map(|(n, t)| (n.as_str(), *t)).collect();
@@ -49,6 +51,8 @@ fn fixture() -> Schema {
         ("profiles_user_id_fkey", profiles, "user_id", users),
         ("post_tags_post_id_fkey", post_tags, "post_id", posts),
         ("post_tags_tag_id_fkey", post_tags, "tag_id", tags),
+        ("messages_sender_id_fkey", messages, "sender_id", users),
+        ("messages_receiver_id_fkey", messages, "receiver_id", users),
     ] {
         assert!(s.add_foreign_key(ForeignKey {
             name: name.into(),
@@ -96,7 +100,7 @@ fn columns_filters_order_and_the_row_limit() {
         p.sql
     );
     assert!(p.sql.contains(" ORDER BY t1.\"id\" DESC NULLS LAST LIMIT 1000)"), "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.json_build_object($1, a2.c1, $2, a2.c2) AS j"), "{}", p.sql);
+    assert!(p.sql.contains("pg_catalog.json_build_object($1, a2.c1, $2, a2.c2) END AS j"), "{}", p.sql);
     assert_eq!(
         p.params,
         vec![
@@ -111,7 +115,9 @@ fn columns_filters_order_and_the_row_limit() {
         "{}",
         p.sql
     );
-    assert!(p.sql.contains(" LIMIT 1000 OFFSET 20)"), "{}", p.sql);
+    // The offset is a parameter: the pages of a pager share one statement.
+    assert!(p.sql.contains(" LIMIT 1000 OFFSET $2)"), "{}", p.sql);
+    assert!(has(&p, "20", 20));
 }
 
 #[test]
@@ -136,7 +142,7 @@ fn embeds_of_every_kind() {
     let p = plan_on("posts", "select=id,users(name),comments(body),tags(label)");
     // To-many: an array with the byte cap; to-one: one row.
     assert_eq!(
-        p.sql.matches("pg_catalog.json_agg(CASE WHEN x.s > 2621440 THEN _platform.data_api_embed_too_large()").count(),
+        p.sql.matches("pg_catalog.json_agg(CASE WHEN x.s > 2621440 THEN auth.data_api_embed_too_large()").count(),
         2
     );
     assert!(p.sql.contains("pg_catalog.sum(pg_catalog.pg_column_size(y.j)) OVER (ROWS UNBOUNDED PRECEDING)"));
@@ -179,6 +185,11 @@ fn inner_embeds_and_null_filters_cut_the_parent() {
     assert_eq!(p.sql.matches("WHERE EXISTS (SELECT 1 FROM \"public\".\"posts\" x").count(), 2, "{}", p.sql);
     let p = plan("select=id,posts(title)&posts=is.null");
     assert!(p.sql.contains("WHERE NOT EXISTS (SELECT 1 FROM \"public\".\"posts\" x"), "{}", p.sql);
+    // Inside a tree too, the sign is worked out: `EXISTS`, never `NOT (NOT EXISTS …)`.
+    let p = plan("select=id,posts(title)&or=(posts.not.is.null,id.eq.1)&and=(posts.is.null,id.gt.0)");
+    assert!(p.sql.contains("WHERE (EXISTS (SELECT 1 FROM \"public\".\"posts\" x"), "{}", p.sql);
+    assert!(p.sql.contains("AND (NOT EXISTS (SELECT 1 FROM \"public\".\"posts\" x"), "{}", p.sql);
+    assert!(!p.sql.contains("NOT (NOT"), "{}", p.sql);
     let p = plan("select=id,posts(title)&posts=not.is.null");
     assert!(p.sql.contains("WHERE EXISTS (SELECT 1 FROM \"public\".\"posts\" x"), "{}", p.sql);
 }
@@ -196,7 +207,7 @@ fn values_are_typed_parameters() {
     assert!(has(&p, "{a%,b%}", 1009));
     assert!(p.sql.contains("t1.\"title\" LIKE ANY ($"), "{}", p.sql);
     assert!(has(&p, "%x%", 25));
-    assert!(p.sql.contains("t1.\"body\" @@ pg_catalog.to_tsquery($"), "{}", p.sql);
+    assert!(p.sql.contains("pg_catalog.to_tsvector(t1.\"body\") @@ pg_catalog.to_tsquery($"), "{}", p.sql);
     assert!(p.sql.contains("t1.\"id\" IS DISTINCT FROM $"), "{}", p.sql);
     assert!(has(&p, "3", 23));
     // The key of `id` is $1; the filters' parameters follow.
@@ -226,7 +237,9 @@ fn refusals_answer_as_postgrest() {
         ("users", "nope=eq.1", 400, "42703"),
         ("users", "order=nope", 400, "42703"),
         ("users", "select=id,comments(body)", 400, "PGRST200"),
-        ("users", "select=id,users(name)", 300, "PGRST201"),
+        ("messages", "select=users(name)", 300, "PGRST201"),
+        ("users", "select=id,messages(id)", 300, "PGRST201"),
+        ("users", "select=id,nope_id(name)", 400, "PGRST200"),
         ("users", "posts.title=eq.1", 400, "PGRST108"),
         ("users", "offset=200000", 416, "PGRST103"),
         ("users", "select=name::regclass", 400, "42704"),
@@ -252,4 +265,103 @@ fn the_conformance_cases_plan_or_refuse_without_panicking() {
             assert!(p.sql.starts_with("SELECT "), "{q}");
         }
     }
+}
+
+fn refused_with(relation: &str, q: &str, what: &str) {
+    let started = std::time::Instant::now();
+    let e = refused_on(relation, q);
+    assert_eq!((e.status, e.code), (400, "PGRST100"), "{e:?}");
+    assert!(e.message.starts_with(&format!("too many {what}")), "{}", e.message);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "refused only after {:?}", started.elapsed());
+}
+
+#[test]
+fn filters_on_embeds_do_not_multiply_without_bound() {
+    // 20 filters on embeds at each of four levels keep to 100 filters in 1.4 KB; written out, every
+    // `EXISTS` repeats the next level's 20, 160 000 of them at the deepest level.
+    let mut q = "select=id,users(id,users(id,users(id,users(id,users(id)))))".to_owned();
+    for level in 1..=4 {
+        for _ in 0..20 {
+            q.push_str(&format!("&{}=not.is.null", vec!["users"; level].join(".")));
+        }
+    }
+    assert!(q.len() < 2500, "{}", q.len());
+    refused_with("users", &q, "conditions");
+    // A few are fine.
+    assert!(
+        run("users", "select=id,users(id,users(id))&users=not.is.null&users.users=is.null", Role::Anon, Count::Exact)
+            .is_ok()
+    );
+}
+
+#[test]
+fn stars_embeds_and_parameters_are_bounded() {
+    refused_with("wide", &format!("select={}", vec!["*"; 70].join(",")), "selected values");
+    refused_with("users", &format!("select=id{}", ",posts(id)".repeat(51)), "embedded resources");
+    let q = format!("select={}{}", vec!["*"; 66].join(","), "&c0=eq.1".repeat(41));
+    refused_with("wide", &q, "parameters");
+    assert!(run("wide", &format!("select={}", vec!["*"; 66].join(",")), Role::Anon, Count::None).is_ok());
+}
+
+#[test]
+fn stored_sizes_are_checked_before_a_row_is_built() {
+    let p = plan("select=name,data,posts(title)");
+    assert!(
+        p.sql.contains(
+            "CASE WHEN (pg_catalog.coalesce(pg_catalog.octet_length(a2.c1)::pg_catalog.int8, 0) + \
+             pg_catalog.coalesce(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)) > 8388608 \
+             THEN auth.data_api_embed_too_large() ELSE pg_catalog.json_build_object("
+        ),
+        "{}",
+        p.sql
+    );
+    assert!(p.sql.contains("pg_catalog.octet_length(a5.\"title\")::pg_catalog.int8, 0)) > 2621440 THEN"), "{}", p.sql);
+    // The function is in `auth`, not in the platform's schema.
+    assert!(!p.sql.contains("_platform"));
+    assert!(EMBED_TOO_LARGE_SQL.contains("GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon"));
+    // Integers have no size to check.
+    assert!(!plan_on("wide", "select=c0").sql.contains("CASE WHEN"));
+}
+
+#[test]
+fn an_embed_may_name_a_foreign_key_or_its_column() {
+    let p = plan_on("messages", "select=text,from:sender_id(name),to:receiver_id(name)");
+    assert!(!p.sql.contains("json_agg"), "both are to-one: {}", p.sql);
+    assert!(has(&p, "from", 25) && has(&p, "to", 25));
+    let p = plan_on("messages", "select=sender_id(name),messages_receiver_id_fkey(name)");
+    assert!(has(&p, "sender_id", 25) && has(&p, "messages_receiver_id_fkey", 25), "the name as written is the key");
+    let p = plan("select=id,messages!sender_id(text)");
+    assert!(p.sql.contains("json_agg"), "{}", p.sql);
+}
+
+#[test]
+fn a_table_that_refers_to_itself() {
+    // The table's name: the children; the key's column: the parent; `table!column`: the children.
+    assert!(plan("select=id,users(name)").sql.contains("json_agg"));
+    assert!(!plan("select=id,manager_id(name)").sql.contains("json_agg"));
+    assert!(plan("select=id,users!manager_id(name)").sql.contains("json_agg"));
+    assert!(!plan("select=id,boss:users_manager_id_fkey(name)").sql.contains("json_agg"));
+}
+
+#[test]
+fn paths_name_an_embed_by_its_table_or_its_alias() {
+    let p = plan("select=id,written:posts(title)&posts.order=title&written.limit=2&written.title=eq.x");
+    assert!(p.sql.contains(" ORDER BY t4.\"title\" LIMIT 2"), "{}", p.sql);
+    assert!(has(&p, "x", 25));
+    // `posts()` is not in the answer; it serves the filter.
+    let p = plan("select=id,posts()&posts=not.is.null");
+    assert!(p.sql.contains("WHERE EXISTS (SELECT 1 FROM \"public\".\"posts\""), "{}", p.sql);
+    assert!(!has(&p, "posts", 25), "{:?}", p.params);
+    assert!(!p.sql.contains("pg_catalog.json_agg"), "{}", p.sql);
+}
+
+#[test]
+fn json_paths_on_any_column_and_search_on_text() {
+    let p = plan_on("posts", "select=first:tags->>0&tags->>0=eq.a&title=fts(english).cat");
+    assert!(p.sql.contains("(pg_catalog.to_jsonb(a2.c1)->>$"), "{}", p.sql);
+    assert!(p.sql.contains("(pg_catalog.to_jsonb(t1.\"tags\")->>$"), "{}", p.sql);
+    assert!(p.sql.contains("pg_catalog.to_tsvector($"), "{}", p.sql);
+    assert_eq!(p.params.iter().filter(|x| x.value == "english" && x.type_oid == 3734).count(), 1);
+    // JSON columns stay bare, so their indexes apply.
+    assert!(!plan("data->>a=eq.1").sql.contains("to_jsonb"));
 }

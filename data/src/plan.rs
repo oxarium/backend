@@ -5,6 +5,11 @@
 //! cached name is quoted; operators and casts come from fixed tables; every value, alias and JSON
 //! key is a parameter, typed by oid; numbers are formatted here.
 //!
+//! **What a request turns into is bounded, not only what it says.** `*` becomes a value per column
+//! and a filter on an embed repeats that embed's conditions, so the planner counts what it writes:
+//! embeds, values, conditions (those inside each `EXISTS` included) and parameters, each checked
+//! before it is written.
+//!
 //! The statement answers rows of three columns, and always at least one row:
 //! - `total` (int8): with `count=exact`, the number of rows that match; null otherwise;
 //! - `n` (int8): the rows on this page, the same in every row; null when the page is empty (then
@@ -12,14 +17,15 @@
 //! - `j` (json): one row of the answer.
 //!
 //! The page is cut first (filters, order, limit), and the JSON of each row and its embeds is built
-//! after it, row by row, so rows stream. Every embedded level has the row limit per parent, and a
-//! to-many level keeps a running sum of the built JSON's size: past the cap a platform function
-//! raises `54000`.
+//! after it, row by row, so rows stream. Before a row's JSON is built, the stored size of its text,
+//! `bytea` and JSON columns is checked against the cap of its level. Every embedded level has the
+//! row limit per parent, and a to-many level keeps a running sum of the built JSON's size: past the
+//! cap a platform function raises `54000`.
 
 use std::fmt::Write as _;
 
 use crate::parse::{Condition, Field, IsValue, Join, JsonKey, JsonStep, Op, Operand, OrderTerm, Query, SelectItem};
-use crate::schema::{Column, RelationId, Schema, oid};
+use crate::schema::{Column, ForeignKey, RelationId, Schema, oid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -41,13 +47,29 @@ pub struct PlanLimits {
     pub max_rows: u64,
     /// The largest `offset` for `anon` and `authenticated`.
     pub max_offset: u64,
-    /// Bytes of built JSON in one embedded array.
+    /// Bytes of built JSON in one embedded array, and of one embedded row's stored values.
     pub embed_bytes: u64,
+    /// Bytes of one top-level row's stored values (the answer's limit).
+    pub answer_bytes: u64,
+    /// Embedded resources in one request.
+    pub max_embeds: usize,
+    /// Values in the answer's objects (`*` counts each column) and parameters of the statement.
+    pub max_values: usize,
+    /// Conditions the statement holds, those inside each `EXISTS` included.
+    pub max_conditions: usize,
 }
 
 impl Default for PlanLimits {
     fn default() -> Self {
-        Self { max_rows: 1000, max_offset: 100_000, embed_bytes: 2_621_440 }
+        Self {
+            max_rows: 1000,
+            max_offset: 100_000,
+            embed_bytes: 2_621_440,
+            answer_bytes: 8_388_608,
+            max_embeds: 50,
+            max_values: 4000,
+            max_conditions: 500,
+        }
     }
 }
 
@@ -88,15 +110,21 @@ fn refuse(status: u16, code: &'static str, message: String) -> PlanError {
     PlanError { status, code, message, details: None }
 }
 
-/// The platform function an embedded array calls when it passes its cap.
-pub const EMBED_TOO_LARGE: &str = "_platform.data_api_embed_too_large()";
+fn too_many(what: &str, limit: usize) -> PlanError {
+    refuse(400, "PGRST100", format!("too many {what}: at most {limit}"))
+}
 
-/// Its definition, created with the Data API's roles (EXECUTE for `anon`, `authenticated` and
-/// `service_role`; USAGE on `_platform` for them).
-pub const EMBED_TOO_LARGE_SQL: &str = "CREATE OR REPLACE FUNCTION _platform.data_api_embed_too_large() \
+/// The function a level calls when it passes its cap. It lives in `auth`, next to `auth.uid()`,
+/// which the API's roles use anyway: they get no USAGE on the platform's own schema.
+pub const EMBED_TOO_LARGE: &str = "auth.data_api_embed_too_large()";
+
+/// Its definition, applied with the Data API's roles.
+pub const EMBED_TOO_LARGE_SQL: &str = "CREATE OR REPLACE FUNCTION auth.data_api_embed_too_large() \
 RETURNS json LANGUAGE plpgsql VOLATILE SET search_path = '' AS $$ BEGIN \
 RAISE EXCEPTION USING ERRCODE = '54000', MESSAGE = 'embedded result too large: select fewer rows or columns, or give the database more memory'; \
-END $$;";
+END $$; \
+REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC; \
+GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;";
 
 /// The arguments of one `json_build_object` (Postgres takes at most 100).
 const PAIRS_PER_OBJECT: usize = 50;
@@ -109,10 +137,14 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
             format!("Could not find the table '{}.{}' in the schema cache", read.schema, read.relation),
         ));
     };
-    let mut node = build(schema, root, &read.query.select)?;
+    let mut counts = Counts { limits, values: 0, embeds: 0 };
+    let mut node = build(schema, root, &read.query.select, &mut counts)?;
     attach(&mut node, read.query)?;
-    let mut w = Writer { schema, limits, role: read.role, params: Vec::new(), aliases: 0 };
+    let mut w = Writer { schema, limits, role: read.role, params: Vec::new(), aliases: 0, conditions: 0 };
     let sql = w.statement(&node, read.count)?;
+    if w.params.len() > limits.max_values {
+        return Err(too_many("parameters", limits.max_values));
+    }
     Ok(Plan { sql, params: w.params })
 }
 
@@ -131,6 +163,7 @@ enum Item<'q> {
     Column {
         key: String,
         name: String,
+        type_oid: u32,
         json: &'q [JsonStep],
         cast: Option<&'static str>,
     },
@@ -142,8 +175,10 @@ enum Item<'q> {
 }
 
 struct Embed<'q> {
-    /// The alias, or the relation's name: the JSON key, and the name in a parameter's path.
+    /// The alias, else the name as written: the JSON key.
     key: String,
+    /// The name as written (a table, a foreign key or its column).
+    name: String,
     link: Link,
     inner: bool,
     spread: bool,
@@ -166,21 +201,59 @@ impl Link {
     }
 }
 
+/// What `build` has made so far, against the limits.
+struct Counts<'a> {
+    limits: &'a PlanLimits,
+    values: usize,
+    embeds: usize,
+}
+
+impl Counts<'_> {
+    fn value(&mut self) -> Result<(), PlanError> {
+        self.values += 1;
+        if self.values > self.limits.max_values {
+            return Err(too_many("selected values", self.limits.max_values));
+        }
+        Ok(())
+    }
+
+    fn embed(&mut self) -> Result<(), PlanError> {
+        self.embeds += 1;
+        if self.embeds > self.limits.max_embeds {
+            return Err(too_many("embedded resources", self.limits.max_embeds));
+        }
+        Ok(())
+    }
+}
+
 fn no_column(table: &str, column: &str) -> PlanError {
     refuse(400, "42703", format!("column {table}.{column} does not exist"))
 }
 
-fn build<'q>(schema: &Schema, rel: RelationId, select: &'q [SelectItem]) -> Result<Node<'q>, PlanError> {
+fn build<'q>(
+    schema: &Schema,
+    rel: RelationId,
+    select: &'q [SelectItem],
+    counts: &mut Counts<'_>,
+) -> Result<Node<'q>, PlanError> {
     let relation = schema.relation(rel);
     let mut items = Vec::new();
     for item in select {
         match item {
             SelectItem::Star => {
                 for c in &relation.columns {
-                    items.push(Item::Column { key: c.name.clone(), name: c.name.clone(), json: &[], cast: None });
+                    counts.value()?;
+                    items.push(Item::Column {
+                        key: c.name.clone(),
+                        name: c.name.clone(),
+                        type_oid: c.type_oid,
+                        json: &[],
+                        cast: None,
+                    });
                 }
             }
             SelectItem::Column { field, alias, cast } => {
+                counts.value()?;
                 if field.name == "count" && field.json.is_empty() && relation.column("count").is_none() {
                     items.push(Item::Count { key: alias.clone().unwrap_or_else(|| "count".to_owned()) });
                     continue;
@@ -190,9 +263,17 @@ fn build<'q>(schema: &Schema, rel: RelationId, select: &'q [SelectItem]) -> Resu
                 };
                 let cast = cast.as_deref().map(cast_type).transpose()?;
                 let key = alias.clone().unwrap_or_else(|| default_key(field));
-                items.push(Item::Column { key, name: column.name.clone(), json: field.json.as_slice(), cast });
+                items.push(Item::Column {
+                    key,
+                    name: column.name.clone(),
+                    type_oid: column.type_oid,
+                    json: field.json.as_slice(),
+                    cast,
+                });
             }
             SelectItem::Embed { relation: target, alias, hint, join, spread, select } => {
+                counts.embed()?;
+                counts.value()?;
                 let (child, link) = relationship(schema, rel, target, hint.as_deref())?;
                 if *spread && link.many() {
                     return Err(PlanError {
@@ -205,10 +286,10 @@ fn build<'q>(schema: &Schema, rel: RelationId, select: &'q [SelectItem]) -> Resu
                         )),
                     });
                 }
-                let node = build(schema, child, select)?;
-                let key = alias.clone().unwrap_or_else(|| target.clone());
+                let node = build(schema, child, select, counts)?;
                 items.push(Item::Embed(Box::new(Embed {
-                    key,
+                    key: alias.clone().unwrap_or_else(|| target.clone()),
+                    name: target.clone(),
                     link,
                     inner: *join == Some(Join::Inner),
                     spread: *spread,
@@ -266,30 +347,43 @@ fn cast_type(name: &str) -> Result<&'static str, PlanError> {
     })
 }
 
-/// The relationship from `parent` to the relation named `target`, as PostgREST finds it: many-to-one
-/// and one-to-one through a key of either side, many-to-many through a junction whose two keys lie
-/// in one unique key. A hint names the constraint, a key column, or the junction.
+fn single(columns: &[String], name: &str) -> bool {
+    columns.len() == 1 && columns[0] == name
+}
+
+/// The relationship from `parent` to `target`, as PostgREST's `findRel` finds it.
+///
+/// - `target` names a table, or a foreign key by its constraint or its one column
+///   (`author:author_id(name)`).
+/// - Many-to-one and one-to-one through a key of either side, many-to-many through a junction
+///   whose two keys lie in one unique key.
+/// - In a table that refers to itself, the table's name means the children (one-to-many) and the
+///   key's name the parent (many-to-one).
+/// - A hint names the constraint, a key column, the referenced column, or the junction.
 fn relationship(
     schema: &Schema,
     parent: RelationId,
     target: &str,
     hint: Option<&str>,
 ) -> Result<(RelationId, Link), PlanError> {
-    let named = |h: &str, fk: &crate::schema::ForeignKey| {
-        fk.name == h || (fk.from_columns.len() == 1 && (fk.from_columns[0] == h || fk.to_columns[0] == h))
-    };
+    let hinted =
+        |fk: &ForeignKey| hint.is_none_or(|h| fk.name == h || single(&fk.from_columns, h) || single(&fk.to_columns, h));
     let pairs =
         |a: &[String], b: &[String]| -> Vec<(String, String)> { a.iter().cloned().zip(b.iter().cloned()).collect() };
     let fks = schema.foreign_keys();
     let mut found: Vec<(RelationId, Link)> = Vec::new();
     for fk in fks {
-        if hint.is_some_and(|h| !named(h, fk)) {
+        if !hinted(fk) {
             continue;
         }
-        if fk.from == parent && schema.relation(fk.to).name == target {
+        let by_key = fk.name == target || single(&fk.from_columns, target);
+        let itself = fk.from == fk.to;
+        // The parent holds the key.
+        if fk.from == parent && (by_key || (!itself && schema.relation(fk.to).name == target)) {
             found.push((fk.to, Link::Direct { pairs: pairs(&fk.from_columns, &fk.to_columns), many: false }));
         }
-        if fk.to == parent && schema.relation(fk.from).name == target {
+        // The child holds the key.
+        if fk.to == parent && (schema.relation(fk.from).name == target || (!itself && by_key)) {
             let many = !schema.relation(fk.from).is_unique(&fk.from_columns);
             found.push((fk.from, Link::Direct { pairs: pairs(&fk.to_columns, &fk.from_columns), many }));
         }
@@ -357,11 +451,12 @@ fn attach<'q>(root: &mut Node<'q>, query: &'q Query) -> Result<(), PlanError> {
     Ok(())
 }
 
+/// A path names each embed by its name as written or its alias, the first that fits.
 fn find<'n, 'q>(root: &'n mut Node<'q>, path: &[String]) -> Result<&'n mut Node<'q>, PlanError> {
     let mut node = root;
     for name in path {
         node = match node.items.iter_mut().find_map(|i| match i {
-            Item::Embed(e) if e.key == *name => Some(&mut e.node),
+            Item::Embed(e) if e.name == *name || e.key == *name => Some(&mut e.node),
             _ => None,
         }) {
             Some(next) => next,
@@ -373,6 +468,7 @@ fn find<'n, 'q>(root: &'n mut Node<'q>, path: &[String]) -> Result<&'n mut Node<
     Ok(node)
 }
 
+/// The embed a related order or an `x=is.null` names: by its alias, else its name.
 fn embed_of<'a, 'q>(node: &'a Node<'q>, key: &str) -> Option<&'a Embed<'q>> {
     node.items.iter().find_map(|i| match i {
         Item::Embed(e) if e.key == key => Some(&**e),
@@ -428,17 +524,37 @@ fn sql_op(op: Op) -> &'static str {
     }
 }
 
-/// The type of a field's value and of an array of them: the column's, text after `->>`, the
-/// column's JSON type after `->`. 0 lets Postgres infer it.
+/// The type of a field's value and of an array of them: the column's; text after `->>`; after
+/// `->` the column's JSON type, or `jsonb` (a column that is not JSON goes through `to_jsonb`).
 fn value_types(column: &Column, json: &[JsonStep]) -> (u32, u32) {
     match json.last() {
         None => (column.type_oid, column.array_oid),
         Some(step) if step.text => (oid::TEXT, oid::TEXT_ARRAY),
-        Some(_) => match column.type_oid {
-            oid::JSONB => (oid::JSONB, oid::JSONB_ARRAY),
-            oid::JSON => (oid::JSON, oid::JSON_ARRAY),
-            _ => (0, 0),
-        },
+        Some(_) if column.type_oid == oid::JSON => (oid::JSON, oid::JSON_ARRAY),
+        Some(_) => (oid::JSONB, oid::JSONB_ARRAY),
+    }
+}
+
+/// The function that reads a stored value's size without building it: `octet_length` of text and
+/// `bytea` (from the TOAST header), `pg_column_size` of JSON (the stored, maybe compressed size: a
+/// lower bound of the built one, so above the cap it can already refuse).
+fn size_function(type_oid: u32) -> Option<&'static str> {
+    match type_oid {
+        oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::BYTEA => Some("pg_catalog.octet_length"),
+        oid::JSON | oid::JSONB => Some("pg_catalog.pg_column_size"),
+        _ => None,
+    }
+}
+
+fn size_sum(terms: &[String]) -> Option<String> {
+    if terms.is_empty() { None } else { Some(format!("({})", terms.join(" + "))) }
+}
+
+/// `json`, unless the stored values of the row are already larger than `cap`.
+fn checked(json: String, sizes: &[String], cap: u64) -> String {
+    match size_sum(sizes) {
+        Some(sum) => format!("CASE WHEN {sum} > {cap} THEN {EMBED_TOO_LARGE} ELSE {json} END"),
+        None => json,
     }
 }
 
@@ -515,12 +631,20 @@ impl Parent<'_> {
     }
 }
 
+/// A level's JSON: (key, value) pairs, and the stored sizes to check before it is built.
+struct Object {
+    pairs: Vec<(String, String)>,
+    sizes: Vec<String>,
+}
+
 struct Writer<'s> {
     schema: &'s Schema,
     limits: &'s PlanLimits,
     role: Role,
     params: Vec<Param>,
     aliases: usize,
+    /// Conditions and `EXISTS` written so far.
+    conditions: usize,
 }
 
 impl Writer<'_> {
@@ -539,6 +663,15 @@ impl Writer<'_> {
         format!("{}.{}", ident(&r.schema), ident(&r.name))
     }
 
+    /// Counts one condition or `EXISTS`, before it is written.
+    fn spend(&mut self) -> Result<(), PlanError> {
+        self.conditions += 1;
+        if self.conditions > self.limits.max_conditions {
+            return Err(too_many("conditions", self.limits.max_conditions));
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, node: &Node<'_>, count: Count) -> Result<String, PlanError> {
         let t = self.alias("t");
         let table = self.table(node.rel);
@@ -553,8 +686,8 @@ impl Writer<'_> {
         let a = self.alias("a");
         let mut row = Row::new(&a, true);
         let mut joins = String::new();
-        let pairs = self.pairs(node, &mut row, &mut joins)?;
-        let json = object(&pairs);
+        let obj = self.row_object(node, &mut row, &mut joins)?;
+        let json = checked(object(&obj.pairs), &obj.sizes, self.limits.answer_bytes);
         let w = self.conditions(node, &t, None)?;
         let order = self.order(node, &t)?;
         let cut = self.limit_offset(node)?;
@@ -570,22 +703,23 @@ impl Writer<'_> {
         ))
     }
 
-    /// The JSON pairs of a node's items read from `row`; the lateral joins they need go to `joins`.
-    fn pairs(
-        &mut self,
-        node: &Node<'_>,
-        row: &mut Row,
-        joins: &mut String,
-    ) -> Result<Vec<(String, String)>, PlanError> {
-        let mut out = Vec::new();
+    /// The JSON of a node's items read from `row`; the lateral joins they need go to `joins`.
+    fn row_object(&mut self, node: &Node<'_>, row: &mut Row, joins: &mut String) -> Result<Object, PlanError> {
+        let mut out = Object { pairs: Vec::new(), sizes: Vec::new() };
         for item in &node.items {
             match item {
-                Item::Column { key, name, json, cast } => {
-                    let mut value = self.json_path(row.col(name), json);
+                Item::Column { key, name, type_oid, json, cast } => {
+                    let raw = row.col(name);
+                    if json.is_empty()
+                        && let Some(f) = size_function(*type_oid)
+                    {
+                        out.sizes.push(format!("pg_catalog.coalesce({f}({raw})::pg_catalog.int8, 0)"));
+                    }
+                    let mut value = self.field(raw, *type_oid, json);
                     if let Some(t) = cast {
                         value = format!("CAST({value} AS {t})");
                     }
-                    out.push((self.param(key.clone(), oid::TEXT), value));
+                    out.pairs.push((self.param(key.clone(), oid::TEXT), value));
                 }
                 Item::Count { .. } => {
                     return Err(refuse(
@@ -594,13 +728,18 @@ impl Writer<'_> {
                         "count in a select must stand alone: it is an aggregate".to_owned(),
                     ));
                 }
+                // `posts()`: only there for `posts=is.null`, not in the answer.
+                Item::Embed(e) if e.node.items.is_empty() => {}
                 Item::Embed(e) => {
                     let alias = self.alias("e");
                     if e.spread {
-                        let (sql, keys) = self.spread(e, row)?;
+                        let (sql, keys, sized) = self.spread(e, row)?;
                         let _ = write!(joins, " LEFT JOIN LATERAL ({sql}) {alias} ON true");
                         for (i, k) in keys.into_iter().enumerate() {
-                            out.push((k, format!("{alias}.s{}", i + 1)));
+                            out.pairs.push((k, format!("{alias}.s{}", i + 1)));
+                        }
+                        if sized {
+                            out.sizes.push(format!("pg_catalog.coalesce({alias}.z, 0)"));
                         }
                     } else {
                         let sql = self.embed(e, row)?;
@@ -610,7 +749,7 @@ impl Writer<'_> {
                         } else {
                             format!("{alias}.j")
                         };
-                        out.push((self.param(e.key.clone(), oid::TEXT), value));
+                        out.pairs.push((self.param(e.key.clone(), oid::TEXT), value));
                     }
                 }
             }
@@ -634,15 +773,15 @@ impl Writer<'_> {
         let a = self.alias("a");
         let mut row = Row::new(&a, false);
         let mut joins = String::new();
-        let pairs = self.pairs(&e.node, &mut row, &mut joins)?;
-        let json = object(&pairs);
+        let obj = self.row_object(&e.node, &mut row, &mut joins)?;
+        let cap = self.limits.embed_bytes;
+        let json = checked(object(&obj.pairs), &obj.sizes, cap);
         let many = e.link.many();
         let page = self.page(&e.node, &row, &t, join, !many)?;
         let rows = format!("SELECT {json} AS j FROM ({page}) {a}{joins}");
         if !many {
             return Ok(rows);
         }
-        let cap = self.limits.embed_bytes;
         Ok(format!(
             "SELECT pg_catalog.json_agg(CASE WHEN x.s > {cap} THEN {EMBED_TOO_LARGE} ELSE x.j END) AS j \
              FROM (SELECT y.j, pg_catalog.sum(pg_catalog.pg_column_size(y.j)) OVER (ROWS UNBOUNDED PRECEDING) AS s \
@@ -650,8 +789,9 @@ impl Writer<'_> {
         ))
     }
 
-    /// The lateral subquery of a spread (to-one): its values as columns `s1…`, and their keys.
-    fn spread(&mut self, e: &Embed<'_>, parent: &mut Row) -> Result<(String, Vec<String>), PlanError> {
+    /// The lateral subquery of a spread (to-one): its values as columns `s1…`, their keys, and
+    /// whether it also answers `z`, the stored size of its values.
+    fn spread(&mut self, e: &Embed<'_>, parent: &mut Row) -> Result<(String, Vec<String>, bool), PlanError> {
         if count_key(&e.node).is_some() {
             return Err(refuse(400, "42803", format!("count cannot be spread from '{}'", e.key)));
         }
@@ -660,11 +800,16 @@ impl Writer<'_> {
         let a = self.alias("a");
         let mut row = Row::new(&a, false);
         let mut joins = String::new();
-        let pairs = self.pairs(&e.node, &mut row, &mut joins)?;
+        let obj = self.row_object(&e.node, &mut row, &mut joins)?;
         let page = self.page(&e.node, &row, &t, join, true)?;
-        let columns: Vec<String> = pairs.iter().enumerate().map(|(i, (_, v))| format!("{v} AS s{}", i + 1)).collect();
-        let keys = pairs.into_iter().map(|(k, _)| k).collect();
-        Ok((format!("SELECT {} FROM ({page}) {a}{joins}", columns.join(", ")), keys))
+        let mut columns: Vec<String> =
+            obj.pairs.iter().enumerate().map(|(i, (_, v))| format!("{v} AS s{}", i + 1)).collect();
+        let sum = size_sum(&obj.sizes);
+        if let Some(sum) = &sum {
+            columns.push(format!("{sum} AS z"));
+        }
+        let keys = obj.pairs.into_iter().map(|(k, _)| k).collect();
+        Ok((format!("SELECT {} FROM ({page}) {a}{joins}", columns.join(", ")), keys, sum.is_some()))
     }
 
     /// `SELECT <columns> FROM <table> t WHERE <join and conditions> ORDER BY … LIMIT …`
@@ -694,8 +839,9 @@ impl Writer<'_> {
     }
 
     /// `EXISTS` of an embed's rows (its own filters and inner embeds included) for the parent
-    /// table alias `t`.
+    /// table alias `t`. Counted before it is written: each one repeats the embed's conditions.
     fn exists(&mut self, e: &Embed<'_>, t: &str) -> Result<String, PlanError> {
+        self.spend()?;
         let x = self.alias("x");
         let join = self.join(&e.link, &mut Parent::Table(t), &x);
         let w = self.conditions(&e.node, &x, Some(join))?;
@@ -719,6 +865,7 @@ impl Writer<'_> {
     }
 
     fn condition(&mut self, node: &Node<'_>, c: &Condition, t: &str) -> Result<String, PlanError> {
+        self.spend()?;
         match c {
             Condition::Logic { negate, all, items } => {
                 let parts = items.iter().map(|i| self.condition(node, i, t)).collect::<Result<Vec<_>, _>>()?;
@@ -728,24 +875,27 @@ impl Writer<'_> {
             Condition::Filter { field, negate, op, operand } => {
                 let schema = self.schema;
                 let relation = schema.relation(node.rel);
-                let sql = match relation.column(&field.name) {
-                    Some(column) => self.filter(t, column, field, *op, operand),
-                    // `posts=is.null` / `posts=not.is.null`: rows without / with embedded rows.
-                    None => match (embed_of(node, &field.name), operand) {
+                let Some(column) = relation.column(&field.name) else {
+                    // `posts=is.null` / `posts=not.is.null`: rows without / with embedded rows. The
+                    // sign is worked out first: Postgres makes `EXISTS` and `NOT EXISTS` a semi- or
+                    // anti-join before it simplifies `NOT NOT`, which would stay a subplan per row.
+                    return match (embed_of(node, &field.name), operand) {
                         (Some(e), Operand::Is(v @ (IsValue::Null | IsValue::NotNull))) if field.json.is_empty() => {
+                            let present = (*v == IsValue::NotNull) != *negate;
                             let exists = self.exists(e, t)?;
-                            if *v == IsValue::Null { format!("NOT {exists}") } else { exists }
+                            Ok(if present { exists } else { format!("NOT {exists}") })
                         }
-                        _ => return Err(no_column(&relation.name, &field.name)),
-                    },
+                        _ => Err(no_column(&relation.name, &field.name)),
+                    };
                 };
+                let sql = self.filter(t, column, field, *op, operand);
                 Ok(if *negate { format!("NOT ({sql})") } else { sql })
             }
         }
     }
 
     fn filter(&mut self, t: &str, column: &Column, field: &Field, op: Op, operand: &Operand) -> String {
-        let target = self.json_path(format!("{t}.{}", ident(&column.name)), &field.json);
+        let target = self.field(format!("{t}.{}", ident(&column.name)), column.type_oid, &field.json);
         let (value_type, array_type) = value_types(column, &field.json);
         let text_op = matches!(op, Op::Like | Op::Ilike | Op::Match | Op::Imatch);
         match operand {
@@ -774,15 +924,20 @@ impl Writer<'_> {
                     Op::Wfts => "websearch_to_tsquery",
                     _ => "to_tsquery",
                 };
+                let config = config.as_ref().map(|c| self.param(c.clone(), oid::REGCONFIG));
                 let v = self.param(text.clone(), oid::TEXT);
-                let query = match config {
-                    Some(c) => {
-                        let c = self.param(c.clone(), oid::REGCONFIG);
-                        format!("pg_catalog.{function}({c}, {v})")
-                    }
-                    None => format!("pg_catalog.{function}({v})"),
+                let args = |x: &str| match &config {
+                    Some(c) => format!("{c}, {x}"),
+                    None => x.to_owned(),
                 };
-                format!("{target} @@ {query}")
+                // The filter's configuration on both sides: `text @@ tsquery` would take the
+                // default one on the left, and `jsonb @@ tsquery` does not exist.
+                let left = if field.json.is_empty() && column.type_oid == oid::TSVECTOR {
+                    target
+                } else {
+                    format!("pg_catalog.to_tsvector({})", args(&target))
+                };
+                format!("{left} @@ pg_catalog.{function}({})", args(&v))
             }
             Operand::Value(v) => {
                 let p = self.param(like_pattern(op, v), if text_op { oid::TEXT } else { value_type });
@@ -795,7 +950,14 @@ impl Writer<'_> {
         }
     }
 
-    fn json_path(&mut self, mut expr: String, json: &[JsonStep]) -> String {
+    /// A column and its JSON path. A column that is neither `json` nor `jsonb` goes through
+    /// `to_jsonb`, so composite and array columns take paths too; JSON columns stay bare (indexes).
+    fn field(&mut self, base: String, type_oid: u32, json: &[JsonStep]) -> String {
+        if json.is_empty() {
+            return base;
+        }
+        let mut expr =
+            if matches!(type_oid, oid::JSON | oid::JSONB) { base } else { format!("pg_catalog.to_jsonb({base})") };
         for step in json {
             let key = match &step.key {
                 JsonKey::Name(k) => self.param(k.clone(), oid::TEXT),
@@ -817,7 +979,7 @@ impl Writer<'_> {
                 None => {
                     let column =
                         relation.column(&term.field.name).ok_or_else(|| no_column(&relation.name, &term.field.name))?;
-                    self.json_path(format!("{t}.{}", ident(&column.name)), &term.field.json)
+                    self.field(format!("{t}.{}", ident(&column.name)), column.type_oid, &term.field.json)
                 }
                 Some(r) => {
                     let Some(e) = embed_of(node, r).filter(|e| !e.link.many() && !e.spread) else {
@@ -835,7 +997,7 @@ impl Writer<'_> {
                     let column =
                         child.column(&term.field.name).ok_or_else(|| no_column(&child.name, &term.field.name))?;
                     let o = self.alias("o");
-                    let value = self.json_path(format!("{o}.{}", ident(&column.name)), &term.field.json);
+                    let value = self.field(format!("{o}.{}", ident(&column.name)), column.type_oid, &term.field.json);
                     let join = self.join(&e.link, &mut Parent::Table(t), &o);
                     format!("(SELECT {value} FROM {} {o} WHERE {join} LIMIT 1)", self.table(e.node.rel))
                 }
@@ -851,13 +1013,19 @@ impl Writer<'_> {
         Ok(format!(" ORDER BY {}", parts.join(", ")))
     }
 
-    fn limit_offset(&self, node: &Node<'_>) -> Result<String, PlanError> {
+    /// `LIMIT` inline (few values, and Postgres plans with it); `OFFSET` a parameter, so the pages
+    /// of a pager share one statement.
+    fn limit_offset(&mut self, node: &Node<'_>) -> Result<String, PlanError> {
         let limit = node.limit.map_or(self.limits.max_rows, |l| l.min(self.limits.max_rows));
         let offset = node.offset.unwrap_or(0);
         if self.role != Role::Service && offset > self.limits.max_offset {
             return Err(refuse(416, "PGRST103", format!("offset is at most {}", self.limits.max_offset)));
         }
-        Ok(if offset > 0 { format!(" LIMIT {limit} OFFSET {offset}") } else { format!(" LIMIT {limit}") })
+        if offset == 0 {
+            return Ok(format!(" LIMIT {limit}"));
+        }
+        let p = self.param(offset.to_string(), oid::INT8);
+        Ok(format!(" LIMIT {limit} OFFSET {p}"))
     }
 }
 
