@@ -1095,7 +1095,12 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     assert_eq!(r.body["weak_password"]["reasons"], json!(["length"]), "{}", r.text);
     let big = json!({ "bio": "x".repeat(2000) });
     let r = site.signup_with("third@example.test", PASSWORD, big).await;
-    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::BAD_REQUEST, json!("validation_failed")), "{}", r.text);
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")),
+        "{}",
+        r.text
+    );
     let r = site.signup("not an address", PASSWORD).await;
     assert_eq!(r.body["code"], "email_address_invalid", "{}", r.text);
     let r = site.signup(NEW, PASSWORD).await;

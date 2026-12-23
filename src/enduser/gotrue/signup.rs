@@ -98,7 +98,13 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         Some(_) => return Err(Error::validation("data must be an object").into()),
     };
     if !crate::enduser::token::user_metadata_fits(&metadata) {
-        return Err(Error::validation("data is larger than a token carries").into());
+        // `422 validation_failed`, as `updateUser` past the same share.
+        return Err(Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            "data is larger than a token carries",
+        )
+        .into());
     }
     let Some(raw_email) = b.email.as_deref().filter(|e| !e.is_empty()) else {
         if b.password.as_deref().is_some_and(|p| !p.is_empty()) {
