@@ -38,7 +38,7 @@ use crate::enduser::mail::Purpose;
 use crate::enduser::pages::{T, html_to, origin_of};
 use crate::enduser::session::{self, ForApp, Proof, Refused};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
-use crate::enduser::store::{self, NewGrant, NewSession, User};
+use crate::enduser::store::{self, NewGrant, NewSession, PasswordWay, User};
 use crate::enduser::token::{self, Caller};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::error::AppError;
@@ -445,7 +445,9 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         return Err(Error::invalid_credentials());
     }
     let project = Some(client.row.project_id);
-    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project).await? {
+    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, PasswordWay::Api)
+        .await?
+    {
         PasswordOutcome::Valid { user, rehash, guess } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             let proof = Proof { user: &user, amr: "pwd", password: true, rehash };

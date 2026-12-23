@@ -321,7 +321,7 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
     let outcome = if password.is_empty() || password.len() > super::PASSWORD_MAX * 4 {
         Ok(PasswordOutcome::Wrong)
     } else {
-        check_password(&state, &ctx, &p.email, password, Recheck::Here, None).await
+        check_password(&state, &ctx, &p.email, password, Recheck::Here, None, store::PasswordWay::Pages).await
     };
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,

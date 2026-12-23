@@ -450,6 +450,7 @@ pub(crate) async fn check_password(
     password: String,
     limits: Recheck,
     project: Option<Uuid>,
+    way: store::PasswordWay,
 ) -> AppResult<PasswordOutcome> {
     let user_key = failure_key("password_user", email.as_bytes());
     let address_key = failure_key("password_address", &address_bytes(ctx.ip));
@@ -458,7 +459,7 @@ pub(crate) async fn check_password(
     let (guess, ahead) = state.enduser.limits.guess(ctx.tenant.workspace_id, &user_key);
     let check = {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        store::password_check(&mut conn, email, &user_key, &address_key, project).await?
+        store::password_check(&mut conn, email, &user_key, &address_key, project, way).await?
     };
     if check.address_failures >= ADDRESS_FAILURES {
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_address");
@@ -479,7 +480,7 @@ pub(crate) async fn check_password(
         // Failures may have been written while it hashed (another replica):
         // a right password over the limits counts like a wrong one.
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        let now = store::password_check(&mut conn, email, &user_key, &address_key, project).await?;
+        let now = store::password_check(&mut conn, email, &user_key, &address_key, project, way).await?;
         over = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES;
     }
     let Some(user) = check.user.filter(|_| verified.valid && !over) else {
@@ -530,7 +531,8 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
     }
     let project = c.client.as_ref().map(|client| client.row.project_id);
-    let outcome = check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project).await;
+    let outcome =
+        check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project, store::PasswordWay::Pages).await;
     let (user, rehash, _guess) = match outcome {
         Ok(PasswordOutcome::Valid { user, rehash, guess }) => (user, rehash, guess),
         Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),

@@ -136,26 +136,48 @@ pub struct PasswordCheck {
     pub address_failures: i64,
 }
 
+/// Where a password is typed (docs/auth-parity.md section 4, rule 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordWay {
+    /// A project's API: the project's account with the address, else the
+    /// person; the account's own password, else the person's.
+    Api,
+    /// The workspace's pages: the person and their password.
+    Pages,
+}
+
 /// With `project`, the user reads `banned` while that project bans them.
+/// One hash is read: the one this attempt is checked against.
 pub async fn password_check(
     conn: &mut Conn,
     email: &str,
     user_key: &str,
     address_key: &str,
     project: Option<Uuid>,
+    way: PasswordWay,
 ) -> DbResult<PasswordCheck> {
     let window = super::limits::FAILURE_WINDOW_MIN;
+    // `who`: at a project's API the account with the address in that
+    // project (`consents_project_email_key`), else the person with it.
     let sql = format!(
-        "SELECT jsonb_build_object( \
-           'user', (SELECT {user} FROM auth.users u WHERE u.email = $1), \
-           'hash', (SELECT p.hash FROM auth.users u JOIN auth_private.passwords p ON p.user_id = u.id WHERE u.email = $1), \
+        "WITH who AS (SELECT coalesce( \
+                        (SELECT c.user_id FROM auth.consents c \
+                          WHERE $5::boolean AND c.project_id = $4::uuid AND c.email = $1), \
+                        (SELECT u.id FROM auth.users u WHERE u.email = $1)) AS id) \
+         SELECT jsonb_build_object( \
+           'user', (SELECT {user} FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
+           'hash', coalesce( \
+                     (SELECT pp.hash FROM auth_private.project_passwords pp \
+                       WHERE $5::boolean AND pp.project_id = $4::uuid AND pp.user_id = (SELECT id FROM who)), \
+                     (SELECT p.hash FROM auth_private.passwords p WHERE p.user_id = (SELECT id FROM who))), \
            'user_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_user' AND key = decode($2, 'hex') AND at > now() - interval '{window} minutes'), \
            'address_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_address' AND key = decode($3, 'hex') AND at > now() - interval '{window} minutes'))",
         user = user_json_in("$4::uuid"),
     );
-    conn.query_one(&sql, params![email, user_key, address_key, project]).await
+    let api = way == PasswordWay::Api;
+    conn.query_one(&sql, params![email, user_key, address_key, project, api]).await
 }
 
 /// Counts a failed password attempt for the user (by email) and the address.

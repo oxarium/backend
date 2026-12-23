@@ -605,7 +605,7 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
     let Me { conn, session, lang } = me;
     drop(conn);
     // The person's password, whichever project: no project's ban.
-    let outcome = check_password(&state, &ctx, &email, password, Recheck::Here, None).await;
+    let outcome = check_password(&state, &ctx, &email, password, Recheck::Here, None, store::PasswordWay::Pages).await;
     let mut me = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => Me { conn, session, lang },
         Err(err) => return failure_page(&ctx, lang, err),

@@ -604,3 +604,47 @@ async fn a_sign_out_at_a_preview_leaves_production_signed_in() {
     }
     site.stack.teardown().await;
 }
+
+/// docs/auth-parity.md section 4, rule 4: a project's API tries the account's own password, and the
+/// person's only when the account has none. One hash per attempt.
+#[tokio::test]
+async fn a_project_api_takes_the_account_password_first() {
+    let site = site().await;
+    let own = "the account's very own password";
+    let hash = site.stack.app.state.passwords.hash(own.to_owned()).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    sqlx::query(
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+         SELECT $1, u.id, $2 FROM auth.users u WHERE u.email = $3",
+    )
+    .bind(site.a_id)
+    .bind(&hash)
+    .bind(EMAIL)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.ok();
+    let try_password = |key: &str, password: &str| {
+        let body = json!({ "email": EMAIL, "password": password });
+        let key = key.to_owned();
+        let site = &site;
+        async move {
+            site.call(
+                &api_host(&key),
+                Method::POST,
+                "/auth/v1/token?grant_type=password",
+                &[("apikey", key.as_str())],
+                Some(body),
+            )
+            .await
+            .status
+        }
+    };
+    // A: the account's password opens it; the person's does not, since the account has one.
+    assert_eq!(try_password(&site.a, own).await, StatusCode::OK);
+    assert_eq!(try_password(&site.a, PASSWORD).await, StatusCode::BAD_REQUEST);
+    // B: no password of its own, so the person's; A's account password opens nothing there.
+    assert_eq!(try_password(&site.b, PASSWORD).await, StatusCode::OK);
+    assert_eq!(try_password(&site.b, own).await, StatusCode::BAD_REQUEST);
+    site.stack.teardown().await;
+}
