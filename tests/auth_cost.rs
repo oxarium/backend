@@ -293,3 +293,71 @@ async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, 0);
     stack.teardown().await;
 }
+
+/// Runs `sql` with `$1` = `a` and `$2` = `b` in the Workspace DB.
+async fn ws_exec(stack: &Stack, sql: &str, a: &str, b: &str) {
+    let mut admin = stack.admin().await;
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).bind(a).bind(b).execute(&mut admin).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_ban_holds_in_its_project_only_and_ends_when_it_ends() {
+    let (stack, key_a, email) = site(&[]).await;
+    let state = stack.app.state.clone();
+    let peer = "203.0.113.11:40000";
+    let ws = stack.owner.workspace_id;
+    let (status, first_a) = sign_in(&state, peer, &key_a, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{first_a}");
+    let user = first_a["user"]["id"].as_str().unwrap().to_owned();
+    let (project_b, _) = stack.app.create_project(&stack.owner.auth, ws, "Cafe").await;
+    let r = stack
+        .app
+        .patch(
+            &format!("/v1/projects/{project_b}/auth"),
+            &stack.owner.auth,
+            json!({ "redirect_uris": ["https://cafe.example.test/auth/callback"] }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    let key_b = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
+    let (status, first_b) = sign_in(&state, peer, &key_b, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{first_b}");
+
+    // Project A bans the account until it is lifted.
+    let ban_a = "UPDATE auth.consents SET banned_until = 'infinity' \
+                  WHERE user_id = $1::uuid AND project_id <> $2::uuid";
+    ws_exec(&stack, ban_a, &user, &project_b.to_string()).await;
+    let (status, body) = sign_in(&state, peer, &key_a, &email, PASSWORD).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("user_banned")), "{body}");
+    let (status, body) = refresh(&state, peer, &key_a, first_a["refresh_token"].as_str().unwrap()).await;
+    assert_ne!(status, StatusCode::OK, "A's refresh: {body}");
+    let a_tokens = format!(
+        "SELECT count(*) FROM auth_private.refresh_tokens WHERE user_id = '{user}' AND project_id <> '{project_b}'"
+    );
+    assert_eq!(stack.scalar(&a_tokens).await, 0, "A's tokens ended, none was opened for the banned sign-in");
+
+    // Project B is not concerned.
+    let (status, body) = refresh(&state, peer, &key_b, first_b["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "B's refresh: {body}");
+    let (status, body) = sign_in(&state, peer, &key_b, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "B's sign-in: {body}");
+
+    // A ban over: A signs in again; nothing lifted it.
+    let ended = "UPDATE auth.consents SET banned_until = now() - interval '1 minute' \
+                  WHERE user_id = $1::uuid AND project_id <> $2::uuid";
+    ws_exec(&stack, ended, &user, &project_b.to_string()).await;
+    let (status, body) = sign_in(&state, peer, &key_a, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "A after its ban: {body}");
+
+    // The person's ban: everywhere while it lasts, and over when it ends.
+    let person = "UPDATE auth.users SET status = 'banned', banned_until = NULL WHERE id = $1::uuid AND $2 = $2";
+    ws_exec(&stack, person, &user, "").await;
+    let (status, body) = sign_in(&state, peer, &key_b, &email, PASSWORD).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("user_banned")), "{body}");
+    let over = "UPDATE auth.users SET banned_until = now() - interval '1 minute' WHERE id = $1::uuid AND $2 = $2";
+    ws_exec(&stack, over, &user, "").await;
+    let (status, body) = sign_in(&state, peer, &key_b, &email, PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "B after the person's ban: {body}");
+    assert_eq!(body["user"]["id"].as_str(), Some(user.as_str()));
+    stack.teardown().await;
+}
