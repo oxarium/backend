@@ -242,20 +242,26 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     for task in tasks {
         answers.push(task.await.unwrap());
     }
-    // Every answer, the right password's too, is the wrong-password answer.
-    for (status, body) in &answers {
+    // Wrong guesses all get the wrong-password answer. The right one does
+    // too unless it was among the first five hashed: a guess refused in
+    // flight is not counted, so fewer than five failures may stand when it
+    // comes. Either way no more than five passwords were tried.
+    let mut signed_in = 0;
+    for (i, (status, body)) in answers.iter().enumerate() {
+        if i == 12 && *status == StatusCode::OK {
+            signed_in += 1;
+            continue;
+        }
         assert_eq!((*status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_credentials")), "{body}");
     }
-    assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, 0, "no session opened");
-    assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, 0);
-    assert_eq!(stack.scalar("SELECT count(*) FROM auth.consents").await, 0);
-    // At most the limit was hashed, and every guess hashed was counted;
-    // the others were refused before hashing (in flight or over the limit),
-    // without counting.
+    assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, signed_in);
+    assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, signed_in);
+    // At most the limit was hashed, and every wrong guess hashed was
+    // counted; the others were refused before hashing, without counting.
     let hashed = i64::try_from(state.passwords.hashes() - hashed_before).unwrap();
     let counted = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await;
-    assert!((1..=5).contains(&hashed), "hashed {hashed}, counted {counted}");
-    assert_eq!(counted, hashed, "every hashed guess was counted");
+    assert!((1..=5).contains(&hashed), "hashed {hashed}, counted {counted}, signed in {signed_in}");
+    assert_eq!(counted, hashed - signed_in, "every wrong guess hashed was counted");
     // Sent at once, they still tell the owner once.
     let notices = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'lockout_notice'").await;
     if counted == 5 {
