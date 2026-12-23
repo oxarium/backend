@@ -23,7 +23,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqlx::PgPool;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
@@ -118,7 +117,7 @@ fn timestamp(unix: i64) -> OffsetDateTime {
 }
 
 /// Counts `chunks`. On an error nothing was counted.
-pub async fn apply<'a>(db: &PgPool, caps: &Caps, chunks: &'a [Chunk]) -> Result<Applied, sqlx::Error> {
+pub async fn apply<'a>(db: &crate::pool::Db, caps: &Caps, chunks: &'a [Chunk]) -> Result<Applied, sqlx::Error> {
     // ---- pass 1: buckets, places, visitors of page views, custom names.
     let mut buckets: Vec<Bucket> = Vec::new();
     let mut bucket_of: HashMap<(Uuid, Date), u32> = HashMap::new();

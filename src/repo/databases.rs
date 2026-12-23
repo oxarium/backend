@@ -2535,7 +2535,7 @@ pub async fn state_events(
 }
 
 /// The same windows for every database not deleted (a self-hosted server); the count changed.
-pub async fn set_all_windows(db: &sqlx::PgPool, windows: crate::db::windows::Windows) -> Result<u64, sqlx::Error> {
+pub async fn set_all_windows(db: &crate::pool::Db, windows: crate::db::windows::Windows) -> Result<u64, sqlx::Error> {
     let days = |d: i64| i32::try_from(d).ok();
     sqlx::query(
         "UPDATE databases SET pitr_days = $1, download_days = $2 WHERE deleted_at IS NULL \

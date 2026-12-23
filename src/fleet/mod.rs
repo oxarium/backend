@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -98,7 +97,7 @@ const CONCURRENT_SNAPSHOTS: usize = 4;
 impl Fleet {
     /// Loads the fleet CA (creating it on first boot, race-safe across
     /// replicas) and issues this replica's server certificate.
-    pub async fn init(config: &Config, db: &PgPool, keyring: &Keyring) -> AppResult<Self> {
+    pub async fn init(config: &Config, db: &crate::pool::Db, keyring: &Keyring) -> AppResult<Self> {
         let ca = load_or_create_ca(db, keyring).await?;
         let provider = tls::provider();
         let server_cert = ca
@@ -175,7 +174,7 @@ impl Fleet {
     }
 }
 
-async fn load_or_create_ca(db: &PgPool, keyring: &Keyring) -> AppResult<FleetCa> {
+async fn load_or_create_ca(db: &crate::pool::Db, keyring: &Keyring) -> AppResult<FleetCa> {
     if repo::fleet::load_ca(db).await?.is_none() {
         let fresh = FleetCa::generate().map_err(|e| AppError::internal(format_args!("{e}")))?;
         let sealed = keyring.seal(&fresh.key_pkcs8, Aad::FleetCaKey { ca_id: fresh.ca.id })?;

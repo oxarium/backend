@@ -353,7 +353,7 @@ pub async fn add_days(
 
 /// Deletes what is past its retention, one statement per table; returns the
 /// rows removed.
-pub async fn purge(db: &sqlx::PgPool, hourly_hours: i32, daily_days: i32) -> Result<u64, sqlx::Error> {
+pub async fn purge(db: &crate::pool::Db, hourly_hours: i32, daily_days: i32) -> Result<u64, sqlx::Error> {
     let mut removed = 0;
     removed += sqlx::query("DELETE FROM analytics_hourly WHERE hour < now() - make_interval(hours => $1)")
         .bind(hourly_hours)

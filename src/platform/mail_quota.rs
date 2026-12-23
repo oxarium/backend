@@ -178,7 +178,7 @@ fn escape(s: &str) -> String {
 }
 
 /// Old hours (kept two days for support questions).
-pub async fn cleanup(db: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+pub async fn cleanup(db: &crate::pool::Db) -> Result<u64, sqlx::Error> {
     let done =
         sqlx::query("DELETE FROM instance_mail_hours WHERE hour < now() - interval '2 days'").execute(db).await?;
     Ok(done.rows_affected())

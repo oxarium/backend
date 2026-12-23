@@ -12,7 +12,6 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -130,7 +129,7 @@ impl ShardMap {
     }
 
     /// Reads shards and changed placements again, at most every 5 s unless `force`.
-    pub async fn refresh(&self, db: &PgPool, keyring: &Keyring, force: bool) -> AppResult<()> {
+    pub async fn refresh(&self, db: &crate::pool::Db, keyring: &Keyring, force: bool) -> AppResult<()> {
         let _one = self.refreshing.lock().await;
         if !force && self.read().refreshed.is_some_and(|at| at.elapsed() < REFRESH) {
             return Ok(());
@@ -174,7 +173,12 @@ impl ShardMap {
 
     /// The shard that owns the environment, placing it if it has none.
     /// `None`: no shard is active.
-    pub async fn resolve(&self, db: &PgPool, keyring: &Keyring, environment_id: Uuid) -> AppResult<Option<Arc<Shard>>> {
+    pub async fn resolve(
+        &self,
+        db: &crate::pool::Db,
+        keyring: &Keyring,
+        environment_id: Uuid,
+    ) -> AppResult<Option<Arc<Shard>>> {
         self.refresh(db, keyring, false).await?;
         if let Some(shard) = self.cached(environment_id).and_then(|id| self.shard(id)) {
             return Ok(Some(shard));
@@ -194,7 +198,7 @@ impl ShardMap {
     }
 
     /// Registers the configured shard (self-host) under [`CONFIGURED_NAME`].
-    async fn register_configured(&self, db: &PgPool, keyring: &Keyring) -> AppResult<()> {
+    async fn register_configured(&self, db: &crate::pool::Db, keyring: &Keyring) -> AppResult<()> {
         let Some(config) = &self.configured else { return Ok(()) };
         let Some(addr) = &config.shard else { return Ok(()) };
         let url = url_of(addr);

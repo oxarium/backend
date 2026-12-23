@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use sqlx::PgPool;
 use time::OffsetDateTime;
 
 use crate::cache::TtlCache;
@@ -38,7 +37,7 @@ pub struct SetupGate {
 impl SetupGate {
     /// Reads the setup state; while no account exists, uses `SETUP_TOKEN` or
     /// generates a one-time token and logs it once.
-    pub async fn initialize(db: &PgPool, configured: Option<&str>) -> AppResult<Self> {
+    pub async fn initialize(db: &crate::pool::Db, configured: Option<&str>) -> AppResult<Self> {
         let done = repo::setup::is_done(db).await?;
         let token = match (done, configured) {
             (true, _) => None,
@@ -72,7 +71,7 @@ impl SetupGate {
 }
 
 pub struct AppInner {
-    pub db: PgPool,
+    pub db: crate::pool::Db,
     pub config: Config,
     pub csrf_origins: Vec<String>,
     pub keyring: Keyring,
@@ -141,7 +140,7 @@ impl AppInner {
 }
 
 impl AppState {
-    pub async fn new(config: Config, db: PgPool, passwords: PasswordService) -> AppResult<Self> {
+    pub async fn new(config: Config, db: crate::pool::Db, passwords: PasswordService) -> AppResult<Self> {
         let setup = SetupGate::initialize(&db, config.setup_token.as_deref()).await?;
         let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
         let fleet = Fleet::init(&config, &db, &keyring).await?;

@@ -30,7 +30,7 @@ pub async fn delete_secret(db: impl PgExecutor<'_>, name: &str) -> Result<(), sq
 /// earlier releases at issue time are used here too. `None` when the nonce
 /// was used before.
 pub async fn consume_state(
-    db: &sqlx::PgPool,
+    db: &crate::pool::Db,
     nonce: &str,
     purpose: &str,
     account_id: Uuid,

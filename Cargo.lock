@@ -1293,6 +1293,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "sqlx",
+ "sqlx-core",
  "subtle",
  "time",
  "tokio",

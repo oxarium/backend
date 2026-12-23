@@ -30,7 +30,7 @@ struct Row {
     resolved_at: Option<OffsetDateTime>,
 }
 
-async fn views(db: &sqlx::PgPool, rows: Vec<Row>) -> Result<Vec<Value>, sqlx::Error> {
+async fn views(db: &crate::pool::Db, rows: Vec<Row>) -> Result<Vec<Value>, sqlx::Error> {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let updates: Vec<(Uuid, OffsetDateTime, String, String)> = sqlx::query_as(
         "SELECT incident_id, at, status, message FROM status_incident_updates WHERE incident_id = ANY($1) \

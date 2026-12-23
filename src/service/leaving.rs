@@ -53,7 +53,7 @@ pub(crate) fn mail(state: &AppState, to: &str, subject: &str, paragraphs: &[Stri
     }
 }
 
-async fn owners(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<Vec<String>> {
+async fn owners(db: &crate::pool::Db, workspace_id: Uuid) -> AppResult<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT a.email FROM memberships m JOIN accounts a ON a.id = m.account_id \
          WHERE m.workspace_id = $1 AND m.role = 'owner' AND a.deleted_at IS NULL ORDER BY a.email",
@@ -572,7 +572,7 @@ pub async fn exports(state: &AppState, caller: &Caller, workspace_id: Uuid) -> A
 }
 
 /// What `workspace.json` holds: no secret, no variable value.
-async fn metadata(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<Value> {
+async fn metadata(db: &crate::pool::Db, workspace_id: Uuid) -> AppResult<Value> {
     let one = |sql: &'static str| sqlx::query_scalar::<_, Value>(sql).bind(workspace_id).fetch_one(db);
     Ok(json!({
         "format": "oxarium.workspace-export.v1",

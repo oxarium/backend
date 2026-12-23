@@ -243,7 +243,7 @@ pub async fn placements_since(
 /// larger of disk over capacity and events per second over capacity; then
 /// the fewest environments), unless it is placed. Returns its shard; `None`:
 /// no active shard.
-pub async fn place(db: &sqlx::PgPool, environment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+pub async fn place(db: &crate::pool::Db, environment_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query(
         "INSERT INTO analytics_placements (environment_id, shard_id) \
          SELECT $1, s.id FROM analytics_shards s WHERE s.state = 'active' \

@@ -9,7 +9,6 @@
 
 use serde::Serialize;
 use serde_json::json;
-use sqlx::{Postgres, Transaction};
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -99,7 +98,7 @@ pub async fn has_paid(db: impl sqlx::PgExecutor<'_>, workspace_id: Uuid) -> AppR
 /// expire here, and a late payment of one is left to operators, never applied or credited).
 /// A transfer whose proof waits for review stays open: an operator still settles it.
 pub async fn change_currency(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut crate::pool::Tx,
     audit: &AuditCtx,
     workspace_id: Uuid,
     name: &str,
@@ -127,7 +126,7 @@ pub async fn change_currency(
 }
 
 /// `409 payment_required` unless the workspace is paid for (pending workspaces hold nothing).
-pub async fn require_active(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<()> {
+pub async fn require_active(db: &crate::pool::Db, workspace_id: Uuid) -> AppResult<()> {
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM workspaces WHERE id = $1").bind(workspace_id).fetch_optional(db).await?;
     match status.as_deref() {
@@ -187,7 +186,12 @@ struct SizePrice {
 /// Every sized service of the workspace, oldest first, priced on `plan` (platform-billing.md
 /// "Compute add-ons"). With `per_workspace`, a database above the Free size is the included
 /// one, else the oldest such service.
-async fn add_on_prices(db: &sqlx::PgPool, workspace_id: Uuid, plan: &str, currency: &str) -> AppResult<Vec<SizePrice>> {
+async fn add_on_prices(
+    db: &crate::pool::Db,
+    workspace_id: Uuid,
+    plan: &str,
+    currency: &str,
+) -> AppResult<Vec<SizePrice>> {
     use crate::compute::sizes::{self, Availability};
     let catalog = sizes::catalog();
     let free = catalog.free().name.as_str();
@@ -259,7 +263,7 @@ pub fn add_month(at: OffsetDateTime) -> OffsetDateTime {
     local.replace_date(date).to_offset(time::UtcOffset::UTC)
 }
 
-pub(super) async fn plan_price(db: &sqlx::PgPool, plan: &str, currency: &str) -> AppResult<i64> {
+pub(super) async fn plan_price(db: &crate::pool::Db, plan: &str, currency: &str) -> AppResult<i64> {
     let price: Option<i64> = sqlx::query_scalar(
         "SELECT CASE WHEN $2 = 'USD' THEN price_usd ELSE price_idr END FROM platform_plans WHERE plan = $1",
     )
@@ -298,7 +302,7 @@ macro_rules! billing_columns {
 }
 
 /// The plan that runs after `at` (a downgrade scheduled for the period end counts).
-async fn plan_after(db: &sqlx::PgPool, workspace_id: Uuid, at: OffsetDateTime) -> AppResult<String> {
+async fn plan_after(db: &crate::pool::Db, workspace_id: Uuid, at: OffsetDateTime) -> AppResult<String> {
     let periods = super::usage::periods(db, workspace_id).await?;
     Ok(super::usage::plan_at(&periods, at).to_owned())
 }
@@ -311,7 +315,12 @@ fn renewal_key(workspace_id: Uuid, period_end: OffsetDateTime) -> String {
 /// What `row` owes at `now`, without its checkout: the first period of a pending workspace,
 /// or the next period from 7 days before the end (and while overdue). A renewal to a free
 /// plan (a downgrade at the period end) owes nothing.
-async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: OffsetDateTime) -> AppResult<Option<Due>> {
+async fn due_of(
+    db: &crate::pool::Db,
+    workspace_id: Uuid,
+    row: &Billing,
+    now: OffsetDateTime,
+) -> AppResult<Option<Due>> {
     // Scheduled for deletion (leaving.md): nothing is due, and a late payment is credited
     // rather than bringing the workspace back.
     if row.status == "pending_deletion" {
@@ -418,7 +427,7 @@ async fn due_of(db: &sqlx::PgPool, workspace_id: Uuid, row: &Billing, now: Offse
 /// The renewal of the paid period, from 7 days before its end: the next plan's price plus the
 /// add-on price of every size in use. `None` when the next plan costs nothing.
 async fn renewal_due(
-    db: &sqlx::PgPool,
+    db: &crate::pool::Db,
     workspace_id: Uuid,
     row: &Billing,
     now: OffsetDateTime,
@@ -452,7 +461,7 @@ async fn renewal_due(
     }))
 }
 
-async fn billing(db: &sqlx::PgPool, workspace_id: Uuid) -> AppResult<Billing> {
+async fn billing(db: &crate::pool::Db, workspace_id: Uuid) -> AppResult<Billing> {
     sqlx::query_as(concat!("SELECT ", billing_columns!(), " FROM workspaces WHERE id = $1"))
         .bind(workspace_id)
         .fetch_optional(db)
@@ -1080,7 +1089,7 @@ async fn purchase_event(state: &AppState, link: &PaymentLink, plan: Option<Strin
     crate::analytics::server::send(state, event).await;
 }
 
-async fn settle(tx: &mut Transaction<'_, Postgres>, payment_id: Uuid, status: &str) -> Result<(), sqlx::Error> {
+async fn settle(tx: &mut crate::pool::Tx, payment_id: Uuid, status: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE platform_payments SET status = $2, settled_at = now(), review_at = NULL WHERE payment_id = $1")
         .bind(payment_id)
         .bind(status)
@@ -1397,7 +1406,7 @@ pub async fn expire_pending(state: &AppState, now: OffsetDateTime) -> AppResult<
 
 /// Marks a new workspace as waiting for its first payment of `plan`.
 pub async fn mark_pending(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut crate::pool::Tx,
     workspace_id: Uuid,
     plan: &str,
     now: OffsetDateTime,

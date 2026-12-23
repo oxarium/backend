@@ -382,7 +382,7 @@ pub async fn send_due(state: &AppState) -> AppResult<usize> {
 
 /// Clears old notices: sent or given up after 30 days, never sent (no chat configured)
 /// after 7.
-pub async fn cleanup(db: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+pub async fn cleanup(db: &crate::pool::Db) -> Result<u64, sqlx::Error> {
     let done = sqlx::query(
         "DELETE FROM operator_notices WHERE created_at < now() - interval '30 days' \
             OR (sent_at IS NULL AND failed_at IS NULL AND created_at < now() - interval '7 days')",

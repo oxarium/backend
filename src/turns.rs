@@ -1,13 +1,10 @@
 //! Background work takes turns on the control-plane pool.
 //!
-//! Every connection that has worked holds ~9 MiB of its server's memory for
-//! as long as it stays open, and a connection opened for a moment stays for
-//! `min_age` (`spare.rs`). The background loops all start with the process,
-//! so without turns the scheduler, the health sweep, maintenance, alerts and
-//! the rest ask for a connection in the same millisecond and keep several
-//! open. With turns they queue for [`Turns`]: one permit per five pool
-//! connections (one at the default of five), so normal traffic is served by
-//! one connection.
+//! The background loops all start with the process, so without turns the
+//! scheduler, the health sweep, maintenance, alerts and the rest ask for a
+//! connection in the same millisecond and take the ones requests need. With
+//! turns they queue for [`Turns`]: one permit per five pool connections (one
+//! at the default of five), and the rest stay free for requests.
 //!
 //! - A turn covers control-plane database work only: never a call to another
 //!   server (an agent, S3, ACME, mail, Telegram, a webhook, a Workspace DB),

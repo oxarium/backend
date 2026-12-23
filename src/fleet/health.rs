@@ -81,7 +81,7 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
         repo::fleet::notify_scheduler(&mut tx).await?;
     }
     tx.commit().await?;
-    drop(conn);
+    conn.done();
     if reschedule {
         state.fleet.kick_scheduler();
     }

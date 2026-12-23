@@ -49,7 +49,7 @@ pub struct TestApp {
     pub state: AppState,
     pub router: Router,
     /// The application's pool (runtime role: DML only).
-    pub db: PgPool,
+    pub db: oxarium_backend::pool::Db,
     /// The schema owner's pool on the same database.
     pub owner_db: PgPool,
     pub peer: SocketAddr,

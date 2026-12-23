@@ -1,130 +1,288 @@
-//! The control-plane pool keeps its demand plus one spare connection and
-//! gives the rest back, even under light periodic work, without churn under a
-//! steady load; background work takes turns (`turns.rs`). Counted as server
-//! connections in `pg_stat_activity`, not memory.
+//! The control-plane pool (`src/pool.rs`): a statement is one round trip, a
+//! connection comes back at once, three stay open and nothing is closed for
+//! being surplus, a connection is replaced at its lifetime before it closes;
+//! background work takes turns (`turns.rs`). Counted as server connections in
+//! `pg_stat_activity`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{RUNTIME_ROLE, TestApp};
-use oxarium_backend::spare::{self, Demand};
+use oxarium_backend::pool::{Db, Settings};
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{Connection, PgConnection, PgPool};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The pool's server connections, as Postgres counts them.
-async fn server_connections(probe: &mut PgConnection, name: &str) -> i64 {
+/// Server connections with this application name, as Postgres counts them.
+async fn named(app: &TestApp, name: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")
         .bind(name)
-        .fetch_one(probe)
+        .fetch_one(&app.owner_db)
         .await
         .unwrap()
 }
 
-/// Waits (up to 2 s) until Postgres counts at most `most` of them; the count.
-async fn settles_at_most(probe: &mut PgConnection, name: &str, most: i64) -> i64 {
-    let mut count = server_connections(probe, name).await;
-    for _ in 0..40 {
-        if count <= most {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        count = server_connections(probe, name).await;
-    }
-    count
+/// The runtime role's connection options, under a name of the test's own.
+fn runtime_options(app: &TestApp, name: &str) -> PgConnectOptions {
+    (*app.state.db.connect_options()).clone().application_name(name)
 }
 
-/// One query at a time, every 50 ms, for `rounds` rounds.
-async fn light_work(pool: &PgPool, rounds: usize) {
-    for _ in 0..rounds {
-        sqlx::query("SELECT 1").execute(pool).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+/// The schema owner's connection options, under a name of the test's own.
+fn owner_options(app: &TestApp, name: &str) -> PgConnectOptions {
+    (*app.owner_db.connect_options()).clone().application_name(name)
+}
+
+fn settings(max: u32, min_open: u32) -> Settings {
+    Settings { min_open, ..Settings::new(max, Duration::from_secs(1800)) }
+}
+
+/// A TCP proxy in front of the database that counts the client's turns to
+/// speak: one per round trip.
+struct Proxy {
+    port: u16,
+    turns: Arc<AtomicU64>,
+}
+
+async fn proxy(host: String, port: u16) -> Proxy {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let turns = Arc::new(AtomicU64::new(0));
+    let counted = turns.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect((host.as_str(), port)).await.unwrap();
+            tokio::spawn(relay(client, server, counted.clone()));
+        }
+    });
+    Proxy { port: local, turns }
+}
+
+async fn relay(client: tokio::net::TcpStream, server: tokio::net::TcpStream, turns: Arc<AtomicU64>) {
+    let (mut from_client, mut to_client) = client.into_split();
+    let (mut from_server, mut to_server) = server.into_split();
+    // The client speaks first; a new turn begins when it speaks after an answer.
+    let answered = Arc::new(AtomicBool::new(true));
+    let heard = answered.clone();
+    let up = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = from_client.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            if answered.swap(false, Ordering::SeqCst) {
+                turns.fetch_add(1, Ordering::SeqCst);
+            }
+            to_server.write_all(&buf[..n]).await?;
+        }
+    };
+    let down = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = from_server.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            heard.store(true, Ordering::SeqCst);
+            to_client.write_all(&buf[..n]).await?;
+        }
+    };
+    let _ = tokio::join!(up, down);
+}
+
+/// Ten different statements, one after another, as a handler runs them.
+const TEN: [&str; 10] = [
+    "SELECT 1",
+    "SELECT 2",
+    "SELECT 3",
+    "SELECT 4",
+    "SELECT 5",
+    "SELECT 6",
+    "SELECT 7",
+    "SELECT 8",
+    "SELECT 9",
+    "SELECT 10",
+];
+
+async fn handler(db: &Db) {
+    for sql in TEN {
+        sqlx::query(sql).fetch_one(db).await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn the_pool_keeps_its_demand_and_one_spare() {
-    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL (see scripts/test.sh)");
-    let name = format!("pool-test-{}", uuid::Uuid::now_v7().simple());
-    let options: PgConnectOptions = url.parse::<PgConnectOptions>().unwrap().application_name(&name);
-    let mut probe = PgConnection::connect(&url).await.unwrap();
+async fn ten_statements_are_ten_round_trips_on_one_connection() {
+    let app = TestApp::spawn().await;
+    let name = "pool-test-ten";
+    let options = runtime_options(&app, name);
+    let proxy = proxy(options.get_host().to_owned(), options.get_port()).await;
+    let db = Db::connect_with(options.host("127.0.0.1").port(proxy.port), settings(5, 1)).await.unwrap();
+    // The first run prepares the statements (a round trip more each).
+    handler(&db).await;
+    let before = proxy.turns.load(Ordering::SeqCst);
+    handler(&db).await;
+    let turns = proxy.turns.load(Ordering::SeqCst) - before;
+    assert_eq!(turns, 10, "round trips for ten statements");
+    assert_eq!(db.opened(), 1, "connections opened");
+    assert_eq!(named(&app, name).await, 1, "backends");
+    db.close().await;
+}
 
-    // Production uses a minute for both; the test the same rules, faster.
-    let demand: Arc<Demand> = Demand::new(Duration::from_millis(300), Duration::from_millis(300));
-    let pool = spare::options(&demand, 5)
-        .acquire_timeout(Duration::from_secs(5))
-        .idle_timeout(Duration::from_secs(60))
-        .connect_with(options)
-        .await
-        .unwrap();
-    demand.attach(&pool);
+#[tokio::test]
+async fn a_statement_dropped_in_the_middle_leaves_nothing_for_the_next() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(runtime_options(&app, "pool-test-dropped"), settings(1, 1)).await.unwrap();
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(200), sqlx::query("SELECT pg_sleep(1), 1 AS old").fetch_one(&db))
+            .await;
+    assert!(dropped.is_err(), "the statement was still running");
+    let answer: i32 = sqlx::query_scalar("SELECT 2").fetch_one(&db).await.unwrap();
+    assert_eq!(answer, 2);
+    let again: String = sqlx::query_scalar("SELECT 'mine'").fetch_one(&db).await.unwrap();
+    assert_eq!(again, "mine");
+    db.close().await;
+}
 
-    // A burst opens all five; young connections stay.
-    let mut held = Vec::new();
-    for _ in 0..5 {
-        held.push(pool.acquire().await.unwrap());
+/// The next user of the only connection is not in a transaction: no
+/// transaction id, and `now()` moves on.
+async fn not_in_a_transaction(db: &Db) {
+    let xact: Option<String> =
+        sqlx::query_scalar("SELECT pg_current_xact_id_if_assigned()::text").fetch_one(db).await.unwrap();
+    assert_eq!(xact, None, "a transaction id is still assigned");
+    let first: f64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::float8").fetch_one(db).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let second: f64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::float8").fetch_one(db).await.unwrap();
+    assert!(second > first, "now() stands still: a transaction is open");
+}
+
+#[tokio::test]
+async fn a_transaction_dropped_without_a_commit_is_rolled_back() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(owner_options(&app, "pool-test-rollback"), settings(1, 1)).await.unwrap();
+    sqlx::query("CREATE TABLE pool_test_rows (n int)").execute(&db).await.unwrap();
+    {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("INSERT INTO pool_test_rows VALUES (1)").execute(&mut *tx).await.unwrap();
     }
-    drop(held);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(pool.size(), 5);
-    assert_eq!(server_connections(&mut probe, &name).await, 5);
-
-    // Light periodic work touches every connection in turn (oldest first),
-    // so `idle_timeout` alone would keep all five; once they are older than
-    // `min_age`, all but the demand and one spare are closed.
-    light_work(&pool, 20).await;
-    let after_light = settles_at_most(&mut probe, &name, 2).await;
-    assert!(after_light <= 2, "{after_light} server connections after light work");
-    assert!(pool.size() >= 1);
-
-    // A steady load of three at a time keeps its connections: the demand
-    // rises, so they are neither closed nor opened again and again.
-    let opened_before = demand.opened();
-    let queries = Arc::new(AtomicU64::new(0));
-    let workers: Vec<_> = (0..3)
-        .map(|_| {
-            let (pool, queries) = (pool.clone(), queries.clone());
-            tokio::spawn(async move {
-                let until = tokio::time::Instant::now() + Duration::from_millis(1500);
-                while tokio::time::Instant::now() < until {
-                    sqlx::query("SELECT pg_sleep(0.005)").execute(&pool).await.unwrap();
-                    queries.fetch_add(1, Ordering::Relaxed);
-                }
-            })
+    not_in_a_transaction(&db).await;
+    let inside = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("INSERT INTO pool_test_rows VALUES (2)").execute(&mut *tx).await.unwrap();
+            panic!("a panic inside the transaction");
         })
-        .collect();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let under_load = server_connections(&mut probe, &name).await;
-    assert!(under_load >= 3, "{under_load} server connections under a load of three");
-    assert!(demand.demand() > 1.5, "demand {}", demand.demand());
-    for worker in workers {
-        worker.await.unwrap();
+    };
+    assert!(inside.await.unwrap_err().is_panic());
+    not_in_a_transaction(&db).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM pool_test_rows").fetch_one(&db).await.unwrap();
+    assert_eq!(rows, 0, "the rows of both are gone");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_statement_then_commit_does_what_sqlx_does() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(owner_options(&app, "pool-test-failed"), settings(1, 1)).await.unwrap();
+    sqlx::query("CREATE TABLE pool_test_failed (n int)").execute(&db).await.unwrap();
+
+    let mut ours = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO pool_test_failed VALUES (1)").execute(&mut *ours).await.unwrap();
+    let failed = sqlx::query("SELECT 1 / 0").execute(&mut *ours).await;
+    assert!(failed.is_err());
+    let ours = ours.commit().await;
+
+    let mut theirs = app.owner_db.begin().await.unwrap();
+    sqlx::query("INSERT INTO pool_test_failed VALUES (2)").execute(&mut *theirs).await.unwrap();
+    let failed = sqlx::query("SELECT 1 / 0").execute(&mut *theirs).await;
+    assert!(failed.is_err());
+    let theirs = theirs.commit().await;
+
+    assert_eq!(ours.is_ok(), theirs.is_ok(), "ours {ours:?}, sqlx {theirs:?}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM pool_test_failed").fetch_one(&db).await.unwrap();
+    assert_eq!(rows, 0, "an aborted transaction commits nothing");
+    not_in_a_transaction(&db).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn waiters_are_served_in_order_without_a_timeout() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(
+        runtime_options(&app, "pool-test-waiters"),
+        Settings { acquire_timeout: Duration::from_secs(5), ..settings(2, 2) },
+    )
+    .await
+    .unwrap();
+    let held = vec![db.acquire().await.unwrap(), db.acquire().await.unwrap()];
+    let served = Arc::new(Mutex::new(Vec::new()));
+    let mut waiters = Vec::new();
+    for i in 0..10 {
+        let (db, served) = (db.clone(), served.clone());
+        waiters.push(tokio::spawn(async move {
+            let conn = db.acquire().await.unwrap();
+            served.lock().unwrap().push(i);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            conn.done();
+        }));
+        // Each one waits before the next comes.
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // sqlx may open one while a returned connection is still on its way
-    // back; churn would open one for a large share of the queries.
-    let (opened, queries) = (demand.opened() - opened_before, queries.load(Ordering::Relaxed));
-    assert!(queries > 100, "{queries} queries");
-    assert!(opened * 50 < queries, "{opened} connections opened for {queries} queries (churn)");
+    let started = Instant::now();
+    for conn in held {
+        conn.done();
+    }
+    for waiter in waiters {
+        waiter.await.unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "the waiters took {:?}", started.elapsed());
+    assert_eq!(*served.lock().unwrap(), (0..10).collect::<Vec<_>>(), "served in the order they came");
+    assert_eq!(db.opened(), 2, "no connection beyond the maximum");
+    db.close().await;
+}
 
-    // The load stops: back to the demand and one spare.
-    light_work(&pool, 20).await;
-    let after_load = settles_at_most(&mut probe, &name, 2).await;
-    assert!(after_load <= 2, "{after_load} server connections after the load stopped");
+#[tokio::test]
+async fn a_backend_ended_while_its_connection_waits_is_replaced() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(runtime_options(&app, "pool-test-terminated"), settings(1, 1)).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&db).await.unwrap();
+    let ended: bool =
+        sqlx::query_scalar("SELECT pg_terminate_backend($1)").bind(pid).fetch_one(&app.owner_db).await.unwrap();
+    assert!(ended);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let answer: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&db).await.unwrap();
+    assert_eq!(answer, 1);
+    let new_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&db).await.unwrap();
+    assert_ne!(new_pid, pid);
+    db.close().await;
+}
 
-    // A connection in use is never closed as surplus.
-    let mut busy = pool.acquire().await.unwrap();
-    light_work(&pool, 12).await;
-    sqlx::query("SELECT 1").execute(&mut *busy).await.unwrap();
-    assert!(pool.size() >= 2);
-    drop(busy);
-
-    pool.close().await;
-    assert_eq!(settles_at_most(&mut probe, &name, 0).await, 0);
-    probe.close().await.ok();
+#[tokio::test]
+async fn set_local_and_transaction_locks_end_with_their_transaction() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(owner_options(&app, "pool-test-local"), settings(1, 1)).await.unwrap();
+    let before: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&db).await.unwrap();
+    for commit in [true, false] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SET LOCAL statement_timeout = '1234ms'").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(424242)").execute(&mut *tx).await.unwrap();
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            drop(tx);
+        }
+        let after: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&db).await.unwrap();
+        assert_eq!(after, before, "SET LOCAL outlived its transaction (commit: {commit})");
+        let free: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(424242)").fetch_one(&app.owner_db).await.unwrap();
+        assert!(free, "the transaction lock outlived its transaction (commit: {commit})");
+        sqlx::query("SELECT pg_advisory_unlock(424242)").execute(&app.owner_db).await.unwrap();
+    }
+    db.close().await;
 }
 
 /// The app's own server connections (the pool and the LISTEN one), as Postgres counts them.
@@ -153,27 +311,24 @@ async fn activity(app: &TestApp) -> String {
 }
 
 #[tokio::test]
-async fn an_idle_app_stays_within_its_pool_and_the_listen_one() {
+async fn an_idle_app_rests_on_three_and_the_listen_one() {
     let app = TestApp::spawn().await;
-    let max = i64::from(app.state.db.options().get_max_connections());
+    // Ten quiet minutes in seventy seconds: a connection beyond the three goes after 2 s.
+    app.state.db.lower_times(Duration::from_secs(2), Duration::from_secs(1800), Duration::from_millis(200));
+    let resting = i64::from(3.min(app.state.db.max_connections())) + 1;
     // Every task main.rs starts, and no requests.
     let background = oxarium_backend::background::spawn(&app.state);
-    // All tickers start together; the first passes may meet the pool's 10 s minimum age.
     tokio::time::sleep(Duration::from_secs(15)).await;
-    let (mut most, mut samples) = (0, 0);
+    let (mut samples, mut most) = (0, 0);
     let until = tokio::time::Instant::now() + Duration::from_secs(70);
     while tokio::time::Instant::now() < until {
         let count = app_connections(&app).await;
         most = most.max(count);
         samples += 1;
-        // The pool keeps its demand, one spare and what is younger than a minute; sqlx gives
-        // a dropped connection back in a task of its own, so a statement right after another
-        // may open one more. What holds for sure: the pool's maximum and the LISTEN one.
-        if count > max + 1 {
+        if count != resting {
             panic!(
-                "{count} server connections at sample {samples} (pool of {max} and LISTEN); \
-                 pool size {}, idle {}, \
-                 turns free {}:\n{}",
+                "{count} server connections at sample {samples} (three and LISTEN: {resting}); \
+                 open {}, ready {}, turns free {}:\n{}",
                 app.state.db.size(),
                 app.state.db.num_idle(),
                 app.state.turns.available(),
@@ -183,12 +338,56 @@ async fn an_idle_app_stays_within_its_pool_and_the_listen_one() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(samples > 200, "{samples} samples");
-    assert!(most >= 1, "the pool keeps one");
-    eprintln!("an idle app: at most {most} server connections over {samples} samples");
+    eprintln!("an idle app: {most} server connections over {samples} samples");
     for task in background.tasks {
         task.abort();
     }
     background.analytics.abort();
+}
+
+#[tokio::test]
+async fn the_lifetime_passes_under_load_and_no_request_opens_a_connection() {
+    let app = TestApp::spawn().await;
+    let db = Db::connect_with(
+        runtime_options(&app, "pool-test-lifetime"),
+        Settings {
+            lifetime: Duration::from_secs(2),
+            keeper_every: Duration::from_millis(100),
+            ..Settings::new(5, Duration::from_secs(2))
+        },
+    )
+    .await
+    .unwrap();
+    // The keeper opens the other two of the three.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.size() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(db.size(), 3);
+    let opened = db.opened();
+    let slowest = Arc::new(Mutex::new(Duration::ZERO));
+    let workers: Vec<_> = (0..3)
+        .map(|_| {
+            let (db, slowest) = (db.clone(), slowest.clone());
+            tokio::spawn(async move {
+                let until = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < until {
+                    let started = Instant::now();
+                    sqlx::query("SELECT 1").execute(&db).await.unwrap();
+                    let took = started.elapsed();
+                    let mut slowest = slowest.lock().unwrap();
+                    *slowest = (*slowest).max(took);
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.await.unwrap();
+    }
+    assert!(db.replaced() >= 3, "{} replaced", db.replaced());
+    assert_eq!(db.opened() - opened, db.replaced(), "every connection opened under load is a replacement");
+    eprintln!("the slowest statement under load: {:?}", *slowest.lock().unwrap());
+    db.close().await;
 }
 
 #[tokio::test]
@@ -217,7 +416,7 @@ async fn a_request_does_not_wait_for_a_slow_background_step() {
 #[tokio::test]
 async fn a_pass_refused_a_connection_gives_its_turn_back() {
     let app = TestApp::spawn().await;
-    let max = app.state.db.options().get_max_connections();
+    let max = app.state.db.max_connections();
     // Requests hold every connection.
     let mut held = Vec::new();
     for _ in 0..max {

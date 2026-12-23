@@ -221,7 +221,7 @@ fn vars_of(group: Group, stored: &Stored) -> BTreeMap<String, String> {
 /// each group was stored ([`Config::settings_applied`]). Groups the environment sets
 /// are left out.
 pub async fn overlay(
-    db: &sqlx::PgPool,
+    db: &crate::pool::Db,
     keyring: &Keyring,
     env_groups: &[&str],
 ) -> AppResult<(BTreeMap<String, String>, Vec<(String, OffsetDateTime)>)> {
@@ -242,7 +242,7 @@ pub async fn overlay(
 /// (main.rs, after migrations). If they cannot be read or the backend would not start
 /// with them, it starts without them and says so: a bad stored value must not keep the
 /// console down.
-pub async fn apply(config: Config, db: &sqlx::PgPool) -> Config {
+pub async fn apply(config: Config, db: &crate::pool::Db) -> Config {
     let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
     let env_groups = config.settings_env_groups();
     let (vars, applied) = match overlay(db, &keyring, &env_groups).await {
@@ -513,7 +513,7 @@ pub async fn test(state: &AppState, caller_email: &str, group: Group) -> AppResu
 }
 
 async fn audit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut crate::pool::Tx,
     caller: &Caller,
     group: Group,
     action: &'static str,

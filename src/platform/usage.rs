@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
@@ -320,7 +319,7 @@ pub fn plan_at(periods: &[Period], at: OffsetDateTime) -> &str {
         .map_or("free", |p| p.plan.as_str())
 }
 
-pub async fn plans(db: &PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
+pub async fn plans(db: &crate::pool::Db) -> Result<Vec<PlanRow>, sqlx::Error> {
     let rows: Vec<PlanRow> = sqlx::query_as(
         "SELECT plan, tier, price_idr, price_usd, price_per, included, unit_prices, unit_prices_usd, \
                 fee_rate::float8 AS fee_rate \
@@ -331,7 +330,7 @@ pub async fn plans(db: &PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
     Ok(rows.into_iter().map(PlanRow::priced).collect())
 }
 
-pub async fn periods(db: &PgPool, workspace_id: Uuid) -> Result<Vec<Period>, sqlx::Error> {
+pub async fn periods(db: &crate::pool::Db, workspace_id: Uuid) -> Result<Vec<Period>, sqlx::Error> {
     sqlx::query_as("SELECT plan, starts_at, ends_at FROM workspace_plans WHERE workspace_id = $1 ORDER BY starts_at")
         .bind(workspace_id)
         .fetch_all(db)
@@ -341,7 +340,7 @@ pub async fn periods(db: &PgPool, workspace_id: Uuid) -> Result<Vec<Period>, sql
 /// The month's usage and lines. `enabled`: platform billing is on (otherwise `self_host`,
 /// quantities only). The current month is counted up to now (`estimate`).
 pub async fn month(
-    db: &PgPool,
+    db: &crate::pool::Db,
     workspace_id: Uuid,
     month: BillingMonth,
     enabled: bool,
@@ -481,7 +480,7 @@ pub async fn month(
     })
 }
 
-async fn credit_view(db: &PgPool, workspace_id: Uuid, month: &str) -> Result<CreditView, sqlx::Error> {
+async fn credit_view(db: &crate::pool::Db, workspace_id: Uuid, month: &str) -> Result<CreditView, sqlx::Error> {
     let (balance, last_topup): (i64, Option<i64>) =
         sqlx::query_as("SELECT credit_idr, credit_last_topup FROM workspaces WHERE id = $1")
             .bind(workspace_id)

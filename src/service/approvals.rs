@@ -75,10 +75,7 @@ fn not_pending() -> AppError {
 
 /// Locks the approval and checks it can still be decided. An approval that
 /// expired but was not yet swept is expired here (with its audit event).
-async fn lock_pending(
-    state: &AppState,
-    approval_id: Uuid,
-) -> AppResult<(sqlx::Transaction<'static, sqlx::Postgres>, repo::approvals::Locked)> {
+async fn lock_pending(state: &AppState, approval_id: Uuid) -> AppResult<(crate::pool::Tx, repo::approvals::Locked)> {
     let mut tx = state.db.begin().await?;
     let locked = repo::approvals::lock_for_decision(&mut tx, approval_id).await?.ok_or_else(AppError::not_found)?;
     if locked.status != ApprovalStatus::Pending {

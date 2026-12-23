@@ -474,13 +474,15 @@ pub async fn run_pass(state: &AppState) -> AppResult<bool> {
     if !locked {
         return Ok(false);
     }
+    // A session lock: until it is given up, this connection never goes back to the pool.
+    conn.close_on_drop();
     let result = pass(&mut conn, state).await;
     let unlocked =
         sqlx::query("SELECT pg_advisory_unlock($1)").bind(repo::fleet::SCHEDULER_LOCK).execute(&mut *conn).await;
-    if unlocked.is_err() {
-        // Never hand a connection holding the lock back to the pool.
-        conn.close_on_drop();
+    if unlocked.is_ok() {
+        conn.reuse();
     }
+    conn.done();
     result
 }
 

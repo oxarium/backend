@@ -3,7 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -210,7 +209,7 @@ pub struct PlanRequest {
 
 /// Ends what runs after `at` and starts `plan` there (no end).
 pub(super) async fn start_plan_at(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut crate::pool::Tx,
     workspace_id: Uuid,
     plan: &str,
     at: OffsetDateTime,
@@ -238,7 +237,7 @@ pub(super) async fn start_plan_at(
 
 /// Drops a pending change: the current plan runs on.
 async fn withdraw_pending(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut crate::pool::Tx,
     workspace_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<bool, sqlx::Error> {
@@ -258,7 +257,7 @@ async fn withdraw_pending(
     Ok(dropped > 0)
 }
 
-async fn lock_workspace(tx: &mut Transaction<'_, Postgres>, workspace_id: Uuid) -> AppResult<String> {
+async fn lock_workspace(tx: &mut crate::pool::Tx, workspace_id: Uuid) -> AppResult<String> {
     sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(workspace_id)
         .fetch_optional(&mut **tx)
@@ -432,7 +431,7 @@ pub async fn invoices(state: &AppState, caller: &Caller, workspace_id: Uuid) -> 
     .await?)
 }
 
-pub(crate) async fn invoice_row(db: &PgPool, id: Uuid) -> AppResult<Invoice> {
+pub(crate) async fn invoice_row(db: &crate::pool::Db, id: Uuid) -> AppResult<Invoice> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {INVOICE_COLUMNS} FROM platform_invoices WHERE id = $1")))
         .bind(id)
         .fetch_optional(db)

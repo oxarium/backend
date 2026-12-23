@@ -591,7 +591,7 @@ pub async fn deliveries_of_subject(
 
 /// Drops events (and with them their deliveries) older than `days`, and
 /// signing keys an hour after they retired.
-pub async fn purge(db: &sqlx::PgPool, days: i32) -> Result<u64, sqlx::Error> {
+pub async fn purge(db: &crate::pool::Db, days: i32) -> Result<u64, sqlx::Error> {
     let events = sqlx::query("DELETE FROM webhook_events WHERE created_at < now() - make_interval(days => $1)")
         .bind(days)
         .execute(db)

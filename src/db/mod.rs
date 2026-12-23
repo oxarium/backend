@@ -28,7 +28,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
-use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
 use crate::crypto::{Aad, Keyring, random_array};
@@ -55,7 +54,12 @@ pub struct Databases {
 }
 
 impl Databases {
-    pub async fn init(db: &PgPool, keyring: &Keyring, ca: &FleetCa, provider: Arc<CryptoProvider>) -> AppResult<Self> {
+    pub async fn init(
+        db: &crate::pool::Db,
+        keyring: &Keyring,
+        ca: &FleetCa,
+        provider: Arc<CryptoProvider>,
+    ) -> AppResult<Self> {
         Ok(Self {
             routes: routes::RoutesHub::default(),
             control: control::ControlClient::new(ca, provider)?,
@@ -68,7 +72,7 @@ impl Databases {
     }
 }
 
-async fn load_or_create_scram_mock(db: &PgPool, keyring: &Keyring) -> AppResult<[u8; 32]> {
+async fn load_or_create_scram_mock(db: &crate::pool::Db, keyring: &Keyring) -> AppResult<[u8; 32]> {
     if repo::databases::scram_mock(db).await?.is_none() {
         let sealed = keyring.seal(&random_array::<32>()?, Aad::ScramMock)?;
         repo::databases::init_scram_mock(db, &sealed).await?;

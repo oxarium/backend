@@ -330,7 +330,15 @@ async fn startup_accepts_migrations_of_a_newer_release() {
     .unwrap();
     let mut config = app.state.config.clone();
     config.migration_database_url = None;
-    oxarium_backend::prepare_database(&config, &app.owner_db, std::time::Duration::from_secs(5)).await.unwrap();
+    // The schema owner's own pool, as a release without MIGRATION_DATABASE_URL has it.
+    let owner = oxarium_backend::pool::Db::connect_with(
+        app.owner_db.connect_options().as_ref().clone(),
+        oxarium_backend::pool::Settings::new(2, std::time::Duration::from_secs(1800)),
+    )
+    .await
+    .unwrap();
+    oxarium_backend::prepare_database(&config, &owner, std::time::Duration::from_secs(5)).await.unwrap();
+    owner.close().await;
 }
 
 /// A write whose audit event never reached the database (the pool timed out

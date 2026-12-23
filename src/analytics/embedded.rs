@@ -32,7 +32,6 @@ use oxa_rollup::span::{Compare, Range, Span};
 use oxa_rollup::{HOUR_US, Period, Sessions, Sketch, hours, live, overview_answer, register};
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -305,7 +304,7 @@ impl Embedded {
 
     /// Writes the changed hours and the sessions over; drops the hours that
     /// are done; once a day deletes the hours past [`KEEP_DAYS`].
-    pub async fn write(&self, db: &PgPool, now: OffsetDateTime) -> Result<(), sqlx::Error> {
+    pub async fn write(&self, db: &crate::pool::Db, now: OffsetDateTime) -> Result<(), sqlx::Error> {
         let now_us = micros(now);
         // Sessions idle long enough are over; the hours to read back first.
         let unread: Vec<(Uuid, i64)> = {
@@ -432,7 +431,7 @@ impl Embedded {
 
     /// Answers `kind` for an environment: `overview` from the rollups,
     /// `realtime` from memory; the rest needs full analytics.
-    pub async fn answer(&self, db: &PgPool, env: Uuid, kind: &str, body: Value) -> AppResult<Value> {
+    pub async fn answer(&self, db: &crate::pool::Db, env: Uuid, kind: &str, body: Value) -> AppResult<Value> {
         let now = OffsetDateTime::now_utc();
         match kind {
             "realtime" => Ok(live::realtime(&env.to_string(), now)),
@@ -441,7 +440,7 @@ impl Embedded {
         }
     }
 
-    async fn overview(&self, db: &PgPool, env: Uuid, body: Value, now: OffsetDateTime) -> AppResult<Value> {
+    async fn overview(&self, db: &crate::pool::Db, env: Uuid, body: Value, now: OffsetDateTime) -> AppResult<Value> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Ask {
@@ -502,7 +501,7 @@ struct SessionRows {
 }
 
 /// Hours replace their rows (they hold the whole hour); sessions add.
-async fn write_rows(db: &PgPool, h: &Rows, s: &SessionRows) -> Result<(), sqlx::Error> {
+async fn write_rows(db: &crate::pool::Db, h: &Rows, s: &SessionRows) -> Result<(), sqlx::Error> {
     if h.env.is_empty() && s.env.is_empty() {
         return Ok(());
     }
@@ -555,7 +554,7 @@ async fn write_rows(db: &PgPool, h: &Rows, s: &SessionRows) -> Result<(), sqlx::
 
 /// `[start, end)` of a span in µs; whole days in `tz` through Postgres. An
 /// unknown time zone is `422`.
-async fn bounds(db: &PgPool, tz: &str, span: Span) -> AppResult<(i64, i64)> {
+async fn bounds(db: &crate::pool::Db, tz: &str, span: Span) -> AppResult<(i64, i64)> {
     match span {
         Span::Instants { from, to } => Ok((micros(from), micros(to))),
         Span::Days { from, to } => sqlx::query_as(
@@ -582,7 +581,13 @@ fn time_zone_error(err: sqlx::Error) -> AppError {
 
 /// One period from the rollups: the hours `[first, last]` (hour numbers), and
 /// the sessions that started in them; series buckets of `unit` in `tz`.
-async fn read_period(db: &PgPool, env: Uuid, tz: &str, unit: &str, (first, last): (i64, i64)) -> AppResult<Period> {
+async fn read_period(
+    db: &crate::pool::Db,
+    env: Uuid,
+    tz: &str,
+    unit: &str,
+    (first, last): (i64, i64),
+) -> AppResult<Period> {
     let (start, end) = (first * HOUR_US, (last + 1) * HOUR_US);
     let mut p = Period::default();
     let rows: Vec<PeriodRow> = sqlx::query_as(

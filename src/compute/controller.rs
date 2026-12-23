@@ -127,17 +127,18 @@ pub async fn run_pass(state: &AppState) -> AppResult<Pass> {
     if !locked {
         return Ok(Pass { more: false, next: Some(Duration::from_millis(250)) });
     }
+    // A session lock: until it is given up, this connection never goes back to the pool.
+    conn.close_on_drop();
     let mut effects = Effects::default();
     let result = pass(&mut conn, state, &mut effects).await;
     let unlocked =
         sqlx::query("SELECT pg_advisory_unlock($1)").bind(repo::fleet::SCHEDULER_LOCK).execute(&mut *conn).await;
-    if unlocked.is_err() {
-        // Never hand a connection holding the lock back to the pool.
-        conn.close_on_drop();
+    if unlocked.is_ok() {
+        conn.reuse();
     }
     // What the committed changes lead to (route bumps, restarts after a rotation) opens
     // connections of its own: this one goes back first, so the pass holds one at a time.
-    drop(conn);
+    conn.done();
     effects.kick = false;
     effects.apply(state).await;
     result

@@ -3,7 +3,6 @@
 //! puts every workspace made with platform billing off on `enterprise` before the restart.
 
 use serde_json::json;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -136,7 +135,7 @@ pub fn settings(lookup: &dyn Fn(&str) -> Option<String>) -> (Option<Config>, Vec
 }
 
 /// The checks that read the control-plane database: billing projects and plan prices.
-pub async fn database(db: &PgPool, config: &Config) -> Result<Vec<Line>, sqlx::Error> {
+pub async fn database(db: &crate::pool::Db, config: &Config) -> Result<Vec<Line>, sqlx::Error> {
     let mut lines = Vec::new();
     let mut priced = Vec::new();
     for (currency, setting, named) in [
@@ -179,7 +178,7 @@ pub async fn database(db: &PgPool, config: &Config) -> Result<Vec<Line>, sqlx::E
 }
 
 async fn billing_project(
-    db: &PgPool,
+    db: &crate::pool::Db,
     check: &'static str,
     setting: &str,
     named: &str,
@@ -266,7 +265,7 @@ pub enum Switched {
 }
 
 /// Whether this database has the switch's column (the backend runs migrations at its start).
-pub async fn migrated(db: &PgPool) -> Result<bool, sqlx::Error> {
+pub async fn migrated(db: &crate::pool::Db) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
           WHERE table_name = 'platform_meter_state' AND column_name = 'cloud_switched_at')",
@@ -278,7 +277,7 @@ pub async fn migrated(db: &PgPool) -> Result<bool, sqlx::Error> {
 /// Once per installation: every workspace without a plan (made with platform billing off) gets
 /// `enterprise` from now, as an operator's change would (`admin_set_plan`). Nothing is moved:
 /// the plan sweep aligns the tiers after the restart.
-pub async fn switch(db: &PgPool) -> Result<Switched, sqlx::Error> {
+pub async fn switch(db: &crate::pool::Db) -> Result<Switched, sqlx::Error> {
     let now = OffsetDateTime::now_utc();
     let mut tx = db.begin().await?;
     let done: Option<OffsetDateTime> =

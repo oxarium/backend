@@ -27,6 +27,9 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-th
 
 # Database
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "derive", "macros", "migrate", "uuid", "time", "json"] }
+# The pool type of our own (`pool.rs`) needs sqlx's transaction manager and its stream helper,
+# which `sqlx` does not re-export; the same version as `sqlx`.
+sqlx-core = { version = "=0.9.1", default-features = false }
 
 # Analytics rollups shared with oxa-analytics (sketches, answers, the realtime ring):
 # the embedded mode answers with the shard's code.

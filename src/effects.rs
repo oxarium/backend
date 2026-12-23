@@ -8,7 +8,6 @@
 //! cancelled while its COMMIT is in flight (client gone, timeout) can no longer
 //! leave a committed change without its bump.
 
-use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -74,7 +73,7 @@ impl Effects {
 
     /// Commits `tx`, then applies the effects, in a detached task: dropping
     /// the returned future (a cancelled request) does not stop either.
-    pub async fn commit(self, state: &AppState, tx: Transaction<'static, Postgres>) -> AppResult<()> {
+    pub async fn commit(self, state: &AppState, tx: crate::pool::Tx) -> AppResult<()> {
         let state = state.clone();
         let task = tokio::spawn(async move {
             tx.commit().await?;

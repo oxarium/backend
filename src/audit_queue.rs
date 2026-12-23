@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use sqlx::PgPool;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -148,7 +147,7 @@ async fn drain(state: AppState) {
     }
 }
 
-async fn write_with_retries(db: &PgPool, batch: &[OwnedEvent]) {
+async fn write_with_retries(db: &crate::pool::Db, batch: &[OwnedEvent]) {
     let mut delay = Duration::from_millis(100);
     for attempt in 1..=ATTEMPTS {
         match write(db, batch).await {
@@ -165,7 +164,7 @@ async fn write_with_retries(db: &PgPool, batch: &[OwnedEvent]) {
     }
 }
 
-async fn write(db: &PgPool, batch: &[OwnedEvent]) -> Result<(), sqlx::Error> {
+async fn write(db: &crate::pool::Db, batch: &[OwnedEvent]) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     // Audits of reads: a crash may lose the last fraction of a second of
     // them, but no batch waits for an fsync on a busy disk.

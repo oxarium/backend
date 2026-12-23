@@ -31,12 +31,12 @@ pub mod outbound;
 pub mod password;
 pub mod platform;
 pub mod policy;
+pub mod pool;
 pub mod principal;
 pub mod ratelimit;
 pub mod repo;
 pub mod server;
 pub mod service;
-pub mod spare;
 pub mod state;
 pub mod status;
 pub mod telemetry;
@@ -49,7 +49,7 @@ pub mod wsdb;
 use std::time::Duration;
 
 use sqlx::PgPool;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::config::Config;
 
@@ -66,38 +66,36 @@ fn startup_migrator() -> sqlx::migrate::Migrator {
     migrator
 }
 
-/// Opens the connection pool, retrying for up to `wait` while the database
-/// comes up. The pool keeps its demand plus one spare connection (`spare.rs`).
-pub async fn connect(config: &Config, wait: Duration) -> Result<PgPool, sqlx::Error> {
-    let demand = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(60));
-    let pool =
-        connect_url(&config.database_url, &demand, config.db_max_connections, config.db_connection_lifetime, wait)
-            .await?;
-    demand.attach(&pool);
-    Ok(pool)
+/// Opens the control-plane pool (`pool.rs`), retrying for up to `wait`
+/// while the database comes up.
+pub async fn connect(config: &Config, wait: Duration) -> Result<pool::Db, sqlx::Error> {
+    let options: PgConnectOptions = config.database_url.parse()?;
+    let options = options.application_name("oxarium-backend");
+    let settings = pool::Settings::new(config.db_max_connections, config.db_connection_lifetime);
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match pool::Db::connect_with(options.clone(), settings.clone()).await {
+            Ok(db) => return Ok(db),
+            Err(err) if tokio::time::Instant::now() < deadline => {
+                tracing::warn!(error = %err, "database not reachable yet, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
-async fn connect_url(
-    url: &str,
-    demand: &std::sync::Arc<spare::Demand>,
-    max_connections: u32,
-    lifetime: Duration,
-    wait: Duration,
-) -> Result<PgPool, sqlx::Error> {
+/// The schema owner's short-lived pool for the migrations, retrying for up to
+/// `wait` while the database comes up.
+async fn connect_owner(url: &str, wait: Duration) -> Result<PgPool, sqlx::Error> {
     let options: PgConnectOptions = url.parse()?;
     let options = options.application_name("oxarium-backend");
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let attempt = spare::options(demand, max_connections)
-            // Waits out a control-database restart (self-host.md): sqlx keeps
-            // reconnecting with backoff until then.
+        let attempt = PgPoolOptions::new()
+            .max_connections(2)
+            // Waits out a control-database restart (self-host.md).
             .acquire_timeout(Duration::from_secs(15))
-            // A pool with no traffic at all gives back its connections here;
-            // under light periodic work `spare.rs` does it.
-            .idle_timeout(Duration::from_secs(60))
-            // A busy connection's server process keeps every relation and plan it has seen
-            // cached (several MB): replacing it after `lifetime` starts those over.
-            .max_lifetime(lifetime)
             .connect_with(options.clone())
             .await;
         match attempt {
@@ -117,14 +115,10 @@ async fn connect_url(
 /// then grants the `DATABASE_URL` role DML only (no DDL, no
 /// `UPDATE`/`DELETE`/`TRUNCATE` on the audit log). Without it, `DATABASE_URL`
 /// does both and a warning is logged: the API then holds owner rights.
-pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> Result<(), String> {
+pub async fn prepare_database(config: &Config, db: &pool::Db, wait: Duration) -> Result<(), String> {
     match config.migration_database_url.as_deref() {
         Some(url) => {
-            // A short-lived pool: its demand is never attached, so it keeps every connection.
-            let unattached = spare::Demand::new(Duration::from_secs(60), Duration::from_secs(60));
-            let owner = connect_url(url, &unattached, 2, Duration::from_secs(1800), wait)
-                .await
-                .map_err(|e| format!("migration database: {e}"))?;
+            let owner = connect_owner(url, wait).await.map_err(|e| format!("migration database: {e}"))?;
             startup_migrator().run(&owner).await.map_err(|e| format!("migrations: {e}"))?;
             let (owner_role,): (String,) =
                 sqlx::query_as("SELECT current_user::text").fetch_one(&owner).await.map_err(|e| e.to_string())?;
@@ -150,7 +144,15 @@ pub async fn prepare_database(config: &Config, db: &PgPool, wait: Duration) -> R
                 "MIGRATION_DATABASE_URL is not set: the API runs migrations and serves with the same database \
                  role (schema-owner rights, audit log mutable by that role); set a separate runtime role in production"
             );
-            startup_migrator().run(db).await.map_err(|e| format!("migrations: {e}"))?;
+            // The migrator takes a session lock: a connection it failed on is closed, not reused.
+            let mut conn = db.acquire().await.map_err(|e| format!("migrations: {e}"))?;
+            match startup_migrator().run(&mut *conn).await {
+                Ok(()) => conn.done(),
+                Err(e) => {
+                    conn.close().await;
+                    return Err(format!("migrations: {e}"));
+                }
+            }
         }
     }
     let (superuser,): (bool,) = sqlx::query_as("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")

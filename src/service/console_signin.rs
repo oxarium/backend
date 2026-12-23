@@ -534,7 +534,7 @@ async fn finish(
     state: &AppState,
     meta: &ClientMeta,
     presented_session: Option<&str>,
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    mut tx: crate::pool::Tx,
     account: AccountRow,
     method: &'static str,
     return_to: String,
@@ -715,7 +715,7 @@ pub async fn email_link_verify(
 // ------------------------------------------------------------------ maintenance
 
 /// Deletes expired OAuth flows and email links (the periodic job).
-pub async fn purge_expired(db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+pub async fn purge_expired(db: &crate::pool::Db) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM console_oauth_flows WHERE expires_at <= now()").execute(db).await?;
     sqlx::query("DELETE FROM console_email_links WHERE expires_at <= now()").execute(db).await?;
     Ok(())

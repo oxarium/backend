@@ -3,7 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -42,7 +41,7 @@ pub struct InvoiceDetails {
 
 /// The next number of `month` (`YYYY-MM`): `OXA-YYYY-MM-NNNNNN`. Holds a lock to the end of
 /// `tx`, so two issuers never take the same number.
-pub(crate) async fn number(tx: &mut Transaction<'_, Postgres>, month: &str) -> Result<String, sqlx::Error> {
+pub(crate) async fn number(tx: &mut crate::pool::Tx, month: &str) -> Result<String, sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(NUMBER_LOCK).execute(&mut **tx).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM platform_invoices WHERE month = $1")
         .bind(month)
@@ -61,7 +60,7 @@ pub(crate) struct Line {
 /// Issues the paid invoice of a platform payment in `tx` (the one that applies or credits it);
 /// a payment already invoiced is left alone. The id, to mail it once `tx` is committed.
 pub(crate) async fn issue(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut crate::pool::Tx,
     state: &AppState,
     payment_id: Uuid,
     workspace_id: Uuid,

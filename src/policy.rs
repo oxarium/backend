@@ -13,7 +13,6 @@
 
 use std::sync::LazyLock;
 
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::{Role, Scope, ScopeSet};
@@ -414,7 +413,7 @@ impl Access {
 
 /// Resolves the caller's access to `workspace_id`, or `404` if the workspace
 /// does not exist or is not visible to the caller.
-pub async fn workspace_access(db: &PgPool, principal: &Principal, workspace_id: Uuid) -> AppResult<Access> {
+pub async fn workspace_access(db: &crate::pool::Db, principal: &Principal, workspace_id: Uuid) -> AppResult<Access> {
     match principal {
         Principal::Account(account) => {
             let role = role_of(db, workspace_id, account.account_id).await?;
@@ -439,7 +438,7 @@ pub async fn workspace_access(db: &PgPool, principal: &Principal, workspace_id: 
 static ROLES: LazyLock<crate::cache::TtlCache<(Uuid, Uuid), Role>> =
     LazyLock::new(|| crate::cache::TtlCache::new(crate::state::AUTH_CACHE_TTL, 10_000));
 
-async fn role_of(db: &PgPool, workspace_id: Uuid, account_id: Uuid) -> AppResult<Option<Role>> {
+async fn role_of(db: &crate::pool::Db, workspace_id: Uuid, account_id: Uuid) -> AppResult<Option<Role>> {
     let key = (workspace_id, account_id);
     if let Some(role) = ROLES.get(&key) {
         return Ok(Some(role));

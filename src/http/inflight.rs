@@ -208,8 +208,8 @@ impl PassGate {
 
     /// Whether to skip this pass (counted with the shed requests). A pass
     /// that takes its turns step by step (maintenance) asks this first.
-    pub fn defer(&self, db: &sqlx::PgPool, pass: &'static str) -> bool {
-        let saturated = db.size() >= db.options().get_max_connections() && db.num_idle() == 0;
+    pub fn defer(&self, db: &crate::pool::Db, pass: &'static str) -> bool {
+        let saturated = db.size() >= db.max_connections() && db.num_idle() == 0;
         if saturated && self.deferred.load(Ordering::Relaxed) < MAX_DEFERRALS {
             self.deferred.fetch_add(1, Ordering::Relaxed);
             note_shed(pass);

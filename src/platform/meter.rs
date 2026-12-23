@@ -3,7 +3,6 @@
 //! already keeps (instance states and memory limits, reported database sizes, cumulative byte
 //! counters) and holds nothing in memory.
 
-use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 
 use super::{LOCK, WIB, WORKSPACE_LEVEL};
@@ -24,7 +23,7 @@ const UPSERT: &str = "ON CONFLICT (workspace_id, day, meter, project_id) \
 /// Runs a sample if one is due and this replica gets the lock. `Ok(Some(hours))`: sampled,
 /// counting that many hours (0 on the very first sample, which only sets the cursor and the
 /// counters' starting values).
-pub async fn sample(db: &PgPool, now: OffsetDateTime) -> Result<Option<f64>, sqlx::Error> {
+pub async fn sample(db: &crate::pool::Db, now: OffsetDateTime) -> Result<Option<f64>, sqlx::Error> {
     let mut tx = db.begin().await?;
     let locked: bool =
         sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)").bind(LOCK).fetch_one(&mut *tx).await?;
