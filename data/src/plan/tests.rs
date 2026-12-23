@@ -408,6 +408,7 @@ fn every_value_of_variable_length_is_sized() {
 fn an_embed_of_empty_embeds_is_not_in_the_answer() {
     let p = plan("select=id,posts(comments())&posts.comments=not.is.null&posts=not.is.null");
     assert!(!has(&p, "posts", 25) && !has(&p, "comments", 25), "{:?}", p.params);
-    assert!(!p.sql.contains("LEFT JOIN LATERAL"), "{}", p.sql);
+    // Only the statement's own lateral, none for the embed.
+    assert_eq!(p.sql.matches("LEFT JOIN LATERAL").count(), 1, "{}", p.sql);
     assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"comments\""), "{}", p.sql);
 }

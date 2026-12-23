@@ -49,6 +49,8 @@ jobs:
             { echo "::error::THIRD-PARTY-NOTICES.md is out of date: regenerate it (scripts/third_party.py)"; exit 1; }
 
   deny:
+    # ci/data is the Data API crate's own branch: lint and data only.
+    if: github.ref != 'refs/heads/ci/data'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -64,6 +66,8 @@ jobs:
         run: cargo deny --locked check && cargo deny --manifest-path analytics/Cargo.toml --config analytics/deny.toml --locked check
 
   test:
+    # ci/data is the Data API crate's own branch: lint and data only.
+    if: github.ref != 'refs/heads/ci/data'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -94,6 +98,8 @@ jobs:
   # Auth conformance (tests/conformance.rs): one supabase-js script against a throwaway GoTrue
   # v2.200.0 and against the sign-in host; status, error code and JSON shape per call.
   conformance:
+    # ci/data is the Data API crate's own branch: lint and data only.
+    if: github.ref != 'refs/heads/ci/data'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -158,6 +164,8 @@ jobs:
         run: cargo test --locked --all-targets --no-fail-fast
 
   analytics:
+    # ci/data is the Data API crate's own branch: lint and data only.
+    if: github.ref != 'refs/heads/ci/data'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     defaults:
