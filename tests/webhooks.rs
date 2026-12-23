@@ -374,6 +374,9 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    // The other event's attempt may still be on its way: wait for it, so
+    // it does not arrive after the requests are cleared below.
+    drain(&app).await;
     let listed = app.get(&hooks(prod), auth).await;
     let first = listed.body["data"].as_array().unwrap().iter().find(|w| w["id"] == all.to_string()).unwrap().clone();
     assert_eq!(first["enabled"], false, "{first}");
@@ -415,7 +418,8 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
     assert_eq!(r.body["event_id"], webhooks::event_id(failing));
     drain(&app).await;
     let seen = web.requests();
-    assert_eq!(seen.len(), 1);
+    let ids: Vec<Option<&str>> = seen.iter().map(|r| r.header("x-event-id")).collect();
+    assert_eq!(seen.len(), 1, "event ids: {ids:?}");
     assert_eq!(seen[0].header("x-event-id"), Some(webhooks::event_id(failing).as_str()));
 
     // A test event is sent at once and answered.
