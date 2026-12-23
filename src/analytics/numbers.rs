@@ -18,7 +18,7 @@ pub const WINDOWS_H: [i32; 4] = [24, 168, 720, 2160];
 const PER_PASS: i64 = 20;
 
 const WORKSPACE_SQL: &str = "SELECT jsonb_build_object('total', count(*), \
-    'banned', count(*) FILTER (WHERE status = 'banned'), \
+    'banned', count(*) FILTER (WHERE status = 'banned' AND (banned_until IS NULL OR banned_until > now())), \
     'new_7d', count(*) FILTER (WHERE created_at > now() - interval '7 days'), \
     'active_7d', count(*) FILTER (WHERE last_seen_at > now() - interval '7 days')) FROM auth.users";
 
@@ -32,7 +32,8 @@ const WORKSPACE_WINDOWS_SQL: &str = "WITH w(h) AS (VALUES (24), (168), (720), (2
 /// Per project and window: a project's users are those with a consent to it.
 const PROJECTS_SQL: &str = "WITH w(h) AS (VALUES (24), (168), (720), (2160)) \
     SELECT jsonb_build_object('project_id', c.project_id, 'h', w.h, 'total', count(*), \
-      'banned', count(*) FILTER (WHERE u.status = 'banned'), \
+      'banned', count(*) FILTER (WHERE (u.status = 'banned' AND (u.banned_until IS NULL OR u.banned_until > now())) \
+                                    OR c.banned_until > now()), \
       'new', count(*) FILTER (WHERE c.granted_at > now() - make_interval(hours => w.h)), \
       'new_previous', count(*) FILTER (WHERE c.granted_at > now() - make_interval(hours => 2 * w.h) \
                                         AND c.granted_at <= now() - make_interval(hours => w.h)), \

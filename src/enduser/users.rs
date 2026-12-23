@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::enduser::attributes::{Definition, Write};
+use crate::enduser::store::PERSON_STATUS;
 use crate::params;
 use crate::wsdb::{Conn, DbResult, rows, statement};
 
@@ -34,7 +35,7 @@ pub fn attributes_sql(user: &str, project: &str) -> String {
 pub fn user_object(project: &str) -> String {
     format!(
         "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
-                            'picture', u.picture_url, 'status', u.status, 'attributes', {attrs}, \
+                            'picture', u.picture_url, 'status', {PERSON_STATUS}, 'attributes', {attrs}, \
                             'created_at', u.created_at)",
         attrs = attributes_sql("u.id", project)
     )
@@ -58,7 +59,7 @@ pub fn like_prefix(prefix: &str) -> String {
 pub async fn me(conn: &mut Conn, user_id: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
     let sql = format!(
         "SELECT {} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-          WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND u.status = 'active' \
+          WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
             AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3)",
         user_object("$3::uuid")
     );
@@ -111,7 +112,7 @@ fn filter_sql(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> String 
         sql.push_str(&format!(" AND (u.email LIKE {p} OR (u.name IS NOT NULL AND lower(u.name) LIKE {p}))"));
     }
     if let Some(status) = &f.status {
-        sql.push_str(&format!(" AND u.status = {}", add(Some(status.clone()))));
+        sql.push_str(&format!(" AND {PERSON_STATUS} = {}", add(Some(status.clone()))));
     }
     if let Some((name, value)) = &f.attribute {
         let (n, v) = (add(Some(name.clone())), add(Some(value.clone())));
@@ -150,9 +151,12 @@ pub async fn session_user(conn: &mut Conn, session_id: Uuid, project_id: Uuid) -
     }
     let row: Option<Row> = conn
         .query_opt(
-            "SELECT jsonb_build_object('user_id', u.id) FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-              WHERE s.id = $1 AND s.expires_at > now() AND u.status = 'active' \
-                AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2)",
+            &format!(
+                "SELECT jsonb_build_object('user_id', u.id) \
+                   FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+                  WHERE s.id = $1 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+                    AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2)"
+            ),
             params![session_id, project_id],
         )
         .await?;
@@ -277,7 +281,7 @@ pub fn events_sql(event: &str, condition: &str, id_only: bool) -> String {
 fn admin_object(joined: &str) -> String {
     format!(
         "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
-                            'picture_url', u.picture_url, 'status', u.status, 'banned_reason', u.banned_reason, \
+                            'picture_url', u.picture_url, 'status', {PERSON_STATUS}, 'banned_reason', u.banned_reason, \
                             'methods', COALESCE((SELECT jsonb_agg(DISTINCT CASE i.provider WHEN 'email' THEN 'email_code' \
                                                                   ELSE i.provider END) \
                                                    FROM auth.identities i WHERE i.user_id = u.id), '[]'::jsonb), \
@@ -411,9 +415,11 @@ pub async fn erase(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<i64>> {
 /// the user's own are the same): profile, sign-in methods, attributes,
 /// consents, sessions. Never a hash, code or token.
 pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Value>> {
-    let sql = "SELECT jsonb_build_object( \
+    let sql = format!(
+        "SELECT jsonb_build_object( \
            'user', jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, 'name', u.name, \
-                    'picture_url', u.picture_url, 'status', u.status, 'banned_reason', u.banned_reason, \
+                    'picture_url', u.picture_url, 'status', {PERSON_STATUS}, 'banned_reason', u.banned_reason, \
+                    'banned_until', u.banned_until, \
                     'created_at', u.created_at, 'updated_at', u.updated_at, 'last_seen_at', u.last_seen_at), \
            'identities', COALESCE((SELECT jsonb_agg(jsonb_build_object('provider', i.provider, 'subject', i.subject, \
                                      'created_at', i.created_at) ORDER BY i.created_at) \
@@ -432,8 +438,9 @@ pub async fn export(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<Value>> {
                                    'last_seen_at', s.last_seen_at, 'expires_at', s.expires_at, 'ip', s.ip, \
                                    'user_agent', s.user_agent, 'methods', s.amr) ORDER BY s.created_at) \
                                    FROM auth_private.sessions s WHERE s.user_id = u.id), '[]'::jsonb)) \
-      FROM auth.users u WHERE u.id = $1";
-    conn.query_opt(sql, params![user_id]).await
+      FROM auth.users u WHERE u.id = $1"
+    );
+    conn.query_opt(&sql, params![user_id]).await
 }
 
 #[cfg(test)]

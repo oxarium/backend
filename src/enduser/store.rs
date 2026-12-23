@@ -29,8 +29,24 @@ impl User {
     }
 }
 
-const USER_JSON: &str = "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
-                         'name', u.name, 'picture', u.picture_url, 'status', u.status)";
+/// A person's status (`u`, an `auth.users` row) as it holds now: a ban
+/// whose end has passed reads `active`. Nothing lifts a ban in the
+/// background, so every reader of the status uses this.
+macro_rules! person_status {
+    () => {
+        "CASE WHEN u.status = 'banned' AND u.banned_until <= now() THEN 'active' ELSE u.status END"
+    };
+}
+
+/// [`person_status!`] for `format!`.
+pub(crate) const PERSON_STATUS: &str = person_status!();
+
+pub(crate) const USER_JSON: &str = concat!(
+    "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
+                        'name', u.name, 'picture', u.picture_url, 'status', ",
+    person_status!(),
+    ")"
+);
 
 /// What a password sign-in needs, in one query.
 #[derive(Debug, Deserialize)]
@@ -667,7 +683,7 @@ pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid) -> DbRes
     conn.query_opt(
         &format!(
             "SELECT {USER_JSON} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-              WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND u.status = 'active'"
+              WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active'"
         ),
         params![user_id, session_id],
     )
@@ -692,7 +708,7 @@ pub const GOTRUE_USER_JSON: &str = "jsonb_build_object('id', u.id, 'aud', 'authe
 pub async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid>) -> DbResult<Option<Value>> {
     let sql = format!(
         "SELECT {GOTRUE_USER_JSON} FROM auth.users u \
-          WHERE u.id = $1 AND u.status = 'active' \
+          WHERE u.id = $1 AND {PERSON_STATUS} = 'active' \
             AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM auth_private.sessions s \
                                               WHERE s.id = $2 AND s.user_id = u.id AND s.expires_at > now()))"
     );

@@ -16,7 +16,7 @@ use crate::crypto::random_array;
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::google::{self, GoogleError, Pending, Person, STATE_TTL_S};
 use crate::enduser::pages::{Page, T, html_to};
-use crate::enduser::store::{self, User};
+use crate::enduser::store::{self, USER_JSON, User};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, mail};
 use crate::error::{AppError, AppResult};
@@ -30,8 +30,6 @@ const LINK: &[u8] = b"google-link/v1/";
 /// The link proof must happen within this long of Google's answer.
 const LINK_TTL_S: i64 = 900;
 
-const USER_JSON: &str = "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
-                         'name', u.name, 'picture', u.picture_url, 'status', u.status)";
 
 fn redirect_uri(ctx: &Ctx) -> String {
     format!("{}/signin/google/callback", ctx.tenant.issuer)
