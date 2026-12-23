@@ -733,10 +733,17 @@ async fn provider_failure(state: &AppState, connection: &ConnectionRow, err: Pro
 
 // --------------------------------------------------------- provider truth
 
+/// A test payment's mail says first that it is one (billing.md "Test
+/// payments have series of their own").
+fn test_first(payment: &PaymentRow) -> (&'static str, &'static str) {
+    if payment.mode == Mode::Test { ("[Test] ", "This is a test: no money was paid.\n\n") } else { ("", "") }
+}
+
 fn receipt_mail(payment: &PaymentRow, project_name: &str, link: &str) -> (String, String) {
-    let subject = format!("Receipt for {} ({})", payment.product_name, payment.reference);
+    let (tag, first) = test_first(payment);
+    let subject = format!("{tag}Receipt for {} ({})", payment.product_name, payment.reference);
     let body = format!(
-        "Thank you. Your payment to {project_name} was received.\n\n\
+        "{first}Thank you. Your payment to {project_name} was received.\n\n\
          Item: {}\nAmount: {}\nReference: {}\n\nYour receipt: {link}\n",
         payment.product_name,
         crate::billing::pages::money(&payment.currency, payment.amount),
@@ -853,9 +860,10 @@ pub async fn refund(
     request_key: Option<&str>,
 ) -> AppResult<Option<payments::Refunded>> {
     let link = receipt_url(state, slug, payment.id).await?;
-    let subject = format!("Refund for {} ({})", payment.product_name, payment.reference);
+    let (tag, first) = test_first(payment);
+    let subject = format!("{tag}Refund for {} ({})", payment.product_name, payment.reference);
     let body = format!(
-        "A refund was recorded for your payment {}.\n\nRefunded in total: {}\n\nReceipt and credit note: {link}\n",
+        "{first}A refund was recorded for your payment {}.\n\nRefunded in total: {}\n\nReceipt and credit note: {link}\n",
         payment.reference,
         crate::billing::pages::money(&payment.currency, total.min(payment.amount))
     );
@@ -1100,6 +1108,11 @@ mod tests {
         assert!(usd.contains("Amount: US$ 20.00\n"), "{usd}");
         let (_, idr) = receipt_mail(&row("IDR", 60_037), "Shop", "https://x/r");
         assert!(idr.contains("Amount: Rp 60.037\n"), "{idr}");
+        assert!(!usd.contains("test") && !idr.contains("test"), "{usd}");
+        let mut test = row("IDR", 60_037);
+        test.mode = Mode::Test;
+        let (subject, body) = receipt_mail(&test, "Shop", "https://x/r");
+        assert!(subject.starts_with("[Test] ") && body.starts_with("This is a test: no money was paid."), "{body}");
     }
 
     #[test]

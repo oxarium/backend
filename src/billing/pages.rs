@@ -333,6 +333,10 @@ pub struct CreditNote {
 pub fn receipt(p: &PaymentRow, seller: &Seller<'_>, buyer_email: Option<&str>, notes: &[CreditNote]) -> String {
     let mut body = String::new();
     let number = p.receipt_number.as_deref().unwrap_or("");
+    // A test says so first (billing.md "Test payments have series of their own").
+    if p.mode == crate::billing::model::Mode::Test {
+        body.push_str("<p class=\"test\">This is a test: no money was paid.</p>");
+    }
     let _ = write!(
         body,
         "<p class=\"muted\">Receipt</p><h1>{}</h1><p class=\"muted\">{}</p>",
@@ -341,9 +345,6 @@ pub fn receipt(p: &PaymentRow, seller: &Seller<'_>, buyer_email: Option<&str>, n
     );
     if let Some(address) = seller.address {
         let _ = write!(body, "<p class=\"muted\">{}</p>", esc(address).replace('\n', "<br>"));
-    }
-    if p.mode == crate::billing::model::Mode::Test {
-        body.push_str("<p class=\"test\">Test mode: not a receipt for real money.</p>");
     }
     let buyer = p.customer_name.as_deref().or(buyer_email).or(p.customer_email.as_deref()).unwrap_or("");
     let _ = write!(
