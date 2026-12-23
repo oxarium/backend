@@ -140,7 +140,8 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
     let mut counts = Counts { limits, values: 0, embeds: 0 };
     let mut node = build(schema, root, &read.query.select, &mut counts)?;
     attach(&mut node, read.query)?;
-    let mut w = Writer { schema, limits, role: read.role, params: Vec::new(), aliases: 0, conditions: 0 };
+    let mut w =
+        Writer { schema, limits, role: read.role, params: Vec::new(), aliases: 0, conditions: 0, placed: Vec::new() };
     let sql = w.statement(&node, read.count)?;
     if w.params.len() > limits.max_values {
         return Err(too_many("parameters", limits.max_values));
@@ -166,6 +167,8 @@ enum Item<'q> {
         type_oid: u32,
         json: &'q [JsonStep],
         cast: Option<&'static str>,
+        /// The function that reads its stored size, for the check before a row is built.
+        size: Option<&'static str>,
     },
     /// `count` where the relation has no such column: the number of rows.
     Count {
@@ -249,6 +252,7 @@ fn build<'q>(
                         type_oid: c.type_oid,
                         json: &[],
                         cast: None,
+                        size: size_function(c),
                     });
                 }
             }
@@ -269,6 +273,7 @@ fn build<'q>(
                     type_oid: column.type_oid,
                     json: field.json.as_slice(),
                     cast,
+                    size: size_function(column),
                 });
             }
             SelectItem::Embed { relation: target, alias, hint, join, spread, select } => {
@@ -535,15 +540,22 @@ fn value_types(column: &Column, json: &[JsonStep]) -> (u32, u32) {
     }
 }
 
-/// The function that reads a stored value's size without building it: `octet_length` of text and
-/// `bytea` (from the TOAST header), `pg_column_size` of JSON (the stored, maybe compressed size: a
-/// lower bound of the built one, so above the cap it can already refuse).
-fn size_function(type_oid: u32) -> Option<&'static str> {
-    match type_oid {
+/// The function that reads a stored value's size without building it, for every type of variable
+/// length: `octet_length` of text and `bytea` (from the TOAST header), `pg_column_size` of all
+/// others (the stored, maybe compressed size: a lower bound of the built one, so above the cap it
+/// can already refuse). Values of fixed length are small.
+fn size_function(column: &Column) -> Option<&'static str> {
+    match column.type_oid {
         oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::BYTEA => Some("pg_catalog.octet_length"),
-        oid::JSON | oid::JSONB => Some("pg_catalog.pg_column_size"),
+        _ if column.variable_length => Some("pg_catalog.pg_column_size"),
         _ => None,
     }
+}
+
+/// An embed that selects nothing, or only embeds that select nothing (`posts(comments())`): it
+/// serves `posts=is.null`, and is not in the answer.
+fn selects_nothing(node: &Node<'_>) -> bool {
+    node.items.iter().all(|i| matches!(i, Item::Embed(e) if selects_nothing(&e.node)))
 }
 
 fn size_sum(terms: &[String]) -> Option<String> {
@@ -645,12 +657,46 @@ struct Writer<'s> {
     aliases: usize,
     /// Conditions and `EXISTS` written so far.
     conditions: usize,
+    /// The parameter of each value of the request already written, by its place in the request:
+    /// an `EXISTS` repeats an embed's filters, and each repeat reuses the parameter, so the
+    /// parameters never hold more bytes than the request. By place, not by value: `a=eq.1&b=eq.1`
+    /// and `a=eq.1&b=eq.2` stay one statement text.
+    placed: Vec<(Place, String)>,
+}
+
+/// Where a parameter's value stands in the request: the address of the parsed value (the query
+/// outlives the writer) and which part of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    at: usize,
+    part: Part,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Value,
+    Config,
+    Step,
+}
+
+fn place<T>(value: &T, part: Part) -> Place {
+    Place { at: std::ptr::from_ref(value).addr(), part }
 }
 
 impl Writer<'_> {
     fn param(&mut self, value: impl Into<String>, type_oid: u32) -> String {
         self.params.push(Param { value: value.into(), type_oid });
         format!("${}", self.params.len())
+    }
+
+    /// The parameter of a value from the request, written once however often it is used.
+    fn param_at(&mut self, at: Place, value: impl FnOnce() -> String, type_oid: u32) -> String {
+        if let Some((_, p)) = self.placed.iter().find(|(x, _)| *x == at) {
+            return p.clone();
+        }
+        let p = self.param(value(), type_oid);
+        self.placed.push((at, p.clone()));
+        p
     }
 
     fn alias(&mut self, prefix: &str) -> String {
@@ -708,10 +754,10 @@ impl Writer<'_> {
         let mut out = Object { pairs: Vec::new(), sizes: Vec::new() };
         for item in &node.items {
             match item {
-                Item::Column { key, name, type_oid, json, cast } => {
+                Item::Column { key, name, type_oid, json, cast, size } => {
                     let raw = row.col(name);
                     if json.is_empty()
-                        && let Some(f) = size_function(*type_oid)
+                        && let Some(f) = size
                     {
                         out.sizes.push(format!("pg_catalog.coalesce({f}({raw})::pg_catalog.int8, 0)"));
                     }
@@ -728,8 +774,7 @@ impl Writer<'_> {
                         "count in a select must stand alone: it is an aggregate".to_owned(),
                     ));
                 }
-                // `posts()`: only there for `posts=is.null`, not in the answer.
-                Item::Embed(e) if e.node.items.is_empty() => {}
+                Item::Embed(e) if selects_nothing(&e.node) => {}
                 Item::Embed(e) => {
                     let alias = self.alias("e");
                     if e.spread {
@@ -910,11 +955,12 @@ impl Writer<'_> {
                 format!("{target} IS {what}")
             }
             Operand::List(items) => {
-                let p = self.param(array_literal(items), array_type);
+                let p = self.param_at(place(operand, Part::Value), || array_literal(items), array_type);
                 format!("{target} = ANY ({p})")
             }
             Operand::Quantified { all, text } => {
-                let p = self.param(like_pattern(op, text), if text_op { oid::TEXT_ARRAY } else { array_type });
+                let type_oid = if text_op { oid::TEXT_ARRAY } else { array_type };
+                let p = self.param_at(place(operand, Part::Value), || like_pattern(op, text), type_oid);
                 format!("{target} {} {} ({p})", sql_op(op), if *all { "ALL" } else { "ANY" })
             }
             Operand::Search { config, text } => {
@@ -924,8 +970,9 @@ impl Writer<'_> {
                     Op::Wfts => "websearch_to_tsquery",
                     _ => "to_tsquery",
                 };
-                let config = config.as_ref().map(|c| self.param(c.clone(), oid::REGCONFIG));
-                let v = self.param(text.clone(), oid::TEXT);
+                let config =
+                    config.as_ref().map(|c| self.param_at(place(operand, Part::Config), || c.clone(), oid::REGCONFIG));
+                let v = self.param_at(place(operand, Part::Value), || text.clone(), oid::TEXT);
                 let args = |x: &str| match &config {
                     Some(c) => format!("{c}, {x}"),
                     None => x.to_owned(),
@@ -940,7 +987,8 @@ impl Writer<'_> {
                 format!("{left} @@ pg_catalog.{function}({})", args(&v))
             }
             Operand::Value(v) => {
-                let p = self.param(like_pattern(op, v), if text_op { oid::TEXT } else { value_type });
+                let type_oid = if text_op { oid::TEXT } else { value_type };
+                let p = self.param_at(place(operand, Part::Value), || like_pattern(op, v), type_oid);
                 if op == Op::IsDistinct {
                     format!("{target} IS DISTINCT FROM {p}")
                 } else {
@@ -960,8 +1008,8 @@ impl Writer<'_> {
             if matches!(type_oid, oid::JSON | oid::JSONB) { base } else { format!("pg_catalog.to_jsonb({base})") };
         for step in json {
             let key = match &step.key {
-                JsonKey::Name(k) => self.param(k.clone(), oid::TEXT),
-                JsonKey::Index(i) => self.param(i.to_string(), oid::INT4),
+                JsonKey::Name(k) => self.param_at(place(step, Part::Step), || k.clone(), oid::TEXT),
+                JsonKey::Index(i) => self.param_at(place(step, Part::Step), || i.to_string(), oid::INT4),
             };
             let arrow = if step.text { "->>" } else { "->" };
             expr = format!("({expr}{arrow}{key})");

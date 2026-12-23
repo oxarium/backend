@@ -12,7 +12,15 @@ fn rel(name: &str, columns: &[(&str, (u32, u32))], unique: &[&[&str]]) -> Relati
     Relation {
         schema: "public".into(),
         name: name.into(),
-        columns: columns.iter().map(|(n, (t, a))| Column { name: (*n).into(), type_oid: *t, array_oid: *a }).collect(),
+        columns: columns
+            .iter()
+            .map(|(n, (t, a))| Column {
+                name: (*n).into(),
+                type_oid: *t,
+                array_oid: *a,
+                variable_length: ![23, 1184].contains(t),
+            })
+            .collect(),
         unique: unique.iter().map(|u| u.iter().map(|c| (*c).to_owned()).collect()).collect(),
     }
 }
@@ -364,4 +372,42 @@ fn json_paths_on_any_column_and_search_on_text() {
     assert_eq!(p.params.iter().filter(|x| x.value == "english" && x.type_oid == 3734).count(), 1);
     // JSON columns stay bare, so their indexes apply.
     assert!(!plan("data->>a=eq.1").sql.contains("to_jsonb"));
+}
+
+#[test]
+fn a_repeated_filter_reuses_its_parameter() {
+    // Each `posts=not.is.null` repeats the embed's filters in an `EXISTS`; the 30 KB value is still
+    // sent once, so the parameters hold no more bytes than the request.
+    let mut q = format!("select=id,posts(title)&posts.title=eq.{}", "v".repeat(30_000));
+    q.push_str(&"&posts=not.is.null".repeat(99));
+    let p = run("users", &q, Role::Anon, Count::Exact).unwrap_or_else(|e| panic!("{e:?}"));
+    let bytes: usize = p.params.iter().map(|x| x.value.len()).sum();
+    assert!(bytes <= q.len(), "{bytes} bytes of parameters from a request of {}", q.len());
+    assert_eq!(p.params.iter().filter(|x| x.value.len() == 30_000).count(), 1);
+    // A JSON key in a repeated filter too.
+    let p = plan("select=id,posts(title)&posts.tags->>0=eq.a&posts=not.is.null&posts=not.is.null");
+    assert_eq!(p.params.iter().filter(|x| x.value == "0").count(), 1, "{:?}", p.params);
+    // By place, not by value: equal values elsewhere keep their own parameters, so the statement
+    // text does not depend on the values.
+    let same = plan("select=id&id=eq.1&name=eq.1");
+    let other = plan("select=id&id=eq.1&name=eq.2");
+    assert_eq!(same.sql, other.sql);
+    assert_eq!(same.params.len(), other.params.len());
+}
+
+#[test]
+fn every_value_of_variable_length_is_sized() {
+    // An array is as large as text; only octet_length is cheaper, and only text and bytea have it.
+    let p = plan_on("posts", "select=id,tags,title");
+    assert!(p.sql.contains("pg_catalog.coalesce(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)"), "{}", p.sql);
+    assert!(p.sql.contains("pg_catalog.coalesce(pg_catalog.octet_length(a2.c3)::pg_catalog.int8, 0)"), "{}", p.sql);
+    assert!(!p.sql.contains("(a2.c1)"), "an integer has no size to check: {}", p.sql);
+}
+
+#[test]
+fn an_embed_of_empty_embeds_is_not_in_the_answer() {
+    let p = plan("select=id,posts(comments())&posts.comments=not.is.null&posts=not.is.null");
+    assert!(!has(&p, "posts", 25) && !has(&p, "comments", 25), "{:?}", p.params);
+    assert!(!p.sql.contains("LEFT JOIN LATERAL"), "{}", p.sql);
+    assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"comments\""), "{}", p.sql);
 }

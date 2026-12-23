@@ -28,6 +28,8 @@ pub struct Column {
     pub type_oid: u32,
     /// The oid of its array type (`pg_type.typarray`); 0 when it has none (Postgres infers it).
     pub array_oid: u32,
+    /// `pg_type.typlen = -1`: a value may be large (text, arrays, JSON, `citext`, `xml`, …).
+    pub variable_length: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
