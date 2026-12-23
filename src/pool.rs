@@ -458,7 +458,7 @@ impl Db {
                 let mut stack = self.stack();
                 let old = |born: &Instant| born.elapsed() >= settings.lifetime;
                 let ready_old = stack.ready.iter().filter(|r| old(&r.born)).count();
-                let lent_old = stack.out.iter().filter(|b| old(*b)).count();
+                let lent_old = stack.out.iter().filter(|b| old(b)).count();
                 // Old ones not yet covered by a replacement (`owed`), ready or in use.
                 let uncovered = (ready_old + lent_old).saturating_sub(stack.owed as usize);
                 // sqlx's pool holds one more than ours: room for one replacement at a time.
