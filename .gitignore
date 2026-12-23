@@ -11,3 +11,4 @@
 
 # The supabase-js compatibility test installs its client here (npm ci).
 /tests/supabase-js/node_modules
+/tests/conformance/node_modules

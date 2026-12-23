@@ -91,6 +91,51 @@ jobs:
       - name: Tests
         run: cargo test --locked --all-targets -- --skip cloud_journey
 
+  # Auth conformance (tests/conformance.rs): one supabase-js script against a throwaway GoTrue
+  # v2.200.0 and against the sign-in host; status, error code and JSON shape per call.
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: supabase-js for the conformance suite
+        run: npm ci --ignore-scripts --prefix tests/conformance
+      # GoTrue answers the same each run; a change here means the committed recording is stale.
+      - name: Record GoTrue v2.200.0
+        run: OUT="$RUNNER_TEMP/gotrue.json" sh tests/conformance/gotrue.sh
+      - name: GoTrue matches its committed recording
+        run: |
+          f=tests/conformance/gotrue-v2.200.0.json
+          if [ -f "$f" ]; then node tests/conformance/run.mjs --compare "$f" "$RUNNER_TEMP/gotrue.json"
+          else echo "::warning::$f is not committed yet; the recording is in the artefact"; fi
+      - name: Ours against GoTrue
+        run: |
+          CONFORMANCE_BASELINE="$RUNNER_TEMP/gotrue.json" CONFORMANCE_OUT="$RUNNER_TEMP/ours.json" \
+            cargo test --locked --test conformance -- --ignored
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance
+          path: |
+            ${{ runner.temp }}/gotrue.json
+            ${{ runner.temp }}/ours.json
+          retention-days: 14
+          if-no-files-found: ignore
+
   analytics:
     runs-on: ubuntu-24.04
     timeout-minutes: 40

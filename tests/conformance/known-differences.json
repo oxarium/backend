@@ -1,0 +1,48 @@
+{
+ "about": "Differences between GoTrue v2.200.0 and the sign-in host that are known, each with its reason. A difference not listed here fails tests/conformance.rs. Narrow an entry, or remove it, as soon as the call it covers conforms; a phase entry is replaced by per-call entries when that phase starts.",
+ "differences": [
+  {
+   "phase": "A",
+   "reason": "Not served yet: phase A (sign-up, user updates, recovery, identities, providers, settings, admin). Each answers 404 until it is built."
+  },
+  {
+   "phase": "B",
+   "reason": "Not served yet: phase B (MFA, passkeys). Passkey calls need a browser's WebAuthn and are not in this script."
+  },
+  {
+   "phase": "C",
+   "reason": "Not served yet: phase C (phone sign-in)."
+  },
+  {
+   "phase": "D",
+   "reason": "Not served yet: phase D (SSO)."
+  },
+  {
+   "step": "otp (*): *open the link",
+   "field": "exchanges",
+   "reason": "By design (auth.md, magic links): opening a link shows a confirmation page, and only its POST uses the link up, so mail scanners cannot burn it. GoTrue redirects at once. Where the browser lands is still compared (note)."
+  },
+  {
+   "step": "otp (*): *open the link",
+   "field": "0.*",
+   "reason": "The same confirmation page: the first exchange is the page (200, HTML), not GoTrue's 303."
+  },
+  {
+   "step": "otp: unknown email, no sign-up",
+   "reason": "By design (auth.md, no enumeration): ours answers 200 {} whether or not the address has an account; GoTrue answers 422 otp_disabled for an unknown one."
+  },
+  {
+   "step": "jwks",
+   "reason": "GoTrue's default configuration signs with a shared secret (HS256) and publishes no key. Ours signs with ES256 per workspace and publishes the public keys."
+  },
+  {
+   "step": "getClaims",
+   "reason": "With HS256 supabase-js checks the token through GET /user; with ES256 it verifies locally against the JWKS. The claims it returns are compared in 'token claims'."
+  },
+  {
+   "step": "token claims",
+   "field": "note:*",
+   "reason": "Gap, phase A: the access token gains role, aal, amr, session_id, app_metadata, user_metadata, is_anonymous and phone. Ours also carries sid, scope, env and attrs."
+  }
+ ]
+}
