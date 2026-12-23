@@ -481,6 +481,105 @@ async fn events_are_signed_retried_disabled_and_redelivered() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn a_preview_signs_with_a_key_of_its_own() {
+    let web = FakeWeb::start().await;
+    web.on(|_| Answer::empty(204));
+    let app = spawn(&web).await;
+    let (owner, project, prod, preview) = setup(&app).await;
+    let auth = &owner.auth;
+    app.post(&hooks(prod), auth, json!({ "url": web.url("/production") })).await.id_at("/id");
+    app.post(&hooks(preview), auth, json!({ "url": web.url("/preview") })).await.id_at("/id");
+    let prod_keys = app.get(&hooks(prod), auth).await.body["signing_keys"].clone();
+    let preview_keys = app.get(&hooks(preview), auth).await.body["signing_keys"].clone();
+    assert_eq!((prod_keys.as_array().unwrap().len(), preview_keys.as_array().unwrap().len()), (1, 1));
+    assert_ne!(prod_keys[0]["key_id"], preview_keys[0]["key_id"], "each page shows its own kind's key");
+    let public = |keys: &Value| BASE64.decode(keys[0]["public_key"].as_str().unwrap().as_bytes()).unwrap();
+
+    // The same kind of event at both: each is signed with its own kind's key
+    // and does not verify with the other's.
+    let delivered = |seen: Vec<common::web::Seen>, preview_keys: &Value| {
+        assert_eq!(seen.len(), 2, "one at each");
+        for req in &seen {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let (kind, own, other) = if req.path == "/preview" {
+                ("preview", preview_keys, &prod_keys)
+            } else {
+                ("production", &prod_keys, preview_keys)
+            };
+            assert_eq!(body["environment"], kind);
+            assert_eq!(req.header("x-signature-key"), own[0]["key_id"].as_str(), "{kind}");
+            let (at, signature) = (req.header("x-timestamp").unwrap(), req.header("x-signature").unwrap());
+            assert!(verify(&public(own), at, &req.body, signature), "{kind}: its own key");
+            assert!(!verify(&public(other), at, &req.body, signature), "{kind}: not the other's");
+        }
+    };
+    for env in [prod, preview] {
+        enqueue(&app, "user.created", env, json!({ "user": { "id": Uuid::now_v7() } })).await.unwrap();
+    }
+    drain(&app).await;
+    delivered(web.requests(), &preview_keys);
+
+    // Without a key of its kind, the first signed event makes one.
+    sqlx::query("DELETE FROM webhook_signing_keys WHERE project_id = $1 AND preview")
+        .bind(project)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    web.clear();
+    for env in [prod, preview] {
+        enqueue(&app, "user.updated", env, json!({ "user": { "id": Uuid::now_v7() } })).await.unwrap();
+    }
+    drain(&app).await;
+    let preview_keys = app.get(&hooks(preview), auth).await.body["signing_keys"].clone();
+    assert_eq!(preview_keys.as_array().unwrap().len(), 1);
+    delivered(web.requests(), &preview_keys);
+    assert_eq!(app.get(&hooks(prod), auth).await.body["signing_keys"], prod_keys);
+
+    // Rotation is per key: the other kind's is left alone.
+    let rotate = format!("/v1/projects/{project}/webhook-signing-key/rotate");
+    let r = app.post(&rotate, auth, json!({ "environment": "preview" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let rotated = r.body["signing_keys"].clone();
+    assert_eq!(rotated.as_array().unwrap().len(), 2);
+    assert_eq!(rotated[1]["key_id"], preview_keys[0]["key_id"]);
+    assert_eq!(app.get(&hooks(preview), auth).await.body["signing_keys"], rotated);
+    assert_eq!(app.get(&hooks(prod), auth).await.body["signing_keys"], prod_keys, "production's is left alone");
+    let r = app.post_empty(&rotate, auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let prod_rotated = r.body["signing_keys"].clone();
+    assert_eq!(prod_rotated[1]["key_id"], prod_keys[0]["key_id"], "production is the default");
+    assert_eq!(app.get(&hooks(preview), auth).await.body["signing_keys"], rotated, "the previews' is left alone");
+    app.post(&rotate, auth, json!({ "environment": "staging" }))
+        .await
+        .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // Two documents on the sign-in host; neither lists the other's keys.
+    let r = app
+        .put(&format!("/v1/workspaces/{}/auth", owner.workspace_id), auth, json!({ "enabled": true, "slug": "kopi" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let project_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let host = format!("kopi.{AUTH_DOMAIN}");
+    let ids = |keys: &Value| -> Vec<String> {
+        keys.as_array().unwrap().iter().map(|k| k["key_id"].as_str().unwrap().to_owned()).collect()
+    };
+    let document = format!("/.well-known/oxarium-webhook-keys/{project_ref}");
+    let (status, _, production_doc) = runtime_get(&app, &host, &document).await;
+    assert_eq!(status, StatusCode::OK, "{production_doc}");
+    let (status, headers, preview_doc) = runtime_get(&app, &host, &format!("{document}/preview")).await;
+    assert_eq!(status, StatusCode::OK, "{preview_doc}");
+    assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=600");
+    assert_eq!(ids(&production_doc["keys"]), ids(&prod_rotated));
+    assert_eq!(ids(&preview_doc["keys"]), ids(&rotated));
+    let (status, _, _) = runtime_get(&app, &host, "/.well-known/oxarium-webhook-keys/zzzzzzzzzz/preview").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 /// A request to the auth runtime (the second listener) for `host`.
 async fn runtime_get(app: &TestApp, host: &str, path: &str) -> (StatusCode, http::HeaderMap, Value) {
     use tower::ServiceExt;
