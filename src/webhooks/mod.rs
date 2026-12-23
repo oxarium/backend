@@ -347,7 +347,7 @@ impl Drop for Running {
 pub async fn run_worker(state: AppState) {
     loop {
         // The queue's reads in a background turn; the attempts run in tasks of their own.
-        let turn = state.turns.take().await;
+        let turn = state.turns.take("webhook queue").await;
         let claimed = match run_due(&state).await {
             Ok(n) => n,
             Err(err) => {

@@ -333,7 +333,7 @@ async fn run(state: AppState) {
         };
         // The checks and the document in one background turn; writing to the
         // bucket ends it (`turns::outside`).
-        let _turn = state.turns.take().await;
+        let _turn = state.turns.take("status checks").await;
         let changed = match check_all(&state).await {
             Ok(changed) => changed,
             Err(e) => {

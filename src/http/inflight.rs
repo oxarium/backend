@@ -196,13 +196,14 @@ pub struct PassGate {
 }
 
 impl PassGate {
-    /// The pass's turn, or `None` when it is deferred. The turn is given back
-    /// when dropped: drop it before the pass talks to another server.
+    /// The pass's turn, or `None` when it is deferred (counted under `pass`).
+    /// The turn is given back when dropped, or by the first call to another
+    /// server (`turns::outside`).
     pub async fn enter(&self, state: &crate::state::AppState, pass: &'static str) -> Option<crate::turns::Turn> {
         if self.defer(&state.db, pass) {
             return None;
         }
-        Some(state.turns.take().await)
+        Some(state.turns.take(pass).await)
     }
 
     /// Whether to skip this pass (counted with the shed requests). A pass

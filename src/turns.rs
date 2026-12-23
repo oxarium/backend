@@ -30,12 +30,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::Id;
 
 /// Pool connections per background turn.
 pub const CONNECTIONS_PER_TURN: u32 = 5;
+
+/// A turn held longer is logged with its name: every other pass waited behind it.
+pub const LONG: Duration = Duration::from_secs(1);
 
 /// The turns of one process.
 pub struct Turns {
@@ -46,17 +50,35 @@ pub struct Turns {
 /// One turn, given back when dropped (or earlier, by [`outside`]).
 #[must_use = "a turn is given back when it is dropped"]
 pub struct Turn {
-    /// The task and the number of its turn, when it runs in a task: the permit is in [`HOLDERS`].
+    /// The task and the number of its turn, when it runs in a task: the turn is in [`HOLDERS`].
     held: Option<(Id, u64)>,
-    /// The permit, outside a task.
-    _permit: Option<OwnedSemaphorePermit>,
+    /// The turn, outside a task.
+    local: Option<Held>,
 }
 
-/// The tasks that hold a turn now, with the number of the turn and its permit.
-static HOLDERS: Mutex<Option<HashMap<Id, (u64, OwnedSemaphorePermit)>>> = Mutex::new(None);
+/// A turn that is held: its permit, who took it and since when.
+struct Held {
+    number: u64,
+    name: &'static str,
+    since: Instant,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Held {
+    /// Gives the turn back; says so when it was held long.
+    fn end(self) {
+        let held = self.since.elapsed();
+        if held > LONG {
+            tracing::warn!(turn = self.name, held_ms = held.as_millis() as u64, "a background turn was held long");
+        }
+    }
+}
+
+/// The tasks that hold a turn now.
+static HOLDERS: Mutex<Option<HashMap<Id, Held>>> = Mutex::new(None);
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn holders<T>(f: impl FnOnce(&mut HashMap<Id, (u64, OwnedSemaphorePermit)>) -> T) -> T {
+fn holders<T>(f: impl FnOnce(&mut HashMap<Id, Held>) -> T) -> T {
     let mut guard = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
     f(guard.get_or_insert_with(HashMap::new))
 }
@@ -78,25 +100,27 @@ impl Turns {
         self.permits.available_permits()
     }
 
-    /// Waits for a turn.
-    pub async fn take(&self) -> Turn {
+    /// Waits for a turn. `name` says whose it is when it is held long ([`LONG`]).
+    pub async fn take(&self, name: &'static str) -> Turn {
         let task = tokio::task::try_id();
         if task.is_some_and(holds) {
             if cfg!(debug_assertions) {
-                panic!("a second background turn in one task: it would wait for itself");
+                panic!("a second background turn in one task ({name}): it would wait for itself");
             }
-            tracing::error!("a second background turn in one task; going on in the first");
-            return Turn { held: None, _permit: None };
+            tracing::error!(turn = name, "a second background turn in one task; going on in the first");
+            return Turn { held: None, local: None };
         }
         // The semaphore is never closed.
-        let permit = self.permits.clone().acquire_owned().await.ok();
-        match (task, permit) {
-            (Some(task), Some(permit)) => {
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                holders(|h| h.insert(task, (number, permit)));
-                Turn { held: Some((task, number)), _permit: None }
+        let Ok(permit) = self.permits.clone().acquire_owned().await else { return Turn { held: None, local: None } };
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let held = Held { number, name, since: Instant::now(), _permit: permit };
+        match task {
+            Some(task) => {
+                let replaced = holders(|h| h.insert(task, held));
+                drop(replaced);
+                Turn { held: Some((task, number)), local: None }
             }
-            (_, permit) => Turn { held: None, _permit: permit },
+            None => Turn { held: None, local: Some(held) },
         }
     }
 }
@@ -113,18 +137,23 @@ pub fn held() -> bool {
 /// Ends the current task's turn, if it holds one: call before talking to
 /// another server, hashing a password or sleeping.
 pub fn outside() {
-    if let Some(task) = tokio::task::try_id() {
-        let ended = holders(|h| h.remove(&task));
-        drop(ended);
+    if let Some(task) = tokio::task::try_id()
+        && let Some(held) = holders(|h| h.remove(&task))
+    {
+        held.end();
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some((task, number)) = self.held {
-            let ended =
-                holders(|h| if h.get(&task).is_some_and(|(held, _)| *held == number) { h.remove(&task) } else { None });
-            drop(ended);
+        if let Some((task, number)) = self.held
+            && let Some(held) =
+                holders(|h| if h.get(&task).is_some_and(|held| held.number == number) { h.remove(&task) } else { None })
+        {
+            held.end();
+        }
+        if let Some(held) = self.local.take() {
+            held.end();
         }
     }
 }
@@ -147,7 +176,7 @@ mod tests {
         let turns = Arc::new(Turns::new(5));
         let inner = turns.clone();
         tokio::spawn(async move {
-            let turn = inner.take().await;
+            let turn = inner.take("test").await;
             assert!(held());
             assert_eq!(inner.available(), 0);
             drop(turn);
@@ -163,12 +192,12 @@ mod tests {
         let turns = Arc::new(Turns::new(5));
         let inner = turns.clone();
         tokio::spawn(async move {
-            let first = inner.take().await;
+            let first = inner.take("test").await;
             outside();
             assert!(!held());
             assert_eq!(inner.available(), 1, "given back before the call");
             // Not nested: the first one ended.
-            let second = inner.take().await;
+            let second = inner.take("test").await;
             drop(first);
             assert!(held(), "dropping the ended turn leaves the new one");
             drop(second);
@@ -185,8 +214,8 @@ mod tests {
         let turns = Arc::new(Turns::new(5));
         let inner = turns.clone();
         let nested = tokio::spawn(async move {
-            let _first = inner.take().await;
-            let _second = inner.take().await;
+            let _first = inner.take("test").await;
+            let _second = inner.take("test").await;
         })
         .await;
         assert!(nested.is_err_and(|e| e.is_panic()));

@@ -95,7 +95,7 @@ pub async fn run(state: AppState) {
     let gate = crate::http::inflight::PassGate::default();
     loop {
         ticker.tick().await;
-        let Some(turn) = gate.enter(&state, "node health sweep deferred").await else { continue };
+        let Some(turn) = gate.enter(&state, "node health sweep").await else { continue };
         let swept = run_once(&state).await;
         drop(turn);
         match swept {

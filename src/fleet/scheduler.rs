@@ -622,7 +622,7 @@ pub async fn run(state: AppState) {
         // Databases first: their placements count in the container pass.
         if state.config.databases.enabled() {
             let databases = {
-                let _turn = state.turns.take().await;
+                let _turn = state.turns.take("database controller pass").await;
                 crate::db::controller::run_pass(&state).await
             };
             match databases {
@@ -633,7 +633,7 @@ pub async fn run(state: AppState) {
             }
         }
         let placed = {
-            let _turn = state.turns.take().await;
+            let _turn = state.turns.take("scheduler pass").await;
             run_pass(&state, propagate).await
         };
         match placed {
@@ -665,7 +665,7 @@ pub async fn run(state: AppState) {
         // Deployments last: they see the routers the pass above just placed.
         if state.config.compute.enabled() {
             let deployments = {
-                let _turn = state.turns.take().await;
+                let _turn = state.turns.take("deployment controller pass").await;
                 crate::compute::controller::run_pass(&state).await
             };
             match deployments {

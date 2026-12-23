@@ -174,7 +174,7 @@ async fn a_request_does_not_wait_for_a_slow_background_step() {
     let state = app.state.clone();
     let (held_tx, held_rx) = tokio::sync::oneshot::channel();
     let pass = tokio::spawn(async move {
-        let _turn = state.turns.take().await;
+        let _turn = state.turns.take("pool test").await;
         let mut conn = state.db.acquire().await.unwrap();
         held_tx.send(()).unwrap();
         sqlx::query("SELECT pg_sleep(3)").execute(&mut *conn).await.unwrap();
@@ -207,13 +207,42 @@ async fn a_pass_refused_a_connection_gives_its_turn_back() {
     // gives its turn back with the error.
     let state = app.state.clone();
     let pass = tokio::spawn(async move {
-        let _turn = state.turns.take().await;
+        let _turn = state.turns.take("pool test").await;
         sqlx::query("SELECT 1").execute(&state.db).await.map(|_| ())
     });
     let refused = tokio::time::timeout(Duration::from_secs(30), pass).await.unwrap().unwrap();
     assert!(matches!(refused, Err(sqlx::Error::PoolTimedOut)), "{refused:?}");
     assert_eq!(app.state.turns.available(), app.state.turns.size());
     drop(held);
-    let again = tokio::time::timeout(Duration::from_secs(1), app.state.turns.take()).await;
+    let again = tokio::time::timeout(Duration::from_secs(1), app.state.turns.take("pool test")).await;
     assert!(again.is_ok(), "the next pass takes the turn at once");
+}
+
+#[tokio::test]
+async fn the_listen_loop_reads_a_route_change_while_a_turn_is_held() {
+    let app = TestApp::spawn().await;
+    let _fleet = app.start_fleet().await;
+    let (mut routes, _) = app.state.compute.routes.subscribe();
+    let generation = *routes.borrow() + 1_000;
+    // A long step holds the only turn past the loop's 5 s re-read, which now waits for it.
+    let state = app.state.clone();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+    let step = tokio::spawn(async move {
+        let _turn = state.turns.take("pool test: a long step").await;
+        held_tx.send(()).unwrap();
+        let _ = end_rx.await;
+    });
+    held_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(oxarium_backend::repo::compute::HTTP_ROUTES_CHANNEL)
+        .bind(generation.to_string())
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let arrived = tokio::time::timeout(Duration::from_millis(100), routes.wait_for(|g| *g >= generation)).await;
+    assert!(arrived.is_ok_and(|seen| seen.is_ok()), "the route change waited for the turn");
+    drop(end_tx);
+    step.await.unwrap();
 }

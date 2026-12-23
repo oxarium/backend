@@ -86,7 +86,7 @@ pub async fn run_pending(state: &AppState) -> usize {
     loop {
         // The claim in a background turn; the job talks to other servers without one.
         let claimed = {
-            let _turn = state.turns.take().await;
+            let _turn = state.turns.take("import claim").await;
             crate::repo::imports::claim(&state.db).await
         };
         match claimed {

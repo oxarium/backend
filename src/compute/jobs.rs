@@ -63,7 +63,7 @@ pub fn spawn(state: &AppState, deployment_id: Uuid, kind: &'static str) {
                     // A background turn for the beat; the job's own work takes none (it talks
                     // to the project's database), so this task never holds two.
                     let beat = {
-                        let _turn = state.turns.take().await;
+                        let _turn = state.turns.take("deployment job beat").await;
                         repo::migrations::beat_job(&state.db, deployment_id, kind).await
                     };
                     // The deployment was canceled, failed or moved on: stop.

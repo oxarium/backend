@@ -474,14 +474,14 @@ async fn run(state: AppState) {
             () = POKE.notified() => tokio::time::sleep(SETTLE).await,
             () = tokio::time::sleep(EVERY) => {}
         }
-        let Some(turn) = gate.enter(&state, "alerts deferred").await else { continue };
+        let Some(turn) = gate.enter(&state, "alerts pass").await else { continue };
         let passed = pass(&state).await;
         drop(turn);
         match passed {
             // Its own turn for the reads and records; the first message to Telegram
             // ends it (`turns::outside`).
             Ok(changes) => {
-                let _turn = state.turns.take().await;
+                let _turn = state.turns.take("alert messages").await;
                 notify(&state, &changes).await;
             }
             Err(e) => {
