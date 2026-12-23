@@ -3524,6 +3524,26 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         .unwrap();
     let unnamed_reads = read_as(&mut admin, &unnamed, "SELECT * FROM auth.users_view").await.unwrap();
     assert_eq!(unnamed_reads, "", "a role no project names reads no account");
+    // People are for the workspace's own logins by name: any other member
+    // of the group reads nothing anywhere.
+    let stranger = format!("preview_x{db_ref}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {stranger} NOLOGIN; GRANT {reader} TO {stranger}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for view in [
+        "auth.users_view",
+        "auth.user_attributes_view",
+        "auth.project_users_view",
+        "ledger.balances_view",
+        "ledger.entries_view",
+        "billing.payments_view",
+        "billing.subscriptions_view",
+        "billing.entitlements_view",
+    ] {
+        let rows = read_as(&mut admin, &stranger, &format!("SELECT * FROM {view}")).await;
+        assert_eq!(rows.as_deref(), Ok(""), "{view} as a role of neither kind");
+    }
     // Lookups by id and by address still use the account indexes.
     for (lookup, index) in [
         (format!("id = '{user_id}'"), "consents_project_subject_key"),
@@ -3542,7 +3562,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
         tx.rollback().await.ok();
         assert!(plan.join("\n").contains(index), "{lookup}: {plan:?}");
     }
-    let roles = format!("{role_a}, {role_b}, {unnamed}");
+    let roles = format!("{role_a}, {role_b}, {unnamed}, {stranger}");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {roles}; DROP ROLE {roles}")))
         .execute(&mut admin)
         .await

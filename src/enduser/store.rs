@@ -699,8 +699,6 @@ pub async fn gotrue_user(conn: &mut Conn, user_id: Uuid, session_id: Option<Uuid
     conn.query_opt::<Value>(&sql, params![user_id, session_id]).await
 }
 
-/// Deletes what expired (codes, authorization codes, sessions with their
-/// tokens, failure rows), a bounded number per table and call.
 /// Makes `auth.project_roles` the control plane's list of the projects'
 /// roles: what the views filter by. A role not in it sees no account. Writes
 /// nothing when the list is unchanged.
@@ -720,6 +718,8 @@ pub async fn sync_project_roles(conn: &mut Conn, roles: &[(String, Uuid)]) -> Db
     conn.run(&[statement(&gone, params![list]), statement(&new, params![list])]).await.map(|_| ())
 }
 
+/// Deletes what expired (codes, authorization codes, sessions with their
+/// tokens, failure rows), a bounded number per table and call.
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let purge = |table: &str, column: &str, condition: &str| {
