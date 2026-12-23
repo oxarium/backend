@@ -205,7 +205,7 @@ async fn known(conn: &mut Conn, p: &Person, signup_open: bool) -> AppResult<Know
             &format!(
                 "WITH u AS (INSERT INTO auth.users (id, email, email_verified, name, picture_url) \
                             VALUES ($1, $2, $3::boolean, $4, $5) ON CONFLICT (email) DO NOTHING \
-                            RETURNING id, email, email_verified, name, picture_url, status), \
+                            RETURNING id, email, email_verified, name, picture_url, status, banned_until), \
                       i AS (INSERT INTO auth.identities (user_id, provider, subject) \
                             SELECT id, 'google', $6 FROM u ON CONFLICT DO NOTHING) \
                  SELECT {USER_JSON} FROM u"
