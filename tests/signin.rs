@@ -2425,14 +2425,15 @@ async fn unproven_person(site: &Site, ip: &str, email: &str) -> Browser {
     b
 }
 
-/// What a stranger may have set on `email`'s person: passwords, identities other than the address's, sessions.
+/// What a stranger may have set on `email`'s person: passwords, identities other than the address's and the password's
+/// (counted with the password), sessions.
 async fn set_before(site: &Site, email: &str) -> (i64, i64, i64) {
     let count = |table: &str, extra: &str| {
         format!("SELECT count(*) FROM {table} x JOIN auth.users u ON u.id = x.user_id WHERE u.email = '{email}'{extra}")
     };
     (
         site.stack.scalar(&count("auth_private.passwords", "")).await,
-        site.stack.scalar(&count("auth.identities", " AND x.provider NOT IN ('email', 'google')")).await,
+        site.stack.scalar(&count("auth.identities", " AND x.provider NOT IN ('email', 'google', 'password')")).await,
         site.stack.scalar(&count("auth_private.sessions", "")).await,
     )
 }
