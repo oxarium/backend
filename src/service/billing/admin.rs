@@ -117,6 +117,7 @@ pub async fn payments(
             search,
             before: page.before,
             limit: page.fetch_limit(),
+            named_in: None,
         },
     )
     .await?;
@@ -516,6 +517,7 @@ pub async fn subscriptions(
                 user_id,
                 before: page.before,
                 limit: page.fetch_limit(),
+                named: false,
             },
         )
         .await?
@@ -574,7 +576,7 @@ pub async fn entitlements(
     ensure_ready(state)?;
     let (environment_id, _) = environment(state, &project, environment_id).await?;
     let mut conn = connect(state, project.workspace_id).await?;
-    Ok(access::entitlements(&mut conn, environment_id, user_id).await?)
+    Ok(access::entitlements(&mut conn, environment_id, user_id, None).await?)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -668,7 +670,7 @@ pub async fn change_entitlement(
         }
         access::revoke(&mut conn, environment_id, user_id, &name, &reason).await?;
     }
-    let now_has = access::entitlements(&mut conn, environment_id, user_id).await?;
+    let now_has = access::entitlements(&mut conn, environment_id, user_id, None).await?;
     drop(conn);
     let audit = AuditCtx::from_caller(caller);
     repo::audit::insert(

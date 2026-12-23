@@ -190,6 +190,7 @@ async fn list_payments(
             search: None,
             before: page.before,
             limit: page.fetch_limit(),
+            named_in: Some(owner.project_id),
         },
     )
     .await?;
@@ -204,9 +205,9 @@ async fn get_payment(
     Path(payment_id): Path<String>,
 ) -> AppResult<Json<Payment>> {
     let mut conn = connect(&state, tenant.workspace_id).await?;
-    let row = payments::get(&mut conn, id(&payment_id)?)
+    let row = payments::get_of_project(&mut conn, id(&payment_id)?, owner.project_id)
         .await?
-        .filter(|p| p.project_id == owner.project_id && p.environment_id == owner.environment_id)
+        .filter(|p| p.environment_id == owner.environment_id)
         .ok_or_else(AppError::not_found)?;
     Ok(Json(Payment::from(&row)))
 }
@@ -218,7 +219,7 @@ async fn user_entitlements(
     Path(user_id): Path<String>,
 ) -> AppResult<Response> {
     let mut conn = connect(&state, tenant.workspace_id).await?;
-    let data = access::entitlements(&mut conn, owner.environment_id, id(&user_id)?).await?;
+    let data = access::entitlements(&mut conn, owner.environment_id, id(&user_id)?, Some(owner.project_id)).await?;
     Ok(Json(json!({ "data": data })).into_response())
 }
 
@@ -235,6 +236,7 @@ async fn user_subscriptions(
         user_id: Some(id(&user_id)?),
         before: None,
         limit: 100,
+        named: true,
     };
     let rows = {
         let mut conn = connect(&state, tenant.workspace_id).await?;
@@ -297,6 +299,7 @@ async fn ledger_move(
             // Other projects hear about a shared ledger; a project's own
             // ledger has no one else to tell.
             emit: def.project_id.is_none(),
+            named_in: Some(owner.project_id),
         },
     )
     .await?;
@@ -366,7 +369,9 @@ async fn ledger_entries(
         return Err(AppError::not_found());
     }
     let mut conn = connect(&state, tenant.workspace_id).await?;
-    let rows = ledger::entries(&mut conn, &def.name, user_id, None, page.before, page.fetch_limit()).await?;
+    let rows =
+        ledger::entries_of_project(&mut conn, &def.name, owner.project_id, user_id, page.before, page.fetch_limit())
+            .await?;
     let data: Vec<Entry> = rows.into_iter().map(|row| Entry::from_row(row, false, false)).collect();
     Ok(Json(Page::from_rows(data, page, |e| e.id)))
 }

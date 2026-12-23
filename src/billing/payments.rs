@@ -11,6 +11,8 @@
 //! side effects. A provider that says "paid" about an expired or failed
 //! payment is believed (the money moved): those two may still become paid.
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -19,6 +21,7 @@ use uuid::Uuid;
 use crate::billing::ledger::{self, Origin, Post};
 use crate::billing::model::{Direction, Interval, Method, Mode, PaymentStatus, ProductKind, ProviderKind};
 use crate::billing::provider::Instructions;
+use crate::enduser::users;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
@@ -216,23 +219,27 @@ pub struct NewPayment<'a> {
     pub request_hash: &'a str,
     /// Open payments the user may have in the project.
     pub max_open: i64,
+    /// The project whose account `user_id` is (the server API), which the
+    /// payment answered names too; `None`: the person's id.
+    pub named_in: Option<Uuid>,
 }
 
 /// $1 id, $2 project, $3 environment, $4 prefix, $5 mode, $6 amount,
 /// $7 currency, $8 product, $9 key, $10 name, $11 kind, $12 version,
 /// $13 grants, $14 user, $15 email, $16 name, $17 metadata, $18 success,
 /// $19 cancel, $20 idempotency key, $21 hash, $22 event id, $23 most open
-/// payments of the user.
-const CREATE_SQL: &str = concat!(
-    "\
-WITH existing AS ( \
+/// payments of the user, $24 outbox id, $25 the project that names `$14`
+/// (null: a person).
+static CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH who AS (SELECT {who} AS id), existing AS ( \
     SELECT to_jsonb(e) AS j FROM billing.payments e \
      WHERE e.project_id = $2::uuid AND e.idempotency_key = $20 \
 ), known AS ( \
-    SELECT $14::uuid IS NULL OR EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $14::uuid) AS ok \
+    SELECT $14::uuid IS NULL OR EXISTS (SELECT 1 FROM auth.users u WHERE u.id = (SELECT id FROM who)) AS ok \
 ), room AS ( \
-    SELECT $14::uuid IS NULL OR (SELECT count(*) FROM billing.payments o \
-                                  WHERE o.project_id = $2::uuid AND o.user_id = $14::uuid \
+    SELECT (SELECT id FROM who) IS NULL OR (SELECT count(*) FROM billing.payments o \
+                                  WHERE o.project_id = $2::uuid AND o.user_id = (SELECT id FROM who) \
                                     AND o.status IN ('pending', 'awaiting_review') AND o.expires_at > now()) \
                                 < $23::bigint AS ok \
 ), n AS ( \
@@ -247,7 +254,7 @@ WITH existing AS ( \
                                   customer_email, customer_name, metadata, success_url, cancel_url, \
                                   idempotency_key, request_hash, expires_at) \
     SELECT $1::uuid, $2::uuid, $3::uuid, $4 || '-' || lpad(n.value::text, 6, '0'), $5, $6::bigint, $7, \
-           $8::uuid, $9, $10, $11, $12::integer, $13::jsonb, $14::uuid, $15, $16, $17::jsonb, $18, $19, $20, \
+           $8::uuid, $9, $10, $11, $12::integer, $13::jsonb, (SELECT id FROM who), $15, $16, $17::jsonb, $18, $19, $20, \
            decode($21, 'hex'), now() + interval '24 hours' \
       FROM n \
     RETURNING * \
@@ -257,14 +264,16 @@ WITH existing AS ( \
 ), ob AS ( \
     INSERT INTO billing.outbox (id, type, project_id, environment_id, user_id, payload) \
     SELECT $24::uuid, 'payment.pending', p.project_id, p.environment_id, p.user_id, \
-           jsonb_build_object('payment', \
-",
-    payment_json!(),
-    ") FROM p \
+           jsonb_build_object('payment', {payment}) FROM p \
 ) \
-SELECT jsonb_build_object('created', (SELECT to_jsonb(p) FROM p), 'existing', (SELECT j FROM existing), \
-                          'user', (SELECT ok FROM known), 'room', (SELECT ok FROM room))"
-);
+SELECT jsonb_build_object('created', (SELECT to_jsonb(p) || {named} FROM p), \
+                          'existing', (SELECT j || {named} FROM existing), \
+                          'user', (SELECT ok FROM known), 'room', (SELECT ok FROM room))",
+        who = users::person_named("$25::uuid", "$14::uuid"),
+        payment = payment_json!(),
+        named = "CASE WHEN $25::uuid IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('user_id', $14::uuid) END",
+    )
+});
 
 #[derive(Deserialize)]
 struct Created {
@@ -283,7 +292,7 @@ pub async fn create(conn: &mut Conn, new: &NewPayment<'_>) -> AppResult<(Payment
     for attempt in 0..2 {
         let result = conn
             .query_one::<Created>(
-                CREATE_SQL,
+                &CREATE_SQL,
                 params![
                     Uuid::now_v7(),
                     new.project_id,
@@ -308,7 +317,8 @@ pub async fn create(conn: &mut Conn, new: &NewPayment<'_>) -> AppResult<(Payment
                     new.request_hash,
                     Uuid::now_v7(),
                     new.max_open,
-                    Uuid::now_v7()
+                    Uuid::now_v7(),
+                    new.named_in
                 ],
             )
             .await;
@@ -386,6 +396,10 @@ pub struct Filter<'a> {
     /// Only payments older than this one.
     pub before: Option<Uuid>,
     pub limit: i64,
+    /// The server API of this project: `user_id` is its account's id, and
+    /// so is each row's (null for a payer without an account there).
+    /// `None`: persons (the console).
+    pub named_in: Option<Uuid>,
 }
 
 /// `%`, `_` and `\` of a `LIKE` pattern, escaped.
@@ -404,26 +418,49 @@ fn like_prefix(text: &str) -> String {
 /// Payments, newest first.
 pub async fn list(conn: &mut Conn, filter: &Filter<'_>) -> Result<Vec<PaymentRow>, DbError> {
     let search = filter.search.map(like_prefix);
-    conn.query(
-        "SELECT to_jsonb(p) FROM billing.payments p \
+    let sql = format!(
+        "SELECT to_jsonb(p) || {named} FROM billing.payments p \
           WHERE ($1::uuid IS NULL OR p.project_id = $1::uuid) \
             AND ($2::uuid IS NULL OR p.environment_id = $2::uuid) \
             AND ($3::text IS NULL OR p.status = $3) \
-            AND ($4::uuid IS NULL OR p.user_id = $4::uuid) \
+            AND ($4::uuid IS NULL OR p.user_id = {person}) \
             AND ($5::text IS NULL OR p.reference LIKE upper($5) OR p.customer_email LIKE lower($5)) \
             AND ($6::uuid IS NULL OR p.id < $6::uuid) \
           ORDER BY p.id DESC LIMIT $7::bigint",
-        params![
-            filter.project_id,
-            filter.environment_id,
-            filter.status,
-            filter.user_id,
-            search,
-            filter.before,
-            filter.limit
-        ],
+        named = named_user("$8::uuid"),
+        person = users::person_named("$8::uuid", "$4::uuid"),
+    );
+    let params = params![
+        filter.project_id,
+        filter.environment_id,
+        filter.status,
+        filter.user_id,
+        search,
+        filter.before,
+        filter.limit,
+        filter.named_in
+    ];
+    conn.query(&sql, params).await
+}
+
+/// What replaces a payment `p`'s `user_id` for the project `project` (an
+/// SQL parameter) names: its account's id; nothing when it is null.
+fn named_user(project: &str) -> String {
+    format!(
+        "CASE WHEN {project} IS NULL THEN '{{}}'::jsonb \
+              ELSE jsonb_build_object('user_id', {}) END",
+        users::account_id_of("p.project_id", "p.user_id")
     )
-    .await
+}
+
+/// A payment of the project `project_id` as its server API names it (the
+/// payer's account id there).
+pub async fn get_of_project(conn: &mut Conn, id: Uuid, project_id: Uuid) -> Result<Option<PaymentRow>, DbError> {
+    let sql = format!(
+        "SELECT to_jsonb(p) || {} FROM billing.payments p WHERE p.id = $1::uuid AND p.project_id = $2::uuid",
+        named_user("$2::uuid")
+    );
+    conn.query_opt(&sql, params![id, project_id]).await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -771,6 +808,7 @@ pub async fn settle(
                         reference: Some(&row.reference),
                         payment_id: Some(row.id),
                         emit: true,
+                        named_in: None,
                     },
                 )
                 .await;
@@ -1003,6 +1041,7 @@ pub async fn refund(
                         reference: Some(&row.reference),
                         payment_id: Some(row.id),
                         emit: true,
+                        named_in: None,
                     },
                 )
                 .await;

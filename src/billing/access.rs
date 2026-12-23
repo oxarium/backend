@@ -7,6 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::billing::model::{Interval, SubscriptionStatus};
+use crate::enduser::users::ACCOUNT_ID;
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
 
@@ -94,6 +95,10 @@ pub struct SubscriptionFilter {
     pub user_id: Option<Uuid>,
     pub before: Option<Uuid>,
     pub limit: i64,
+    /// The server API: `user_id` and the rows name the project's accounts
+    /// (their ids and addresses), and only subscriptions of its accounts
+    /// are listed. Otherwise persons (the console).
+    pub named: bool,
 }
 
 macro_rules! subscription_json {
@@ -104,21 +109,38 @@ macro_rules! subscription_json {
 
 /// Subscriptions of a project, newest first.
 pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Vec<SubscriptionRow>, DbError> {
-    conn.query(
-        concat!(
-            "SELECT ",
-            subscription_json!(),
-            " FROM billing.subscriptions s \
-              WHERE s.project_id = $1::uuid \
-                AND ($2::uuid IS NULL OR s.environment_id = $2::uuid) \
-                AND ($3::text IS NULL OR s.status = $3) \
-                AND ($4::uuid IS NULL OR s.user_id = $4::uuid) \
-                AND ($5::uuid IS NULL OR s.id < $5::uuid) \
-              ORDER BY s.id DESC LIMIT $6::bigint"
-        ),
-        params![f.project_id, f.environment_id, f.status, f.user_id, f.before, f.limit],
-    )
-    .await
+    let params = params![f.project_id, f.environment_id, f.status, f.user_id, f.before, f.limit];
+    if !f.named {
+        return conn
+            .query(
+                concat!(
+                    "SELECT ",
+                    subscription_json!(),
+                    " FROM billing.subscriptions s \
+                      WHERE s.project_id = $1::uuid \
+                        AND ($2::uuid IS NULL OR s.environment_id = $2::uuid) \
+                        AND ($3::text IS NULL OR s.status = $3) \
+                        AND ($4::uuid IS NULL OR s.user_id = $4::uuid) \
+                        AND ($5::uuid IS NULL OR s.id < $5::uuid) \
+                      ORDER BY s.id DESC LIMIT $6::bigint"
+                ),
+                params,
+            )
+            .await;
+    }
+    let sql = format!(
+        "SELECT to_jsonb(s) || jsonb_build_object('user_id', {ACCOUNT_ID}, 'email', coalesce(c.email, u.email)) \
+           FROM billing.subscriptions s \
+           JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id \
+           JOIN auth.users u ON u.id = c.user_id \
+          WHERE s.project_id = $1::uuid \
+            AND ($2::uuid IS NULL OR s.environment_id = $2::uuid) \
+            AND ($3::text IS NULL OR s.status = $3) \
+            AND ($4::uuid IS NULL OR {ACCOUNT_ID} = $4::uuid) \
+            AND ($5::uuid IS NULL OR s.id < $5::uuid) \
+          ORDER BY s.id DESC LIMIT $6::bigint"
+    );
+    conn.query(&sql, params).await
 }
 
 /// One subscription.
@@ -251,18 +273,25 @@ pub struct Entitlement {
 }
 
 /// What the user has access to now: per name, the grant that lasts longest.
-pub async fn entitlements(conn: &mut Conn, environment_id: Uuid, user_id: Uuid) -> Result<Vec<Entitlement>, DbError> {
-    conn.query(
+/// `named_in`: the project whose account `user_id` is (the server API);
+/// `None`: the person's id (the console).
+pub async fn entitlements(
+    conn: &mut Conn,
+    environment_id: Uuid,
+    user_id: Uuid,
+    named_in: Option<Uuid>,
+) -> Result<Vec<Entitlement>, DbError> {
+    let sql = format!(
         "SELECT jsonb_build_object('entitlement', t.entitlement, 'expires_at', t.expires_at, 'source', t.source, \
                                    'source_id', t.source_id) \
            FROM (SELECT DISTINCT ON (e.entitlement) e.entitlement, e.expires_at, e.source, e.source_id \
                    FROM billing.entitlements e \
-                  WHERE e.environment_id = $1::uuid AND e.user_id = $2::uuid AND e.revoked_at IS NULL \
+                  WHERE e.environment_id = $1::uuid AND e.user_id = {} AND e.revoked_at IS NULL \
                     AND (e.expires_at IS NULL OR e.expires_at > now()) \
                   ORDER BY e.entitlement, e.expires_at DESC NULLS FIRST) t",
-        params![environment_id, user_id],
-    )
-    .await
+        crate::enduser::users::person_named("$3::uuid", "$2::uuid")
+    );
+    conn.query(&sql, params![environment_id, user_id, named_in]).await
 }
 
 /// A grant by hand. `false`: no such user in the workspace.

@@ -672,6 +672,7 @@ pub(super) async fn create_payment(
             idempotency_key: Some(&key),
             request_hash: &request_hash,
             max_open: checkout::MAX_OPEN_PER_USER,
+            named_in: None,
         },
     )
     .await?;

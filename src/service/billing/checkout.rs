@@ -232,6 +232,7 @@ pub async fn create_renewal(state: &AppState, tenant: &Tenant, token: &str) -> A
             idempotency_key: Some(&key),
             request_hash: &request_hash,
             max_open: MAX_OPEN_PER_USER,
+            named_in: None,
         },
     )
     .await?;
@@ -358,6 +359,7 @@ pub async fn create(
             idempotency_key: key,
             request_hash: &request_hash,
             max_open: MAX_OPEN_PER_USER,
+            named_in: Some(owner.project_id),
         },
     )
     .await?;

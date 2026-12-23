@@ -474,7 +474,7 @@ pub async fn balances_of_user(
     if ledgers.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ledger::user_balances(&mut connect(state, workspace_id).await?, user_id).await?;
+    let rows = ledger::user_balances(&mut connect(state, workspace_id).await?, user_id, for_project).await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -622,6 +622,7 @@ pub async fn adjust(
             reference: None,
             payment_id: None,
             emit: true,
+            named_in: None,
         },
     )
     .await?;

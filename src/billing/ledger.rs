@@ -7,12 +7,15 @@
 //! whole transaction rolls back, and it is answered from the winner's entry.
 //! Nothing is ever read into the application, changed and written back.
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::billing::model::Direction;
 use crate::crypto::sha256;
+use crate::enduser::users::{self, ACCOUNT_ID};
 use crate::error::{AppError, AppResult};
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
@@ -82,6 +85,10 @@ pub struct Post<'a> {
     pub payment_id: Option<Uuid>,
     /// Write `ledger.credited` / `ledger.debited` for the projects' webhooks.
     pub emit: bool,
+    /// The project whose account `user_id` is (the server API); `None`:
+    /// `user_id` is the person's (admins, payments). The entry answered
+    /// names the same id that was sent.
+    pub named_in: Option<Uuid>,
 }
 
 /// An entry as the Workspace DB stores it.
@@ -95,11 +102,13 @@ pub struct EntryRow {
     pub balance_after: i64,
     #[serde(default)]
     pub request_hash: String,
-    pub reason: String,
+    /// Null where the project reading did not make the entry (also
+    /// `reference`, `payment_id`, `project_id` and `actor`).
+    pub reason: Option<String>,
     pub reference: Option<String>,
     pub payment_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
-    pub actor: String,
+    pub actor: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     /// The user's address now (lists of the control-plane API).
@@ -118,11 +127,11 @@ pub struct Entry {
     pub direction: Direction,
     pub amount: i64,
     pub balance_after: i64,
-    pub reason: String,
+    pub reason: Option<String>,
     pub reference: Option<String>,
     pub payment_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
-    pub actor: String,
+    pub actor: Option<String>,
     pub replayed: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -186,29 +195,36 @@ fn request_hash(post: &Post<'_>) -> String {
 
 /// Creates the account at zero when the operation would be valid on a zero
 /// balance (a credit, or a debit the floor allows) and the key is new.
-const OPEN_ACCOUNT_SQL: &str = "\
-INSERT INTO ledger.accounts (ledger, user_id, balance) \
-SELECT $1, $2::uuid, 0 \
- WHERE EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $2::uuid) \
-   AND NOT EXISTS (SELECT 1 FROM ledger.entries e WHERE e.idempotency_key = $3) \
-ON CONFLICT (ledger, user_id) DO NOTHING";
+/// $1 ledger, $2 user, $3 key, $4 the project that names `$2` (null: a person).
+static OPEN_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO ledger.accounts (ledger, user_id, balance) \
+         SELECT $1, w.id, 0 FROM (SELECT {} AS id) w \
+          WHERE EXISTS (SELECT 1 FROM auth.users u WHERE u.id = w.id) \
+            AND NOT EXISTS (SELECT 1 FROM ledger.entries e WHERE e.idempotency_key = $3) \
+         ON CONFLICT (ledger, user_id) DO NOTHING",
+        users::person_named("$4::uuid", "$2::uuid")
+    )
+});
 
 /// $1 key, $2 ledger, $3 user, $4 delta, $5 floor (NULL: none), $6 entry id,
 /// $7 direction, $8 request hash, $9 reason, $10 reference, $11 payment,
-/// $12 project, $13 actor, $14 emit, $15 event id.
-const POST_SQL: &str = "\
-WITH existing AS ( \
+/// $12 project, $13 actor, $14 emit, $15 event id, $16 the project that
+/// names `$3` (null: a person).
+static POST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH who AS (SELECT {} AS id), existing AS ( \
     SELECT to_jsonb(e) AS j FROM ledger.entries e WHERE e.idempotency_key = $1 \
 ), moved AS ( \
     UPDATE ledger.accounts a SET balance = a.balance + $4::bigint, updated_at = now() \
-     WHERE a.ledger = $2 AND a.user_id = $3::uuid \
+     WHERE a.ledger = $2 AND a.user_id = (SELECT id FROM who) \
        AND NOT EXISTS (SELECT 1 FROM existing) \
        AND ($4::bigint > 0 OR $5::bigint IS NULL OR a.balance + $4::bigint >= $5::bigint) \
     RETURNING a.balance \
 ), entry AS ( \
     INSERT INTO ledger.entries (id, ledger, user_id, direction, amount, balance_after, idempotency_key, \
                                 request_hash, reason, reference, payment_id, project_id, actor, forced) \
-    SELECT $6::uuid, $2, $3::uuid, $7, abs($4::bigint), moved.balance, $1, decode($8, 'hex'), $9, $10, \
+    SELECT $6::uuid, $2, (SELECT id FROM who), $7, abs($4::bigint), moved.balance, $1, decode($8, 'hex'), $9, $10, \
            $11::uuid, $12::uuid, $13, $5::bigint IS NULL AND $4::bigint < 0 \
       FROM moved \
     RETURNING * \
@@ -221,11 +237,15 @@ WITH existing AS ( \
       FROM entry e WHERE $14::boolean \
 ) \
 SELECT jsonb_build_object( \
-    'entry', (SELECT to_jsonb(e) FROM entry e), \
-    'existing', (SELECT j FROM existing), \
-    'user', EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $3::uuid), \
-    'email', (SELECT u.email FROM auth.users u WHERE u.id = $3::uuid), \
-    'balance', (SELECT a.balance FROM ledger.accounts a WHERE a.ledger = $2 AND a.user_id = $3::uuid))";
+    'entry', (SELECT to_jsonb(e) || {named} FROM entry e), \
+    'existing', (SELECT j || {named} FROM existing), \
+    'user', EXISTS (SELECT 1 FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
+    'email', (SELECT u.email FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
+    'balance', (SELECT a.balance FROM ledger.accounts a WHERE a.ledger = $2 AND a.user_id = (SELECT id FROM who)))",
+        users::person_named("$16::uuid", "$3::uuid"),
+        named = "CASE WHEN $16::uuid IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('user_id', $3::uuid) END",
+    )
+});
 
 #[derive(Deserialize)]
 struct Posted {
@@ -265,7 +285,7 @@ pub async fn post(conn: &mut Conn, post: &Post<'_>) -> AppResult<Outcome> {
     // ours is kept), and the second look finds the winner's entry.
     for attempt in 0..2 {
         let post_statement = statement(
-            POST_SQL,
+            &POST_SQL,
             params![
                 key,
                 post.ledger,
@@ -281,11 +301,12 @@ pub async fn post(conn: &mut Conn, post: &Post<'_>) -> AppResult<Outcome> {
                 post.origin.project_id(),
                 post.origin.actor(),
                 post.emit,
-                event_id
+                event_id,
+                post.named_in
             ],
         );
         let result = if valid_on_zero {
-            let open = statement(OPEN_ACCOUNT_SQL, params![post.ledger, post.user_id, key]);
+            let open = statement(&OPEN_ACCOUNT_SQL, params![post.ledger, post.user_id, key, post.named_in]);
             conn.run(&[open, post_statement]).await
         } else {
             conn.run(&[post_statement]).await
@@ -406,13 +427,19 @@ pub struct UserBalance {
     pub updated_at: OffsetDateTime,
 }
 
-pub async fn user_balances(conn: &mut Conn, user_id: Uuid) -> Result<Vec<UserBalance>, DbError> {
-    conn.query(
+/// `named_in`: the project whose account `user_id` is (the server API);
+/// `None`: the person's id (the console).
+pub async fn user_balances(
+    conn: &mut Conn,
+    user_id: Uuid,
+    named_in: Option<Uuid>,
+) -> Result<Vec<UserBalance>, DbError> {
+    let sql = format!(
         "SELECT jsonb_build_object('ledger', a.ledger, 'balance', a.balance, 'updated_at', a.updated_at) \
-           FROM ledger.accounts a WHERE a.user_id = $1::uuid ORDER BY a.ledger",
-        params![user_id],
-    )
-    .await
+           FROM ledger.accounts a WHERE a.user_id = {} ORDER BY a.ledger",
+        users::person_named("$2::uuid", "$1::uuid")
+    );
+    conn.query(&sql, params![user_id, named_in]).await
 }
 
 /// Entries of a ledger, newest first, `limit` at most.
@@ -433,6 +460,35 @@ pub async fn entries(
         params![ledger, user_id, project_id, before, limit],
     )
     .await
+}
+
+/// Entries of a ledger for the server API of `project`: of its accounts
+/// only, each under the account's id (`user_id`, optional, is one), newest
+/// first. An entry the project did not make itself shows no reason,
+/// reference, payment, project or actor (billing.md "A project names its own
+/// accounts, and sees no others").
+pub async fn entries_of_project(
+    conn: &mut Conn,
+    ledger: &str,
+    project_id: Uuid,
+    user_id: Option<Uuid>,
+    before: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<EntryRow>, DbError> {
+    let sql = format!(
+        "SELECT jsonb_build_object('id', e.id, 'ledger', e.ledger, 'user_id', {ACCOUNT_ID}, \
+                'direction', e.direction, 'amount', e.amount, 'balance_after', e.balance_after, \
+                'created_at', e.created_at) \
+             || CASE WHEN e.project_id = c.project_id \
+                     THEN jsonb_build_object('reason', e.reason, 'reference', e.reference, \
+                                             'payment_id', e.payment_id, 'project_id', e.project_id, 'actor', e.actor) \
+                     ELSE '{{}}'::jsonb END \
+           FROM ledger.entries e JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = $2::uuid \
+          WHERE e.ledger = $1 AND ($3::uuid IS NULL OR {ACCOUNT_ID} = $3::uuid) \
+            AND ($4::uuid IS NULL OR e.id < $4::uuid) \
+          ORDER BY e.id DESC LIMIT $5::bigint"
+    );
+    conn.query(&sql, params![ledger, project_id, user_id, before, limit]).await
 }
 
 /// The nightly check (billing.md "Integrity check"): per ledger, the sum of
@@ -485,6 +541,7 @@ mod tests {
             reference: None,
             payment_id: None,
             emit: false,
+            named_in: None,
         };
         let same = request_hash(&base);
         assert_eq!(same, request_hash(&base.clone()));
