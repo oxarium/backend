@@ -2920,3 +2920,47 @@ async fn a_preview_has_balances_of_its_own() {
     assert_eq!(real().await, before);
     shop.close().await;
 }
+
+/// billing.md "previews have balances of their own": a live payment's money is real, always. A
+/// top-up of a workspace ledger paid through the workspace's live connection and confirmed after its
+/// project was deleted credits the real balance, not a preview's.
+#[tokio::test]
+async fn a_live_payment_confirmed_after_its_project_went_is_real_money() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    shop.product(json!({ "key": "credits", "name": "Credits", "kind": "top_up",
+                         "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
+        .await;
+    let r = app
+        .put(
+            &format!("/v1/workspaces/{ws}/billing/connections/xendit/live"),
+            &owner.auth,
+            json!({ "methods": ["virtual_account", "qris"],
+                    "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let connection = r.body["id"].as_str().unwrap().to_owned();
+    let person = shop.account("vera@example.com").await;
+    let (created, path) =
+        shop.checkout(json!({ "product": "credits", "user_id": person, "amount": 50_000 }), "live-0001").await;
+    assert_eq!(created["payment"]["mode"], "live", "{created}");
+    let id = created["payment"]["id"].as_str().unwrap().to_owned();
+    let reference = created["payment"]["reference"].as_str().unwrap().to_owned();
+    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+
+    let r = app
+        .delete_json(&format!("/v1/projects/{}", shop.project), &owner.auth, json!({ "confirm_name": "Acme Shop" }))
+        .await;
+    assert!(r.status.is_success(), "{}", r.text);
+    shop.hook(&connection, &shop.providers.pay(&reference)).await.assert(StatusCode::OK, "");
+    let paid = format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND status = 'paid'");
+    assert_eq!(shop.count(&paid).await, 1);
+    let real = format!("SELECT coalesce(sum(balance), 0)::bigint FROM ledger.accounts WHERE user_id = '{person}'");
+    assert_eq!(shop.count(&real).await, 500, "the real balance");
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.preview_accounts").await, 0);
+    shop.close().await;
+}

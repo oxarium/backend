@@ -819,7 +819,8 @@ pub async fn settle(
     // A platform payment's invoice mail (platform::invoices) is its receipt: one mail, not two.
     let platform = is_platform(state, payment).await?;
     let mail = if platform { None } else { Some(Mail { subject: &subject, body: &body }) };
-    let money = repo::billing::money_of_payment(&state.db, payment.project_id, payment.environment_id).await?;
+    let money =
+        repo::billing::money_of_payment(&state.db, payment.project_id, payment.environment_id, payment.mode).await?;
     let mut conn = connect(state, workspace_id).await?;
     let paid = payments::settle(&mut conn, payment.id, cause, mail.as_ref(), money).await?;
     drop(conn);
@@ -869,7 +870,8 @@ pub async fn refund(
     );
     let mut conn = connect(state, workspace_id).await?;
     let mail = Mail { subject: &subject, body: &body };
-    let money = repo::billing::money_of_payment(&state.db, payment.project_id, payment.environment_id).await?;
+    let money =
+        repo::billing::money_of_payment(&state.db, payment.project_id, payment.environment_id, payment.mode).await?;
     let done = payments::refund(&mut conn, payment.id, total, cause, request_key, Some(&mail), money).await?;
     drop(conn);
     if done.is_some() {

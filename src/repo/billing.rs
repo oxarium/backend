@@ -95,13 +95,17 @@ pub async fn production_environment(db: impl PgExecutor<'_>, project_id: Uuid) -
         .await
 }
 
-/// A payment's money: real only when it was made in its project's
-/// production environment; a preview's, or one that is gone, otherwise.
+/// A payment's money ([`crate::billing::ledger::Money::of_payment`]): a
+/// live payment's is real, a test payment's by its environment.
 pub async fn money_of_payment(
     db: impl PgExecutor<'_>,
     project_id: Uuid,
     environment_id: Uuid,
+    mode: crate::billing::model::Mode,
 ) -> Result<crate::billing::ledger::Money, sqlx::Error> {
+    if mode == crate::billing::model::Mode::Live {
+        return Ok(crate::billing::ledger::Money::Real);
+    }
     let production = production_environment(db, project_id).await?;
     Ok(crate::billing::ledger::Money::of_payment(project_id, environment_id, production))
 }
