@@ -271,7 +271,8 @@ async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
         })
         .collect();
     let lined_up = async {
-        while state.enduser.limits.guesses_in_flight() < 5 {
+        // Counted, and past their read of the failures: waiting for the slot.
+        while state.enduser.limits.guesses_in_flight() < 5 || state.passwords.queued() < 5 {
             assert!(!wrong.iter().any(|t| t.is_finished()), "a guess ended before it was counted");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }

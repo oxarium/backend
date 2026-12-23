@@ -1899,7 +1899,8 @@ async fn guess_beyond_the_limit(site: &Site, b: &Browser, path: &str, base: &[(S
     let wrong = futures_util::future::join_all((0..5).map(|i| post(format!("wrong guess number {i}"))));
     let right = async {
         let lined_up = async {
-            while state.enduser.limits.guesses_in_flight() < 5 {
+            // Counted, and past their read of the failures: waiting for the slot.
+            while state.enduser.limits.guesses_in_flight() < 5 || state.passwords.queued() < 5 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         };

@@ -148,6 +148,13 @@ impl PasswordService {
         self.permits.clone().acquire_owned().await.map_err(AppError::internal)
     }
 
+    /// Requests waiting for or holding a hashing slot through the queue
+    /// (not [`Self::hold_slot`]).
+    #[doc(hidden)]
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+
     /// Hashes made or verified since start.
     pub fn hashes(&self) -> usize {
         self.done.load(Ordering::Relaxed)
