@@ -687,20 +687,23 @@ n AS ( \
 ) \
 UPDATE billing.payments SET receipt_number = r.number FROM r WHERE id = $1::uuid";
 
-/// A `one_time` product's entitlement. $1 payment, $2 row id.
+/// A `one_time` product's entitlement. $1 payment, $2 row id. Nothing for a
+/// payment whose account ended (its user is the ending's key, no user).
 const GRANT_ONE_TIME_SQL: &str = "\
 INSERT INTO billing.entitlements (id, project_id, environment_id, user_id, entitlement, source, source_id, expires_at) \
 SELECT $2::uuid, p.project_id, p.environment_id, p.user_id, p.grants->>'entitlement', 'payment', p.id, \
        now() + make_interval(days => (p.grants->>'access_days')::integer) \
   FROM billing.payments p \
  WHERE p.id = $1::uuid AND p.user_id IS NOT NULL AND p.grants->>'entitlement' IS NOT NULL \
+   AND EXISTS (SELECT 1 FROM auth.users u WHERE u.id = p.user_id) \
 ON CONFLICT (source, source_id, entitlement) WHERE source_id IS NOT NULL DO NOTHING";
 
 /// Starts or extends the subscription by one interval (from the old end
 /// while it runs, from now once it expired), with its entitlement and the
 /// event. $1 payment, $2 subscription id, $3 entitlement id, $4 event id.
 const GRANT_SUBSCRIPTION_SQL: &str = "\
-WITH p AS (SELECT * FROM billing.payments WHERE id = $1::uuid AND user_id IS NOT NULL), \
+WITH p AS (SELECT * FROM billing.payments WHERE id = $1::uuid AND user_id IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM auth.users u WHERE u.id = billing.payments.user_id)), \
 s AS ( \
     INSERT INTO billing.subscriptions (id, project_id, environment_id, user_id, product_id, status, interval, \
                                        grace_days, entitlement, current_period_end, last_payment_id) \
@@ -839,6 +842,12 @@ pub async fn settle(
         if !credited {
             detail = Some("paid, but the balance was not credited: the user or the ledger no longer exists".to_owned());
         }
+    }
+    // Paid after its account ended: the payment is under the ending's key, and nothing is granted to it.
+    if let (ProductKind::OneTime | ProductKind::Subscription, Some(user_id)) = (row.kind, row.user_id)
+        && !user_exists(conn, user_id).await?
+    {
+        detail = Some("paid, but nothing was granted: the account no longer exists".to_owned());
     }
     let mut statements = vec![statement(RECEIPT_SQL, params![row.id, Uuid::now_v7()])];
     match row.kind {
@@ -1028,6 +1037,8 @@ pub async fn refund(
     let outcome: AppResult<(Option<String>, i64, Option<PaymentRow>)> = async {
         // The claw-back of a top-up, in proportion to what is refunded now.
         let mut clawed_back = 0;
+        // Units of a top-up the refund could not take back: the history says so.
+        let mut not_taken_back: Option<i64> = None;
         if let (ProductKind::TopUp, Some(name), Some(credit), Some(user_id)) =
             (row.kind, &row.grants.ledger, row.grants.credit, row.user_id)
         {
@@ -1039,6 +1050,7 @@ pub async fn refund(
                 i64::try_from(i128::from(credit) * i128::from(amount) / i128::from(row.amount)).unwrap_or(0)
             };
             if units > 0 {
+                let user_id = claw_back_user(conn, row.id, name, user_id, money).await?;
                 conn.run(&[statement("SAVEPOINT claw_back", Vec::new())]).await?;
                 let origin = Origin::Refund(refund_id);
                 let reason = format!("Refund of {}", row.reference);
@@ -1066,9 +1078,15 @@ pub async fn refund(
                     Err(err) => {
                         tracing::error!(payment = %row.id, error = %err, "refunded top-up could not be debited");
                         conn.run(&[statement("ROLLBACK TO SAVEPOINT claw_back", Vec::new())]).await?;
+                        not_taken_back = Some(units);
                     }
                 }
             }
+        } else if let (ProductKind::TopUp, Some(_), Some(credit), None) =
+            (row.kind, &row.grants.ledger, row.grants.credit, row.user_id)
+            && credit > 0
+        {
+            not_taken_back = Some(credit);
         }
         let status = if full { PaymentStatus::Refunded } else { PaymentStatus::PartiallyRefunded };
         let mut statements = vec![
@@ -1086,10 +1104,13 @@ pub async fn refund(
             statements.push(statement(REVOKE_SQL, params![row.id]));
         }
         statements.push(statement(REVENUE_SQL, params![row.id, 0i64, 0i64, amount, 0i64]));
-        let line = match cause.detail {
+        let mut line = match cause.detail {
             Some(detail) => format!("refunded {amount}: {detail}"),
             None => format!("refunded {amount}"),
         };
+        if not_taken_back.is_some() {
+            line.push_str("; no credit was taken back: the user or the ledger no longer exists");
+        }
         statements.push(statement(EVENT_SQL, params![Uuid::now_v7(), row.id, cause.source, status, line]));
         statements.push(statement(OUTBOX_SQL, params![row.id, Uuid::now_v7(), "payment.refunded"]));
         if let Some(mail) = mail {
@@ -1118,6 +1139,54 @@ pub async fn refund(
             Err(err)
         }
     }
+}
+
+/// Whether the user is still there (an ended account's rows are under a key
+/// that names no user).
+async fn user_exists(conn: &mut Conn, user_id: Uuid) -> Result<bool, DbError> {
+    #[derive(Deserialize)]
+    struct Found {
+        found: bool,
+    }
+    let found: Vec<Found> = conn
+        .query(
+            "SELECT jsonb_build_object('found', EXISTS (SELECT 1 FROM auth.users u WHERE u.id = $1::uuid))",
+            params![user_id],
+        )
+        .await?;
+    Ok(found.first().is_some_and(|f| f.found))
+}
+
+/// Whose balance a top-up's refund takes back (billing.md "Refunds"). On a
+/// workspace ledger: the user its own credit went to (`pay:<payment>`), while
+/// they exist, since a shared balance stays with the person when the account
+/// leaves or ends; otherwise, and on a project's own ledger, the payment's.
+async fn claw_back_user(
+    conn: &mut Conn,
+    payment_id: Uuid,
+    ledger: &str,
+    payment_user: Uuid,
+    money: ledger::Money,
+) -> Result<Uuid, DbError> {
+    if !money.is_real() {
+        return Ok(payment_user);
+    }
+    #[derive(Deserialize)]
+    struct Found {
+        user_id: Uuid,
+    }
+    let found: Vec<Found> = conn
+        .query(
+            "SELECT jsonb_build_object('user_id', coalesce( \
+                (SELECT e.user_id FROM ledger.entries e \
+                   JOIN ledger.definitions d ON d.name = e.ledger AND d.scope = 'workspace' \
+                   JOIN auth.users u ON u.id = e.user_id \
+                  WHERE e.idempotency_key = $1 AND e.ledger = $2 AND e.direction = 'credit'), \
+                $3::uuid))",
+            params![Origin::Payment(payment_id).key(""), ledger, payment_user],
+        )
+        .await?;
+    Ok(found.first().map_or(payment_user, |f| f.user_id))
 }
 
 fn refund_source(cause: &Cause<'_>) -> &'static str {
