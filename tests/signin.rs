@@ -2401,6 +2401,5 @@ async fn an_unproven_address_needs_a_code_before_it_takes_an_account_over() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
     assert!(r.text.contains("This account cannot sign in."), "{}", r.text);
-    admin.close().await.ok();
     site.stack.teardown().await;
 }
