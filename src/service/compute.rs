@@ -637,6 +637,33 @@ fn check_tier(limits: crate::limits::AppLimits, change: &RuntimeChange) -> AppRe
     if errors.is_empty() { Ok(()) } else { Err(AppError::tier_limit(errors)) }
 }
 
+/// A self-hosted server has no plan limits (self-host.md "No plans, no plan limits"): what it has
+/// no room for is `422 does_not_fit` before anything changes, by the databases' fit check. The
+/// growth is probed as one piece: on one server that is exact, across several a little strict.
+async fn fits_on_the_server(
+    conn: &mut sqlx::PgConnection,
+    rt: &repo::compute::RuntimeRow,
+    replicas: i32,
+    cpu_millis: i32,
+    memory_bytes: i64,
+) -> AppResult<()> {
+    let total = |n: i32, cpu: i32, memory: i64| (i64::from(n) * i64::from(cpu), i64::from(n).saturating_mul(memory));
+    let (cpu_now, memory_now) = total(rt.replicas, rt.cpu_millis, rt.memory_bytes);
+    let (cpu_new, memory_new) = total(replicas, cpu_millis, memory_bytes);
+    let (cpu_more, memory_more) = ((cpu_new - cpu_now).max(0), (memory_new - memory_now).max(0));
+    if (cpu_more == 0 && memory_more == 0)
+        || crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more).await?
+    {
+        return Ok(());
+    }
+    let field = if replicas > rt.replicas { "replicas" } else { "resources.memory_bytes" };
+    Err(AppError::field(field, "does_not_fit").with_detail(format!(
+        "This server has no room for {} MiB more for this service, so it stays as it is. Free memory \
+         (scale down or delete something else) or choose less.",
+        memory_more / (1024 * 1024)
+    )))
+}
+
 /// `size` in a PATCH (compute.md "Compute sizes"): with platform billing on, the
 /// workspace's plan decides. Free keeps its one size (`403 plan_required`); Pro
 /// takes the included sizes at once and keeps a larger add-on size pending until
@@ -790,6 +817,9 @@ async fn apply_change(
     }
     let cpu = change.cpu_millis.unwrap_or(rt.cpu_millis);
     let memory = change.memory_bytes.unwrap_or(rt.memory_bytes);
+    if state.config.console.edition == crate::config::Edition::SelfHost {
+        fits_on_the_server(&mut *conn, &rt, change.replicas.unwrap_or(rt.replicas), cpu, memory).await?;
+    }
     repo::compute::set_runtime_settings(
         &mut *conn,
         rt.id,

@@ -422,6 +422,13 @@ pub async fn move_fits(conn: &mut PgConnection, row: &DatabaseRow, preferred: Op
     Ok(cap.fits(row, preferred, &exclude))
 }
 
+/// Whether `cpu_millis` and `memory_bytes` more find room on a node of `pool` now: the databases'
+/// fit check (database.md "Fit first"), for an app that grows on a self-hosted server.
+pub async fn room_for(conn: &mut PgConnection, pool: Pool, cpu_millis: i64, memory_bytes: i64) -> AppResult<bool> {
+    let cap = Capacity::load(conn).await?;
+    Ok(place_database(&cap.nodes, &cap.used, pool, cpu_millis, memory_bytes, &[]).is_ok())
+}
+
 /// Where `row` goes when it becomes `new` (its tier, CPU and memory).
 pub async fn plan_resize(conn: &mut PgConnection, row: &DatabaseRow, new: &DatabaseRow) -> AppResult<Resize> {
     let cap = Capacity::load(conn).await?;
