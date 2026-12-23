@@ -72,6 +72,30 @@ pub fn address_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, 
     queue(state, tenant, to, subject, &[&body, &help], "address_changed");
 }
 
+/// An address change to an address that already has an account here (or a
+/// person of the workspace) was confirmed by both halves: nothing changed;
+/// the address hears why (docs/auth-parity.md: nothing merges).
+pub fn address_taken(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("This email address already has an account at {app}"),
+            format!("Someone asked to move an account at {app} to this address, but it already has an account there."),
+            "Nothing was changed. Sign in with this address instead. If you did not ask for this, you can ignore \
+             this email."
+                .to_owned(),
+        ),
+        Lang::Id => (
+            format!("Alamat email ini sudah punya akun di {app}"),
+            format!(
+                "Ada yang meminta memindahkan akun di {app} ke alamat ini, padahal alamat ini sudah punya akun di sana."
+            ),
+            "Tidak ada yang diubah. Masuklah dengan alamat ini. Jika Anda tidak memintanya, abaikan email ini."
+                .to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "address_taken");
+}
+
 /// After a contested sign-up was confirmed (auth.md "Sign-up"): two
 /// sign-ups with different passwords, so neither password was kept; the
 /// mail offers to set one.

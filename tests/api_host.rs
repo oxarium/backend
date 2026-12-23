@@ -2314,3 +2314,24 @@ async fn resend_mails_the_waiting_halves_of_an_address_change() {
     assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
     site.stack.teardown().await;
 }
+
+/// An address change to an address that a person already has: both halves confirmed, nothing changes and nothing
+/// merges, the same answer as while a half waits, and the address hears why.
+#[tokio::test]
+async fn a_taken_address_is_told_and_nothing_changes() {
+    let site = site().await;
+    const TAKEN: &str = "taken@example.test";
+    site.stack.user(TAKEN).await;
+    ask_change(&site, TAKEN, json!({})).await;
+    let (to_new, _) = site.mail(TAKEN);
+    let (to_current, _) = site.mail(EMAIL);
+    assert_eq!(confirm_change(&site, TAKEN, &to_new).await.body["code"], "200");
+    let r = confirm_change(&site, EMAIL, &to_current).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::OK, json!("200")), "{}", r.text);
+    let at_a = format!("SELECT count(*) FROM auth.consents WHERE email = '{EMAIL}' AND project_id = '{}'", site.a_id);
+    assert_eq!(site.stack.scalar(&at_a).await, 1, "the account keeps its address");
+    let mails = site.stack.app.state.mailer.captured();
+    let told = mails.iter().rev().find(|m| m.to == TAKEN).expect("a mail");
+    assert!(told.subject.starts_with("This email address already has an account"), "{}", told.subject);
+    site.stack.teardown().await;
+}

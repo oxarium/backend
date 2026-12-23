@@ -1000,8 +1000,18 @@ async fn changed_address(
     if half.banned {
         return Err(Error::banned());
     }
-    if !half.ready || store::address_taken(conn, project, &half.new_email).await? {
+    if !half.ready {
         return Err(waits());
+    }
+    // A taken address: nothing changes and nothing merges; the answer is the
+    // same, and the address hears why.
+    let taken = || {
+        let app = &client.branding.app_name;
+        crate::enduser::notices::address_taken(state, &ctx.tenant, ctx.lang(None), &half.new_email, app);
+        waits()
+    };
+    if store::address_taken(conn, project, &half.new_email).await? {
+        return Err(taken());
     }
     let holder = match crate::enduser::member::leave(conn, project, half.holder).await? {
         crate::enduser::member::Left::Holder(holder) => holder,
@@ -1009,7 +1019,7 @@ async fn changed_address(
         crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
     };
     if !store::take_address(conn, project, holder, &half.new_email, client.id()).await? {
-        return Err(waits());
+        return Err(taken());
     }
     tracing::info!(%project, "an account took a new address");
     if let Some(old) = half.old_email.as_deref().filter(|old| *old != half.new_email) {
