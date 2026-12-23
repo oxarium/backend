@@ -327,7 +327,7 @@ fn scram(iterations: i32, salt: &[u8], stored_key: &[u8], server_key: &[u8]) -> 
     }
 }
 
-fn route_of(row: &repo::databases::RouteRow) -> Route {
+fn route_of(row: &repo::databases::RouteRow, edition: crate::config::Edition) -> Route {
     let tier = DatabaseTier::parse(&row.tier).unwrap_or(DatabaseTier::Free);
     let upstream = match (row.instance_id, row.node_id, &row.address, &row.overlay_address) {
         (Some(instance_id), Some(node_id), Some(address), Some(overlay)) => Some(Upstream {
@@ -346,7 +346,7 @@ fn route_of(row: &repo::databases::RouteRow) -> Route {
         upstream,
         pool: Pool {
             size: spec::pool_size(tier),
-            max_clients: spec::MAX_CLIENTS,
+            max_clients: spec::max_clients(edition, tier),
             platform: spec::platform_share(tier),
         },
         roles: BTreeMap::new(),
@@ -462,7 +462,7 @@ async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
                 if let Some(done) = current.take() {
                     flush(&mut out, done)?;
                 }
-                current = Some(route_of(&row));
+                current = Some(route_of(&row, state.config.console.edition));
             }
             if let Some(route) = current.as_mut() {
                 add_credential(state, route, row, platform)?;
