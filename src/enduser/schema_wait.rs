@@ -30,7 +30,8 @@ struct Wait {
 /// The waits of this replica, per workspace.
 #[derive(Default)]
 pub struct SchemaWaits {
-    waits: std::sync::Mutex<HashMap<Uuid, Wait>>,
+    /// Per workspace and the migration waited for.
+    waits: std::sync::Mutex<HashMap<(Uuid, &'static str), Wait>>,
 }
 
 /// One waiting request; leaving the wait counts it out.
@@ -46,12 +47,18 @@ impl SchemaWaits {
     /// Waits until the workspace's Workspace DB has the sign-in schema the
     /// code needs. `false`: not within [`WAIT`], or too many wait already.
     pub async fn wait(&self, state: &AppState, workspace_id: Uuid) -> bool {
+        self.wait_for(state, workspace_id, super::schema::LATEST).await
+    }
+
+    /// [`Self::wait`] for another system migration of the Workspace DB (one
+    /// that the same update applies after the sign-in schema, as billing's).
+    pub async fn wait_for(&self, state: &AppState, workspace_id: Uuid, migration: &'static str) -> bool {
         let (mut ready, waiting) = {
             let mut waits = self.waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let wait = waits.entry(workspace_id).or_insert_with(|| {
+            let wait = waits.entry((workspace_id, migration)).or_insert_with(|| {
                 let (tx, rx) = watch::channel(false);
                 let waiting = Arc::new(AtomicUsize::new(0));
-                tokio::spawn(look(state.clone(), workspace_id, tx, waiting.clone()));
+                tokio::spawn(look(state.clone(), workspace_id, migration, tx, waiting.clone()));
                 Wait { ready: rx, waiting }
             });
             if wait.waiting.fetch_add(1, Ordering::AcqRel) >= MAX_WAITING {
@@ -65,19 +72,25 @@ impl SchemaWaits {
         matches!(answer, Ok(Ok(_)))
     }
 
-    fn done(&self, workspace_id: Uuid) {
-        self.waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&workspace_id);
+    fn done(&self, workspace_id: Uuid, migration: &'static str) {
+        self.waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&(workspace_id, migration));
     }
 }
 
 /// The workspace's one look: every [`LOOK`] until the schema is there, or
 /// until nobody waits any more after the first [`WAIT`]; then the next
 /// request starts a new one.
-async fn look(state: AppState, workspace_id: Uuid, ready: watch::Sender<bool>, waiting: Arc<AtomicUsize>) {
+async fn look(
+    state: AppState,
+    workspace_id: Uuid,
+    migration: &'static str,
+    ready: watch::Sender<bool>,
+    waiting: Arc<AtomicUsize>,
+) {
     let started = tokio::time::Instant::now();
     while started.elapsed() < WAIT || waiting.load(Ordering::Acquire) > 0 {
         tokio::time::sleep(LOOK).await;
-        let found = crate::repo::enduser::workspace_database(&state.db, workspace_id, super::schema::LATEST).await;
+        let found = crate::repo::enduser::workspace_database(&state.db, workspace_id, migration).await;
         if let Ok(Some((_, status, true))) = found
             && status == "ready"
         {
@@ -85,5 +98,5 @@ async fn look(state: AppState, workspace_id: Uuid, ready: watch::Sender<bool>, w
             break;
         }
     }
-    state.enduser.schema_waits.done(workspace_id);
+    state.enduser.schema_waits.done(workspace_id, migration);
 }

@@ -73,24 +73,38 @@ pub async fn money_of(state: &AppState, workspace_id: Uuid, owner: &SecretKeyOwn
 /// ([`crate::db::migrations::ENDED_ACCOUNTS`]: lists and events name an
 /// ended account through `auth_private.ended_accounts`): `409 auth_disabled`
 /// without end-user sign-in, `409 database_not_ready` while the database or
-/// its migrations are not there yet.
+/// its migrations are not there yet. While an update applies them, the
+/// request first waits for them (`enduser::schema_wait`, up to 10 s).
 pub async fn workspace_db_ref(state: &AppState, workspace_id: Uuid) -> AppResult<String> {
     if let Some(cached) = state.billing.refs.get(&workspace_id) {
         return Ok(cached);
     }
-    let epoch = state.billing.refs.epoch();
     let enabled = crate::repo::enduser::settings(&state.db, workspace_id).await?.is_some_and(|s| s.enabled);
     if !enabled {
         return Err(AppError::auth_disabled());
     }
     let migration = crate::db::migrations::ENDED_ACCOUNTS;
-    match crate::repo::enduser::workspace_database(&state.db, workspace_id, migration).await? {
-        Some((db_ref, status, true)) if status == "ready" => {
-            state.billing.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
-            Ok(db_ref)
+    let mut waited = false;
+    loop {
+        let epoch = state.billing.refs.epoch();
+        match crate::repo::enduser::workspace_database(&state.db, workspace_id, migration).await? {
+            Some((db_ref, status, true)) if status == "ready" => {
+                state.billing.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
+                return Ok(db_ref);
+            }
+            // An update is applying its migrations: wait for them once, as
+            // sign-in does, holding no connection (an app's debit, a
+            // provider's notification are answered after it, not refused).
+            Some((db_ref, status, false)) if status == "ready" && !waited => {
+                crate::enduser::wake_for_schema(state, workspace_id, db_ref, "billing");
+                waited = true;
+                if !state.enduser.schema_waits.wait_for(state, workspace_id, migration).await {
+                    return Err(AppError::workspace_db_not_ready(false));
+                }
+            }
+            Some((_, status, _)) => return Err(AppError::workspace_db_not_ready(status == "failed")),
+            None => return Err(AppError::workspace_db_not_ready(false)),
         }
-        Some((_, status, _)) => Err(AppError::workspace_db_not_ready(status == "failed")),
-        None => Err(AppError::workspace_db_not_ready(false)),
     }
 }
 
