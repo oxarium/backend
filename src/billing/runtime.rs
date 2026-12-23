@@ -42,6 +42,28 @@ const PROOF_MAX: usize = 5 * 1024 * 1024;
 const PROOF_BODY_MAX: usize = PROOF_MAX + 16 * 1024;
 /// Provider notifications (billing.md "Limits").
 const NOTIFICATION_MAX: usize = 256 * 1024;
+/// Bodies of these sizes read at once on this replica: proofs and
+/// notifications are buffered whole, and the sign-in listener's 2 048
+/// requests in flight must fit in its memory (4 × 5 MiB, 64 × 256 KiB).
+const PROOFS_AT_ONCE: usize = 4;
+const NOTIFICATIONS_AT_ONCE: usize = 64;
+
+fn at_once(n: usize) -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(n))
+}
+
+/// At most the semaphore's number of these requests at once, taken before
+/// the body is read; over it `503 overloaded` with `Retry-After`.
+async fn few(
+    State(slots): State<Arc<tokio::sync::Semaphore>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match slots.try_acquire() {
+        Ok(_slot) => next.run(req).await,
+        Err(_) => AppError::overloaded().into_response(),
+    }
+}
 
 pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
@@ -54,12 +76,22 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/ledgers/{ledger}/credit", post(ledger_credit))
         .route("/v1/ledgers/{ledger}/debit", post(ledger_debit))
         .route("/v1/ledgers/{ledger}/entries", get(ledger_entries))
-        .route("/webhooks/{connection_id}", post(provider_notification).layer(DefaultBodyLimit::max(NOTIFICATION_MAX)))
+        .route(
+            "/webhooks/{connection_id}",
+            post(provider_notification)
+                .layer(DefaultBodyLimit::max(NOTIFICATION_MAX))
+                .layer(axum::middleware::from_fn_with_state(at_once(NOTIFICATIONS_AT_ONCE), few)),
+        )
         .route("/pay/{token}", get(pay_page))
         .route("/pay/{token}/method", post(pay_method))
         .route("/pay/{token}/status", get(pay_status))
         .route("/pay/{token}/qr", get(pay_qr))
-        .route("/pay/{token}/proof", post(pay_proof).layer(DefaultBodyLimit::max(PROOF_BODY_MAX)))
+        .route(
+            "/pay/{token}/proof",
+            post(pay_proof)
+                .layer(DefaultBodyLimit::max(PROOF_BODY_MAX))
+                .layer(axum::middleware::from_fn_with_state(at_once(PROOFS_AT_ONCE), few)),
+        )
         .route("/receipts/{token}", get(receipt_page))
         .route("/renew/{token}", get(renew_page).post(renew_submit))
         .layer(axum::middleware::from_fn(crate::http::inflight::shed_pool_timeouts))
