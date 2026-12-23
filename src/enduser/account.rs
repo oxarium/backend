@@ -614,11 +614,25 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
     if check.user_failures >= USER_FAILURES {
         return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
     }
+    // No connection is held while hashing (auth.md "Cost per operation").
+    let Me { conn, session, lang } = me;
+    drop(conn);
     let verified = match state.passwords.verify(password, check.hash).await {
         Ok(v) => v,
         Err(err) => return failure_page(&ctx, lang, err),
     };
-    if !verified.valid {
+    let mut me = match connect(&state, ctx.tenant.workspace_id).await {
+        Ok(conn) => Me { conn, session, lang },
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    // Parallel failures may have been written while it hashed: a right
+    // password over the limits counts like a wrong one.
+    let still_under = !verified.valid
+        || match store::password_check(&mut me.conn, &email, &user_key, &address_key).await {
+            Ok(now) => now.user_failures < USER_FAILURES && now.address_failures < ADDRESS_FAILURES,
+            Err(err) => return failure_page(&ctx, lang, err.into()),
+        };
+    if !verified.valid || !still_under {
         if let Err(err) = store::password_failed(&mut me.conn, &user_key, &address_key).await {
             return failure_page(&ctx, lang, err.into());
         }
@@ -821,9 +835,16 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         let text = crate::enduser::pages::t(me.lang, T::WeakPassword);
         return again(&state, &ctx, &mut me, text, StatusCode::BAD_REQUEST).await;
     }
+    // No connection is held while hashing (auth.md "Cost per operation").
+    let Me { conn, session, lang } = me;
+    drop(conn);
     let hash = match state.passwords.hash(password).await {
         Ok(hash) => hash,
-        Err(err) => return failure_page(&ctx, me.lang, err),
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    let mut me = match connect(&state, ctx.tenant.workspace_id).await {
+        Ok(conn) => Me { conn, session, lang },
+        Err(err) => return failure_page(&ctx, lang, err),
     };
     let user_id = me.session.user.id;
     let result = me
