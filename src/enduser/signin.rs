@@ -149,6 +149,30 @@ pub fn password_acceptable(password: &str, email: &str) -> bool {
     !(local.chars().count() >= 3 && lower.contains(local))
 }
 
+/// Why a new password of a project's API is weak, as GoTrue's
+/// `weak_password.reasons` (auth.md "Sign-up"): `length` below the
+/// project's `min_length` (or above the maximum), `pwned` for the common
+/// list or one repeated character, `characters` for the address's local
+/// part. Empty: acceptable.
+pub fn weak_reasons(password: &str, email: &str, min_length: usize) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    let length = password.chars().count();
+    if length < min_length.max(PASSWORD_MIN) || length > PASSWORD_MAX {
+        reasons.push("length");
+    }
+    let lower = password.to_lowercase();
+    let mut chars = lower.chars();
+    let first = chars.next();
+    if chars.all(|c| Some(c) == first) || COMMON.contains(&lower.as_str()) || COMMON_LIST.contains(&lower) {
+        reasons.push("pwned");
+    }
+    let local = email.split('@').next().unwrap_or("");
+    if local.chars().count() >= 3 && lower.contains(local) {
+        reasons.push("characters");
+    }
+    reasons
+}
+
 /// The page's flow (optional: a sign-in may start on the bare page) and
 /// the client it names.
 struct Context {
@@ -1008,6 +1032,14 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_reasons_name_each_rule() {
+        assert!(weak_reasons("violet-lantern-orbit", "ana@example.test", 10).is_empty());
+        assert_eq!(weak_reasons("violet-lan", "ana@example.test", 12), ["length"]);
+        assert_eq!(weak_reasons("Password123", "ana@example.test", 10), ["pwned"]);
+        assert_eq!(weak_reasons("my-anastasia-pw", "anastasia@example.test", 10), ["characters"]);
+    }
 
     #[test]
     fn password_rules() {

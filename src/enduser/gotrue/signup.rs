@@ -1,0 +1,287 @@
+//! `POST /auth/v1/signup` (`signUp`, auth.md "Phase A client calls (A4)",
+//! "Sign-up"; docs/auth-parity.md "Case / Result").
+//!
+//! One function builds the answer, from the request and an id, and reads
+//! nothing for it: an address that has an account here, a sign-up that
+//! waits, a person only, or nobody, all get the same fields. Only the
+//! account this call creates has its real id in it (rule 6).
+
+use axum::body::Bytes;
+use axum::extract::{RawQuery, State};
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use super::{
+    Error, LinkFlow, SCOPE, answer, body, client, env_of, methods, pkce_of, query, redirect_of, signed_in, signup_open,
+};
+use crate::domain::EnvironmentKind;
+use crate::enduser::clients::Client;
+use crate::enduser::connect;
+use crate::enduser::flow::{new_token, token_hash};
+use crate::enduser::mail::Purpose;
+use crate::enduser::session::Proof;
+use crate::enduser::signin::{self, CodeError, CodeRequest};
+use crate::enduser::store::{self, NewAccount, NewSignup, User};
+use crate::enduser::web::{self, Ctx};
+use crate::state::AppState;
+
+#[derive(Deserialize)]
+struct SignupBody {
+    email: Option<String>,
+    password: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+}
+
+/// Why a sign-up is refused.
+enum Refused {
+    Gotrue(Error),
+    /// `422 weak_password` with its reasons.
+    Weak(Vec<&'static str>, usize),
+}
+
+impl From<Error> for Refused {
+    fn from(err: Error) -> Self {
+        Self::Gotrue(err)
+    }
+}
+
+impl From<crate::wsdb::DbError> for Refused {
+    fn from(err: crate::wsdb::DbError) -> Self {
+        Self::Gotrue(err.into())
+    }
+}
+
+impl From<crate::error::AppError> for Refused {
+    fn from(err: crate::error::AppError) -> Self {
+        Self::Gotrue(err.into())
+    }
+}
+
+pub(super) async fn signup(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    RawQuery(raw): RawQuery,
+    raw_body: Bytes,
+) -> Response {
+    match run(&state, &ctx, raw.as_deref(), &raw_body).await {
+        Ok(body) => answer(StatusCode::OK, &body),
+        Err(Refused::Gotrue(err)) => err.into_response(),
+        Err(Refused::Weak(reasons, min)) => {
+            let msg = format!("Password should be at least {min} characters, common and guessable ones are refused.");
+            answer(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({ "code": "weak_password", "error_code": "weak_password", "msg": msg,
+                         "weak_password": { "reasons": reasons } }),
+            )
+        }
+    }
+}
+
+fn refuse(code: &'static str, msg: &'static str) -> Refused {
+    Refused::Gotrue(Error::new(StatusCode::UNPROCESSABLE_ENTITY, code, msg))
+}
+
+async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) -> Result<Value, Refused> {
+    let client = client(state, ctx).await?;
+    let b: SignupBody = body(raw_body)?;
+    let metadata = match b.data {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(_) => return Err(Error::validation("data must be an object").into()),
+    };
+    let Some(raw_email) = b.email.as_deref().filter(|e| !e.is_empty()) else {
+        // No address: an anonymous sign-in (comes with its own commit).
+        if b.password.is_none() && !client.row.anonymous {
+            return Err(refuse("anonymous_provider_disabled", "Anonymous sign-ins are disabled"));
+        }
+        return Err(Error::validation("To sign up, please provide your email").into());
+    };
+    if !methods(ctx, &client).password {
+        return Err(refuse("email_provider_disabled", "Email signups are disabled"));
+    }
+    let email = web::email(raw_email)
+        .ok_or_else(|| refuse("email_address_invalid", "Unable to validate email address: invalid format"))?;
+    let password = b.password.filter(|p| !p.is_empty()).ok_or(Error::validation("Signup requires a valid password"))?;
+    let min = usize::try_from(client.row.password_min_length).unwrap_or(signin::PASSWORD_MIN);
+    let reasons = signin::weak_reasons(&password, &email, min);
+    if !reasons.is_empty() {
+        return Err(Refused::Weak(reasons, min));
+    }
+    if !signup_open(ctx, &client) {
+        return Err(refuse("signup_disabled", "Signups not allowed for this instance"));
+    }
+    if state.enduser.limits.signups.check(&ctx.ip).is_err() {
+        crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "signups");
+        return Err(Error::rate_limited().into());
+    }
+    let redirect = redirect_of(ctx, &client, query(raw).get("redirect_to").map(String::as_str))?;
+    let pkce = pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())?;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let confirm = client.row.confirm_email;
+    // Counted before anything is looked up: the same for every address.
+    if confirm && store::mail_too_soon(&mut conn, &email).await? {
+        return Err(Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "over_email_send_rate_limit",
+            "Email rate limit exceeded",
+        )
+        .into());
+    }
+    // Always one hash: the time does not tell what the address has.
+    let hash = state.passwords.hash(password.clone()).await?;
+    let look = store::signup_look(&mut conn, client.row.project_id, &email).await?;
+    let project = client.row.project_id;
+    let preview = env_of(ctx) == EnvironmentKind::Preview;
+    let new_account = |hash: Option<&str>| NewAccount {
+        project,
+        email: &email,
+        metadata: &metadata,
+        password_hash: hash,
+        scopes: SCOPE,
+        preview,
+    };
+
+    if !confirm {
+        // Confirmations off: a session at once, for an address nobody
+        // confirmed; a known address is GoTrue's `user_already_exists`.
+        if look.account {
+            return Err(refuse("user_already_exists", "User already registered"));
+        }
+        let made = store::create_account(&mut conn, &ctx.macs, &new_account(Some(&hash)))
+            .await?
+            .ok_or_else(|| refuse("user_already_exists", "User already registered"))?;
+        if made.banned {
+            return Err(Error::banned().into());
+        }
+        let holder = holder_user(made.holder, &email);
+        let proof = Proof { user: &holder, amr: "pwd", limits: None, rehash: None };
+        return Ok(signed_in(state, ctx, &mut conn, &client, proof, env_of(ctx)).await?);
+    }
+
+    let flow = |challenge: Option<Uuid>| LinkFlow {
+        c: client.id().to_owned(),
+        r: redirect.clone(),
+        e: env_of(ctx).as_str().to_owned(),
+        ch: pkce.clone(),
+        n: false,
+        p: ctx.preview(),
+        s: challenge,
+    };
+    // The one check of this attempt, in every case, so the time is the
+    // same: against the newest waiting password, else a dummy.
+    let waiting_hash = look.waiting.as_ref().and_then(|w| w.hash.clone());
+    let same = state.passwords.verify(password, waiting_hash).await?.valid;
+    let signup_mail = |challenge| mail(state, ctx, &client, &email, flow(Some(challenge)), Purpose::SignUp);
+    if look.person && pkce.is_none() {
+        // Without PKCE nothing could tell the person from a stranger as the
+        // mail comes back: the mail holds a sign-in for the person instead.
+        mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
+    } else if let Some(waiting) = &look.waiting {
+        if same {
+            signup_mail(waiting.id).await?;
+        } else {
+            // Another password: two parties may be signing up. Each waits in
+            // its own challenge; a confirmation outside starts neither.
+            let challenge = Uuid::now_v7();
+            let signup = NewSignup {
+                id: challenge,
+                project,
+                holder: waiting.holder,
+                email: &email,
+                password_hash: &hash,
+                pkce: pkce.as_deref(),
+                metadata: &metadata,
+            };
+            store::create_signup(&mut conn, &signup).await?;
+            store::contest_signups(&mut conn, project, &email).await?;
+            signup_mail(challenge).await?;
+        }
+    } else if look.account {
+        // An account here: nothing changes; the mail offers a sign-in.
+        mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
+    } else if let Some(made) = store::create_account(&mut conn, &ctx.macs, &new_account(None)).await? {
+        let challenge = Uuid::now_v7();
+        let signup = NewSignup {
+            id: challenge,
+            project,
+            holder: made.holder,
+            email: &email,
+            password_hash: &hash,
+            pkce: pkce.as_deref(),
+            metadata: &metadata,
+        };
+        store::create_signup(&mut conn, &signup).await?;
+        signup_mail(challenge).await?;
+        return Ok(user_answer(made.id, &email, &metadata));
+    } else {
+        // Made in the meantime by another call: as for a known address.
+        mail(state, ctx, &client, &email, flow(None), Purpose::SignIn).await?;
+    }
+    Ok(user_answer(Uuid::now_v7(), &email, &metadata))
+}
+
+/// The holder of a new account as the session needs it.
+fn holder_user(id: Uuid, email: &str) -> User {
+    User { id, email: email.to_owned(), email_verified: false, name: None, picture: None, status: "active".to_owned() }
+}
+
+/// Mails a code and a link for `flow`; a mail not sent for its limits is
+/// the same answer.
+async fn mail(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    flow: LinkFlow,
+    purpose: Purpose,
+) -> Result<(), Refused> {
+    let request = CodeRequest {
+        code_id: Uuid::now_v7(),
+        email,
+        purpose,
+        flow: &flow.encode(),
+        browser_hash: &token_hash(&new_token()?),
+        // The account exists (it may have no person).
+        allow_new: true,
+        lang: ctx.lang(None),
+        app: &client.branding.app_name,
+        link_path: "/auth/v1/verify",
+    };
+    match signin::mail_code(state, ctx, &request).await {
+        Ok(_) => Ok(()),
+        Err(CodeError::Mail) => Err(Error::unavailable().into()),
+        Err(CodeError::App(err)) => Err(err.into()),
+    }
+}
+
+/// GoTrue's user of a sign-up that waits: built from the request and `id`
+/// alone.
+fn user_answer(id: Uuid, email: &str, data: &Value) -> Value {
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+    let identity_data = json!({ "sub": id, "email": email, "email_verified": false, "phone_verified": false });
+    let mut metadata = data.clone();
+    if let (Some(m), Some(i)) = (metadata.as_object_mut(), identity_data.as_object()) {
+        for (k, v) in i {
+            m.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    json!({
+        "id": id, "aud": "authenticated", "role": "authenticated", "email": email, "phone": "",
+        "confirmation_sent_at": now,
+        "app_metadata": { "provider": "email", "providers": ["email"] },
+        "user_metadata": metadata,
+        "identities": [{
+            "identity_id": Uuid::now_v7(), "id": id, "user_id": id, "identity_data": identity_data,
+            "provider": "email", "last_sign_in_at": now, "created_at": now, "updated_at": now, "email": email,
+        }],
+        "created_at": now, "updated_at": now, "is_anonymous": false,
+    })
+}

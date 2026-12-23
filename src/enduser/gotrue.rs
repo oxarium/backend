@@ -49,6 +49,8 @@ use crate::state::AppState;
 use crate::wsdb::{Conn, statement};
 
 /// Every token of the adapter carries these scopes.
+mod signup;
+
 const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
@@ -61,6 +63,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/v1/token", post(token_grant))
         .route("/auth/v1/otp", post(otp))
+        .route("/auth/v1/signup", post(signup::signup))
         .route("/auth/v1/verify", get(link_page).post(verify_otp))
         .route("/auth/v1/verify/link", post(link))
         .route("/auth/v1/user", get(user))
@@ -251,6 +254,24 @@ async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
 
 fn methods(ctx: &Ctx, client: &Client) -> Methods {
     client.methods(Methods::of(&ctx.tenant.settings))
+}
+
+/// Whether an account of `project` waits for `email` without a person.
+async fn account_waits(state: &AppState, ctx: &Ctx, project: Uuid, email: &str) -> Result<bool, Error> {
+    #[derive(Deserialize)]
+    struct Waits {
+        waits: bool,
+    }
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let w: Waits = conn
+        .query_one(
+            "SELECT jsonb_build_object('waits', EXISTS (SELECT 1 FROM auth.consents c \
+                                                        JOIN auth.users h ON h.id = c.user_id \
+                                                       WHERE c.project_id = $1 AND c.email = $2 AND h.email IS NULL))",
+            params![project, email],
+        )
+        .await?;
+    Ok(w.waits)
 }
 
 /// Whether the project's API creates accounts: its own `signup`, else the
@@ -573,6 +594,9 @@ struct LinkFlow {
     /// other address.
     #[serde(default)]
     p: Option<Uuid>,
+    /// The waiting sign-up (`auth_private.challenges`) this mail confirms.
+    #[serde(default)]
+    s: Option<Uuid>,
 }
 
 impl LinkFlow {
@@ -609,7 +633,12 @@ const fn yes() -> bool {
 
 /// A PKCE challenge as supabase-js sends it: S256, base64url of 32 bytes.
 fn challenge_of(b: &OtpBody) -> Result<Option<String>, Error> {
-    match (b.code_challenge.as_deref(), b.code_challenge_method.as_deref()) {
+    pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())
+}
+
+/// [`challenge_of`] of any body.
+fn pkce_of(challenge: Option<&str>, method: Option<&str>) -> Result<Option<String>, Error> {
+    match (challenge, method) {
         (None | Some(""), _) => Ok(None),
         (Some(c), Some(m)) if m.eq_ignore_ascii_case("s256") => {
             let ok = c.len() == 43 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
@@ -638,6 +667,7 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             ch: challenge_of(&b)?,
             n: b.create_user && signup_open(&ctx, &client),
             p: ctx.preview(),
+            s: None,
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -647,7 +677,10 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             flow: &flow.encode(),
             // Not bound to a browser (auth.md); no browser hash matches it.
             browser_hash: &token_hash(&new_token()?),
-            allow_new: flow.n,
+            // An account that waits here for the address (no person yet)
+            // may sign in although sign-up is closed: no sign-up. The
+            // answer is the same either way (rule 6).
+            allow_new: flow.n || account_waits(&state, &ctx, client.row.project_id, &email).await?,
             lang,
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
@@ -710,6 +743,16 @@ async fn verified_user(
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
     }
+    // A sign-up's confirmation: outside (a typed code, a link), so the
+    // account's address is confirmed and its waiting password starts, but
+    // it joins no person (docs/auth-parity.md rule 2).
+    if let Some(signup) = flow.s {
+        return match store::confirm_signup(conn, signup, project, &code.email).await? {
+            Some(user) if user.active() => Ok(user),
+            Some(_) => Err(Error::banned()),
+            None => Err(Error::otp_expired()),
+        };
+    }
     match store::user_by_verified_email(conn, &ctx.macs, &code.email, flow.n, "email", Some(project)).await? {
         Some(user) if user.active() => {
             match crate::enduser::member::join_waiting(conn, project, user.id, &user.email).await? {
@@ -735,7 +778,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
-        if !matches!(b.kind.as_deref(), Some("email" | "magiclink")) {
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup")) {
             return Err(Error::validation("Only email codes are supported"));
         }
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::otp_expired())?;
@@ -748,6 +791,11 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
         let flow =
             LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
+        // "`type` picks, the row decides": a sign-up's code with `signup`
+        // or `email`, a sign-in's with `email`, `magiclink` or `signup`.
+        if flow.s.is_some() && b.kind.as_deref() == Some("magiclink") {
+            return Err(Error::otp_expired());
+        }
         if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
@@ -992,6 +1040,7 @@ mod tests {
             ch: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
             n: true,
             p: Some(Uuid::now_v7()),
+            s: None,
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));
