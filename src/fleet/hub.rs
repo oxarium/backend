@@ -100,6 +100,15 @@ pub async fn resync(state: &AppState) {
     }
 }
 
+/// The generations of nodes, database routes and HTTP routes read again, in
+/// one background turn (`turns.rs`).
+async fn resync_all(state: &AppState) {
+    let _turn = state.turns.take().await;
+    resync(state).await;
+    crate::db::routes::resync(state).await;
+    crate::compute::routes::resync(state).await;
+}
+
 /// LISTEN loop: wakes long-polls and the scheduler for changes made by any
 /// replica. Runs until the task is aborted.
 pub async fn run_listener(state: AppState) {
@@ -134,9 +143,7 @@ pub async fn run_listener(state: AppState) {
             continue;
         }
         // Anything published while we were not listening.
-        resync(&state).await;
-        crate::db::routes::resync(&state).await;
-        crate::compute::routes::resync(&state).await;
+        resync_all(&state).await;
         state.fleet.kick_scheduler();
         loop {
             tokio::select! {
@@ -149,14 +156,21 @@ pub async fn run_listener(state: AppState) {
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.databases.routes.publish(generation),
-                                Err(_) => crate::db::routes::resync(&state).await,
+                                Err(_) => {
+                                    let _turn = state.turns.take().await;
+                                    crate::db::routes::resync(&state).await;
+                                }
                             }
                         } else if notification.channel() == repo::compute::HTTP_ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.compute.routes.publish(generation),
-                                Err(_) => crate::compute::routes::resync(&state).await,
+                                Err(_) => {
+                                    let _turn = state.turns.take().await;
+                                    crate::compute::routes::resync(&state).await;
+                                }
                             }
                         } else if notification.payload() == "*" {
+                            let _turn = state.turns.take().await;
                             resync(&state).await;
                         } else {
                             state.fleet.hub.publish_all(&parse_payload(notification.payload()));
@@ -165,9 +179,7 @@ pub async fn run_listener(state: AppState) {
                     Ok(None) => {
                         // The connection dropped; sqlx reconnects on the next call.
                         tracing::warn!("LISTEN connection lost; reconnecting");
-                        resync(&state).await;
-                        crate::db::routes::resync(&state).await;
-                        crate::compute::routes::resync(&state).await;
+                        resync_all(&state).await;
                         state.fleet.kick_scheduler();
                     }
                     Err(err) => {
@@ -176,9 +188,7 @@ pub async fn run_listener(state: AppState) {
                     }
                 },
                 _ = ticker.tick() => {
-                    resync(&state).await;
-                    crate::db::routes::resync(&state).await;
-                    crate::compute::routes::resync(&state).await;
+                    resync_all(&state).await;
                 }
             }
         }
