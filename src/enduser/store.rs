@@ -253,13 +253,7 @@ pub(crate) fn add_event(
 
 /// [`add_event`] for every account of the person `$1`.
 pub(crate) fn person_event(kind: &'static str, by: &'static str, way: Option<&'static str>) -> String {
-    add_event(
-        "",
-        "SELECT c.project_id, c.user_id FROM auth.consents c WHERE c.user_id = $1::uuid",
-        kind,
-        by,
-        way,
-    )
+    add_event("", "SELECT c.project_id, c.user_id FROM auth.consents c WHERE c.user_id = $1::uuid", kind, by, way)
 }
 
 /// Sets the user's password; every session of the user ends (auth.md
