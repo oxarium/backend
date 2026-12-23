@@ -839,6 +839,60 @@ GRANT SELECT ON auth.users_view, auth.user_attributes_view, auth.project_users_v
     billing.payments_view, billing.subscriptions_view, billing.entitlements_view TO "auth_reader";
 "#;
 
+/// The views of a project's logins while a consent is withdrawn
+/// (docs/auth-parity.md "Withdrawing is not deleting"): the account stays
+/// listed with its id, status and times, but without the person's
+/// address, name or picture, and without the workspace's attributes; its
+/// project's own attributes stay. Same columns as [`PROJECT_VIEWS_SQL`];
+/// the workspace's own logins see the people as before.
+pub const WITHDRAWN_VIEWS_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
+    SELECT v.id, v.email, v.name, v.created_at, v.email_verified, v.picture_url, v.status, v.last_seen_at FROM (
+        SELECT coalesce(c.subject, c.user_id) AS id,
+               CASE WHEN c.withdrawn_at IS NULL THEN c.email END AS email,
+               CASE WHEN c.withdrawn_at IS NULL THEN u.name END AS name, c.granted_at AS created_at,
+               c.email_confirmed_at IS NOT NULL AS email_verified,
+               CASE WHEN c.withdrawn_at IS NULL THEN u.picture_url END AS picture_url,
+               CASE WHEN u.status = 'banned' AND (u.banned_until IS NULL OR u.banned_until > now()) THEN 'banned'
+                    WHEN u.status <> 'deleted' AND c.banned_until > now() THEN 'banned'
+                    WHEN u.status = 'banned' THEN 'active'
+                    ELSE u.status END AS status,
+               c.last_seen_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+          JOIN auth.users u ON u.id = c.user_id
+         WHERE pr.role = current_user::text
+        UNION ALL
+        SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url,
+               CASE WHEN u.status = 'banned' AND u.banned_until <= now() THEN 'active' ELSE u.status END,
+               u.last_seen_at
+          FROM auth.users u
+         WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly')
+    ) v;
+
+CREATE OR REPLACE VIEW auth.user_attributes_view WITH (security_barrier = true) AS
+    SELECT v.user_id, v.name, v.value FROM (
+        SELECT coalesce(c.subject, c.user_id) AS user_id, a.name, ua.value
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+          JOIN auth.user_attributes ua ON ua.user_id = c.user_id
+          JOIN auth.attributes a ON a.id = ua.attribute_id
+         WHERE pr.role = current_user::text
+           AND ((a.scope = 'workspace' AND c.withdrawn_at IS NULL) OR a.project_id = c.project_id)
+        UNION ALL
+        SELECT ua.user_id, a.name, ua.value
+          FROM auth.user_attributes ua JOIN auth.attributes a ON a.id = ua.attribute_id
+         WHERE a.scope = 'workspace' AND current_user::text IN ('app', 'readonly')
+    ) v;
+
+RESET ROLE;
+"#;
+
+/// Name of [`WITHDRAWN_VIEWS_SQL`].
+pub const WITHDRAWN_VIEWS: &str = "views_0005_withdrawn";
+
 /// Each login reads its own kind of environment's payments, subscriptions and
 /// entitlements (billing.md: payments at a preview are tests): a project's
 /// login those of its production environment, its preview login those of its
