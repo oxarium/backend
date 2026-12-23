@@ -82,7 +82,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     let mut conn = oxarium_backend::enduser::connect(state, owner.workspace_id).await.unwrap();
 
     // Joining: the account is the person's now, under the same id; the holder is gone.
-    assert!(member::join(&mut conn, p, holder, person, true).await.unwrap());
+    member::join(&mut conn, p, holder, person, true).await.unwrap();
     let row: (Uuid, Option<Uuid>) = sqlx::query_as(
         "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'vera@example.test'",
     )
@@ -205,7 +205,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql)).bind(stranger).bind(q).execute(&mut admin).await.unwrap();
     }
-    assert!(member::join(&mut conn, q, stranger, target, false).await.unwrap());
+    member::join(&mut conn, q, stranger, target, false).await.unwrap();
     for table in ["auth_private.challenges", "auth_private.project_passwords"] {
         let n: i64 =
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE user_id IN ($1, $2)")))
@@ -221,9 +221,10 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     stack.teardown().await;
 }
 
-/// Until the ledger moves balances in the same transaction, a move that would leave a balance behind is refused.
+/// docs/auth-parity.md section 4: balances move with the account as entries, in the same transaction; a shared
+/// ledger's balance stays with the person on leaving.
 #[tokio::test]
-async fn a_balance_holds_a_move_back() {
+async fn balances_move_with_the_account() {
     let stack = Stack::start().await;
     let (app, owner) = (&stack.app, &stack.owner);
     let (p, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
@@ -239,27 +240,46 @@ async fn a_balance_holds_a_move_back() {
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql)).bind(holder).bind(p).execute(&mut admin).await.unwrap();
     }
+    sqlx::query("INSERT INTO ledger.definitions (name, scope) VALUES ('stars', 'workspace')")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let balance = |ledger: &'static str, user: Uuid| {
+        let stack = &stack;
+        async move {
+            let mut admin = stack.admin().await;
+            let b: Option<i64> =
+                sqlx::query_scalar("SELECT balance FROM ledger.accounts WHERE ledger = $1 AND user_id = $2")
+                    .bind(ledger)
+                    .bind(user)
+                    .fetch_optional(&mut admin)
+                    .await
+                    .unwrap();
+            b.unwrap_or(0)
+        }
+    };
     let mut conn = oxarium_backend::enduser::connect(&stack.app.state, owner.workspace_id).await.unwrap();
-    assert!(!member::join(&mut conn, p, holder, person, true).await.unwrap(), "refused");
-    let still: Uuid = sqlx::query_scalar("SELECT user_id FROM auth.consents WHERE project_id = $1")
-        .bind(p)
+    member::join(&mut conn, p, holder, person, true).await.unwrap();
+    assert_eq!(balance("coins", person).await, 5, "the holder's balance came along");
+    let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger.entries WHERE ledger = 'coins'")
         .fetch_one(&mut admin)
         .await
         .unwrap();
-    assert_eq!(still, holder, "nothing moved");
+    assert_eq!(entries, 2, "one entry out, one in");
 
-    // Leaving the same way: the person's balance in the project's ledger holds it back.
-    sqlx::query("DELETE FROM auth.users WHERE id = $1").bind(holder).execute(&mut admin).await.unwrap();
-    stack.join(p, &[person]).await;
+    // Leaving: the project's balance goes along, the shared one stays with the person.
     let other = stack.user("tia.other@example.test").await;
     let (q, _) = app.create_project(&owner.auth, owner.workspace_id, "Blog").await;
     stack.join(q, &[person, other]).await;
-    sqlx::query("INSERT INTO ledger.accounts (ledger, user_id, balance) VALUES ('coins', $1, 3)")
+    sqlx::query("INSERT INTO ledger.accounts (ledger, user_id, balance) VALUES ('stars', $1, 3)")
         .bind(person)
         .execute(&mut admin)
         .await
         .unwrap();
-    assert_eq!(member::leave(&mut conn, p, person).await.unwrap(), Left::HeldBalance);
+    let Left::Holder(new) = member::leave(&mut conn, p, person).await.unwrap() else { panic!("a holder") };
+    assert_eq!(balance("coins", new).await, 5);
+    assert_eq!(balance("coins", person).await, 0);
+    assert_eq!(balance("stars", person).await, 3);
     admin.close().await.ok();
     stack.teardown().await;
 }

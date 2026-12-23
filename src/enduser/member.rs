@@ -11,6 +11,7 @@
 
 use uuid::Uuid;
 
+use crate::billing::ledger::{BalanceMove, move_balances};
 use crate::params;
 use crate::wsdb::{Conn, DbResult, statement};
 
@@ -39,8 +40,7 @@ pub const PERSON_TABLES: &[&str] = &["auth_private.passwords", "auth_private.dev
 pub const OTHER_TABLES: &[&str] = &["auth.consents", "auth.user_attributes", "auth_private.sessions"];
 
 /// Balances and their entries: they move as entries, never rewritten, by
-/// `billing::ledger::move_balances` (until it is there, a move with a
-/// balance is refused).
+/// [`move_balances`] in the same transaction.
 pub const LEDGER_TABLES: &[&str] =
     &["ledger.accounts", "ledger.entries", "ledger.preview_accounts", "ledger.preview_entries"];
 
@@ -160,41 +160,20 @@ async fn run(conn: &mut Conn, statements: &[(String, Vec<Option<String>>)]) -> D
     conn.run(&pipeline).await.map(|_| ())
 }
 
-/// Joins the account of `project` held by `holder` to `person`, and deletes
-/// the holder once it holds no account. One transaction. `false`: refused,
-/// the holder has a balance, which nothing moves yet (`move_balances` of the
-/// ledger comes in the same transaction once it is there); logged.
-pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vouched: bool) -> DbResult<bool> {
-    #[derive(serde::Deserialize)]
-    struct Held {
-        held: bool,
-    }
-    let results = conn
-        .run(&[
-            statement("BEGIN", Vec::new()),
-            statement("SELECT 1 FROM auth.users WHERE id IN ($1, $2) ORDER BY id FOR UPDATE", params![holder, person]),
-            statement(
-                "SELECT jsonb_build_object('held', EXISTS (SELECT 1 FROM ledger.accounts \
-                                                           WHERE user_id = $1 AND balance <> 0))",
-                params![holder],
-            ),
-        ])
-        .await?;
-    let held = results.last().map(crate::wsdb::rows::<Held>).transpose()?.and_then(|r| r.into_iter().next());
-    if held.is_none_or(|h| h.held) {
-        conn.rollback().await?;
-        tracing::warn!(%project, %holder, "join refused: the holder has a balance, which cannot move yet");
-        return Ok(false);
-    }
+/// Joins the account of `project` held by `holder` to `person`, with its
+/// balances ([`move_balances`]: all of the holder's; a debt only when
+/// `vouched`, else written off), and deletes the holder once it holds no
+/// account. One transaction.
+pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vouched: bool) -> DbResult<()> {
     let mut statements = move_statements(project, holder, person, Direction::Join { vouched });
+    statements.extend(move_balances(project, holder, Some(person), BalanceMove::Join { vouched }));
     statements.push((
         "DELETE FROM auth.users u WHERE u.id = $1 AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1)"
             .to_owned(),
         params![holder],
     ));
-    run(conn, &statements).await?;
-    conn.commit().await?;
-    Ok(true)
+    // One pipeline: one transaction, the lock first.
+    run(conn, &statements).await
 }
 
 /// "Nothing but this account" (docs/auth-parity.md "How leaving is stored"):
@@ -228,9 +207,6 @@ pub enum Left {
     Kept,
     /// No account of `person` in `project`.
     NoAccount,
-    /// Refused: the person has a balance in a ledger of the project, which
-    /// nothing moves yet; logged.
-    HeldBalance,
 }
 
 /// Makes the account of `project` leave `person`. A ban of the person that
@@ -243,13 +219,10 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
     struct Found {
         account: bool,
         alone: bool,
-        held: bool,
     }
     let ask = format!(
         "SELECT jsonb_build_object( \
            'account', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2), \
-           'held', EXISTS (SELECT 1 FROM ledger.accounts la JOIN ledger.definitions d ON d.name = la.ledger \
-                            WHERE la.user_id = $1 AND d.project_id = $2 AND la.balance <> 0), \
            'alone', {})",
         nothing_but_this_account()
     );
@@ -278,11 +251,6 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
         conn.commit().await?;
         return Ok(Left::Kept);
     }
-    if found.held {
-        conn.rollback().await?;
-        tracing::warn!(%project, %person, "leave refused: a balance of the project's ledger cannot move yet");
-        return Ok(Left::HeldBalance);
-    }
     let holder = Uuid::now_v7();
     // Only a ban that still lasts goes along, with all three columns.
     let lasting = format!("{} = 'banned'", crate::enduser::store::PERSON_STATUS);
@@ -298,6 +266,8 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
         params![holder, person],
     )];
     statements.extend(move_statements(project, person, holder, Direction::Leave));
+    // The balances of the project's own ledgers go along; shared ones stay.
+    statements.extend(move_balances(project, person, Some(holder), BalanceMove::Leave));
     run(conn, &statements).await?;
     conn.commit().await?;
     Ok(Left::Holder(holder))
@@ -308,11 +278,8 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
 pub enum Ended {
     /// The account and every row of it in the project are gone.
     Ended,
-    /// No row of `user` in the project.
+    /// No account of `user` in the project.
     NoAccount,
-    /// Refused: payments, subscriptions, entitlements or ledger rows of the
-    /// project, which the billing side does not end yet; logged.
-    HeldBilling,
 }
 
 /// The statements that end what each of `users` (persons or holders) has
@@ -323,10 +290,12 @@ pub enum Ended {
 /// project; then the account and every row of the project's tables under
 /// the user go, also old rows of an earlier account, so that a next account
 /// finds none of them; the user's sessions of the project's API; and a
-/// holder with nothing left. What stays for the books is billing's, moved to
-/// `key` by its own statements (see [`end_account`]).
+/// holder with nothing left. What stays for the books (payments, their
+/// subscriptions, the project's ledger entries) moves to `key` by
+/// `billing::ending::end_accounts`, in the same pipeline.
 pub fn end_statements(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(String, Vec<Option<String>>)> {
     // `$2`: the users, `$3`: their keys, in the same order, as text lists.
+    let (users_ids, keys_ids) = (users, keys);
     let list = |ids: &[Uuid]| ids.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",");
     let (users, keys) = (list(users), list(keys));
     const USERS: &str = "string_to_array($2, ',')::uuid[]";
@@ -347,6 +316,9 @@ pub fn end_statements(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(Stri
             params![project, users, keys],
         ),
     ];
+    // What stays for the books moves to the keys written just above; the
+    // rest of the account's billing goes (billing.ending).
+    statements.extend(crate::billing::ending::end_accounts(project, users_ids, keys_ids));
     let tables = PROJECT_TABLES.iter().filter(|t| !t.starts_with("billing."));
     let others = ["auth_private.sessions", "auth.user_attributes", "auth.consents"];
     for table in tables.chain(others.iter()) {
@@ -365,44 +337,30 @@ pub fn end_statements(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(Stri
 }
 
 /// Ends the account of `project` of `user` (docs/auth-parity.md "An account
-/// ends in one place"): `deleteUser`, the console's deletion and a deleted
-/// project's accounts call it. Two round trips, one transaction. Until
-/// billing ends its rows in the same transaction, an account with any is
-/// refused.
+/// ends in one place"): `deleteUser`, the console's deletion and a person's
+/// erasure call it; a deleted project's accounts end by the same
+/// [`end_statements`]. One transaction: the lock, then the question, then
+/// the ending with billing's.
 pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult<Ended> {
     #[derive(serde::Deserialize)]
     struct Found {
-        rows: bool,
-        billing: bool,
+        account: bool,
     }
     let results = conn
         .run(&[
             statement("BEGIN", Vec::new()),
             statement("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE", params![user]),
             statement(
-                "SELECT jsonb_build_object( \
-                   'rows', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2) \
-                        OR EXISTS (SELECT 1 FROM auth.identities WHERE user_id = $1 AND project_id = $2) \
-                        OR EXISTS (SELECT 1 FROM auth_private.project_passwords \
-                                    WHERE user_id = $1 AND project_id = $2), \
-                   'billing', EXISTS (SELECT 1 FROM billing.payments WHERE user_id = $1 AND project_id = $2) \
-                           OR EXISTS (SELECT 1 FROM billing.subscriptions WHERE user_id = $1 AND project_id = $2) \
-                           OR EXISTS (SELECT 1 FROM billing.entitlements WHERE user_id = $1 AND project_id = $2) \
-                           OR EXISTS (SELECT 1 FROM ledger.accounts la JOIN ledger.definitions d ON d.name = la.ledger \
-                                       WHERE la.user_id = $1 AND d.project_id = $2))",
+                "SELECT jsonb_build_object('account', \
+                   EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2))",
                 params![user, project],
             ),
         ])
         .await?;
     let found = results.last().map(crate::wsdb::rows::<Found>).transpose()?.and_then(|r| r.into_iter().next());
-    let Some(found) = found.filter(|f| f.rows) else {
+    if !found.is_some_and(|f| f.account) {
         conn.rollback().await?;
         return Ok(Ended::NoAccount);
-    };
-    if found.billing {
-        conn.rollback().await?;
-        tracing::warn!(%project, %user, "account not ended: billing rows of the project cannot end with it yet");
-        return Ok(Ended::HeldBilling);
     }
     run(conn, &end_statements(project, &[user], &[Uuid::now_v7()])).await?;
     conn.commit().await?;
