@@ -54,8 +54,10 @@ mod signup;
 const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
-/// Largest JSON body.
-const BODY_MAX: usize = 16 * 1024;
+/// Largest JSON body: room for `data` of 16 KiB
+/// ([`token::USER_METADATA_MAX_BYTES`]) and the rest of a sign-up, so that
+/// too much `data` is the contract's `422`, not a `413`.
+const BODY_MAX: usize = 24 * 1024;
 /// `flow` of the codes this adapter stores (never matched by the pages).
 const FLOW_PREFIX: &str = "gotrue|";
 

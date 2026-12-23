@@ -1101,7 +1101,11 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     let r = site.signup("third@example.test", "short").await;
     assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("weak_password")));
     assert_eq!(r.body["weak_password"]["reasons"], json!(["length"]), "{}", r.text);
-    let big = json!({ "bio": "x".repeat(17 * 1024) });
+    // `{"bio":"…"}` is 10 bytes and the text: 16 KiB exactly goes through, one byte more is 422 (not 413).
+    let fits = json!({ "bio": "x".repeat(16 * 1024 - 10) });
+    let r = site.signup_with("fifth@example.test", PASSWORD, fits).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", &r.text[..r.text.len().min(300)]);
+    let big = json!({ "bio": "x".repeat(16 * 1024 - 9) });
     let r = site.signup_with("third@example.test", PASSWORD, big).await;
     assert_eq!(
         (r.status, r.body["code"].clone()),
