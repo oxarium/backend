@@ -1,33 +1,48 @@
 //! The query string of a read: `select`, filters, `and` / `or` / `not`, `order`, `limit` and
 //! `offset`, also for embedded resources (`posts.order=id.desc`).
 //!
-//! The grammar is PostgREST's (`QueryParams.hs`). Names are kept as text: the planner looks them up
-//! in the schema cache and never copies them into SQL. Values are kept as text: the planner sends
-//! them as parameters. The limits are checked while parsing, before anything grows with the
-//! input.
+//! The grammar is PostgREST's (`QueryParams.hs` of v14), spaces around tokens included. Names are
+//! kept as text: the planner looks them up in the schema cache and never copies them into SQL.
+//! Values are kept as text: the planner sends them as parameters. The limits are checked while
+//! parsing, before anything grows with the input.
 
 use std::fmt;
 
 /// What one request may contain (settings; these are the defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Filters, logic nodes and list elements together.
+    /// Filters, logic nodes and the patterns of quantified operators together. The elements of an
+    /// `in` list do not count: a hundred ids in one list are common, and the list is one value.
     pub max_filters: usize,
     /// Nesting of `and` / `or`.
     pub max_logic_depth: usize,
-    /// Nesting of embedded resources.
+    /// Nesting of embedded resources, in `select` and in the path of a parameter's key.
     pub max_embed_depth: usize,
     /// Items in all `select` lists together.
     pub max_select_items: usize,
+    /// Terms of all `order` parameters together.
+    pub max_order_terms: usize,
+    /// Steps of one JSON path (`data->a->>b` has two).
+    pub max_json_steps: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_filters: 100, max_logic_depth: 8, max_embed_depth: 5, max_select_items: 1000 }
+        Self {
+            max_filters: 100,
+            max_logic_depth: 8,
+            max_embed_depth: 5,
+            max_select_items: 1000,
+            max_order_terms: 32,
+            max_json_steps: 16,
+        }
     }
 }
 
-/// A parse error, as PostgREST answers it (`PGRST100`, 400).
+/// A parse error, as PostgREST answers it (`PGRST100`, or `PGRST123` for an aggregate; 400).
+///
+/// `message` and `details` repeat the request's values, which are user data: send them to the
+/// client, and never log them. Log `code` only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub code: &'static str,
@@ -48,11 +63,13 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 const PARSE: &str = "PGRST100";
+const AGGREGATE: &str = "PGRST123";
 
-fn failed(param: &str, value: &str, column: usize, details: impl Into<String>) -> ParseError {
+/// `what` as PostgREST names it: `select parameter`, `filter`, `tree path`, `order`, `logic tree`.
+fn failed(what: &str, text: &str, column: usize, details: impl Into<String>) -> ParseError {
     ParseError {
         code: PARSE,
-        message: format!("\"failed to parse {param} parameter ({value})\" (line 1, column {column})"),
+        message: format!("\"failed to parse {what} ({text})\" (line 1, column {column})"),
         details: Some(details.into()),
     }
 }
@@ -61,10 +78,15 @@ fn too_many(what: &str, limit: usize) -> ParseError {
     ParseError { code: PARSE, message: format!("too many {what}: at most {limit}"), details: None }
 }
 
+/// `count()` and `amount.sum()`: aggregates are off, as in PostgREST by default.
+fn aggregate() -> ParseError {
+    ParseError { code: AGGREGATE, message: "Use of aggregate functions is not allowed".to_owned(), details: None }
+}
+
 /// The parsed query of a read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
-    /// `select`; `[Star]` when it is not given.
+    /// `select`: `[Star]` when it is not given; empty for `select=` (PostgREST parses it so).
     pub select: Vec<SelectItem>,
     /// Filters and logic trees, each on its embed path (empty: the top level), in request order.
     pub conditions: Vec<Scoped<Condition>>,
@@ -84,7 +106,10 @@ pub struct Scoped<T> {
 pub enum SelectItem {
     /// `*`
     Star,
-    /// `alias:name->json->>path::cast`
+    /// `alias:name->json->>path::cast`. Inside an embed, a column named `count` (`posts(count)`)
+    /// is the number of related rows for the planner, as in PostgREST. `cast` is a type name
+    /// as written (letters, digits, `_`, `$` and inner spaces: `double precision`); the planner
+    /// resolves it and never pastes it into SQL.
     Column { field: Field, alias: Option<String>, cast: Option<String> },
     /// `alias:relation!hint!inner(...)`, or `...relation(...)` (spread).
     Embed {
@@ -119,7 +144,9 @@ pub struct JsonStep {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonKey {
+    /// A key; a quoted `"0"` is a key too.
     Name(String),
+    /// `->0`, `->-1`
     Index(i64),
 }
 
@@ -190,12 +217,11 @@ impl Op {
         })
     }
 
-    /// Takes `(any)` / `(all)` and a `{…}` list.
+    /// Takes `(any)` / `(all)` (PostgREST's `quantOperator`; `neq` is not one).
     fn quantifiable(self) -> bool {
         matches!(
             self,
             Self::Eq
-                | Self::Neq
                 | Self::Gt
                 | Self::Gte
                 | Self::Lt
@@ -217,14 +243,15 @@ impl Op {
 pub enum Operand {
     /// A value, sent as a parameter.
     Value(String),
-    /// `in.(a,b)`
+    /// `in.(a,b)`; `in.()` is an empty list.
     List(Vec<String>),
     /// `is.null` and the others.
     Is(IsValue),
     /// `fts(english).text`
     Search { config: Option<String>, text: String },
-    /// `eq(any).{a,b}`
-    Quantified { all: bool, values: Vec<String> },
+    /// `like(any).{a*,b*}`: the array literal as sent. Postgres reads it (`LIKE ANY ($1)`), so
+    /// spaces, escapes and `NULL` mean what they mean there.
+    Quantified { all: bool, text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,46 +273,57 @@ pub struct OrderTerm {
     pub nulls_first: Option<bool>,
 }
 
-/// Parses a query string (without the `?`). Keys and values are percent-decoded; `+` stays `+`.
+/// Parses a query string (without the `?`). Keys and values are percent-decoded, and `+` is a
+/// space (`URLSearchParams` writes a space as `+`, a plus as `%2B`). A key without `=` is ignored;
+/// the first `select` wins.
 pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
     let mut q = Query::default();
-    let mut budget = Budget { limits, filters: 0, select_items: 0 };
-    let mut select = None;
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+    let mut budget = Budget { limits, filters: 0, select_items: 0, order_terms: 0 };
+    let mut select: Option<Option<String>> = None;
+    for pair in query.split('&') {
+        let Some((raw_key, raw_value)) = pair.split_once('=') else {
+            if select.is_none() && !pair.is_empty() && decode(pair)? == "select" {
+                select = Some(None);
+            }
+            continue;
+        };
         let key = decode(raw_key)?;
         let value = decode(raw_value)?;
-        let segments: Vec<&str> = key.split('.').collect();
-        let (last, path) = match segments.split_last() {
-            Some((last, path)) => (*last, path),
-            None => continue,
-        };
-        // `not.or` / `rel.not.and`: the `not` is the segment before the last.
-        let (negated_logic, path) = match path.split_last() {
-            Some((&"not", rest)) if matches!(last, "or" | "and") => (true, rest),
-            _ => (false, path),
-        };
-        let path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
+        if key == "select" {
+            if select.is_none() {
+                select = Some(Some(value));
+            }
+            continue;
+        }
+        if matches!(key.as_str(), "columns" | "on_conflict") {
+            // Parameters of writes; the planner of a read refuses nothing for them.
+            continue;
+        }
+        // As in PostgREST, the text after the key's last `.` says what the parameter is.
+        let last = key.rsplit('.').next().unwrap_or_default();
         match last {
-            "select" if path.is_empty() => select = Some(value),
-            "order" => q.order.push(Scoped { path, value: parse_order(&value)? }),
-            "limit" => q.limit.push(Scoped { path, value: parse_count("limit", &value)? }),
-            "offset" => q.offset.push(Scoped { path, value: parse_count("offset", &value)? }),
+            "order" => {
+                let (path, _) = tree_path(&key, limits)?;
+                let terms = parse_order(&value, &mut budget)?;
+                q.order.push(Scoped { path, value: terms });
+            }
+            "limit" | "offset" => {
+                let (path, _) = tree_path(&key, limits)?;
+                let n = parse_count(last, &value)?;
+                let list = if last == "limit" { &mut q.limit } else { &mut q.offset };
+                list.push(Scoped { path, value: n });
+            }
             "or" | "and" => {
-                let condition = parse_logic_param(last == "and", negated_logic, &value, &mut budget)?;
+                let (path, negate) = logic_path(&key, limits)?;
+                let condition = parse_logic_param(last, negate, &value, &mut budget)?;
                 q.conditions.push(Scoped { path, value: condition });
             }
-            // Parameters of writes; the planner of a read refuses nothing for them.
-            "columns" | "on_conflict" if path.is_empty() => {}
             _ => {
-                let mut name = Cursor::new(last);
-                let field = field(&mut name).map_err(|e| failed("filter", last, e.column, e.details))?;
-                if !name.done() {
-                    return Err(failed("filter", last, name.column(), "unexpected text after the column"));
-                }
+                let (path, field) = tree_path(&key, limits)?;
                 let mut c = Cursor::new(&value);
                 let (negate, op, operand) =
                     filter(&mut c, false, &mut budget).map_err(|e| failed("filter", &value, e.column, e.details))?;
+                c.ws();
                 if !c.done() {
                     return Err(failed("filter", &value, c.column(), "unexpected text after the value"));
                 }
@@ -295,8 +333,8 @@ pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
         }
     }
     q.select = match select {
-        None => vec![SelectItem::Star],
-        Some(text) => parse_select(&text, &mut budget)?,
+        None | Some(None) => vec![SelectItem::Star],
+        Some(Some(text)) => parse_select(&text, &mut budget)?,
     };
     Ok(q)
 }
@@ -306,6 +344,7 @@ struct Budget<'a> {
     limits: &'a Limits,
     filters: usize,
     select_items: usize,
+    order_terms: usize,
 }
 
 impl Budget<'_> {
@@ -324,9 +363,31 @@ struct At {
     details: String,
 }
 
-/// Percent-decoding. A `%` that does not start a valid escape stays as it is.
+/// Where parsing stopped: at a position, or at a limit (answered as it is).
+enum Stop {
+    At(At),
+    Limit(ParseError),
+}
+
+impl From<At> for Stop {
+    fn from(at: At) -> Self {
+        Self::At(at)
+    }
+}
+
+impl Stop {
+    fn into_error(self, what: &str, text: &str) -> ParseError {
+        match self {
+            Self::At(at) => failed(what, text, at.column, at.details),
+            Self::Limit(e) => e,
+        }
+    }
+}
+
+/// Percent-decoding, with `+` as a space (`parseQueryReplacePlus True`). A `%` that does not
+/// start a valid escape stays as it is.
 fn decode(text: &str) -> Result<String, ParseError> {
-    if !text.contains('%') {
+    if !text.bytes().any(|b| b == b'%' || b == b'+') {
         return Ok(text.to_owned());
     }
     let bytes = text.as_bytes();
@@ -338,6 +399,9 @@ fn decode(text: &str) -> Result<String, ParseError> {
         {
             out.push((h << 4) | l);
             i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -360,15 +424,21 @@ fn hex(b: &u8) -> Option<u8> {
 }
 
 fn parse_count(param: &str, value: &str) -> Result<u64, ParseError> {
+    let what = format!("{param} parameter");
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(failed(param, value, 1, "expecting a non-negative integer"));
+        return Err(failed(&what, value, 1, "expecting a non-negative integer"));
     }
-    value.parse().map_err(|_| failed(param, value, 1, "the number is too large"))
+    value.parse().map_err(|_| failed(&what, value, 1, "the number is too large"))
 }
 
 struct Cursor<'a> {
     text: &'a str,
     pos: usize,
+}
+
+/// PostgREST's `ws`: spaces and tabs around tokens.
+fn is_ws(c: char) -> bool {
+    c == ' ' || c == '\t'
 }
 
 impl<'a> Cursor<'a> {
@@ -388,6 +458,11 @@ impl<'a> Cursor<'a> {
         self.rest().chars().nth(1)
     }
 
+    /// The next character after spaces, without moving.
+    fn peek_after_ws(&self) -> Option<char> {
+        self.rest().trim_start_matches(is_ws).chars().next()
+    }
+
     fn done(&self) -> bool {
         self.pos >= self.text.len()
     }
@@ -396,6 +471,12 @@ impl<'a> Cursor<'a> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
         Some(c)
+    }
+
+    fn ws(&mut self) {
+        while self.peek().is_some_and(is_ws) {
+            self.pos += 1;
+        }
     }
 
     fn eat(&mut self, s: &str) -> bool {
@@ -429,33 +510,58 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn name_char(c: char) -> bool {
+/// `pIdentifierChar`: letters of any script, digits, `_`, ` ` and `$`.
+fn identifier_char(c: char) -> bool {
     c.is_alphabetic() || c.is_ascii_digit() || matches!(c, '_' | ' ' | '$')
 }
 
-/// A field name: `"quoted"` (with `\` escapes), or letters, digits, `_`, ` ` and `$`, with single
-/// `-` between them (not `->`).
-fn name(c: &mut Cursor<'_>) -> Result<String, At> {
-    if c.peek() == Some('"') {
-        return quoted(c);
-    }
+/// `pIdentifier`: identifier characters, without the spaces at both ends.
+fn identifier(c: &mut Cursor<'_>) -> Result<String, At> {
     let start = c.pos;
-    loop {
-        match c.peek() {
-            Some(ch) if name_char(ch) => {
-                c.bump();
-            }
-            Some('-') if c.pos > start && c.peek2().is_some_and(name_char) => {
-                c.bump();
-            }
-            _ => break,
-        }
+    while c.peek().is_some_and(identifier_char) {
+        c.bump();
     }
     if c.pos == start {
         let found = c.peek().map_or("end of input".to_owned(), |ch| format!("{ch:?}"));
         return Err(c.error(format!("unexpected {found} expecting a field name")));
     }
-    Ok(c.text[start..c.pos].to_owned())
+    Ok(c.text[start..c.pos].trim_matches(' ').to_owned())
+}
+
+/// `pJsonKeyIdentifier`: anything but `(-:.,>)`, trimmed.
+fn json_key_part(c: &mut Cursor<'_>) -> Result<String, At> {
+    let start = c.pos;
+    while c.peek().is_some_and(|ch| !matches!(ch, '(' | '-' | ':' | '.' | ',' | '>' | ')')) {
+        c.bump();
+    }
+    if c.pos == start {
+        return Err(c.error("expecting a JSON key"));
+    }
+    Ok(c.text[start..c.pos].trim().to_owned())
+}
+
+/// `sepByDash`: parts joined by single `-` (not `->`).
+fn dashed(c: &mut Cursor<'_>, json: bool) -> Result<String, At> {
+    let mut out = dash_part(c, json)?;
+    while c.peek() == Some('-') && c.peek2() != Some('>') {
+        c.bump();
+        out.push('-');
+        out.push_str(&dash_part(c, json)?);
+    }
+    Ok(out)
+}
+
+fn dash_part(c: &mut Cursor<'_>, json: bool) -> Result<String, At> {
+    if json { json_key_part(c) } else { identifier(c) }
+}
+
+/// A field name: `"quoted"` (with `\` escapes; it may hold `.`), or identifiers joined by `-`.
+fn name(c: &mut Cursor<'_>) -> Result<String, At> {
+    let n = if c.peek() == Some('"') { quoted(c)? } else { dashed(c, false)? };
+    if n.is_empty() {
+        return Err(c.error("expecting a field name"));
+    }
+    Ok(n)
 }
 
 /// `"…"`, where `\x` is `x`.
@@ -475,13 +581,13 @@ fn quoted(c: &mut Cursor<'_>) -> Result<String, At> {
     }
 }
 
-fn field(c: &mut Cursor<'_>) -> Result<Field, At> {
+fn field(c: &mut Cursor<'_>, limits: &Limits) -> Result<Field, At> {
     let name = name(c)?;
-    Ok(Field { name, json: json_path(c)? })
+    Ok(Field { name, json: json_path(c, limits)? })
 }
 
-/// `->key`, `->>key`, `->0`, … after a column's name.
-fn json_path(c: &mut Cursor<'_>) -> Result<Vec<JsonStep>, At> {
+/// `->key`, `->>key`, `->0`, `->-1` after a column's name.
+fn json_path(c: &mut Cursor<'_>, limits: &Limits) -> Result<Vec<JsonStep>, At> {
     let mut json = Vec::new();
     loop {
         let text = if c.eat("->>") {
@@ -491,18 +597,34 @@ fn json_path(c: &mut Cursor<'_>) -> Result<Vec<JsonStep>, At> {
         } else {
             return Ok(json);
         };
-        let key = name(c)?;
-        let index = key.strip_prefix('-').unwrap_or(&key);
-        let key = if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
-            match key.parse() {
-                Ok(i) => JsonKey::Index(i),
-                Err(_) => return Err(c.error("the JSON index is too large")),
-            }
-        } else {
-            JsonKey::Name(key)
+        if json.len() >= limits.max_json_steps {
+            return Err(c.error(format!("a JSON path has at most {} steps", limits.max_json_steps)));
+        }
+        let key = match json_index(c)? {
+            Some(i) => JsonKey::Index(i),
+            None if c.peek() == Some('"') => JsonKey::Name(quoted(c)?),
+            None => JsonKey::Name(dashed(c, true)?),
         };
         json.push(JsonStep { text, key });
     }
+}
+
+/// `pJIdx`: an optional `-` and digits, followed by `->`, `::`, `.`, `,` or the end. Otherwise
+/// the cursor is left where it was (it is a key).
+fn json_index(c: &mut Cursor<'_>) -> Result<Option<i64>, At> {
+    let start = c.pos;
+    let negative = c.eat("-");
+    let digits = c.pos;
+    while c.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+        c.bump();
+    }
+    let ends = c.done() || ["->", "::", ".", ","].iter().any(|s| c.rest().starts_with(*s));
+    if c.pos == digits || !ends {
+        c.pos = start;
+        return Ok(None);
+    }
+    let n: i64 = c.text[digits..c.pos].parse().map_err(|_| c.error("the JSON index is too large"))?;
+    Ok(Some(if negative { -n } else { n }))
 }
 
 /// `::type`
@@ -510,98 +632,172 @@ fn cast(c: &mut Cursor<'_>) -> Result<Option<String>, At> {
     if !c.eat("::") {
         return Ok(None);
     }
-    let start = c.pos;
-    while c.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-        c.bump();
+    Ok(Some(identifier(c)?))
+}
+
+/// `pTreePath` of a key: names separated by `.`, a JSON path after the last one. Answers the
+/// embed path and the field.
+fn tree_path(key: &str, limits: &Limits) -> Result<(Vec<String>, Field), ParseError> {
+    let mut c = Cursor::new(key);
+    let (path, field) = tree_path_at(&mut c, limits).map_err(|e| failed("tree path", key, e.column, e.details))?;
+    if !c.done() {
+        return Err(failed("tree path", key, c.column(), "unexpected text after the field"));
     }
-    if c.pos == start {
-        return Err(c.error("expecting a type name after \"::\""));
+    if path.len() > limits.max_embed_depth {
+        return Err(too_many("levels of embedding", limits.max_embed_depth));
     }
-    Ok(Some(c.text[start..c.pos].to_owned()))
+    Ok((path, field))
+}
+
+fn tree_path_at(c: &mut Cursor<'_>, limits: &Limits) -> Result<(Vec<String>, Field), At> {
+    let mut names = vec![name(c)?];
+    while c.eat(".") {
+        names.push(name(c)?);
+    }
+    let json = json_path(c, limits)?;
+    let Some(name) = names.pop() else { return Err(c.error("expecting a field name")) };
+    Ok((names, Field { name, json }))
+}
+
+/// `pLogicPath` of an `or` / `and` key: the embed path, and whether a `not` is in it.
+fn logic_path(key: &str, limits: &Limits) -> Result<(Vec<String>, bool), ParseError> {
+    let mut c = Cursor::new(key);
+    let mut names = Vec::new();
+    loop {
+        names.push(name(&mut c).map_err(|e| failed("logic path", key, e.column, e.details))?);
+        if !c.eat(".") {
+            break;
+        }
+    }
+    if !c.done() {
+        return Err(failed("logic path", key, c.column(), "unexpected text after the operator"));
+    }
+    names.pop();
+    let negate = names.iter().any(|n| n == "not");
+    names.retain(|n| n != "not");
+    if names.len() > limits.max_embed_depth {
+        return Err(too_many("levels of embedding", limits.max_embed_depth));
+    }
+    Ok((names, negate))
 }
 
 fn parse_select(text: &str, budget: &mut Budget<'_>) -> Result<Vec<SelectItem>, ParseError> {
-    if text.is_empty() {
-        return Ok(vec![SelectItem::Star]);
-    }
     let mut c = Cursor::new(text);
-    let items = select_list(&mut c, 0, budget).map_err(|e| match e {
-        SelectError::At(at) => failed("select", text, at.column, at.details),
-        SelectError::Limit(e) => e,
-    })?;
+    let items = select_list(&mut c, 0, budget).map_err(|e| e.into_error("select parameter", text))?;
+    c.ws();
     if !c.done() {
-        return Err(failed("select", text, c.column(), "unexpected text after the select list"));
+        return Err(failed("select parameter", text, c.column(), "unexpected text after the select list"));
     }
     Ok(items)
 }
 
-enum SelectError {
-    At(At),
-    Limit(ParseError),
-}
-
-impl From<At> for SelectError {
-    fn from(at: At) -> Self {
-        Self::At(at)
-    }
-}
-
-fn select_list(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Result<Vec<SelectItem>, SelectError> {
+/// Items separated by `,` (spaces around them skipped); none before the end or a `)`.
+fn select_list(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Result<Vec<SelectItem>, Stop> {
     let mut items = Vec::new();
+    c.ws();
+    if c.done() || c.peek() == Some(')') {
+        return Ok(items);
+    }
     loop {
         budget.select_items += 1;
         if budget.select_items > budget.limits.max_select_items {
-            return Err(SelectError::Limit(too_many("selected items", budget.limits.max_select_items)));
+            return Err(Stop::Limit(too_many("selected items", budget.limits.max_select_items)));
         }
         items.push(select_item(c, depth, budget)?);
+        c.ws();
         if !c.eat(",") {
             return Ok(items);
         }
+        c.ws();
     }
 }
 
-fn select_item(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Result<SelectItem, SelectError> {
+fn select_item(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Result<SelectItem, Stop> {
+    if c.eat("...") {
+        let relation = name(c)?;
+        let (hint, join) = embed_params(c)?;
+        let select = embedded(c, depth, budget)?;
+        return Ok(SelectItem::Embed { relation, alias: None, hint, join, spread: true, select });
+    }
     if c.eat("*") {
         return Ok(SelectItem::Star);
     }
-    let spread = c.eat("...");
-    let first = name(c)?;
-    let (alias, relation) = if c.peek() == Some(':') && c.peek2() != Some(':') {
-        c.bump();
-        (Some(first), name(c)?)
-    } else {
-        (None, first)
-    };
-    if matches!(c.peek(), Some('!' | '(')) {
-        let mut hint = None;
-        let mut join = None;
-        while c.eat("!") {
-            let word = name(c)?;
-            match word.as_str() {
-                "inner" if join.is_none() => join = Some(Join::Inner),
-                "left" if join.is_none() => join = Some(Join::Left),
-                _ if hint.is_none() => hint = Some(word),
-                _ => return Err(c.error("at most one hint and one join type").into()),
-            }
-        }
-        if depth + 1 > budget.limits.max_embed_depth {
-            return Err(SelectError::Limit(too_many("levels of embedding", budget.limits.max_embed_depth)));
-        }
-        c.expect("(")?;
-        let select = if c.peek() == Some(')') { Vec::new() } else { select_list(c, depth + 1, budget)? };
-        c.expect(")")?;
-        return Ok(SelectItem::Embed { relation, alias, hint, join, spread, select });
+    let alias = alias(c);
+    if c.rest().starts_with("count()") {
+        return Err(Stop::Limit(aggregate()));
     }
-    if spread {
-        return Err(c.error("a spread (\"...\") needs an embedded resource").into());
+    let name = name(c)?;
+    if name != "count" && (c.peek() == Some('!') || c.peek_after_ws() == Some('(')) {
+        let (hint, join) = embed_params(c)?;
+        let select = embedded(c, depth, budget)?;
+        return Ok(SelectItem::Embed { relation: name, alias, hint, join, spread: false, select });
     }
-    let json = json_path(c)?;
+    let json = json_path(c, budget.limits)?;
+    c.ws();
     let cast = cast(c)?;
-    Ok(SelectItem::Column { field: Field { name: relation, json }, alias, cast })
+    if is_aggregate(c.rest()) {
+        return Err(Stop::Limit(aggregate()));
+    }
+    Ok(SelectItem::Column { field: Field { name, json }, alias, cast })
 }
 
-/// `[not.]op[(any|all)|(config)].value`. Inside a logic tree the value ends at `,` or `)` unless
-/// it is quoted or a `{…}` array; at the top level it is the rest of the text.
+/// `alias:` (one `:`, not `::`), or nothing with the cursor unmoved.
+fn alias(c: &mut Cursor<'_>) -> Option<String> {
+    let start = c.pos;
+    if let Ok(n) = name(c)
+        && c.peek() == Some(':')
+        && c.peek2() != Some(':')
+    {
+        c.bump();
+        return Some(n);
+    }
+    c.pos = start;
+    None
+}
+
+/// `.sum()`, `.avg()`, `.count()`, `.max()`, `.min()` after a column.
+fn is_aggregate(rest: &str) -> bool {
+    rest.strip_prefix('.').is_some_and(|r| {
+        ["sum", "avg", "count", "max", "min"].iter().any(|f| r.strip_prefix(*f).is_some_and(|r| r.starts_with("()")))
+    })
+}
+
+/// `pEmbedParams`: up to two of `!hint`, `!inner`, `!left`.
+fn embed_params(c: &mut Cursor<'_>) -> Result<(Option<String>, Option<Join>), At> {
+    let mut hint = None;
+    let mut join = None;
+    for _ in 0..2 {
+        if !c.eat("!") {
+            break;
+        }
+        let word = name(c)?;
+        match word.as_str() {
+            "inner" => join = join.or(Some(Join::Inner)),
+            "left" => join = join.or(Some(Join::Left)),
+            _ => hint = hint.or(Some(word)),
+        }
+    }
+    if c.peek() == Some('!') {
+        return Err(c.error("at most one hint and one join type"));
+    }
+    Ok((hint, join))
+}
+
+/// `(…)` of an embedded resource, refused past the embed depth before recursing.
+fn embedded(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Result<Vec<SelectItem>, Stop> {
+    if depth + 1 > budget.limits.max_embed_depth {
+        return Err(Stop::Limit(too_many("levels of embedding", budget.limits.max_embed_depth)));
+    }
+    c.ws();
+    c.expect("(")?;
+    let select = select_list(c, depth + 1, budget)?;
+    c.ws();
+    c.expect(")")?;
+    Ok(select)
+}
+
+/// `[not.]op[(any|all)|(config)].value`. Inside a logic tree the value ends at `,` or `)` (see
+/// [`tree_value`]); at the top level it is the rest of the text.
 fn filter(c: &mut Cursor<'_>, in_tree: bool, budget: &mut Budget<'_>) -> Result<(bool, Op, Operand), At> {
     let negate = c.eat("not.");
     let start = c.pos;
@@ -622,24 +818,19 @@ fn filter(c: &mut Cursor<'_>, in_tree: bool, budget: &mut Budget<'_>) -> Result<
             quantifier = Some(true);
         }
     } else if op.full_text() && c.eat("(") {
-        let start = c.pos;
-        while c.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-            c.bump();
-        }
-        config = Some(c.text[start..c.pos].to_owned());
+        config = Some(identifier(c)?);
         c.expect(")")?;
     }
     c.expect(".")?;
     let operand = match (op, quantifier) {
         (_, Some(all)) => {
-            c.expect("{")?;
-            let values = list_items(c, '}', budget)?;
-            Operand::Quantified { all, values }
+            let text = single_value(c, in_tree);
+            // Each pattern counts as a filter, counted by its commas.
+            let patterns = text.matches(',').count() + 1;
+            budget.filter(patterns).map_err(|e| At { column: c.column(), details: e.message })?;
+            Operand::Quantified { all, text }
         }
-        (Op::In, None) => {
-            c.expect("(")?;
-            Operand::List(list_items(c, ')', budget)?)
-        }
+        (Op::In, None) => Operand::List(list_value(c)?),
         (Op::Is, None) => {
             let start = c.pos;
             let column = c.column();
@@ -657,102 +848,123 @@ fn filter(c: &mut Cursor<'_>, in_tree: bool, budget: &mut Budget<'_>) -> Result<
             })
         }
         _ => {
-            let text = if in_tree { tree_value(c)? } else { rest(c) };
+            let text = single_value(c, in_tree);
             if op.full_text() { Operand::Search { config, text } } else { Operand::Value(text) }
         }
     };
     Ok((negate, op, operand))
 }
 
-fn rest(c: &mut Cursor<'_>) -> String {
-    let text = c.rest().to_owned();
-    c.pos = c.text.len();
-    text
-}
-
-/// A value inside a logic tree: quoted, a `{…}` array, or up to `,` / `)`.
-fn tree_value(c: &mut Cursor<'_>) -> Result<String, At> {
-    match c.peek() {
-        Some('"') => quoted(c),
-        Some('{') => {
-            let start = c.pos;
-            let mut depth = 0usize;
-            loop {
-                match c.bump() {
-                    Some('{') => depth += 1,
-                    Some('}') => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Ok(c.text[start..c.pos].to_owned());
-                        }
-                    }
-                    Some('"') => {
-                        // Skip a quoted element of the array, escapes included.
-                        while let Some(ch) = c.bump() {
-                            match ch {
-                                '\\' => {
-                                    c.bump();
-                                }
-                                '"' => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(_) => {}
-                    None => return Err(c.error("unexpected end of input expecting '}'")),
-                }
-            }
-        }
-        _ => {
-            let start = c.pos;
-            while c.peek().is_some_and(|ch| ch != ',' && ch != ')') {
-                c.bump();
-            }
-            Ok(c.text[start..c.pos].to_owned())
-        }
+fn single_value(c: &mut Cursor<'_>, in_tree: bool) -> String {
+    if in_tree {
+        tree_value(c)
+    } else {
+        let text = c.rest().to_owned();
+        c.pos = c.text.len();
+        text
     }
 }
 
-/// The elements of `(a,"b,c")` or `{a,b}` up to `close` (consumed). Each counts as a filter.
-fn list_items(c: &mut Cursor<'_>, close: char, budget: &mut Budget<'_>) -> Result<Vec<String>, At> {
+/// `pLogicSingleVal`: a quoted value when `,`, `)` or the end follows it; a `{…}` array without
+/// inner braces; otherwise the raw text up to `,` or `)`. Spaces are kept.
+fn tree_value(c: &mut Cursor<'_>) -> String {
+    let start = c.pos;
+    if c.peek() == Some('"') {
+        if let Ok(v) = quoted(c)
+            && matches!(c.peek(), None | Some(',' | ')'))
+        {
+            return v;
+        }
+        c.pos = start;
+    }
+    if c.eat("{") {
+        while c.peek().is_some_and(|ch| ch != '{' && ch != '}') {
+            c.bump();
+        }
+        if c.eat("}") {
+            return c.text[start..c.pos].to_owned();
+        }
+        c.pos = start;
+    }
+    raw_until_comma_or_paren(c, start)
+}
+
+fn raw_until_comma_or_paren(c: &mut Cursor<'_>, start: usize) -> String {
+    while c.peek().is_some_and(|ch| ch != ',' && ch != ')') {
+        c.bump();
+    }
+    c.text[start..c.pos].to_owned()
+}
+
+/// `pListVal`: `(a,"b,c")`. Elements are quoted when `,` or `)` follows the quote, otherwise
+/// raw (spaces kept). They do not count as filters.
+fn list_value(c: &mut Cursor<'_>) -> Result<Vec<String>, At> {
+    c.ws();
+    c.expect("(")?;
+    c.ws();
     let mut items = Vec::new();
-    if c.eat(&close.to_string()) {
+    if c.eat(")") {
         return Ok(items);
     }
     loop {
-        let item = if c.peek() == Some('"') {
-            quoted(c)?
-        } else {
-            let start = c.pos;
-            while c.peek().is_some_and(|ch| ch != ',' && ch != close) {
-                c.bump();
+        let start = c.pos;
+        let mut item = None;
+        if c.peek() == Some('"') {
+            if let Ok(v) = quoted(c)
+                && matches!(c.peek(), None | Some(',' | ')'))
+            {
+                item = Some(v);
+            } else {
+                c.pos = start;
             }
-            c.text[start..c.pos].to_owned()
-        };
-        budget.filter(1).map_err(|e| At { column: c.column(), details: e.message })?;
-        items.push(item);
-        match c.bump() {
-            Some(',') => {}
-            Some(ch) if ch == close => return Ok(items),
-            _ => return Err(c.error(format!("expecting ',' or {close:?}"))),
+        }
+        items.push(item.unwrap_or_else(|| raw_until_comma_or_paren(c, start)));
+        if !c.eat(",") {
+            break;
         }
     }
+    c.expect(")")?;
+    Ok(items)
 }
 
-fn parse_logic_param(all: bool, negate: bool, value: &str, budget: &mut Budget<'_>) -> Result<Condition, ParseError> {
-    let param = if all { "and" } else { "or" };
-    let mut c = Cursor::new(value);
-    let items = logic_tree(&mut c, budget).map_err(|e| failed(param, value, e.column, e.details))?;
+fn parse_logic_param(op: &str, negate: bool, value: &str, budget: &mut Budget<'_>) -> Result<Condition, ParseError> {
+    // As PostgREST: the operator is put before the value, `or=(…)` is read as `or(…)`, and
+    // columns count in that text.
+    let text = format!("{}{op}{value}", if negate { "not." } else { "" });
+    let mut c = Cursor::new(&text);
+    let tree = logic_root(&mut c, budget).map_err(|e| failed("logic tree", &text, e.column, e.details))?;
+    c.ws();
     if !c.done() {
-        return Err(failed(param, value, c.column(), "unexpected text after the closing ')'"));
+        return Err(failed("logic tree", &text, c.column(), "unexpected text after the closing ')'"));
     }
-    budget.filter(1)?;
-    Ok(Condition::Logic { negate, all, items })
+    Ok(tree)
 }
 
-fn logic_tree(c: &mut Cursor<'_>, budget: &mut Budget<'_>) -> Result<Vec<Condition>, At> {
-    c.expect("(")?;
-    logic_items(c, 1, budget)
+fn logic_root(c: &mut Cursor<'_>, budget: &mut Budget<'_>) -> Result<Condition, At> {
+    let Some((negate, all)) = logic_head(c) else { return Err(c.error("expecting '('")) };
+    budget.filter(1).map_err(|e| At { column: c.column(), details: e.message })?;
+    Ok(Condition::Logic { negate, all, items: logic_items(c, 1, budget)? })
+}
+
+/// `[not.]and(` / `[not.]or(` (spaces before the `(` allowed), consumed; otherwise nothing moves.
+fn logic_head(c: &mut Cursor<'_>) -> Option<(bool, bool)> {
+    let start = c.pos;
+    let negate = c.eat("not.");
+    let all = if c.eat("and") {
+        true
+    } else if c.eat("or") {
+        false
+    } else {
+        c.pos = start;
+        return None;
+    };
+    c.ws();
+    if c.eat("(") {
+        Some((negate, all))
+    } else {
+        c.pos = start;
+        None
+    }
 }
 
 /// The items of a logic tree after its `(`, up to its `)` (consumed).
@@ -762,26 +974,15 @@ fn logic_items(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Res
     }
     let mut items = Vec::new();
     loop {
-        let negate_logic = c.rest().starts_with("not.and(") || c.rest().starts_with("not.or(");
-        let start = c.pos;
-        if negate_logic {
-            c.eat("not.");
-        }
-        let all = if c.eat("and(") {
-            Some(true)
-        } else if c.eat("or(") {
-            Some(false)
-        } else {
-            None
-        };
-        let item = match all {
-            Some(all) => {
+        c.ws();
+        let item = match logic_head(c) {
+            Some((negate, all)) => {
                 budget.filter(1).map_err(|e| At { column: c.column(), details: e.message })?;
-                Condition::Logic { negate: negate_logic, all, items: logic_items(c, depth + 1, budget)? }
+                Condition::Logic { negate, all, items: logic_items(c, depth + 1, budget)? }
             }
             None => {
-                c.pos = start;
-                let field = field(c)?;
+                let field = field(c, budget.limits)?;
+                c.ws();
                 c.expect(".")?;
                 let (negate, op, operand) = filter(c, true, budget)?;
                 budget.filter(1).map_err(|e| At { column: c.column(), details: e.message })?;
@@ -789,6 +990,7 @@ fn logic_items(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Res
             }
         };
         items.push(item);
+        c.ws();
         match c.bump() {
             Some(',') => {}
             Some(')') => return Ok(items),
@@ -797,40 +999,47 @@ fn logic_items(c: &mut Cursor<'_>, depth: usize, budget: &mut Budget<'_>) -> Res
     }
 }
 
-fn parse_order(value: &str) -> Result<Vec<OrderTerm>, ParseError> {
+fn parse_order(value: &str, budget: &mut Budget<'_>) -> Result<Vec<OrderTerm>, ParseError> {
     let mut c = Cursor::new(value);
-    let terms = order_terms(&mut c).map_err(|e| failed("order", value, e.column, e.details))?;
+    let terms = order_terms(&mut c, budget).map_err(|e| e.into_error("order", value))?;
+    c.ws();
     if !c.done() {
         return Err(failed("order", value, c.column(), "unexpected text after the order"));
     }
     Ok(terms)
 }
 
-fn order_terms(c: &mut Cursor<'_>) -> Result<Vec<OrderTerm>, At> {
+fn order_terms(c: &mut Cursor<'_>, budget: &mut Budget<'_>) -> Result<Vec<OrderTerm>, Stop> {
     let mut terms = Vec::new();
     loop {
-        let first = field(c)?;
-        let (relation, field) = if c.eat("(") {
-            if !first.json.is_empty() {
-                return Err(c.error("a related order names the resource, then the column"));
-            }
-            let inner = self::field(c)?;
+        budget.order_terms += 1;
+        if budget.order_terms > budget.limits.max_order_terms {
+            return Err(Stop::Limit(too_many("order terms", budget.limits.max_order_terms)));
+        }
+        c.ws();
+        let first = name(c)?;
+        let (relation, term_field) = if c.peek_after_ws() == Some('(') {
+            c.ws();
+            c.bump();
+            c.ws();
+            let inner = field(c, budget.limits)?;
+            c.ws();
             c.expect(")")?;
-            (Some(first.name), inner)
+            (Some(first), inner)
         } else {
-            (None, first)
+            (None, Field { name: first, json: json_path(c, budget.limits)? })
         };
-        let mut descending = false;
-        let mut nulls_first = None;
-        if !c.eat(".asc") && c.eat(".desc") {
-            descending = true;
-        }
-        if c.eat(".nullsfirst") {
-            nulls_first = Some(true);
+        c.ws();
+        let descending = if c.eat(".asc") { false } else { c.eat(".desc") };
+        let nulls_first = if c.eat(".nullsfirst") {
+            Some(true)
         } else if c.eat(".nullslast") {
-            nulls_first = Some(false);
-        }
-        terms.push(OrderTerm { relation, field, descending, nulls_first });
+            Some(false)
+        } else {
+            None
+        };
+        terms.push(OrderTerm { relation, field: term_field, descending, nulls_first });
+        c.ws();
         if !c.eat(",") {
             return Ok(terms);
         }
