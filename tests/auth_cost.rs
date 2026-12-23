@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use common::stack::{HOST, Stack};
+use common::stack::{Stack, api_host};
 use http::{Method, Request, StatusCode};
 use oxarium_backend::http::extract::PeerAddr;
 use oxarium_backend::state::AppState;
@@ -64,7 +64,7 @@ async fn site(extra: &[(&str, &str)]) -> (Stack, String, String) {
     (stack, key, email)
 }
 
-/// One `/auth/v1` call from `peer`.
+/// One `/auth/v1` call from `peer`, on the API host of the key's project.
 async fn call(
     state: &AppState,
     peer: &str,
@@ -74,7 +74,7 @@ async fn call(
     bearer: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(path).header("host", HOST).header("apikey", key);
+    let mut req = Request::builder().method(method).uri(path).header("host", api_host(key)).header("apikey", key);
     if let Some(token) = bearer {
         req = req.header("authorization", format!("Bearer {token}"));
     }

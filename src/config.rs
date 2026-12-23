@@ -655,6 +655,12 @@ impl Config {
         let databases = parse_databases(&get, &mut errors);
         let compute = parse_compute(&get, &mut errors);
         let auth = parse_auth(&get, &mut errors);
+        // `<slug>.<AUTH_DOMAIN>` and `<ref>.<APPS_DOMAIN>` must never be the
+        // same name: a workspace named like a project's ref would get that
+        // project's API host, or an app's default hostname.
+        if auth.domain.is_some() && auth.domain == compute.apps_domain {
+            errors.push("AUTH_DOMAIN and APPS_DOMAIN must be different domains".into());
+        }
         let billing = crate::billing::config::parse(&get, &mut errors);
         let platform = crate::platform::parse_config(&get, &mut errors);
         let telegram = crate::alerts::telegram::parse(&get, &mut errors);
@@ -2123,6 +2129,15 @@ mod tests {
         dir.push(("MAIL_DIR", "mail"));
         let err = config(&dir).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("MAIL_DIR must be an absolute path"), "{err}");
+
+        // Sign-in hosts and the hosts of apps and projects never share a domain.
+        let mut same = ok.clone();
+        same.push(("APPS_DOMAIN", "auth.example.test"));
+        let err = config(&same).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("AUTH_DOMAIN and APPS_DOMAIN must be different domains"), "{err}");
+        let mut apart = ok.clone();
+        apart.push(("APPS_DOMAIN", "apps.example.test"));
+        assert!(config(&apart).is_ok());
 
         assert_eq!(parse_mail_url("smtp://mail.test").map(|s| (s.port, s.tls)), Some((587, SmtpTls::StartTls)));
         assert_eq!(parse_mail_url("smtp://mail:1025?tls=none").map(|s| s.tls), Some(SmtpTls::None));

@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::billing::model::{Interval, SubscriptionStatus};
-use crate::enduser::users::ACCOUNT_ID;
+use crate::enduser::users::{ACCOUNT_ID, IN_VIEW};
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
 
@@ -136,7 +136,7 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
           WHERE s.project_id = $1::uuid \
             AND ($2::uuid IS NULL OR s.environment_id = $2::uuid) \
             AND ($3::text IS NULL OR s.status = $3) \
-            AND ($4::uuid IS NULL OR {ACCOUNT_ID} = $4::uuid) \
+            AND ($4::uuid IS NULL OR {ACCOUNT_ID} = $4::uuid) AND {IN_VIEW} \
             AND ($5::uuid IS NULL OR s.id < $5::uuid) \
           ORDER BY s.id DESC LIMIT $6::bigint"
     );

@@ -511,7 +511,18 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             serde_json::to_writer(&mut out.body, &auth_service(&state.config.auth.upstreams))
                 .map_err(AppError::internal)?;
             let slugs = repo::enduser::sign_in_slugs(&mut *tx).await?;
-            slugs.into_iter().map(|slug| format!("{slug}.{domain}")).collect()
+            let mut hosts: Vec<String> = slugs.into_iter().map(|slug| format!("{slug}.{domain}")).collect();
+            // The projects' API hosts (`<label>.<APPS_DOMAIN>`): the same runtime.
+            if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
+                let labels = repo::enduser::api_labels(&mut *tx).await?;
+                hosts.extend(
+                    labels
+                        .into_iter()
+                        .filter(|label| crate::enduser::is_api_label(label))
+                        .map(|label| format!("{label}.{apps_domain}")),
+                );
+            }
+            hosts
         }
         _ => Vec::new(),
     };

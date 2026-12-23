@@ -67,6 +67,9 @@ pub struct Limits {
     pub signups: Limiter<IpAddr>,
     /// Every auth request of a workspace: 200 a second (protects its DB).
     pub workspace: Limiter<Uuid>,
+    /// Every request to one project's API host: half the workspace's, so an
+    /// app under load or attack leaves the others their sign-in.
+    pub api_host: Limiter<Uuid>,
     /// Emails per workspace on the instance's sender: 100 a minute, 2 000 a day.
     pub mail_minute: Limiter<Uuid>,
     pub mail_day: Limiter<Uuid>,
@@ -110,6 +113,7 @@ impl Default for Limits {
             token_blocked: TtlCache::new(Duration::from_secs(60), 100_000),
             signups: Limiter::new(10, Duration::from_secs(360)),
             workspace: Limiter::new(200, Duration::from_millis(5)),
+            api_host: Limiter::new(100, Duration::from_millis(10)),
             mail_minute: Limiter::new(100, Duration::from_millis(600)),
             mail_day: Limiter::new(2_000, Duration::from_millis(43_200)),
             trips: std::sync::Mutex::default(),
@@ -121,12 +125,13 @@ impl Default for Limits {
 impl Limits {
     /// Counts a trip of `limit` for the workspace: `true` on exactly the
     /// [`TRIP_THRESHOLD`]th of the clock hour (auth.md "Limits").
-    pub fn tripped(&self, workspace_id: Uuid, limit: &'static str, hour: i64) -> bool {
+    /// `owner` is the workspace, or the project of a project's limit.
+    pub fn tripped(&self, owner: Uuid, limit: &'static str, hour: i64) -> bool {
         let mut trips = self.trips.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if trips.len() >= 100_000 {
             trips.retain(|_, (h, _)| *h == hour);
         }
-        let entry = trips.entry((workspace_id, limit)).or_insert((hour, 0));
+        let entry = trips.entry((owner, limit)).or_insert((hour, 0));
         if entry.0 != hour {
             *entry = (hour, 0);
         }
@@ -176,6 +181,7 @@ impl Limits {
         self.token_blocked.purge_expired();
         self.signups.prune();
         self.workspace.prune();
+        self.api_host.prune();
         self.mail_minute.prune();
         self.mail_day.prune();
     }

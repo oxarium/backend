@@ -22,11 +22,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::crypto::{Aad, looks_like_secret_key, sha256};
-use crate::enduser::flow::{is_token, new_token, token_hash};
+use crate::enduser::connect;
+use crate::enduser::flow::{is_token, new_token};
 use crate::enduser::keys::{KeySet, claims_valid};
 use crate::enduser::store::{self, Granted, NewRefresh, User};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{Tenant, connect, key_set};
 use crate::error::AppError;
 use crate::repo;
 use crate::state::AppState;
@@ -171,10 +171,13 @@ pub async fn discovery(ctx: Ctx) -> Response {
 
 // ------------------------------------------------------------------ minting
 
+/// `aud` of the access tokens of a project's API host (GoTrue's).
+pub const API_AUDIENCE: &str = "authenticated";
+
 /// The tokens of one answer.
 pub(crate) fn mint(
     keys: &KeySet,
-    tenant: &Tenant,
+    ctx: &Ctx,
     g: &Granted,
     nonce: Option<&str>,
     refresh_token: Option<&str>,
@@ -183,8 +186,12 @@ pub(crate) fn mint(
     let has = |scope: &str| g.scope.split(' ').any(|s| s == scope);
     // The account's id: one person has a different one in each project.
     let sub = g.account.as_ref().and_then(|a| a.id).unwrap_or(g.user.id);
+    let issuer = ctx.issuer();
+    // On the project's API host GoTrue's audience, the same for everyone;
+    // `client_id` still names the project.
+    let audience = if ctx.api.is_some() { API_AUDIENCE } else { g.client_id.as_str() };
     let mut access = json!({
-        "iss": tenant.issuer, "sub": sub, "aud": g.client_id, "client_id": g.client_id,
+        "iss": issuer, "sub": sub, "aud": audience, "client_id": g.client_id,
         "sid": g.session_id, "scope": g.scope, "env": g.env,
         "iat": now, "exp": now + TOKEN_TTL_S, "jti": Uuid::now_v7(),
     });
@@ -201,7 +208,7 @@ pub(crate) fn mint(
         access_token = keys.signer.sign(&access)?;
     }
     let mut id = json!({
-        "iss": tenant.issuer, "sub": sub, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
+        "iss": issuer, "sub": sub, "aud": g.client_id, "iat": now, "exp": now + TOKEN_TTL_S,
         "auth_time": g.auth_time.unix_timestamp(), "amr": g.amr, "sid": g.session_id,
     });
     if let Some(nonce) = nonce {
@@ -425,7 +432,7 @@ pub(crate) async fn redeem(
         return Err(OAuthError::invalid_grant());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let granted = store::redeem_grant(&mut conn, &token_hash(code)).await?.ok_or_else(OAuthError::invalid_grant)?;
+    let granted = store::redeem_grant(&mut conn, &ctx.bound_hash(code)).await?.ok_or_else(OAuthError::invalid_grant)?;
     let challenge = BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
     let pkce_ok =
         granted.code_challenge.as_deref().is_some_and(|c| bool::from(c.as_bytes().ct_eq(challenge.as_bytes())));
@@ -451,7 +458,7 @@ pub(crate) async fn issue(
     granted: &Granted,
     confidential: bool,
 ) -> Result<Value, OAuthError> {
-    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let keys = ctx.keys(state).await?;
     let refresh = if granted.scope.split(' ').any(|s| s == "offline_access") {
         let token = new_token()?;
         store::create_refresh(
@@ -459,7 +466,7 @@ pub(crate) async fn issue(
             &NewRefresh {
                 id: Uuid::now_v7(),
                 family_id: granted.family_id,
-                token_hash: &token_hash(&token),
+                token_hash: &ctx.bound_hash(&token),
                 user_id: granted.user.id,
                 session_id: granted.session_id,
                 client_id: &granted.client_id,
@@ -474,7 +481,7 @@ pub(crate) async fn issue(
     } else {
         None
     };
-    Ok(mint(&keys, &ctx.tenant, granted, granted.nonce.as_deref(), refresh.as_deref())?)
+    Ok(mint(&keys, ctx, granted, granted.nonce.as_deref(), refresh.as_deref())?)
 }
 
 /// The refresh grant: the new tokens and, with `profile`, GoTrue's user
@@ -490,9 +497,9 @@ pub(crate) async fn refresh(
     if !is_token(token) {
         return Err(OAuthError::invalid_grant());
     }
-    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let keys = ctx.keys(state).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(mut presented) = store::lock_refresh(&mut conn, &token_hash(token), profile).await? else {
+    let Some(mut presented) = store::lock_refresh(&mut conn, &ctx.bound_hash(token), profile).await? else {
         conn.rollback().await?;
         return Err(OAuthError::invalid_grant());
     };
@@ -520,7 +527,7 @@ pub(crate) async fn refresh(
             let new = NewRefresh {
                 id: Uuid::now_v7(),
                 family_id: g.family_id,
-                token_hash: &token_hash(&new_token),
+                token_hash: &ctx.bound_hash(&new_token),
                 user_id: g.user.id,
                 session_id: g.session_id,
                 client_id: &g.client_id,
@@ -530,7 +537,7 @@ pub(crate) async fn refresh(
                 confidential: presented.confidential,
             };
             // A refreshed ID token has no nonce (auth.md "Tokens").
-            let answer = mint(&keys, &ctx.tenant, g, None, Some(&new_token))?;
+            let answer = mint(&keys, ctx, g, None, Some(&new_token))?;
             let sealed = state.keyring.seal(answer.to_string().as_bytes(), aad(presented.id))?;
             store::rotate(&mut conn, presented.id, &new, &sealed.key_id, &sealed.blob).await?;
             Ok((answer, user))
@@ -565,7 +572,7 @@ pub async fn revoke(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         let caller = authenticate(&state, &ctx, &form).await?;
         if let Some(token) = form.get("token").filter(|t| is_token(t)) {
             let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-            store::revoke(&mut conn, &token_hash(token), caller.client.id()).await?;
+            store::revoke(&mut conn, &ctx.bound_hash(token), caller.client.id()).await?;
         }
         Ok::<_, OAuthError>(())
     };
@@ -609,18 +616,24 @@ pub struct AccessToken {
 /// its session still lasts is the caller's question.
 pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessToken>, AppError> {
     let Some(Ok(token)) = crate::http::extract::bearer(&ctx.headers) else { return Ok(None) };
-    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let keys = ctx.keys(state).await?;
     let Some(claims) = keys.verify(token) else { return Ok(None) };
     // An access token has `scope` and `sid`; an ID token has no `scope`.
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
-    let (Some(sub), Some(sid), Some(scope), Some(aud)) = (text("sub"), text("sid"), text("scope"), text("aud")) else {
+    let (Some(sub), Some(sid), Some(scope), Some(aud), Some(client_id)) =
+        (text("sub"), text("sid"), text("scope"), text("aud"), text("client_id"))
+    else {
         return Ok(None);
     };
-    if !claims_valid(&claims, &ctx.tenant.issuer, None, OffsetDateTime::now_utc(), true) {
+    let audience = if ctx.api.is_some() { API_AUDIENCE } else { client_id };
+    if aud != audience {
+        return Ok(None);
+    }
+    if !claims_valid(&claims, ctx.issuer(), None, OffsetDateTime::now_utc(), true) {
         return Ok(None);
     }
     let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };
-    Ok(Some(AccessToken { user_id, session_id, client_id: aud.to_owned(), scope: scope.to_owned() }))
+    Ok(Some(AccessToken { user_id, session_id, client_id: client_id.to_owned(), scope: scope.to_owned() }))
 }
 
 /// `GET|POST /userinfo` with `Authorization: Bearer <access token>`: the

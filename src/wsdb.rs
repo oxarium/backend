@@ -36,6 +36,29 @@ use crate::db::pgwire::{PgConn, PgError, ServerError, Statement, StatementResult
 use crate::error::AppError;
 use crate::state::AppState;
 
+tokio::task_local! {
+    /// Set for the requests of a preview environment's secret key.
+    static PREVIEW_ACCOUNTS: ();
+}
+
+/// The setting [`crate::enduser::users::IN_VIEW`] reads.
+pub const ACCOUNTS_SETTING: &str = "oxarium.accounts";
+
+/// Runs `work` so that every statement of it sees only the accounts that
+/// signed in at a preview: each pipeline first sets
+/// [`ACCOUNTS_SETTING`] for its own transaction (no extra round trip). Set
+/// once per request, before any handler runs, so no call path can forget
+/// it.
+pub async fn preview_accounts_only<F: std::future::Future>(work: F) -> F::Output {
+    PREVIEW_ACCOUNTS.scope((), work).await
+}
+
+fn previews_only() -> bool {
+    PREVIEW_ACCOUNTS.try_with(|_| ()).is_ok()
+}
+
+const PREVIEW_VIEW: &str = "SELECT set_config('oxarium.accounts', 'preview', true)";
+
 /// An idle connection older than this is closed.
 pub const IDLE_FOR: Duration = Duration::from_secs(30);
 /// How long a caller waits for a connection before `503`.
@@ -350,8 +373,22 @@ impl Conn {
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
         let wire = self.wire.as_mut().ok_or_else(|| DbError::Unavailable("connection closed".into()))?;
         self.pool.counts.pipelines.fetch_add(1, Ordering::Relaxed);
+        // The view of a preview's key, local to this pipeline's transaction
+        // (or to the open transaction block); never before a `BEGIN`,
+        // `COMMIT` or `ROLLBACK` of its own.
+        let control = statements.first().is_some_and(|s| matches!(s.sql, "BEGIN" | "COMMIT" | "ROLLBACK"));
+        let viewed: Vec<Statement<'_>>;
+        let (statements, skip) = if previews_only() && !control && !statements.is_empty() {
+            viewed = std::iter::once(Statement { sql: PREVIEW_VIEW, params: Vec::new() })
+                .chain(statements.iter().map(|s| Statement { sql: s.sql, params: s.params.clone() }))
+                .collect();
+            (viewed.as_slice(), 1)
+        } else {
+            (statements, 0)
+        };
         match wire.pipeline(statements, MAX_ROWS).await {
-            Ok(results) => {
+            Ok(mut results) => {
+                results.drain(..skip.min(results.len()));
                 if wire.tx_status == TxStatus::Idle && results.iter().any(|r| writes(&r.command_tag)) {
                     self.pool.counts.commits.fetch_add(1, Ordering::Relaxed);
                 }

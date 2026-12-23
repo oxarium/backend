@@ -25,6 +25,12 @@ pub const AUTH_DOMAIN: &str = "auth.example.test";
 pub const SLUG: &str = "kopi";
 /// The workspace host of the stack's workspace.
 pub const HOST: &str = "kopi.auth.example.test";
+pub const APPS_DOMAIN: &str = "apps.example.test";
+
+/// The API host of the project whose publishable key (ref) is `key`.
+pub fn api_host(key: &str) -> String {
+    format!("{key}.{APPS_DOMAIN}")
+}
 
 pub struct Stack {
     pub app: TestApp,
@@ -70,7 +76,7 @@ impl Stack {
                 ("BACKUP_S3_BUCKET", BUCKET.to_owned()),
                 ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
                 ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
-                ("APPS_DOMAIN", "apps.example.test".to_owned()),
+                ("APPS_DOMAIN", APPS_DOMAIN.to_owned()),
                 ("HTTP_ROUTER_IMAGE", "registry.example/http-router:1".to_owned()),
                 ("AUTH_DOMAIN", AUTH_DOMAIN.to_owned()),
                 ("MAIL_SMTP_URL", "smtp://mail.example.test:1025?tls=none".to_owned()),

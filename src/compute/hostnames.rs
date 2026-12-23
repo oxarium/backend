@@ -102,6 +102,26 @@ mod tests {
     }
 
     #[test]
+    fn no_app_label_is_an_api_host_label() {
+        // The API host is `<ref>.<APPS_DOMAIN>` (or a Supabase ref): no app's
+        // default hostname may ever have that shape, whatever its names.
+        let names = ["a", "web", "x1", "production", "pr-12", &"e".repeat(40), &"s".repeat(20), "abcdefghij"];
+        for service in names {
+            for environment in names {
+                for kind in [EnvironmentKind::Production, EnvironmentKind::Preview] {
+                    let label = label(service, environment, kind, REF);
+                    assert!(label.contains('-'), "{label}");
+                    assert!(!crate::enduser::is_api_label(&label), "{label}");
+                }
+            }
+        }
+        assert!(crate::enduser::is_api_label(REF));
+        assert!(crate::enduser::is_api_label("abcdefghijklmnopqrst"));
+        assert!(!crate::enduser::is_api_label("1bcdefghij"));
+        assert!(!crate::enduser::is_api_label("abcdefghijklmnopqrs1"));
+    }
+
+    #[test]
     fn wildcard_cover() {
         let names = vec!["*.apps.example.com".to_owned(), "shop.example.com".to_owned()];
         assert!(covered_by(&names, "web-p4k9x2m7qa.apps.example.com"));

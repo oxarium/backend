@@ -53,13 +53,23 @@ pub fn user_object(project: &str) -> String {
 /// where it has none. Every id a project sees or sends is this one.
 pub const ACCOUNT_ID: &str = "coalesce(c.subject, c.user_id)";
 
+/// The account `c` is one the request may see: all of them, except for a
+/// preview environment's secret key, which sees only the accounts that
+/// signed in at a preview (`preview_seen_at`; [`crate::wsdb::preview_accounts_only`]).
+pub const IN_VIEW: &str = "(c.preview_seen_at IS NOT NULL \
+     OR current_setting('oxarium.accounts', true) IS DISTINCT FROM 'preview')";
+
+/// [`IN_VIEW`] of the consent row `ac` of the helpers below.
+const AC_IN_VIEW: &str = "(ac.preview_seen_at IS NOT NULL \
+     OR current_setting('oxarium.accounts', true) IS DISTINCT FROM 'preview')";
+
 /// The person of the account `id` of `project` (SQL expressions), or null
 /// when the project has no such account. Served by the index
 /// `consents_project_subject_key`.
 pub fn person_of(project: &str, id: &str) -> String {
     format!(
         "(SELECT ac.user_id FROM auth.consents ac \
-           WHERE ac.project_id = {project} AND coalesce(ac.subject, ac.user_id) = {id})"
+           WHERE ac.project_id = {project} AND coalesce(ac.subject, ac.user_id) = {id} AND {AC_IN_VIEW})"
     )
 }
 
@@ -75,7 +85,7 @@ pub fn person_named(project: &str, id: &str) -> String {
 pub fn account_id_of(project: &str, person: &str) -> String {
     format!(
         "(SELECT coalesce(ac.subject, ac.user_id) FROM auth.consents ac \
-           WHERE ac.project_id = {project} AND ac.user_id = {person})"
+           WHERE ac.project_id = {project} AND ac.user_id = {person} AND {AC_IN_VIEW})"
     )
 }
 
@@ -116,7 +126,7 @@ pub async fn me(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) 
 pub async fn of_project(conn: &mut Conn, id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
     let sql = format!(
         "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-          WHERE c.project_id = $2 AND {ACCOUNT_ID} = $1",
+          WHERE c.project_id = $2 AND {ACCOUNT_ID} = $1 AND {IN_VIEW}",
         user_object("$2::uuid")
     );
     conn.query_opt(&sql, params![id, project_id]).await
@@ -183,7 +193,7 @@ pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> D
     params.push(Some(f.limit.to_string()));
     let sql = format!(
         "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-          WHERE c.project_id = $1::uuid{filters} ORDER BY {ACCOUNT_ID} DESC LIMIT ${}::bigint",
+          WHERE c.project_id = $1::uuid AND {IN_VIEW}{filters} ORDER BY {ACCOUNT_ID} DESC LIMIT ${}::bigint",
         user_object("$1::uuid"),
         params.len()
     );
@@ -204,7 +214,7 @@ pub async fn session_user(conn: &mut Conn, session_id: Uuid, project_id: Uuid) -
                    FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
                    JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $2 \
                   WHERE s.id = $1 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                    AND (c.banned_until IS NULL OR c.banned_until <= now())"
+                    AND (c.banned_until IS NULL OR c.banned_until <= now()) AND {IN_VIEW}"
             ),
             params![session_id, project_id],
         )

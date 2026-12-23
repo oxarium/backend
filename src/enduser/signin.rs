@@ -739,7 +739,7 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
     if !created {
         return Ok(false);
     }
-    let link = format!("{}{}?token={link_token}", ctx.tenant.issuer, r.link_path);
+    let link = format!("{}{}?token={link_token}", ctx.base(), r.link_path);
     let mail = mail::code_mail(
         &sender,
         &mail::CodeMail {

@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{new_token, token_hash};
-use crate::enduser::key_set;
 use crate::enduser::limits::{address_bytes, failure_key};
 use crate::enduser::store::{self, Granted, NewRefresh, NewSession, Opening, User};
 use crate::enduser::token;
@@ -77,7 +76,7 @@ pub async fn complete(
     proof: Proof<'_>,
     app: ForApp<'_>,
 ) -> Result<Completed, Refused> {
-    let keys = key_set(state, ctx.tenant.workspace_id).await?;
+    let keys = ctx.keys(state).await?;
     let user = proof.user;
     let limits = proof.password.then(|| {
         (failure_key("password_user", user.email.as_bytes()), failure_key("password_address", &address_bytes(ctx.ip)))
@@ -87,7 +86,7 @@ pub async fn complete(
     let refresh_token = new_token()?;
     let session_id = Uuid::now_v7();
     let session_hash = token_hash(&session_token);
-    let refresh_hash = token_hash(&refresh_token);
+    let refresh_hash = ctx.bound_hash(&refresh_token);
     let opening = Opening {
         session: NewSession {
             id: session_id,
@@ -126,6 +125,6 @@ pub async fn complete(
         conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
         return Err(Refused::Banned);
     }
-    let tokens = token::mint(&keys, &ctx.tenant, &granted, None, Some(refresh_token.as_str()))?;
+    let tokens = token::mint(&keys, ctx, &granted, None, Some(refresh_token.as_str()))?;
     Ok(Completed { tokens, granted })
 }

@@ -179,6 +179,60 @@ pub async fn host(db: impl PgExecutor<'_>, slug: &str) -> Result<Option<HostRow>
     .await
 }
 
+/// The API host labels of the projects whose workspace has sign-in on and
+/// that are not suspended: each ref, and a label moved from Supabase.
+pub async fn api_labels(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT l.label FROM projects p \
+           JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
+          CROSS JOIN LATERAL (VALUES (p.ref), (p.api_label)) AS l(label) \
+          WHERE p.suspended_at IS NULL AND l.label IS NOT NULL ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// A project as its API host label names it.
+#[derive(Clone, Debug, FromRow)]
+pub struct ApiProjectRow {
+    pub project_id: Uuid,
+    pub project_ref: String,
+    pub label: String,
+    pub workspace_slug: String,
+}
+
+/// The project whose API host label is `label` (its `api_label`, or its ref
+/// either way), unless it is suspended. A label moved from Supabase answers
+/// to its old ref and to its own.
+pub async fn api_project(db: impl PgExecutor<'_>, label: &str) -> Result<Option<ApiProjectRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id AS project_id, p.ref AS project_ref, coalesce(p.api_label, p.ref) AS label, \
+                w.slug AS workspace_slug \
+           FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
+          WHERE (p.api_label = $1 OR p.ref = $1) AND p.suspended_at IS NULL \
+          LIMIT 1",
+    )
+    .bind(label)
+    .fetch_optional(db)
+    .await
+}
+
+/// A preview environment of the project by name, unless it is suspended.
+pub async fn preview_environment(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    name: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM environments \
+          WHERE project_id = $1 AND name = $2 AND kind = 'preview' AND suspended_at IS NULL",
+    )
+    .bind(project_id)
+    .bind(name)
+    .fetch_optional(db)
+    .await
+}
+
 // ------------------------------------------------------------------ projects (OIDC clients)
 
 #[derive(Clone, Debug, FromRow)]
@@ -288,14 +342,14 @@ pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<
     .await
 }
 
-/// Active custom domains of the project: (hostname, environment kind, paths of the services
-/// mounted on the domain's service).
+/// Active custom domains of the project: (hostname, environment kind, environment, paths of
+/// the services mounted on the domain's service).
 pub async fn custom_hosts(
     db: impl PgExecutor<'_>,
     project_id: Uuid,
-) -> Result<Vec<(String, String, Vec<String>)>, sqlx::Error> {
+) -> Result<Vec<(String, String, Uuid, Vec<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.hostname, e.kind, \
+        "SELECT d.hostname, e.kind, e.id, \
                 ARRAY(SELECT m.config->'mount'->>'path' FROM service_runtimes m \
                        WHERE m.environment_id = d.environment_id AND m.config->'mount'->>'service' = s.name \
                          AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) \

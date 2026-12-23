@@ -19,8 +19,10 @@ use http::header::{CACHE_CONTROL, HOST};
 use http::{HeaderValue, StatusCode};
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::enduser::{Tenant, key_set, slug_of_host, tenant};
-use crate::error::AppError;
+use crate::enduser::{
+    ApiHost, Tenant, api_label_of_host, api_preview, api_project, api_url, key_set, slug_of_host, tenant,
+};
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 /// Every answer of the runtime (set by the envelope): nothing may frame it.
@@ -69,7 +71,7 @@ pub fn router(state: AppState) -> Router {
         .route("/account/delete", post(account::delete))
         .route("/assets/signin.css", get(stylesheet))
         .route("/assets/accent/{file}", get(accent));
-    Router::new()
+    let inner: Router = Router::new()
         .merge(api)
         .merge(pages)
         .layer(form_limit)
@@ -92,7 +94,11 @@ pub fn router(state: AppState) -> Router {
         // headers of the API (`CSP`, `X-Frame-Options: DENY`, `nosniff`,
         // `Referrer-Policy`, `Cache-Control: no-store` unless set).
         .layer(from_fn_with_state(state.clone(), crate::http::middleware::envelope))
-        .with_state(state)
+        .with_state(state.clone());
+    // On a project's API host the path's environment is decided once, before
+    // routing: the router then sees the path below `/preview/<name>`.
+    let routed = tower::Layer::layer(&from_fn_with_state(state, api_route), inner);
+    Router::new().fallback_service(routed)
 }
 
 /// `POST /v1/events` (insights.md "API"): a custom analytics event from a
@@ -109,8 +115,17 @@ async fn track_event(
 }
 
 /// Finds the workspace of the `Host`; unknown hosts and workspaces without
-/// sign-in are `404` (the same answer, nothing to enumerate).
+/// sign-in are `404` (the same answer, nothing to enumerate). Only `Host`
+/// counts: no `X-Forwarded-Host`, and not the authority of an absolute URL
+/// in the request line.
 async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
+        return match found {
+            ApiLookup::Found(api) => api_host(*api, req, next).await,
+            ApiLookup::Unknown => AppError::not_found().into_response(),
+            ApiLookup::Failed(what) => AppError::internal(what).into_response(),
+        };
+    }
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if host.len() > 255 || !state.config.auth_enabled() {
         return AppError::not_found().into_response();
@@ -118,14 +133,106 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     let Some(slug) = slug_of_host(&state.config, host) else {
         return AppError::not_found().into_response();
     };
+    // GoTrue's calls are served on the project's API host only.
+    if is_gotrue(req.uri().path()) {
+        return AppError::not_found().into_response();
+    }
     match tenant(&state, &slug).await {
         Ok(Some(found)) => {
             req.extensions_mut().insert(found);
-            next.run(req).await
+            // A preview's secret key sees only the accounts that signed in
+            // at a preview, on every route: decided here, before any handler.
+            match crate::enduser::api::preview_key(&state, req.headers()).await {
+                Ok(true) => crate::wsdb::preview_accounts_only(next.run(req)).await,
+                Ok(false) => next.run(req).await,
+                Err(err) => err.into_response(),
+            }
         }
         Ok(None) => AppError::not_found().into_response(),
         Err(err) => err.into_response(),
     }
+}
+
+fn is_gotrue(path: &str) -> bool {
+    path == "/auth/v1" || path.starts_with("/auth/v1/")
+}
+
+/// What [`api_route`] found for a request to a project's API host; answered
+/// by [`resolve_tenant`], inside the access log and the problem documents.
+#[derive(Clone)]
+enum ApiLookup {
+    Found(Box<ApiHost>),
+    /// No such project, environment or path: `404`.
+    Unknown,
+    /// The lookup failed (logged).
+    Failed(&'static str),
+}
+
+/// Before routing: on a project's API host (auth.md "The project's API
+/// host") the label decides the project and `/preview/<name>` the
+/// environment; nothing else does, not `X-Forwarded-Host`, not the
+/// authority of an absolute URL in the request line. The router then sees
+/// the path below the preview's. Only GoTrue's calls are served (the server
+/// API and the Data API come later); everything else is `404`.
+async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if host.len() <= 255
+        && state.config.auth_enabled()
+        && let Some(label) = api_label_of_host(&state.config, host)
+    {
+        let found = match api_lookup(&state, &label, &req).await {
+            Ok(Some((api, uri))) => {
+                *req.uri_mut() = uri;
+                ApiLookup::Found(Box::new(api))
+            }
+            Ok(None) => ApiLookup::Unknown,
+            Err(err) => {
+                tracing::warn!(error = %err, "API host lookup failed");
+                ApiLookup::Failed("API host lookup failed")
+            }
+        };
+        req.extensions_mut().insert(found);
+    }
+    next.run(req).await
+}
+
+/// The project and environment of an API host request, and its URI below
+/// the environment's prefix; `None` when nothing is served there.
+async fn api_lookup(state: &AppState, label: &str, req: &Request) -> AppResult<Option<(ApiHost, http::Uri)>> {
+    let Some(project) = api_project(state, label).await? else { return Ok(None) };
+    let path = req.uri().path();
+    let (preview, rest) = match path.strip_prefix("/preview/") {
+        Some(after) => {
+            let (name, rest) = after.split_once('/').unwrap_or((after, ""));
+            let Some(environment_id) = api_preview(state, project.project_id, name).await? else { return Ok(None) };
+            (Some((environment_id, name.to_owned())), format!("/{rest}"))
+        }
+        None => (None, path.to_owned()),
+    };
+    if !is_gotrue(&rest) {
+        return Ok(None);
+    }
+    let Some(origin) = api_url(&state.config, &project.label) else { return Ok(None) };
+    let uri = match req.uri().query() {
+        Some(query) => format!("{rest}?{query}"),
+        None => rest,
+    };
+    let Ok(uri) = uri.parse::<http::Uri>() else { return Ok(None) };
+    let prefix = preview.as_ref().map_or_else(String::new, |(_, name)| format!("/preview/{name}"));
+    let base = format!("{origin}{prefix}");
+    let issuer = format!("{base}/auth/v1");
+    Ok(Some((ApiHost { project, preview, base, prefix, issuer }, uri)))
+}
+
+/// A request [`api_route`] found a project for. No cookie is read or set
+/// here.
+async fn api_host(api: ApiHost, mut req: Request, next: Next) -> Response {
+    req.headers_mut().remove(http::header::COOKIE);
+    req.extensions_mut().insert(api.project.tenant.clone());
+    req.extensions_mut().insert(api);
+    let mut response = next.run(req).await;
+    response.headers_mut().remove(http::header::SET_COOKIE);
+    response
 }
 
 /// `Access-Control-Allow-Origin: *` and the preflight of the endpoints
@@ -149,12 +256,12 @@ async fn open_cors(req: Request, next: Next) -> Response {
 /// Static for a day: the pages' stylesheet.
 const ASSET_CACHE: &str = "public, max-age=86400";
 
-async fn stylesheet() -> Response {
+pub(crate) async fn stylesheet() -> Response {
     css(crate::enduser::pages::STYLESHEET.to_owned())
 }
 
 /// `/assets/accent/<rrggbb>.css`: a project's accent colour.
-async fn accent(Path(file): Path<String>) -> Response {
+pub(crate) async fn accent(Path(file): Path<String>) -> Response {
     match file.strip_suffix(".css").and_then(crate::enduser::pages::accent_stylesheet) {
         Some(body) => css(body),
         None => AppError::not_found().into_response(),

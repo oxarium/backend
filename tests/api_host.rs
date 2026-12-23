@@ -1,0 +1,476 @@
+//! The project's API host (auth.md "The project's API host"): `<ref>.<APPS_DOMAIN>` serves GoTrue's
+//! calls for one project; the host decides the project and `/preview/<name>` the environment, and
+//! nothing else does. The six tests of the contract, and the mailed link's page.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use common::stack::{HOST, Stack, api_host};
+use data_encoding::BASE64URL_NOPAD;
+use http::{HeaderMap, Method, Request, StatusCode};
+use oxarium_backend::enduser::keys::{KeyKind, Signer};
+use oxarium_backend::http::extract::PeerAddr;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PASSWORD: &str = "a long and unusual pass";
+const EMAIL: &str = "ana@example.test";
+const CALLBACK: &str = "https://app.example.test/auth/callback";
+/// Registered by hand: `http` on loopback works at every environment.
+const LOCAL: &str = "http://localhost:3000/auth/callback";
+
+struct Site {
+    stack: Stack,
+    /// Publishable keys (refs) of the projects A and B.
+    a: String,
+    b: String,
+    a_id: Uuid,
+    b_id: Uuid,
+    /// The secret keys of A's production and of A's preview `pr-7`.
+    a_secret: String,
+    preview_secret: String,
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+    text: String,
+}
+
+/// A workspace with password and email codes on, projects A and B, a preview `pr-7` of A, and a
+/// person with a password and an account in both.
+async fn site() -> Site {
+    let stack = Stack::start_with(|vars| {
+        vars.insert("MAIL_CAPTURE".into(), "on".into());
+    })
+    .await;
+    let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
+    let r = app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &owner.auth,
+            json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true } }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    let mut keys = Vec::new();
+    for name in ["Shop", "Blog"] {
+        let (project, production) = app.create_project(&owner.auth, ws, name).await;
+        let r = app
+            .patch(&format!("/v1/projects/{project}/auth"), &owner.auth, json!({ "redirect_uris": [CALLBACK, LOCAL] }))
+            .await;
+        r.assert(StatusCode::OK, "");
+        let key = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
+        let r = app.post_empty(&format!("/v1/environments/{production}/auth/secret-key/rotate"), &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        keys.push((project, key, r.body["secret_key"].as_str().unwrap().to_owned()));
+    }
+    let r = app.post(&format!("/v1/projects/{}/environments", keys[0].0), &owner.auth, json!({ "name": "pr-7" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let preview = r.id_at("/id");
+    let r = app.post_empty(&format!("/v1/environments/{preview}/auth/secret-key/rotate"), &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    let preview_secret = r.body["secret_key"].as_str().unwrap().to_owned();
+
+    let person = stack.user(EMAIL).await;
+    stack.join(keys[0].0, &[person]).await;
+    stack.join(keys[1].0, &[person]).await;
+    let hash = stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
+    let mut admin = stack.admin().await;
+    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
+        .bind(person)
+        .bind(hash)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (b, a) = (keys.pop().unwrap(), keys.pop().unwrap());
+    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret }
+}
+
+impl Site {
+    /// One request to the auth runtime as `host`, from a fixed address unless `peer` says another.
+    async fn call(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Answer {
+        self.call_from("203.0.113.7:40000", host, method, path, headers, body.map(|b| b.to_string())).await
+    }
+
+    async fn call_from(
+        &self,
+        peer: &str,
+        host: &str,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<String>,
+    ) -> Answer {
+        let mut req = Request::builder().method(method).uri(path).header("host", host);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let body = match body {
+            Some(text) => {
+                if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+                    req = req.header("content-type", "application/json");
+                }
+                Body::from(text)
+            }
+            None => Body::empty(),
+        };
+        let mut req = req.body(body).unwrap();
+        req.extensions_mut().insert(PeerAddr(peer.parse::<SocketAddr>().unwrap()));
+        let response =
+            oxarium_backend::enduser::runtime::router(self.stack.app.state.clone()).oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Answer { status, headers, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text }
+    }
+
+    /// A password sign-in at `host` + `prefix` with the publishable key `key`.
+    async fn sign_in(&self, key: &str, prefix: &str) -> Answer {
+        let path = format!("{prefix}/auth/v1/token?grant_type=password");
+        self.call(
+            &api_host(key),
+            Method::POST,
+            &path,
+            &[("apikey", key)],
+            Some(json!({ "email": EMAIL, "password": PASSWORD })),
+        )
+        .await
+    }
+
+    async fn get_user(&self, key: &str, prefix: &str, access: &str) -> Answer {
+        let bearer = format!("Bearer {access}");
+        let path = format!("{prefix}/auth/v1/user");
+        self.call(&api_host(key), Method::GET, &path, &[("apikey", key), ("authorization", bearer.as_str())], None)
+            .await
+    }
+
+    async fn refresh(&self, key: &str, prefix: &str, token: &str) -> Answer {
+        let path = format!("{prefix}/auth/v1/token?grant_type=refresh_token");
+        self.call(&api_host(key), Method::POST, &path, &[("apikey", key)], Some(json!({ "refresh_token": token })))
+            .await
+    }
+
+    /// The code and the link of the newest mail to `to`.
+    fn mail(&self, to: &str) -> (String, String) {
+        let mail = self.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == to).expect("a mail");
+        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+        let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
+        (code.expect("a code").to_owned(), link.expect("a link").to_owned())
+    }
+}
+
+fn claims_of(token: &str) -> Value {
+    serde_json::from_slice(&BASE64URL_NOPAD.decode(token.split('.').nth(1).unwrap().as_bytes()).unwrap()).unwrap()
+}
+
+/// The issuer of a project's API host in the test stack.
+fn issuer(key: &str, prefix: &str) -> String {
+    format!("https://{}{prefix}/auth/v1", api_host(key))
+}
+
+/// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
+/// with `iss`, `kid` and `sub` rewritten to B's and signed with A's key.
+#[tokio::test]
+async fn a_token_of_one_project_is_nothing_at_another() {
+    let site = site().await;
+    let state = &site.stack.app.state;
+    let signed = site.sign_in(&site.a, "").await;
+    assert_eq!(signed.status, StatusCode::OK, "{}", signed.text);
+    let access = signed.body["access_token"].as_str().unwrap().to_owned();
+    let claims = claims_of(&access);
+    assert_eq!(claims["iss"], issuer(&site.a, ""));
+    assert_eq!(claims["aud"], "authenticated");
+    assert_eq!(claims["client_id"], site.a.as_str());
+    assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+
+    let at_b = site.get_user(&site.b, "", &access).await;
+    assert_eq!((at_b.status, &at_b.body["code"]), (StatusCode::FORBIDDEN, &json!("bad_jwt")), "{}", at_b.text);
+
+    // B's account of the same person, its key's id, B's issuer: signed with A's key.
+    let b_keys = oxarium_backend::enduser::project_key_set(state, site.b_id, KeyKind::Production).await.unwrap();
+    let row = oxarium_backend::repo::enduser::project_signing_keys(&state.db, site.a_id, "production")
+        .await
+        .unwrap()
+        .remove(0);
+    let aad =
+        oxarium_backend::crypto::Aad::AuthProjectSigningKey { project_id: site.a_id, kid: &row.kid, preview: false };
+    let pkcs8 = state.keyring.open(&row.private_key_id, &row.private_sealed, aad).unwrap();
+    let forger = Signer::from_pkcs8(b_keys.signer.kid.clone(), &pkcs8).unwrap();
+    let signed_b = site.sign_in(&site.b, "").await;
+    assert_eq!(signed_b.status, StatusCode::OK, "{}", signed_b.text);
+    let mut forged = claims.clone();
+    forged["iss"] = json!(issuer(&site.b, ""));
+    forged["sub"] = claims_of(signed_b.body["access_token"].as_str().unwrap())["sub"].clone();
+    forged["client_id"] = json!(site.b);
+    let forged = forger.sign(&forged).unwrap();
+    let r = site.get_user(&site.b, "", &forged).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("bad_jwt")), "{}", r.text);
+    // A key of another project: unknown.
+    let path = "/auth/v1/token?grant_type=password";
+    let body = json!({ "email": EMAIL, "password": PASSWORD });
+    let r = site.call(&api_host(&site.a), Method::POST, path, &[("apikey", site.b.as_str())], Some(body)).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::UNAUTHORIZED, &json!("invalid_api_key")), "{}", r.text);
+    // The JWKS of the host: A's production key only.
+    let r = site.call(&api_host(&site.a), Method::GET, "/auth/v1/.well-known/jwks.json", &[], None).await;
+    let kids: Vec<&str> = r.body["keys"].as_array().unwrap().iter().filter_map(|k| k["kid"].as_str()).collect();
+    assert_eq!(kids, vec![row.kid.as_str()], "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// Test 3: the API host never sends `Set-Cookie`, ignores `Cookie`, and serves no page of the sign-in
+/// host; the sign-in host serves no `/auth/v1`.
+#[tokio::test]
+async fn no_cookie_and_no_page_on_the_api_host() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    for path in ["/signin", "/account", "/authorize?client_id=x", "/token", "/.well-known/jwks.json", "/v1/me", "/"] {
+        let r = site.call(&host, Method::GET, path, &[("cookie", "oxa_pre=x; oxa_sso=y")], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
+        assert!(r.headers.get("set-cookie").is_none(), "{path}");
+    }
+    for path in ["/auth/v1/user", "/auth/v1/.well-known/jwks.json", "/preview/pr-7/auth/v1/user"] {
+        let r = site.call(HOST, Method::GET, path, &[("apikey", site.a.as_str())], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "sign-in host {path}: {}", r.text);
+    }
+    let signed = site.sign_in(&site.a, "").await;
+    assert_eq!(signed.status, StatusCode::OK, "{}", signed.text);
+    assert!(signed.headers.get("set-cookie").is_none());
+    // The mailed link's page and its form: no cookie either way.
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": EMAIL })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (_, link) = site.mail(EMAIL);
+    let url = url::Url::parse(&link).unwrap();
+    assert_eq!(url.host_str(), Some(host.as_str()), "{link}");
+    let page_path = format!("{}?{}", url.path(), url.query().unwrap());
+    let page = site.call(&host, Method::GET, &page_path, &[("cookie", "oxa_pre=x")], None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.headers.get("set-cookie").is_none());
+    // Unknown labels and names: 404, as an unknown host.
+    for (host, path) in [
+        ("zzzzzzzzzz.apps.example.test".to_owned(), "/auth/v1/.well-known/jwks.json".to_owned()),
+        (host.clone(), "/preview/nope/auth/v1/.well-known/jwks.json".to_owned()),
+        (host.clone(), "/preview/production/auth/v1/.well-known/jwks.json".to_owned()),
+        (format!("web-{}.apps.example.test", site.a), "/auth/v1/.well-known/jwks.json".to_owned()),
+    ] {
+        assert_eq!(site.call(&host, Method::GET, &path, &[], None).await.status, StatusCode::NOT_FOUND, "{host}{path}");
+    }
+    site.stack.teardown().await;
+}
+
+/// Test 4: `X-Forwarded-Host` and an absolute URL in the request line do not change the project.
+#[tokio::test]
+async fn only_the_host_decides_the_project() {
+    let site = site().await;
+    let (host_a, host_b) = (api_host(&site.a), api_host(&site.b));
+    let path = "/auth/v1/token?grant_type=password";
+    let body = json!({ "email": EMAIL, "password": PASSWORD });
+    let headers = [("apikey", site.b.as_str()), ("x-forwarded-host", host_b.as_str())];
+    let r = site.call(&host_a, Method::POST, path, &headers, Some(body.clone())).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::UNAUTHORIZED, &json!("invalid_api_key")), "{}", r.text);
+    let absolute = format!("https://{host_b}{path}");
+    let r = site.call(&host_a, Method::POST, &absolute, &[("apikey", site.a.as_str())], Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(claims_of(r.body["access_token"].as_str().unwrap())["iss"], issuer(&site.a, ""));
+    site.stack.teardown().await;
+}
+
+/// Test 5: a flood at A's host leaves B's sign-in working.
+#[tokio::test]
+async fn a_flood_at_one_project_leaves_the_others_their_sign_in() {
+    let site = site().await;
+    let host_a = api_host(&site.a);
+    // 300 at once, from many addresses: more than A's half of the workspace's rate.
+    let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
+    let flood = (0..300).map(|i| {
+        let mut req =
+            Request::get("/auth/v1/.well-known/jwks.json").header("host", &host_a).body(Body::empty()).unwrap();
+        let peer: SocketAddr = format!("198.51.100.{}:4000", i % 250).parse().unwrap();
+        req.extensions_mut().insert(PeerAddr(peer));
+        router.clone().oneshot(req)
+    });
+    let answers = futures_util::future::join_all(flood).await;
+    let limited = answers.iter().filter(|r| r.as_ref().unwrap().status() == StatusCode::TOO_MANY_REQUESTS).count();
+    assert!(limited > 0, "A's host has its own limit");
+    let r = site.sign_in(&site.b, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// Test 6: a preview's tokens, refresh tokens and mailed codes are nothing at production, and
+/// production's nothing at the preview; production's secret key is unknown there.
+#[tokio::test]
+async fn a_preview_and_production_share_nothing_but_the_accounts() {
+    let site = site().await;
+    let preview = "/preview/pr-7";
+    let at_preview = site.sign_in(&site.a, preview).await;
+    assert_eq!(at_preview.status, StatusCode::OK, "{}", at_preview.text);
+    let at_production = site.sign_in(&site.a, "").await;
+    assert_eq!(at_production.status, StatusCode::OK, "{}", at_production.text);
+    let (p_access, p_refresh) =
+        (at_preview.body["access_token"].as_str().unwrap(), at_preview.body["refresh_token"].as_str().unwrap());
+    let (o_access, o_refresh) =
+        (at_production.body["access_token"].as_str().unwrap(), at_production.body["refresh_token"].as_str().unwrap());
+    let claims = claims_of(p_access);
+    assert_eq!((&claims["iss"], &claims["env"]), (&json!(issuer(&site.a, preview)), &json!("preview")));
+    assert_eq!(claims_of(o_access)["sub"], claims["sub"], "the same account");
+    // The sign-in at the preview marked the account.
+    let seen = site
+        .stack
+        .scalar(&format!(
+            "SELECT count(*) FROM auth.consents WHERE project_id = '{}' AND preview_seen_at IS NOT NULL",
+            site.a_id
+        ))
+        .await;
+    assert_eq!(seen, 1);
+
+    assert_eq!(site.get_user(&site.a, preview, p_access).await.status, StatusCode::OK);
+    for (prefix, token) in [("", p_access), (preview, o_access)] {
+        let r = site.get_user(&site.a, prefix, token).await;
+        assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("bad_jwt")), "{prefix}: {}", r.text);
+    }
+    // The other kind's key, with the issuer and kid rewritten: still nothing.
+    let state = &site.stack.app.state;
+    let preview_keys = oxarium_backend::enduser::project_key_set(state, site.a_id, KeyKind::Preview).await.unwrap();
+    let mut forged = claims_of(o_access);
+    forged["iss"] = json!(issuer(&site.a, preview));
+    let r = site.get_user(&site.a, "", &preview_keys.signer.sign(&forged).unwrap()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    // Refresh tokens: unknown at the other address, like one that never existed.
+    let unknown = site.refresh(&site.a, "", "0123456789abcdef0123456789abcdef0123456789a").await;
+    for (prefix, token) in [("", p_refresh), (preview, o_refresh)] {
+        let r = site.refresh(&site.a, prefix, token).await;
+        assert_eq!((r.status, &r.body["code"]), (unknown.status, &unknown.body["code"]), "{prefix}: {}", r.text);
+    }
+    let r = site.refresh(&site.a, preview, p_refresh).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(claims_of(r.body["access_token"].as_str().unwrap())["iss"], issuer(&site.a, preview));
+    // A mailed code of the preview: unknown at production, good at the preview.
+    let host = api_host(&site.a);
+    let otp = format!(
+        "{preview}/auth/v1/otp?redirect_to={}",
+        url::form_urlencoded::byte_serialize(LOCAL.as_bytes()).collect::<String>()
+    );
+    let r = site.call(&host, Method::POST, &otp, &[("apikey", site.a.as_str())], Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(EMAIL);
+    let verify = json!({ "email": EMAIL, "token": code, "type": "email" });
+    let r =
+        site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify.clone())).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("otp_expired")), "{}", r.text);
+    let path = format!("{preview}/auth/v1/verify");
+    let r = site.call(&host, Method::POST, &path, &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // A redirect of production's own hostnames is not the preview's.
+    let otp = format!(
+        "{preview}/auth/v1/otp?redirect_to={}",
+        url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>()
+    );
+    let r = site.call(&host, Method::POST, &otp, &[("apikey", site.a.as_str())], Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    // Secret keys, production's or the preview's own, open no sign-in here.
+    for secret in [&site.a_secret, &site.preview_secret] {
+        let path = format!("{preview}/auth/v1/token?grant_type=password");
+        let r = site
+            .call(
+                &host,
+                Method::POST,
+                &path,
+                &[("apikey", secret.as_str())],
+                Some(json!({ "email": EMAIL, "password": PASSWORD })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    }
+    // Each address lists its own keys.
+    let jwks = |prefix: &'static str| {
+        let path = format!("{prefix}/auth/v1/.well-known/jwks.json");
+        let host = host.clone();
+        let site = &site;
+        async move { site.call(&host, Method::GET, &path, &[], None).await.body["keys"].clone() }
+    };
+    let (production_jwks, preview_jwks) = (jwks("").await, jwks(preview).await);
+    assert_ne!(production_jwks, preview_jwks);
+    assert_eq!(preview_jwks[0]["kid"], json!(preview_keys.signer.kid));
+    site.stack.teardown().await;
+}
+
+/// The mailed link's page on the API host: its form is accepted from its own origin only. With
+/// `Referrer-Policy: no-referrer` a browser sends `Origin: null` to its own origin, so
+/// `Sec-Fetch-Site` decides when it is there; the page asks for `same-origin`, so that older
+/// browsers send a real `Origin`. Its stylesheets are served on the same host.
+#[tokio::test]
+async fn the_mailed_link_page_is_used_from_its_own_origin_only() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": EMAIL })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (_, link) = site.mail(EMAIL);
+    let url = url::Url::parse(&link).unwrap();
+    let page = site.call(&host, Method::GET, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert_eq!(page.headers["referrer-policy"], "same-origin");
+    assert!(page.text.contains("<meta name=\"referrer\" content=\"same-origin\">"), "{}", page.text);
+    // Every stylesheet and image of the page is there.
+    for attribute in ["href=\"", "src=\""] {
+        for rest in page.text.split(attribute).skip(1) {
+            let target = rest.split('"').next().unwrap();
+            if target.starts_with("https://") {
+                continue;
+            }
+            let r = site.call(&host, Method::GET, target, &[], None).await;
+            assert_eq!(r.status, StatusCode::OK, "{target}: {}", r.text);
+        }
+    }
+    let token =
+        page.text.split("name=\"token\" value=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+    let action = page.text.split("action=\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    assert_eq!(action, "/auth/v1/verify/link");
+    let form = format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+    let own = format!("https://{host}");
+    let post = |headers: Vec<(&'static str, String)>| {
+        let mut all: Vec<(&str, String)> = vec![("content-type", "application/x-www-form-urlencoded".to_owned())];
+        all.extend(headers);
+        let form = form.clone();
+        let host = host.clone();
+        let site = &site;
+        let action = action.clone();
+        async move {
+            let refs: Vec<(&str, &str)> = all.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            site.call_from("203.0.113.7:40000", &host, Method::POST, &action, &refs, Some(form)).await
+        }
+    };
+    for refused in [
+        vec![("sec-fetch-site", "cross-site".to_owned()), ("origin", own.clone())],
+        vec![("sec-fetch-site", "same-site".to_owned()), ("origin", own.clone())],
+        vec![("origin", "https://evil.example.test".to_owned())],
+        vec![("origin", "null".to_owned())],
+        vec![],
+    ] {
+        let r = post(refused.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{refused:?}: {}", r.text);
+    }
+    let r = post(vec![("sec-fetch-site", "same-origin".to_owned()), ("origin", "null".to_owned())]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let location = r.headers["location"].to_str().unwrap();
+    assert!(location.starts_with(CALLBACK), "{location}");
+    site.stack.teardown().await;
+}

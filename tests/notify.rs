@@ -14,7 +14,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::routing::post;
-use common::stack::{HOST, Stack};
+use common::stack::Stack;
 use common::{OWNER_EMAIL, TestApp};
 use http::{Request, StatusCode};
 use oxarium_backend::http::extract::PeerAddr;
@@ -171,10 +171,10 @@ async fn operator_notices_are_queued_in_the_event_and_retried_with_backoff() {
     );
 }
 
-/// `POST /auth/v1/otp` on the workspace's sign-in host.
+/// `POST /auth/v1/otp` on the API host of the key's project.
 async fn otp(stack: &Stack, key: &str, email: &str) -> (StatusCode, Value) {
     let mut req = Request::post("/auth/v1/otp")
-        .header("host", HOST)
+        .header("host", common::stack::api_host(key))
         .header("apikey", key)
         .header("content-type", "application/json")
         .body(Body::from(json!({ "email": email }).to_string()))

@@ -24,6 +24,8 @@ pub const CALLBACK_PATH: &str = "/auth/callback";
 pub struct AutoUri {
     pub uri: String,
     pub env: EnvironmentKind,
+    /// The environment whose hostname it is on.
+    pub environment_id: Uuid,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,17 +62,29 @@ pub fn is_registrable_uri(value: &str) -> bool {
     }
 }
 
+/// `http` on a loopback address (a developer's machine).
+fn is_loopback(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri) else { return false };
+    url.scheme() == "http"
+        && match url.host() {
+            Some(url::Host::Domain(name)) => name == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
 /// The automatic URIs of a project, from its services' hostnames: the callback on each, and
 /// under the path of every service mounted on it (a Hono API at `/api`: `…/api/auth/callback`).
 pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult<Automatic> {
     let mut out = Automatic::default();
-    let mut add = |host: &str, env: EnvironmentKind, mounts: &[String]| {
+    let mut add = |host: &str, env: EnvironmentKind, environment_id: Uuid, mounts: &[String]| {
         let base = state.config.edge_url(host);
-        out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), env });
+        out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), env, environment_id });
         for path in mounts {
-            out.redirect.push(AutoUri { uri: format!("{base}{path}{CALLBACK_PATH}"), env });
+            out.redirect.push(AutoUri { uri: format!("{base}{path}{CALLBACK_PATH}"), env, environment_id });
         }
-        out.logout.push(AutoUri { uri: format!("{base}/"), env });
+        out.logout.push(AutoUri { uri: format!("{base}/"), env, environment_id });
     };
     if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
         for service in repo::enduser::service_hosts(&state.db, row.project_id).await? {
@@ -82,12 +96,12 @@ pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult
                 &row.project_ref,
                 apps_domain,
             );
-            add(&host, kind, &service.mount_paths);
+            add(&host, kind, service.environment_id, &service.mount_paths);
         }
     }
-    for (hostname, kind, mounts) in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
+    for (hostname, kind, environment_id, mounts) in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
         if let Some(kind) = EnvironmentKind::parse(&kind) {
-            add(&hostname, kind, &mounts);
+            add(&hostname, kind, environment_id, &mounts);
         }
     }
     Ok(out)
@@ -113,6 +127,23 @@ impl Client {
             return Some(auto.env);
         }
         self.row.redirect_uris.iter().any(|r| r == uri).then_some(EnvironmentKind::Production)
+    }
+
+    /// Whether a redirect URI belongs to the environment an API host's path
+    /// named: production takes its own hostnames and the URIs registered by
+    /// hand, a preview only its own hostnames. `http` on loopback, registered
+    /// by hand, is a developer's machine and works everywhere.
+    pub fn redirect_in(&self, uri: &str, preview: Option<Uuid>) -> bool {
+        let by_hand = self.row.redirect_uris.iter().any(|r| r == uri);
+        match preview {
+            None => {
+                by_hand || self.automatic.redirect.iter().any(|a| a.uri == uri && a.env == EnvironmentKind::Production)
+            }
+            Some(environment) => {
+                (by_hand && is_loopback(uri))
+                    || self.automatic.redirect.iter().any(|a| a.uri == uri && a.environment_id == environment)
+            }
+        }
     }
 
     pub fn logout_allowed(&self, uri: &str) -> bool {

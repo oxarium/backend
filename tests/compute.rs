@@ -4461,6 +4461,10 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
     assert!(routes.0["hosts"].as_array().unwrap().iter().all(|h| h["service_id"] != api["id"]), "api is private");
     let web = routes.host(&web_host).unwrap_or_else(|| panic!("no web host: {routes:?}"));
     assert_eq!(web["paths"], json!([{ "prefix": "/api", "service_id": api["id"] }]));
+    // The project's API host is one more host of the auth runtime.
+    let api_host = format!("{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    let api_route = routes.host(&api_host).unwrap_or_else(|| panic!("no API host: {routes:?}"));
+    assert_eq!(api_route["service_id"], auth["id"]);
     let service = app.get(&format!("/v1/projects/{project}/services"), owner).await;
     let api_config =
         service.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "api").unwrap()["config"].clone();

@@ -1,10 +1,10 @@
 //! `supabase-js` compatibility (auth.md "`supabase-js` compatibility"): the
 //! real `@supabase/supabase-js` client, pinned in `tests/supabase-js`, signs
 //! in with a password, a PKCE magic link, an email code and an implicit
-//! magic link against the sign-in host, refreshes, reads the user and signs
+//! magic link against the project's API host, refreshes, reads the user and signs
 //! out. Only its URL and key differ from a Supabase app.
 //!
-//! The sign-in host is served on a loopback port (`common::sign_in_host`),
+//! The API host is served on a loopback port (`common::sign_in_host`),
 //! and `/__test/mail` hands the script the captured mail. Needs `node` and `npm ci --ignore-scripts` in
 //! `tests/supabase-js`.
 
@@ -65,7 +65,7 @@ async fn supabase_js_signs_in_refreshes_and_signs_out() {
         .await
         .unwrap();
 
-    let url = serve(stack.app.state.clone()).await;
+    let url = serve(stack.app.state.clone(), &common::stack::api_host(&key)).await;
     // node runs on a blocking thread, so the server keeps answering it.
     let mut command = std::process::Command::new("node");
     command

@@ -145,7 +145,8 @@ async function record() {
 		const done = await recording(new URL(action, env.SB_URL + url.pathname).href, {
 			method: 'POST',
 			redirect: 'manual',
-			headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+			// A browser sends the page's origin with its form: the mailed link's.
+			headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin: url.origin },
 			body: new URLSearchParams({ csrf: field('csrf') ?? '', token: field('token') ?? '' })
 		});
 		return done.headers.get('location');

@@ -106,16 +106,7 @@ impl FromRequestParts<AppState> for Key {
             .and_then(|v| v.strip_prefix("Bearer "))
             .filter(|key| looks_like_secret_key(key))
             .ok_or_else(AppError::unauthenticated)?;
-        let hash = sha256(key.as_bytes());
-        let found = match state.billing.secret_keys.get(&hash) {
-            Some(cached) => cached,
-            None => {
-                let epoch = state.billing.secret_keys.epoch();
-                let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
-                state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
-                found
-            }
-        };
+        let found = crate::enduser::api::key_owner(state, key).await?;
         found.filter(|owner| owner.workspace_id == tenant.workspace_id).map(Key).ok_or_else(AppError::unauthenticated)
     }
 }

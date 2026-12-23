@@ -48,7 +48,8 @@ async function follow(link) {
 	const done = await fetch(`${SB_URL}/auth/v1/verify/link`, {
 		method: 'POST',
 		redirect: 'manual',
-		headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+		// A browser sends the page's origin with its form: the mailed link's.
+		headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin: url.origin },
 		body: new URLSearchParams({ csrf: field('csrf'), token: field('token') })
 	});
 	return { status: done.status, location: done.headers.get('location'), csp: page.headers.get('content-security-policy') };

@@ -2583,3 +2583,153 @@ async fn a_project_names_its_own_accounts_and_reaches_no_others() {
     assert!(last["data"].get("origin_project_id").is_none(), "{last}");
     shop.close().await;
 }
+
+/// A preview's secret key sees only the accounts that signed in at a preview (auth.md "The
+/// project's API host"): with an account of production, every route of the server API that takes a
+/// user answers as for an id that does not exist, and writes nothing. Once the account has signed in
+/// at a preview, the same key sees it.
+#[tokio::test]
+async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    shop.allow_test().await;
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    shop.product(json!({ "key": "credits", "name": "Credits", "kind": "top_up",
+                         "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
+        .await;
+    // An account of production, with a balance, an id of its own and a live session.
+    let person = shop.account("vera@example.com").await;
+    let sub = Uuid::now_v7();
+    let session = Uuid::now_v7();
+    shop.exec(&format!(
+        "UPDATE auth.consents SET subject = '{sub}' WHERE user_id = '{person}';
+         INSERT INTO auth_private.sessions (id, user_id, token_hash, expires_at)
+              VALUES ('{session}', '{person}', '\\x01', now() + interval '1 hour')"
+    ))
+    .await;
+    let credit = json!({ "user_id": sub, "amount": 5, "reason": "bonus" });
+    let r = shop.api(Method::POST, "/v1/ledgers/credits/credit", Some(credit), Some("prod-0001")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // A preview of the same project, with its own key.
+    let r =
+        app.post(&format!("/v1/projects/{}/environments", shop.project), &owner.auth, json!({ "name": "pr-7" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let preview = r.id_at("/id");
+    let r = app.post_empty(&format!("/v1/environments/{preview}/auth/secret-key/rotate"), &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    let preview_key = r.body["secret_key"].as_str().unwrap().to_owned();
+    let ask = |method: Method, path: String, body: Option<Value>| {
+        let mut req = shop.request(method, &path, Some(&preview_key)).header("idempotency-key", "preview-0001");
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
+        shop.send(req)
+    };
+
+    // Every route of both server APIs that takes a user; the test fails when a route is added and
+    // not sorted here.
+    let takes_user = [
+        "/v1/checkouts",
+        "/v1/payments",
+        "/v1/users/{user_id}/entitlements",
+        "/v1/users/{user_id}/subscriptions",
+        "/v1/users/{user_id}/balances",
+        "/v1/ledgers/{ledger}/credit",
+        "/v1/ledgers/{ledger}/debit",
+        "/v1/ledgers/{ledger}/entries",
+        "/v1/users",
+        "/v1/users/{user_id}",
+        "/v1/users/{user_id}/attributes",
+        "/v1/sessions/verify",
+    ];
+    let takes_none = [
+        "/v1/payments/{payment_id}",
+        "/webhooks/{connection_id}",
+        "/pay/{token}",
+        "/pay/{token}/method",
+        "/pay/{token}/status",
+        "/pay/{token}/qr",
+        "/pay/{token}/proof",
+        "/receipts/{token}",
+        "/renew/{token}",
+        // An access token's own user, not a key's.
+        "/v1/me",
+        "/v1/me/attributes",
+    ];
+    let sources = [include_str!("../src/billing/runtime.rs"), include_str!("../src/enduser/api.rs")];
+    for source in sources {
+        for route in source.split(".route(\"").skip(1).filter_map(|rest| rest.split('"').next()) {
+            assert!(
+                takes_user.contains(&route) || takes_none.contains(&route),
+                "sort {route} into the lists of this test"
+            );
+        }
+    }
+    let calls = |who: Uuid, session: Uuid| {
+        vec![
+            (
+                Method::POST,
+                "/v1/checkouts".to_owned(),
+                Some(json!({ "product": "credits", "user_id": who, "amount": 50_000 })),
+            ),
+            (Method::GET, format!("/v1/payments?user_id={who}"), None),
+            (Method::GET, format!("/v1/users/{who}/entitlements"), None),
+            (Method::GET, format!("/v1/users/{who}/subscriptions"), None),
+            (Method::GET, format!("/v1/users/{who}/balances"), None),
+            (
+                Method::POST,
+                "/v1/ledgers/credits/credit".to_owned(),
+                Some(json!({ "user_id": who, "amount": 1, "reason": "x" })),
+            ),
+            (
+                Method::POST,
+                "/v1/ledgers/credits/debit".to_owned(),
+                Some(json!({ "user_id": who, "amount": 1, "reason": "x" })),
+            ),
+            (Method::GET, format!("/v1/ledgers/credits/entries?user_id={who}"), None),
+            (Method::GET, "/v1/users?email=vera%40example.com".to_owned(), None),
+            (Method::GET, format!("/v1/users/{who}"), None),
+            (Method::PATCH, format!("/v1/users/{who}/attributes"), Some(json!({ "attributes": {} }))),
+            (Method::POST, "/v1/sessions/verify".to_owned(), Some(json!({ "session_id": session }))),
+        ]
+    };
+    assert_eq!(calls(sub, session).len(), takes_user.len());
+    let (entries_before, payments_before) = (
+        shop.count("SELECT count(*) FROM ledger.entries").await,
+        shop.count("SELECT count(*) FROM billing.payments").await,
+    );
+    // The answers for an account and a session that do not exist (the list by email: nobody).
+    let mut expected = Vec::new();
+    for (method, path, body) in calls(Uuid::now_v7(), Uuid::now_v7()) {
+        let r = ask(method, path, body).await;
+        expected.push((r.status, without_request_id(r.body)));
+    }
+    for who in [sub, person] {
+        for (i, (method, path, body)) in calls(who, session).into_iter().enumerate() {
+            let r = ask(method, path.clone(), body).await;
+            assert_eq!((r.status, without_request_id(r.body.clone())), expected[i], "{path} with {who}: {}", r.text);
+        }
+    }
+    let r = ask(Method::GET, "/v1/ledgers/credits/entries".to_owned(), None).await;
+    assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
+    let r = ask(Method::GET, "/v1/users".to_owned(), None).await;
+    assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.entries").await, entries_before);
+    assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, payments_before);
+    // Production's key still sees it.
+    let r = shop.api(Method::GET, &format!("/v1/users/{sub}"), None, None).await;
+    assert_eq!((r.status, &r.body["id"]), (StatusCode::OK, &json!(sub)), "{}", r.text);
+
+    // Signed in at a preview: now the preview's key sees it too.
+    shop.exec(&format!("UPDATE auth.consents SET preview_seen_at = now() WHERE user_id = '{person}'")).await;
+    let r = ask(Method::GET, format!("/v1/users/{sub}"), None).await;
+    assert_eq!((r.status, &r.body["id"]), (StatusCode::OK, &json!(sub)), "{}", r.text);
+    let r = ask(Method::POST, "/v1/sessions/verify".to_owned(), Some(json!({ "session_id": session }))).await;
+    assert_eq!((r.status, &r.body["user_id"]), (StatusCode::OK, &json!(sub)), "{}", r.text);
+    let r = ask(Method::GET, "/v1/ledgers/credits/entries".to_owned(), None).await;
+    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(1), "{}", r.text);
+    shop.stack.teardown().await;
+}

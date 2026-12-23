@@ -69,18 +69,7 @@ impl FromRequestParts<AppState> for ServerKey {
         let key =
             crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
         let found = match key {
-            Some(key) => {
-                let hash = sha256(key.as_bytes());
-                match state.billing.secret_keys.get(&hash) {
-                    Some(cached) => cached,
-                    None => {
-                        let epoch = state.billing.secret_keys.epoch();
-                        let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
-                        state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
-                        found
-                    }
-                }
-            }
+            Some(key) => key_owner(state, key).await?,
             None => None,
         };
         match found.filter(|owner| owner.workspace_id == tenant.workspace_id) {
@@ -91,6 +80,34 @@ impl FromRequestParts<AppState> for ServerKey {
             }
         }
     }
+}
+
+/// The environment a secret key belongs to, from a cache of 10 seconds.
+pub async fn key_owner(state: &AppState, key: &str) -> AppResult<Option<Arc<SecretKeyOwner>>> {
+    let hash = sha256(key.as_bytes());
+    if let Some(cached) = state.billing.secret_keys.get(&hash) {
+        return Ok(cached);
+    }
+    let epoch = state.billing.secret_keys.epoch();
+    let found = repo::enduser::secret_key_owner(&state.db, &hash).await?.map(Arc::new);
+    state.billing.secret_keys.insert_if_epoch(epoch, hash, found.clone());
+    Ok(found)
+}
+
+/// Whether the request carries a preview environment's secret key, in
+/// any of the ways a server API reads one (`Authorization: Bearer`). Its
+/// requests see only the accounts that signed in at a preview
+/// ([`crate::wsdb::preview_accounts_only`]).
+pub async fn preview_key(state: &AppState, headers: &http::HeaderMap) -> AppResult<bool> {
+    let Some(value) = headers.get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return Ok(false);
+    };
+    let Some((_, key)) = value.trim().split_once(' ') else { return Ok(false) };
+    let key = key.trim();
+    if !looks_like_secret_key(key) {
+        return Ok(false);
+    }
+    Ok(key_owner(state, key).await?.is_some_and(|owner| owner.environment_kind == "preview"))
 }
 
 fn user_id(raw: &str) -> AppResult<Uuid> {

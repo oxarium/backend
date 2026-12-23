@@ -32,15 +32,15 @@ use uuid::Uuid;
 use crate::crypto::sha256;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
+use crate::enduser::connect;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
-use crate::enduser::pages::{Page, T, html_to, origin_of};
+use crate::enduser::pages::{T, html_to, origin_of};
 use crate::enduser::session::{self, ForApp, Proof, Refused};
 use crate::enduser::signin::{self, CodeError, CodeRequest, PasswordOutcome};
 use crate::enduser::store::{self, NewGrant, NewSession, User};
 use crate::enduser::token::{self, Caller};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
-use crate::enduser::{connect, key_set};
 use crate::error::AppError;
 use crate::params;
 use crate::service::enduser_auth::Methods;
@@ -65,6 +65,10 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/user", get(user))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
+        // The link page's stylesheets: the sign-in host's `/assets` are not
+        // served on the API host.
+        .route("/auth/v1/assets/signin.css", get(crate::enduser::runtime::stylesheet))
+        .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn(cors))
 }
@@ -193,8 +197,10 @@ fn reply(result: Result<Value, Error>) -> Response {
     }
 }
 
-/// Any origin may call (no cookie is read); supabase-js sends its key and
-/// version headers, and reads the version header of errors.
+/// Any origin may call (no cookie is read or set on the API host);
+/// supabase-js sends its key and version headers, and reads the version
+/// header of errors. A preflight is good for two hours, so a page pays for
+/// one and not for one per call.
 async fn cors(req: Request, next: Next) -> Response {
     use http::header::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -211,21 +217,28 @@ async fn cors(req: Request, next: Next) -> Response {
             ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static("apikey, authorization, content-type, x-client-info, x-supabase-api-version"),
         );
-        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
     }
     response
 }
 
 // ------------------------------------------------------------------ requests
 
-/// The project of the `apikey` header (its client id).
+/// The project of the API host, when the `apikey` header is its
+/// publishable key (its ref, whatever the host's label). Another project's
+/// key is answered like an unknown one; so is a secret key (no call here
+/// takes one yet).
 async fn client(state: &AppState, ctx: &Ctx) -> Result<Arc<Client>, Error> {
+    let unknown = || Error::new(StatusCode::UNAUTHORIZED, "invalid_api_key", "Invalid API key");
     let key = ctx.headers.get("apikey").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let client = web::client_of(state, ctx, key).await?.ok_or(Error::new(
-        StatusCode::UNAUTHORIZED,
-        "invalid_api_key",
-        "Invalid API key",
-    ))?;
+    let Some(api) = &ctx.api else { return Err(unknown()) };
+    if key != api.project.project_ref {
+        return Err(unknown());
+    }
+    let client = web::client_of(state, ctx, key).await?.ok_or_else(unknown)?;
+    if client.row.project_id != api.project.project_id {
+        return Err(unknown());
+    }
     if let Err(err) = state.enduser.limits.token_client.check(&(ctx.tenant.workspace_id, key.to_owned())) {
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "token_client");
         return Err(err.into());
@@ -245,40 +258,38 @@ fn query(raw: Option<&str>) -> HashMap<String, String> {
     pairs(raw.unwrap_or("").as_bytes()).unwrap_or_default()
 }
 
-/// The environment of the request's `Origin`, when it is one of the
-/// project's hostnames; production otherwise.
-fn origin_env(ctx: &Ctx, client: &Client) -> EnvironmentKind {
-    let Some(origin) = ctx.headers.get(http::header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return EnvironmentKind::Production;
-    };
-    client
-        .automatic
-        .redirect
-        .iter()
-        .find(|a| origin_of(&a.uri).as_deref() == Some(origin))
-        .map_or(EnvironmentKind::Production, |a| a.env)
+/// The environment of the request: the API host's path decides it, and
+/// nothing else does (not `Origin`, not `redirect_to`).
+fn env_of(ctx: &Ctx) -> EnvironmentKind {
+    ctx.api_env().unwrap_or(EnvironmentKind::Production)
 }
 
-/// Where a magic link ends: `redirect_to` when it is one of the project's
-/// redirect URIs; without one, the first registered URI, else the
-/// production `/auth/callback`.
-fn redirect_of(client: &Client, asked: Option<&str>) -> Result<(String, EnvironmentKind), Error> {
+/// Where a magic link ends: `redirect_to` when it is a redirect URI of the
+/// path's environment; without one, production's first registered URI, else
+/// the environment's first `/auth/callback`.
+fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Result<String, Error> {
+    let preview = ctx.preview();
     if let Some(uri) = asked.filter(|u| !u.is_empty()) {
-        let env = client
-            .redirect_env(uri)
-            .ok_or(Error::validation("redirect_to is not one of the project's redirect URIs"))?;
-        return Ok((uri.to_owned(), env));
+        if !client.redirect_in(uri, preview) {
+            return Err(Error::validation("redirect_to is not one of the environment's redirect URIs"));
+        }
+        return Ok(uri.to_owned());
     }
-    if let Some(uri) = client.row.redirect_uris.first() {
-        return Ok((uri.clone(), EnvironmentKind::Production));
+    if preview.is_none()
+        && let Some(uri) = client.row.redirect_uris.first()
+    {
+        return Ok(uri.clone());
     }
     client
         .automatic
         .redirect
         .iter()
-        .find(|a| a.env == EnvironmentKind::Production)
-        .map(|a| (a.uri.clone(), a.env))
-        .ok_or(Error::validation("The project has no redirect URI"))
+        .find(|a| match preview {
+            Some(environment) => a.environment_id == environment,
+            None => a.env == EnvironmentKind::Production,
+        })
+        .map(|a| a.uri.clone())
+        .ok_or(Error::validation("The environment has no redirect URI"))
 }
 
 // ------------------------------------------------------------------ sessions
@@ -333,7 +344,7 @@ async fn open(
     store::create_grant(
         conn,
         &NewGrant {
-            code_hash: &token_hash(&code),
+            code_hash: &ctx.bound_hash(&code),
             family_id: Uuid::now_v7(),
             client_id: client.id(),
             project_id: client.row.project_id,
@@ -438,7 +449,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         PasswordOutcome::Valid { user, rehash, guess } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             let proof = Proof { user: &user, amr: "pwd", password: true, rehash };
-            let answer = signed_in(state, ctx, &mut conn, client, proof, origin_env(ctx, client)).await;
+            let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
         }
@@ -464,6 +475,10 @@ struct LinkFlow {
     ch: Option<String>,
     /// The user may be created.
     n: bool,
+    /// The preview environment it was asked at; a code is unknown at any
+    /// other address.
+    #[serde(default)]
+    p: Option<Uuid>,
 }
 
 impl LinkFlow {
@@ -477,6 +492,11 @@ impl LinkFlow {
 
     fn env(&self) -> EnvironmentKind {
         EnvironmentKind::parse(&self.e).unwrap_or(EnvironmentKind::Production)
+    }
+
+    /// Made for the environment of this request.
+    fn here(&self, ctx: &Ctx) -> bool {
+        self.p == ctx.preview() && self.env() == env_of(ctx)
     }
 }
 
@@ -516,13 +536,14 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
         let b: OtpBody = body(&raw_body)?;
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::validation("Unable to validate email"))?;
         let q = query(raw.as_deref());
-        let (redirect, env) = redirect_of(&client, q.get("redirect_to").map(String::as_str))?;
+        let redirect = redirect_of(&ctx, &client, q.get("redirect_to").map(String::as_str))?;
         let flow = LinkFlow {
             c: client.id().to_owned(),
             r: redirect,
-            e: env.as_str().to_owned(),
+            e: env_of(&ctx).as_str().to_owned(),
             ch: challenge_of(&b)?,
             n: b.create_user && ctx.tenant.settings.signup == "open",
+            p: ctx.preview(),
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -617,7 +638,8 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let live = attempt(&mut conn, None, Some(&email)).await?.ok_or(Error::otp_expired())?;
         let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
-        let flow = LinkFlow::decode(&live.flow).filter(|f| f.c == client.id()).ok_or(Error::otp_expired())?;
+        let flow =
+            LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
         if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
@@ -639,10 +661,6 @@ async fn link_page(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQu
     let Some(link_token) = q.get("token").filter(|t| signin::parse_link(t).is_some()) else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadCode);
     };
-    let (pre, cookie) = match ctx.pre_session() {
-        Ok(found) => found,
-        Err(err) => return failure_page(&ctx, lang, err),
-    };
     // The form's POST ends in a redirect to the app: its origin goes into
     // `form-action` (read only: the link is not used here).
     let mut targets = Vec::new();
@@ -653,14 +671,19 @@ async fn link_page(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQu
     {
         targets.push(origin);
     }
-    let mut page = Page::new(lang);
+    let mut page = ctx.page(lang);
+    page.same_origin_referrer();
     let title = page.t(T::LinkTitle);
     let ask = page.t(T::LinkAsk);
     page.h1(title).p(ask);
-    page.form("/auth/v1/verify/link", &ctx.macs.csrf(&pre), &[("token", link_token)]);
+    // No cookie on the API host: the POST is checked by its `Origin`.
+    let prefix = ctx.api.as_ref().map_or("", |api| api.prefix.as_str());
+    page.form(&format!("{prefix}/auth/v1/verify/link"), "", &[("token", link_token)]);
     page.button(page.t(T::Continue), None, false);
     page.end_form();
-    web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(None)), &targets), &[cookie])
+    let mut response = html_to(StatusCode::OK, page.render(title, &ctx.brand(None)), &targets);
+    response.headers_mut().insert(http::header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
+    response
 }
 
 /// `POST /auth/v1/verify/link`: uses the link and sends the browser to the
@@ -673,7 +696,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
     let Some(form) = web::form(&ctx.headers, &raw_body) else {
         return message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::BadRequest);
     };
-    if !crate::enduser::authorize::csrf_ok(&ctx, &form) {
+    if !same_origin(&ctx) {
         return message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::Expired);
     }
     let bad = |status| message_page(&ctx, None, lang, status, T::BadCode);
@@ -687,10 +710,12 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
-        let flow = LinkFlow::decode(&live.flow).ok_or(Error::otp_expired())?;
+        let flow = LinkFlow::decode(&live.flow).filter(|f| f.here(&ctx)).ok_or(Error::otp_expired())?;
         let client = web::client_of(&state, &ctx, &flow.c).await?.ok_or(Error::otp_expired())?;
-        // The project may have dropped the URI since the mail was sent.
-        if client.redirect_env(&flow.r).is_none() {
+        // The host's project only; and it may have dropped the URI since
+        // the mail was sent.
+        let ours = ctx.api.as_ref().is_some_and(|api| api.project.project_id == client.row.project_id);
+        if !ours || !client.redirect_in(&flow.r, ctx.preview()) {
             return Err(Error::otp_expired());
         }
         let user = verified_user(&mut conn, &live, &flow).await?;
@@ -717,6 +742,20 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         }
         Err(_) => bad(StatusCode::UNAUTHORIZED),
     }
+}
+
+/// A form POST of this host's own page. No cookie exists here, so this is
+/// what keeps another site from using a link of its own in the user's
+/// browser. `Sec-Fetch-Site` decides when the browser sends it (with
+/// `no-referrer` a browser sends `Origin: null` even to its own origin);
+/// only without it is `Origin` compared, which the page's `same-origin`
+/// referrer policy makes real in older browsers. Neither header: refused.
+fn same_origin(ctx: &Ctx) -> bool {
+    let header = |name: &str| ctx.headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = header("sec-fetch-site") {
+        return site == "same-origin";
+    }
+    header("origin").is_some_and(|origin| origin_of(ctx.base()).as_deref() == Some(origin))
 }
 
 /// `redirect_to#access_token=…` as GoTrue's implicit links answer.
@@ -815,9 +854,10 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
     }
 }
 
-/// `GET /auth/v1/.well-known/jwks.json`: the workspace's public keys.
+/// `GET /auth/v1/.well-known/jwks.json`: the public keys of the address:
+/// the project's production keys, or at a preview's the previews' key.
 async fn jwks(State(state): State<AppState>, ctx: Ctx) -> Response {
-    match key_set(&state, ctx.tenant.workspace_id).await {
+    match ctx.keys(&state).await {
         Ok(keys) => {
             let mut response = (StatusCode::OK, axum::Json(keys.jwks())).into_response();
             response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=600"));
@@ -839,6 +879,7 @@ mod tests {
             e: "preview".into(),
             ch: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
             n: true,
+            p: Some(Uuid::now_v7()),
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));

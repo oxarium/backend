@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::billing::model::Direction;
 use crate::crypto::sha256;
-use crate::enduser::users::{self, ACCOUNT_ID};
+use crate::enduser::users::{self, ACCOUNT_ID, IN_VIEW};
 use crate::error::{AppError, AppResult};
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
@@ -484,7 +484,7 @@ pub async fn entries_of_project(
                                              'payment_id', e.payment_id, 'project_id', e.project_id, 'actor', e.actor) \
                      ELSE '{{}}'::jsonb END \
            FROM ledger.entries e JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = $2::uuid \
-          WHERE e.ledger = $1 AND ($3::uuid IS NULL OR {ACCOUNT_ID} = $3::uuid) \
+          WHERE e.ledger = $1 AND ($3::uuid IS NULL OR {ACCOUNT_ID} = $3::uuid) AND {IN_VIEW} \
             AND ($4::uuid IS NULL OR e.id < $4::uuid) \
           ORDER BY e.id DESC LIMIT $5::bigint"
     );

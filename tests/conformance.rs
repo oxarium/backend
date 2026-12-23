@@ -1,5 +1,5 @@
 //! Auth conformance with GoTrue:
-//! `tests/conformance/run.mjs` drives the sign-in host with supabase-js, the
+//! `tests/conformance/run.mjs` drives the project's API host with supabase-js, the
 //! same script that `tests/conformance/gotrue.sh` runs against a throwaway
 //! GoTrue v2.200.0. The recording of ours is compared with the committed
 //! GoTrue recording, call by call (status, error code, JSON shape). A
@@ -88,7 +88,7 @@ async fn supabase_js_calls_answer_as_gotrue_does() {
     // The confirmed user without a password, for the email code.
     stack.user(EMAIL_CODE).await;
 
-    let url = serve(stack.app.state.clone()).await;
+    let url = serve(stack.app.state.clone(), &common::stack::api_host(&client_id)).await;
     let ours = std::env::temp_dir().join(format!("oxarium-conformance-{}.json", std::process::id()));
     let out = node(
         &dir,

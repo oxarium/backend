@@ -135,14 +135,111 @@ pub fn issuer(config: &Config, slug: &str) -> Option<String> {
     sign_in_host(config, slug).map(|host| config.edge_url(&host))
 }
 
-/// The slug a request's `Host` names, if it is a sign-in host.
-pub fn slug_of_host(config: &Config, host: &str) -> Option<String> {
+/// The name of `host` without a trailing dot or port, lower case.
+fn bare_host(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     // A port is the router's or a test's business, not part of the name.
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host.as_str(),
-    };
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name.to_owned(),
+        _ => host,
+    }
+}
+
+/// The shape of a project's API host label (auth.md "The project's API
+/// host"): a ref of ours (a letter, then nine letters or digits) or one of
+/// Supabase's (20 letters). Neither has the hyphen of an app's default
+/// hostname (`<service>-<ref>`), so the two never meet.
+pub fn is_api_label(label: &str) -> bool {
+    let b = label.as_bytes();
+    let ours =
+        b.len() == 10 && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let theirs = b.len() == 20 && b.iter().all(u8::is_ascii_lowercase);
+    ours || theirs
+}
+
+/// The label a request's `Host` names, if it has the shape of a project's
+/// API host `<label>.<APPS_DOMAIN>`; checked before anything is looked up.
+pub fn api_label_of_host(config: &Config, host: &str) -> Option<String> {
+    let name = bare_host(host);
+    let label = name.strip_suffix(config.compute.apps_domain.as_deref()?)?.strip_suffix('.')?;
+    is_api_label(label).then(|| label.to_owned())
+}
+
+/// `https://<label>.<APPS_DOMAIN>` (with the edge's public port when it is
+/// not 443): a project's API host.
+pub fn api_url(config: &Config, label: &str) -> Option<String> {
+    config.compute.apps_domain.as_deref().map(|domain| config.edge_url(&format!("{label}.{domain}")))
+}
+
+/// A project as its API host knows it.
+#[derive(Debug)]
+pub struct ApiProject {
+    pub project_id: Uuid,
+    pub project_ref: String,
+    /// The first label of its API host: the ref, or a label moved from
+    /// Supabase. Tokens name this one's host.
+    pub label: String,
+    pub tenant: Arc<Tenant>,
+}
+
+/// A request to a project's API host, after its path told the environment
+/// (`/preview/<name>`, else production).
+#[derive(Clone, Debug)]
+pub struct ApiHost {
+    pub project: Arc<ApiProject>,
+    /// The preview below whose path the request came: (environment, name).
+    pub preview: Option<(Uuid, String)>,
+    /// `https://<API host>[/preview/<name>]`: where this environment's paths start.
+    pub base: String,
+    /// The path part of it: `/preview/<name>`, or empty.
+    pub prefix: String,
+    /// `iss` of the tokens here: `<base>/auth/v1`.
+    pub issuer: String,
+}
+
+impl ApiHost {
+    pub fn kind(&self) -> keys::KeyKind {
+        if self.preview.is_some() { keys::KeyKind::Preview } else { keys::KeyKind::Production }
+    }
+}
+
+/// The project of an API host label, cached like a sign-in host (unknown
+/// labels too): while its workspace has sign-in on and it is not suspended.
+pub async fn api_project(state: &AppState, label: &str) -> AppResult<Option<Arc<ApiProject>>> {
+    state
+        .enduser
+        .api_hosts
+        .get_or_load(label.to_owned(), || async {
+            let Some(row) = crate::repo::enduser::api_project(&state.db, label).await? else { return Ok(None) };
+            let Some(tenant) = tenant(state, &row.workspace_slug).await? else { return Ok(None) };
+            Ok(Some(Arc::new(ApiProject {
+                project_id: row.project_id,
+                project_ref: row.project_ref,
+                label: row.label,
+                tenant,
+            })))
+        })
+        .await
+}
+
+/// The preview environment `name` of a project: `None` for an unknown name,
+/// production, or a suspended environment.
+pub async fn api_preview(state: &AppState, project_id: Uuid, name: &str) -> AppResult<Option<Uuid>> {
+    if name.is_empty() || name.len() > 63 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        return Ok(None);
+    }
+    state
+        .enduser
+        .api_previews
+        .get_or_load((project_id, name.to_owned()), || async {
+            Ok(crate::repo::enduser::preview_environment(&state.db, project_id, name).await?)
+        })
+        .await
+}
+
+/// The slug a request's `Host` names, if it is a sign-in host.
+pub fn slug_of_host(config: &Config, host: &str) -> Option<String> {
+    let name = bare_host(host);
     let label = name.strip_suffix(config.auth.domain.as_deref()?)?.strip_suffix('.')?;
     is_sign_in_label(label).then(|| label.to_owned())
 }
@@ -188,6 +285,10 @@ pub enum KeyOwner {
 pub struct EndUser {
     /// Sign-in host label → workspace (`None`: no such host), 5 s.
     pub tenants: TtlCache<String, Option<Arc<Tenant>>>,
+    /// API host label → project (`None`: no such host), 5 s.
+    pub api_hosts: TtlCache<String, Option<Arc<ApiProject>>>,
+    /// (project, preview name) → environment, 5 s.
+    pub api_previews: TtlCache<(Uuid, String), Option<Uuid>>,
     pub keys: TtlCache<KeyOwner, Arc<keys::KeySet>>,
     pub clients: TtlCache<(Uuid, String), Option<Arc<clients::Client>>>,
     /// Workspace → ref of its Workspace DB with the sign-in schema, 30 s.
@@ -210,6 +311,8 @@ impl Default for EndUser {
     fn default() -> Self {
         Self {
             tenants: TtlCache::new(LOOKUP_TTL, 10_000),
+            api_hosts: TtlCache::new(LOOKUP_TTL, 10_000),
+            api_previews: TtlCache::new(LOOKUP_TTL, 10_000),
             keys: TtlCache::new(KEYS_TTL, 10_000),
             clients: TtlCache::new(LOOKUP_TTL, 10_000),
             refs: TtlCache::new(Duration::from_secs(30), 10_000),
@@ -228,6 +331,7 @@ impl EndUser {
         self.keys.remove(&KeyOwner::Workspace(workspace_id));
         self.refs.remove(&workspace_id);
         self.tenants.remove_where(|t| t.as_ref().is_some_and(|t| t.workspace_id == workspace_id));
+        self.api_hosts.remove_where(|p| p.as_ref().is_some_and(|p| p.tenant.workspace_id == workspace_id));
         self.clients.remove_where(|c| c.as_ref().is_some_and(|c| c.row.workspace_id == workspace_id));
     }
 
@@ -238,6 +342,8 @@ impl EndUser {
     /// Bounded memory: called by the maintenance job.
     pub fn prune(&self) {
         self.tenants.purge_expired();
+        self.api_hosts.purge_expired();
+        self.api_previews.purge_expired();
         self.keys.purge_expired();
         self.clients.purge_expired();
         self.refs.purge_expired();
@@ -417,11 +523,17 @@ pub async fn maintenance(state: &AppState) {
 /// Counts a tripped limit of the workspace and, on the 50th of the hour,
 /// writes `auth.limit_tripped` (auth.md "Limits"), off the request.
 pub fn limit_tripped(state: &AppState, workspace_id: Uuid, limit: &'static str) {
+    limit_tripped_at(state, workspace_id, None, limit);
+}
+
+/// [`limit_tripped`] of a limit of one project (its API host): counted per
+/// project, and the event names it, so the admins know which app it is.
+pub fn limit_tripped_at(state: &AppState, workspace_id: Uuid, project_id: Option<Uuid>, limit: &'static str) {
     let hour = time::OffsetDateTime::now_utc().unix_timestamp() / 3600;
-    if !state.enduser.limits.tripped(workspace_id, limit, hour) {
+    if !state.enduser.limits.tripped(project_id.unwrap_or(workspace_id), limit, hour) {
         return;
     }
-    tracing::warn!(%workspace_id, limit, "auth limit tripped 50 times this hour");
+    tracing::warn!(%workspace_id, ?project_id, limit, "auth limit tripped 50 times this hour");
     let state = state.clone();
     tokio::spawn(async move {
         let at = time::OffsetDateTime::from_unix_timestamp(hour * 3600)
@@ -430,6 +542,7 @@ pub fn limit_tripped(state: &AppState, workspace_id: Uuid, limit: &'static str) 
         let ctx = crate::service::AuditCtx::system();
         let event = ctx.event(Some(workspace_id), "auth.limit_tripped").meta(serde_json::json!({
             "limit": limit,
+            "project_id": project_id,
             "count": limits::TRIP_THRESHOLD,
             "hour": at,
         }));

@@ -11,12 +11,15 @@ use axum::response::{IntoResponse, Response};
 use http::header::{CONTENT_TYPE, LOCATION, SET_COOKIE, USER_AGENT};
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode};
+use uuid::Uuid;
 
+use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, Macs};
+use crate::enduser::keys::KeySet;
 use crate::enduser::limits::address_key;
 use crate::enduser::pages::{Brand, Lang, Page, T, html};
-use crate::enduser::{Tenant, clients};
+use crate::enduser::{ApiHost, Tenant, clients};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
@@ -34,6 +37,9 @@ pub struct Ctx {
     /// The client's address as seen (stored with a session).
     pub raw_ip: Option<IpAddr>,
     pub headers: HeaderMap,
+    /// The project's API host the request came to (GoTrue's calls), with the
+    /// environment its path named; `None` on a sign-in host.
+    pub api: Option<ApiHost>,
 }
 
 impl FromRequestParts<AppState> for Ctx {
@@ -42,6 +48,14 @@ impl FromRequestParts<AppState> for Ctx {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let tenant =
             parts.extensions.get::<Arc<Tenant>>().cloned().ok_or_else(|| AppError::not_found().into_response())?;
+        // One project's API host first: when it is over its half, the
+        // workspace's budget is not spent on it.
+        if let Some(api) = parts.extensions.get::<ApiHost>()
+            && let Err(err) = state.enduser.limits.api_host.check(&api.project.project_id)
+        {
+            crate::enduser::limit_tripped_at(state, tenant.workspace_id, Some(api.project.project_id), "api_host");
+            return Err(err.into_response());
+        }
         // Every auth request of a workspace (auth.md: protects its database).
         if let Err(err) = state.enduser.limits.workspace.check(&tenant.workspace_id) {
             crate::enduser::limit_tripped(state, tenant.workspace_id, "workspace");
@@ -55,11 +69,67 @@ impl FromRequestParts<AppState> for Ctx {
             ip: address_key(raw_ip),
             raw_ip,
             headers: parts.headers.clone(),
+            api: parts.extensions.get::<ApiHost>().cloned(),
         })
     }
 }
 
 impl Ctx {
+    /// `iss` of the tokens made and read here: the API host's (of its
+    /// environment), else the workspace's sign-in host.
+    pub fn issuer(&self) -> &str {
+        self.api.as_ref().map_or(self.tenant.issuer.as_str(), |api| api.issuer.as_str())
+    }
+
+    /// Where this host's paths start: an API host's environment (with its
+    /// `/preview/<name>`), else the sign-in host.
+    pub fn base(&self) -> &str {
+        self.api.as_ref().map_or(self.tenant.issuer.as_str(), |api| api.base.as_str())
+    }
+
+    /// The keys that sign and check the tokens here: on an API host the
+    /// project's of its environment's kind, else the workspace's.
+    pub async fn keys(&self, state: &AppState) -> AppResult<Arc<KeySet>> {
+        match &self.api {
+            Some(api) => crate::enduser::project_key_set(state, api.project.project_id, api.kind()).await,
+            None => crate::enduser::key_set(state, self.tenant.workspace_id).await,
+        }
+    }
+
+    /// The preview environment below whose path the request came.
+    pub fn preview(&self) -> Option<Uuid> {
+        self.api.as_ref().and_then(|api| api.preview.as_ref()).map(|(id, _)| *id)
+    }
+
+    /// The environment kind the request's path decides on an API host.
+    pub fn api_env(&self) -> Option<EnvironmentKind> {
+        self.api.as_ref().map(|api| match api.preview {
+            Some(_) => EnvironmentKind::Preview,
+            None => EnvironmentKind::Production,
+        })
+    }
+
+    /// The stored hash of a refresh token or an authorization code made
+    /// here: a preview's are bound to that preview, so they are unknown at
+    /// production and at every other preview, and production's to no
+    /// preview.
+    pub fn bound_hash(&self, token: &str) -> String {
+        match self.preview() {
+            Some(environment) => flow::token_hash(&format!("preview:{environment}:{token}")),
+            None => flow::token_hash(token),
+        }
+    }
+
+    /// A page of this host: on an API host its stylesheets are below the
+    /// environment's `/auth/v1/assets`.
+    pub fn page(&self, lang: Lang) -> Page {
+        let mut page = Page::new(lang);
+        if let Some(api) = &self.api {
+            page.assets_at(&format!("{}/auth/v1/assets", api.prefix));
+        }
+        page
+    }
+
     pub fn user_agent(&self) -> Option<&str> {
         self.headers.get(USER_AGENT).and_then(|v| v.to_str().ok())
     }
@@ -124,7 +194,7 @@ pub async fn client_of(state: &AppState, ctx: &Ctx, client_id: &str) -> AppResul
 
 /// A page with a title and one message.
 pub fn message_page(ctx: &Ctx, client: Option<&Client>, lang: Lang, status: StatusCode, message: T) -> Response {
-    let mut page = Page::new(lang);
+    let mut page = ctx.page(lang);
     let title = match status {
         s if s.is_success() => page.t(T::SignedInTitle),
         _ => page.t(T::SignIn),

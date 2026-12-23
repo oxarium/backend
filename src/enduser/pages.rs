@@ -274,11 +274,29 @@ pub struct Brand<'a> {
 pub struct Page {
     pub lang: Lang,
     body: String,
+    /// Where the stylesheets are: `/assets` on the sign-in host.
+    assets: String,
+    referrer: &'static str,
 }
 
 impl Page {
     pub fn new(lang: Lang) -> Self {
-        Self { lang, body: String::with_capacity(2048) }
+        Self { lang, body: String::with_capacity(2048), assets: "/assets".to_owned(), referrer: "no-referrer" }
+    }
+
+    /// The stylesheets below another path (a project's API host serves them
+    /// below `/auth/v1/assets`).
+    pub fn assets_at(&mut self, path: &str) -> &mut Self {
+        path.clone_into(&mut self.assets);
+        self
+    }
+
+    /// `<meta name="referrer" content="same-origin">`: a form POST to its own
+    /// host then carries a real `Origin` in browsers without
+    /// `Sec-Fetch-Site`; nothing leaves the host.
+    pub fn same_origin_referrer(&mut self) -> &mut Self {
+        self.referrer = "same-origin";
+        self
     }
 
     pub fn t(&self, key: T) -> &'static str {
@@ -359,11 +377,14 @@ impl Page {
             out,
             "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-             <meta name=\"referrer\" content=\"no-referrer\"><title>{}</title>\
-             <link rel=\"stylesheet\" href=\"/assets/signin.css\">\
-             <link rel=\"stylesheet\" href=\"/assets/accent/{}.css\"></head><body><main>",
+             <meta name=\"referrer\" content=\"{}\"><title>{}</title>\
+             <link rel=\"stylesheet\" href=\"{}/signin.css\">\
+             <link rel=\"stylesheet\" href=\"{}/accent/{}.css\"></head><body><main>",
             self.lang.code(),
+            self.referrer,
             esc(title),
+            esc(&self.assets),
+            esc(&self.assets),
             esc(accent)
         );
         if let Some(logo) = brand.logo_url.filter(|u| u.starts_with("https://")) {
