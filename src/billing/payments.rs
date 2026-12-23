@@ -423,7 +423,9 @@ pub async fn list(conn: &mut Conn, filter: &Filter<'_>) -> Result<Vec<PaymentRow
           WHERE ($1::uuid IS NULL OR p.project_id = $1::uuid) \
             AND ($2::uuid IS NULL OR p.environment_id = $2::uuid) \
             AND ($3::text IS NULL OR p.status = $3) \
-            AND ($4::uuid IS NULL OR p.user_id = {person}) \
+            AND ($4::uuid IS NULL OR p.user_id = {person} \
+                 OR p.user_id = (SELECT ea.key FROM auth_private.ended_accounts ea \
+                                  WHERE ea.project_id = $8::uuid AND ea.account_id = $4::uuid)) \
             AND ($5::text IS NULL OR p.reference LIKE upper($5) OR p.customer_email LIKE lower($5)) \
             AND ($6::uuid IS NULL OR p.id < $6::uuid) \
           ORDER BY p.id DESC LIMIT $7::bigint",
@@ -444,11 +446,14 @@ pub async fn list(conn: &mut Conn, filter: &Filter<'_>) -> Result<Vec<PaymentRow
 }
 
 /// What replaces a payment `p`'s `user_id` for the project `project` (an
-/// SQL parameter) names: its account's id; nothing when it is null.
+/// SQL parameter) names: its account's id, also of an account that ended
+/// (the payment is then under the ending's key); nothing when it is null.
 fn named_user(project: &str) -> String {
     format!(
         "CASE WHEN {project} IS NULL THEN '{{}}'::jsonb \
-              ELSE jsonb_build_object('user_id', {}) END",
+              ELSE jsonb_build_object('user_id', coalesce({}, \
+                  (SELECT ea.account_id FROM auth_private.ended_accounts ea \
+                    WHERE ea.key = p.user_id AND ea.project_id = p.project_id))) END",
         users::account_id_of("p.project_id", "p.user_id")
     )
 }

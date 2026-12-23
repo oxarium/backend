@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::billing::model::Direction;
 use crate::crypto::sha256;
-use crate::enduser::users::{self, ACCOUNT_ID, IN_VIEW};
+use crate::enduser::users::{self, IN_VIEW};
 use crate::error::{AppError, AppResult};
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
@@ -735,17 +735,22 @@ pub async fn entries_of_project(
     let t = money.tables();
     let (entries, in_money) = (t.entries, t.scope("e", "$6"));
     let sql = format!(
-        "SELECT jsonb_build_object('id', e.id, 'ledger', e.ledger, 'user_id', {ACCOUNT_ID}, \
+        "SELECT jsonb_build_object('id', e.id, 'ledger', e.ledger, 'user_id', {account}, \
                 'direction', e.direction, 'amount', e.amount, 'balance_after', e.balance_after, \
                 'created_at', e.created_at) \
-             || CASE WHEN e.project_id = c.project_id \
+             || CASE WHEN e.project_id = $2::uuid \
                      THEN jsonb_build_object('reason', e.reason, 'reference', e.reference, \
                                              'payment_id', e.payment_id, 'project_id', e.project_id, 'actor', e.actor) \
                      ELSE '{{}}'::jsonb END \
-           FROM {entries} e JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = $2::uuid \
-          WHERE e.ledger = $1 AND ($3::uuid IS NULL OR {ACCOUNT_ID} = $3::uuid) AND {IN_VIEW} AND {in_money} \
+           FROM {entries} e \
+           LEFT JOIN auth.consents c ON c.user_id = e.user_id AND c.project_id = $2::uuid \
+           LEFT JOIN auth_private.ended_accounts ea ON ea.key = e.user_id AND ea.project_id = $2::uuid \
+          WHERE e.ledger = $1 AND (c.user_id IS NOT NULL OR ea.key IS NOT NULL) \
+            AND ($3::uuid IS NULL OR {account} = $3::uuid) AND {IN_VIEW} AND {in_money} \
             AND ($4::uuid IS NULL OR e.id < $4::uuid) \
-          ORDER BY e.id DESC LIMIT $5::bigint"
+          ORDER BY e.id DESC LIMIT $5::bigint",
+        // An ended account's entries are under the ending's key.
+        account = "coalesce(c.subject, c.user_id, ea.account_id)",
     );
     let mut values = params![ledger, project_id, user_id, before, limit];
     if let Money::Previews { project, .. } = money {

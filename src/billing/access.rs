@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::billing::model::{Interval, SubscriptionStatus};
-use crate::enduser::users::{ACCOUNT_ID, IN_VIEW};
+use crate::enduser::users::IN_VIEW;
 use crate::params;
 use crate::wsdb::{Conn, DbError, rows, statement};
 
@@ -128,19 +128,23 @@ pub async fn subscriptions(conn: &mut Conn, f: &SubscriptionFilter) -> Result<Ve
             )
             .await;
     }
+    // An ended account's subscription is under the ending's key: its
+    // account's id from `ended_accounts`, no address.
     let sql = format!(
-        "SELECT to_jsonb(s) || jsonb_build_object('user_id', {ACCOUNT_ID}, \
+        "SELECT to_jsonb(s) || jsonb_build_object('user_id', {account}, \
                                                   'email', CASE WHEN {consented} THEN coalesce(c.email, u.email) END) \
            FROM billing.subscriptions s \
-           JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id \
-           JOIN auth.users u ON u.id = c.user_id \
-          WHERE s.project_id = $1::uuid \
+           LEFT JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = s.project_id \
+           LEFT JOIN auth.users u ON u.id = c.user_id \
+           LEFT JOIN auth_private.ended_accounts ea ON ea.key = s.user_id AND ea.project_id = s.project_id \
+          WHERE s.project_id = $1::uuid AND (c.user_id IS NOT NULL OR ea.key IS NOT NULL) \
             AND ($2::uuid IS NULL OR s.environment_id = $2::uuid) \
             AND ($3::text IS NULL OR s.status = $3) \
-            AND ($4::uuid IS NULL OR {ACCOUNT_ID} = $4::uuid) AND {IN_VIEW} \
+            AND ($4::uuid IS NULL OR {account} = $4::uuid) AND {IN_VIEW} \
             AND ($5::uuid IS NULL OR s.id < $5::uuid) \
           ORDER BY s.id DESC LIMIT $6::bigint",
         consented = crate::enduser::users::consented("c"),
+        account = "coalesce(c.subject, c.user_id, ea.account_id)",
     );
     conn.query(&sql, params).await
 }

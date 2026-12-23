@@ -146,6 +146,8 @@ const RELAY_BATCH: usize = 200;
 pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usize> {
     let mut conn = connect(state, workspace_id).await?;
     conn.begin().await?;
+    // `accounts`: the person's account id in each of their projects; for a
+    // row under an ending's key (an account that ended), that account's id.
     let rows: Vec<OutboxRow> = conn
         .query(
             "SELECT jsonb_build_object('id', o.id, 'type', o.type, 'project_id', o.project_id, \
@@ -153,7 +155,10 @@ pub async fn relay_outbox(state: &AppState, workspace_id: Uuid) -> AppResult<usi
                                        'accounts', coalesce((SELECT jsonb_object_agg(ac.project_id, \
                                                                                      coalesce(ac.subject, ac.user_id)) \
                                                                FROM auth.consents ac WHERE ac.user_id = o.user_id), \
-                                                             '{}'::jsonb)) \
+                                                             '{}'::jsonb) \
+                                                 || coalesce((SELECT jsonb_object_agg(ea.project_id, ea.account_id) \
+                                                                FROM auth_private.ended_accounts ea \
+                                                               WHERE ea.key = o.user_id), '{}'::jsonb)) \
                FROM billing.outbox o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
             params![RELAY_BATCH as i64],
         )
