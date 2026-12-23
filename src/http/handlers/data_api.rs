@@ -33,7 +33,9 @@ pub async fn objects(
     Path(project_id): Path<String>,
     Query(query): Query<ObjectsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::objects(&state, &caller, path_id(&project_id)?, query).await?))
+    let body = service::objects(&state, &caller, path_id(&project_id)?, query).await?;
+    // JSON already: the rows are the database's own text.
+    Ok(([(http::header::CONTENT_TYPE, "application/json")], body))
 }
 
 pub async fn advice(

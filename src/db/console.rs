@@ -36,7 +36,7 @@ static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> = La
 
 /// Waits for a console query's turn on `db_ref` (`503 overloaded` after
 /// [`TURN_WAIT`]).
-async fn turn(db_ref: &str) -> AppResult<Turn> {
+pub(crate) async fn turn(db_ref: &str) -> AppResult<Turn> {
     let semaphore = {
         let mut turns = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         turns
@@ -54,7 +54,7 @@ async fn turn(db_ref: &str) -> AppResult<Turn> {
     }
 }
 
-struct Turn {
+pub(crate) struct Turn {
     db_ref: String,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -142,11 +142,10 @@ fn row_count(result: &StatementResult) -> i64 {
     result.command_tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-pub(crate) async fn open(
-    state: &AppState,
-    db_ref: &str,
-    role: &str,
-) -> AppResult<PgConn<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
+/// A console session through a router's `control` listener.
+pub(crate) type Conn = PgConn<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+pub(crate) async fn open(state: &AppState, db_ref: &str, role: &str) -> AppResult<Conn> {
     let stream = control::connect_any(state, &control::trusted_preamble(db_ref, role)).await?;
     let mut conn = PgConn::new(stream);
     let user = format!("{role}.{db_ref}");

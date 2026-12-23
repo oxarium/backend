@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The setting of one project. [`DataApiRow::defaults`] for a project that never had a row.
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone, PartialEq, FromRow)]
 pub struct DataApiRow {
     pub project_id: Uuid,
     pub enabled: bool,
@@ -131,12 +131,15 @@ pub struct EnvironmentState {
     /// `postgres.data_api.state` of the serving instance.
     pub state: Option<String>,
     pub error: Option<String>,
+    /// The database is ready and its instance sleeps.
+    pub asleep: bool,
 }
 
 pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<EnvironmentState>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id AS environment_id, e.name, e.kind::text AS kind, d.id AS database_id, d.ref AS db_ref, \
-                i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error \
+                i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error, \
+                coalesce(d.status = 'ready' AND i.state = 'sleeping', false) AS asleep \
            FROM environments e \
            LEFT JOIN databases d ON d.environment_id = e.id AND d.kind = 'project' AND d.deleted_at IS NULL \
            LEFT JOIN instances i ON i.id = d.instance_id \
@@ -145,5 +148,18 @@ pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<V
     )
     .bind(project_id)
     .fetch_all(db)
+    .await
+}
+
+/// The project's API host label while its host is served (the workspace's sign-in is on, the
+/// project is not suspended): its `api_label`, else its ref.
+pub async fn api_label(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(p.api_label, p.ref) FROM projects p \
+           JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
+          WHERE p.id = $1 AND p.suspended_at IS NULL",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
     .await
 }

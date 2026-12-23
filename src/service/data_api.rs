@@ -46,7 +46,7 @@ pub struct DataApiEnvironment {
     pub name: String,
     pub kind: String,
     pub database_id: Option<Uuid>,
-    /// The project's API host is not served yet: null until it is.
+    /// Null while the project's API host is not served.
     pub url: Option<String>,
     pub state: &'static str,
     pub state_reason: Option<String>,
@@ -85,8 +85,13 @@ pub fn exposable_schema(name: &str) -> bool {
         && !NEVER_EXPOSED.contains(&name)
 }
 
-/// One environment's state: `off` while the switch is off, `preparing` until its database reports
-/// the roles, functions and triggers, `failed` with the agent's sentence.
+/// One environment's state and its sentence (openapi.yaml `DataApi.environments`):
+/// - `off` while the switch is off;
+/// - `preparing` until its database reports the roles, functions and triggers, with a word when it
+///   sleeps;
+/// - `on`, with the agent's sentence when its last change is not applied yet (the API serves as
+///   before);
+/// - `failed`, with the agent's sentence.
 fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Option<String>) {
     if env.database_id.is_none() {
         return ("no_database", None);
@@ -94,18 +99,27 @@ fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Op
     if !enabled {
         return ("off", None);
     }
+    let error = env.error.as_deref().filter(|e| !e.is_empty()).map(|e| e.chars().take(ERROR_MAX_CHARS).collect());
     match env.state.as_deref() {
-        Some("on") => ("on", None),
+        Some("on") => ("on", error),
         Some("failed") => {
-            let reason = env.error.as_deref().map(|e| e.chars().take(ERROR_MAX_CHARS).collect());
-            ("failed", reason.or_else(|| Some("The Data API could not be set up in this database.".to_owned())))
+            ("failed", error.or_else(|| Some("The Data API could not be set up in this database.".to_owned())))
         }
+        _ if env.asleep => ("preparing", Some("The database sleeps; it is set up when it wakes.".to_owned())),
         _ => ("preparing", None),
     }
 }
 
+/// Where an environment's `createClient` points: the project's API host, a preview's below its
+/// path. Null while the host is not served (the workspace's sign-in is off).
+fn environment_url(state: &AppState, label: Option<&str>, env: &EnvironmentState) -> Option<String> {
+    let origin = crate::enduser::api_url(&state.config, label?)?;
+    Some(if env.kind == "preview" { format!("{origin}/preview/{}", env.name) } else { origin })
+}
+
 async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppResult<DataApi> {
     let environments = repo::data_api::environments(&state.db, project.id).await?;
+    let label = repo::data_api::api_label(&state.db, project.id).await?;
     Ok(DataApi {
         project_id: project.id,
         enabled: row.enabled,
@@ -129,7 +143,7 @@ async fn view(state: &AppState, project: &ProjectRow, row: &DataApiRow) -> AppRe
                     name: env.name.clone(),
                     kind: env.kind.clone(),
                     database_id: env.database_id,
-                    url: None,
+                    url: environment_url(state, label.as_deref(), env),
                     state,
                     state_reason,
                 }
@@ -145,43 +159,39 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
     view(state, &project, &row).await
 }
 
-#[derive(Debug, Serialize)]
-pub struct DataApiObjectList {
-    pub data: Vec<serde_json::Value>,
-    pub truncated: bool,
-    pub rls_tables: i64,
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub struct ObjectsQuery {
     pub environment_id: Option<String>,
 }
 
 /// What the Data API opens in one environment's database, read from its catalogue (while it is
-/// off: what switching on would open).
-pub async fn objects(
-    state: &AppState,
-    caller: &Caller,
-    project_id: Uuid,
-    query: ObjectsQuery,
-) -> AppResult<DataApiObjectList> {
+/// off: what switching on would open), as `DataApiObjectList` JSON: the rows are passed on as the
+/// text the database made, never parsed here.
+pub async fn objects(state: &AppState, caller: &Caller, project_id: Uuid, query: ObjectsQuery) -> AppResult<String> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
-    let db_ref = environment_db(state, project.id, &query).await?;
-    let setting = repo::data_api::get_or_default(&state.db, project.id).await?;
-    let (data, truncated, rls_tables) = crate::db::data_api::objects(state, &db_ref, &setting.schemas).await?;
-    Ok(DataApiObjectList { data: data.into_iter().map(crate::db::data_api::public).collect(), truncated, rls_tables })
+    let (db_ref, setting, serving) = environment_db(state, project.id, &query).await?;
+    let objects = crate::db::data_api::objects(state, &db_ref, &setting.schemas, serving, false).await?;
+    Ok(objects.into_body())
 }
 
-/// The database of one of the project's environments (`environment_id` of the query).
-async fn environment_db(state: &AppState, project_id: Uuid, query: &ObjectsQuery) -> AppResult<String> {
+/// The database of one of the project's environments (`environment_id` of the query), the
+/// project's setting, and whether the API serves in that database now.
+async fn environment_db(
+    state: &AppState,
+    project_id: Uuid,
+    query: &ObjectsQuery,
+) -> AppResult<(String, DataApiRow, bool)> {
     let environment_id = match query.environment_id.as_deref() {
         None | Some("") => return Err(AppError::field("environment_id", "required")),
         Some(raw) => raw.parse::<Uuid>().map_err(|_| AppError::field("environment_id", "invalid_format"))?,
     };
     let environments = repo::data_api::environments(&state.db, project_id).await?;
     let env = environments.iter().find(|e| e.environment_id == environment_id).ok_or_else(AppError::not_found)?;
-    env.db_ref.clone().ok_or_else(|| AppError::database_not_ready("This environment has no database."))
+    let db_ref = env.db_ref.clone().ok_or_else(|| AppError::database_not_ready("This environment has no database."))?;
+    let setting = repo::data_api::get_or_default(&state.db, project_id).await?;
+    let serving = setting.enabled && env.state.as_deref() == Some("on");
+    Ok((db_ref, setting, serving))
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -212,10 +222,18 @@ pub async fn advice(
 ) -> AppResult<DataApiAdviceList> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiRead, project.id)?;
-    let db_ref = environment_db(state, project.id, &query).await?;
-    let setting = repo::data_api::get_or_default(&state.db, project.id).await?;
-    let (objects, _, _) = crate::db::data_api::objects(state, &db_ref, &setting.schemas).await?;
-    Ok(DataApiAdviceList { data: advise(&objects, setting.server_bypasses_rls == Some(true)) })
+    let (db_ref, setting, serving) = environment_db(state, project.id, &query).await?;
+    let found = crate::db::data_api::objects(state, &db_ref, &setting.schemas, serving, true).await?;
+    // Parsed one row at a time: at most one object's text beside the findings.
+    let mut objects = Vec::new();
+    let mut data = Vec::new();
+    for row in &found.rows {
+        objects.clear();
+        objects.push(serde_json::from_str(row).map_err(|_| AppError::internal("data api: an object row is not JSON"))?);
+        data.extend(advise(&objects, setting.server_bypasses_rls == Some(true)));
+    }
+    sort_advice(&mut data);
+    Ok(DataApiAdviceList { data })
 }
 
 /// `"name"`, with inner quotes doubled.
@@ -292,7 +310,10 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
             let roles: Vec<&str> =
                 p["roles"].as_array().map(|r| r.iter().filter_map(|r| r.as_str()).collect()).unwrap_or_default();
             let visitors = roles.iter().any(|r| matches!(*r, "anon" | "authenticated" | "public"));
-            if using.contains("user_metadata") || check.contains("user_metadata") {
+            // The claim as a key (`-> 'user_metadata'`, `#>> '{user_metadata,…}'`), not a column of
+            // that name.
+            let metadata = |e: &str| e.contains("'user_metadata'") || e.contains("{user_metadata");
+            if metadata(&using) || metadata(&check) {
                 push("policy_reads_user_metadata", "error", policy.clone(), None);
             }
             let command = p["command"].as_str().unwrap_or_default();
@@ -303,6 +324,9 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
                         push("policy_always_true", "error", policy.clone(), None)
                     }
                     "insert" if always(&check) => push("policy_always_true", "warning", policy.clone(), None),
+                    // Rows it may reach get any values, an owner too. Without `WITH CHECK` it
+                    // uses `USING`.
+                    "update" | "all" if always(&check) => push("policy_always_true", "warning", policy.clone(), None),
                     _ => {}
                 }
             }
@@ -314,6 +338,12 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
             }
         }
     }
+    sort_advice(&mut out);
+    out
+}
+
+/// Errors first, then by schema, object and rule; at most [`ADVICE_MAX`].
+fn sort_advice(out: &mut Vec<DataApiAdvice>) {
     let rank = |level: &str| match level {
         "error" => 0,
         "warning" => 1,
@@ -323,7 +353,6 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
         (rank(a.level), &a.schema, &a.object, a.rule).cmp(&(rank(b.level), &b.schema, &b.object, b.rule))
     });
     out.truncate(ADVICE_MAX);
-    out
 }
 
 /// The request applied to the setting, or the field errors.
@@ -411,24 +440,35 @@ async fn production_rls_tables(state: &AppState, project_id: Uuid) -> AppResult<
 pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: DataApiUpdate) -> AppResult<DataApi> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::DataApiWrite, project.id)?;
-    let current = repo::data_api::get_or_default(&state.db, project.id).await?;
-    let planned = apply(&current, &req).map_err(AppError::validation)?;
-    if opens(&current, &planned) {
-        caller.recent(state).await?;
-    }
-    // Read before the lock: it may take seconds.
-    let rls_tables =
-        if first_switch_on(&current, &req) { production_rls_tables(state, project.id).await? } else { None };
-
     let audit = AuditCtx::from_caller(caller);
-    let mut tx = state.db.begin().await?;
-    repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
-    let before = repo::data_api::get_or_default(&mut *tx, project.id).await?;
-    let mut after = apply(&before, &req).map_err(AppError::validation)?;
+    // The sign-in check and production's answer are read outside the transaction (a second pool
+    // connection under the lock would be one too many). Valid only for the setting they were read
+    // for: when it changed meanwhile, start over once.
+    let mut recent_checked = false;
+    let mut attempt = 0;
+    let (mut tx, before, mut after, rls_tables) = loop {
+        attempt += 1;
+        let current = repo::data_api::get_or_default(&state.db, project.id).await?;
+        let planned = apply(&current, &req).map_err(AppError::validation)?;
+        if opens(&current, &planned) && !recent_checked {
+            caller.recent(state).await?;
+            recent_checked = true;
+        }
+        // Read before the lock: it may take seconds.
+        let rls_tables =
+            if first_switch_on(&current, &req) { production_rls_tables(state, project.id).await? } else { None };
+        let mut tx = state.db.begin().await?;
+        repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
+        let before = repo::data_api::get_or_default(&mut *tx, project.id).await?;
+        if before == current {
+            break (tx, before, planned, rls_tables);
+        }
+        drop(tx);
+        if attempt >= 2 {
+            return Err(AppError::overloaded());
+        }
+    };
     let opening = opens(&before, &after);
-    if opening && !opens(&current, &planned) {
-        caller.recent(state).await?;
-    }
     if after.enabled && after.server_bypasses_rls.is_none() {
         // Only production's own answer, read for this very switch-on, decides it without the caller.
         match rls_tables {
@@ -460,6 +500,11 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
         after.enabled_by_type = None;
         after.enabled_by_id = None;
         after.enabled_by_name = None;
+    }
+    if after == before {
+        // Nothing changes: no row, no event, no spec.
+        drop(tx);
+        return view(state, &project, &after).await;
     }
     repo::data_api::put(&mut tx, &after).await?;
 
@@ -595,6 +640,10 @@ mod tests {
                   "using": "(owner = ( SELECT auth.uid() AS uid))", "check": null },
                 { "name": "add", "command": "insert", "permissive": true, "roles": ["anon"], "using": null, "check": "true" },
                 { "name": "read", "command": "select", "permissive": true, "roles": ["anon"], "using": "true", "check": null },
+                { "name": "give", "command": "update", "permissive": true, "roles": ["authenticated"],
+                  "using": "(owner = ( SELECT auth.uid() AS uid))", "check": "true" },
+                { "name": "column", "command": "select", "permissive": true, "roles": ["authenticated"],
+                  "using": "(user_metadata IS NULL)", "check": null },
             ] }),
         ];
         let found = advise(&objects, true);
@@ -607,6 +656,7 @@ mod tests {
                 ("policy_reads_user_metadata", "notes", Some("meta")),
                 ("function_skips_rls", "f(uuid)", None),
                 ("policy_always_true", "notes", Some("add")),
+                ("policy_always_true", "notes", Some("give")),
                 ("policy_calls_auth_per_row", "notes", Some("meta")),
                 ("policy_calls_auth_per_row", "notes", Some("own")),
                 ("policy_without_role", "notes", Some("own")),
@@ -616,7 +666,7 @@ mod tests {
             ],
             "{found:#?}"
         );
-        assert_eq!(found[7].fix.as_deref(), Some(r#"ALTER TABLE "public"."open" ENABLE ROW LEVEL SECURITY;"#));
+        assert_eq!(found[8].fix.as_deref(), Some(r#"ALTER TABLE "public"."open" ENABLE ROW LEVEL SECURITY;"#));
         // The app's server obeys RLS: a table without a policy for it is named. "own" is for PUBLIC.
         assert!(!advise(&objects, false).iter().any(|a| a.rule == "no_policy_for_server"));
         let only_visitors = vec![
@@ -637,6 +687,7 @@ mod tests {
             db_ref: None,
             state: state.map(str::to_owned),
             error: None,
+            asleep: false,
         };
         assert_eq!(environment_state(true, &env(false, None)).0, "no_database");
         assert_eq!(environment_state(false, &env(true, Some("on"))).0, "off");
@@ -646,5 +697,12 @@ mod tests {
         let (state, reason) = environment_state(true, &env(true, Some("failed")));
         assert_eq!(state, "failed");
         assert!(reason.is_some());
+        // The API serves as before while its last change waits: the sentence says why.
+        let behind = EnvironmentState { error: Some("A grant is in the way.".into()), ..env(true, Some("on")) };
+        assert_eq!(environment_state(true, &behind), ("on", Some("A grant is in the way.".to_owned())));
+        let asleep = EnvironmentState { asleep: true, ..env(true, None) };
+        assert_eq!(environment_state(true, &asleep).0, "preparing");
+        assert!(environment_state(true, &asleep).1.unwrap().contains("sleeps"));
+        assert_eq!(environment_state(false, &asleep), ("off", None));
     }
 }

@@ -5495,6 +5495,45 @@ async fn the_data_api_switch_reaches_the_spec() {
     let text = route(&routes, &db_ref).to_string();
     assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "{text}");
 
+    // While the API serves here, what the roles hold decides: a grant made by hand (no event
+    // trigger in this database) on a table without RLS is open, and a view whose
+    // security_invoker is spelled `t` is no "not_security_invoker".
+    let mut admin = PgConnection::connect(&c.router.pg.url_for(&pg_database(&db_ref))).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "DO $$ BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF; \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$; \
+         GRANT SELECT ON open_items TO anon; \
+         CREATE VIEW short_invoker WITH (security_invoker = t) AS SELECT 1 AS one;"
+            .to_owned(),
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.ok();
+    c.pg_block.lock().unwrap()["data_api"] = json!({ "state": "on", "error": null });
+    c.converge(&c.db_node).await;
+    sqlx::query("UPDATE nodes SET agent_version = '0.4.0'").execute(&app.owner_db).await.unwrap();
+    let r = app.get(&path, auth).await;
+    let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+    assert_eq!(prod_env.unwrap()["state"], "on", "{}", r.text);
+    let listed = app.get(&objects, auth).await;
+    listed.assert(StatusCode::OK, "");
+    let object = |name: &str| {
+        listed.body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}: {}", listed.text))
+    };
+    assert_eq!(object("open_items")["state"], "open", "{}", listed.text);
+    assert_eq!(object("open_items")["reason"], Value::Null);
+    assert_eq!(object("open_items")["anon"], json!(["select"]));
+    assert_ne!(object("short_invoker")["reason"], "not_security_invoker", "{}", listed.text);
+
     // The app's server bypassing RLS.
     app.patch(&path, auth, json!({ "server_bypasses_rls": true })).await.assert(StatusCode::OK, "");
     let spec = project_spec(&c, &db_ref).await;
