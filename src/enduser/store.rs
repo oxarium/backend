@@ -1804,6 +1804,33 @@ pub async fn sync_project_roles(
 /// Deletes what expired (codes, authorization codes, sessions with their
 /// tokens, failure rows, kept bans that are over), a bounded number per
 /// table and call.
+/// A sign-up waits seven days, then it goes with an account that has
+/// nothing else (auth.md "Sign-up"): an account without a person or an
+/// address of its own (a holder), never confirmed, not anonymous, without
+/// a ban, a session, a password, an identity or another project, whose
+/// sign-ups all ended, made over seven days ago. Its project is told
+/// `user.deleted`, as it was told `user.created`. Its challenges go when
+/// they expire, with the password and metadata they hold. Before the
+/// challenges' own purge, so it sees their end.
+fn waited_out_sql() -> String {
+    format!(
+        "WITH gone AS (SELECT u.id FROM auth.users u JOIN auth.consents c ON c.user_id = u.id \
+                        WHERE u.email IS NULL AND c.email_confirmed_at IS NULL AND NOT c.is_anonymous \
+                          AND c.banned_until IS NULL AND c.granted_at < now() - interval '7 days' \
+                          AND NOT EXISTS (SELECT 1 FROM auth_private.challenges ch \
+                                           WHERE ch.user_id = u.id AND ch.kind = 'signup' AND ch.expires_at > now()) \
+                          AND NOT EXISTS (SELECT 1 FROM auth_private.sessions s WHERE s.user_id = u.id) \
+                          AND NOT EXISTS (SELECT 1 FROM auth_private.project_passwords p WHERE p.user_id = u.id) \
+                          AND NOT EXISTS (SELECT 1 FROM auth.identities i WHERE i.user_id = u.id) \
+                          AND NOT EXISTS (SELECT 1 FROM auth.consents o \
+                                           WHERE o.user_id = u.id AND o.project_id <> c.project_id) \
+                        LIMIT 1000), \
+              told AS ({told} RETURNING 1) \
+         DELETE FROM auth.users WHERE id IN (SELECT id FROM gone)",
+        told = super::users::events_sql("user.deleted", "c.user_id IN (SELECT id FROM gone)", true),
+    )
+}
+
 pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let purge = |table: &str, column: &str, condition: &str| {
@@ -1828,6 +1855,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         ),
     );
     conn.run(&[
+        statement(&waited_out_sql(), Vec::new()),
         statement(&codes, Vec::new()),
         statement(&grants, Vec::new()),
         statement(&refresh, Vec::new()),

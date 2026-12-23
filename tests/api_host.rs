@@ -1743,3 +1743,37 @@ async fn identities_list_the_account_and_the_last_way_in_stays() {
     assert_eq!(r.body["identities"].as_array().map(Vec::len), Some(1), "nothing went");
     site.stack.teardown().await;
 }
+
+/// auth.md "Sign-up": a sign-up waits seven days, then it goes with its account, and the project is told
+/// `user.deleted`; a confirmed one stays.
+#[tokio::test]
+async fn a_sign_up_goes_after_seven_days() {
+    let site = site().await;
+    const GONE: &str = "gone@example.test";
+    const KEPT: &str = "kept@example.test";
+    assert_eq!(site.signup(GONE, PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(site.signup(KEPT, PASSWORD).await.status, StatusCode::OK);
+    let host = api_host(&site.a);
+    let (code, _) = site.mail(KEPT);
+    let verify = json!({ "email": KEPT, "token": code, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut admin = site.stack.admin().await;
+    for sql in [
+        "UPDATE auth.consents SET granted_at = now() - interval '8 days'",
+        "UPDATE auth_private.challenges \
+            SET expires_at = now() - interval '1 day', created_at = now() - interval '8 days'",
+    ] {
+        sqlx::query(sql).execute(&mut admin).await.unwrap();
+    }
+    let state = &site.stack.app.state;
+    let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
+    oxarium_backend::enduser::store::purge_expired(&mut conn).await.unwrap();
+    let accounts = |email: &str| format!("SELECT count(*) FROM auth.consents WHERE email = '{email}'");
+    assert_eq!(site.stack.scalar(&accounts(GONE)).await, 0, "the waiting sign-up went");
+    assert_eq!(site.stack.scalar(&accounts(KEPT)).await, 1, "the confirmed one stays");
+    let told = "SELECT count(*) FROM auth_private.outbox WHERE type = 'user.deleted'";
+    assert_eq!(site.stack.scalar(told).await, 1);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
