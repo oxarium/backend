@@ -372,7 +372,7 @@ mod tests {
         let mut acme = custom_entry();
         acme.issuer = Some("https://id.elsewhere.example".into());
         let mut errors = Vec::new();
-        let planned = plan(ws, &[moved.clone()], &[acme], &mut errors);
+        let planned = plan(ws, std::slice::from_ref(&moved), &[acme], &mut errors);
         assert!(errors.iter().any(|e| e.field == "providers[0].client_secret"), "{errors:?}");
         assert_eq!(planned.rows[0].secret_sealed, None, "the stored secret does not follow a new issuer");
         let mut errors = Vec::new();

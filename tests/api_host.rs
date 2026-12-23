@@ -2371,10 +2371,10 @@ async fn only_the_secret_key_names_the_persons_address() {
     let path = "/auth/v1/token?grant_type=password";
     let wrong = |i: usize| json!({ "email": format!("nobody{i}@example.test"), "password": "not the password" });
     let from = "198.51.100.20:40000";
+    let key = [("apikey", site.a.as_str())];
     for i in 0..20 {
-        let r =
-            site.call_from(from, &host, Method::POST, path, &[("apikey", site.a.as_str())], Some(wrong(i).to_string()));
-        assert_eq!(r.await.status, StatusCode::BAD_REQUEST, "failure {i}");
+        let r = site.call_from(from, &host, Method::POST, path, &key, Some(wrong(i).to_string())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "failure {i}");
     }
     let named = [("apikey", site.a.as_str()), ("sb-forwarded-for", "192.0.2.44")];
     let r = site.call_from(from, &host, Method::POST, path, &named, Some(wrong(20).to_string())).await;
