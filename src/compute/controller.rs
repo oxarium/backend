@@ -127,17 +127,23 @@ pub async fn run_pass(state: &AppState) -> AppResult<Pass> {
     if !locked {
         return Ok(Pass { more: false, next: Some(Duration::from_millis(250)) });
     }
-    let result = pass(&mut conn, state).await;
+    let mut effects = Effects::default();
+    let result = pass(&mut conn, state, &mut effects).await;
     let unlocked =
         sqlx::query("SELECT pg_advisory_unlock($1)").bind(repo::fleet::SCHEDULER_LOCK).execute(&mut *conn).await;
     if unlocked.is_err() {
         // Never hand a connection holding the lock back to the pool.
         conn.close_on_drop();
     }
+    // What the committed changes lead to (route bumps, restarts after a rotation) opens
+    // connections of its own: this one goes back first, so the pass holds one at a time.
+    drop(conn);
+    effects.kick = false;
+    effects.apply(state).await;
     result
 }
 
-async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
+async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) -> AppResult<Pass> {
     // Instances carry router addresses (hosts, isolation): when the router
     // set changes, every environment converges.
     let routers = routers(conn).await?;
@@ -160,7 +166,6 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
         *known = seen;
         changed
     };
-    let mut effects = Effects::default();
     if !changed.is_empty() {
         repo::compute::enqueue_for_nodes(&mut *conn, &changed).await?;
         // Upstreams on a node that went down or came back (a node that
@@ -188,10 +193,7 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
                     for (deployment_id, kind) in std::mem::take(&mut cx.jobs) {
                         jobs::spawn(state, deployment_id, kind);
                     }
-                    let restarts = std::mem::take(&mut cx.restarts);
-                    if !restarts.is_empty() {
-                        crate::service::deployments::restart_after_rotation(state, &restarts).await;
-                    }
+                    effects.restart.extend(std::mem::take(&mut cx.restarts));
                     if let Some(delay) = cx.requeue {
                         repo::compute::enqueue(&mut *conn, &[*id], delay).await?;
                     }
@@ -209,8 +211,6 @@ async fn pass(conn: &mut PgConnection, state: &AppState) -> AppResult<Pass> {
     if state.compute.routes_dirty.take() {
         effects.http_routes_changed = true;
     }
-    effects.kick = false;
-    effects.apply(state).await;
     let next = repo::compute::next_due_in(&mut *conn).await?.map(|s| Duration::from_secs_f64(s.clamp(0.0, 3600.0)));
     Ok(Pass { more, next })
 }
