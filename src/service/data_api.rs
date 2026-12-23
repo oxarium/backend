@@ -276,9 +276,13 @@ pub fn advise(objects: &[serde_json::Value], server_bypasses_rls: bool) -> Vec<D
         let fix = |reason: &str| match reason {
             "rls_off" => Some(format!("ALTER TABLE {qualified} ENABLE ROW LEVEL SECURITY;")),
             "not_security_invoker" => Some(format!("ALTER VIEW {qualified} SET (security_invoker = true);")),
+            // `pg_catalog` comes first anyway, only the owner creates in the function's own
+            // schema, and `pg_temp` last closes the temporary-table trick; the body's unqualified
+            // names keep working.
             "search_path_not_fixed" => Some(format!(
-                "ALTER FUNCTION {qualified}({}) SET search_path = pg_catalog, pg_temp;",
-                o["signature"].as_str().unwrap_or_default()
+                "ALTER FUNCTION {qualified}({}) SET search_path = {}, pg_temp;",
+                o["signature"].as_str().unwrap_or_default(),
+                ident(&schema)
             )),
             // No row level security there: the grant goes.
             "kind_not_supported" => Some(format!("REVOKE ALL ON {qualified} FROM anon, authenticated, PUBLIC;")),
@@ -713,7 +717,7 @@ mod tests {
                     "open_against_rules",
                     "error",
                     "g(integer)",
-                    Some(r#"ALTER FUNCTION "public"."g"(integer) SET search_path = pg_catalog, pg_temp;"#)
+                    Some(r#"ALTER FUNCTION "public"."g"(integer) SET search_path = "public", pg_temp;"#)
                 ),
                 (
                     "open_against_rules",
