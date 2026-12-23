@@ -630,7 +630,8 @@ pub const ACCOUNT_EVENTS: &str = "auth_0006_account_events";
 ///
 /// - A `project_<ref>` role sees the accounts of the project that
 ///   `auth.project_roles` names for it, by their subject, with the
-///   account's address, status and times; a role it does not name sees
+///   account's address, status (the project's ban, or the person's while
+///   it lasts) and times; a role it does not name sees
 ///   none. Only `app` and `readonly`, the workspace's own logins, see the
 ///   people; any other role sees no person.
 /// - Attribute values, balances, ledger entries, payments, subscriptions and
@@ -673,14 +674,19 @@ CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
     SELECT v.id, v.email, v.name, v.created_at, v.email_verified, v.picture_url, v.status, v.last_seen_at FROM (
         SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
                c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
-               CASE WHEN u.status = 'active' AND c.banned_until > now() THEN 'banned' ELSE u.status END AS status,
+               CASE WHEN u.status = 'banned' AND (u.banned_until IS NULL OR u.banned_until > now()) THEN 'banned'
+                    WHEN u.status <> 'deleted' AND c.banned_until > now() THEN 'banned'
+                    WHEN u.status = 'banned' THEN 'active'
+                    ELSE u.status END AS status,
                c.last_seen_at
           FROM auth.project_roles pr
           JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
           JOIN auth.users u ON u.id = c.user_id
          WHERE pr.role = current_user::text
         UNION ALL
-        SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url, u.status, u.last_seen_at
+        SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url,
+               CASE WHEN u.status = 'banned' AND u.banned_until <= now() THEN 'active' ELSE u.status END,
+               u.last_seen_at
           FROM auth.users u
          WHERE u.email IS NOT NULL AND current_user::text IN ('app', 'readonly')
     ) v;

@@ -3576,6 +3576,30 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     let full = read_as(&mut admin, &role_a, "SELECT count(*) AS n FROM auth.users_view").await.unwrap();
     assert_eq!(full, "{\"n\":2}", "production still reads every account of A");
 
+    // Bans: a person's that ended a minute ago reads `active`, one without
+    // an end stays `banned`, and a project's own shows in that project only.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &format!(
+            "UPDATE auth.users SET status = 'banned', banned_until = now() - interval '1 minute' \
+              WHERE id = '{user_id}'; \
+             UPDATE auth.users SET status = 'banned', banned_until = NULL WHERE id = '{bob}'; \
+             UPDATE auth.consents SET banned_until = 'infinity' WHERE user_id = '{user_id}' AND project_id = '{other}'"
+        ),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let status = |id: Uuid| format!("SELECT status FROM auth.users_view WHERE id = '{id}'");
+    let banned = "{\"status\":\"banned\"}";
+    let active = "{\"status\":\"active\"}";
+    assert_eq!(read_as(&mut admin, &role_a, &status(user_id)).await.unwrap(), active, "ended: active in A");
+    let workspace_sees = read_as(&mut admin, &readonly, &status(user_id)).await.unwrap();
+    assert_eq!(workspace_sees, active, "ended: active for the workspace");
+    assert_eq!(read_as(&mut admin, &role_b, &status(user_id)).await.unwrap(), banned, "B's own ban");
+    assert_eq!(read_as(&mut admin, &readonly, &status(bob)).await.unwrap(), banned, "no end: banned");
+    assert_eq!(read_as(&mut admin, &role_b, &status(bob)).await.unwrap(), banned, "no end: banned in B");
+
     // Lookups by id and by address still use the account indexes.
     for (lookup, index) in [
         (format!("id = '{user_id}'"), "consents_project_subject_key"),
