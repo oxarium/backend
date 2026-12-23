@@ -1,0 +1,234 @@
+//! Accounts and people (docs/auth-parity.md section 4): the one place that
+//! moves an account's rows from one user to another. Joining (an account's
+//! holder to its person) and leaving (a person's account to a holder of its
+//! own) are this move with source and target exchanged, so no table can be
+//! handled in one direction only. `tests/member.rs` reads the foreign keys to
+//! `auth.users` from the catalogue and fails when a table is not listed here.
+//!
+//! Every row keeps its `project_id`: a move makes nothing the person's, so a
+//! password, identity or factor that was set through a project still opens
+//! that project only.
+
+use uuid::Uuid;
+
+use crate::params;
+use crate::wsdb::{Conn, DbResult, statement};
+
+/// Tables whose rows of one project move with the account (`project_id`,
+/// `user_id`).
+pub const PROJECT_TABLES: &[&str] = &[
+    "auth.identities",
+    "auth_private.project_passwords",
+    "auth_private.refresh_tokens",
+    "auth_private.grants",
+    "auth_private.challenges",
+    "auth_private.account_events",
+    "billing.payments",
+    "billing.subscriptions",
+    "billing.entitlements",
+];
+
+/// Tables of the person, which a move never takes from them: the
+/// workspace's own password and the browsers they signed in from. On joining
+/// the holder's are carried over (see [`Direction::Join`]).
+pub const PERSON_TABLES: &[&str] = &["auth_private.passwords", "auth_private.devices"];
+
+/// Handled by name below: the account itself, its attribute values, and its
+/// sessions (those opened at a project's API have no `project_id`; they move
+/// by the tokens that hang on them).
+pub const OTHER_TABLES: &[&str] = &["auth.consents", "auth.user_attributes", "auth_private.sessions"];
+
+/// Which way an account moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// From its holder to its person. `vouched`: the account's address was
+    /// confirmed inside, by a provider, by the project's key or by the source
+    /// of an import (`confirmed_by` neither `outside` nor null). Otherwise
+    /// what a stranger may have set ends first (rule 3), and the holder's
+    /// shared attribute values are dropped (rule 8).
+    Join { vouched: bool },
+    /// From its person to a new holder of its own. Shared attribute values
+    /// and the workspace's password stay with the person.
+    Leave,
+}
+
+/// The statements that move the account of `project` from user `from` to
+/// user `to`, for one pipeline (one transaction). Both users exist; `to`
+/// has no account in `project`. The account's id never changes: a missing
+/// `subject` is set to the old user's id first.
+pub fn move_statements(
+    project: Uuid,
+    from: Uuid,
+    to: Uuid,
+    direction: Direction,
+) -> Vec<(String, Vec<Option<String>>)> {
+    let mut out: Vec<(String, Vec<Option<String>>)> =
+        vec![("SELECT 1 FROM auth.users WHERE id IN ($1, $2) ORDER BY id FOR UPDATE".to_owned(), params![from, to])];
+    if direction == (Direction::Join { vouched: false }) {
+        // Rule 3: an account that was not vouched for loses what anybody may
+        // have set on it, before it becomes the person's.
+        // A holder's sessions are all of this account.
+        for table in ["auth.identities", "auth_private.project_passwords"] {
+            out.push((format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"), params![project, from]));
+        }
+        for table in ["auth_private.sessions", "auth_private.passwords"] {
+            out.push((format!("DELETE FROM {table} WHERE user_id = $1"), params![from]));
+        }
+    }
+    out.push((
+        "UPDATE auth.consents SET subject = coalesce(subject, user_id), user_id = $3, updated_at = now() \
+          WHERE project_id = $1 AND user_id = $2"
+            .to_owned(),
+        params![project, from, to],
+    ));
+    // Sessions of this project, and those only its tokens hang on.
+    out.push((
+        "UPDATE auth_private.sessions s SET user_id = $3 \
+          WHERE s.user_id = $2 \
+            AND (s.project_id = $1 \
+                 OR (s.project_id IS NULL \
+                     AND EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                  WHERE t.session_id = s.id AND t.project_id = $1) \
+                     AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                      WHERE t.session_id = s.id AND t.project_id <> $1)))"
+            .to_owned(),
+        params![project, from, to],
+    ));
+    // The project's tokens on a session that stays (single sign-on of the
+    // person, shared with other projects) end: they would name one user
+    // and hang on another's session.
+    out.push((
+        "DELETE FROM auth_private.refresh_tokens t \
+          WHERE t.project_id = $1 AND t.user_id = $2 \
+            AND EXISTS (SELECT 1 FROM auth_private.sessions s WHERE s.id = t.session_id AND s.user_id = $2)"
+            .to_owned(),
+        params![project, from],
+    ));
+    for table in PROJECT_TABLES {
+        out.push((
+            format!("UPDATE {table} SET user_id = $3 WHERE project_id = $1 AND user_id = $2"),
+            params![project, from, to],
+        ));
+    }
+    // The project's own attribute values; with a vouched join the shared
+    // ones too, where the person has no value.
+    let shared = matches!(direction, Direction::Join { vouched: true });
+    out.push((
+        "UPDATE auth.user_attributes a SET user_id = $3 \
+          WHERE a.user_id = $2 AND (a.project_id = $1 OR ($4::boolean AND a.project_id IS NULL)) \
+            AND NOT EXISTS (SELECT 1 FROM auth.user_attributes t \
+                             WHERE t.user_id = $3 AND t.attribute_id = a.attribute_id)"
+            .to_owned(),
+        params![project, from, to, shared],
+    ));
+    if let Direction::Join { vouched } = direction {
+        // The holder's own password (an import's) becomes the account's
+        // password of this project, never the person's.
+        if vouched {
+            out.push((
+                "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+                 SELECT $1, $3, p.hash FROM auth_private.passwords p WHERE p.user_id = $2 \
+                 ON CONFLICT (project_id, user_id) DO NOTHING"
+                    .to_owned(),
+                params![project, from, to],
+            ));
+        }
+        out.push((
+            "INSERT INTO auth_private.devices (user_id, hash, last_seen_at) \
+             SELECT $2, hash, last_seen_at FROM auth_private.devices WHERE user_id = $1 ON CONFLICT DO NOTHING"
+                .to_owned(),
+            params![from, to],
+        ));
+    }
+    out
+}
+
+/// Runs [`move_statements`] in one pipeline.
+async fn run(conn: &mut Conn, statements: &[(String, Vec<Option<String>>)]) -> DbResult<()> {
+    let pipeline: Vec<_> = statements.iter().map(|(sql, p)| statement(sql, p.clone())).collect();
+    conn.run(&pipeline).await.map(|_| ())
+}
+
+/// Joins the account of `project` held by `holder` to `person`, and deletes
+/// the holder once it holds no account. One transaction.
+pub async fn join(conn: &mut Conn, project: Uuid, holder: Uuid, person: Uuid, vouched: bool) -> DbResult<()> {
+    let mut statements = move_statements(project, holder, person, Direction::Join { vouched });
+    statements.push((
+        "DELETE FROM auth.users u WHERE u.id = $1 AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1)"
+            .to_owned(),
+        params![holder],
+    ));
+    run(conn, &statements).await
+}
+
+/// "Nothing but this account" (docs/auth-parity.md "How leaving is stored"):
+/// no other project, no password, identity or shared attribute of the
+/// workspace, and no balance in a ledger that the workspace shares. SQL with
+/// `$1` the person and `$2` the project.
+pub const NOTHING_BUT_THIS_ACCOUNT: &str = "\
+    NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = $1 AND c.project_id <> $2) \
+    AND NOT EXISTS (SELECT 1 FROM auth_private.passwords p WHERE p.user_id = $1) \
+    AND NOT EXISTS (SELECT 1 FROM auth.identities i WHERE i.user_id = $1 AND i.project_id IS NULL) \
+    AND NOT EXISTS (SELECT 1 FROM auth.user_attributes a WHERE a.user_id = $1 AND a.project_id IS NULL) \
+    AND NOT EXISTS (SELECT 1 FROM ledger.accounts la JOIN ledger.definitions d ON d.name = la.ledger \
+                     WHERE la.user_id = $1 AND d.project_id IS NULL AND la.balance <> 0)";
+
+/// What a leave did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Left {
+    /// The account now has a holder of its own.
+    Holder(Uuid),
+    /// The person had nothing but this account: their row lost its address
+    /// and is the holder from now on, with everything in place.
+    Kept,
+    /// No account of `person` in `project`.
+    NoAccount,
+}
+
+/// Makes the account of `project` leave `person`. A ban of the person that
+/// still lasts goes along, and stays with the person too: a project's key
+/// must not lift what the workspace decided by changing an address. Two
+/// round trips, one transaction.
+pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Left> {
+    #[derive(serde::Deserialize)]
+    struct Found {
+        account: bool,
+        alone: bool,
+    }
+    conn.begin().await?;
+    let found: Found = conn
+        .query_one(
+            &format!(
+                "SELECT jsonb_build_object( \
+                   'account', EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2), \
+                   'alone', {NOTHING_BUT_THIS_ACCOUNT}) \
+                   FROM (SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE) locked"
+            ),
+            params![person, project],
+        )
+        .await?;
+    if !found.account {
+        conn.rollback().await?;
+        return Ok(Left::NoAccount);
+    }
+    if found.alone {
+        conn.execute("UPDATE auth.users SET email = NULL, updated_at = now() WHERE id = $1", params![person]).await?;
+        conn.commit().await?;
+        return Ok(Left::Kept);
+    }
+    let holder = Uuid::now_v7();
+    let mut statements = vec![(
+        "INSERT INTO auth.users (id, email, email_verified, status, banned_reason, banned_until) \
+         SELECT $1, NULL, false, \
+                CASE WHEN p.status = 'banned' THEN 'banned' ELSE 'active' END, \
+                CASE WHEN p.status = 'banned' OR p.banned_until > now() THEN p.banned_reason END, \
+                CASE WHEN p.banned_until > now() THEN p.banned_until END \
+           FROM auth.users p WHERE p.id = $2"
+            .to_owned(),
+        params![holder, person],
+    )];
+    statements.extend(move_statements(project, person, holder, Direction::Leave));
+    run(conn, &statements).await?;
+    conn.commit().await?;
+    Ok(Left::Holder(holder))
+}

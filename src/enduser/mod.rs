@@ -31,6 +31,7 @@ pub mod gotrue;
 pub mod keys;
 pub mod limits;
 pub mod mail;
+pub mod member;
 pub mod notices;
 pub mod pages;
 pub mod relay;

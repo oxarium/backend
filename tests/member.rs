@@ -1,0 +1,163 @@
+//! Joining and leaving (docs/auth-parity.md section 4, "How joining is stored", "How leaving is
+//! stored"): one function moves an account's rows between users, in both directions.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::stack::Stack;
+use oxarium_backend::enduser::member::{self, Left, OTHER_TABLES, PERSON_TABLES, PROJECT_TABLES};
+use sqlx::Connection;
+use uuid::Uuid;
+
+/// Every table with a foreign key to `auth.users` is handled by the move.
+#[tokio::test]
+async fn every_table_of_a_user_is_moved_or_stays_with_the_person() {
+    let stack = Stack::start().await;
+    let mut admin = stack.admin().await;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT format('%s.%s', n.nspname, c.relname) FROM pg_constraint k \
+           JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE k.contype = 'f' AND k.confrelid = 'auth.users'::regclass ORDER BY 1",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert!(tables.len() >= 10, "{tables:?}");
+    for table in &tables {
+        let t = table.as_str();
+        assert!(
+            PROJECT_TABLES.contains(&t) || PERSON_TABLES.contains(&t) || OTHER_TABLES.contains(&t),
+            "{t} refers to auth.users: handle it in enduser/member.rs"
+        );
+    }
+    // The project's tables have both columns the move uses.
+    for table in PROJECT_TABLES {
+        let (schema, name) = table.split_once('.').unwrap();
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns \
+              WHERE table_schema = $1 AND table_name = $2 AND column_name IN ('project_id', 'user_id')",
+        )
+        .bind(schema)
+        .bind(name)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert_eq!(columns, 2, "{table}");
+    }
+    admin.close().await.ok();
+    stack.teardown().await;
+}
+
+#[tokio::test]
+async fn an_account_joins_and_leaves_with_its_rows() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let (p, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let (q, _) = app.create_project(&owner.auth, owner.workspace_id, "Blog").await;
+    let person = stack.user("vera@example.test").await;
+    stack.join(q, &[person]).await;
+    let (holder, alone) = (Uuid::now_v7(), stack.user("solo@example.test").await);
+    stack.join(p, &[alone]).await;
+    let mut admin = stack.admin().await;
+    sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)").bind(holder).execute(&mut admin).await.unwrap();
+    for sql in [
+        "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by) \
+         VALUES ($1, $2, 'vera@example.test', 'source')",
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($2, $1, 'account hash')",
+        "INSERT INTO auth.identities (user_id, provider, subject, project_id) VALUES ($1, 'github', '42', $2)",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(holder).bind(p).execute(&mut admin).await.unwrap();
+    }
+    let state = &stack.app.state;
+    let mut conn = oxarium_backend::enduser::connect(state, owner.workspace_id).await.unwrap();
+
+    // Joining: the account is the person's now, under the same id; the holder is gone.
+    member::join(&mut conn, p, holder, person, true).await.unwrap();
+    let row: (Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'vera@example.test'",
+    )
+    .bind(p)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(row, (person, Some(holder)), "the account keeps its id");
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM auth.users WHERE id = $1")
+        .bind(holder)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(users, 0, "the holder is deleted");
+    for (sql, what) in [
+        ("SELECT count(*) FROM auth_private.project_passwords WHERE user_id = $1 AND project_id = $2", "password"),
+        ("SELECT count(*) FROM auth.identities WHERE user_id = $1 AND project_id = $2", "identity"),
+    ] {
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(person).bind(p).fetch_one(&mut admin).await.unwrap();
+        assert_eq!(n, 1, "{what} moved to the person, still of the project");
+    }
+    let shared: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_private.passwords WHERE user_id = $1")
+        .bind(person)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(shared, 0, "joining makes nothing the person's");
+
+    // Leaving, with a ban of the person that still lasts: a holder of its own takes the account,
+    // the person keeps the other project, and the ban is on both.
+    sqlx::query("UPDATE auth.users SET banned_until = now() + interval '1 day', banned_reason = 'spam' WHERE id = $1")
+        .bind(person)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let Left::Holder(new) = member::leave(&mut conn, p, person).await.unwrap() else { panic!("a holder") };
+    let row: (Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'vera@example.test'",
+    )
+    .bind(p)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(row, (new, Some(holder)), "the same account id, a new holder");
+    let banned: bool = sqlx::query_scalar("SELECT banned_until > now() FROM auth.users WHERE id = $1")
+        .bind(new)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert!(banned, "the ban goes along");
+    let banned: bool = sqlx::query_scalar("SELECT banned_until > now() FROM auth.users WHERE id = $1")
+        .bind(person)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert!(banned, "and stays with the person");
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_private.project_passwords WHERE user_id = $1 AND project_id = $2",
+    )
+    .bind(new)
+    .bind(p)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(moved, 1);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM auth.consents WHERE user_id = $1 AND project_id = $2")
+        .bind(person)
+        .bind(q)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "the other project stays the person's");
+
+    // A person with nothing but this account is not left: the row loses its address.
+    assert_eq!(member::leave(&mut conn, p, alone).await.unwrap(), Left::Kept);
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM auth.users WHERE id = $1")
+        .bind(alone)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(email, None);
+    assert_eq!(member::leave(&mut conn, q, alone).await.unwrap(), Left::NoAccount);
+    drop(conn);
+    admin.close().await.ok();
+    stack.teardown().await;
+}
