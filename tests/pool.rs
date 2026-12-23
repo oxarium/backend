@@ -366,12 +366,12 @@ async fn the_lifetime_passes_under_load_and_no_request_opens_a_connection() {
     assert_eq!(db.size(), 3);
     let opened = db.opened();
     let slowest = Arc::new(Mutex::new(Duration::ZERO));
+    let stop = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..3)
         .map(|_| {
-            let (db, slowest) = (db.clone(), slowest.clone());
+            let (db, slowest, stop) = (db.clone(), slowest.clone(), stop.clone());
             tokio::spawn(async move {
-                let until = Instant::now() + Duration::from_secs(6);
-                while Instant::now() < until {
+                while !stop.load(Ordering::SeqCst) {
                     let started = Instant::now();
                     sqlx::query("SELECT 1").execute(&db).await.unwrap();
                     let took = started.elapsed();
@@ -381,10 +381,16 @@ async fn the_lifetime_passes_under_load_and_no_request_opens_a_connection() {
             })
         })
         .collect();
+    // The event, not a time: the load runs until each of the first three was replaced.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while db.replaced() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, Ordering::SeqCst);
     for worker in workers {
         worker.await.unwrap();
     }
-    assert!(db.replaced() >= 3, "{} replaced", db.replaced());
+    assert!(db.replaced() >= 3, "{} replaced within 30 s under load", db.replaced());
     assert_eq!(db.opened() - opened, db.replaced(), "every connection opened under load is a replacement");
     eprintln!("the slowest statement under load: {:?}", *slowest.lock().unwrap());
     db.close().await;
