@@ -296,7 +296,7 @@ pub async fn run_due(state: &AppState) -> AppResult<usize> {
     let claimed =
         repo::webhooks::claim_due(&mut tx, i64::try_from(free).unwrap_or(1), LEASE_S, per_endpoint, &running).await?;
     tx.commit().await?;
-    drop(conn);
+    conn.done();
     let count = claimed.len();
     for row in claimed {
         let Ok(permit) = permits.clone().try_acquire_owned() else {

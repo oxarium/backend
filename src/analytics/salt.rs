@@ -60,6 +60,7 @@ pub async fn current(state: &AppState) -> AppResult<Salt> {
     let fresh = crate::crypto::random_array::<32>()?;
     let mut conn = state.db.acquire().await?;
     let (day, bytes) = repo::analytics::salt_of_today(&mut conn, &fresh).await?;
+    conn.done();
     let salt = Salt { day, salt: data_encoding::BASE64.encode(&bytes) };
     state.analytics.salt.store(salt.clone());
     Ok(salt)

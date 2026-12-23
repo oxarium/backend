@@ -397,7 +397,7 @@ pub async fn tunnel(
         event = event.project(project);
     }
     repo::audit::insert(&mut *conn, &event).await?;
-    drop(conn);
+    conn.done();
     let upgrade = upgrade.max_message_size(TUNNEL_FRAME_MAX).max_frame_size(TUNNEL_FRAME_MAX);
     Ok(upgrade.on_upgrade(move |socket| async move {
         let started = std::time::Instant::now();

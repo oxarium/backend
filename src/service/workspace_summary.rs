@@ -103,7 +103,7 @@ pub async fn get(state: &AppState, caller: &Caller, workspace_id: Uuid, query: S
         (None, None)
     };
     let lines = repo::numbers::project_lines(&mut *conn, workspace_id, days).await?;
-    drop(conn);
+    conn.done();
     let traffic = analytics.then(|| Traffic {
         visitors: lines.iter().map(|l| l.visitors).sum(),
         pageviews: lines.iter().map(|l| l.pageviews).sum(),

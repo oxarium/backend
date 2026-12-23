@@ -599,7 +599,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     }
     out.body.extend_from_slice(b"]}");
     tx.commit().await?;
-    drop(conn);
+    conn.done();
     let mut body = out.body;
     if body.capacity() - body.len() > body.len() / 8 {
         body.shrink_to_fit();

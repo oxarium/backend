@@ -2032,6 +2032,7 @@ pub async fn migrations_apply(
         });
         let mut conn = state.db.acquire().await?;
         audit_db(&mut conn, &audit, &row, "database.migrations_applied", meta).await?;
+        conn.done();
     }
     match outcome.failure {
         Some(failure) => Err(failure.into_error()),

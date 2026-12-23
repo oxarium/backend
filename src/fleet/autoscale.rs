@@ -345,6 +345,7 @@ pub async fn run_pass(state: &AppState) -> AppResult<()> {
             Ok(pid) => {
                 let mut conn = state.db.acquire().await?;
                 repo::autoscale::set_provider_id(&mut conn, c.id, &pid).await?;
+                conn.done();
             }
             Err(err) => failed(state, &audit, &c, &err).await?,
         }

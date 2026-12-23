@@ -193,7 +193,9 @@ pub async fn refresh_platform_gate(state: &AppState) -> AppResult<()> {
     let versions = repo::databases::db_router_versions(&state.db, crate::db::ROUTER_WORKLOAD).await?;
     let ready = platform_ready(&versions);
     let mut conn = state.db.acquire().await?;
-    if let Some(generation) = repo::databases::set_routes_platform(&mut conn, ready).await? {
+    let changed = repo::databases::set_routes_platform(&mut conn, ready).await?;
+    conn.done();
+    if let Some(generation) = changed {
         tracing::info!(platform = ready, generation, "DB routes: platform role gate changed");
         state.databases.routes.publish(generation);
     }
@@ -473,7 +475,7 @@ async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
         }
     }
     tx.commit().await?;
-    drop(conn);
+    conn.done();
     let (body, databases) = out.finish();
     Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed(), platform })
 }

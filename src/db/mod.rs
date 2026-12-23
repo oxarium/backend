@@ -208,7 +208,9 @@ pub async fn maintenance(state: &AppState) {
     if time::OffsetDateTime::now_utc().minute().is_multiple_of(10) {
         let rolled = async {
             let mut conn = state.db.acquire().await?;
-            repo::databases::roll_up_metrics(&mut conn).await
+            repo::databases::roll_up_metrics(&mut conn).await?;
+            conn.done();
+            Ok::<(), sqlx::Error>(())
         };
         if let Err(err) = rolled.await {
             tracing::warn!(error = ?err, "rolling up database metrics failed");

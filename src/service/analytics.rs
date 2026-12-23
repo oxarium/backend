@@ -279,7 +279,7 @@ async fn compute(
     } else {
         None
     };
-    drop(conn);
+    conn.done();
     let (mut totals, mut previous): (TotalsView, TotalsView) = (totals.into(), previous.into());
     totals.new_users = numbers.new_users;
     previous.new_users = numbers.new_users_previous;

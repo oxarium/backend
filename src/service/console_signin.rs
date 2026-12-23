@@ -591,9 +591,10 @@ pub async fn email_link(state: &AppState, meta: &ClientMeta, req: EmailLinkReque
     // Invite-only: nothing is mailed to an address that could not sign in (same answer).
     if !state.config.console.open_signups {
         let mut conn = state.db.acquire().await?;
-        if repo::accounts::find_by_email(&mut *conn, &email).await?.is_none()
-            && !may_sign_up(&mut conn, &state.config, &email).await?
-        {
+        let refused = repo::accounts::find_by_email(&mut *conn, &email).await?.is_none()
+            && !may_sign_up(&mut conn, &state.config, &email).await?;
+        conn.done();
+        if refused {
             return Ok(());
         }
     }

@@ -511,6 +511,8 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         let pull_credentials = repo::registry::credentials_of_deployments(&mut *tx, &deployments).await?;
         peer_set = peers(state, &mut tx, node.peers_version).await?;
         tx.commit().await?;
+        // Back before the injections below, which take connections of their own.
+        conn.done();
         inject_backup_secrets(state, &mut instances, &keys)?;
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances

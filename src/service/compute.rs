@@ -1403,7 +1403,7 @@ pub async fn project_summary(
     let analytics = if state.config.compute.enabled() {
         let mut conn = state.db.acquire().await?;
         let settings = repo::analytics::settings(&mut *conn, project.id).await?;
-        if settings.enabled {
+        let analytics = if settings.enabled {
             let (now, before, _) = repo::analytics::daily_totals(&mut *conn, env.id, &settings.time_zone, 7).await?;
             Some(crate::compute::model::SummaryAnalytics {
                 visitors_7d: now.visitors,
@@ -1412,7 +1412,9 @@ pub async fn project_summary(
             })
         } else {
             None
-        }
+        };
+        conn.done();
+        analytics
     } else {
         None
     };

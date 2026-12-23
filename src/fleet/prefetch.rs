@@ -107,12 +107,13 @@ pub async fn for_node(state: &AppState, node: Uuid, pool: Pool) -> AppResult<Vec
     let mut list = entries(node, pool, state.config.databases.postgres_image.as_deref(), &images);
     let mut deployments: Vec<Uuid> = list.iter().filter_map(|p| p.deployment_id).collect();
     if deployments.is_empty() {
+        conn.done();
         return Ok(list);
     }
     deployments.sort_unstable();
     deployments.dedup();
     let credentials = repo::registry::credentials_of_deployments(&mut *conn, &deployments).await?;
-    drop(conn);
+    conn.done();
     let mut specs: Vec<Value> = list.iter().map(|p| json!({ "image": p.image })).collect();
     let mut pairs: Vec<(&mut Value, Uuid)> =
         specs.iter_mut().zip(list.iter()).filter_map(|(spec, p)| p.deployment_id.map(|d| (spec, d))).collect();
@@ -150,6 +151,7 @@ pub async fn refresh(state: &AppState) -> AppResult<usize> {
                 }
             }
         }
+        conn.done();
     }
     if changed.is_empty() {
         return Ok(0);

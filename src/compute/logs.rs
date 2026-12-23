@@ -482,6 +482,7 @@ pub async fn prune(state: &AppState) -> AppResult<usize> {
     let ids: Vec<Uuid> = due.iter().map(|(id, _)| *id).collect();
     let mut conn = state.db.acquire().await?;
     repo::logs::delete(&mut conn, &ids).await?;
+    conn.done();
     Ok(ids.len())
 }
 

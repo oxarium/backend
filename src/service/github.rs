@@ -779,10 +779,11 @@ pub async fn webhook(
     let payload: Value = serde_json::from_slice(body).map_err(|_| AppError::bad_request("The body is not JSON."))?;
     // Replays are answered and not handled again.
     let mut conn = state.db.acquire().await?;
-    if !repo::github::record_delivery(&mut conn, delivery).await? {
+    let recorded = repo::github::record_delivery(&mut conn, delivery).await?;
+    conn.done();
+    if !recorded {
         return Ok(());
     }
-    drop(conn);
     let handled = match event.unwrap_or_default() {
         "push" => on_push(state, &payload).await,
         "pull_request" => on_pull_request(state, &payload).await,
