@@ -205,6 +205,9 @@ pub struct Person {
     pub name: Option<String>,
     #[serde(rename = "p", default)]
     pub picture: Option<String>,
+    /// The Google Workspace domain of the account (`hd`), if any.
+    #[serde(rename = "hd", default)]
+    pub hd: Option<String>,
     /// The sealed authorization flow.
     #[serde(rename = "f", default)]
     pub flow: String,
@@ -283,6 +286,8 @@ async fn verified_claims(state: &AppState, issuer: &str, entry: Arc<Entry>, toke
 
 /// Checks the claims of a signed ID token: `iss`, `aud` (and `azp` with
 /// several audiences), `exp`, `iat`, `nonce`, and reads the person.
+///
+/// See [`authoritative`] for when its address counts as proven.
 fn person(claims: &Value, issuer: &str, client_id: &str, nonce: &str, now: i64) -> Result<Person, GoogleError> {
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
     let iss = text("iss").unwrap_or("");
@@ -328,13 +333,46 @@ fn person(claims: &Value, issuer: &str, client_id: &str, nonce: &str, now: i64) 
         email_verified,
         name: short("name", 200).map(str::to_owned),
         picture: short("picture", 2048).filter(|p| p.starts_with("https://")).map(str::to_owned),
+        hd: short("hd", 253).map(str::to_ascii_lowercase),
         flow: String::new(),
         issued_at: now,
     })
 }
 
+/// Whether Google is authoritative for `email` (docs/auth-parity.md
+/// section 5): it says the address is verified, and it is Google's own
+/// (`gmail.com`, `googlemail.com`) or of the account's Workspace domain
+/// (`hd`). Only then is Google proof of the address; otherwise a code
+/// proves it first.
+pub fn authoritative(email_verified: bool, hd: Option<&str>, email: &str) -> bool {
+    let Some((_, domain)) = email.rsplit_once('@') else { return false };
+    let domain = domain.to_ascii_lowercase();
+    email_verified
+        && (domain == "gmail.com"
+            || domain == "googlemail.com"
+            || hd.is_some_and(|hd| hd.eq_ignore_ascii_case(&domain)))
+}
+
+impl Person {
+    /// [`authoritative`] for this person's claims.
+    pub fn authoritative(&self) -> bool {
+        authoritative(self.email_verified, self.hd.as_deref(), &self.email)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn google_is_authoritative_for_its_own_and_the_hd_domain_only() {
+        use super::authoritative;
+        assert!(authoritative(true, None, "ana@gmail.com"));
+        assert!(authoritative(true, None, "ana@googlemail.com"));
+        assert!(authoritative(true, Some("shop.example"), "ana@Shop.Example"));
+        assert!(!authoritative(false, None, "ana@gmail.com"), "not verified");
+        assert!(!authoritative(true, None, "ana@shop.example"), "no hd");
+        assert!(!authoritative(true, Some("other.example"), "ana@shop.example"), "another hd");
+    }
+
     use serde_json::json;
 
     use super::*;

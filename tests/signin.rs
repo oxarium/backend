@@ -1719,15 +1719,25 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
         site.get(b, &format!("/signin/google/callback?{back}")).await
     }
 
-    // An unknown email signs up (sign-up is open), verified as Google says.
+    // Google is proof only where it is authoritative (gmail.com, or its `hd` domain): elsewhere, verified or not, a
+    // code comes first, and nobody is made and nobody signed in before it.
+    for (sub, verified, ip) in [("g-90", true, "198.51.100.70:5000"), ("g-91", false, "198.51.100.71:5000")] {
+        let mut u = Browser::new(ip);
+        let r = go(&site, &google, &mut u, sub, "outside@example.test", verified).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert!(r.text.contains("Connect your Google account") && u.sso().is_none(), "{}", r.text);
+    }
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users WHERE email = 'outside@example.test'").await, 0);
+
+    // An unknown Gmail address signs up (sign-up is open): Google is proof for it.
     let mut b = Browser::new("198.51.100.80:5000");
-    let r = go(&site, &google, &mut b, "g-100", "Gina@Example.test", true).await;
+    let r = go(&site, &google, &mut b, "g-100", "Gina@Gmail.com", true).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     assert!(r.location().starts_with("/consent?flow="), "{}", r.location());
     assert!(b.sso().is_some() && !b.cookies.contains_key("__Host-oxa_g"), "signed in, state cookie gone");
     assert_eq!(
         site.stack.scalar("SELECT count(*) FROM auth.users u JOIN auth.identities i ON i.user_id = u.id \
-                           WHERE u.email = 'gina@example.test' AND u.email_verified AND i.provider = 'google' AND i.subject = 'g-100'")
+                           WHERE u.email = 'gina@gmail.com' AND u.email_verified AND i.provider = 'google' AND i.subject = 'g-100'")
             .await,
         1
     );
@@ -1829,9 +1839,11 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.grants").await, grants, "no code");
     sqlx::query("UPDATE auth.consents SET banned_until = NULL").execute(&mut admin).await.unwrap();
 
-    // An unverified Google email never links; with sign-up closed nobody new gets in.
-    let r = go(&site, &google, &mut Browser::new("198.51.100.87:5000"), "g-400", "made@example.test", false).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // An unverified Google email links only with a code; with sign-up closed nobody new gets in.
+    let mut v = Browser::new("198.51.100.87:5000");
+    let r = go(&site, &google, &mut v, "g-400", "made@example.test", false).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("Connect your Google account") && v.sso().is_none(), "{}", r.text);
     let r =
         site.stack.app.put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings("invite_only")).await;
     r.assert(StatusCode::OK, "");
@@ -2258,7 +2270,7 @@ async fn an_erasure_does_not_lift_a_ban() {
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.kept_bans").await, 0);
 
     // Google at the pages.
-    banned_then_gone("gil@example.test", "NULL").await;
+    banned_then_gone("gil@gmail.com", "NULL").await;
     let mut g = Browser::new("198.51.100.92:5000");
     let page = site.start(&mut g).await;
     let r = site
@@ -2269,12 +2281,12 @@ async fn an_erasure_does_not_lift_a_ban() {
             None,
         )
         .await;
-    let back = google.approve(&r.location(), "g-900", "gil@example.test", true);
+    let back = google.approve(&r.location(), "g-900", "gil@gmail.com", true);
     let r = site.get(&mut g, &format!("/signin/google/callback?{back}")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
-    assert_eq!(status("gil@example.test").await, "banned");
+    assert_eq!(status("gil@gmail.com").await, "banned");
     let until: Option<String> =
-        sqlx::query_scalar("SELECT banned_until::text FROM auth.users WHERE email = 'gil@example.test'")
+        sqlx::query_scalar("SELECT banned_until::text FROM auth.users WHERE email = 'gil@gmail.com'")
             .fetch_one(&mut admin)
             .await
             .unwrap();
@@ -2290,5 +2302,105 @@ async fn an_erasure_does_not_lift_a_ban() {
     let r = site.sign_up(&mut o, "old@example.test").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     assert_eq!(status("old@example.test").await, "active");
+    site.stack.teardown().await;
+}
+
+/// docs/auth-parity.md rule 5: a session on the workspace's pages means a proven address. A person whose address nobody
+/// proved (an import's `confirmed: false`) gets the code page after the right password, and no cookie; the code proves
+/// it, and entering the project then takes over the account that waits there. A waiting account's ban stops the entry
+/// with the banned page.
+#[tokio::test]
+async fn an_unproven_address_needs_a_code_before_it_takes_an_account_over() {
+    let site = Site::open().await;
+    let mut admin = site.stack.admin().await;
+    let held = |email: &'static str, banned: bool| {
+        let site = &site;
+        async move {
+            let mut admin = site.stack.admin().await;
+            let holder = uuid::Uuid::now_v7();
+            sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)")
+                .bind(holder)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by, banned_until) \
+                 VALUES ($1, $2, $3, 'outside', CASE WHEN $4 THEN 'infinity'::timestamptz END)",
+            )
+            .bind(holder)
+            .bind(site.project)
+            .bind(email)
+            .bind(banned)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+            holder
+        }
+    };
+
+    // A person with a password, whose address is then unproven (as an import makes it).
+    let mut first = Browser::new("198.51.100.120:5000");
+    site.sign_up(&mut first, "imp@example.test").await;
+    sqlx::query("UPDATE auth.users SET email_verified = false WHERE email = 'imp@example.test'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let holder = held("imp@example.test", false).await;
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '2 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let mut b = Browser::new("198.51.100.121:5000");
+    let page = site.start(&mut b).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/signin/password",
+            &[("csrf", &csrf), ("flow", &flow), ("email", "imp@example.test"), ("password", PASSWORD)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "the code page: {}", r.text);
+    assert!(b.sso().is_none(), "no session before the code");
+    let code = site.code_to("imp@example.test").expect("a code was mailed");
+    let entered = site
+        .post_form(
+            Some(&mut b),
+            "/signin/code",
+            &[("csrf", &csrf), ("flow", &flow), ("code_id", &r.field("code_id")), ("code", &code)],
+            None,
+        )
+        .await;
+    assert!(b.sso().is_some(), "{}", entered.text);
+    site.consent(&mut b, &entered).await;
+    let (user_id, subject): (uuid::Uuid, Option<uuid::Uuid>) = sqlx::query_as(
+        "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'imp@example.test'",
+    )
+    .bind(site.project)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_ne!(user_id, holder, "the waiting account joined the person");
+    assert_eq!(subject, Some(holder), "with its id");
+
+    // A waiting account with a running ban: entering shows the banned page.
+    let mut c = Browser::new("198.51.100.122:5000");
+    let after = site.sign_up(&mut c, "barred@example.test").await;
+    held("barred@example.test", true).await;
+    assert_eq!(after.status, StatusCode::SEE_OTHER, "{}", after.text);
+    let page = site.get(&mut c, &after.location()).await;
+    let r = site
+        .post_form(
+            Some(&mut c),
+            "/consent",
+            &[("csrf", &page.field("csrf")), ("flow", &page.field("flow")), ("decision", "allow")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert!(r.text.contains("This account cannot sign in."), "{}", r.text);
+    admin.close().await.ok();
     site.stack.teardown().await;
 }

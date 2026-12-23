@@ -154,13 +154,17 @@ async fn finish(
         Ok(conn) => conn,
         Err(err) => return failure_page(ctx, c.lang, err),
     };
+    // A session on these pages always means a proven address
+    // (docs/auth-parity.md rule 5): where Google is not authoritative for
+    // it, or the person's address is unproven, a code proves it first.
     match known(&mut conn, &ctx.macs, &person, c.signup_open(ctx)).await {
-        Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() => {
+        Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() && user.email_verified => {
             signed_in(state, ctx, &mut conn, c, &user, "fed").await
         }
-        Ok(Known::Exists) if person.email_verified => {
+        Ok(Known::Linked(user)) if user.active() => {
             link_page(ctx, c, pre, &person, &mut conn, None, StatusCode::OK).await
         }
+        Ok(Known::Exists | Known::Unproven) => link_page(ctx, c, pre, &person, &mut conn, None, StatusCode::OK).await,
         Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => failure_page(ctx, c.lang, err),
     }
@@ -175,6 +179,9 @@ enum Known {
     Exists,
     /// Unknown, and sign-up is closed.
     Closed,
+    /// Unknown, and Google is not authoritative for the address: a code
+    /// proves it, then the person is made ([`link_verify`]).
+    Unproven,
 }
 
 /// Finds the identity's user (the person's Google, not an account's);
@@ -200,6 +207,9 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool
     }
     if !signup_open {
         return Ok(Known::Closed);
+    }
+    if !p.authoritative() {
+        return Ok(Known::Unproven);
     }
     let id = Uuid::now_v7();
     let given = store::give_back_bans(macs, &p.email, None);
@@ -263,7 +273,8 @@ async fn link_page(
     let has_password = conn
         .query_one::<Value>(
             "SELECT jsonb_build_object('p', EXISTS (SELECT 1 FROM auth.users u JOIN auth_private.passwords pw \
-                                                       ON pw.user_id = u.id WHERE u.email = $1))",
+                                                       ON pw.user_id = u.id \
+                                                    WHERE u.email = $1 AND u.email_verified))",
             params![p.email],
         )
         .await
@@ -332,6 +343,11 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
     match outcome {
+        // A password proves no address nobody proved (an import's): the
+        // code does (the page then offers only the code).
+        Ok(PasswordOutcome::Valid { user, .. }) if !user.email_verified => {
+            return link_page(&ctx, &c, &pre, &p, &mut conn, None, StatusCode::OK).await;
+        }
         Ok(PasswordOutcome::Valid { .. }) => {}
         Ok(PasswordOutcome::TooMany) => {
             return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS).await;
@@ -487,7 +503,16 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
         return wrong();
     }
     match store::consume_code(&mut conn, code_id).await {
-        Ok(true) => linked(&state, &ctx, &c, &mut conn, &p, "otp").await,
+        Ok(true) => {
+            // The code proved the address: it is marked, and the person is
+            // made when there is none and sign-up is open.
+            match store::user_by_verified_email(&mut conn, &ctx.macs, &p.email, c.signup_open(&ctx), "email", None)
+                .await
+            {
+                Ok(_) => linked(&state, &ctx, &c, &mut conn, &p, "otp").await,
+                Err(err) => failure_page(&ctx, c.lang, err.into()),
+            }
+        }
         Ok(false) => wrong(),
         Err(err) => failure_page(&ctx, c.lang, err.into()),
     }
