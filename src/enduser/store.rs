@@ -255,6 +255,16 @@ fn session_statements(s: &NewSession<'_>) -> [(String, Vec<Option<String>>); 3] 
     ]
 }
 
+/// The assignment that marks an account seen on a preview environment the
+/// first time a session opens there (`env`: SQL of the environment kind);
+/// a project's preview login reads only such accounts.
+fn preview_seen(env: &str) -> String {
+    format!(
+        "preview_seen_at = CASE WHEN {env}::text = 'preview' THEN coalesce(preview_seen_at, now()) \
+                                ELSE preview_seen_at END"
+    )
+}
+
 /// The session `$2` exists (it opened in this transaction).
 const OPENED: &str = "EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $2::uuid)";
 
@@ -294,8 +304,9 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
         granted = token_granted(),
     );
     let seen = format!(
-        "UPDATE auth.consents SET last_seen_at = now() \
-          WHERE user_id = $1 AND project_id = $3 AND {OPENED}"
+        "UPDATE auth.consents SET last_seen_at = now(), {preview} \
+          WHERE user_id = $1 AND project_id = $3 AND {OPENED}",
+        preview = preview_seen("$4"),
     );
     let rehash = format!(
         "UPDATE auth_private.passwords SET hash = $3, updated_at = now() \
@@ -304,7 +315,7 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
     let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     statements.extend([
         statement(&consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
-        statement(&seen, params![s.user_id, s.id, r.project_id]),
+        statement(&seen, params![s.user_id, s.id, r.project_id, r.env]),
         statement(&refresh, refresh_params),
     ]);
     if let Some(hash) = o.rehash {
@@ -520,8 +531,11 @@ pub async fn create_grant(conn: &mut Conn, g: &NewGrant<'_>) -> DbResult<()> {
             ],
         ),
         statement(
-            "UPDATE auth.consents SET last_seen_at = now() WHERE user_id = $1 AND project_id = $2",
-            params![g.user_id, g.project_id],
+            &format!(
+                "UPDATE auth.consents SET last_seen_at = now(), {} WHERE user_id = $1 AND project_id = $2",
+                preview_seen("$3")
+            ),
+            params![g.user_id, g.project_id, g.env],
         ),
     ])
     .await
