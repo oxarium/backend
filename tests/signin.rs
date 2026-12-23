@@ -1847,7 +1847,11 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     let r =
         site.stack.app.put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings("invite_only")).await;
     r.assert(StatusCode::OK, "");
+    // Outside Google's domains, a closed sign-up is not told before the code (rule 6); at gmail.com it is.
     let r = go(&site, &google, &mut Browser::new("198.51.100.88:5000"), "g-500", "nobody@example.test", true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("Connect your Google account"), "{}", r.text);
+    let r = go(&site, &google, &mut Browser::new("198.51.100.98:5000"), "g-501", "nobody@gmail.com", true).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert!(!r.text.contains("google-secret-value"));
     site.stack.teardown().await;
@@ -2401,5 +2405,209 @@ async fn an_unproven_address_needs_a_code_before_it_takes_an_account_over() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
     assert!(r.text.contains("This account cannot sign in."), "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// An unproven person (an import's): a password, an identity of another provider, and a session in `browser`.
+async fn unproven_person(site: &Site, ip: &str, email: &str) -> Browser {
+    let mut b = Browser::new(ip);
+    let after = site.sign_up(&mut b, email).await;
+    assert_eq!(after.status, StatusCode::SEE_OTHER, "{}", after.text);
+    let mut admin = site.stack.admin().await;
+    for sql in [
+        "UPDATE auth.users SET email_verified = false WHERE email = $1",
+        "INSERT INTO auth.identities (user_id, provider, subject) SELECT id, 'github', 'gh-' || id FROM auth.users \
+          WHERE email = $1",
+        "UPDATE auth_private.codes SET created_at = now() - interval '2 minutes' WHERE email = $1",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(email).execute(&mut admin).await.unwrap();
+    }
+    b
+}
+
+/// What a stranger may have set on `email`'s person: passwords, identities other than the address's, sessions.
+async fn set_before(site: &Site, email: &str) -> (i64, i64, i64) {
+    let count = |table: &str, extra: &str| {
+        format!("SELECT count(*) FROM {table} x JOIN auth.users u ON u.id = x.user_id WHERE u.email = '{email}'{extra}")
+    };
+    (
+        site.stack.scalar(&count("auth_private.passwords", "")).await,
+        site.stack.scalar(&count("auth.identities", " AND x.provider NOT IN ('email', 'google')")).await,
+        site.stack.scalar(&count("auth_private.sessions", "")).await,
+    )
+}
+
+/// docs/auth-parity.md rule 3: the first proof of an address ends what was set before it. A code sign-in and a reset
+/// on the pages each end the person's password, other identities and sessions; the browser of before is signed out.
+#[tokio::test]
+async fn the_first_proof_of_an_address_ends_what_was_set_before_it() {
+    let site = Site::open().await;
+
+    // A mailed code at the sign-in page.
+    let mut old = unproven_person(&site, "198.51.100.130:5000", "first@example.test").await;
+    assert_eq!(set_before(&site, "first@example.test").await, (1, 1, 1));
+    let mut b = Browser::new("198.51.100.131:5000");
+    let page = site.start(&mut b).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let sent = site
+        .post_form(
+            Some(&mut b),
+            "/signin/email",
+            &[("csrf", &csrf), ("flow", &flow), ("intent", "signin"), ("email", "first@example.test")],
+            None,
+        )
+        .await;
+    let code = site.code_to("first@example.test").expect("a code");
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/signin/code",
+            &[("csrf", &csrf), ("flow", &flow), ("code_id", &sent.field("code_id")), ("code", &code)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(set_before(&site, "first@example.test").await, (0, 0, 1), "only the new session");
+    let r = site.get(&mut old, &site.authorize_path("")).await;
+    assert!(r.location().starts_with("/signin?flow="), "the old browser is signed out: {}", r.location());
+
+    // A reset: the code ends what was there, then the new password is set.
+    unproven_person(&site, "198.51.100.132:5000", "reset@example.test").await;
+    let mut c = Browser::new("198.51.100.133:5000");
+    let page = site.start(&mut c).await;
+    let (csrf, flow) = (page.field("csrf"), page.field("flow"));
+    let sent = site
+        .post_form(
+            Some(&mut c),
+            "/signin/email",
+            &[("csrf", &csrf), ("flow", &flow), ("intent", "reset"), ("email", "reset@example.test")],
+            None,
+        )
+        .await;
+    let code = site.code_to("reset@example.test").expect("a code");
+    let verified = site
+        .post_form(
+            Some(&mut c),
+            "/signin/code",
+            &[("csrf", &csrf), ("flow", &flow), ("code_id", &sent.field("code_id")), ("code", &code)],
+            None,
+        )
+        .await;
+    let r = site
+        .post_form(
+            Some(&mut c),
+            "/signin/password/set",
+            &[
+                ("csrf", &csrf),
+                ("flow", &flow),
+                ("ticket", &verified.field("ticket")),
+                ("password", "another unusual pass"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(set_before(&site, "reset@example.test").await, (1, 0, 1), "the new password and session only");
+    site.stack.teardown().await;
+}
+
+/// Google's link page for an address Google does not call verified is the same for an unknown address, a known one
+/// with a password, and with sign-up closed (rule 6); its code, the first proof, ends what was set before.
+#[tokio::test]
+async fn google_without_proof_tells_nothing_and_its_code_ends_what_was_set() {
+    let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
+    let site =
+        Site::open_with(&[("AUTH_GOOGLE_ISSUER", google.issuer()), ("OUTBOUND_ALLOW_HOSTS", google.host())]).await;
+    let ws = site.stack.owner.workspace_id;
+    let settings = |signup: &str| {
+        json!({
+            "enabled": true, "slug": "kopi", "signup": signup,
+            "methods": { "google": true, "email_code": true, "password": true },
+            "google": { "client_id": "cid.apps.googleusercontent.com", "client_secret": "google-secret-value" },
+        })
+    };
+    let put = |signup: &'static str| {
+        let site = &site;
+        async move {
+            let r = site
+                .stack
+                .app
+                .put(&format!("/v1/workspaces/{ws}/auth"), &site.stack.owner.auth, settings(signup))
+                .await;
+            r.assert(StatusCode::OK, "");
+        }
+    };
+    put("open").await;
+    async fn back(site: &Site, google: &google_stub::Google, b: &mut Browser, sub: &str, email: &str) -> Page {
+        let page = site.start(b).await;
+        let r = site
+            .post_form(Some(b), "/signin/google", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
+            .await;
+        let back = google.approve(&r.location(), sub, email, false);
+        site.get(b, &format!("/signin/google/callback?{back}")).await
+    }
+    // The page without what differs per request (hidden values, the address shown).
+    fn shape(p: &Page, email: &str) -> String {
+        let mut text = p.text.replace(email, "EMAIL");
+        for start in ["value=\"", "flow="] {
+            let mut out = String::new();
+            let mut rest = text.as_str();
+            while let Some(i) = rest.find(start) {
+                out.push_str(&rest[..i + start.len()]);
+                rest = &rest[i + start.len()..];
+                rest = rest.find(['"', '&']).map_or("", |j| &rest[j..]);
+            }
+            out.push_str(rest);
+            text = out;
+        }
+        text
+    }
+
+    let old = unproven_person(&site, "198.51.100.140:5000", "known@example.test").await;
+    drop(old);
+    let known = back(&site, &google, &mut Browser::new("198.51.100.141:5000"), "g-k", "known@example.test").await;
+    let unknown = back(&site, &google, &mut Browser::new("198.51.100.142:5000"), "g-u", "unknown@example.test").await;
+    put("invite_only").await;
+    let closed = back(&site, &google, &mut Browser::new("198.51.100.143:5000"), "g-c", "closed@example.test").await;
+    put("open").await;
+    for p in [&known, &unknown, &closed] {
+        assert_eq!(p.status, StatusCode::OK, "{}", p.text);
+        assert!(!p.text.contains("name=\"password\""), "only the code: {}", p.text);
+    }
+    assert_eq!(shape(&known, "known@example.test"), shape(&unknown, "unknown@example.test"));
+    assert_eq!(shape(&unknown, "unknown@example.test"), shape(&closed, "closed@example.test"));
+
+    // The code: the first proof; Google is linked, the rest of before ends.
+    let mut k = Browser::new("198.51.100.144:5000");
+    let page = back(&site, &google, &mut k, "g-k", "known@example.test").await;
+    let sent = site
+        .post_form(
+            Some(&mut k),
+            "/signin/google/link/code",
+            &[("csrf", &page.field("csrf")), ("flow", &page.field("flow")), ("link", &page.field("link"))],
+            None,
+        )
+        .await;
+    let code = site.code_to("known@example.test").expect("a code");
+    let r = site
+        .post_form(
+            Some(&mut k),
+            "/signin/google/link/verify",
+            &[
+                ("csrf", &sent.field("csrf")),
+                ("flow", &sent.field("flow")),
+                ("link", &sent.field("link")),
+                ("code_id", &sent.field("code_id")),
+                ("code", &code),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert_eq!(set_before(&site, "known@example.test").await, (0, 0, 1), "only the new session");
+    assert_eq!(
+        site.stack.scalar("SELECT count(*) FROM auth.identities WHERE provider = 'google' AND subject = 'g-k'").await,
+        1
+    );
     site.stack.teardown().await;
 }

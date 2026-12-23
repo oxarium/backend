@@ -202,14 +202,17 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool
     if let Some(user) = found.get("linked").filter(|u| !u.is_null()) {
         return Ok(Known::Linked(serde_json::from_value(user.clone()).map_err(AppError::internal)?));
     }
+    // Where Google is no proof, the answer must not tell whether the
+    // address has a person or sign-up is closed (rule 6): the same code page
+    // for all, and "cannot sign in" only after the code.
+    if !p.authoritative() {
+        return Ok(Known::Unproven);
+    }
     if found["exists"].as_bool().unwrap_or(true) {
         return Ok(Known::Exists);
     }
     if !signup_open {
         return Ok(Known::Closed);
-    }
-    if !p.authoritative() {
-        return Ok(Known::Unproven);
     }
     let id = Uuid::now_v7();
     let given = store::give_back_bans(macs, &p.email, None);
@@ -270,16 +273,19 @@ async fn link_page(
     error: Option<T>,
     status: StatusCode,
 ) -> Response {
-    let has_password = conn
-        .query_one::<Value>(
-            "SELECT jsonb_build_object('p', EXISTS (SELECT 1 FROM auth.users u JOIN auth_private.passwords pw \
+    // The password is offered only where Google called the address verified;
+    // otherwise the page is the same whoever has the address.
+    let has_password = p.email_verified
+        && conn
+            .query_one::<Value>(
+                "SELECT jsonb_build_object('p', EXISTS (SELECT 1 FROM auth.users u JOIN auth_private.passwords pw \
                                                        ON pw.user_id = u.id \
                                                     WHERE u.email = $1 AND u.email_verified))",
-            params![p.email],
-        )
-        .await
-        .map(|v| v["p"].as_bool().unwrap_or(false))
-        .unwrap_or(false);
+                params![p.email],
+            )
+            .await
+            .map(|v| v["p"].as_bool().unwrap_or(false))
+            .unwrap_or(false);
     let sealed = ctx.macs.seal_json(LINK, pre, p);
     let csrf = ctx.macs.csrf(pre);
     let mut page = Page::new(c.lang);
@@ -416,7 +422,9 @@ async fn send_code(
             browser_hash: &token_hash(pre),
             // Not a sign-in intent: `/signin/code` refuses it.
             flow: &format!("glink|{}", p.subject),
-            allow_new: false,
+            // An unknown address gets it when sign-up is open: the code then
+            // makes the person (`link_verify`).
+            allow_new: c.signup_open(ctx),
         },
     )
     .await?;
