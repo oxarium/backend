@@ -340,10 +340,10 @@ pub async fn writable(
                  JOIN auth.attributes a ON a.name = r.key \
                   AND ((a.scope = 'workspace' AND {shared}) OR a.project_id = $3::uuid) \
                 ORDER BY a.name, a.scope = 'project' DESC) d), '[]'::jsonb))",
-        // A project writes the person's shared values only while they consent.
+        // A project writes no shared value of a person who withdrew from it.
         shared = format_args!(
-            "($3::uuid IS NULL OR EXISTS (SELECT 1 FROM auth.consents c \
-                                          WHERE c.project_id = $3::uuid AND {ACCOUNT_ID} = $1 AND {}))",
+            "($3::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM auth.consents c \
+                                              WHERE c.project_id = $3::uuid AND {ACCOUNT_ID} = $1 AND NOT {}))",
             consented("c")
         ),
     );

@@ -868,11 +868,8 @@ SET LOCAL ROLE oxarium_system;
 
 CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
     SELECT v.id, v.email, v.name, v.created_at, v.email_verified, v.picture_url, v.status, v.last_seen_at FROM (
-        SELECT coalesce(c.subject, c.user_id) AS id,
-               CASE WHEN c.withdrawn_at IS NULL THEN c.email END AS email,
-               CASE WHEN c.withdrawn_at IS NULL THEN u.name END AS name, c.granted_at AS created_at,
-               c.email_confirmed_at IS NOT NULL AS email_verified,
-               CASE WHEN c.withdrawn_at IS NULL THEN u.picture_url END AS picture_url,
+        SELECT coalesce(c.subject, c.user_id) AS id, c.email, u.name, c.granted_at AS created_at,
+               c.email_confirmed_at IS NOT NULL AS email_verified, u.picture_url,
                CASE WHEN u.status = 'banned' AND (u.banned_until IS NULL OR u.banned_until > now()) THEN 'banned'
                     WHEN u.status <> 'deleted' AND c.banned_until > now() THEN 'banned'
                     WHEN u.status = 'banned' THEN 'active'
@@ -881,7 +878,21 @@ CREATE OR REPLACE VIEW auth.users_view WITH (security_barrier = true) AS
           FROM auth.project_roles pr
           JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
           JOIN auth.users u ON u.id = c.user_id
-         WHERE pr.role = current_user::text
+         WHERE pr.role = current_user::text AND c.withdrawn_at IS NULL
+        UNION ALL
+        -- Withdrawn: a branch of its own, so that a lookup by address still
+        -- reads `consents_project_email_key` above and skips this one.
+        SELECT coalesce(c.subject, c.user_id), NULL::text, NULL::text, c.granted_at,
+               c.email_confirmed_at IS NOT NULL, NULL::text,
+               CASE WHEN u.status = 'banned' AND (u.banned_until IS NULL OR u.banned_until > now()) THEN 'banned'
+                    WHEN u.status <> 'deleted' AND c.banned_until > now() THEN 'banned'
+                    WHEN u.status = 'banned' THEN 'active'
+                    ELSE u.status END,
+               c.last_seen_at
+          FROM auth.project_roles pr
+          JOIN auth.consents c ON c.project_id = pr.project_id AND (NOT pr.preview OR c.preview_seen_at IS NOT NULL)
+          JOIN auth.users u ON u.id = c.user_id
+         WHERE pr.role = current_user::text AND c.withdrawn_at IS NOT NULL
         UNION ALL
         SELECT u.id, u.email, u.name, u.created_at, u.email_verified, u.picture_url,
                CASE WHEN u.status = 'banned' AND u.banned_until <= now() THEN 'active' ELSE u.status END,

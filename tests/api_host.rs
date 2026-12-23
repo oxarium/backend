@@ -815,6 +815,11 @@ async fn a_sign_up_at_the_api_gets_the_bans_back_an_erasure_kept() {
 
     // Lifted by the workspace: the account at A comes back banned by A.
     sqlx::query("UPDATE auth.users SET status = 'active', banned_until = NULL").execute(&mut admin).await.unwrap();
+    // Past the resend wait of the first code.
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '2 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
     let r = sign_up().await;
     assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("user_banned")), "{}", r.text);
     let until: String = sqlx::query_scalar("SELECT banned_until::text FROM auth.consents WHERE project_id = $1")
