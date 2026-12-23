@@ -608,7 +608,9 @@ pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
 /// again: the mark goes, the account (id, ban, metadata) is the same, and
 /// the project is told again with `user.created`, since it got nothing
 /// about the person meanwhile. A ban kept for the address of this project
-/// is given back ([`give_back_bans`]).
+/// is given back ([`give_back_bans`]). A person whose earlier account in
+/// the project ended gets an id of their own for the new one: the old id
+/// stays with what the books keep (`ended_accounts`).
 pub async fn consent(
     conn: &mut Conn,
     macs: &super::flow::Macs,
@@ -640,8 +642,12 @@ pub struct Consented {
 /// the event's id), recorded only when `only_if` holds.
 fn consent_sql(only_if: &str) -> String {
     format!(
-        "WITH c AS (INSERT INTO auth.consents AS prior (user_id, project_id, scopes) \
-                    SELECT $1::uuid, $2::uuid, string_to_array($3, ' ') WHERE {only_if} \
+        "WITH c AS (INSERT INTO auth.consents AS prior (user_id, project_id, scopes, subject) \
+                    SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), \
+                           CASE WHEN EXISTS (SELECT 1 FROM auth_private.ended_accounts e \
+                                              WHERE e.project_id = $2::uuid AND e.account_id = $1::uuid) \
+                                THEN gen_random_uuid() END \
+                     WHERE {only_if} \
                     ON CONFLICT (user_id, project_id) DO UPDATE \
                        SET withdrawn_at = NULL, scopes = EXCLUDED.scopes, updated_at = now() \
                      WHERE prior.withdrawn_at IS NOT NULL RETURNING *) \

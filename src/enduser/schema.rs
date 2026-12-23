@@ -646,6 +646,11 @@ pub const ACCOUNT_EVENTS: &str = "auth_0006_account_events";
 ///   database), `project_id` null for the workspace's: no id, no address,
 ///   no reason. A new person or account of that address starts banned
 ///   until `banned_until`.
+/// - `auth_private.ended_accounts`: what an ended account leaves for the
+///   books (docs/auth-parity.md "How ending is stored"): its rows that stay
+///   are moved to `key`, and the row says which account id the project
+///   knew. `(project_id, account_id)` is unique: an id is never given out
+///   twice in a project.
 /// - `auth.identities`: `id` is the primary key; `(provider, subject)` and
 ///   `(user_id, provider)` stop being unique, so a person's identity and
 ///   their account's of the same provider can both exist.
@@ -665,6 +670,19 @@ CREATE TABLE IF NOT EXISTS auth_private.kept_bans (
 CREATE UNIQUE INDEX IF NOT EXISTS kept_bans_key ON auth_private.kept_bans
     (coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid), address_hash);
 CREATE INDEX IF NOT EXISTS kept_bans_until_idx ON auth_private.kept_bans (banned_until);
+
+CREATE TABLE IF NOT EXISTS auth_private.ended_accounts (
+    key        uuid PRIMARY KEY,
+    project_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    ended_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ended_accounts_account_key ON auth_private.ended_accounts (project_id, account_id);
+
+REVOKE ALL ON auth_private.ended_accounts FROM PUBLIC;
+ALTER TABLE auth_private.ended_accounts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oxarium_system_all ON auth_private.ended_accounts;
+CREATE POLICY oxarium_system_all ON auth_private.ended_accounts TO oxarium_system USING (true) WITH CHECK (true);
 
 REVOKE ALL ON auth_private.kept_bans FROM PUBLIC;
 ALTER TABLE auth_private.kept_bans ENABLE ROW LEVEL SECURITY;

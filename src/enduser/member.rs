@@ -316,13 +316,25 @@ pub enum Ended {
 }
 
 /// The statements that end what `user` (a person or a holder) has in
-/// `project` (`$1` project, `$2` user), for one pipeline: the account and
-/// every row of the project's tables under the user, also old rows of an
-/// earlier account, so that a next account finds none of them; the user's
-/// sessions of the project's API; and a holder with nothing left. Billing
-/// and ledger rows are not among them (see [`end_account`]).
-pub fn end_statements(project: Uuid, user: Uuid) -> Vec<(String, Vec<Option<String>>)> {
-    let mut statements = vec![("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE".to_owned(), params![user])];
+/// `project` (`$1` project, `$2` user), for one pipeline (docs/auth-parity.md
+/// "How ending is stored"): the account leaves one row in
+/// `ended_accounts` under `key`, its id never to be given out again in the
+/// project; then the account and every row of the project's tables under
+/// the user go, also old rows of an earlier account, so that a next account
+/// finds none of them; the user's sessions of the project's API; and a
+/// holder with nothing left. What stays for the books is billing's, moved to
+/// `key` by its own statements (see [`end_account`]).
+pub fn end_statements(project: Uuid, user: Uuid, key: Uuid) -> Vec<(String, Vec<Option<String>>)> {
+    let mut statements = vec![
+        ("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE".to_owned(), params![user]),
+        (
+            "INSERT INTO auth_private.ended_accounts (key, project_id, account_id) \
+             SELECT $3, project_id, coalesce(subject, user_id) FROM auth.consents \
+              WHERE project_id = $1 AND user_id = $2 ON CONFLICT DO NOTHING"
+                .to_owned(),
+            params![project, user, key],
+        ),
+    ];
     for table in PROJECT_TABLES.iter().filter(|t| !t.starts_with("billing.")) {
         statements
             .push((format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"), params![project, user]));
@@ -383,7 +395,7 @@ pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult
         tracing::warn!(%project, %user, "account not ended: billing rows of the project cannot end with it yet");
         return Ok(Ended::HeldBilling);
     }
-    run(conn, &end_statements(project, user)).await?;
+    run(conn, &end_statements(project, user, Uuid::now_v7())).await?;
     conn.commit().await?;
     Ok(Ended::Ended)
 }

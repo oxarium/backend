@@ -312,13 +312,108 @@ async fn an_account_ends_with_all_its_rows_in_the_project() {
     ] {
         assert_eq!(left(sql, person, p).await, 0, "{sql}");
     }
+    let ended = "SELECT count(*) FROM auth_private.ended_accounts WHERE account_id = $1 AND project_id = $2";
+    assert_eq!(left(ended, person, p).await, 1, "the id is kept, never given out again");
     let other = "SELECT count(*) FROM auth.consents WHERE user_id = $1 AND project_id = $2";
     assert_eq!(left(other, person, q).await, 1, "the other project's account stays");
     assert_eq!(member::end_account(&mut conn, p, person).await.unwrap(), member::Ended::NoAccount);
 
+    // Coming back: an id of its own, never the ended one.
+    let macs = oxarium_backend::enduser::flow::Macs::new([3; 32], owner.workspace_id);
+    let user = oxarium_backend::enduser::store::User {
+        id: person,
+        email: "ria@example.test".to_owned(),
+        email_verified: true,
+        name: None,
+        picture: None,
+        status: "active".to_owned(),
+    };
+    oxarium_backend::enduser::store::consent(&mut conn, &macs, &user, p, "openid").await.unwrap();
+    let subject: Option<Uuid> =
+        sqlx::query_scalar("SELECT subject FROM auth.consents WHERE user_id = $1 AND project_id = $2")
+            .bind(person)
+            .bind(p)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert!(subject.is_some_and(|s| s != person), "{subject:?}");
+
     // A holder with nothing else goes with its account.
     assert_eq!(member::end_account(&mut conn, p, holder).await.unwrap(), member::Ended::Ended);
     assert_eq!(stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE id = '{holder}'")).await, 0);
+    admin.close().await.ok();
+    stack.teardown().await;
+}
+
+/// docs/auth-parity.md "A deleted project's accounts end too": recorded with the deletion, ended in batches, also
+/// after a stop in the middle; a person's account in another project stays.
+#[tokio::test]
+async fn a_deleted_projects_accounts_end_in_batches() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let ws = owner.workspace_id;
+    let (p, _) = app.create_project(&owner.auth, ws, "Shop").await;
+    let (q, _) = app.create_project(&owner.auth, ws, "Blog").await;
+    let both = stack.user("both@example.test").await;
+    let only = stack.user("only@example.test").await;
+    stack.join(p, &[both, only]).await;
+    stack.join(q, &[both]).await;
+    let holder = Uuid::now_v7();
+    let mut admin = stack.admin().await;
+    sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)").bind(holder).execute(&mut admin).await.unwrap();
+    for sql in [
+        "INSERT INTO auth.consents (user_id, project_id, email, confirmed_by) \
+         VALUES ($1, $2, 'held@example.test', 'source')",
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($2, $1, 'h')",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(holder).bind(p).execute(&mut admin).await.unwrap();
+    }
+    sqlx::query("INSERT INTO auth.identities (user_id, provider, subject, project_id) VALUES ($1, 'github', '9', $2)")
+        .bind(both)
+        .bind(p)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let r =
+        app.delete_json(&format!("/v1/projects/{p}"), &owner.auth, serde_json::json!({ "confirm_name": "Shop" })).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_project_ends WHERE project_id = $1")
+        .bind(p)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 1, "recorded with the deletion");
+
+    // One row per table and batch: the first stops in the middle, the next ones go on.
+    let state = &app.state;
+    assert!(!oxarium_backend::enduser::project_end::run_one(state, ws, p, 1).await.unwrap());
+    let mut rounds = 1;
+    while !oxarium_backend::enduser::project_end::run_one(state, ws, p, 1).await.unwrap() {
+        rounds += 1;
+        assert!(rounds < 20, "ends");
+    }
+    let of = |sql: &'static str| {
+        let stack = &stack;
+        async move {
+            let mut admin = stack.admin().await;
+            let n: i64 = sqlx::query_scalar(sql).bind(p).fetch_one(&mut admin).await.unwrap();
+            n
+        }
+    };
+    for sql in [
+        "SELECT count(*) FROM auth.consents WHERE project_id = $1",
+        "SELECT count(*) FROM auth.identities WHERE project_id = $1",
+        "SELECT count(*) FROM auth_private.project_passwords WHERE project_id = $1",
+    ] {
+        assert_eq!(of(sql).await, 0, "{sql}");
+    }
+    assert_eq!(of("SELECT count(*) FROM auth_private.ended_accounts WHERE project_id = $1").await, 3);
+    assert_eq!(stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE id = '{holder}'")).await, 0, "holder");
+    assert_eq!(stack.scalar(&format!("SELECT count(*) FROM auth.consents WHERE user_id = '{both}'")).await, 1);
+    assert_eq!(stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE id = '{only}'")).await, 1, "persons stay");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_project_ends").fetch_one(&app.db).await.unwrap();
+    assert_eq!(left, 0, "the record goes");
     admin.close().await.ok();
     stack.teardown().await;
 }
