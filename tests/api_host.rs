@@ -1459,7 +1459,7 @@ async fn a_token_hash_completes_a_link_outside() {
         let mut body = json!({ "token_hash": token, "type": "signup" });
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await;
-        assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")));
+        assert_eq!((r.status, r.body["code"].clone()), (StatusCode::BAD_REQUEST, json!("validation_failed")));
     }
     let meta = json!({ "token_hash": token, "type": "signup", "gotrue_meta_security": {} });
     let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(meta)).await;
