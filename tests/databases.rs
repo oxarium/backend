@@ -3317,7 +3317,8 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
             oxarium_backend::db::migrations::VIEWS_BARRIER,
-            oxarium_backend::db::migrations::VIEWS_PROJECTS
+            oxarium_backend::db::migrations::VIEWS_PROJECTS,
+            oxarium_backend::db::migrations::VIEWS_PRODUCTION
         ]
     );
     assert_eq!(run_system_migrations(&c, &db_ref).await, Vec::<String>::new(), "nothing more");
@@ -3575,6 +3576,92 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     assert_eq!(seen, format!("{{\"id\":\"{holder}\"}}"), "only the account seen on a preview");
     let full = read_as(&mut admin, &role_a, "SELECT count(*) AS n FROM auth.users_view").await.unwrap();
     assert_eq!(full, "{\"n\":2}", "production still reads every account of A");
+
+    // Money of previews and production stays apart (billing.md: each login
+    // reads its own kind of environment): ana paid, subscribed and was given
+    // access in production, and paid with a test card at a preview, where a
+    // guest without an account paid too.
+    let (production, preview_env, product) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let [paid_live, paid_test, paid_guest, sub_live, sub_test, grant_live, grant_test] =
+        std::array::from_fn::<Uuid, 7, _>(|_| Uuid::now_v7());
+    let payment = |id: Uuid, environment: Uuid, user: &str, mode: &str| {
+        format!(
+            "INSERT INTO billing.payments (id, project_id, environment_id, reference, status, mode, amount, currency, \
+                                           product_id, product_key, product_name, kind, price_version, user_id, \
+                                           expires_at, paid_at) \
+                  VALUES ('{id}', '{project}', '{environment}', 'ref-{id}', 'paid', '{mode}', 1000, 'IDR', \
+                          '{product}', 'pro', 'Pro', 'one_time', 1, {user}, now() + interval '1 day', now())"
+        )
+    };
+    let ana = format!("'{user_id}'");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role(
+        &platform,
+        &[
+            payment(paid_live, production, &ana, "live"),
+            payment(paid_test, preview_env, &ana, "test"),
+            payment(paid_guest, preview_env, "NULL", "test"),
+            format!(
+                "INSERT INTO billing.subscriptions (id, project_id, environment_id, user_id, product_id, interval, \
+                                                    entitlement, current_period_end) \
+                      VALUES ('{sub_live}', '{project}', '{production}', '{user_id}', '{product}', 'month', 'pro', \
+                              now() + interval '30 days'), \
+                             ('{sub_test}', '{project}', '{preview_env}', '{user_id}', '{product}', 'month', 'pro', \
+                              now() + interval '30 days')"
+            ),
+            format!(
+                "INSERT INTO billing.entitlements (id, project_id, environment_id, user_id, entitlement, source) \
+                      VALUES ('{grant_live}', '{project}', '{production}', '{user_id}', 'pro', 'manual'), \
+                             ('{grant_test}', '{project}', '{preview_env}', '{user_id}', 'beta', 'payment')"
+            ),
+        ]
+        .join("; "),
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let money = [
+        ("billing.payments_view", "SELECT id FROM billing.payments_view ORDER BY id"),
+        ("billing.subscriptions_view", "SELECT id FROM billing.subscriptions_view ORDER BY id"),
+        ("billing.entitlements_view", "SELECT entitlement AS id FROM billing.entitlements_view ORDER BY 1"),
+    ];
+    // Without the production environment named, neither login reads any.
+    for role in [&role_a, &preview] {
+        for (view, sql) in money {
+            assert_eq!(read_as(&mut admin, role, sql).await.as_deref(), Ok(""), "{view} as {role}, column null");
+        }
+    }
+    // The migration's own script fills the column (rendered for this
+    // workspace) in the transaction that changes the views; run again, it
+    // changes nothing else.
+    let views = oxarium_backend::db::migrations::MIGRATIONS
+        .iter()
+        .find(|m| m.name == oxarium_backend::db::migrations::VIEWS_PRODUCTION)
+        .unwrap();
+    let rendered = oxarium_backend::db::migrations::render(views, None, Some(&[(project, production)])).unwrap();
+    let rendered = rendered.replace("oxarium_system", &format!("oxr_{db_ref}_system"));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN;\n{rendered}\nCOMMIT;"))).execute(&mut admin).await.unwrap();
+    let ids = |ids: &[Uuid]| {
+        let mut ids: Vec<String> = ids.iter().map(|id| format!("{{\"id\":\"{id}\"}}")).collect();
+        ids.sort();
+        ids.join("\n")
+    };
+    let pro = "{\"id\":\"pro\"}";
+    let beta = "{\"id\":\"beta\"}";
+    for (role, expected) in [
+        (&role_a, [ids(&[paid_live]), ids(&[sub_live]), pro.to_owned()]),
+        (&preview, [ids(&[paid_test, paid_guest]), ids(&[sub_test]), beta.to_owned()]),
+    ] {
+        for ((view, sql), want) in money.iter().zip(expected) {
+            assert_eq!(read_as(&mut admin, role, sql).await.unwrap(), want, "{view} as {role}");
+        }
+    }
+    let filled: Vec<Option<Uuid>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT production_environment_id FROM auth.project_roles WHERE project_id = '{project}' ORDER BY preview"
+    )))
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(filled, [Some(production), Some(production)], "both logins of the project");
 
     // Bans: a person's that ended a minute ago reads `active`, one without
     // an end stays `banned`, and a project's own shows in that project only.
