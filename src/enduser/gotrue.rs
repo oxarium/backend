@@ -389,14 +389,13 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
             "password" => password(&state, &ctx, &client, b).await,
             "refresh_token" => {
                 let presented = b.refresh_token.unwrap_or_default();
-                let refreshed = token::refresh(&state, &ctx, &caller(client), &presented).await;
-                let (tokens, user_id) = refreshed.inspect_err(|err| {
+                let refreshed = token::refresh(&state, &ctx, &caller(client), &presented, true).await;
+                let (tokens, user) = refreshed.inspect_err(|err| {
                     if err.parts().0 == StatusCode::BAD_REQUEST {
                         state.enduser.limits.token_failed(ctx.ip);
                     }
                 })?;
-                let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-                session_of(&mut conn, tokens, user_id).await
+                Ok(gotrue_session(tokens, user.ok_or(Error::session_not_found())?))
             }
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());

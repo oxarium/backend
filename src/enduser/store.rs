@@ -586,24 +586,23 @@ pub struct Presented {
     pub granted: Granted,
 }
 
-/// Opens a transaction and locks the refresh token of `token_hash`. The
-/// caller ends the transaction ([`rotate`], [`revoke_family`] or
+/// Opens a transaction and locks the refresh token of `token_hash`, in one
+/// round trip; with `profile`, GoTrue's user object comes along. The caller
+/// ends the transaction ([`rotate`], [`revoke_family`] or
 /// [`Conn::commit`]).
-pub async fn lock_refresh(conn: &mut Conn, token_hash: &str) -> DbResult<Option<Presented>> {
-    conn.begin().await?;
+pub async fn lock_refresh(conn: &mut Conn, token_hash: &str, profile: bool) -> DbResult<Option<Presented>> {
     let sql = format!(
         "SELECT jsonb_build_object('id', t.id, 'confidential', t.confidential, \
                   'rotated_for', EXTRACT(EPOCH FROM now() - t.rotated_at), 'reply_key_id', t.reply_key_id, \
-                  'reply', encode(t.reply_sealed, 'base64'), 'family_id', t.family_id, 'client_id', t.client_id, \
-                  'project_id', t.project_id, 'session_id', t.session_id, 'scope', t.scope, 'env', t.env, \
-                  'expired', t.expires_at <= now() OR s.expires_at <= now(), 'user', {USER_JSON}, \
-                  'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}) \
+                  'reply', encode(t.reply_sealed, 'base64'), {granted}, \
+                  'profile', CASE WHEN $2::boolean THEN {GOTRUE_USER_JSON} END) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
           WHERE t.token_hash = decode($1, 'hex') FOR UPDATE OF t",
-        attrs = visible_attributes("u.id", "t.project_id", true),
+        granted = token_granted(),
     );
-    conn.query_opt(&sql, params![token_hash]).await
+    let results = conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile])]).await?;
+    Ok(results.last().map(rows::<Presented>).transpose()?.and_then(|r| r.into_iter().next()))
 }
 
 /// Rotates the locked token: the new one is stored, the old one remembers

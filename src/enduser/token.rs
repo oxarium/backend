@@ -318,7 +318,7 @@ async fn token_inner(state: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, 
         Some("authorization_code") => authorization_code(state, ctx, &caller, &form).await,
         Some("refresh_token") => {
             let token = form.get("refresh_token").map(String::as_str).unwrap_or("");
-            refresh(state, ctx, &caller, token).await.map(|(answer, _)| answer)
+            refresh(state, ctx, &caller, token, false).await.map(|(answer, _)| answer)
         }
         _ => Err(OAuthError::new(
             StatusCode::BAD_REQUEST,
@@ -413,22 +413,26 @@ pub(crate) async fn issue(
     Ok(mint(&keys, &ctx.tenant, granted, granted.nonce.as_deref(), refresh.as_deref())?)
 }
 
-/// The refresh grant: the new tokens and the user's id.
+/// The refresh grant: the new tokens and, with `profile`, GoTrue's user
+/// object. Two round trips and one commit (auth.md "Cost per operation"):
+/// the token is locked and read, then the rotation is written.
 pub(crate) async fn refresh(
     state: &AppState,
     ctx: &Ctx,
     caller: &Caller,
     token: &str,
-) -> Result<(Value, Uuid), OAuthError> {
+    profile: bool,
+) -> Result<(Value, Option<Value>), OAuthError> {
     if !is_token(token) {
         return Err(OAuthError::invalid_grant());
     }
     let keys = key_set(state, ctx.tenant.workspace_id).await?;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let Some(presented) = store::lock_refresh(&mut conn, &token_hash(token)).await? else {
+    let Some(mut presented) = store::lock_refresh(&mut conn, &token_hash(token), profile).await? else {
         conn.rollback().await?;
         return Err(OAuthError::invalid_grant());
     };
+    let user = presented.granted.profile.take();
     let g = &presented.granted;
     // Another client's token, or a confidential client's token without its
     // key: nothing is revealed and nothing changes.
@@ -460,7 +464,7 @@ pub(crate) async fn refresh(
             let answer = mint(&keys, &ctx.tenant, g, None, Some(&new_token))?;
             let sealed = state.keyring.seal(answer.to_string().as_bytes(), aad(presented.id))?;
             store::rotate(&mut conn, presented.id, &new, &sealed.key_id, &sealed.blob).await?;
-            Ok((answer, g.user.id))
+            Ok((answer, user))
         }
         Some(age) if age <= REFRESH_GRACE_S => {
             conn.rollback().await?;
@@ -469,7 +473,7 @@ pub(crate) async fn refresh(
             };
             let blob = BASE64.decode(reply.replace(['\n', '\r'], "").as_bytes()).map_err(AppError::internal)?;
             let opened = state.keyring.open(key_id, &blob, aad(presented.id))?;
-            Ok((serde_json::from_slice(&opened).map_err(AppError::internal)?, g.user.id))
+            Ok((serde_json::from_slice(&opened).map_err(AppError::internal)?, user))
         }
         Some(_) => {
             // Used again after the grace period: treated as theft.
