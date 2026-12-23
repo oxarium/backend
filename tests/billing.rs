@@ -3282,3 +3282,47 @@ async fn one_accounts_entries_and_subscriptions_are_read_by_their_index() {
     }
     shop.close().await;
 }
+
+/// billing.md "One answer for the wait": a provider's notification that arrives while an update
+/// applies the Workspace DB's migrations waits for them and is answered after them, not refused.
+#[tokio::test]
+async fn a_notification_waits_for_a_pending_migration() {
+    let shop = Shop::open().await;
+    shop.allow_test().await;
+    shop.product(json!({ "key": "course", "name": "Course", "kind": "one_time", "amount": 250_000,
+                         "entitlement": "course" }))
+        .await;
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    let person = shop.account("vera@example.com").await;
+    let (created, path) = shop.checkout(json!({ "product": "course", "user_id": person }), "wait-0001").await;
+    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+    let (id, reference) =
+        (created["payment"]["id"].as_str().unwrap(), created["payment"]["reference"].as_str().unwrap());
+
+    let state = shop.stack.app.state.clone();
+    let last = oxarium_backend::db::migrations::ENDED_ACCOUNTS;
+    let rename = "UPDATE database_system_migrations SET name = $2 WHERE name = $1";
+    let pending = format!("{last}.pending");
+    sqlx::query(rename).bind(last).bind(&pending).execute(&state.db).await.unwrap();
+    state.billing.refs.remove(&shop.stack.owner.workspace_id);
+    let db = state.db.clone();
+    let restore = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        sqlx::query(rename).bind(pending).bind(last).execute(&db).await.unwrap();
+    });
+    let started = std::time::Instant::now();
+    shop.hook(&connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1000), "answered after the migration");
+    restore.await.unwrap();
+    let paid = format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND status = 'paid'");
+    assert_eq!(shop.count(&paid).await, 1);
+    shop.close().await;
+}
