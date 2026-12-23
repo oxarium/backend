@@ -2733,18 +2733,15 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
     assert_eq!((r.status, &r.body["id"]), (StatusCode::OK, &json!(sub)), "{}", r.text);
     let r = ask(Method::POST, "/v1/sessions/verify".to_owned(), Some(json!({ "session_id": session }))).await;
     assert_eq!((r.status, &r.body["user_id"]), (StatusCode::OK, &json!(sub)), "{}", r.text);
+    // The previews' entries: production's are not among them.
     let r = ask(Method::GET, "/v1/ledgers/credits/entries".to_owned(), None).await;
-    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(1), "{}", r.text);
-    // The writes stay closed to the preview's key, for this account too, and change nothing.
+    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(0), "{}", r.text);
+    // Attributes stay closed to the preview's key, for this account too, and change nothing (its
+    // balances are its own: `a_preview_has_balances_of_its_own`).
     let attributes_before = shop.count("SELECT count(*) FROM auth.user_attributes").await;
-    let top_up = json!({ "product": "credits", "user_id": sub, "amount": 50_000 });
-    let credit = json!({ "user_id": sub, "amount": 1, "reason": "x" });
-    for (method, path, body) in [
-        (Method::POST, "/v1/checkouts".to_owned(), top_up),
-        (Method::POST, "/v1/ledgers/credits/credit".to_owned(), credit.clone()),
-        (Method::POST, "/v1/ledgers/credits/debit".to_owned(), credit),
-        (Method::PATCH, format!("/v1/users/{sub}/attributes"), json!({ "attributes": { "plan": "pro" } })),
-    ] {
+    for (method, path, body) in
+        [(Method::PATCH, format!("/v1/users/{sub}/attributes"), json!({ "attributes": { "plan": "pro" } }))]
+    {
         let r = ask(method, path.clone(), Some(body)).await;
         assert_eq!(
             (r.status, &r.body["code"]),
@@ -2757,4 +2754,163 @@ async fn a_preview_key_sees_only_the_accounts_that_signed_in_at_a_preview() {
     assert_eq!(shop.count("SELECT count(*) FROM billing.payments").await, payments_before);
     assert_eq!(shop.count("SELECT count(*) FROM auth.user_attributes").await, attributes_before);
     shop.stack.teardown().await;
+}
+
+/// billing.md "previews have balances of their own": a preview's key tops up, credits and debits a
+/// balance all the project's previews share. Production's balance and entries stay as they were to
+/// the byte, another project's preview sees nothing of it, a payment confirmed after its preview was
+/// deleted moves no real balance, and the integrity check stays clean.
+#[tokio::test]
+async fn a_preview_has_balances_of_its_own() {
+    use sqlx::Connection;
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    let body = json!({ "name": "credits", "unit": "credit", "credit_by": "projects" });
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, body).await.assert(StatusCode::CREATED, "");
+    shop.product(json!({ "key": "credits", "name": "Credits", "kind": "top_up",
+                         "top_up": { "ledger": "credits", "rate": 0.01, "min_amount": 10_000, "max_amount": 1_000_000 } }))
+        .await;
+    let connection = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["virtual_account", "qris"],
+            "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": providers::XENDIT_TOKEN } }),
+        )
+        .await;
+    // Production: an account with a real balance of 5.
+    let person = shop.account("vera@example.com").await;
+    let credit = json!({ "user_id": person, "amount": 5, "reason": "bonus" });
+    let r = shop.api(Method::POST, "/v1/ledgers/credits/credit", Some(credit), Some("prod-0001")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let real = || async {
+        let mut admin = shop.stack.admin().await;
+        let text: String = sqlx::query_scalar(
+            "SELECT (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.user_id), '[]') FROM ledger.accounts a)::text \
+             || (SELECT coalesce(jsonb_agg(to_jsonb(e) ORDER BY e.id), '[]') FROM ledger.entries e)::text",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        admin.close().await.ok();
+        text
+    };
+    let before = real().await;
+
+    // A preview of the project, with its own key; the account signed in there.
+    let preview_of = |project: Uuid, name: &'static str| async move {
+        let r = app.post(&format!("/v1/projects/{project}/environments"), &owner.auth, json!({ "name": name })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let env = r.id_at("/id");
+        let r = app.post_empty(&format!("/v1/environments/{env}/auth/secret-key/rotate"), &owner.auth).await;
+        r.assert(StatusCode::OK, "");
+        (env, r.body["secret_key"].as_str().unwrap().to_owned())
+    };
+    let (preview, preview_key) = preview_of(shop.project, "pr-7").await;
+    shop.exec(&format!("UPDATE auth.consents SET preview_seen_at = now() WHERE user_id = '{person}'")).await;
+    let ask = |key: String, method: Method, path: String, body: Option<Value>, idempotency: &'static str| {
+        let mut req = shop.request(method, &path, Some(&key)).header("idempotency-key", idempotency);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap();
+        shop.send(req)
+    };
+    let top_up = |idempotency: &'static str| {
+        let body = json!({ "product": "credits", "user_id": person, "amount": 50_000 });
+        ask(preview_key.clone(), Method::POST, "/v1/checkouts".to_owned(), Some(body), idempotency)
+    };
+    let pay = |created: Value| async move {
+        let url = created["checkout_url"].as_str().unwrap().to_owned();
+        let path = url[format!("https://{HOST}").len()..].to_owned();
+        let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+        assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+        let reference = created["payment"]["reference"].as_str().unwrap();
+        shop.hook(&connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+        created["payment"]["id"].as_str().unwrap().to_owned()
+    };
+
+    // A top-up with a test payment, then credit, a debit under the floor, a replay, a reused key.
+    let r = top_up("preview-topup-1").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(r.body["payment"]["mode"], "test", "{}", r.text);
+    let paid = pay(r.body.clone()).await;
+    let is_paid = |id: &str| format!("SELECT count(*) FROM billing.payments WHERE id = '{id}' AND status = 'paid'");
+    assert_eq!(shop.count(&is_paid(&paid)).await, 1, "the preview's top-up is paid");
+    let balance = "SELECT balance FROM ledger.preview_accounts WHERE ledger = 'credits'";
+    assert_eq!(shop.count(balance).await, 500);
+    let credit = json!({ "user_id": person, "amount": 5, "reason": "bonus" });
+    let r =
+        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/credit".into(), Some(credit), "preview-0001").await;
+    assert_eq!((r.status, &r.body["balance_after"]), (StatusCode::OK, &json!(505)), "{}", r.text);
+    let too_much = json!({ "user_id": person, "amount": 600, "reason": "render" });
+    let r = ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(too_much), "preview-0002")
+        .await;
+    r.assert(StatusCode::CONFLICT, "insufficient_balance");
+    let debit = json!({ "user_id": person, "amount": 20, "reason": "render" });
+    let first =
+        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit.clone()), "preview-0003")
+            .await;
+    assert_eq!((first.status, &first.body["balance_after"]), (StatusCode::OK, &json!(485)), "{}", first.text);
+    let again =
+        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(debit), "preview-0003").await;
+    assert_eq!((again.status, &again.body["id"]), (StatusCode::OK, &first.body["id"]), "a replay: {}", again.text);
+    let other = json!({ "user_id": person, "amount": 21, "reason": "render" });
+    let r =
+        ask(preview_key.clone(), Method::POST, "/v1/ledgers/credits/debit".into(), Some(other), "preview-0003").await;
+    r.assert(StatusCode::CONFLICT, "idempotency_key_reused");
+    assert_eq!(shop.count(balance).await, 485);
+    let r = ask(preview_key.clone(), Method::GET, format!("/v1/users/{person}/balances"), None, "preview-0004").await;
+    assert_eq!(r.body["data"][0]["balance"], 485, "{}", r.text);
+    let r = ask(preview_key.clone(), Method::GET, "/v1/ledgers/credits/entries".into(), None, "preview-0005").await;
+    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(3), "top-up, credit, debit: {}", r.text);
+
+    // Production: the same to the byte, and its key reads its own balance.
+    assert_eq!(real().await, before, "production's balances and entries");
+    let r = shop.api(Method::GET, &format!("/v1/users/{person}/balances"), None, None).await;
+    assert_eq!(r.body["data"][0]["balance"], 5, "{}", r.text);
+
+    // Another project's preview, on the same workspace ledger: nothing.
+    let (other_project, _) = app.create_project(&owner.auth, ws, "Other").await;
+    shop.stack.join(other_project, &[person]).await;
+    shop.exec(&format!(
+        "UPDATE auth.consents SET preview_seen_at = now() WHERE user_id = '{person}' AND project_id = '{other_project}'"
+    ))
+    .await;
+    let (_, other_key) = preview_of(other_project, "pr-1").await;
+    let r = ask(other_key.clone(), Method::GET, format!("/v1/users/{person}/balances"), None, "other-0001").await;
+    assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
+    let r = ask(other_key, Method::GET, "/v1/ledgers/credits/entries".into(), None, "other-0002").await;
+    assert_eq!((r.status, &r.body["data"]), (StatusCode::OK, &json!([])), "{}", r.text);
+
+    // A top-up paid after its preview was deleted moves no real balance.
+    let r = top_up("preview-topup-2").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let url = r.body["checkout_url"].as_str().unwrap().to_owned();
+    let path = url[format!("https://{HOST}").len()..].to_owned();
+    let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+    assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
+    app.delete(&format!("/v1/environments/{preview}"), &owner.auth).await.assert(StatusCode::NO_CONTENT, "");
+    let reference = r.body["payment"]["reference"].as_str().unwrap();
+    shop.hook(&connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+    let late = r.body["payment"]["id"].as_str().unwrap();
+    assert_eq!(shop.count(&is_paid(late)).await, 1, "the late top-up is paid");
+    assert_eq!(real().await, before, "production's balances and entries after the late payment");
+
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    assert_eq!(
+        oxarium_backend::billing::ledger::integrity_failures(&mut conn, true).await.unwrap(),
+        Vec::<String>::new()
+    );
+    drop(conn);
+    // The project has no preview left: the next purge pass takes its previews' balances.
+    let mut conn = oxarium_backend::billing::connect(&app.state, ws).await.unwrap();
+    let keep = oxarium_backend::repo::billing::projects_with_previews(&app.db, ws).await.unwrap();
+    assert!(!keep.contains(&shop.project), "{keep:?}");
+    oxarium_backend::billing::ledger::drop_preview_balances(&mut conn, &keep).await.unwrap();
+    drop(conn);
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.preview_accounts").await, 0);
+    assert_eq!(shop.count("SELECT count(*) FROM ledger.preview_entries").await, 0);
+    assert_eq!(real().await, before);
+    shop.close().await;
 }
