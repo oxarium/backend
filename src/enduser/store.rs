@@ -857,14 +857,16 @@ pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str) -> DbRes
 }
 
 /// The user of an access token, while its session lasts and the user may
-/// sign in.
-pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid) -> DbResult<Option<User>> {
+/// sign in, to `project` too.
+pub async fn userinfo(conn: &mut Conn, user_id: Uuid, session_id: Uuid, project: Uuid) -> DbResult<Option<User>> {
     conn.query_opt(
         &format!(
             "SELECT {USER_JSON} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-              WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active'"
+              WHERE u.id = $1 AND s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+                AND NOT {banned}",
+            banned = project_banned("$3::uuid"),
         ),
-        params![user_id, session_id],
+        params![user_id, session_id, project],
     )
     .await
 }
@@ -881,20 +883,31 @@ pub fn gotrue_user_json(project: &str) -> String {
     )
 }
 
-/// GoTrue's user object of an active user in project `project_id`, while
-/// session `session_id` lasts.
+/// The user of a GoTrue bearer token: its object, or that a ban (the
+/// person's or the project's) keeps it out.
+#[derive(Debug, Deserialize)]
+pub struct BearerUser {
+    pub user: Value,
+    pub banned: bool,
+}
+
+/// GoTrue's user object of the user in project `project_id`, while session
+/// `session_id` lasts, and whether a ban keeps them out; one query. A
+/// deleted user has none.
 pub async fn gotrue_user(
     conn: &mut Conn,
     user_id: Uuid,
     session_id: Uuid,
     project_id: Uuid,
-) -> DbResult<Option<Value>> {
+) -> DbResult<Option<BearerUser>> {
     let sql = format!(
-        "SELECT {user} FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
-          WHERE u.id = $1 AND {PERSON_STATUS} = 'active' AND s.id = $2 AND s.expires_at > now()",
+        "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR {banned}) \
+           FROM auth.users u JOIN auth_private.sessions s ON s.user_id = u.id \
+          WHERE u.id = $1 AND {PERSON_STATUS} <> 'deleted' AND s.id = $2 AND s.expires_at > now()",
         user = gotrue_user_json("$3::uuid"),
+        banned = project_banned("$3::uuid"),
     );
-    conn.query_opt::<Value>(&sql, params![user_id, session_id, project_id]).await
+    conn.query_opt(&sql, params![user_id, session_id, project_id]).await
 }
 
 /// Makes `auth.project_roles` the control plane's list of the projects'

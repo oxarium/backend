@@ -41,6 +41,9 @@ const FAILURE_FLOOR: Duration = Duration::from_millis(250);
 const CACHE: &str = "public, max-age=600";
 
 /// An OAuth error answer (RFC 6749 5.2).
+/// [`OAuthError::banned`]'s description.
+const BANNED: &str = "the account may not sign in";
+
 pub struct OAuthError {
     status: StatusCode,
     error: &'static str,
@@ -55,6 +58,17 @@ impl OAuthError {
 
     fn invalid_grant() -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_grant", "the code or token is not valid")
+    }
+
+    /// A valid refresh token of an account that may not sign in (a ban of
+    /// the person or of the token's project).
+    fn banned() -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_grant", BANNED)
+    }
+
+    /// Whether this is [`OAuthError::banned`]: GoTrue says `user_banned`.
+    pub fn is_banned(&self) -> bool {
+        self.description == BANNED
     }
 
     fn invalid_client() -> Self {
@@ -480,12 +494,12 @@ pub(crate) async fn refresh(
     }
     if !g.user.active() {
         store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
-        return Err(OAuthError::invalid_grant());
+        return Err(if g.user.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() });
     }
     if g.project_banned {
         // Only this project's tokens end; the person stays signed in to others.
         store::revoke_family(&mut conn, g.family_id, None).await?;
-        return Err(OAuthError::invalid_grant());
+        return Err(OAuthError::banned());
     }
     let aad = |id: Uuid| Aad::AuthRefreshReply { workspace_id: ctx.tenant.workspace_id, token_id: id };
     match presented.rotated_for {
@@ -606,8 +620,12 @@ pub async fn userinfo(State(state): State<AppState>, ctx: Ctx) -> Response {
         Err(err) => return OAuthError::from(err).into_response(),
     };
     let user = async {
+        // The client's project, from the cache: a ban of it answers like an
+        // ended session.
+        let project = web::client_of(&state, &ctx, &token.client_id).await?.map(|c| c.row.project_id);
+        let Some(project) = project else { return Ok(None) };
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        Ok::<_, AppError>(store::userinfo(&mut conn, token.user_id, token.session_id).await?)
+        Ok::<_, AppError>(store::userinfo(&mut conn, token.user_id, token.session_id, project).await?)
     };
     match user.await {
         Ok(Some(user)) => {

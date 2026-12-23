@@ -100,6 +100,16 @@ impl Error {
         Self::new(StatusCode::FORBIDDEN, "bad_jwt", "invalid JWT")
     }
 
+    /// A ban of the person or of the project, on `/token`.
+    const fn banned() -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")
+    }
+
+    /// The same for a bearer token's call (GoTrue `authenticateBearerToken`).
+    const fn banned_bearer() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "user_banned", "User is banned")
+    }
+
     const fn session_not_found() -> Self {
         Self::new(StatusCode::FORBIDDEN, "session_not_found", "Session from session_id claim in JWT does not exist")
     }
@@ -138,6 +148,9 @@ impl From<crate::wsdb::DbError> for Error {
 
 impl From<token::OAuthError> for Error {
     fn from(err: token::OAuthError) -> Self {
+        if err.is_banned() {
+            return Self::banned();
+        }
         match err.parts() {
             (_, "slow_down") => Self::rate_limited(),
             (StatusCode::SERVICE_UNAVAILABLE, _) => Self::unavailable(),
@@ -350,7 +363,7 @@ async fn signed_in(
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, done.granted.profile.ok_or(Error::session_not_found())?)),
         Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
-        Err(Refused::Banned) => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
+        Err(Refused::Banned) => Err(Error::banned()),
         Err(Refused::Failed(err)) => Err(err.into()),
     }
 }
@@ -386,7 +399,8 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                 let presented = b.refresh_token.unwrap_or_default();
                 let refreshed = token::refresh(&state, &ctx, &caller(client), &presented, true).await;
                 let (tokens, user) = refreshed.inspect_err(|err| {
-                    if err.parts().0 == StatusCode::BAD_REQUEST {
+                    // A valid token of a banned account is no guess.
+                    if err.parts().0 == StatusCode::BAD_REQUEST && !err.is_banned() {
                         state.enduser.limits.token_failed(ctx.ip);
                     }
                 })?;
@@ -430,7 +444,7 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         }
         PasswordOutcome::Wrong => Err(Error::invalid_credentials()),
         PasswordOutcome::TooMany => Err(Error::rate_limited()),
-        PasswordOutcome::Inactive => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
+        PasswordOutcome::Inactive => Err(Error::banned()),
     }
 }
 
@@ -741,9 +755,11 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
     let result = async {
         let (client, token) = bearer(&state, &ctx).await?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id)
-            .await?
-            .ok_or(Error::session_not_found())
+        match store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id).await? {
+            Some(found) if found.banned => Err(Error::banned_bearer()),
+            Some(found) => Ok(found.user),
+            None => Err(Error::session_not_found()),
+        }
     };
     reply(result.await)
 }
