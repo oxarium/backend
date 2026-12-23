@@ -19,6 +19,7 @@
 //!   workspace.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -158,6 +159,21 @@ struct Pool {
     db_ref: String,
     idle: Mutex<Vec<Idle>>,
     permits: Arc<Semaphore>,
+    counts: Arc<Counts>,
+}
+
+/// Round trips sent and transactions that wrote, since start: the cost of
+/// an operation (auth.md "Cost per operation") is the difference.
+#[derive(Default)]
+struct Counts {
+    pipelines: AtomicU64,
+    commits: AtomicU64,
+}
+
+/// A statement's command tag says it wrote, or committed a transaction
+/// block that may have.
+fn writes(tag: &str) -> bool {
+    ["INSERT", "UPDATE", "DELETE", "MERGE", "COMMIT"].iter().any(|w| tag.starts_with(w))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,6 +187,7 @@ pub struct WsDb {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
     per_workspace: usize,
     total: Arc<Semaphore>,
+    counts: Arc<Counts>,
 }
 
 impl WsDb {
@@ -179,6 +196,7 @@ impl WsDb {
             pools: Mutex::new(HashMap::new()),
             per_workspace: per_workspace.max(1),
             total: Arc::new(Semaphore::new(total.max(1))),
+            counts: Arc::default(),
         }
     }
 
@@ -191,6 +209,7 @@ impl WsDb {
             db_ref: db_ref.to_owned(),
             idle: Mutex::new(Vec::new()),
             permits: Arc::new(Semaphore::new(self.per_workspace)),
+            counts: self.counts.clone(),
         });
         pools.insert(db_ref.to_owned(), pool.clone());
         pool
@@ -217,6 +236,12 @@ impl WsDb {
             idle.retain(|conn| conn.since.elapsed() < IDLE_FOR);
             !idle.is_empty() || Arc::strong_count(pool) > 1
         });
+    }
+
+    /// Pipelines sent and transactions that wrote and ended, over every
+    /// Workspace DB since start (tests count an operation's cost with them).
+    pub fn counts(&self) -> (u64, u64) {
+        (self.counts.pipelines.load(Ordering::Relaxed), self.counts.commits.load(Ordering::Relaxed))
     }
 
     /// Open connections that are idle right now (tests, metrics).
@@ -324,8 +349,14 @@ impl Conn {
     /// Runs the statements in one round trip (see the module text).
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> DbResult<Vec<StatementResult>> {
         let wire = self.wire.as_mut().ok_or_else(|| DbError::Unavailable("connection closed".into()))?;
+        self.pool.counts.pipelines.fetch_add(1, Ordering::Relaxed);
         match wire.pipeline(statements, MAX_ROWS).await {
-            Ok(results) => Ok(results),
+            Ok(results) => {
+                if wire.tx_status == TxStatus::Idle && results.iter().any(|r| writes(&r.command_tag)) {
+                    self.pool.counts.commits.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(results)
+            }
             Err(PgError::Server(e)) => Err(DbError::Server(e)),
             Err(err) => {
                 // The stream is in an unknown state: never reuse it.

@@ -262,8 +262,16 @@ impl TestApp {
         let db = oxarium_backend::connect(&config, wait).await.expect("connect test db");
         oxarium_backend::prepare_database(&config, &db, wait).await.expect("migrate and grant");
         let owner_db = PgPool::connect(&database_url(&admin, &name)).await.expect("owner pool");
-        // Cheap Argon2 parameters keep the suite fast; production uses OWASP's.
-        let passwords = PasswordService::with_params(4, 64, 1, 1).await.expect("password service");
+        // Cheap Argon2 parameters keep the suite fast; production uses OWASP's. A test that
+        // needs hashing to take time sets `TEST_ARGON2` to `memory KiB,passes,slots`.
+        let (m_cost, t_cost, slots) = env
+            .get("TEST_ARGON2")
+            .and_then(|v| {
+                let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (n.len() == 3).then(|| (n[0], n[1], n[2] as usize))
+            })
+            .unwrap_or((64, 1, 4));
+        let passwords = PasswordService::with_params(slots, m_cost, t_cost, 1).await.expect("password service");
         let state = AppState::new(config, db.clone(), passwords).await.expect("state");
         let router = oxarium_backend::http::router(state.clone());
         Self { state, router, db, owner_db, peer: "127.0.0.1:40000".parse().unwrap() }
