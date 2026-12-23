@@ -2820,13 +2820,14 @@ async fn a_preview_has_balances_of_its_own() {
         let body = json!({ "product": "credits", "user_id": person, "amount": 50_000 });
         ask(preview_key.clone(), Method::POST, "/v1/checkouts".to_owned(), Some(body), idempotency)
     };
-    let pay = |created: Value| async move {
+    let (s, connection) = (&shop, connection.as_str());
+    let pay = move |created: Value| async move {
         let url = created["checkout_url"].as_str().unwrap().to_owned();
         let path = url[format!("https://{HOST}").len()..].to_owned();
-        let form = shop.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
+        let form = s.form(&format!("{path}/method"), "method=virtual_account&channel=bni").await;
         assert_eq!(form.status, StatusCode::SEE_OTHER, "{}", form.text);
         let reference = created["payment"]["reference"].as_str().unwrap();
-        shop.hook(&connection, &shop.providers.pay(reference)).await.assert(StatusCode::OK, "");
+        s.hook(connection, &s.providers.pay(reference)).await.assert(StatusCode::OK, "");
         created["payment"]["id"].as_str().unwrap().to_owned()
     };
 
