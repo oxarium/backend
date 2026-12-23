@@ -2132,7 +2132,11 @@ async fn managed_variables_and_rotation_restart() {
     // restarts now with the new value, and the queued one takes it too.
     let r = c.deploy(owner, prod, json!({ "web": image("web", 2) }), None).await;
     r.assert(StatusCode::CREATED, "");
+    // One rotation at a time: the first one's old password still works.
     app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app" }))
+        .await
+        .assert(StatusCode::CONFLICT, "rotation_in_progress");
+    app.post(&format!("/v1/databases/{db_id}/credentials/rotate"), owner, json!({ "role": "app", "immediately": true }))
         .await
         .assert(StatusCode::NO_CONTENT, "");
     let list = app.get(&format!("/v1/environments/{prod}/deployments"), owner).await;

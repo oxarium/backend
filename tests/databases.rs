@@ -2057,6 +2057,89 @@ async fn temporary_logins_follow_routes_and_long_poll_wakes_fast() {
     c.drop_test_databases().await;
 }
 
+/// A role's own login in a routes snapshot.
+fn own_login(snapshot: &Value, db_ref: &str, user: &str) -> Value {
+    route(snapshot, db_ref)["logins"].as_array().unwrap().iter().find(|l| l["user"] == user).unwrap().clone()
+}
+
+/// database.md "A rotation does not interrupt the app": the old keys stay in the routes next to
+/// the new ones (same salt), one rotation at a time, `immediately` ends both older ones, and
+/// maintenance ends the old keys once nothing runs with them.
+#[tokio::test]
+async fn a_rotation_keeps_the_old_keys_until_nothing_runs_with_them() {
+    let c = Cluster::start().await;
+    let app = &c.app;
+    let auth = &c.owner.auth;
+    let (_, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let id = uuid_at(&db, "/id");
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let rotate = format!("/v1/databases/{id}/credentials/rotate");
+    let before = c.sync_routes().await;
+    let old_role = route(&before, &db_ref)["roles"]["app"].clone();
+    let old_login = own_login(&before, &db_ref, "app");
+    assert!(old_role.get("previous").is_none() && old_login["scram"].get("previous").is_none());
+    let view = app.get(&format!("/v1/databases/{id}"), auth).await;
+    assert_eq!(view.body["connection"]["previous_until"], json!({}), "{}", view.text);
+
+    app.post(&rotate, auth, json!({ "role": "app" })).await.assert(StatusCode::NO_CONTENT, "");
+    let during = c.sync_routes().await;
+    let role = route(&during, &db_ref)["roles"]["app"].clone();
+    assert_ne!(role["client_key"], old_role["client_key"]);
+    assert_eq!(role["previous"]["client_key"], old_role["client_key"]);
+    assert_eq!(role["previous"]["server_key"], old_role["server_key"]);
+    let login = own_login(&during, &db_ref, "app");
+    // One SCRAM exchange checks both: the same salt and iterations.
+    assert_eq!(login["scram"]["salt"], old_login["scram"]["salt"]);
+    assert_eq!(login["scram"]["iterations"], old_login["scram"]["iterations"]);
+    assert_ne!(login["scram"]["stored_key"], old_login["scram"]["stored_key"]);
+    assert_eq!(login["scram"]["previous"]["stored_key"], old_login["scram"]["stored_key"]);
+    assert_eq!(login["scram"]["previous"]["server_key"], old_login["scram"]["server_key"]);
+    let until = login["scram"]["previous"]["until"].as_str().unwrap();
+    let until = time::OffsetDateTime::parse(until, &time::format_description::well_known::Rfc3339).unwrap();
+    let left = until - time::OffsetDateTime::now_utc();
+    assert!(left > time::Duration::hours(23) && left <= time::Duration::hours(24), "{left}");
+    let view = app.get(&format!("/v1/databases/{id}"), auth).await;
+    let previous = view.body["connection"]["previous_until"].as_object().unwrap().clone();
+    assert_eq!(previous.keys().collect::<Vec<_>>(), ["app"], "{}", view.text);
+    // Postgres gets only the new verifier.
+    let desired = c.db_node.desired(0, 0).await.body;
+    let spec = postgres_instances(&desired)[0]["spec"].to_string();
+    assert!(!spec.contains(old_login["scram"]["stored_key"].as_str().unwrap()), "{spec}");
+
+    // One rotation of a login at a time; another login is not held up.
+    app.post(&rotate, auth, json!({ "role": "app" })).await.assert(StatusCode::CONFLICT, "rotation_in_progress");
+    app.post(&rotate, auth, json!({ "role": "migration" })).await.assert(StatusCode::NO_CONTENT, "");
+    // With `immediately` it goes through and both older keys end.
+    app.post(&rotate, auth, json!({ "role": "app", "immediately": true })).await.assert(StatusCode::NO_CONTENT, "");
+    let leaked = c.sync_routes().await;
+    let role = route(&leaked, &db_ref)["roles"]["app"].clone();
+    assert!(role.get("previous").is_none(), "{role}");
+    assert!(own_login(&leaked, &db_ref, "app")["scram"].get("previous").is_none());
+    assert_ne!(role["client_key"], old_role["client_key"]);
+    assert_ne!(role["client_key"], route(&during, &db_ref)["roles"]["app"]["client_key"]);
+    assert!(route(&leaked, &db_ref)["roles"]["migration"]["previous"].is_object());
+    let rotated = c.audit_actions("database.credentials_rotated").await;
+    assert_eq!(rotated[0]["metadata"]["immediately"], true, "{:?}", rotated[0]);
+
+    // Nothing runs with the old migration password here (no app instances): maintenance ends it.
+    oxarium_backend::service::databases::end_previous_passwords(&app.state).await;
+    let ended = c.sync_routes().await;
+    assert!(ended["generation"].as_i64().unwrap() > leaked["generation"].as_i64().unwrap());
+    assert!(route(&ended, &db_ref)["roles"]["migration"].get("previous").is_none());
+    let view = app.get(&format!("/v1/databases/{id}"), auth).await;
+    assert_eq!(view.body["connection"]["previous_until"], json!({}), "{}", view.text);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM database_credentials WHERE database_id = $1 AND previous_until IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(kept, 0);
+    c.drop_test_databases().await;
+}
+
 // ====================================================================== service certificates
 
 #[tokio::test]
