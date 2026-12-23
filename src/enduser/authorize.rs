@@ -125,7 +125,7 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
                 Ok::<_, AppError>((conn, session))
             };
             match found.await {
-                Ok((conn, Some(session))) if session.user.active() => Some((conn, session)),
+                Ok((conn, Some(session))) if session.user.active() && !session.project_banned => Some((conn, session)),
                 Ok(_) => None,
                 Err(err) => return failure_page(&ctx, lang, err),
             }
@@ -257,7 +257,7 @@ async fn current_session(state: &AppState, ctx: &Ctx, project: Uuid) -> AppResul
     let Some(token) = ctx.sso_token() else { return Ok(None) };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let session = store::session(&mut conn, &token_hash(&token), Some(project)).await?;
-    Ok(session.filter(|s| s.user.active()).map(|s| (conn, s, token)))
+    Ok(session.filter(|s| s.user.active() && !s.project_banned).map(|s| (conn, s, token)))
 }
 
 /// `GET /consent?flow=…` (AU-04): what the project will receive.

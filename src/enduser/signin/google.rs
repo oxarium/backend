@@ -30,7 +30,6 @@ const LINK: &[u8] = b"google-link/v1/";
 /// The link proof must happen within this long of Google's answer.
 const LINK_TTL_S: i64 = 900;
 
-
 fn redirect_uri(ctx: &Ctx) -> String {
     format!("{}/signin/google/callback", ctx.tenant.issuer)
 }
@@ -315,7 +314,7 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
     let outcome = if password.is_empty() || password.len() > super::PASSWORD_MAX * 4 {
         Ok(PasswordOutcome::Wrong)
     } else {
-        check_password(&state, &ctx, &p.email, password, Recheck::Here).await
+        check_password(&state, &ctx, &p.email, password, Recheck::Here, None).await
     };
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,

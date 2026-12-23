@@ -370,7 +370,8 @@ pub(crate) async fn redeem(
         && !granted.expired
         && granted.client_id == caller.client.id()
         && redirect_uri.is_none_or(|uri| granted.redirect_uri.as_deref() == Some(uri))
-        && granted.user.active();
+        && granted.user.active()
+        && !granted.project_banned;
     if !valid {
         return Err(OAuthError::invalid_grant());
     }
@@ -442,6 +443,11 @@ pub(crate) async fn refresh(
     }
     if !g.user.active() {
         store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+        return Err(OAuthError::invalid_grant());
+    }
+    if g.project_banned {
+        // Only this project's tokens end; the person stays signed in to others.
+        store::revoke_family(&mut conn, g.family_id, None).await?;
         return Err(OAuthError::invalid_grant());
     }
     let aad = |id: Uuid| Aad::AuthRefreshReply { workspace_id: ctx.tenant.workspace_id, token_id: id };

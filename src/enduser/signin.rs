@@ -420,7 +420,8 @@ pub(crate) enum PasswordOutcome {
     Wrong,
     /// The address's failures are over the limit.
     TooMany,
-    /// Right password, but the user may not sign in (banned).
+    /// Right password, but the user may not sign in: banned, as a person or
+    /// by the project signed in to.
     Inactive,
 }
 
@@ -438,6 +439,9 @@ pub(crate) enum PasswordOutcome {
 /// with a password all come here. Checks of the same user in flight on this
 /// replica count against the limit before the hash ([`Limits::guess`]).
 ///
+/// With `project`, that project's ban makes the user [`PasswordOutcome::Inactive`]
+/// too, read in the same query.
+///
 /// [`Limits::guess`]: crate::enduser::limits::Limits::guess
 pub(crate) async fn check_password(
     state: &AppState,
@@ -445,6 +449,7 @@ pub(crate) async fn check_password(
     email: &str,
     password: String,
     limits: Recheck,
+    project: Option<Uuid>,
 ) -> AppResult<PasswordOutcome> {
     let user_key = failure_key("password_user", email.as_bytes());
     let address_key = failure_key("password_address", &address_bytes(ctx.ip));
@@ -453,7 +458,7 @@ pub(crate) async fn check_password(
     let (guess, ahead) = state.enduser.limits.guess(ctx.tenant.workspace_id, &user_key);
     let check = {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        store::password_check(&mut conn, email, &user_key, &address_key).await?
+        store::password_check(&mut conn, email, &user_key, &address_key, project).await?
     };
     if check.address_failures >= ADDRESS_FAILURES {
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "password_address");
@@ -474,7 +479,7 @@ pub(crate) async fn check_password(
         // Failures may have been written while it hashed (another replica):
         // a right password over the limits counts like a wrong one.
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        let now = store::password_check(&mut conn, email, &user_key, &address_key).await?;
+        let now = store::password_check(&mut conn, email, &user_key, &address_key, project).await?;
         over = now.user_failures >= USER_FAILURES || now.address_failures >= ADDRESS_FAILURES;
     }
     let Some(user) = check.user.filter(|_| verified.valid && !over) else {
@@ -522,7 +527,9 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     if password.is_empty() || password.len() > PASSWORD_MAX * 4 {
         return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
     }
-    let (user, rehash, _guess) = match check_password(&state, &ctx, &email, password, Recheck::InTheWrite).await {
+    let project = c.client.as_ref().map(|client| client.row.project_id);
+    let outcome = check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project).await;
+    let (user, rehash, _guess) = match outcome {
         Ok(PasswordOutcome::Valid { user, rehash, guess }) => (user, rehash, guess),
         Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),

@@ -52,6 +52,8 @@ pub enum Refused {
     /// A password sign-in reached the failure limits while it hashed: it
     /// answers like a wrong password.
     OverLimits,
+    /// The project bans the user: the session just opened is ended again.
+    Banned,
     Failed(AppError),
 }
 
@@ -118,6 +120,12 @@ pub async fn complete(
         }
         return Err(Refused::OverLimits);
     };
+    if granted.project_banned {
+        // Found in the write's own answer; only a banned sign-in pays the
+        // second round trip. Its refresh token goes with the session.
+        conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
+        return Err(Refused::Banned);
+    }
     let tokens = token::mint(&keys, &ctx.tenant, &granted, None, Some(refresh_token.as_str()))?;
     Ok(Completed { tokens, granted })
 }

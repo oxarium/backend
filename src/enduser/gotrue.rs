@@ -356,6 +356,7 @@ async fn signed_in(
     match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, done.granted.profile.ok_or(Error::session_not_found())?)),
         Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
+        Err(Refused::Banned) => Err(Error::new(StatusCode::BAD_REQUEST, "user_banned", "User is banned")),
         Err(Refused::Failed(err)) => Err(err.into()),
     }
 }
@@ -425,7 +426,8 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     if password.is_empty() || password.len() > signin::PASSWORD_MAX * 4 {
         return Err(Error::invalid_credentials());
     }
-    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite).await? {
+    let project = Some(client.row.project_id);
+    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project).await? {
         PasswordOutcome::Valid { user, rehash, guess } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
             let proof = Proof { user: &user, amr: "pwd", password: true, rehash };

@@ -41,6 +41,25 @@ macro_rules! person_status {
 /// [`person_status!`] for `format!`.
 pub(crate) const PERSON_STATUS: &str = person_status!();
 
+/// Whether the project `project` (SQL of a uuid; null: none) bans the
+/// person `u` now. Nothing lifts it in the background either.
+pub(crate) fn project_banned(project: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM auth.consents pb \
+                  WHERE pb.user_id = u.id AND pb.project_id = {project} AND pb.banned_until > now())"
+    )
+}
+
+/// [`USER_JSON`] whose status is also `banned` while `project` bans them.
+fn user_json_in(project: &str) -> String {
+    format!(
+        "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
+                            'name', u.name, 'picture', u.picture_url, \
+                            'status', CASE WHEN {banned} THEN 'banned' ELSE {PERSON_STATUS} END)",
+        banned = project_banned(project)
+    )
+}
+
 pub(crate) const USER_JSON: &str = concat!(
     "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
                         'name', u.name, 'picture', u.picture_url, 'status', ",
@@ -57,23 +76,26 @@ pub struct PasswordCheck {
     pub address_failures: i64,
 }
 
+/// With `project`, the user reads `banned` while that project bans them.
 pub async fn password_check(
     conn: &mut Conn,
     email: &str,
     user_key: &str,
     address_key: &str,
+    project: Option<Uuid>,
 ) -> DbResult<PasswordCheck> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     let sql = format!(
         "SELECT jsonb_build_object( \
-           'user', (SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1), \
+           'user', (SELECT {user} FROM auth.users u WHERE u.email = $1), \
            'hash', (SELECT p.hash FROM auth.users u JOIN auth_private.passwords p ON p.user_id = u.id WHERE u.email = $1), \
            'user_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_user' AND key = decode($2, 'hex') AND at > now() - interval '{window} minutes'), \
            'address_failures', (SELECT count(*) FROM auth_private.attempts \
-                              WHERE kind = 'password_address' AND key = decode($3, 'hex') AND at > now() - interval '{window} minutes'))"
+                              WHERE kind = 'password_address' AND key = decode($3, 'hex') AND at > now() - interval '{window} minutes'))",
+        user = user_json_in("$4::uuid"),
     );
-    conn.query_one(&sql, params![email, user_key, address_key]).await
+    conn.query_one(&sql, params![email, user_key, address_key, project]).await
 }
 
 /// Counts a failed password attempt for the user (by email) and the address.
@@ -281,6 +303,9 @@ pub struct Session {
     /// Whether the user consented to the project asked about.
     #[serde(default)]
     pub consented: bool,
+    /// Whether the project asked about bans the user now.
+    #[serde(default)]
+    pub project_banned: bool,
 }
 
 /// The session of a cookie (and whether its user consented to `project`).
@@ -300,9 +325,12 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
             statement(
                 &format!(
                     "SELECT jsonb_build_object('id', s.id, 'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, \
-                            'consented', EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $2)) \
+                            'consented', EXISTS (SELECT 1 FROM auth.consents c \
+                                                  WHERE c.user_id = u.id AND c.project_id = $2), \
+                            'project_banned', {banned}) \
                        FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now()"
+                      WHERE s.token_hash = decode($1, 'hex') AND s.expires_at > now()",
+                    banned = project_banned("$2::uuid"),
                 ),
                 params![token_hash, project],
             ),
@@ -501,6 +529,10 @@ pub struct Granted {
     /// GoTrue's user object ([`GOTRUE_USER_JSON`]), where the query asked for it.
     #[serde(default)]
     pub profile: Option<Value>,
+    /// Whether the token's project bans the user now; `user.status` is the
+    /// person's own.
+    #[serde(default)]
+    pub project_banned: bool,
 }
 
 /// Uses an authorization code up and returns it, unless it was used before
@@ -513,8 +545,10 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str) -> DbResult<Option<G
          RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
-                     'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs})",
+                     'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
+                     'project_banned', {banned})",
         attrs = visible_attributes("u.id", "g.project_id", true),
+        banned = project_banned("g.project_id"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash]).await? {
         return Ok(Some(granted));
@@ -583,8 +617,10 @@ fn token_granted() -> String {
     format!(
         "'family_id', t.family_id, 'client_id', t.client_id, 'project_id', t.project_id, 'session_id', t.session_id, \
          'scope', t.scope, 'env', t.env, 'expired', t.expires_at <= now() OR s.expires_at <= now(), \
-         'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}",
+         'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
+         'project_banned', {banned}",
         attrs = visible_attributes("u.id", "t.project_id", true),
+        banned = project_banned("t.project_id"),
     )
 }
 
