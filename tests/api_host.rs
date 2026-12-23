@@ -1111,7 +1111,8 @@ async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
     );
     let r = site.signup("not an address", PASSWORD).await;
     assert_eq!(r.body["code"], "email_address_invalid", "{}", r.text);
-    let r = site.signup(NEW, PASSWORD).await;
+    // OWNER's mail went last, after the codes were aged for it.
+    let r = site.signup(OWNER, PASSWORD).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "a mail went a moment ago: {}", r.text);
     let (app, owner) = (&site.stack.app, &site.stack.owner);
     let set = json!({ "api_auth": { "signup": "closed" } });
