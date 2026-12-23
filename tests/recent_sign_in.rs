@@ -14,10 +14,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Operations of the contract that are not served yet: they may answer `404`, until they are.
-const NOT_SERVED_YET: &[(&str, &str)] = &[
-    ("DELETE", "/v1/projects/{project_id}/users/{user_id}"),
-    ("PATCH", "/v1/projects/{project_id}/data-api"),
-];
+const NOT_SERVED_YET: &[(&str, &str)] =
+    &[("DELETE", "/v1/projects/{project_id}/users/{user_id}"), ("PATCH", "/v1/projects/{project_id}/data-api")];
 
 fn operations() -> Vec<(String, String)> {
     let list: Value = serde_json::from_str(include_str!("recent_sign_in.json")).unwrap();
