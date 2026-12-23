@@ -299,10 +299,31 @@ async fn resend_run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[
     if store::mail_too_soon(&mut conn, &email, "signin").await? {
         return Err(too_soon());
     }
-    let waiting = match kind {
-        "signup" => store::renew_signup(&mut conn, client.row.project_id, &email).await?,
-        _ => None,
-    };
+    if kind == "email_change" {
+        // Every half that still waits, each to its own address; the same
+        // answer when none waits.
+        let halves = store::waiting_change(&mut conn, client.row.project_id, &email).await?;
+        if halves.is_empty() {
+            return if store::count_mail_call(&mut conn, &email).await? { Ok(()) } else { Err(too_soon()) };
+        }
+        drop(conn);
+        for half in halves {
+            let flow = LinkFlow {
+                c: client.id().to_owned(),
+                r: redirect.clone(),
+                e: env_of(ctx).as_str().to_owned(),
+                ch: pkce.clone(),
+                n: false,
+                p: ctx.preview(),
+                s: None,
+                t: Some("email_change".to_owned()),
+                x: Some(half.id),
+            };
+            mail(state, ctx, &client, &half.email, flow, Purpose::EmailChange).await?;
+        }
+        return Ok(());
+    }
+    let waiting = store::renew_signup(&mut conn, client.row.project_id, &email).await?;
     let Some(renewed) = waiting else {
         // Nothing to send: the call is counted all the same, so a second one
         // answers 429 for this address as for one that waits.
@@ -384,8 +405,13 @@ async fn mail(
         browser_hash: &token_hash(&new_token()?),
         // The account exists (it may have no person).
         allow_new: true,
-        // A sign-up's link lives 24 h, a sign-in's as long as its code.
-        link_minutes: if purpose == Purpose::SignUp { 24 * 60 } else { store::CODE_MINUTES },
+        // A sign-up's and an address change's link live 24 h, a sign-in's
+        // as long as its code.
+        link_minutes: if matches!(purpose, Purpose::SignUp | Purpose::EmailChange) {
+            24 * 60
+        } else {
+            store::CODE_MINUTES
+        },
         project: Some(client.row.project_id),
         lang: ctx.lang(None),
         app: &client.branding.app_name,

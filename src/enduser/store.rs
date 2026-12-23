@@ -1863,6 +1863,32 @@ pub async fn request_email_change(
     Ok(held.then_some((new_id, current_id)))
 }
 
+/// A half of an address change that still waits: its id and the address
+/// it goes to.
+#[derive(Debug, Deserialize)]
+pub struct WaitingHalf {
+    pub id: Uuid,
+    pub email: String,
+}
+
+/// The halves of the address change that wait for the account with the
+/// address `email` in `project` (`resend` with `type: email_change`).
+pub async fn waiting_change(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<Vec<WaitingHalf>> {
+    let found: Option<Vec<WaitingHalf>> = conn
+        .query_opt(
+            "SELECT jsonb_agg(jsonb_build_object('id', ch.id, 'email', ch.email) ORDER BY ch.kind DESC) \
+               FROM auth_private.challenges ch \
+               JOIN auth.consents c ON c.user_id = ch.user_id AND c.project_id = ch.project_id \
+              WHERE ch.project_id = $1 AND c.email = $2 \
+                AND ch.kind IN ('email_change_current', 'email_change_new') \
+                AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+             HAVING count(*) > 0",
+            params![project, email],
+        )
+        .await?;
+    Ok(found.unwrap_or_default())
+}
+
 /// What confirming one half of an address change did.
 #[derive(Debug, Deserialize)]
 pub struct ChangeHalf {

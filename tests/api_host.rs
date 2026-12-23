@@ -2287,3 +2287,26 @@ async fn an_address_change_with_pkce_ends_in_a_code() {
     assert_eq!(site.get_user(&site.a, "", &access).await.body["email"], NEW);
     site.stack.teardown().await;
 }
+
+/// `resend` with `type: email_change` mails every half that still waits again; the same answer when none waits.
+#[tokio::test]
+async fn resend_mails_the_waiting_halves_of_an_address_change() {
+    let site = site().await;
+    const NEW: &str = "ana.again@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let resend = |email: &str| json!({ "type": "email_change", "email": email });
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend("nobody@example.test"))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    ask_change(&site, NEW, json!({})).await;
+    let (first, _) = site.mail(NEW);
+    assert_eq!(confirm_change(&site, NEW, &first).await.body["code"], "200");
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(EMAIL))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let (again, _) = site.mail(EMAIL);
+    let r = confirm_change(&site, EMAIL, &again).await;
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
+    site.stack.teardown().await;
+}
