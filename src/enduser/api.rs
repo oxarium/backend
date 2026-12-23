@@ -32,7 +32,7 @@ use crate::http::extract::ApiJson;
 use crate::repo;
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
-use crate::validation::{Page, PageRequest, Validator};
+use crate::validation::{Page, TimePageRequest, Validator};
 
 /// Largest JSON body of these calls (50 attributes of up to 8 KiB JSON
 /// would not fit; the definitions keep real writes far below).
@@ -185,7 +185,7 @@ async fn list_users(
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<Page<Value>>> {
     let mut v = Validator::new();
-    let page = PageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
+    let page = TimePageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
     let email = match q.email.as_deref() {
         Some(raw) => match crate::enduser::web::email(raw) {
             Some(email) => Some(email),
@@ -198,10 +198,12 @@ async fn list_users(
     };
     let attribute = attribute_filter(&mut v, q.attribute, q.value);
     v.finish()?;
-    let filter = Filter { email, attribute, before: page.before, limit: page.fetch_limit(), ..Filter::default() };
+    let filter =
+        Filter { email, attribute, before_joined: page.before, limit: page.fetch_limit(), ..Filter::default() };
     let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
     let rows = users::list_of_project(&mut conn, key.project_id, &filter).await?;
-    Ok(Json(Page::from_rows(rows, page, value_id)))
+    // A project's account shows when it joined as `created_at`.
+    Ok(Json(Page::from_rows_by_time(rows, page, |row| Page::<Value>::json_key(row, "created_at"))))
 }
 
 /// `attribute` and `value` come together (auth.md "Filtering").

@@ -10,12 +10,13 @@
 //! gets the same shape.
 
 use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
-use crate::wsdb::{Conn, DbResult, rows, statement};
+use crate::wsdb::{Conn, DbResult, ToParam, rows, statement};
 
 /// The attributes a project sees of the user `user` (SQL expressions):
 /// workspace scope and its own, the project's shadowing a workspace
@@ -144,8 +145,11 @@ pub struct Filter {
     /// Attribute name and the value as text. Stored values only: a user
     /// whose attribute holds the default is not matched.
     pub attribute: Option<(String, String)>,
-    /// Users with an id below this one (the cursor).
+    /// Users with an id below this one (the cursor of the workspace's list).
     pub before: Option<Uuid>,
+    /// Accounts before this (consent time, id): the cursor of a project's
+    /// lists, ordered by when the account joined, then by its id.
+    pub before_joined: Option<(OffsetDateTime, Uuid)>,
     /// Rows to fetch.
     pub limit: i64,
 }
@@ -186,14 +190,26 @@ fn filter_sql(f: &Filter, id: &str, person: &str, email_column: &str, params: &m
     sql
 }
 
-/// Users of a project, newest first: those who consented to it.
+/// `AND (c.granted_at, id) < cursor`, when a project's list has one.
+fn joined_before(f: &Filter, id: &str, params: &mut Vec<Option<String>>) -> String {
+    let Some((at, last)) = f.before_joined else { return String::new() };
+    params.push(at.to_param());
+    params.push(Some(last.to_string()));
+    format!(" AND (c.granted_at, {id}) < (${}::timestamptz, ${}::uuid)", params.len() - 1, params.len())
+}
+
+/// Accounts of a project, the newest first: by when they joined, then by
+/// id (an imported account keeps its old id and its old time). Served by
+/// `consents_project_idx (project_id, granted_at)`.
 pub async fn list_of_project(conn: &mut Conn, project_id: Uuid, f: &Filter) -> DbResult<Vec<Value>> {
     let mut params = params![project_id];
-    let filters = filter_sql(f, ACCOUNT_ID, "c.user_id", "c.email", &mut params);
+    let mut filters = filter_sql(f, ACCOUNT_ID, "c.user_id", "c.email", &mut params);
+    filters.push_str(&joined_before(f, ACCOUNT_ID, &mut params));
     params.push(Some(f.limit.to_string()));
     let sql = format!(
         "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-          WHERE c.project_id = $1::uuid AND {IN_VIEW}{filters} ORDER BY {ACCOUNT_ID} DESC LIMIT ${}::bigint",
+          WHERE c.project_id = $1::uuid AND {IN_VIEW}{filters} \
+          ORDER BY c.granted_at DESC, {ACCOUNT_ID} DESC LIMIT ${}::bigint",
         user_object("$1::uuid"),
         params.len()
     );
@@ -363,11 +379,14 @@ pub async fn admin_list(conn: &mut Conn, project: Option<Uuid>, f: &Filter) -> D
     let mut params = params![project];
     let sql = match project {
         Some(_) => {
-            let filters = filter_sql(f, "c.user_id", "c.user_id", "u.email", &mut params);
+            let mut filters = filter_sql(f, "c.user_id", "c.user_id", "u.email", &mut params);
+            filters.push_str(&joined_before(f, "c.user_id", &mut params));
             params.push(Some(f.limit.to_string()));
+            // By `joined_at`, then `id` (openapi `EndUser` list).
             format!(
                 "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-                  WHERE c.project_id = $1::uuid{filters} ORDER BY c.user_id DESC LIMIT ${}::bigint",
+                  WHERE c.project_id = $1::uuid{filters} \
+                  ORDER BY c.granted_at DESC, c.user_id DESC LIMIT ${}::bigint",
                 admin_object("c.granted_at"),
                 params.len()
             )

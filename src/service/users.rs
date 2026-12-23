@@ -21,7 +21,7 @@ use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::projects::project_access;
 use crate::state::AppState;
-use crate::validation::{Page, PageRequest, Validator};
+use crate::validation::{Page, PageRequest, TimePageRequest, Validator};
 use crate::wsdb::Conn;
 
 const REASON_MAX: usize = 200;
@@ -65,9 +65,9 @@ async fn open(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
     connect_api(state, workspace_id).await
 }
 
-fn filter(q: ListQuery) -> AppResult<(Filter, PageRequest)> {
-    let mut v = Validator::new();
-    let page = PageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
+/// The filters of a list; the page is the caller's (by id, or by when the
+/// account joined).
+fn filter(v: &mut Validator, q: ListQuery) -> Filter {
     let search = q.search.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if search.as_ref().is_some_and(|s| s.chars().count() > SEARCH_MAX || s.chars().any(char::is_control)) {
         v.error("search", "invalid_format");
@@ -80,10 +80,8 @@ fn filter(q: ListQuery) -> AppResult<(Filter, PageRequest)> {
             None
         }
     };
-    let attribute = crate::enduser::api::attribute_filter(&mut v, q.attribute, q.value);
-    v.finish()?;
-    let f = Filter { search, status, attribute, before: page.before, limit: page.fetch_limit(), ..Filter::default() };
-    Ok((f, page))
+    let attribute = crate::enduser::api::attribute_filter(v, q.attribute, q.value);
+    Filter { search, status, attribute, ..Filter::default() }
 }
 
 /// `GET /v1/workspaces/{id}/users`.
@@ -95,7 +93,10 @@ pub async fn list_workspace(
 ) -> AppResult<Page<Value>> {
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::WorkspaceEndUserRead)?;
-    let (f, page) = filter(q)?;
+    let mut v = Validator::new();
+    let page = PageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
+    let f = Filter { before: page.before, limit: page.fetch_limit(), ..filter(&mut v, q) };
+    v.finish()?;
     let mut conn = open(state, workspace_id).await?;
     let rows = users::admin_list(&mut conn, None, &f).await?;
     Ok(Page::from_rows(rows, page, crate::enduser::api::value_id))
@@ -105,10 +106,14 @@ pub async fn list_workspace(
 pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid, q: ListQuery) -> AppResult<Page<Value>> {
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require_in_project(Action::EndUserRead, project.id)?;
-    let (f, page) = filter(q)?;
+    let mut v = Validator::new();
+    let page = TimePageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
+    let f = Filter { before_joined: page.before, limit: page.fetch_limit(), ..filter(&mut v, q) };
+    v.finish()?;
     let mut conn = open(state, project.workspace_id).await?;
     let rows = users::admin_list(&mut conn, Some(project.id), &f).await?;
-    Ok(Page::from_rows(rows, page, crate::enduser::api::value_id))
+    // By `joined_at`, then `id`.
+    Ok(Page::from_rows_by_time(rows, page, |row| Page::<Value>::json_key(row, "joined_at")))
 }
 
 /// A project of the workspace the caller may see (`404` otherwise).

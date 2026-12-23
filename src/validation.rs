@@ -6,6 +6,7 @@
 
 use data_encoding::BASE64URL_NOPAD;
 use serde::Serialize;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, FieldError};
@@ -154,18 +155,74 @@ pub struct PageRequest {
     pub before: Option<Uuid>,
 }
 
+/// `?limit=`: 1–100, 50 by default.
+fn parse_limit(v: &mut Validator, limit: Option<&str>) -> i64 {
+    match limit {
+        None => 50,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if (1..=100).contains(&n) => n,
+            _ => {
+                v.error("limit", "out_of_range");
+                50
+            }
+        },
+    }
+}
+
+/// `?limit=&cursor=` for keyset pagination by a time, then an id, newest
+/// first: for rows whose ids say nothing about their order (an imported
+/// account keeps its old id and its old time).
+#[derive(Clone, Copy, Debug)]
+pub struct TimePageRequest {
+    pub limit: i64,
+    /// Rows before this (time, id).
+    pub before: Option<(OffsetDateTime, Uuid)>,
+}
+
+impl TimePageRequest {
+    pub fn parse(v: &mut Validator, limit: Option<&str>, cursor: Option<&str>) -> Self {
+        let limit = parse_limit(v, limit);
+        let before = match cursor {
+            None | Some("") => None,
+            Some(raw) => {
+                let decoded = (raw.len() <= 256)
+                    .then(|| BASE64URL_NOPAD.decode(raw.as_bytes()).ok())
+                    .flatten()
+                    .and_then(|bytes| time_key(&bytes));
+                if decoded.is_none() {
+                    v.error("cursor", "invalid_format");
+                }
+                decoded
+            }
+        };
+        Self { limit, before }
+    }
+
+    /// Rows to fetch: one extra to know whether another page exists.
+    pub fn fetch_limit(&self) -> i64 {
+        self.limit + 1
+    }
+}
+
+/// The cursor of a (time, id): microseconds since the epoch (big-endian
+/// `i64`, Postgres' precision) and the id's 16 bytes.
+pub fn time_cursor(at: OffsetDateTime, id: Uuid) -> String {
+    let micros = i64::try_from(at.unix_timestamp_nanos() / 1000).unwrap_or(i64::MAX);
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&micros.to_be_bytes());
+    bytes.extend_from_slice(id.as_bytes());
+    BASE64URL_NOPAD.encode(&bytes)
+}
+
+fn time_key(bytes: &[u8]) -> Option<(OffsetDateTime, Uuid)> {
+    let (micros, id) = bytes.split_first_chunk::<8>()?;
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(i64::from_be_bytes(*micros)) * 1000).ok()?;
+    Some((at, Uuid::from_slice(id).ok()?))
+}
+
 impl PageRequest {
     pub fn parse(v: &mut Validator, limit: Option<&str>, cursor: Option<&str>) -> Self {
-        let limit = match limit {
-            None => 50,
-            Some(raw) => match raw.parse::<i64>() {
-                Ok(n) if (1..=100).contains(&n) => n,
-                _ => {
-                    v.error("limit", "out_of_range");
-                    50
-                }
-            },
-        };
+        let limit = parse_limit(v, limit);
         let before = match cursor {
             None | Some("") => None,
             Some(raw) => {
@@ -206,11 +263,50 @@ impl<T> Page<T> {
         };
         Self { data: rows, next_cursor }
     }
+
+    /// The (time, id) key of a JSON row: RFC 3339 `time` and `id` fields.
+    pub fn json_key(row: &serde_json::Value, time: &str) -> Option<(OffsetDateTime, Uuid)> {
+        let at = row.get(time)?.as_str()?;
+        let at = OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()?;
+        Some((at, Uuid::try_parse(row.get("id")?.as_str()?).ok()?))
+    }
+
+    /// Builds a page from `limit + 1` rows ordered by (time, id)
+    /// descending; `key_of` reads a row's time and id.
+    pub fn from_rows_by_time(
+        mut rows: Vec<T>,
+        page: TimePageRequest,
+        key_of: impl Fn(&T) -> Option<(OffsetDateTime, Uuid)>,
+    ) -> Self {
+        let limit = usize::try_from(page.limit).unwrap_or(50);
+        let next_cursor = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().and_then(&key_of).map(|(at, id)| time_cursor(at, id))
+        } else {
+            None
+        };
+        Self { data: rows, next_cursor }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_cursors_round_trip_to_the_microsecond() {
+        let at = OffsetDateTime::from_unix_timestamp_nanos(1_766_000_000_123_456_000).unwrap();
+        let id = Uuid::new_v4();
+        let mut v = Validator::new();
+        let page = TimePageRequest::parse(&mut v, Some("5"), Some(&time_cursor(at, id)));
+        assert!(v.finish().is_ok());
+        assert_eq!((page.limit, page.before), (5, Some((at, id))));
+        // An id's cursor is not a (time, id) one.
+        let mut v = Validator::new();
+        let only_id = BASE64URL_NOPAD.encode(id.as_bytes());
+        assert!(TimePageRequest::parse(&mut v, None, Some(&only_id)).before.is_none());
+        assert!(v.finish().is_err());
+    }
 
     #[test]
     fn slugs() {
