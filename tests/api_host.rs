@@ -685,3 +685,52 @@ async fn a_project_api_takes_the_account_password_first() {
     assert_eq!(person_hash().await, "changed meanwhile");
     site.stack.teardown().await;
 }
+
+/// The failures of a password attempt count under the typed address, also in the write that opens
+/// the session: an account found by an address of its own never counts against its person's.
+#[tokio::test]
+async fn failures_count_under_the_typed_address() {
+    let site = site().await;
+    let typed = "own.address@example.test";
+    let own = "the account's very own password";
+    let hash = site.stack.app.state.passwords.hash(own.to_owned()).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    sqlx::query(
+        "WITH acc AS (UPDATE auth.consents c SET email = $3 FROM auth.users u \
+                       WHERE u.id = c.user_id AND u.email = $4 AND c.project_id = $1 RETURNING c.user_id) \
+         INSERT INTO auth_private.project_passwords (project_id, user_id, hash) SELECT $1, user_id, $2 FROM acc",
+    )
+    .bind(site.a_id)
+    .bind(&hash)
+    .bind(typed)
+    .bind(EMAIL)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.ok();
+    let attempt = |password: &'static str| {
+        let site = &site;
+        async move {
+            let host = api_host(&site.a);
+            let headers = [("apikey", site.a.as_str())];
+            let body = json!({ "email": typed, "password": password });
+            site.call(&host, Method::POST, "/auth/v1/token?grant_type=password", &headers, Some(body)).await.status
+        }
+    };
+    assert_eq!(attempt(own).await, StatusCode::OK, "the account's own address and password");
+    for _ in 0..5 {
+        assert_eq!(attempt("wrong wrong wrong").await, StatusCode::BAD_REQUEST);
+    }
+    assert_ne!(attempt(own).await, StatusCode::OK, "over the limit of the typed address");
+    let failures = |email: &str| {
+        let key = oxarium_backend::enduser::limits::failure_key("password_user", email.as_bytes());
+        let sql = format!(
+            "SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user' AND key = decode('{key}', 'hex')"
+        );
+        let site = &site;
+        async move { site.stack.scalar(&sql).await }
+    };
+    assert!(failures(typed).await >= 5);
+    assert_eq!(failures(EMAIL).await, 0, "the person's address counts nothing");
+    site.stack.teardown().await;
+}

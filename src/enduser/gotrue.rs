@@ -448,9 +448,9 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
     match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, PasswordWay::Api)
         .await?
     {
-        PasswordOutcome::Valid { user, rehash, guess } => {
+        PasswordOutcome::Valid { user, rehash, guess, keys } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-            let proof = Proof { user: &user, amr: "pwd", password: true, rehash };
+            let proof = Proof { user: &user, amr: "pwd", limits: Some(keys), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
             answer
@@ -646,7 +646,7 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let user = verified_user(&mut conn, &live, &flow).await?;
-        let proof = Proof { user: &user, amr: "otp", password: false, rehash: None };
+        let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
@@ -727,7 +727,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
                 web::redirect_with(&flow.r, &[("code", &code)])
             }
             None => {
-                let proof = Proof { user: &user, amr: "otp", password: false, rehash: None };
+                let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
                 let session = signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await?;
                 implicit_location(&flow.r, &session)
             }

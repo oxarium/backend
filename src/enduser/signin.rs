@@ -410,12 +410,22 @@ pub(crate) enum Recheck {
     Here,
 }
 
+/// The failure keys of one password attempt: the typed address and the
+/// client's address. The check counts under them, and so do the write that
+/// opens the session and a failure after it; nothing builds them again from
+/// the user, whose address may not be the one that was typed.
+#[derive(Debug, Clone)]
+pub struct FailureKeys {
+    pub user: String,
+    pub address: String,
+}
+
 /// What a password check found.
 pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
     /// caller stores it with the sign-in's write, and keeps `guess` until
     /// the session is open.
-    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess },
+    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, keys: FailureKeys },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -510,7 +520,7 @@ pub(crate) async fn check_password(
             Err(err) => tracing::warn!(error = %err, "password rehash failed"),
         }
     }
-    Ok(PasswordOutcome::Valid { user, rehash, guess })
+    Ok(PasswordOutcome::Valid { user, rehash, guess, keys: FailureKeys { user: user_key, address: address_key } })
 }
 
 /// `POST /signin/password`.
@@ -534,8 +544,8 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     let project = c.client.as_ref().map(|client| client.row.project_id);
     let outcome =
         check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project, store::PasswordWay::Pages).await;
-    let (user, rehash, _guess) = match outcome {
-        Ok(PasswordOutcome::Valid { user, rehash, guess }) => (user, rehash, guess),
+    let (user, rehash, _guess, failure) = match outcome {
+        Ok(PasswordOutcome::Valid { user, rehash, guess, keys }) => (user, rehash, guess, keys),
         Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
         Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),
@@ -545,9 +555,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    let user_key = failure_key("password_user", email.as_bytes());
-    let address_key = failure_key("password_address", &address_bytes(ctx.ip));
-    let keys = Some((user_key.as_str(), address_key.as_str()));
+    let keys = Some((failure.user.as_str(), failure.address.as_str()));
     match open_session(&state, &ctx, &mut conn, &c, &user, "pwd", keys).await {
         Some(page) => {
             if let Some(rehash) = rehash
@@ -559,7 +567,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         }
         // Right password, but the limits were reached while it hashed:
         // counted and answered like a wrong one.
-        None => match store::password_failed(&mut conn, &user_key, &address_key).await {
+        None => match store::password_failed(&mut conn, &failure.user, &failure.address).await {
             Ok(()) => again(T::BadCredentials, StatusCode::UNAUTHORIZED),
             Err(err) => failure_page(&ctx, c.lang, err.into()),
         },

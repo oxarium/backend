@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{new_token, token_hash};
-use crate::enduser::limits::{address_bytes, failure_key};
 use crate::enduser::store::{self, Granted, NewRefresh, NewSession, Opening, User};
 use crate::enduser::token;
 use crate::enduser::web::Ctx;
@@ -26,8 +25,8 @@ pub struct Proof<'a> {
     /// The session's `amr`: `pwd`, `otp`, `fed`.
     pub amr: &'static str,
     /// A password was checked without a connection: the session opens only
-    /// while the user and the address are still under the failure limits.
-    pub password: bool,
+    /// while the attempt's keys are still under the failure limits.
+    pub limits: Option<crate::enduser::signin::FailureKeys>,
     /// A new hash of the checked password, made with the current parameters.
     pub rehash: Option<crate::enduser::store::Rehash>,
 }
@@ -78,9 +77,7 @@ pub async fn complete(
 ) -> Result<Completed, Refused> {
     let keys = ctx.keys(state).await?;
     let user = proof.user;
-    let limits = proof.password.then(|| {
-        (failure_key("password_user", user.email.as_bytes()), failure_key("password_address", &address_bytes(ctx.ip)))
-    });
+    let limits = proof.limits.as_ref().map(|k| (k.user.as_str(), k.address.as_str()));
     // The session's own token is never handed out: no cookie on this path.
     let session_token = new_token()?;
     let refresh_token = new_token()?;
@@ -96,7 +93,7 @@ pub async fn complete(
             ip: ctx.raw_ip.map(|ip| ip.to_string()),
             user_agent: ctx.user_agent(),
             replaces: None,
-            under_limits: limits.as_ref().map(|(u, a)| (u.as_str(), a.as_str())),
+            under_limits: limits,
         },
         refresh: NewRefresh {
             id: Uuid::now_v7(),
@@ -114,7 +111,7 @@ pub async fn complete(
     };
     let Some(granted) = store::open_session(conn, &opening).await? else {
         // Right password over the limit: counted and answered like a wrong one.
-        if let Some((user_key, address_key)) = &limits {
+        if let Some((user_key, address_key)) = limits {
             store::password_failed(conn, user_key, address_key).await?;
         }
         return Err(Refused::OverLimits);
