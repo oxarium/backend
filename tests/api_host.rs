@@ -1503,9 +1503,9 @@ async fn a_previews_data_stays_with_the_previews() {
     assert_eq!(r.body["user_metadata"]["theme"], "light", "nothing written by a refused call: {}", r.text);
     let r = site.get_user(&site.a, "", &production).await;
     assert_eq!(r.body["user_metadata"]["theme"], "dark", "production does not see it: {}", r.text);
-    let claims = claims_of(&site.sign_in(&site.a, PREVIEW).await.body["access_token"].as_str().unwrap());
+    let claims = claims_of(site.sign_in(&site.a, PREVIEW).await.body["access_token"].as_str().unwrap());
     assert_eq!(claims["user_metadata"]["theme"], "light", "a preview's token shows it: {claims}");
-    let claims = claims_of(&site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap());
+    let claims = claims_of(site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap());
     assert_eq!(claims["user_metadata"]["theme"], "dark", "{claims}");
     site.stack.teardown().await;
 }
