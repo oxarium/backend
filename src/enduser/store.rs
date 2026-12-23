@@ -176,7 +176,8 @@ impl Rehash {
     /// The update; with `opened`, only while session `$2` exists. `$1` user,
     /// `$3` new hash, `$4` old hash, `$5` project.
     fn statement(&self, user_id: Uuid, session: Option<Uuid>) -> (String, Vec<Option<String>>) {
-        let opened = if session.is_some() { OPENED } else { "true" };
+        // Every parameter is used, so that each has a type.
+        let opened = if session.is_some() { OPENED } else { "$2::uuid IS NULL" };
         let sql = match self.project {
             None => format!(
                 "UPDATE auth_private.passwords SET hash = $3, updated_at = now() \
