@@ -37,6 +37,7 @@ pub mod pages;
 pub mod relay;
 pub mod runtime;
 pub mod schema;
+pub mod schema_wait;
 pub mod session;
 pub mod signin;
 pub mod store;
@@ -303,6 +304,8 @@ pub struct EndUser {
     pub limits: limits::Limits,
     /// Workspaces with an outbox relay about to run on this replica.
     pub relaying: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    /// Requests waiting for a pending sign-in schema ([`connect`]).
+    pub schema_waits: schema_wait::SchemaWaits,
 }
 
 const LOOKUP_TTL: Duration = Duration::from_secs(5);
@@ -321,6 +324,7 @@ impl Default for EndUser {
             runtime_key: tokio::sync::OnceCell::new(),
             limits: limits::Limits::default(),
             relaying: std::sync::Mutex::new(std::collections::HashSet::new()),
+            schema_waits: schema_wait::SchemaWaits::default(),
         }
     }
 }
@@ -354,30 +358,37 @@ impl EndUser {
 
 /// A `platform` connection to the workspace's Workspace DB once the sign-in
 /// schema is in it: `503 database_unavailable` while the database or its
-/// migrations are not there yet (pages say "try again in a moment").
+/// migrations are not there yet (pages say "try again in a moment"). While
+/// an update's migrations are being applied, the request waits for them
+/// first ([`schema_wait`]), holding no connection.
 pub async fn connect(state: &AppState, workspace_id: Uuid) -> AppResult<crate::wsdb::Conn> {
-    let db_ref = match state.enduser.refs.get(&workspace_id) {
-        Some(cached) => cached,
-        None => {
-            let epoch = state.enduser.refs.epoch();
-            match crate::repo::enduser::workspace_database(&state.db, workspace_id, schema::LATEST).await? {
-                Some((db_ref, status, true)) if status == "ready" => {
-                    state.enduser.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
-                    db_ref
+    let mut waited = false;
+    let db_ref = loop {
+        if let Some(cached) = state.enduser.refs.get(&workspace_id) {
+            break cached;
+        }
+        let epoch = state.enduser.refs.epoch();
+        match crate::repo::enduser::workspace_database(&state.db, workspace_id, schema::LATEST).await? {
+            Some((db_ref, status, true)) if status == "ready" => {
+                state.enduser.refs.insert_if_epoch(epoch, workspace_id, db_ref.clone());
+                break db_ref;
+            }
+            Some((db_ref, status, false)) if status == "ready" => {
+                wake_for_schema(state, workspace_id, db_ref, "sign-in page");
+                if !waited && state.enduser.schema_waits.wait(state, workspace_id).await {
+                    waited = true;
+                    continue;
                 }
-                Some((db_ref, status, false)) if status == "ready" => {
-                    log_unavailable(state, workspace_id, "the sign-in schema is not in it yet").await;
-                    wake_for_schema(state, workspace_id, db_ref, "sign-in page");
-                    return Err(crate::error::AppError::database_unavailable());
-                }
-                Some(_) => {
-                    log_unavailable(state, workspace_id, "the Workspace DB is not ready").await;
-                    return Err(crate::error::AppError::database_unavailable());
-                }
-                None => {
-                    log_unavailable(state, workspace_id, "the workspace has no Workspace DB").await;
-                    return Err(crate::error::AppError::database_unavailable());
-                }
+                log_unavailable(state, workspace_id, "the sign-in schema is not in it yet").await;
+                return Err(crate::error::AppError::database_unavailable());
+            }
+            Some(_) => {
+                log_unavailable(state, workspace_id, "the Workspace DB is not ready").await;
+                return Err(crate::error::AppError::database_unavailable());
+            }
+            None => {
+                log_unavailable(state, workspace_id, "the workspace has no Workspace DB").await;
+                return Err(crate::error::AppError::database_unavailable());
             }
         }
     };

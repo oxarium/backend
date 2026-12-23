@@ -734,3 +734,25 @@ async fn failures_count_under_the_typed_address() {
     assert_eq!(failures(EMAIL).await, 0, "the person's address counts nothing");
     site.stack.teardown().await;
 }
+
+/// auth.md "Workspace DB changes": while an update's sign-in schema is being applied, a sign-in waits
+/// for it instead of answering `503` at once.
+#[tokio::test]
+async fn a_sign_in_waits_for_a_pending_schema() {
+    let site = site().await;
+    let state = site.stack.app.state.clone();
+    let latest = oxarium_backend::enduser::schema::LATEST;
+    let rename = "UPDATE database_system_migrations SET name = $2 WHERE name = $1";
+    let pending = format!("{latest}.pending");
+    sqlx::query(rename).bind(latest).bind(&pending).execute(&state.db).await.unwrap();
+    state.enduser.forget_workspace(site.stack.owner.workspace_id);
+    let db = state.db.clone();
+    let restore = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        sqlx::query(rename).bind(pending).bind(latest).execute(&db).await.unwrap();
+    });
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    restore.await.unwrap();
+    site.stack.teardown().await;
+}
