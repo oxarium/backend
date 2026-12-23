@@ -97,6 +97,9 @@ struct Inner {
     opened: AtomicU64,
     replaced: AtomicU64,
     idle_closed: AtomicU64,
+    /// When the keeper was last woken for an old connection, in ms since `started`.
+    woken: AtomicU64,
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -153,6 +156,8 @@ impl Db {
             opened: AtomicU64::new(0),
             replaced: AtomicU64::new(0),
             idle_closed: AtomicU64::new(0),
+            woken: AtomicU64::new(0),
+            started: Instant::now(),
         }));
         match db.open_one().await {
             Ok((conn, born)) => db.stack().ready.push(Ready { conn, born, since: Instant::now() }),
@@ -210,7 +215,22 @@ impl Db {
         let mut slot = Slot { db: self.clone(), permit: Some(permit), counted: true };
         self.stack().in_use += 1;
         loop {
-            let ready = self.stack().ready.pop();
+            let ready = {
+                let mut stack = self.stack();
+                let ready = stack.ready.pop();
+                // Old, and its replacement is already open: it closes now, without a ping (so
+                // a caller that gives up during that ping cannot leave `owed` one too high).
+                if let Some(old) = ready.as_ref()
+                    && old.born.elapsed() >= settings.lifetime
+                    && stack.owed > 0
+                {
+                    stack.owed -= 1;
+                    drop(stack);
+                    drop(ready);
+                    continue;
+                }
+                ready
+            };
             let Some(mut ready) = ready else { break };
             if ready.since.elapsed() > settings.ping_after
                 && let Err(err) = ready.conn.ping().await
@@ -264,6 +284,18 @@ impl Db {
         // After the push: the next waiter finds it on the stack.
         slot.release();
         if old {
+            self.wake_keeper();
+        }
+    }
+
+    /// Wakes the keeper for a connection past its lifetime, at most once a second: while every
+    /// connection is in use, each one coming back old would wake it otherwise.
+    fn wake_keeper(&self) {
+        let now = u64::try_from(self.0.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last = self.0.woken.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 1000
+            && self.0.woken.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
             self.0.keeper.notify_one();
         }
     }
