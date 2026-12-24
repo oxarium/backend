@@ -811,6 +811,7 @@ pub struct ProjectAuth {
     pub project_id: Uuid,
     pub enabled: bool,
     pub login_url: Option<String>,
+    pub api: ProjectApi,
     pub methods: Methods,
     pub disabled_methods: Vec<String>,
     pub branding: Branding,
@@ -821,6 +822,14 @@ pub struct ProjectAuth {
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
     pub api_auth: ProjectApiAuth,
+}
+
+/// What an app gives supabase-js: `createClient(url, publishable_key)`.
+#[derive(Debug, Serialize)]
+pub struct ProjectApi {
+    /// Production's API host; null while it is not served.
+    pub url: Option<String>,
+    pub publishable_key: String,
 }
 
 /// What the project's API host allows (auth.md "Phase A client calls (A4)").
@@ -930,10 +939,15 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
     let issuer = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
     let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
+    let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
         login_url: issuer.as_deref().map(|issuer| enduser::project_login_url(issuer, &row.project_ref)),
+        api: ProjectApi {
+            url: api_label.and_then(|label| enduser::api_url(&state.config, &label)),
+            publishable_key: row.project_ref.clone(),
+        },
         methods: Methods::of(&settings).without(&row.disabled_methods),
         disabled_methods: row.disabled_methods.clone(),
         branding: Branding::of(row),
