@@ -6,5 +6,6 @@
 !migrations/
 !analytics/rollup/Cargo.toml
 !analytics/rollup/src/
+!release/
 !LICENSE
 !THIRD-PARTY-NOTICES.md
