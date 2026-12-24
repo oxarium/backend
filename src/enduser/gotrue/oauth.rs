@@ -26,7 +26,6 @@ use crate::enduser::flow::Macs;
 use crate::enduser::provider::Configured;
 use crate::enduser::web::{self, Ctx};
 use crate::enduser::{ApiHost, Tenant, store};
-use crate::error::AppError;
 use crate::state::AppState;
 
 const APP_FLOW: &[u8] = b"app-flow/v1/";
@@ -96,17 +95,14 @@ pub struct AppFlow {
 }
 
 /// The account a `linkIdentity` flow adds a way in to, and the session
-/// that asked; its address (or none: an anonymous account) for the page.
+/// that asked: ids only. The flow is signed, not encrypted, and travels in
+/// URLs; the account's address and kind are read at the callback.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinkOf {
     #[serde(rename = "u")]
     pub user: Uuid,
     #[serde(rename = "s")]
     pub session: Uuid,
-    #[serde(rename = "m", default)]
-    pub email: String,
-    #[serde(rename = "a", default)]
-    pub anonymous: bool,
 }
 
 impl AppFlow {
@@ -281,18 +277,13 @@ pub async fn link_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(ra
         }
         let project = client.row.project_id;
         let mut conn = crate::enduser::connect(&state, ctx.tenant.workspace_id).await?;
-        let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
+        match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
             Some(found) if found.banned => return Err(Error::banned_bearer()),
-            Some(found) => serde_json::from_str::<serde_json::Value>(found.user.get()).map_err(AppError::internal)?,
+            Some(_) => {}
             None => return Err(Error::session_not_found()),
-        };
+        }
         drop(conn);
-        let link = LinkOf {
-            user: token.user_id,
-            session: token.session_id,
-            email: user["email"].as_str().unwrap_or("").to_owned(),
-            anonymous: user["is_anonymous"].as_bool().unwrap_or(false),
-        };
+        let link = LinkOf { user: token.user_id, session: token.session_id };
         flow_of(&ctx, &client, &pairs, Some(link))
     };
     match result.await {
@@ -497,7 +488,7 @@ mod tests {
         let extra =
             extra_of(&q(&[("provider", "github"), ("prompt", "select_account"), ("hd", "shop.example")])).unwrap();
         assert_eq!(extra, q(&[("prompt", "select_account"), ("hd", "shop.example")]));
-        for name in RESERVED {
+        for name in RESERVED.into_iter().filter(|name| !OWN.contains(name)) {
             assert!(extra_of(&q(&[(name, "x")])).is_err(), "{name}");
         }
         assert!(extra_of(&q(&[("State", "x")])).is_err(), "case does not matter");

@@ -2402,6 +2402,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
 /// "Phase A provider calls (A6)"), with the session that asked.
 pub struct LinkIdentity<'a> {
     pub project: Uuid,
+    /// The account's id (`sub`: its own subject, else its user's id).
     pub user: Uuid,
     pub session: Uuid,
     pub provider: &'a str,
@@ -2417,11 +2418,13 @@ pub struct LinkIdentity<'a> {
 
 /// What [`link_identity`] found.
 pub enum Linking {
-    /// Written: the account's user, and whether its address hears of it
-    /// (the first new way in of the day).
+    /// Written: the account's user (as it was before the statement), and
+    /// whether its address hears of it (the first new way in of the day).
     Linked { user: User, tell: bool },
-    /// Free to link (only looked at).
-    Free,
+    /// Free to link (only looked at): the account's address (empty for
+    /// none), whether it is anonymous, and whether `address` has an account
+    /// here. Read in the look itself, so nothing of it travels in a URL.
+    Free { email: String, anonymous: bool, address_taken: bool },
     /// This account, another account here, or a person with an account
     /// here has the identity.
     Taken,
@@ -2436,6 +2439,13 @@ pub enum Linking {
 /// account is not banned, and only when nobody here has the identity. A
 /// person's identity whose person has no account here is no obstacle
 /// (docs/auth-parity.md rule 6). Written with `way_added`.
+///
+/// An anonymous account that takes `address` with it (only after the
+/// identity is in: a conflict on the address undoes both) loses in the same
+/// statement whatever anybody holds of it, by the one list of rule 3
+/// ([`super::member::STRANGER_TABLES`]): every session, the one that asked too,
+/// and everything that waits for it. The statement's snapshot keeps the
+/// identity it writes; the caller opens the new session afterwards.
 pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -> DbResult<Linking> {
     #[derive(Deserialize)]
     struct Found {
@@ -2444,42 +2454,57 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
         address_taken: bool,
         user: Option<User>,
         told: bool,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        anonymous: Option<bool>,
     }
+    let ends: String = super::member::STRANGER_TABLES
+        .iter()
+        .enumerate()
+        .map(|(n, table)| {
+            format!("end{n} AS (DELETE FROM {table} WHERE user_id IN (SELECT user_id FROM addr) RETURNING 1), ")
+        })
+        .collect();
     // One statement: what it reads, the insert, its event (each account
     // keeps its newest 100, as `add_event`), and the answer.
     let sql = format!(
-        "WITH ok AS (SELECT s.user_id FROM auth_private.sessions s \
-                       JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $5 \
-                       JOIN auth.users u ON u.id = s.user_id \
-                      WHERE s.id = $6 AND s.user_id = $7 AND s.project_id = $5 AND s.expires_at > now() \
+        "WITH ok AS (SELECT c.user_id, coalesce(c.email, '') AS email, c.is_anonymous FROM auth.consents c \
+                       JOIN auth_private.sessions s ON s.user_id = c.user_id \
+                       JOIN auth.users u ON u.id = c.user_id \
+                      WHERE c.project_id = $5 AND {ACCOUNT_ID} = $7 AND c.withdrawn_at IS NULL \
+                        AND s.id = $6 AND s.project_id = $5 AND s.expires_at > now() \
                         AND (s.not_after IS NULL OR s.not_after > now()) \
-                        AND NOT coalesce(c.banned_until > now(), false) AND u.status = 'active'), \
+                        AND NOT coalesce(c.banned_until > now(), false) \
+                        AND NOT coalesce(u.banned_until > now(), false) AND u.status = 'active'), \
               taken AS (SELECT 1 FROM auth.identities i \
                          WHERE i.provider = $1 AND i.issuer IS NOT DISTINCT FROM $2 AND i.subject = $3 \
                            AND (i.project_id = $5 \
                                 OR (i.project_id IS NULL \
-                                    AND (i.user_id = $7 OR EXISTS (SELECT 1 FROM auth.consents c2 \
+                                    AND (i.user_id IN (SELECT user_id FROM ok) \
+                                         OR EXISTS (SELECT 1 FROM auth.consents c2 \
                                                                     WHERE c2.user_id = i.user_id \
                                                                       AND c2.project_id = $5))))), \
               address_taken AS (SELECT 1 FROM auth.consents o \
                                  WHERE $9::text IS NOT NULL AND o.project_id = $5 AND o.email = $9), \
-              addr AS (UPDATE auth.consents c \
-                          SET email = $9, email_confirmed_at = now(), is_anonymous = false, updated_at = now(), \
-                              confirmed_by = CASE WHEN $10::boolean THEN 'provider' ELSE 'outside' END \
-                        WHERE $8::boolean AND $9::text IS NOT NULL AND c.user_id = $7 AND c.project_id = $5 \
-                          AND c.is_anonymous AND EXISTS (SELECT 1 FROM ok) \
-                          AND NOT EXISTS (SELECT 1 FROM taken) AND NOT EXISTS (SELECT 1 FROM address_taken) \
-                       RETURNING 1), \
               told AS (SELECT 1 FROM auth_private.account_events e \
-                        WHERE e.project_id = $5 AND e.user_id = $7 AND e.kind = 'way_added' \
+                        WHERE e.project_id = $5 AND e.user_id IN (SELECT user_id FROM ok) AND e.kind = 'way_added' \
                           AND e.at > now() - interval '1 day'), \
               ins AS (INSERT INTO auth.identities (user_id, provider, issuer, subject, email, project_id, set_by, \
                                                    last_sign_in_at) \
                       SELECT ok.user_id, $1, $2, $3, $4, $5::uuid, 'user', now() FROM ok \
                        WHERE $8::boolean AND NOT EXISTS (SELECT 1 FROM taken) \
                          AND NOT EXISTS (SELECT 1 FROM address_taken) \
-                         AND ($9::text IS NULL OR EXISTS (SELECT 1 FROM addr)) \
+                         AND ($9::text IS NULL OR ok.is_anonymous) \
                       ON CONFLICT DO NOTHING RETURNING user_id), \
+              addr AS (UPDATE auth.consents c \
+                          SET email = $9, email_confirmed_at = now(), is_anonymous = false, updated_at = now(), \
+                              confirmed_by = CASE WHEN $10::boolean THEN 'provider' ELSE 'outside' END \
+                         FROM ins \
+                        WHERE $9::text IS NOT NULL AND c.project_id = $5 AND c.user_id = ins.user_id \
+                          AND c.is_anonymous \
+                       RETURNING c.user_id), \
+              {ends}\
               ev AS (INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
                      SELECT gen_random_uuid(), $5::uuid, ins.user_id, 'way_added', \
                             jsonb_build_object('by', 'user') \
@@ -2491,6 +2516,7 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                                        ORDER BY x.at DESC OFFSET 99)) \
          SELECT jsonb_build_object('ok', EXISTS (SELECT 1 FROM ok), 'taken', EXISTS (SELECT 1 FROM taken), \
                 'address_taken', EXISTS (SELECT 1 FROM address_taken), 'told', EXISTS (SELECT 1 FROM told), \
+                'email', (SELECT email FROM ok LIMIT 1), 'anonymous', (SELECT is_anonymous FROM ok LIMIT 1), \
                 'user', (SELECT {user} FROM ins JOIN auth.users u ON u.id = ins.user_id LIMIT 1))",
         user = user_json_in("$5::uuid"),
     );
@@ -2502,9 +2528,20 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
         Some(user) => Linking::Linked { user, tell: !found.told },
         None if !found.ok => Linking::Gone,
         None if found.taken => Linking::Taken,
-        None if found.address_taken => Linking::AddressTaken,
-        None => Linking::Free,
+        None if write && found.address_taken => Linking::AddressTaken,
+        None => Linking::Free {
+            email: found.email.unwrap_or_default(),
+            anonymous: found.anonymous.unwrap_or(false),
+            address_taken: found.address_taken,
+        },
     })
+}
+
+/// The user `user_id` as the account of `project` shows it now (after a
+/// statement whose own answer was read before its writes).
+pub async fn user_now(conn: &mut Conn, user_id: Uuid, project: Uuid) -> DbResult<Option<User>> {
+    let sql = format!("SELECT {} FROM auth.users u WHERE u.id = $1", user_json_in("$2::uuid"));
+    conn.query_opt(&sql, params![user_id, project]).await
 }
 
 /// A `linkIdentity` that waits for its answer (auth.md "Phase A provider
@@ -2521,16 +2558,16 @@ pub async fn wait_link(
 ) -> DbResult<()> {
     let data = serde_json::json!({
         "session": l.session, "provider": l.provider, "issuer": l.issuer, "subject": l.subject, "email": l.email,
-        "address": l.address, "owned": l.owned,
+        "address": l.address, "owned": l.owned, "user_id": l.user,
     });
-    conn.execute(
+    let sql = format!(
         "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, code_hash, pkce_challenge, data, \
                                               expires_at) \
-         VALUES ($1, 'pkce', $2, $3, decode($4, 'hex'), $5, $6::jsonb, now() + interval '10 minutes')",
-        params![id, l.project, l.user, code_hash, pkce_challenge, data.to_string()],
-    )
-    .await
-    .map(|_| ())
+         SELECT $1::uuid, 'pkce', $2::uuid, c.user_id, decode($3::text, 'hex'), $4::text, $5::jsonb, \
+                now() + interval '10 minutes' \
+           FROM auth.consents c WHERE c.project_id = $2::uuid AND {ACCOUNT_ID} = $6::uuid"
+    );
+    conn.execute(&sql, params![id, l.project, code_hash, pkce_challenge, data.to_string(), l.user]).await.map(|_| ())
 }
 
 /// A waiting link, taken once ([`wait_link`]).
@@ -2579,7 +2616,7 @@ pub async fn take_link(
           WHERE kind = 'pkce' AND project_id = $1 AND consumed_at IS NULL AND expires_at > now() \
             AND ((code_hash = decode($2, 'hex') AND pkce_challenge IS NOT NULL) \
                  OR (id = $3::uuid AND $2::text IS NULL AND pkce_challenge IS NULL)) \
-         RETURNING jsonb_build_object('user_id', user_id, 'pkce_challenge', pkce_challenge) || data",
+         RETURNING jsonb_build_object('pkce_challenge', pkce_challenge) || data",
         params![project, code_hash, id],
     )
     .await

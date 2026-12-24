@@ -469,14 +469,10 @@ async fn app_link(
         None => message_page(ctx, Some(client), ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
     };
     // An anonymous account becomes a permanent one with the provider's
-    // address, where the provider's word counts for it; an address that
-    // only a code would prove is refused (no page of ours proves it here).
-    let address = match (link.anonymous, &person.email) {
-        (false, _) => None,
-        (true, Some(email)) if person.email_verified => Some(email.as_str()),
-        (true, _) => return to_app(Failed::Denied("provider_email_needs_verification")),
-    };
-    let l = store::LinkIdentity {
+    // address, where the provider's word counts for it; the look tells
+    // whether the account is anonymous and whether the address is free.
+    let verified = person.email.as_deref().filter(|_| person.email_verified);
+    let mut l = store::LinkIdentity {
         project: client.row.project_id,
         user: link.user,
         session: link.session,
@@ -484,28 +480,41 @@ async fn app_link(
         issuer: person.issuer.as_deref(),
         subject: &person.subject,
         email: person.email.as_deref(),
-        address,
+        address: verified,
         owned: person.authoritative,
     };
     let mut conn = match connect(state, app_ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(_) => return to_app(Failed::Unavailable),
     };
-    match store::link_identity(&mut conn, &l, false).await {
-        Ok(store::Linking::Free) => {}
+    let account = match store::link_identity(&mut conn, &l, false).await {
+        Ok(store::Linking::Free { email, anonymous, address_taken }) => {
+            if anonymous && l.address.is_none() {
+                // Only a code would prove the address: no page of ours
+                // proves it in this flow.
+                return to_app(Failed::Denied("provider_email_needs_verification"));
+            }
+            if anonymous && address_taken {
+                return to_app(Failed::Denied("email_exists"));
+            }
+            if !anonymous {
+                l.address = None;
+            }
+            email
+        }
         Ok(store::Linking::Taken) => return to_app(Failed::Denied("identity_already_exists")),
         Ok(store::Linking::AddressTaken) => return to_app(Failed::Denied("email_exists")),
         Ok(store::Linking::Gone | store::Linking::Linked { .. }) => {
             return to_app(Failed::Denied("session_not_found"));
         }
         Err(_) => return to_app(Failed::Unavailable),
-    }
+    };
     let id = Uuid::now_v7();
     let Some(challenge) = &app.challenge else {
         if store::wait_link(&mut conn, id, &l, None, None).await.is_err() {
             return to_app(Failed::Unavailable);
         }
-        return link_ask_page(ctx, client, (pre, app, link), person, name, id);
+        return link_ask_page(ctx, client, (pre, app, &account), person, name, id);
     };
     let Ok(token) = flow::new_token() else { return to_app(Failed::Unavailable) };
     let code = format!("{}{token}", crate::enduser::gotrue::LINK_CODE);
@@ -535,7 +544,7 @@ struct LinkAsk {
 fn link_ask_page(
     ctx: &Ctx,
     client: &Client,
-    (pre, app, link): (&str, &AppFlow, &LinkOf),
+    (pre, app, account): (&str, &AppFlow, &str),
     person: &Person,
     name: &str,
     id: Uuid,
@@ -545,13 +554,13 @@ fn link_ask_page(
     let sealed = ctx.macs.seal_json(LINK_APP, pre, &ask);
     let mut page = Page::new(lang);
     let title = page.t(T::LinkAppTitle).replace("{name}", name);
-    let account = if link.email.is_empty() { page.t(T::GuestAccount).to_owned() } else { link.email.clone() };
+    let account = if account.is_empty() { page.t(T::GuestAccount) } else { account };
     let login = person.email.clone().or_else(|| person.name.clone()).unwrap_or_else(|| person.subject.clone());
     // The provider's word last: nothing it says is read as a placeholder.
     let question = page
         .t(T::LinkAppAsk)
         .replace("{name}", name)
-        .replace("{account}", &account)
+        .replace("{account}", account)
         .replace("{app}", &client.branding.app_name)
         .replace("{login}", &login);
     let (yes, no) = (page.t(T::Connect), page.t(T::Cancel));
@@ -625,6 +634,20 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Ok(store::Linking::AddressTaken) => return end(Failed::Denied("email_exists")),
         Ok(_) => return end(Failed::Denied("session_not_found")),
         Err(_) => return end(Failed::Unavailable),
+    };
+    if waiting.address.is_none() {
+        // A permanent account: no tokens to this browser. It need not be
+        // the one that asked (the start's address opens in any browser for
+        // ten minutes, and the page names the account to whoever has it);
+        // the session that asked is the app's own, it refreshes and sees
+        // the new identity.
+        return web::to_app(&ctx, c.lang, &app.redirect(), &[]);
+    }
+    // A guest account took the address: everything anybody held of it
+    // ended in the write, so the account is this browser's alone now.
+    let user = match store::user_now(&mut conn, user.id, project).await {
+        Ok(Some(user)) => user,
+        _ => return end(Failed::Unavailable),
     };
     let back_to = app.redirect();
     let finish = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, amr: "oauth" };

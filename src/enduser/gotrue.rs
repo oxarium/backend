@@ -53,11 +53,11 @@ pub mod oauth;
 mod signup;
 mod user;
 
-/// Every token of the adapter carries these scopes.
 /// The start of a `linkIdentity` code, which waits in `challenges` and
 /// not among the grants (no base64url token has a dot).
 pub(crate) const LINK_CODE: &str = "ln.";
 
+/// Every token of the adapter carries these scopes.
 pub(crate) const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
@@ -700,6 +700,12 @@ async fn link_exchange(
             return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "email_exists", msg));
         }
         _ => return Err(Error::session_not_found()),
+    };
+    // A guest account that took the address: read it as it is now (its
+    // sessions ended in the write).
+    let user = match waiting.address {
+        Some(_) => store::user_now(&mut conn, user.id, project).await?.ok_or_else(Error::session_not_found)?,
+        None => user,
     };
     let proof = Proof { user: &user, amr: "oauth", limits: None, rehash: None };
     signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
@@ -1360,7 +1366,7 @@ pub(crate) struct AppEnd<'a> {
     /// The app's S256 challenge: a code in the query; else the tokens in
     /// the fragment.
     pub challenge: Option<&'a str>,
-    pub amr: &'a str,
+    pub amr: &'static str,
 }
 
 /// Opens the session of `user` for the app of `ctx` (an API host's) and

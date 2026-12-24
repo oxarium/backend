@@ -3927,7 +3927,8 @@ async fn link_identity_adds_a_way_in_to_the_asking_account_and_cannot_be_forced(
     assert!(r.headers.get("location").is_none_or(|l| !l.to_str().unwrap().contains("access_token")), "{}", r.text);
     assert!(!site.account_identities(EMAIL).await.contains(&"github:902".to_owned()));
 
-    // Yes on a fresh page: the account has the login, and the app the account's tokens in the fragment.
+    // Yes on a fresh page: the account has the login; the browser that answers gets no tokens (it need not be
+    // the one that asked), the app refreshes its own session.
     let start = site.link_url(&access, "").await.body["url"].as_str().unwrap().to_owned();
     let (authorize, mine) = through_start(&site, &start).await;
     let answer = github.approve(&authorize, 903, "c@example.test", true);
@@ -3937,7 +3938,7 @@ async fn link_identity_adds_a_way_in_to_the_asking_account_and_cannot_be_forced(
         .form_post(&mine, "/signin/provider/link/app", &[("csrf", &yes[0].1), ("link", &yes[1].1), ("answer", "yes")])
         .await;
     let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
-    assert!(to.fragment().unwrap().contains("access_token="), "{to}");
+    assert!(!to.as_str().contains("access_token") && !to.as_str().contains("code="), "{to}");
     assert!(site.account_identities(EMAIL).await.contains(&"github:903".to_owned()));
 }
 
@@ -4089,4 +4090,86 @@ async fn an_anonymous_account_takes_the_address_of_the_login_it_links() {
     assert_eq!(site.account_identities("guest@example.test").await, vec!["github:921".to_owned()]);
     let confirmed = site.confirmed_by("guest@example.test").await;
     assert_eq!(confirmed.as_deref(), Some("outside"), "GitHub's word joins nobody");
+}
+
+/// A guest account linked without PKCE through the start's address that somebody else opened: the yes ends
+/// everything the asker still holds of the account (its sessions, its waiting address change, its other waiting
+/// links) in the write, and the browser that answered gets the account's new tokens.
+#[tokio::test]
+async fn a_guest_accounts_yes_ends_everything_the_asker_still_holds() {
+    let (site, github) = github_site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "manual_linking": true, "anonymous": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let api = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&api, Method::POST, "/auth/v1/signup", &key, Some(json!({}))).await;
+    assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+
+    // A: an address change that waits, and a second link that waits for its exchange.
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let change = json!({ "email": "asker@example.test" });
+    let r = site.call(&api, Method::PUT, "/auth/v1/user", &headers, Some(change)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=s256");
+    let start = site.link_url(&access, &pkce).await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, mine) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 940, "asker.gh@example.test", true);
+    let r = site.github_back(&mine, &answer).await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let waiting_code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+
+    // B opens A's start address without PKCE and says yes.
+    let start = site.link_url(&access, "").await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, theirs) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 941, "bee@example.test", true);
+    let page = site.github_back(&theirs, &answer).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    let (csrf, link) = (field(&page.text, "csrf"), field(&page.text, "link"));
+    let r = site
+        .form_post(&theirs, "/signin/provider/link/app", &[("csrf", &csrf), ("link", &link), ("answer", "yes")])
+        .await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let fragment = to.fragment().unwrap_or("");
+    assert!(fragment.contains("access_token="), "{to}");
+    assert_eq!(site.account_identities("bee@example.test").await, vec!["github:941".to_owned()]);
+
+    // Nothing of A's works any more.
+    let r = site.get_user(&site.a, "", &access).await;
+    assert!(r.status.is_client_error(), "{}", r.text);
+    let r = site.refresh(&site.a, "", &refresh).await;
+    assert!(r.status.is_client_error(), "{}", r.text);
+    let exchange = json!({ "auth_code": waiting_code, "code_verifier": VERIFIER });
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert!(r.status.is_client_error(), "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE subject = '940'").await, 0);
+    // A's mailed link for the address change: its page's form gives the app nothing.
+    let mail = site.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == "asker@example.test");
+    let link = mail.expect("the address change's mail").text;
+    let link = link.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token=")).unwrap();
+    let url = url::Url::parse(link).unwrap();
+    let path = format!("{}?{}", url.path(), url.query().unwrap());
+    let page = site.call(&api, Method::GET, &path, &[], None).await;
+    if page.status == StatusCode::OK && page.text.contains("name=\"token\"") {
+        let token = field(&page.text, "token");
+        let form =
+            format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+        let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+        let r =
+            site.call_from("203.0.113.7:40000", &api, Method::POST, "/auth/v1/verify/link", &headers, Some(form)).await;
+        let location = r.headers.get("location").map(|l| l.to_str().unwrap().to_owned()).unwrap_or_default();
+        assert!(!location.contains("code=") && !location.contains("access_token"), "{} {location}", r.text);
+    }
+    let mut admin = site.stack.admin().await;
+    let email: Option<String> =
+        sqlx::query_scalar("SELECT email FROM auth.consents WHERE project_id = $1 AND email = 'asker@example.test'")
+            .bind(site.a_id)
+            .fetch_optional(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(email, None, "the address change never finishes");
+    admin.close().await.ok();
 }
