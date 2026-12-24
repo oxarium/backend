@@ -1856,7 +1856,12 @@ pub async fn update_account(
         return Ok(Updated::Changed);
     }
     let user = results.last().map(rows::<BearerUser>).transpose()?.and_then(|r| r.into_iter().next());
-    Ok(user.map_or(Updated::Gone, |found| Updated::Done(found.user)))
+    match user {
+        Some(found) => Ok(Updated::Done(
+            serde_json::from_str(found.user.get()).map_err(|e| crate::wsdb::DbError::Decode(e.to_string()))?,
+        )),
+        None => Ok(Updated::Gone),
+    }
 }
 
 /// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):
