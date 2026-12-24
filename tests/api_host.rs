@@ -4358,3 +4358,132 @@ async fn an_id_token_links_a_login_to_the_account_whose_token_asks() {
         r.text
     );
 }
+
+/// Every log line of this test binary from the first call on, at TRACE level.
+fn captured_logs() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    #[derive(Clone)]
+    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+        type Writer = Writer;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    static LOGS: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(Writer(buffer.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        buffer
+    })
+    .clone()
+}
+
+/// The tables of the Workspace DB and of the control database whose rows hold `needle` as text.
+async fn tables_holding(site: &Site, needle: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut admin = site.stack.admin().await;
+    let mut owner = site.stack.app.owner_db.acquire().await.unwrap();
+    for (db, conn) in [("workspace", &mut admin), ("control", &mut *owner)] {
+        let tables: Vec<(String, String)> = sqlx::query_as(
+            "SELECT table_schema, table_name FROM information_schema.tables \
+              WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        for (schema, table) in tables {
+            let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE '%' || $1 || '%'");
+            let n: i64 = sqlx::query_scalar(&sql)
+                .bind(needle)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap_or_else(|e| panic!("{db} {schema}.{table}: {e}"));
+            if n > 0 {
+                found.push(format!("{db} {schema}.{table}"));
+            }
+        }
+    }
+    found
+}
+
+/// `app_tokens` (auth.md "Scopes and tokens of the provider"): GitHub's token comes once, with the exchange
+/// (PKCE) or in the fragment, and is nowhere afterwards: no table of either database and no log line holds it
+/// or its first 8 characters. A refresh does not give it again.
+#[tokio::test]
+async fn the_providers_token_comes_once_and_is_kept_nowhere() {
+    let logs = captured_logs();
+    let (site, github) = github_site().await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
+                                       "client_secret": "gh-secret", "app_tokens": true }] });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    let api = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let start_of = |pkce: bool| {
+        let site = &site;
+        let api = api.clone();
+        let mut query = format!("provider=github&redirect_to={}", enc(CALLBACK));
+        if pkce {
+            query.push_str(&format!("&code_challenge={CHALLENGE}&code_challenge_method=s256"));
+        }
+        async move {
+            let r = site.call(&api, Method::GET, &format!("/auth/v1/authorize?{query}"), &[], None).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+            r.headers["location"].to_str().unwrap().to_owned()
+        }
+    };
+
+    // With PKCE: in the exchange's answer.
+    let (authorize, mine) = through_start(&site, &start_of(true).await).await;
+    let answer = github.approve(&authorize, 950, "tokens@example.test", true);
+    let r = site.github_back(&mine, &answer).await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    assert!(!to.as_str().contains("gho_"), "{to}");
+    let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+    let exchange = json!({ "auth_code": code, "code_verifier": VERIFIER });
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let token = r.body["provider_token"].as_str().expect("provider_token").to_owned();
+    assert!(token.starts_with("gho_"), "{token}");
+    let refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+    let r = site.refresh(&site.a, "", &refresh).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body.get("provider_token").is_none(), "a refresh does not give it: {}", r.text);
+    let again = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert!(again.status.is_client_error() && !again.text.contains("gho_"), "{}", again.text);
+
+    // Without PKCE: in the fragment.
+    let (authorize, mine) = through_start(&site, &start_of(false).await).await;
+    let answer = github.approve(&authorize, 950, "tokens@example.test", true);
+    let r = site.github_back(&mine, &answer).await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let fragment: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(to.fragment().unwrap_or("").as_bytes()).into_owned().collect();
+    let second = fragment.get("provider_token").expect("provider_token in the fragment").clone();
+    assert!(second.starts_with("gho_") && second != token, "{to}");
+
+    // Nowhere afterwards.
+    let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    for given in [&token, &second] {
+        for needle in [given.as_str(), &given[..8]] {
+            assert_eq!(tables_holding(&site, needle).await, Vec::<String>::new(), "{needle} in a table");
+            assert!(!logged.contains(needle), "{needle} in the log");
+        }
+    }
+}

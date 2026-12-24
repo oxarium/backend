@@ -297,6 +297,12 @@ pub enum Aad<'a> {
         workspace_id: Uuid,
         token_id: Uuid,
     },
+    /// A provider's tokens for an app (`app_tokens`), kept with the code
+    /// until its exchange (JSON); bound to the code's hash (hex).
+    AuthProviderTokens {
+        workspace_id: Uuid,
+        code_hash: &'a str,
+    },
     /// An import's Supabase connection (JSON), kept until the import ends.
     ImportSource {
         import_id: Uuid,
@@ -427,6 +433,12 @@ impl Aad<'_> {
                 out.extend_from_slice(workspace_id.as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(token_id.as_bytes());
+            }
+            Self::AuthProviderTokens { workspace_id, code_hash } => {
+                out.extend_from_slice(b"auth-provider-tokens/v1/");
+                out.extend_from_slice(workspace_id.as_bytes());
+                out.push(b'/');
+                out.extend_from_slice(code_hash.as_bytes());
             }
             Self::ImportSource { import_id } => {
                 out.extend_from_slice(b"import-source/v1/");

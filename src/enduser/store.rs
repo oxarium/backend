@@ -1444,6 +1444,41 @@ pub struct Granted {
     /// `[{ method, timestamp }]`.
     #[serde(default)]
     pub methods: Value,
+    /// The provider's tokens kept with the code ([`keep_provider_tokens`]),
+    /// gone from the table with this answer.
+    #[serde(default)]
+    pub provider_tokens: Option<SealedTokens>,
+}
+
+/// The provider's tokens of an app's flow, sealed (base64 of the blob).
+#[derive(Clone, Debug, Deserialize)]
+pub struct SealedTokens {
+    pub key_id: String,
+    pub sealed: String,
+}
+
+/// Keeps the provider's tokens of an app's flow (`app_tokens`, auth.md
+/// "Scopes and tokens of the provider") with its code until the exchange,
+/// sealed, in a row of the code's hash (kind `oauth_state`, as long as the
+/// code lives). The exchange deletes it ([`redeem_grant`]); expired ones
+/// go in the same statement as a new one.
+pub async fn keep_provider_tokens(
+    conn: &mut Conn,
+    project: Uuid,
+    code_hash: &str,
+    key_id: &str,
+    sealed: &[u8],
+) -> DbResult<()> {
+    let sealed = data_encoding::BASE64.encode(sealed);
+    conn.execute(
+        "WITH old AS (DELETE FROM auth_private.challenges WHERE kind = 'oauth_state' AND expires_at < now()) \
+         INSERT INTO auth_private.challenges (id, kind, project_id, code_hash, key_id, sealed, expires_at) \
+         VALUES ($1::uuid, 'oauth_state', $2::uuid, decode($3::text, 'hex'), $4::text, decode($5::text, 'base64'), \
+                 now() + interval '60 seconds')",
+        params![Uuid::now_v7(), project, code_hash, key_id, sealed],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// What a token says about the account (docs/auth-parity.md section 6).
@@ -1472,15 +1507,21 @@ pub struct Account {
 /// not exist. With `env`, a code of another environment does not exist:
 /// it is neither used up nor are its tokens revoked.
 pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -> DbResult<Option<Granted>> {
+    // The provider's tokens kept with the code go with any use of it,
+    // whatever follows ([`keep_provider_tokens`]).
     let sql = format!(
-        "UPDATE auth_private.grants g SET consumed_at = now() FROM auth.users u, auth_private.sessions s \
+        "WITH pt AS (DELETE FROM auth_private.challenges WHERE kind = 'oauth_state' AND code_hash = decode($1, 'hex') \
+                     RETURNING key_id, encode(sealed, 'base64') AS sealed) \
+         UPDATE auth_private.grants g SET consumed_at = now() FROM auth.users u, auth_private.sessions s \
           WHERE g.code_hash = decode($1, 'hex') AND ($2::text IS NULL OR g.env = $2::text) \
             AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
          RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
                      'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
-                     'project_banned', {banned}, {account}, 'profile', {profile})",
+                     'project_banned', {banned}, {account}, 'profile', {profile}, \
+                     'provider_tokens', \
+                       (SELECT jsonb_build_object('key_id', key_id, 'sealed', sealed) FROM pt LIMIT 1))",
         user = token_user_json("g.project_id"),
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),

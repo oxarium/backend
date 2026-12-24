@@ -169,6 +169,26 @@ pub struct Person {
     pub app: Option<crate::enduser::gotrue::oauth::AppFlow>,
 }
 
+/// The provider's own tokens from the code's exchange: given to an app only
+/// where the workspace allows it (`app_tokens`), once. No `Debug`: they
+/// are never written to a log.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ProviderTokens {
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<String>,
+}
+
+impl ProviderTokens {
+    fn of(tokens: &Value) -> Self {
+        let text = |name: &str| {
+            tokens.get(name).and_then(Value::as_str).filter(|t| !t.is_empty() && t.len() <= 4096).map(str::to_owned)
+        };
+        Self { access: text("access_token"), refresh: text("refresh_token") }
+    }
+}
+
 /// What the provider's callback brought, with the flow it belongs to.
 pub struct Callback<'a> {
     /// This provider's callback URL, as sent to the authorization endpoint.
@@ -562,8 +582,13 @@ impl Configured {
     }
 
     /// Redeems the callback's code and reads the person: from the ID token
-    /// (`oidc`) or the user answer (`oauth2`).
-    pub async fn redeem(&self, state: &AppState, workspace_id: Uuid, back: Callback<'_>) -> Result<Person, Error> {
+    /// (`oidc`) or the user answer (`oauth2`); with the provider's tokens.
+    pub async fn redeem(
+        &self,
+        state: &AppState,
+        workspace_id: Uuid,
+        back: Callback<'_>,
+    ) -> Result<(Person, ProviderTokens), Error> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         match self.record.kind {
             Kind::Oidc => {
@@ -581,7 +606,7 @@ impl Configured {
                     nonce: Some(&back.pending.nonce),
                 };
                 oidc::check(&claims, &expected, now)?;
-                self.person(&claims, None, back.apple_name, now)
+                Ok((self.person(&claims, None, back.apple_name, now)?, ProviderTokens::of(&tokens)))
             }
             Kind::OAuth2 => {
                 let endpoint = self.endpoint(state, self.record.token_endpoint.as_deref())?;
@@ -597,7 +622,7 @@ impl Configured {
                     Some(Quirk::GitHubEmails) => oauth2::github_primary(state, &userinfo, access).await?,
                     _ => None,
                 };
-                self.person(&user, github, None, now)
+                Ok((self.person(&user, github, None, now)?, ProviderTokens::of(&tokens)))
             }
         }
     }

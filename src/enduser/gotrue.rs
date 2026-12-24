@@ -654,7 +654,15 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                     e => e,
                 })?;
                 joined_inside(&state, &ctx, &client, &granted, &verifier).await?;
-                Ok(gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?))
+                let provider_tokens = match &granted.provider_tokens {
+                    Some(sealed) => Some(opened_provider_tokens(&state, &ctx, &code, sealed)?),
+                    None => None,
+                };
+                let mut session = gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?);
+                if let Some(provider_tokens) = &provider_tokens {
+                    with_provider_tokens(&mut session, provider_tokens);
+                }
+                Ok(session)
             }
             _ => Err(Error::validation("Unsupported grant_type")),
         }
@@ -1344,7 +1352,13 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let end = AppEnd { redirect: &flow.r, back_to: &flow.r, challenge: flow.ch.as_deref(), amr: flow.amr() };
+        let end = AppEnd {
+            redirect: &flow.r,
+            back_to: &flow.r,
+            challenge: flow.ch.as_deref(),
+            amr: flow.amr(),
+            provider_tokens: None,
+        };
         app_end(&state, &ctx, &mut conn, &client, &user, &end, Some(flow.kind())).await
     };
     match result.await {
@@ -1372,6 +1386,9 @@ pub(crate) struct AppEnd<'a> {
     /// the fragment.
     pub challenge: Option<&'a str>,
     pub amr: &'static str,
+    /// The provider's tokens for the app (`app_tokens`): kept sealed with
+    /// the code until the exchange, or in the fragment.
+    pub provider_tokens: Option<&'a crate::enduser::provider::ProviderTokens>,
 }
 
 /// Opens the session of `user` for the app of `ctx` (an API host's) and
@@ -1389,15 +1406,56 @@ pub(crate) async fn app_end(
     let location = match end.challenge {
         Some(challenge) => {
             let code = open(ctx, conn, client, user, end.amr, env_of(ctx), end.redirect, challenge).await?;
+            if let Some(tokens) = end.provider_tokens {
+                let code_hash = ctx.bound_hash(&code);
+                let plain = serde_json::to_vec(tokens).map_err(AppError::internal)?;
+                let sealed = state.keyring.seal(&plain, provider_tokens_aad(ctx, &code_hash))?;
+                store::keep_provider_tokens(conn, client.row.project_id, &code_hash, &sealed.key_id, &sealed.blob)
+                    .await?;
+            }
             web::redirect_with(end.back_to, &[("code", &code)])
         }
         None => {
             let proof = Proof { user, amr: end.amr, limits: None, rehash: None };
-            let session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
+            let mut session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
+            if let Some(tokens) = end.provider_tokens {
+                with_provider_tokens(&mut session, tokens);
+            }
             implicit_location(end.back_to, &session, kind)
         }
     };
     location.ok_or(Error::otp_expired())
+}
+
+/// What the provider's tokens kept with a code are sealed to: the code.
+fn provider_tokens_aad<'a>(ctx: &Ctx, code_hash: &'a str) -> crate::crypto::Aad<'a> {
+    crate::crypto::Aad::AuthProviderTokens { workspace_id: ctx.tenant.workspace_id, code_hash }
+}
+
+/// GoTrue's `provider_token` and `provider_refresh_token` of a session.
+fn with_provider_tokens(session: &mut Value, tokens: &crate::enduser::provider::ProviderTokens) {
+    if let Some(map) = session.as_object_mut() {
+        if let Some(access) = &tokens.access {
+            map.insert("provider_token".to_owned(), Value::String(access.clone()));
+        }
+        if let Some(refresh) = &tokens.refresh {
+            map.insert("provider_refresh_token".to_owned(), Value::String(refresh.clone()));
+        }
+    }
+}
+
+/// The provider's tokens that came with a redeemed code, opened once.
+fn opened_provider_tokens(
+    state: &AppState,
+    ctx: &Ctx,
+    code: &str,
+    sealed: &store::SealedTokens,
+) -> Result<crate::enduser::provider::ProviderTokens, Error> {
+    let code_hash = ctx.bound_hash(code);
+    let blob =
+        data_encoding::BASE64.decode(sealed.sealed.replace(['\n', '\r'], "").as_bytes()).map_err(AppError::internal)?;
+    let opened = state.keyring.open(&sealed.key_id, &blob, provider_tokens_aad(ctx, &code_hash))?;
+    Ok(serde_json::from_slice(&opened).map_err(AppError::internal)?)
 }
 
 /// An error for the app at `redirect`, in the query and in the fragment,
@@ -1445,6 +1503,11 @@ fn implicit_location(redirect: &str, session: &Value, kind: Option<&str>) -> Opt
         .append_pair("expires_in", &text("expires_in"))
         .append_pair("refresh_token", &text("refresh_token"))
         .append_pair("token_type", "bearer");
+    for name in ["provider_token", "provider_refresh_token"] {
+        if let Some(Value::String(value)) = session.get(name) {
+            fragment.append_pair(name, value);
+        }
+    }
     if let Some(kind) = kind {
         fragment.append_pair("type", kind);
     }

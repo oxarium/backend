@@ -31,7 +31,7 @@ use crate::enduser::flow::{self, token_hash};
 use crate::enduser::gotrue::oauth::{self, AppFlow, Failed, LinkOf};
 use crate::enduser::gotrue::{AppEnd, app_end};
 use crate::enduser::pages::{Page, T, html_to};
-use crate::enduser::provider::{self, Callback, Configured, Pending, Person, STATE_TTL_S};
+use crate::enduser::provider::{self, Callback, Configured, Pending, Person, ProviderTokens, STATE_TTL_S};
 use crate::enduser::store::{self, USER_JSON, User};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, mail};
@@ -271,7 +271,7 @@ async fn finish(
     let redirect = redirect_uri(ctx, &pending.key);
     let back = Callback { redirect_uri: &redirect, code, pending, apple_name };
     let mut person = match configured.redeem(state, ctx.tenant.workspace_id, back).await {
-        Ok(person) => person,
+        Ok((person, _)) => person,
         Err(err) => {
             match &err {
                 provider::Error::Unavailable(_) => {
@@ -352,8 +352,8 @@ async fn app_callback(
     let redirect = redirect_uri(ctx, &pending.key);
     let back = Callback { redirect_uri: &redirect, code, pending, apple_name };
     // No connection is held while the provider is waited for.
-    let person = match configured.redeem(state, ctx.tenant.workspace_id, back).await {
-        Ok(person) => person,
+    let (person, tokens) = match configured.redeem(state, ctx.tenant.workspace_id, back).await {
+        Ok(found) => found,
         Err(err) => {
             let ws = ctx.tenant.workspace_id;
             match &err {
@@ -367,7 +367,11 @@ async fn app_callback(
             return fail(Failed::Provider);
         }
     };
-    app_signed_in(state, (ctx, &app_ctx), &client, (pre, app), &person, &name).await
+    // The provider's tokens go to the app only where the workspace allows
+    // it, and never with linkIdentity.
+    let given = ctx.tenant.provider_apps.iter().any(|a| a.key == pending.key && a.app_tokens) && app.link.is_none();
+    let tokens = given.then_some(&tokens);
+    app_signed_in(state, (ctx, &app_ctx), &client, (pre, app, tokens), &person, &name).await
 }
 
 /// The provider's words for the person's own no: `access_denied` (with
@@ -388,7 +392,7 @@ async fn app_signed_in(
     state: &AppState,
     (ctx, app_ctx): (&Ctx, &Ctx),
     client: &Client,
-    (pre, app): (&str, &AppFlow),
+    (pre, app, tokens): (&str, &AppFlow, Option<&ProviderTokens>),
     person: &Person,
     name: &str,
 ) -> Response {
@@ -444,7 +448,7 @@ async fn app_signed_in(
         }
     };
     let location = match user {
-        Ok(user) => app_finish(state, app_ctx, &mut conn, client, app, &user).await,
+        Ok(user) => app_finish(state, app_ctx, &mut conn, client, (app, tokens), &user).await,
         Err(failed) => Err(failed),
     };
     to_app(location.or_else(|failed| oauth::failed_location(app, name, &failed).ok_or(())).ok())
@@ -650,7 +654,8 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         _ => return end(Failed::Unavailable),
     };
     let back_to = app.redirect();
-    let finish = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, amr: "oauth" };
+    let finish =
+        AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, amr: "oauth", provider_tokens: None };
     match app_end(&state, &app_ctx, &mut conn, &client, &user, &finish, None).await {
         Ok(location) => web::to_app(&ctx, c.lang, &location, &[]),
         Err(_) => end(Failed::Unavailable),
@@ -663,7 +668,7 @@ async fn app_finish(
     app_ctx: &Ctx,
     conn: &mut Conn,
     client: &Client,
-    app: &AppFlow,
+    (app, tokens): (&AppFlow, Option<&ProviderTokens>),
     user: &User,
 ) -> Result<String, Failed> {
     // A proven person takes over the account that waits here for the
@@ -678,7 +683,13 @@ async fn app_finish(
         }
     }
     let back_to = app.redirect();
-    let end = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: app.challenge.as_deref(), amr: "oauth" };
+    let end = AppEnd {
+        redirect: &app.redirect,
+        back_to: &back_to,
+        challenge: app.challenge.as_deref(),
+        amr: "oauth",
+        provider_tokens: tokens,
+    };
     match app_end(state, app_ctx, conn, client, user, &end, None).await {
         Ok(location) => Ok(location),
         // A closed project that the person has no account in, as GoTrue's
@@ -736,7 +747,7 @@ async fn app_verified(
         Err(_) => Err(Failed::Unavailable),
     };
     let location = match user {
-        Ok(user) => app_finish(state, app_ctx, conn, client, app, &user).await,
+        Ok(user) => app_finish(state, app_ctx, conn, client, (app, None), &user).await,
         Err(failed) => Err(failed),
     };
     match location.or_else(|failed| oauth::failed_location(app, &name, &failed).ok_or(())) {
