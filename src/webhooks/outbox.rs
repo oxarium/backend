@@ -35,6 +35,7 @@ impl OutboxTable {
 #[derive(FromRow)]
 struct Row {
     id: Uuid,
+    created_at: time::OffsetDateTime,
     #[sqlx(rename = "type")]
     event_type: String,
     project_id: Option<Uuid>,
@@ -53,7 +54,8 @@ pub const BATCH: i64 = 200;
 pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) -> AppResult<usize> {
     let mut ws_tx = ws.begin().await?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, type, project_id, payload FROM {} ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+        "SELECT id, created_at, type, project_id, payload FROM {} \
+          ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED",
         table.name()
     )))
     .bind(BATCH)
@@ -75,6 +77,8 @@ pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) 
 #[derive(serde::Deserialize)]
 struct JsonRow {
     id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: time::OffsetDateTime,
     #[serde(rename = "type")]
     event_type: String,
     project_id: Option<Uuid>,
@@ -90,7 +94,8 @@ pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: Out
     let rows: Vec<JsonRow> = ws
         .query(
             &format!(
-                "SELECT jsonb_build_object('id', o.id, 'type', o.type, 'project_id', o.project_id, 'payload', o.payload) \
+                "SELECT jsonb_build_object('id', o.id, 'created_at', o.created_at, 'type', o.type, \
+                                          'project_id', o.project_id, 'payload', o.payload) \
                    FROM {} o ORDER BY o.created_at, o.id LIMIT $1::bigint FOR UPDATE SKIP LOCKED",
                 table.name()
             ),
@@ -103,7 +108,13 @@ pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: Out
     }
     let rows: Vec<Row> = rows
         .into_iter()
-        .map(|r| Row { id: r.id, event_type: r.event_type, project_id: r.project_id, payload: r.payload })
+        .map(|r| Row {
+            id: r.id,
+            created_at: r.created_at,
+            event_type: r.event_type,
+            project_id: r.project_id,
+            payload: r.payload,
+        })
         .collect();
     enqueue_rows(state, &rows).await?;
     let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
@@ -134,7 +145,14 @@ async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
             .filter_map(|r| {
                 let project_id = r.project_id?;
                 let workspace = owners.iter().find(|(p, _)| *p == project_id)?.1;
-                Some((audit::Row { project_id, event_type: &r.event_type, payload: &r.payload }, workspace))
+                let row = audit::Row {
+                    id: r.id,
+                    created_at: r.created_at,
+                    project_id,
+                    event_type: &r.event_type,
+                    payload: &r.payload,
+                };
+                Some((row, workspace))
             })
             .collect();
         audit::record_rows(&mut cp, &audited).await?;

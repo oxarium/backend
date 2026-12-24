@@ -1132,7 +1132,9 @@ async fn verified_user(
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
     }
-    if flow.a {
+    // A generated address change proves only the side it was made for:
+    // its half, as a mailed one.
+    if flow.a && !flow.email_change() {
         return admin_link_user(conn, project, &code.email).await;
     }
     if flow.email_change() {

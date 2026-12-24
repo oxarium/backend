@@ -3345,6 +3345,9 @@ async fn create_user_makes_an_account_of_this_project_only() {
     assert_ne!(made.body["id"], json!(bo.to_string()), "a new account, not the person's");
     assert_eq!(made.body["user_metadata"]["plan"], "pro");
     assert!(made.body["user_metadata"].get("gone").is_none(), "null removes a key: {}", made.text);
+    // As GoTrue: only email_verified beside what the caller gave, and no sign-in yet.
+    assert_eq!(made.body["user_metadata"], json!({ "email_verified": true, "plan": "pro" }), "{}", made.text);
+    assert_eq!(made.body["last_sign_in_at"], Value::Null, "{}", made.text);
     assert_eq!(made.body["app_metadata"]["tier"], "gold");
     assert_ne!(made.body["app_metadata"]["provider"], "x", "ours");
     assert!(made.body["email_confirmed_at"].is_string(), "{}", made.text);
@@ -3795,6 +3798,15 @@ async fn admin_changes_are_in_the_audit_log_without_values() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let r = site.call(&host, Method::DELETE, &path, &auth, Some(json!({ "should_soft_delete": true }))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // Relayed twice, as after a relay that died between its two commits: each event once.
+    let mut admin = site.stack.admin().await;
+    sqlx::query("CREATE TABLE public.outbox_copy AS SELECT * FROM auth_private.outbox WHERE type LIKE 'auth.%'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    oxarium_backend::enduser::relay::relay_workspace(state, site.stack.owner.workspace_id).await.unwrap();
+    sqlx::query("INSERT INTO auth_private.outbox SELECT * FROM public.outbox_copy").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
     oxarium_backend::enduser::relay::relay_workspace(state, site.stack.owner.workspace_id).await.unwrap();
 
     let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
@@ -3829,6 +3841,75 @@ async fn admin_changes_are_in_the_audit_log_without_values() {
     }
     // The read is not an event of its own.
     assert!(!actions.contains(&"auth.users_read"));
+    site.stack.teardown().await;
+}
+
+/// A5 `generateLink` `email_change_*`: one link per call, each proving only its side; the change is made when both are
+/// confirmed; a second call for the same address keeps the other half; a taken address is `email_exists`.
+#[tokio::test]
+async fn generated_address_change_links_prove_only_their_side() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let apikey = [("apikey", site.a.as_str())];
+    let generate = |body: Value| site.call(&host, Method::POST, "/auth/v1/admin/generate_link", &auth, Some(body));
+    let verify = |email: &'static str, code: String| {
+        let body = json!({ "type": "email_change", "email": email, "token": code });
+        site.call(&host, Method::POST, "/auth/v1/verify", &apikey, Some(body))
+    };
+    let made = json!({ "email": "old@example.test", "email_confirm": true });
+    let r = site.call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(made)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id = r.body["id"].as_str().unwrap().to_owned();
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(json!({ "email": "taken@example.test" })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let r =
+        generate(json!({ "type": "email_change_new", "email": "old@example.test", "new_email": "taken@example.test" }))
+            .await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("email_exists")),
+        "{}",
+        r.text
+    );
+    let r = generate(json!({ "type": "email_change_new", "email": "old@example.test" })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r =
+        generate(json!({ "type": "email_change_new", "email": "nobody@example.test", "new_email": "n@example.test" }))
+            .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    // The new side: accepted, and the change waits for the current side.
+    let r =
+        generate(json!({ "type": "email_change_new", "email": "old@example.test", "new_email": "new@example.test" }))
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["verification_type"], "email_change", "{}", r.text);
+    let new_code = r.body["email_otp"].as_str().unwrap().to_owned();
+    let r = verify("new@example.test", new_code).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::OK, Some("200")), "{}", r.text);
+    let user = site.call(&host, Method::GET, &format!("/auth/v1/admin/users/{id}"), &auth, None).await;
+    assert_eq!(user.body["email"], "old@example.test", "one side changes nothing: {}", user.text);
+
+    // The current side, for the same address: the kept half completes the change.
+    let r = generate(
+        json!({ "type": "email_change_current", "email": "old@example.test", "new_email": "new@example.test" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let current_code = r.body["email_otp"].as_str().unwrap().to_owned();
+    let r = verify("old@example.test", current_code).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    let amr = claims_of(r.body["access_token"].as_str().unwrap())["amr"].to_string();
+    assert!(amr.contains("admin_link"), "{amr}");
+    let user = site.call(&host, Method::GET, &format!("/auth/v1/admin/users/{id}"), &auth, None).await;
+    assert_eq!(user.body["email"], "new@example.test", "{}", user.text);
+    assert!(site.stack.app.state.mailer.captured().iter().all(|m| m.to != "new@example.test"), "nothing mailed to it");
     site.stack.teardown().await;
 }
 

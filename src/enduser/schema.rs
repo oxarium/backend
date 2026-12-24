@@ -733,7 +733,8 @@ SET LOCAL ROLE oxarium_system;
 
 ALTER TABLE auth.consents
     ADD COLUMN IF NOT EXISTS invited_at timestamptz,
-    ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+    ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+    ADD COLUMN IF NOT EXISTS made_by text;
 
 RESET ROLE;
 "#;

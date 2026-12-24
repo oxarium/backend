@@ -728,6 +728,7 @@ struct InviteBody {
 #[derive(Deserialize)]
 struct Invited {
     id: Uuid,
+    holder: Uuid,
     confirmed: bool,
 }
 
@@ -782,7 +783,7 @@ async fn invite(
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let find = format!(
-        "SELECT jsonb_build_object('id', {ACCOUNT_ID}, \
+        "SELECT jsonb_build_object('id', {ACCOUNT_ID}, 'holder', c.user_id, \
                                    'confirmed', c.email_confirmed_at IS NOT NULL \
                                                 OR (u.email = c.email AND u.email_verified)) \
            FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -881,6 +882,7 @@ struct LinkBody {
     kind: Option<String>,
     email: Option<String>,
     password: Option<String>,
+    new_email: Option<String>,
     data: Option<Value>,
     redirect_to: Option<String>,
 }
@@ -910,9 +912,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
         "magiclink" | "recovery" => 60,
         "signup" => 24 * 60,
         "invite" => INVITE_LINK_MINUTES,
-        "email_change_current" | "email_change_new" => {
-            return Err(unprocessable("validation_failed", "email_change links are not served yet").into());
-        }
+        "email_change_current" | "email_change_new" => 24 * 60,
         _ => {
             return Err(bad(
                 "type must be signup, invite, magiclink, recovery, email_change_current or email_change_new",
@@ -938,7 +938,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
     let not_found = || Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found");
 
     let find = format!(
-        "SELECT jsonb_build_object('id', {ACCOUNT_ID}, \
+        "SELECT jsonb_build_object('id', {ACCOUNT_ID}, 'holder', c.user_id, \
                                    'confirmed', c.email_confirmed_at IS NOT NULL \
                                                 OR (u.email = c.email AND u.email_verified)) \
            FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
@@ -948,9 +948,30 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let found: Option<Invited> = conn.query_opt(&find, params![project, email.as_str()]).await?;
     let told = audit::payload(key, &audit::fields_of(raw_body), &[("type", Value::String(kind.to_owned()))]);
+    // An address change: one link per call, for the side it names; the new
+    // address must be free in the project.
+    let change = kind.starts_with("email_change_");
+    let new_email = match b.new_email.as_deref().filter(|_| change) {
+        Some(raw) => Some(web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?),
+        None if change => return Err(bad("new_email is required for email_change links").into()),
+        None => None,
+    };
+    let account = found.as_ref().map(|f| (f.holder, f.confirmed));
+    if let Some(new) = &new_email {
+        let taken: Option<Value> = conn
+            .query_opt(
+                "SELECT to_jsonb(1) FROM auth.consents WHERE project_id = $1 AND email = $2 AND deleted_at IS NULL",
+                params![project, new.as_str()],
+            )
+            .await?;
+        if account.is_some() && taken.is_some() {
+            return Err(email_exists().into());
+        }
+    }
     let (existing, verification) = match (kind, found) {
         ("signup" | "invite", Some(found)) if found.confirmed => return Err(email_exists().into()),
-        ("recovery", None) => return Err(not_found().into()),
+        ("recovery" | "email_change_current" | "email_change_new", None) => return Err(not_found().into()),
+        ("email_change_current" | "email_change_new", Some(found)) => (Some(found.id), "email_change"),
         ("magiclink", None) => (None, "signup"),
         (_, found) => (found.map(|f| f.id), kind),
     };
@@ -992,6 +1013,28 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
             store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id
         }
     };
+    // The halves of the change (kept when they wait for the same address),
+    // and the side this link is for: its address and its half.
+    let (to, half) = match (&new_email, account) {
+        (Some(new), Some((holder, confirmed))) => {
+            let current = confirmed.then_some(email.as_str());
+            let (new_half, current_half) =
+                store::admin_email_change(&mut conn, project, holder, current, new, kind == "email_change_new").await?;
+            if kind == "email_change_new" {
+                (new.clone(), Some(new_half))
+            } else {
+                let half = current_half
+                    .ok_or(unprocessable("validation_failed", "The account has no confirmed address to confirm"))?;
+                (email.clone(), Some(half))
+            }
+        }
+        _ => (email.clone(), None),
+    };
+    let made_for = match kind {
+        "recovery" => Some("recovery".to_owned()),
+        _ if change => Some("email_change".to_owned()),
+        _ => None,
+    };
     let flow = LinkFlow {
         c: client.id().to_owned(),
         r: redirect.clone(),
@@ -1000,8 +1043,8 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
         n: false,
         p: ctx.preview(),
         s: None,
-        t: (kind == "recovery").then(|| "recovery".to_owned()),
-        x: None,
+        t: made_for,
+        x: half,
         a: true,
     };
     let code_id = Uuid::now_v7();
@@ -1015,7 +1058,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
     let flow_text = flow.encode();
     let new_code = store::NewCode {
         id: code_id,
-        email: &email,
+        email: &to,
         purpose: if kind == "recovery" { "password" } else { "signin" },
         code_hash: &hex.encode(&ctx.macs.code_hash(code_id, &code)),
         link_hash: &hex.encode(&sha256(&secret)),

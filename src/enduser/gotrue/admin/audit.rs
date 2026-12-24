@@ -69,9 +69,9 @@ pub(super) fn payload(key: &AdminKey, fields: &[&str], extra: &[(&str, Value)]) 
 /// The SQL of an event of the account of the holder `$2` in `$1`, of the
 /// action `$3` with the payload `$4`; nothing when that account is gone.
 pub(crate) const BY_HOLDER: &str = "INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
-     SELECT gen_random_uuid(), $3::text, c.project_id, c.user_id, \
+     SELECT uuidv7(), $3::text, c.project_id, c.user_id, \
             jsonb_set($4::jsonb, '{audit,account}', to_jsonb(coalesce(c.subject, c.user_id))) \
-       FROM auth.consents c WHERE c.project_id = $1 AND c.user_id = $2 AND $3::text IS NOT NULL";
+       FROM auth.consents c WHERE c.project_id = $1 AND c.user_id = $2";
 
 /// An event of the account of `holder`, for a transaction's statements.
 pub(super) fn event<'a>(project: Uuid, holder: Uuid, action: &'static str, payload: &'a Value) -> Statement<'a> {
@@ -80,7 +80,7 @@ pub(super) fn event<'a>(project: Uuid, holder: Uuid, action: &'static str, paylo
 
 /// The SQL of [`BY_HOLDER`] by the account's id `$2`.
 const BY_ACCOUNT: &str = "INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
-     SELECT gen_random_uuid(), $3::text, c.project_id, c.user_id, \
+     SELECT uuidv7(), $3::text, c.project_id, c.user_id, \
             jsonb_set($4::jsonb, '{audit,account}', to_jsonb(coalesce(c.subject, c.user_id))) \
        FROM auth.consents c WHERE c.project_id = $1 AND coalesce(c.subject, c.user_id) = $2";
 
@@ -176,6 +176,10 @@ fn write_reads(state: &AppState, over: Vec<(Uuid, Read)>) {
 
 /// An outbox row as the relay reads it.
 pub struct Row<'a> {
+    /// The outbox row's id (a uuidv7): the audit event's.
+    pub id: Uuid,
+    /// When the change was made: the outbox row's `created_at`.
+    pub created_at: OffsetDateTime,
     pub project_id: Uuid,
     pub event_type: &'a str,
     pub payload: &'a Value,
@@ -218,7 +222,7 @@ pub async fn record_rows(cp: &mut sqlx::PgConnection, rows: &[(Row<'_>, Uuid)]) 
             metadata: Value::Object(metadata),
             reason: None,
         };
-        crate::repo::audit::insert(&mut *cp, &event).await?;
+        crate::repo::audit::insert_relayed(&mut *cp, row.id, row.created_at, &event).await?;
     }
     Ok(())
 }

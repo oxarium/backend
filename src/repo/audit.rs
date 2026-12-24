@@ -92,6 +92,39 @@ pub async fn insert(db: impl PgExecutor<'_>, e: &NewEvent<'_>) -> Result<(), sql
     noted(result)
 }
 
+/// An event moved from a Workspace DB's outbox (an admin call's): written
+/// with the outbox row's id (a uuidv7) and the time of the change, once:
+/// a relay that dies between its two commits sends the row again, and the
+/// second insert does nothing.
+pub async fn insert_relayed(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    occurred_at: OffsetDateTime,
+    e: &NewEvent<'_>,
+) -> Result<(), sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO audit_events (id, occurred_at, workspace_id, actor_type, actor_id, actor_name, action, \
+                                   resource_type, resource_id, resource_name, project_id, ip, metadata) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(occurred_at)
+    .bind(e.workspace_id)
+    .bind(e.actor.kind.as_str())
+    .bind(e.actor.id)
+    .bind(&e.actor.name)
+    .bind(e.action)
+    .bind(e.resource.as_ref().map(|r| r.kind))
+    .bind(e.resource.as_ref().and_then(|r| r.id.as_deref()))
+    .bind(e.resource.as_ref().map(|r| r.name))
+    .bind(e.project_id)
+    .bind(e.ip)
+    .bind(e.metadata_with_reason().as_ref())
+    .execute(db)
+    .await;
+    noted(result)
+}
+
 /// Marks the request as one that may commit a change (a pool timeout after
 /// it then stays `500`, http::inflight), unless the statement never reached
 /// the database: a pool timeout here sent nothing, so the request recorded
