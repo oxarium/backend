@@ -210,7 +210,7 @@ pub struct PassGate {
 }
 
 impl PassGate {
-    /// The pass's turn, or `None` when it is deferred (counted under `pass`).
+    /// The pass's turn, or `None` when it is deferred.
     /// The turn is given back when dropped, or by the first call to another
     /// server (`turns::outside`).
     pub async fn enter(&self, state: &crate::state::AppState, pass: &'static str) -> Option<crate::turns::Turn> {
@@ -220,13 +220,15 @@ impl PassGate {
         Some(state.turns.take(pass).await)
     }
 
-    /// Whether to skip this pass (counted with the shed requests). A pass
-    /// that takes its turns step by step (maintenance) asks this first.
+    /// Whether to skip this pass (counted with the shed requests when it gave way as often in a row
+    /// as it may). A pass that takes its turns step by step (maintenance) asks this first.
     pub fn defer(&self, db: &crate::pool::Db, pass: &'static str) -> bool {
         let saturated = db.size() >= db.max_connections() && db.num_idle() == 0;
         if saturated && self.deferred.load(Ordering::Relaxed) < MAX_DEFERRALS {
-            self.deferred.fetch_add(1, Ordering::Relaxed);
-            note_shed(pass);
+            // Once is a busy moment, as after every start. As often as it may is worth a line in the log.
+            if self.deferred.fetch_add(1, Ordering::Relaxed) + 1 == MAX_DEFERRALS {
+                note_shed(pass);
+            }
             return true;
         }
         self.deferred.store(0, Ordering::Relaxed);
