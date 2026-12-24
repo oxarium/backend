@@ -5,6 +5,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 
+use crate::config::Edition;
 use crate::models::Meta;
 use crate::state::AppState;
 
@@ -42,6 +43,10 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     }
     if config.platform.enabled {
         features.push("platform_billing");
+    }
+    // The platform's own backup: for whoever runs the server (self-host.md).
+    if config.console.edition == Edition::SelfHost {
+        features.push("instance_backups");
     }
     features
 }
