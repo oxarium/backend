@@ -144,6 +144,17 @@ pub struct Billing {
     /// Payment connections by id (`None`: no such enabled connection), 60 s:
     /// a notification is read only for a known one.
     pub connections: TtlCache<Uuid, Option<Arc<ConnectionRow>>>,
+    /// Connections found valid in the last 24 h: the only ids looked up for
+    /// an address that sent too many made-up ones, so a stranger who points
+    /// the provider at made-up ids cannot block its real notifications.
+    pub valid_connections: TtlCache<Uuid, ()>,
+    /// Connections read again after a signature failed with the cached row:
+    /// at most once per 5 s each, so forged notifications cost no lookups.
+    pub reread: TtlCache<Uuid, ()>,
+    /// Notifications for made-up connection ids per address: 30 a minute,
+    /// then `429` for a minute.
+    made_up: Limiter<std::net::IpAddr>,
+    made_up_blocked: TtlCache<std::net::IpAddr, ()>,
     /// Payments with a proof upload running on this replica: one at a time.
     uploads: Arc<Mutex<std::collections::HashSet<Uuid>>>,
     /// Pay and receipt pages per client address: 120, then 2 a second.
@@ -196,6 +207,10 @@ impl Billing {
             ledger_rate: rate(100, Duration::from_millis(10)),
             notify_rate: rate(100, Duration::from_millis(10)),
             connections: TtlCache::new(Duration::from_secs(60), 10_000),
+            valid_connections: TtlCache::new(Duration::from_secs(86_400), 100_000),
+            reread: TtlCache::new(Duration::from_secs(5), 10_000),
+            made_up: Limiter::new(30, Duration::from_secs(2)),
+            made_up_blocked: TtlCache::new(Duration::from_secs(60), 100_000),
             uploads: Arc::default(),
             page_rate: Limiter::new(120, Duration::from_millis(500)),
             qr_rate: Limiter::new(10, Duration::from_secs(30)),
@@ -204,6 +219,19 @@ impl Billing {
             relaying: Mutex::new(std::collections::HashSet::new()),
             failing_transaction_writes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Counts a notification for a made-up connection id from `ip`.
+    pub fn made_up(&self, ip: std::net::IpAddr) {
+        if self.made_up.check(&ip).is_err() {
+            let epoch = self.made_up_blocked.epoch();
+            self.made_up_blocked.insert_if_epoch(epoch, ip, ());
+        }
+    }
+
+    /// Whether `ip` sent too many made-up connection ids in the last minute.
+    pub fn made_up_blocked(&self, ip: std::net::IpAddr) -> bool {
+        self.made_up_blocked.get(&ip).is_some()
     }
 
     /// The proof upload of a payment, unless one is running: one at a time.
@@ -235,6 +263,10 @@ impl Billing {
             rate.prune();
         }
         self.connections.purge_expired();
+        self.valid_connections.purge_expired();
+        self.reread.purge_expired();
+        self.made_up.prune();
+        self.made_up_blocked.purge_expired();
         self.page_rate.prune();
         self.qr_rate.prune();
     }

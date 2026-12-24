@@ -129,7 +129,7 @@ pub async fn key_owner(state: &AppState, key: &str) -> AppResult<Option<Arc<Secr
 /// any of the ways a server API reads one (`Authorization: Bearer`). Its
 /// requests see only the accounts that signed in at a preview
 /// ([`crate::wsdb::preview_accounts_only`]).
-pub async fn preview_key(state: &AppState, headers: &http::HeaderMap) -> AppResult<bool> {
+pub async fn preview_key(state: &AppState, headers: &http::HeaderMap, ip: std::net::IpAddr) -> AppResult<bool> {
     let Some(value) = headers.get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return Ok(false);
     };
@@ -138,7 +138,13 @@ pub async fn preview_key(state: &AppState, headers: &http::HeaderMap) -> AppResu
     if !looks_like_secret_key(key) {
         return Ok(false);
     }
-    Ok(key_owner(state, key).await?.is_some_and(|owner| owner.environment_kind == "preview"))
+    // At a blocked address a made-up key costs no lookup.
+    let owner = if state.enduser.limits.token_blocked(ip) {
+        owner_at_blocked(state, key).await?
+    } else {
+        key_owner(state, key).await?
+    };
+    Ok(owner.is_some_and(|owner| owner.environment_kind == "preview"))
 }
 
 fn user_id(raw: &str) -> AppResult<Uuid> {

@@ -1033,6 +1033,10 @@ pub async fn known_connection(
             let row =
                 repo::billing::connection(&state.db, connection_id).await?.filter(|row| row.enabled).map(Arc::new);
             state.billing.connections.insert_if_epoch(epoch, connection_id, row.clone());
+            if row.is_some() {
+                let valid = &state.billing.valid_connections;
+                valid.insert_if_epoch(valid.epoch(), connection_id, ());
+            }
             row
         }
     };
@@ -1045,18 +1049,39 @@ pub async fn known_connection(
 pub async fn notify(
     state: &AppState,
     tenant: &Tenant,
-    connection: &repo::billing::ConnectionRow,
+    cached: Arc<repo::billing::ConnectionRow>,
     headers: &http::HeaderMap,
     body: &[u8],
 ) -> AppResult<Notified> {
-    let Some(adapter) = ProviderKind::parse(&connection.provider).and_then(provider::provider) else {
-        return Ok(Notified::Ignored("no notifications for this provider"));
-    };
-    let credentials = connections::credentials(state, connection)?;
-    let notification = match adapter.verify(&credentials, headers, body, OffsetDateTime::now_utc()) {
-        Ok(notification) => notification,
-        Err(NotificationError::Unverified) => return Ok(Notified::Ignored("signature")),
-        Err(NotificationError::Malformed) => return Ok(Notified::Ignored("malformed")),
+    let mut connection = cached;
+    let mut reread = false;
+    let notification = loop {
+        let Some(adapter) = ProviderKind::parse(&connection.provider).and_then(provider::provider) else {
+            return Ok(Notified::Ignored("no notifications for this provider"));
+        };
+        let credentials = connections::credentials(state, &connection)?;
+        match adapter.verify(&credentials, headers, body, OffsetDateTime::now_utc()) {
+            Ok(notification) => break notification,
+            Err(NotificationError::Malformed) => return Ok(Notified::Ignored("malformed")),
+            Err(NotificationError::Unverified) if reread || state.billing.reread.get(&connection.id).is_some() => {
+                return Ok(Notified::Ignored("signature"));
+            }
+            // The cached row may be older than new credentials (changed on
+            // another replica): read it once more, and check again if it changed.
+            Err(NotificationError::Unverified) => {
+                reread = true;
+                let rereads = &state.billing.reread;
+                rereads.insert_if_epoch(rereads.epoch(), connection.id, ());
+                let epoch = state.billing.connections.epoch();
+                let fresh = repo::billing::connection(&state.db, connection.id).await?.filter(|row| row.enabled);
+                let fresh = fresh.filter(|row| row.workspace_id == tenant.workspace_id).map(Arc::new);
+                state.billing.connections.insert_if_epoch(epoch, connection.id, fresh.clone());
+                match fresh {
+                    Some(row) if row.updated_at != connection.updated_at => connection = row,
+                    _ => return Ok(Notified::Ignored("signature")),
+                }
+            }
+        }
     };
     if let Some(rate) = &state.billing.notify_rate {
         rate.check(&connection.id)?;

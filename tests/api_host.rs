@@ -2444,19 +2444,19 @@ async fn slow_bodies_of_one_address_do_not_hold_a_project() {
     let state = site.stack.app.state.clone();
     let router = oxarium_backend::enduser::runtime::router(state.clone());
     let path = "/auth/v1/token?grant_type=password";
-    let quarter = usize::try_from(oxarium_backend::http::bodies::ARRIVING_MAX / 4).unwrap();
+    let quarter = oxarium_backend::http::bodies::ARRIVING_MAX / 4;
     let mut held = Vec::new();
     for _ in 0..quarter {
         let req = slow(&host, Method::POST, path, "198.51.100.40:40000", &[("apikey", site.a.as_str())]);
         held.push(tokio::spawn(router.clone().oneshot(req)));
     }
     for _ in 0..100 {
-        if state.enduser.bodies.arriving().0 >= i64::try_from(quarter).unwrap() {
+        if state.enduser.bodies.arriving().0 >= quarter {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(state.enduser.bodies.arriving().0, i64::try_from(quarter).unwrap());
+    assert_eq!(state.enduser.bodies.arriving().0, quarter);
     assert_eq!(state.enduser.limits.in_flight(), 0, "a body still arriving holds no place in flight");
     let req = slow(&host, Method::POST, path, "198.51.100.40:40001", &[("apikey", site.a.as_str())]);
     let over = router.clone().oneshot(req).await.unwrap();

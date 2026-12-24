@@ -1160,7 +1160,31 @@ async fn a_foreign_transaction_under_our_reference_never_pays_us() {
         let r = shop.hook(&xendit, &forged).await;
         assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS, "forged {i}");
     }
-    shop.hook(&xendit, &paid).await.assert(StatusCode::OK, "");
+    // A stranger at the same provider points it at made-up connection ids: they come from the provider's own
+    // address, which is then refused for made-up ids only; the real connection still answers there.
+    for _ in 0..32 {
+        shop.hook(&uuid::Uuid::now_v7().to_string(), &forged).await;
+    }
+    let r = shop.hook(&uuid::Uuid::now_v7().to_string(), &forged).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "made-up ids are refused now: {}", r.text);
+    // New credentials apply at once: the cached connection is taken out.
+    const RENEWED: &str = "a-renewed-callback-token-01";
+    let again = shop
+        .connect(
+            "xendit",
+            "test",
+            json!({ "methods": ["qris"],
+                "credentials": { "secret_key": providers::XENDIT_KEY, "callback_token": RENEWED } }),
+        )
+        .await;
+    assert_eq!(again, xendit);
+    let mut renewed = paid.clone();
+    for (name, value) in &mut renewed.headers {
+        if *name == "x-callback-token" {
+            *value = RENEWED.to_owned();
+        }
+    }
+    shop.hook(&xendit, &renewed).await.assert(StatusCode::OK, "");
     assert_eq!(shop.payment(&third).await["status"], "paid");
 
     // Order 33: a payment's QR (a provider fetch each time) is limited per

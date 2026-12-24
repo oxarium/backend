@@ -127,7 +127,7 @@ async fn track_event(
 async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(found) = req.extensions_mut().remove::<ApiLookup>() {
         return match found {
-            ApiLookup::Found(api) => api_host(&state, *api, req, next).await,
+            ApiLookup::Found(api) => api_host(*api, req, next).await,
             ApiLookup::Unknown => AppError::not_found().into_response(),
             ApiLookup::Failed(what) => AppError::internal(what).into_response(),
         };
@@ -146,9 +146,12 @@ async fn resolve_tenant(State(state): State<AppState>, mut req: Request, next: N
     match tenant(&state, &slug).await {
         Ok(Some(found)) => {
             req.extensions_mut().insert(found);
+            let (parts, body) = req.into_parts();
+            let ip = crate::enduser::limits::address_key(crate::http::extract::client_ip(&parts, &state));
+            let req = Request::from_parts(parts, body);
             // A preview's secret key sees only the accounts that signed in
             // at a preview, on every route: decided here, before any handler.
-            match crate::enduser::api::preview_key(&state, req.headers()).await {
+            match crate::enduser::api::preview_key(&state, req.headers(), ip).await {
                 Ok(true) => crate::wsdb::preview_accounts_only(next.run(req)).await,
                 Ok(false) => next.run(req).await,
                 Err(err) => err.into_response(),
@@ -239,7 +242,7 @@ async fn api_lookup(
 
 /// A request [`api_route`] found a project for. No cookie is read or set
 /// here.
-async fn api_host(state: &AppState, api: ApiHost, mut req: Request, next: Next) -> Response {
+async fn api_host(api: ApiHost, mut req: Request, next: Next) -> Response {
     req.headers_mut().remove(http::header::COOKIE);
     req.extensions_mut().insert(api.project.tenant.clone());
     req.extensions_mut().insert(api);
@@ -259,15 +262,24 @@ fn fly(state: &AppState, workspace_id: Uuid, project_id: Option<Uuid>) -> Result
     })
 }
 
-/// The most any route of the listener reads (axum's default); a route's own
-/// limit is smaller and still applies when its handler takes the body.
-const BODY_MAX: usize = 2 * 1024 * 1024;
+/// The most any route of the listener reads, the largest of their own
+/// limits (the server API's); proofs and notifications bring their own
+/// ([`reads_later`]). A route's own smaller limit still applies when its
+/// handler takes the body.
+const BODY_MAX: usize = crate::http::bodies::SMALL_MAX;
 
 /// Routes that look before they read: their handler checks what it can
 /// without the body (a payment waiting for a proof, a known connection),
 /// then reads it with [`Unread::read`].
 fn reads_later(route: &str) -> bool {
     matches!(route, "/pay/{token}/proof" | "/webhooks/{connection_id}")
+}
+
+/// A request's place in flight and its body's bytes, both given back when
+/// dropped with its answer.
+pub struct Landed {
+    _flight: Flight,
+    _held: Option<crate::http::bodies::Held>,
 }
 
 /// A request whose body is still to be read, and whose place in flight is
@@ -286,17 +298,19 @@ impl Unread {
     }
 
     /// Reads the body whole (at most `limit` within `deadline`), then takes
-    /// the request's place in flight, held until the answer.
+    /// the request's place in flight. Keep the [`Landed`] until the answer:
+    /// it holds the place and the body's bytes.
     pub async fn read(
         &self,
         state: &AppState,
         body: axum::body::Body,
         limit: usize,
         deadline: std::time::Duration,
-    ) -> Result<(axum::body::Bytes, Flight), Response> {
-        let bytes =
+    ) -> Result<(axum::body::Bytes, Landed), Response> {
+        let (bytes, held) =
             state.enduser.bodies.read(body, limit, self.ip, deadline).await.map_err(IntoResponse::into_response)?;
-        Ok((bytes, fly(state, self.workspace_id, self.project_id)?))
+        let flight = fly(state, self.workspace_id, self.project_id)?;
+        Ok((bytes, Landed { _flight: flight, _held: held }))
     }
 }
 
@@ -319,7 +333,7 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
         parts.extensions.insert(unread);
         return next.run(Request::from_parts(parts, body)).await;
     }
-    let (bytes, _flight) = match unread.read(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
+    let (bytes, _landed) = match unread.read(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
         Ok(read) => read,
         Err(response) => return response,
     };

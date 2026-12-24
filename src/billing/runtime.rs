@@ -392,9 +392,11 @@ async fn ledger_entries(
 /// the Workspace DB or the provider's lookup is unavailable, so the
 /// provider sends it again.
 /// Looks first, reads later: the connection must be known before its body
-/// is read. A made-up id counts against the address (30 a minute, then
-/// `429` for a minute), never against the workspace, so a forger cannot
-/// make the real provider's notifications wait.
+/// is read. A made-up id counts against the address in a limiter of its own
+/// (30 a minute, then `429` for a minute), never against the workspace; an
+/// address over it still reaches the connections found valid in the last
+/// 24 h, as a provider's notifications come from the address a stranger can
+/// point at made-up ids too.
 async fn provider_notification(
     State(state): State<AppState>,
     Extension(tenant): Host,
@@ -403,18 +405,20 @@ async fn provider_notification(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let limits = &state.enduser.limits;
-    if limits.token_blocked(unread.ip()) {
+    let billing = &state.billing;
+    let id = Uuid::try_parse(&connection_id).ok();
+    let blocked = billing.made_up_blocked(unread.ip());
+    if blocked && !id.is_some_and(|id| billing.valid_connections.get(&id).is_some()) {
         return AppError::rate_limited(60).into_response();
     }
-    let known = match Uuid::try_parse(&connection_id) {
-        Ok(id) => checkout::known_connection(&state, &tenant, id).await,
-        Err(_) => Ok(None),
+    let known = match id {
+        Some(id) => checkout::known_connection(&state, &tenant, id).await,
+        None => Ok(None),
     };
     let connection = match known {
         Ok(Some(connection)) => connection,
         Ok(None) => {
-            limits.token_failed(unread.ip());
+            billing.made_up(unread.ip());
             tracing::info!(connection = %connection_id, "notification for an unknown connection ignored");
             return Json(json!({ "received": true })).into_response();
         }
@@ -423,11 +427,11 @@ async fn provider_notification(
         }
         Err(err) => return err.into_response(),
     };
-    let (body, _flight) = match unread.read(&state, body, NOTIFICATION_MAX, crate::http::bodies::DEADLINE).await {
+    let (body, _landed) = match unread.read(&state, body, NOTIFICATION_MAX, crate::http::bodies::DEADLINE).await {
         Ok(read) => read,
         Err(response) => return response,
     };
-    match checkout::notify(&state, &tenant, &connection, &headers, &body).await {
+    match checkout::notify(&state, &tenant, Arc::clone(&connection), &headers, &body).await {
         Ok(Notified::Applied) => Json(json!({ "received": true })).into_response(),
         Ok(Notified::Ignored(why)) => {
             tracing::info!(connection = %connection.id, reason = why, "provider notification ignored");
@@ -645,7 +649,7 @@ async fn pay_proof(
         let refusal = Some("Another upload for this payment is still running.");
         return render(&state, &tenant, &token, refusal).await.unwrap_or_else(page_error);
     };
-    let (body, _flight) = match unread.read(&state, body, PROOF_BODY_MAX, PROOF_DEADLINE).await {
+    let (body, _landed) = match unread.read(&state, body, PROOF_BODY_MAX, PROOF_DEADLINE).await {
         Ok(read) => read,
         Err(response) => return response,
     };

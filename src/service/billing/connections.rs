@@ -411,6 +411,9 @@ pub async fn put_in(
     }
     repo::audit::insert(&mut *tx, &event).await?;
     tx.commit().await?;
+    // Notifications check the new row at once here; other replicas find it
+    // when the cached one does not verify (checkout::notify).
+    state.billing.connections.remove(&row.id);
     Ok(view(state, &slug, row))
 }
 
@@ -483,6 +486,7 @@ pub async fn delete(state: &AppState, caller: &Caller, scope: Scope, provider: &
     }
     repo::audit::insert(&mut *tx, &event).await?;
     tx.commit().await?;
+    state.billing.connections.remove(&row.id);
     Ok(())
 }
 
