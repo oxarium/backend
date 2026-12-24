@@ -345,11 +345,12 @@ fn has_checksum(headers: &HeaderMap) -> bool {
 pub fn authorize(principal: &Principal, operation: &Operation) -> Result<(), S3Error> {
     let allowed = match operation {
         Operation::ListObjectsV2(query) => {
-            principal.may_list(&query.prefix)
-                && (query.start_after.is_empty() || principal.may_touch(&query.start_after))
+            principal.may_read(&query.prefix)
+                && (query.start_after.is_empty() || principal.may_read(&query.start_after))
         }
+        Operation::GetObject { key } | Operation::HeadObject { key } => principal.may_read(key),
         Operation::DeleteObjects | Operation::GetBucketVersioning | Operation::HeadBucket => true,
-        other => other.key().is_some_and(|key| principal.may_touch(key)),
+        other => other.key().is_some_and(|key| principal.may_write(key)),
     };
     if allowed { Ok(()) } else { Err(S3Error::new(Code::AccessDenied, "this key id does not reach there")) }
 }
@@ -560,5 +561,30 @@ mod tests {
         assert!(authorize(&db, &list(&format!("databases/{DB}/"), "platform/z")).is_err());
         assert_eq!(authorize(&db, &Operation::GetBucketVersioning), Ok(()));
         assert_eq!(authorize(&Principal::Control, &list("", "")), Ok(()));
+    }
+
+    #[test]
+    fn a_source_is_read_and_never_changed() {
+        const SOURCE: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e90";
+        let (id, from) = (Uuid::parse_str(DB).unwrap(), Uuid::parse_str(SOURCE).unwrap());
+        let db = Principal::Restored { id, from };
+        let key = || format!("databases/{SOURCE}/basebackups_005/x");
+        let list = ListQuery { prefix: format!("databases/{SOURCE}/"), ..ListQuery::default() };
+        for read in
+            [Operation::GetObject { key: key() }, Operation::HeadObject { key: key() }, Operation::ListObjectsV2(list)]
+        {
+            assert_eq!(authorize(&db, &read), Ok(()), "{read:?}");
+        }
+        let upload_id = "0".repeat(32);
+        for write in [
+            Operation::PutObject { key: key() },
+            Operation::DeleteObject { key: key() },
+            Operation::CreateMultipartUpload { key: key() },
+            Operation::UploadPart { key: key(), upload_id: upload_id.clone(), part: 1 },
+            Operation::CompleteMultipartUpload { key: key(), upload_id: upload_id.clone() },
+            Operation::AbortMultipartUpload { key: key(), upload_id },
+        ] {
+            assert_eq!(authorize(&db, &write).unwrap_err().code, Code::AccessDenied, "{write:?}");
+        }
     }
 }

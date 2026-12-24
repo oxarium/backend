@@ -437,7 +437,7 @@ fn delete_keys(
         .iter()
         .map(|key| {
             let allowed = check_key(key).and_then(|()| {
-                if principal.may_touch(key) {
+                if principal.may_write(key) {
                     Ok(())
                 } else {
                     Err(S3Error::new(Code::AccessDenied, "this key id does not reach there"))

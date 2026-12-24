@@ -3,7 +3,9 @@
 //! There is no key table. A key id names its scope, and its secret is recomputed from one root
 //! secret: `hex(HMAC-SHA256(root, "key/" + id))`. The control plane's id reaches the whole bucket;
 //! a database's id (`db-<uuid>`) reaches only `databases/<uuid>/`, so a database that is taken
-//! over cannot touch another's backups.
+//! over cannot touch another's backups. One restored from another database's backups gets
+//! `db-<uuid>.from-<source>`: its own prefix, and the source's to read. Nobody can make such an id
+//! for himself: its secret needs the root.
 
 use uuid::Uuid;
 
@@ -21,6 +23,7 @@ pub const SEGMENT_MAX: usize = 254;
 /// The control plane's key id.
 pub const CONTROL_ID: &str = "oxarium-control";
 const DATABASE_PREFIX: &str = "db-";
+const SOURCE_MARK: &str = ".from-";
 
 /// Who a key id belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +32,17 @@ pub enum Principal {
     Control,
     /// One database's WAL-G: only `databases/<id>/`.
     Database(Uuid),
+    /// A database made from another's backups: its own prefix, and `databases/<from>/` to read.
+    Restored { id: Uuid, from: Uuid },
+}
+
+fn prefix_of(id: &Uuid) -> String {
+    format!("databases/{}/", id.hyphenated())
+}
+
+/// Only the one spelling we hand out: lowercase, hyphenated.
+fn plain_uuid(text: &str) -> Option<Uuid> {
+    Uuid::try_parse(text).ok().filter(|id| id.hyphenated().to_string() == text)
 }
 
 impl Principal {
@@ -37,38 +51,34 @@ impl Principal {
         if id == CONTROL_ID {
             return Some(Principal::Control);
         }
-        let uuid = id.strip_prefix(DATABASE_PREFIX)?;
-        // Only the one spelling we hand out: lowercase, hyphenated.
-        let parsed = Uuid::try_parse(uuid).ok()?;
-        (parsed.hyphenated().to_string() == uuid).then_some(Principal::Database(parsed))
+        let rest = id.strip_prefix(DATABASE_PREFIX)?;
+        match rest.split_once(SOURCE_MARK) {
+            None => plain_uuid(rest).map(Principal::Database),
+            Some((id, from)) => Some(Principal::Restored { id: plain_uuid(id)?, from: plain_uuid(from)? }),
+        }
     }
 
     pub fn key_id(&self) -> String {
         match self {
             Principal::Control => CONTROL_ID.to_owned(),
             Principal::Database(id) => format!("{DATABASE_PREFIX}{}", id.hyphenated()),
+            Principal::Restored { id, from } => {
+                format!("{DATABASE_PREFIX}{}{SOURCE_MARK}{}", id.hyphenated(), from.hyphenated())
+            }
         }
     }
 
-    /// The prefix every key this principal touches must start with ("" for all).
-    pub fn scope(&self) -> String {
-        match self {
-            Principal::Control => String::new(),
-            Principal::Database(id) => format!("databases/{}/", id.hyphenated()),
-        }
-    }
-
-    /// Whether this principal may read, write or delete `key` (a valid key).
-    pub fn may_touch(&self, key: &str) -> bool {
+    /// Whether this principal may write or delete `key` (a valid key).
+    pub fn may_write(&self, key: &str) -> bool {
         match self {
             Principal::Control => true,
-            Principal::Database(_) => key.starts_with(&self.scope()),
+            Principal::Database(id) | Principal::Restored { id, .. } => key.starts_with(&prefix_of(id)),
         }
     }
 
-    /// Whether this principal may list under `prefix`: only inside its scope.
-    pub fn may_list(&self, prefix: &str) -> bool {
-        self.may_touch(prefix)
+    /// Whether this principal may read `key`, or list under it: only inside what it reaches.
+    pub fn may_read(&self, key: &str) -> bool {
+        self.may_write(key) || matches!(self, Principal::Restored { from, .. } if key.starts_with(&prefix_of(from)))
     }
 }
 
@@ -160,13 +170,17 @@ mod tests {
     use super::*;
 
     const DB: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f";
+    const SOURCE: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e90";
 
     #[test]
     fn key_ids_name_their_scope() {
         let db = Principal::from_key_id(&format!("db-{DB}")).unwrap();
         assert_eq!(db, Principal::Database(Uuid::parse_str(DB).unwrap()));
         assert_eq!(db.key_id(), format!("db-{DB}"));
-        assert_eq!(db.scope(), format!("databases/{DB}/"));
+        let restored = Principal::from_key_id(&format!("db-{DB}.from-{SOURCE}")).unwrap();
+        let (id, from) = (Uuid::parse_str(DB).unwrap(), Uuid::parse_str(SOURCE).unwrap());
+        assert_eq!(restored, Principal::Restored { id, from });
+        assert_eq!(restored.key_id(), format!("db-{DB}.from-{SOURCE}"));
         assert_eq!(Principal::from_key_id(CONTROL_ID), Some(Principal::Control));
         for other in [
             "",
@@ -176,6 +190,10 @@ mod tests {
             "db-{0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f}",
             "GK31c2f218a2e44f485b94239e",
             "oxarium-control ",
+            "db-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-",
+            "db-.from-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f",
+            "db-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-oxarium-control",
+            "db-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f.from-x",
         ] {
             assert_eq!(Principal::from_key_id(other), None, "{other}");
         }
@@ -184,15 +202,30 @@ mod tests {
     #[test]
     fn a_database_reaches_only_its_own_prefix() {
         let db = Principal::Database(Uuid::parse_str(DB).unwrap());
-        assert!(db.may_touch(&format!("databases/{DB}/wal_005/000000010000000000000003.lz4")));
-        assert!(!db.may_touch(&format!("databases/{DB}")));
-        assert!(!db.may_touch("databases/0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e90/wal_005/x"));
-        assert!(!db.may_touch("platform/backup.dump"));
-        assert!(db.may_list(&format!("databases/{DB}/")));
-        assert!(!db.may_list("databases/"));
-        assert!(!db.may_list(""));
-        assert!(Principal::Control.may_touch("platform/backup.dump"));
-        assert!(Principal::Control.may_list(""));
+        for may in [Principal::may_read, Principal::may_write] {
+            assert!(may(&db, &format!("databases/{DB}/wal_005/000000010000000000000003.lz4")));
+            assert!(may(&db, &format!("databases/{DB}/")));
+            assert!(!may(&db, &format!("databases/{DB}")));
+            assert!(!may(&db, &format!("databases/{SOURCE}/wal_005/x")));
+            assert!(!may(&db, "platform/backup.dump"));
+            assert!(!may(&db, "databases/"));
+            assert!(!may(&db, ""));
+            assert!(may(&Principal::Control, "platform/backup.dump"));
+            assert!(may(&Principal::Control, ""));
+        }
+    }
+
+    #[test]
+    fn a_restored_database_reads_its_source_and_writes_only_its_own() {
+        let db = Principal::from_key_id(&format!("db-{DB}.from-{SOURCE}")).unwrap();
+        let (own, source) = (format!("databases/{DB}/wal_005/x"), format!("databases/{SOURCE}/wal_005/x"));
+        assert!(db.may_read(&own) && db.may_write(&own));
+        assert!(db.may_read(&source) && !db.may_write(&source));
+        for other in ["", "databases/", "platform/x", "databases/0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e91/x"] {
+            assert!(!db.may_read(other) && !db.may_write(other), "{other}");
+        }
+        let root = Root::new([7; 32]);
+        assert_ne!(root.secret_for(&db.key_id()), root.secret_for(&format!("db-{DB}")));
     }
 
     #[test]

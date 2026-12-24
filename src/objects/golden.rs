@@ -105,7 +105,7 @@ fn check(r: &Recorded, root: &Root) -> Result<Operation, Code> {
     match &parsed.operation {
         Operation::DeleteObjects => {
             let delete = xml::parse_delete(bytes).map_err(|e| e.code)?;
-            assert!(delete.keys.iter().all(|k| verified.principal.may_touch(k)));
+            assert!(delete.keys.iter().all(|k| verified.principal.may_write(k)));
         }
         Operation::CompleteMultipartUpload { .. } => {
             assert_eq!(xml::parse_complete(bytes).map_err(|e| e.code)?.len(), 3);
