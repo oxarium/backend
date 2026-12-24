@@ -119,6 +119,9 @@ pub enum ErrorCode {
     NodeRevoked,
     RateLimited,
     PayloadTooLarge,
+    /// 507: the server's disk is almost full (the registry on a self-hosted
+    /// server takes no push until there is room again).
+    DiskFull,
     /// 408: a request's body was not whole within its deadline.
     RequestTimeout,
     /// 503: too many requests in flight, or the database pool is exhausted.
@@ -213,6 +216,7 @@ impl ErrorCode {
             Self::NodeRevoked => "node_revoked",
             Self::RateLimited => "rate_limited",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::DiskFull => "disk_full",
             Self::RequestTimeout => "request_timeout",
             Self::Overloaded => "overloaded",
             Self::QueryTooLarge => "query_too_large",
@@ -529,6 +533,11 @@ impl AppError {
             ErrorCode::NotSupported,
             format!("This server is not set up for {part}."),
         )
+    }
+
+    /// `507 disk_full`: no room for what was asked to be stored.
+    pub fn disk_full(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::INSUFFICIENT_STORAGE, ErrorCode::DiskFull, detail)
     }
 
     pub fn conflict(code: ErrorCode, detail: impl Into<String>) -> Self {

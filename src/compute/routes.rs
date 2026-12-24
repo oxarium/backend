@@ -110,6 +110,15 @@ pub const CONSOLE_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_
 /// The largest API request is a source upload (100 MiB).
 const CONSOLE_MAX_BODY_BYTES: u64 = super::builds::SOURCE_MAX_BYTES + (1 << 20);
 const CONSOLE_RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
+/// The id of the registry on a self-hosted server (self-host.md "The registry
+/// on the server"), mounted at `/v2` of the console's host.
+pub const REGISTRY_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_7265_6769_0001);
+/// A layer is often larger than 100 MiB: 1 TiB (self-host.md "The registry on
+/// the server"); the body is passed on as it comes.
+const REGISTRY_MAX_BODY_BYTES: u64 = 1 << 40;
+const REGISTRY_RESPONSE_HEAD_TIMEOUT_S: u32 = 60;
+/// Where the console's host sends the registry's requests.
+const REGISTRY_PREFIX: &str = "/v2";
 
 #[derive(Serialize)]
 struct PlatformUpstream {
@@ -138,6 +147,16 @@ fn auth_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
 
 fn console_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
     platform_service(CONSOLE_SERVICE_ID, "console", upstreams, CONSOLE_MAX_BODY_BYTES, CONSOLE_RESPONSE_HEAD_TIMEOUT_S)
+}
+
+fn registry_service(upstream: std::net::SocketAddr) -> PlatformService {
+    platform_service(
+        REGISTRY_SERVICE_ID,
+        "registry",
+        &[upstream],
+        REGISTRY_MAX_BODY_BYTES,
+        REGISTRY_RESPONSE_HEAD_TIMEOUT_S,
+    )
 }
 
 fn platform_service(
@@ -536,6 +555,12 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         serde_json::to_writer(&mut out.body, &console_service(&state.config.console_upstreams))
             .map_err(AppError::internal)?;
     }
+    // The registry on this server, under the console's host (only when the installer set it up).
+    let registry = state.config.compute.registry_internal.filter(|_| console.is_some());
+    if let Some(upstream) = registry {
+        out.body.push(b',');
+        serde_json::to_writer(&mut out.body, &registry_service(upstream)).map_err(AppError::internal)?;
+    }
     out.body.extend_from_slice(b"]");
     for hostname in sign_in {
         let certificate_id = out.certificate_for(&hostname);
@@ -552,7 +577,13 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
         out.hosts.push(HostEntry { hostname, service_id: runtime_id, certificate_id, redirect_to });
     }
-    let paths = path_routes(&routed, &mounts);
+    let mut paths = path_routes(&routed, &mounts);
+    if registry.is_some() {
+        paths
+            .entry(CONSOLE_SERVICE_ID)
+            .or_default()
+            .push(PathRoute { prefix: REGISTRY_PREFIX.to_owned(), service_id: REGISTRY_SERVICE_ID });
+    }
     out.section("hosts");
     for (i, host) in std::mem::take(&mut out.hosts).iter().enumerate() {
         if i > 0 {

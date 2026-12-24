@@ -76,11 +76,18 @@ async fn delete_manifest(state: &AppState, host: &str, repository: &str, digest:
         .await
         .and_then(|s| s.token(host, "retention", &access, registry::TOKEN_TTL_S))
         .map_err(|_| "no token".to_owned())?;
-    let scheme = if registry::outbound_plain(state, host) { "http" } else { "https" };
+    // The registry on this server is called over loopback (REGISTRY_INTERNAL_URL): a server
+    // behind NAT often cannot reach its own public name.
+    let internal = state.config.compute.registry_internal;
+    let scheme = if internal.is_some() || registry::outbound_plain(state, host) { "http" } else { "https" };
     let url = format!("{scheme}://{host}/v2/{repository}/manifests/{digest}");
     let mut request = outbound::Request::get(&url).header("authorization", format!("Bearer {token}"));
     request.method = hyper::Method::DELETE;
-    let answer = outbound::fetch(state, request).await.map_err(|e| e.to_string())?;
+    let answer = match internal {
+        Some(address) => outbound::fetch_at(address, request).await,
+        None => outbound::fetch(state, request).await,
+    }
+    .map_err(|e| e.to_string())?;
     match answer.status.as_u16() {
         200..=299 => Ok(true),
         404 => Ok(false),
