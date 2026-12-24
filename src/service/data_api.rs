@@ -525,6 +525,14 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
         return view(state, &project, &after).await;
     }
     repo::data_api::put(&mut tx, &after).await?;
+    if after.enabled != before.enabled {
+        // Every replica reads again which projects have it on (their revocations), at the commit.
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(crate::service::data_revocations::PROJECTS_CHANNEL)
+            .bind(project.id.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
 
     // What the databases' specs carry: the switch, schemas, auto-RLS, the logins, `bypass_rls`.
     let respec = after.enabled != before.enabled
