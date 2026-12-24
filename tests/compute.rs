@@ -22,7 +22,9 @@ use common::http_router::{HttpRouterSim, Routes};
 use common::{Auth, Fleet, Resp, TestApp, User};
 use http::StatusCode;
 use oxarium_backend::compute::controller;
+use oxarium_backend::config::Config;
 use oxarium_backend::fleet::scheduler;
+use oxarium_backend::names;
 use serde_json::{Value, json};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
@@ -182,6 +184,18 @@ impl Cluster {
             Self { app, fleet, owner, edge, node, router, router_overlay, faults: Mutex::new(HashMap::new()) };
         cluster.settle().await;
         cluster
+    }
+
+    /// The control plane starts again with `config`; the nodes and the router run on.
+    async fn start_again(&mut self, config: Config) {
+        let passwords = oxarium_backend::password::PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+        let state = oxarium_backend::state::AppState::new(config, self.app.db.clone(), passwords).await.unwrap();
+        self.app.router = oxarium_backend::http::router(state.clone());
+        self.app.state = state;
+        self.fleet = self.app.start_fleet().await;
+        for addr in [&mut self.edge.addr, &mut self.node.addr, &mut self.router.addr] {
+            *addr = self.fleet.addr;
+        }
     }
 
     /// Controller passes until nothing is due right now.
@@ -1138,6 +1152,183 @@ async fn a_self_hosted_servers_own_names_lead_to_itself() {
     assert_eq!(hosts[format!("{project_ref}.{APPS_DOMAIN}")], "192.0.2.10", "{hosts}");
     assert_eq!(hosts[format!("web-{project_ref}.{APPS_DOMAIN}")], "192.0.2.10", "{hosts}");
     assert_eq!(hosts["web.internal"], c.router_overlay, "{hosts}");
+}
+
+/// A self-hosted server that people reach by its address, without a domain.
+fn at_an_address(env: &mut HashMap<String, String>) {
+    for (key, value) in [
+        ("OXARIUM_EDITION", "self_host"),
+        ("PUBLIC_DASHBOARD_URL", "https://203.0.113.5"),
+        ("CONSOLE_UPSTREAMS", "10.90.0.1:8080"),
+        ("APPS_DOMAIN", "apps.203-0-113-5.nip.io"),
+        ("AUTH_DOMAIN", "auth.203-0-113-5.nip.io"),
+        ("REGISTRY_HOST", "203.0.113.5"),
+    ] {
+        env.insert(key.to_owned(), value.to_owned());
+    }
+}
+
+/// The same server's configuration after `oxarium-install domain <domain>`.
+fn at_domain(config: &Config, domain: &str) -> Config {
+    let mut config = config.clone();
+    config.public_dashboard_url = format!("https://console.{domain}");
+    config.compute.apps_domain = Some(format!("apps.{domain}"));
+    config.compute.registry_host = Some(format!("console.{domain}"));
+    config.auth.domain = Some(format!("auth.{domain}"));
+    config
+}
+
+/// A server gets a domain (self-host.md "Another domain"): what its database holds names the new
+/// addresses, the apps start again with them, and the ones it had go on.
+#[tokio::test]
+async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
+    use oxarium_backend::crypto::Aad;
+    use oxarium_backend::domain::EnvironmentKind;
+    use oxarium_backend::{enduser, repo};
+    const ISSUER: &str = "OXARIUM_AUTH_ISSUER";
+    let mut c = Cluster::start_with(at_an_address).await;
+    let by_address = c.app.state.config.clone();
+    let by_domain = at_domain(&by_address, "example.com");
+    assert!(names::settle(by_address.clone(), &c.app.db).await.former.is_empty(), "the first start remembers them");
+
+    let owner = c.owner.auth.clone();
+    let ws = c.owner.workspace_id;
+    let (project, prod) = c.app.create_project(&owner, ws, "Shop").await;
+    let project_ref = c.project_ref(project).await;
+    let slug: String = sqlx::query_scalar("SELECT slug FROM workspaces WHERE id = $1")
+        .bind(ws)
+        .fetch_one(&c.app.owner_db)
+        .await
+        .unwrap();
+    let issuer = |config: &Config| enduser::issuer(config, &slug).unwrap();
+    let variable = Aad::Variable { environment_id: prod, key: ISSUER };
+    let sealed = c.app.state.keyring.seal(issuer(&by_address).as_bytes(), variable).unwrap();
+    repo::variables::upsert_managed(&c.app.owner_db, prod, ISSUER, &sealed).await.unwrap();
+    let web_was = format!("web-{project_ref}.apps.203-0-113-5.nip.io");
+    let web_now = format!("web-{project_ref}.apps.example.com");
+    let elsewhere = "http://localhost:3000/auth/callback";
+    sqlx::query("INSERT INTO project_auth (project_id, workspace_id, redirect_uris) VALUES ($1, $2, $3)")
+        .bind(project)
+        .bind(ws)
+        .bind([format!("https://{web_was}/auth/callback"), elsewhere.to_owned()])
+        .execute(&c.app.owner_db)
+        .await
+        .unwrap();
+    // Not through the API: it resolves the name, and this address is on no network.
+    sqlx::query("INSERT INTO webhook_endpoints (id, environment_id, url, events) VALUES ($1, $2, $3, '{*}')")
+        .bind(Uuid::now_v7())
+        .bind(prod)
+        .bind(format!("https://{web_was}/hooks?from=oxarium"))
+        .execute(&c.app.owner_db)
+        .await
+        .unwrap();
+    let image = |host: &str| format!("{host}/{project_ref}/web@sha256:{}", "07".repeat(32));
+    c.released(prod, json!({ "web": image("203.0.113.5") }), Some(WEB_ONLY)).await;
+    let before = of_service(&c.desired(&c.node).await, "web")[0].clone();
+    assert_eq!(before["spec"]["env"]["OXARIUM_URL"], format!("https://{web_was}"));
+
+    // It starts again, with a domain. Every part of the data has the new names at once.
+    let config = names::settle(by_domain.clone(), &c.app.db).await;
+    c.start_again(config).await;
+    let changes = "SELECT metadata FROM audit_events WHERE action = 'platform.names_changed' ORDER BY id";
+    let told: Vec<Value> = sqlx::query_scalar(changes).fetch_all(&c.app.owner_db).await.unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(
+        (&told[0]["was"]["console"], &told[0]["now"]["console"]),
+        (&json!("203.0.113.5"), &json!("console.example.com"))
+    );
+    assert_eq!(
+        (&told[0]["variables"], &told[0]["addresses"], &told[0]["environments"]),
+        (&json!(1), &json!(2), &json!(1))
+    );
+    assert_eq!(c.runtime(prod, "web").await["image"], image("console.example.com"));
+    let hook: String =
+        sqlx::query_scalar("SELECT url FROM webhook_endpoints").fetch_one(&c.app.owner_db).await.unwrap();
+    assert_eq!(hook, format!("https://{web_now}/hooks?from=oxarium"));
+    let callbacks: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(redirect_uris) FROM project_auth WHERE project_id = $1")
+            .bind(project)
+            .fetch_all(&c.app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(callbacks, [format!("https://{web_now}/auth/callback"), elsewhere.to_owned()]);
+
+    // The names it had lead here as before; a page opened there has its new address.
+    let routes = c.router.snapshot().await;
+    for (was, now) in [(web_was.as_str(), web_now.as_str()), ("203.0.113.5", "console.example.com")] {
+        let (old, new) = (routes.host(was).unwrap(), routes.host(now).unwrap());
+        assert_eq!(old["moved_to"], format!("https://{now}"), "{old}");
+        assert_eq!(old["service_id"], new["service_id"]);
+        assert!(new.get("moved_to").is_none(), "{new}");
+    }
+    assert_eq!(routes.0["former_apps_domains"], json!(["apps.203-0-113-5.nip.io"]));
+
+    // An app that says its old address in a sign-in gets the answer there.
+    let client = enduser::clients::find(&c.app.state, ws, &project_ref).await.unwrap().unwrap();
+    for host in [&web_was, &web_now] {
+        let callback = format!("https://{host}/auth/callback");
+        assert_eq!(client.redirect_env(&callback), Some(EnvironmentKind::Production), "{callback}");
+        assert!(client.redirect_in(&callback, None) && client.logout_allowed(&format!("https://{host}/")), "{host}");
+        assert_eq!(client.redirect_env(&format!("https://{host}/other")), None);
+    }
+
+    // Until an environment's turn comes its apps run on as they were.
+    c.settle().await;
+    assert_eq!(of_service(&c.desired(&c.node).await, "web")[0]["id"], before["id"]);
+    let state = c.app.state.clone();
+    let restarts = tokio::spawn(async move { names::restart_apps(&state).await });
+    while !restarts.is_finished() {
+        c.settle().await;
+        c.run(&c.node).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    restarts.await.unwrap().unwrap();
+    c.drain_out().await;
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let after = of_service(&desired, "web");
+    assert_eq!(after.len(), 1, "{desired}");
+    assert_ne!(after[0]["id"], before["id"]);
+    let spec = &after[0]["spec"];
+    assert_eq!(spec["image"], image("console.example.com"));
+    assert_eq!(spec["env"]["OXARIUM_URL"], format!("https://{web_now}"));
+    assert_eq!(spec["secret_env"][ISSUER], issuer(&by_domain));
+    // The server's names lead to the server, also those an app may have written down.
+    for name in [web_now.as_str(), &web_was, "console.example.com"] {
+        assert_eq!(spec["hosts"][name], "192.0.2.10", "{name}: {spec}");
+    }
+    assert!(spec["hosts"].get("203.0.113.5").is_none(), "an address needs no name: {spec}");
+
+    // The next start with the same names changes nothing; one with the old ones moves back.
+    let same = names::settle(by_domain, &c.app.db).await;
+    assert_eq!(same.former, c.app.state.config.former);
+    let back = names::settle(by_address, &c.app.db).await;
+    assert_eq!(back.former().map(|names| names.console.as_str()).collect::<Vec<_>>(), ["console.example.com"]);
+    assert_eq!(c.runtime(prod, "web").await["image"], image("203.0.113.5"));
+    let told: Vec<Value> = sqlx::query_scalar(changes).fetch_all(&c.app.owner_db).await.unwrap();
+    assert_eq!(told.len(), 2);
+}
+
+/// Of the names a server had, the last two sets lead to it, each for 90 days.
+#[tokio::test]
+async fn former_names_end() {
+    let app = TestApp::spawn_with(at_an_address).await;
+    let start = async |domain: &str| names::settle(at_domain(&app.state.config, domain), &app.db).await;
+    let domains = |config: &Config| config.former().map(|names| names.apps.clone()).collect::<Vec<_>>();
+    for domain in ["a.test", "b.test", "c.test"] {
+        start(domain).await;
+    }
+    let config = start("d.test").await;
+    assert_eq!(domains(&config), ["apps.c.test", "apps.b.test"]);
+    let left = config.former[0].until - time::OffsetDateTime::now_utc();
+    assert_eq!(left.whole_days(), 89, "{left}");
+    sqlx::query("UPDATE platform_installation SET former_names = jsonb_set(former_names, '{0,until}', $1)")
+        .bind(json!("2026-01-01T00:00:00Z"))
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(domains(&start("d.test").await), ["apps.b.test"]);
 }
 
 /// What a tier allows, what an operator may change, and how resource
