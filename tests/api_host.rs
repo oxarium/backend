@@ -4227,6 +4227,80 @@ async fn the_console_lists_a_projects_accounts_and_shows_one() {
     site.stack.teardown().await;
 }
 
+/// The console adds an account (confirmed by the admin, with a password), invites one (a mail with a link to the
+/// project's API host; again while it is not accepted: 200), refuses an address of this project only, and deletes
+/// with the address typed back. Each change is in the audit log with the person as its actor.
+#[tokio::test]
+async fn the_console_adds_invites_and_deletes_accounts() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let users = format!("/v1/projects/{}/users", site.a_id);
+    let password = "a long console passphrase 7";
+    let r = app
+        .post(&users, &owner.auth, json!({ "email": "Added@Example.test", "invite": false, "password": password }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let added = r.body["id"].as_str().unwrap().to_owned();
+    assert_eq!((r.body["email"].as_str(), r.body["status"].as_str()), (Some("added@example.test"), Some("active")));
+    assert_eq!(r.body["methods"], json!(["email_code", "password"]), "{}", r.text);
+    let signed = site.password_at_a("added@example.test", password).await;
+    assert_eq!(signed.status, StatusCode::OK, "the password works: {}", signed.text);
+    let r = app.post(&users, &owner.auth, json!({ "email": "added@example.test", "invite": false })).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::CONFLICT, Some("email_taken")), "{}", r.text);
+    // An address only B has: added here as any other, nothing told.
+    made_by_key(&site, &site.b, &site.b_secret, "only.b@example.test").await;
+    let r = app.post(&users, &owner.auth, json!({ "email": "only.b@example.test", "invite": false })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    for bad in [
+        json!({ "email": "x@example.test" }),
+        json!({ "email": "x@example.test", "invite": true, "password": password }),
+    ] {
+        let r = app.post(&users, &owner.auth, bad).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    }
+
+    let r = app.post(&users, &owner.auth, json!({ "email": "guest@example.test", "invite": true })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let guest = r.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(r.body["status"], "unconfirmed", "{}", r.text);
+    assert!(r.body["invitation"]["expires_at"].is_string(), "{}", r.text);
+    let (_, link) = site.mail("guest@example.test");
+    assert!(link.starts_with(&format!("https://{}/auth/v1/verify", api_host(&site.a))), "{link}");
+    // The address's own mail limit holds for the console too; past it, invited again.
+    let r = app.post(&users, &owner.auth, json!({ "email": "guest@example.test", "invite": true })).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    site.age_mails().await;
+    let r = app.post(&users, &owner.auth, json!({ "email": "guest@example.test", "invite": true })).await;
+    assert_eq!((r.status, r.body["id"].as_str()), (StatusCode::OK, Some(guest.as_str())), "again: {}", r.text);
+    let r = app.post(&users, &owner.auth, json!({ "email": "added@example.test", "invite": true })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "a confirmed account is not invited: {}", r.text);
+
+    let account = format!("{users}/{added}");
+    let r = app.delete_json(&account, &owner.auth, json!({ "confirm": "someone@example.test" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    let r = app.delete_json(&account, &owner.auth, json!({ "confirm": "ADDED@example.test" })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(app.get(&account, &owner.auth).await.status, StatusCode::NOT_FOUND);
+    let r = app.delete_json(&account, &owner.auth, json!({ "confirm": "added@example.test" })).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    let events: Vec<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT action, actor_type, project_id FROM audit_events WHERE resource_type = 'end_user' \
+          AND action LIKE 'auth.user_%' ORDER BY occurred_at, id",
+    )
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    let console: Vec<&str> =
+        events.iter().filter(|e| e.1 == "account" && e.2 == Some(site.a_id)).map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        console,
+        ["auth.user_created", "auth.user_created", "auth.user_invited", "auth.user_invited", "auth.user_deleted"],
+        "{events:?}"
+    );
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

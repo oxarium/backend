@@ -32,6 +32,27 @@ pub async fn list_project(
     Ok(Json(accounts::list(&state, &caller, path_id(&project_id)?, q).await?))
 }
 
+pub async fn create_account(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path(project_id): Path<String>,
+    ApiJson(req): ApiJson<accounts::CreateRequest>,
+) -> AppResult<impl IntoResponse> {
+    let (status, body) = accounts::create(&state, &caller, path_id(&project_id)?, req).await?;
+    Ok((status, Json(body)))
+}
+
+pub async fn delete_account(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<accounts::DeleteRequest>,
+) -> AppResult<impl IntoResponse> {
+    caller.recent(&state).await?;
+    accounts::delete(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn account(
     State(state): State<AppState>,
     Auth(caller): Auth,

@@ -246,3 +246,25 @@ pub async fn list(conn: &mut Conn, project: Uuid, f: &Filter) -> DbResult<Listed
     let total = results.next().map(rows::<i64>).transpose()?.and_then(|r| r.into_iter().next());
     Ok(Listed { rows: page, total })
 }
+
+/// The SQL of one account's `EndUserAccount` (`$1` the project, `$2` its
+/// id), live: what a change answers.
+pub fn account_sql() -> String {
+    format!(
+        "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {}",
+        account_object("$1::uuid"),
+        live()
+    )
+}
+
+/// The SQL of the holder and the address of a live account (`$1` the
+/// project, `$2` its id).
+pub fn holder_sql() -> String {
+    format!(
+        "SELECT jsonb_build_object('holder', c.user_id, 'email', c.email) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {}",
+        live()
+    )
+}

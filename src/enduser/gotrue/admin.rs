@@ -37,7 +37,7 @@ use crate::state::AppState;
 use crate::wsdb::statement;
 
 pub mod audit;
-mod write;
+pub(crate) mod write;
 
 /// Every admin route and the methods it serves: [`routes`] builds the
 /// router from this list, and the tests walk it.

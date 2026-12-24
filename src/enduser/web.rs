@@ -135,6 +135,34 @@ async fn server_key(
 }
 
 impl Ctx {
+    /// The context of a console call on one project's accounts: as if it
+    /// came to the project's API host (production), from the console
+    /// user's address, without a key. Its mails link there and its limits
+    /// count that address and the project. `None` when the project serves
+    /// no API host (sign-in off, suspended).
+    pub async fn console(state: &AppState, project_ref: &str, raw_ip: Option<IpAddr>) -> AppResult<Option<Self>> {
+        let Some(project) = crate::enduser::api_project(state, project_ref).await? else { return Ok(None) };
+        let Some(origin) = crate::enduser::api_url(&state.config, &project.label) else { return Ok(None) };
+        let tenant = project.tenant.clone();
+        let key = flow::runtime_key(state).await?;
+        let api = ApiHost {
+            project,
+            preview: None,
+            issuer: format!("{origin}/auth/v1"),
+            base: origin,
+            prefix: String::new(),
+        };
+        Ok(Some(Self {
+            macs: Macs::new(key, tenant.workspace_id),
+            tenant,
+            ip: address_key(raw_ip),
+            raw_ip,
+            headers: HeaderMap::new(),
+            api: Some(api),
+            server_key: None,
+        }))
+    }
+
     /// `iss` of the tokens made and read here: the API host's (of its
     /// environment), else the workspace's sign-in host.
     pub fn issuer(&self) -> &str {

@@ -281,6 +281,7 @@ async fn create(
             app_metadata: &app_metadata,
             banned_until,
             audit: Some(("auth.user_created", &told)),
+            by: "key",
         }),
     };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
@@ -789,7 +790,6 @@ async fn invite(
     raw: Option<&str>,
     raw_body: &[u8],
 ) -> Result<Box<serde_json::value::RawValue>, Refused> {
-    let project = project_of(ctx)?;
     let b: InviteBody = body(raw_body)?;
     let email = match b.email.as_deref().filter(|e| !e.is_empty()) {
         None => return Err(bad("Missing email address").into()),
@@ -803,14 +803,95 @@ async fn invite(
     let client = web::client_of(state, ctx, &api.project.project_ref).await?.ok_or_else(super::invalid_api_key)?;
     // Checked before anything is made or sent.
     let redirect = redirect_of(ctx, &client, query(raw).get("redirect_to").map(String::as_str))?;
+    let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
+    let invite = Invite { email: &email, metadata: &metadata, client: &client, redirect };
+    let limited =
+        || Error::new(StatusCode::TOO_MANY_REQUESTS, "over_email_send_rate_limit", "Email rate limit exceeded");
+    match invite_account(state, ctx, Who::Key(&told), &invite, &USER_BY_ID).await {
+        Ok(invited) => Ok(invited.answer.ok_or_else(Error::unavailable)?),
+        Err(InviteFailure::Confirmed) => Err(email_exists().into()),
+        Err(InviteFailure::Limited) => Err(limited().into()),
+        Err(InviteFailure::Mail) => Err(Error::unavailable().into()),
+        Err(InviteFailure::App(err)) => Err(Error::from(err).into()),
+    }
+}
+
+/// Who makes an admin change: the project's key, whose audit event (its
+/// payload) goes into the change's transaction, or a person in the
+/// console, whose event the control plane writes from their session (a row
+/// of the Workspace DB never names a console user).
+#[derive(Clone, Copy)]
+pub(crate) enum Who<'a> {
+    Key(&'a Value),
+    Console,
+}
+
+impl Who<'_> {
+    /// `made_by`, `set_by`: `key` or `admin`.
+    pub(crate) fn by(self) -> &'static str {
+        match self {
+            Who::Key(_) => "key",
+            Who::Console => "admin",
+        }
+    }
+}
+
+/// An invitation: the address, the metadata of a new account, the
+/// project's client and where its link leads.
+pub(crate) struct Invite<'a> {
+    pub email: &'a str,
+    pub metadata: &'a Value,
+    pub client: &'a crate::enduser::clients::Client,
+    pub redirect: String,
+}
+
+/// What [`invite_account`] did: the account's id, whether it is new, and
+/// the answer the caller's SQL read of it.
+pub(crate) struct InvitedAccount {
+    pub id: Uuid,
+    pub new: bool,
+    pub answer: Option<Box<serde_json::value::RawValue>>,
+}
+
+/// Why [`invite_account`] did nothing.
+pub(crate) enum InviteFailure {
+    /// The project has a confirmed account for the address.
+    Confirmed,
+    /// The project's invitations of the hour, or the address's mails.
+    Limited,
+    /// No mail can be sent.
+    Mail,
+    App(crate::error::AppError),
+}
+
+impl From<crate::error::AppError> for InviteFailure {
+    fn from(err: crate::error::AppError) -> Self {
+        Self::App(err)
+    }
+}
+
+impl From<crate::wsdb::DbError> for InviteFailure {
+    fn from(err: crate::wsdb::DbError) -> Self {
+        Self::App(err.into())
+    }
+}
+
+/// Makes an account without a password, or takes the one that is there and
+/// not confirmed, and mails it a sign-in link that lives seven days; the
+/// earlier link no longer works. `answer` is the SQL that reads the account
+/// afterwards, `$1` the project and `$2` its id, in the run that marks the
+/// invitation. The key's `inviteUserByEmail` and the console's invite.
+pub(crate) async fn invite_account(
+    state: &AppState,
+    ctx: &Ctx,
+    who: Who<'_>,
+    i: &Invite<'_>,
+    answer: &str,
+) -> Result<InvitedAccount, InviteFailure> {
+    let project = project_of(ctx).map_err(|_| crate::error::AppError::not_found())?;
     if !invite_allowed(project) {
         crate::enduser::limit_tripped(state, ctx.tenant.workspace_id, "invites");
-        return Err(Error::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "over_email_send_rate_limit",
-            "Email rate limit exceeded",
-        )
-        .into());
+        return Err(InviteFailure::Limited);
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let find = format!(
@@ -821,17 +902,20 @@ async fn invite(
           WHERE c.project_id = $1 AND c.email = $2 AND {consented} AND c.deleted_at IS NULL",
         consented = consented("c"),
     );
-    let found: Option<Invited> = conn.query_opt(&find, params![project, email.as_str()]).await?;
-    let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
-    let id = match found {
-        Some(found) if found.confirmed => return Err(email_exists().into()),
-        Some(found) => found.id,
+    let found: Option<Invited> = conn.query_opt(&find, params![project, i.email]).await?;
+    let (id, new) = match found {
+        Some(found) if found.confirmed => return Err(InviteFailure::Confirmed),
+        Some(found) => (found.id, false),
         None => {
             let none = serde_json::json!({});
+            let audit = match who {
+                Who::Key(told) => Some(("auth.user_created", told)),
+                Who::Console => None,
+            };
             let account = NewAccount {
                 project,
-                email: Some(&email),
-                metadata: &metadata,
+                email: Some(i.email),
+                metadata: i.metadata,
                 password_hash: None,
                 scopes: super::super::SCOPE,
                 preview: false,
@@ -841,16 +925,18 @@ async fn invite(
                     confirm: false,
                     app_metadata: &none,
                     banned_until: None,
-                    audit: Some(("auth.user_created", &told)),
+                    audit,
+                    by: who.by(),
                 }),
             };
-            store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id
+            let made = store::create_account(&mut conn, &ctx.macs, &account).await?;
+            (made.ok_or(InviteFailure::Confirmed)?.id, true)
         }
     };
     drop(conn);
     let flow = LinkFlow {
-        c: client.id().to_owned(),
-        r: redirect,
+        c: i.client.id().to_owned(),
+        r: i.redirect.clone(),
         e: env_of(ctx).as_str().to_owned(),
         ch: None,
         n: false,
@@ -862,7 +948,7 @@ async fn invite(
     };
     let request = CodeRequest {
         code_id: Uuid::now_v7(),
-        email: &email,
+        email: i.email,
         purpose: Purpose::Invite,
         flow: &flow.encode(),
         browser_hash: &token_hash(&new_token()?),
@@ -870,21 +956,14 @@ async fn invite(
         link_minutes: INVITE_LINK_MINUTES,
         project: Some(project),
         lang: ctx.lang(None),
-        app: &client.branding.app_name,
+        app: &i.client.branding.app_name,
         link_path: "/auth/v1/verify",
         note: None,
     };
     match signin::mail_code(state, ctx, &request).await {
-        Ok(store::CodeWritten::Limited) => {
-            return Err(Error::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "over_email_send_rate_limit",
-                "Email rate limit exceeded",
-            )
-            .into());
-        }
+        Ok(store::CodeWritten::Limited) => return Err(InviteFailure::Limited),
         Ok(_) => {}
-        Err(CodeError::Mail) => return Err(Error::unavailable().into()),
+        Err(CodeError::Mail) => return Err(InviteFailure::Mail),
         Err(CodeError::App(err)) => return Err(err.into()),
     }
     // Set by our invite only, again at each one; accepting it keeps it.
@@ -893,17 +972,16 @@ async fn invite(
         "UPDATE auth.consents c SET invited_at = now(), updated_at = now() \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2"
     );
-    let results = conn
-        .run(&[
-            statement(&mark, params![project, id]),
-            audit::event_of_account(project, id, "auth.user_invited", &told),
-            statement(&USER_BY_ID, params![project, id]),
-        ])
-        .await?;
-    let user =
+    let mut statements = vec![statement(&mark, params![project, id])];
+    if let Who::Key(told) = who {
+        statements.push(audit::event_of_account(project, id, "auth.user_invited", told));
+    }
+    statements.push(statement(answer, params![project, id]));
+    let results = conn.run(&statements).await?;
+    let answer =
         results.last().map(rows::<Box<serde_json::value::RawValue>>).transpose()?.and_then(|r| r.into_iter().next());
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
-    Ok(user.ok_or_else(Error::unavailable)?)
+    Ok(InvitedAccount { id, new, answer })
 }
 
 #[derive(Deserialize, Default)]
@@ -1039,6 +1117,7 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
                     app_metadata: &none,
                     banned_until: None,
                     audit: Some(("auth.user_created", &told)),
+                    by: "key",
                 }),
             };
             store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id

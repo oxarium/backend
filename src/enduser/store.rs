@@ -90,7 +90,7 @@ fn token_account(project: &str, preview: &str) -> String {
 /// the time it was made: no `last_sign_in_at`, as GoTrue leaves it out, so
 /// apps can list who never came.
 const LAST_SIGN_IN: &str =
-    "CASE WHEN c.made_by = 'key' AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
+    "CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
 /// What GoTrue keeps in `user_metadata` of an account a key made: only
 /// `email_verified` (nothing for an invite not yet accepted), beside what
 /// the caller gave; people copy it into their own tables.
@@ -104,7 +104,7 @@ fn account_fields(project: &str, preview: &str) -> String {
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
                    'created_at', c.granted_at, 'last_sign_in_at', {last_sign_in}, 'updated_at', c.updated_at, \
                    'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
-                   'user_metadata', CASE WHEN c.made_by = 'key' THEN {key_made} \
+                   'user_metadata', CASE WHEN c.made_by IN ('key', 'admin') THEN {key_made} \
                                          WHEN c.email IS NOT NULL AND {open} \
                                          THEN jsonb_build_object('sub', coalesce(c.subject, u.id)::text, \
                                                   'email', c.email, \
@@ -123,7 +123,8 @@ fn account_fields(project: &str, preview: &str) -> String {
                                WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
                                  AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
                                ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)) \
-                 - CASE WHEN c.made_by = 'key' AND c.last_seen_at = c.granted_at THEN 'last_sign_in_at' ELSE '' END \
+                 - CASE WHEN c.made_by IN ('key', 'admin') AND c.last_seen_at = c.granted_at \
+                        THEN 'last_sign_in_at' ELSE '' END \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
         last_sign_in = LAST_SIGN_IN,
@@ -1135,6 +1136,9 @@ pub struct KeyAccount<'a> {
     /// The audit event of the key's call (its action and payload), in the
     /// account's transaction.
     pub audit: Option<(&'static str, &'a Value)>,
+    /// Who made it: `key`, or `admin` (a person in the console). Its
+    /// `made_by` and its password's `set_by`.
+    pub by: &'static str,
 }
 
 /// The identity a provider's account is made with: key, issuer (`None`
@@ -1206,8 +1210,14 @@ pub async fn create_account(
          ON CONFLICT DO NOTHING";
     let (provider, issuer, subject) = outside.unwrap_or_default();
     let none = serde_json::json!({});
-    let key =
-        a.key.unwrap_or(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None, audit: None });
+    let key = a.key.unwrap_or(KeyAccount {
+        id: None,
+        confirm: false,
+        app_metadata: &none,
+        banned_until: None,
+        audit: None,
+        by: "key",
+    });
     // A ban is kept for an address: an anonymous account has none to get back.
     let (give_back, give_params) = match a.email {
         Some(email) => give_back_bans(macs, email, Some(a.project)),
@@ -1229,10 +1239,10 @@ pub async fn create_account(
                 key.confirm,
                 key.app_metadata.to_string(),
                 key.banned_until,
-                a.key.map(|_| "key")
+                a.key.map(|k| k.by)
             ],
         ),
-        statement(&password, params![holder, a.project, a.password_hash, a.key.map(|_| "key")]),
+        statement(&password, params![holder, a.project, a.password_hash, a.key.map(|k| k.by)]),
         statement(&give_back, give_params),
         statement(confirm, params![holder, a.project, outside.is_some(), provider, issuer, subject]),
         statement(

@@ -465,7 +465,7 @@ fn env_of(ctx: &Ctx) -> EnvironmentKind {
 /// Where a magic link ends: `redirect_to` when it is a redirect URI of the
 /// path's environment; without one, production's first registered URI, else
 /// the environment's first `/auth/callback`.
-fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Result<String, Error> {
+pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Result<String, Error> {
     let preview = ctx.preview();
     if let Some(uri) = asked.filter(|u| !u.is_empty()) {
         if !client.redirect_in(uri, preview) {
