@@ -111,14 +111,6 @@ pub async fn owner_at_blocked(state: &AppState, key: &str) -> AppResult<Option<A
     key_owner(state, key).await
 }
 
-/// Whether `key` is a secret key of the project `project_ref` of the
-/// workspace, sent from a blocked address ([`owner_at_blocked`]): what
-/// passes it at `/token`.
-pub async fn known_key(state: &AppState, workspace_id: Uuid, project_ref: &str, key: &str) -> AppResult<bool> {
-    let owner = owner_at_blocked(state, key).await?;
-    Ok(owner.is_some_and(|o| o.workspace_id == workspace_id && o.project_ref == project_ref))
-}
-
 /// The environment a secret key belongs to, from a cache of 10 seconds.
 pub async fn key_owner(state: &AppState, key: &str) -> AppResult<Option<Arc<SecretKeyOwner>>> {
     let hash = sha256(key.as_bytes());

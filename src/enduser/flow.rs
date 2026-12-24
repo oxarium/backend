@@ -200,6 +200,14 @@ pub struct Flow {
     /// `production` or `preview`: the environment of the redirect URI.
     #[serde(rename = "e")]
     pub env: String,
+    /// The issuer that answers this flow, when it is the project's
+    /// (`/oauth/authorize`), not the workspace's (`/authorize`, until 0.1.0).
+    #[serde(rename = "i", default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// With the project's issuer: the preview at whose address the code is
+    /// redeemed.
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Uuid>,
     /// `prompt=login` or `max_age` asked for a fresh sign-in.
     #[serde(rename = "f", default)]
     pub fresh: bool,
@@ -298,6 +306,8 @@ mod tests {
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             scope: "openid email".into(),
             env: "production".into(),
+            issuer: None,
+            preview: None,
             fresh: false,
             login_hint: None,
             locale: None,
