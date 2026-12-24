@@ -505,31 +505,36 @@ impl Configured {
         back: &Callback<'_>,
         now: i64,
     ) -> Result<Value, Error> {
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("grant_type", "authorization_code")
-            .append_pair("code", back.code)
-            .append_pair("redirect_uri", back.redirect_uri)
-            .append_pair("code_verifier", &back.pending.verifier)
-            .append_pair("client_id", &self.client_id);
-        let missing = || Error::unavailable("the client's secret is not there");
-        let mut basic = None;
-        match self.record.client_auth {
-            ClientAuth::Post => {
-                form.append_pair("client_secret", &self.client_secret(state, workspace_id).ok_or_else(missing)?);
+        // The serializer is not `Send`: it ends before the call is awaited.
+        let (body, basic) = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "authorization_code")
+                .append_pair("code", back.code)
+                .append_pair("redirect_uri", back.redirect_uri)
+                .append_pair("code_verifier", &back.pending.verifier)
+                .append_pair("client_id", &self.client_id);
+            let missing = || Error::unavailable("the client's secret is not there");
+            let mut basic = None;
+            match self.record.client_auth {
+                ClientAuth::Post => {
+                    form.append_pair("client_secret", &self.client_secret(state, workspace_id).ok_or_else(missing)?);
+                }
+                ClientAuth::Basic => {
+                    // RFC 6749 section 2.3.1: both form-encoded first.
+                    let secret = self.client_secret(state, workspace_id).ok_or_else(missing)?;
+                    let encode = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+                    let pair = format!("{}:{}", encode(&self.client_id), encode(&secret));
+                    basic = Some(format!("Basic {}", BASE64.encode(pair.as_bytes())));
+                }
+                ClientAuth::AppleJwt => {
+                    let secret = self.apple_secret(state, workspace_id, now).ok_or_else(missing)?;
+                    form.append_pair("client_secret", &secret);
+                }
             }
-            ClientAuth::Basic => {
-                // RFC 6749 section 2.3.1: both form-encoded first.
-                let secret = self.client_secret(state, workspace_id).ok_or_else(missing)?;
-                let encode = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-                let pair = format!("{}:{}", encode(&self.client_id), encode(&secret));
-                basic = Some(format!("Basic {}", BASE64.encode(pair.as_bytes())));
-            }
-            ClientAuth::AppleJwt => {
-                form.append_pair("client_secret", &self.apple_secret(state, workspace_id, now).ok_or_else(missing)?);
-            }
-        }
-        let mut call = Request::post(endpoint, "application/x-www-form-urlencoded", form.finish())
-            .header("accept", "application/json");
+            (form.finish(), basic)
+        };
+        let mut call =
+            Request::post(endpoint, "application/x-www-form-urlencoded", body).header("accept", "application/json");
         call.timeout = TIMEOUT;
         call.max_bytes = ANSWER_MAX;
         if let Some(basic) = basic {
