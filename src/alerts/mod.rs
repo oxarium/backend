@@ -176,29 +176,37 @@ SELECT e.workspace_id, w.id::text AS key, 'webhook' AS target_type, w.id::text A
             FROM (SELECT status, attempts FROM webhook_deliveries d
                    WHERE d.endpoint_id = w.id ORDER BY created_at DESC, id DESC LIMIT 10) x))";
 
-/// Failed; or awake without a base backup for 26 hours; or (paid) its WAL
-/// archiving fails.
+/// Failed; or awake without a base backup for 26 hours; or its changes have
+/// not reached the backup storage for 15 minutes while archiving fails (one
+/// failed upload is tried again within a minute and alerts nobody). The last
+/// one for paid databases and for every database of a one-server install,
+/// whose `system` node nobody else watches.
 const DATABASE_FAILED: &str = "\
 SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text AS target_id,
        d.ref AS target_name, d.project_id, d.environment_id,
        CASE WHEN d.status::text = 'failed'
                  THEN format('Database %s failed (%s)', d.ref, coalesce(d.status_message, 'unknown'))
-            WHEN d.tier::text = 'paid' AND i.postgres->>'archive_failing' = 'true'
-                 THEN format('Database %s cannot archive its WAL', d.ref)
+            WHEN a.failing
+                 THEN format('Database %s cannot write its changes to the backup storage', d.ref)
             ELSE format('Database %s has no backup newer than 26 hours', d.ref)
        END AS summary,
-       jsonb_build_object('status', d.status::text, 'reason', d.status_message, 'last_backup_at', b.last) AS details
+       jsonb_build_object('status', d.status::text, 'reason', d.status_message, 'last_backup_at', b.last,
+                          'last_archived_wal_at', a.last) AS details
   FROM databases d
   LEFT JOIN environments e ON e.id = d.environment_id
   LEFT JOIN instances i ON i.id = d.instance_id
+  LEFT JOIN nodes n ON n.id = i.node_id
   LEFT JOIN LATERAL (SELECT max(finished_at) AS last FROM database_backups WHERE database_id = d.id) b ON true
+  CROSS JOIN LATERAL (
+       SELECT w.last, i.postgres->>'archive_failing' = 'true' AND (d.tier::text = 'paid' OR n.pool::text = 'system')
+                      AND coalesce(w.last, d.created_at) < now() - interval '15 minutes' AS failing
+         FROM (SELECT (i.postgres->>'last_archived_wal_at')::timestamptz AS last) w) a
  WHERE d.deleted_at IS NULL AND d.status::text NOT IN ('archived', 'deleting')
    AND (e.id IS NULL OR e.kind = 'production')
    AND (d.status::text = 'failed'
         OR (d.status::text = 'ready' AND i.state = 'running' AND d.created_at < now() - interval '26 hours'
             AND coalesce(b.last, d.created_at) < now() - interval '26 hours')
-        OR (d.status::text = 'ready' AND d.tier::text = 'paid' AND i.state = 'running'
-            AND i.postgres->>'archive_failing' = 'true'))";
+        OR (d.status::text = 'ready' AND i.state = 'running' AND a.failing))";
 
 const PAYMENT_CONNECTION_ERROR: &str = "\
 SELECT c.workspace_id, c.id::text AS key, 'payment_connection' AS target_type, c.id::text AS target_id,

@@ -1678,6 +1678,48 @@ async fn tier_change_resizes_in_place_and_never_stops_a_database_with_nowhere_to
 
 // ====================================================================== delete
 
+/// A one-server install has nobody else who watches the backup storage: a
+/// database whose changes have not reached it for 15 minutes raises
+/// `database_failed` there, whatever its tier (insights.md). One failed upload
+/// does not, and a free database of a larger fleet does not either.
+#[tokio::test]
+async fn a_backup_storage_that_takes_nothing_alerts_on_a_one_server_install() {
+    let c = Cluster::start().await;
+    let auth = &c.owner.auth;
+    let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let (id, db_ref) = (uuid_at(&db, "/id"), db["ref"].as_str().unwrap().to_owned());
+    let archived = |minutes: i64, failing: bool| {
+        let at = (time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes)).replace_nanosecond(0).unwrap();
+        let mut block = c.pg_block.lock().unwrap();
+        block["last_archived_wal_at"] = json!(at.format(&time::format_description::well_known::Rfc3339).unwrap());
+        block["archive_failing"] = json!(failing);
+    };
+    let firing = || async {
+        c.converge(&c.db_node).await;
+        oxarium_backend::alerts::pass(&c.app.state).await.unwrap();
+        let sql = "SELECT summary FROM alerts WHERE rule = 'database_failed' AND status = 'firing' AND target_id = $1";
+        sqlx::query_scalar::<_, String>(sql).bind(id.to_string()).fetch_all(&c.app.db).await.unwrap()
+    };
+
+    archived(20, true);
+    assert!(firing().await.is_empty(), "a free database on a node of a fleet");
+    sqlx::query("UPDATE nodes SET pool = 'system' WHERE id = $1")
+        .bind(c.db_node.node_id.unwrap())
+        .execute(&c.app.owner_db)
+        .await
+        .unwrap();
+    archived(5, true);
+    assert!(firing().await.is_empty(), "one failed upload");
+    archived(20, false);
+    assert!(firing().await.is_empty(), "nothing to archive");
+    archived(20, true);
+    assert_eq!(firing().await, [format!("Database {db_ref} cannot write its changes to the backup storage")]);
+    archived(0, false);
+    assert!(firing().await.is_empty(), "resolved with the next upload");
+    c.drop_test_databases().await;
+}
+
 /// The kernel's OOM killer hit Postgres (PlanetScale notes, action 31): the
 /// agent reports its cgroup's `oom_kill` count; a rise is an audit event
 /// with what ran then (ids and durations, never query text).
