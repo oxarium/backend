@@ -48,7 +48,8 @@ jobs:
           docker run --rm -v "$PWD:/w" -w /w "$image" sh -euc '
             rustup component add llvm-tools >/dev/null 2>&1
             tools=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
-            "$tools/llvm-profdata" merge -o /tmp/merged.profdata profile/*.profraw
+            # A process that had only begun when the profile was taken leaves an empty file.
+            find profile -name "*.profraw" -size +0 -exec "$tools/llvm-profdata" merge -o /tmp/merged.profdata {} +
             "$tools/llvm-profdata" show --all-functions /tmp/merged.profdata > /tmp/functions.txt
             awk "/^  [^ ]/ { name = substr(\$0, 3); sub(/:\$/, \"\", name); next }
                  /^    Function count: / { if (\$3 + 0 > 0) print name }" /tmp/functions.txt |
