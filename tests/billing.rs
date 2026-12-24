@@ -207,7 +207,9 @@ async fn midtrans_qris_from_checkout_to_refund() {
     // No key, a wrong key, another host: nothing.
     let r = shop.send(shop.request(Method::POST, "/v1/checkouts", None).body(Body::empty()).unwrap()).await;
     r.assert(StatusCode::UNAUTHORIZED, "");
-    let wrong = format!("{}x", &shop.key[..shop.key.len() - 1]);
+    // The last character changed, never to itself.
+    let last = if shop.key.ends_with('x') { 'y' } else { 'x' };
+    let wrong = format!("{}{last}", &shop.key[..shop.key.len() - 1]);
     let req = shop.request(Method::GET, "/v1/payments", Some(&wrong)).body(Body::empty()).unwrap();
     shop.send(req).await.assert(StatusCode::UNAUTHORIZED, "");
 
