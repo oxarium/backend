@@ -3605,3 +3605,121 @@ async fn an_apps_provider_flow_ends_at_the_app_with_a_code_tokens_or_an_error() 
     assert!(to.contains("error=access_denied&error_code=signup_disabled"), "{to}");
     assert_eq!(site.stack.scalar(accounts).await, before);
 }
+
+/// A GitHub login whose address has an account in the project (auth.md "Phase A provider calls (A6)", who
+/// signs in 4): no session before a code mailed to the address, typed on A3's page in the browser that left,
+/// which names the app and offers no password; the code is no `verifyOtp` code. Then the identity is the
+/// person's and the flow ends at the app with a refresh, after the form post.
+#[tokio::test]
+async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_apps_github_login() {
+    let github = common::github::GitHub::start().await;
+    let (origin, host) = (github.base.clone(), github.host().to_owned());
+    let site = site_with(move |vars| {
+        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
+        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
+                                       "client_secret": "gh-secret" }] });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    let api = api_host(&site.a);
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let query =
+        format!("provider=github&redirect_to={}&code_challenge={challenge}&code_challenge_method=s256", enc(CALLBACK));
+    let r = site.call(&api, Method::GET, &format!("/auth/v1/authorize?{query}"), &[], None).await;
+    let start = r.headers["location"].to_str().unwrap().replace(&format!("https://{HOST}"), "");
+    let r = site.call(HOST, Method::GET, &start, &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let cookies: Vec<String> = r
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let cookies = cookies.join("; ");
+    let answer = github.approve(r.headers["location"].to_str().unwrap(), 777, EMAIL, true);
+    let grants = "SELECT count(*) FROM auth_private.grants";
+    let before = site.stack.scalar(grants).await;
+
+    // The page: the address, the code, no password; no session and no code for the app yet.
+    let page = site
+        .call(HOST, Method::GET, &format!("/signin/github/callback?{answer}"), &[("cookie", cookies.as_str())], None)
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.text.contains("Connect your GitHub account") && page.text.contains(EMAIL), "{}", page.text);
+    assert!(!page.text.contains("name=\"password\""), "an app's flow offers no password: {}", page.text);
+    assert!(page.headers.get("location").is_none());
+    assert_eq!(site.stack.scalar(grants).await, before);
+    let field = |html: &str, name: &str| {
+        let marker = format!("name=\"{name}\" value=\"");
+        let from = html.find(&marker).unwrap_or_else(|| panic!("no {name} in {html}")) + marker.len();
+        html[from..from + html[from..].find('"').unwrap()].replace("&amp;", "&")
+    };
+    let post = |path: &'static str, form: Vec<(&'static str, String)>| {
+        let (site, cookies) = (&site, cookies.clone());
+        async move {
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+                .finish();
+            let headers = [("cookie", cookies.as_str()), ("content-type", "application/x-www-form-urlencoded")];
+            site.call_from("203.0.113.7:40000", HOST, Method::POST, path, &headers, Some(body)).await
+        }
+    };
+    let (csrf, link) = (field(&page.text, "csrf"), field(&page.text, "link"));
+
+    // The pages' password does not open an app's flow, even posted by hand.
+    let form =
+        vec![("csrf", csrf.clone()), ("flow", String::new()), ("link", link.clone()), ("password", PASSWORD.into())];
+    let r = post("/signin/provider/link", form).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(site.stack.scalar(grants).await, before);
+
+    let sent = post("/signin/provider/link/code", vec![("csrf", csrf), ("flow", String::new()), ("link", link)]).await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text);
+    assert!(!sent.text.contains("view=signin"), "no way back to the pages: {}", sent.text);
+    let mail = site
+        .stack
+        .app
+        .state
+        .mailer
+        .captured()
+        .into_iter()
+        .rev()
+        .find(|m| m.to == EMAIL && code_of(&m.text).is_some())
+        .expect("the code's mail");
+    let code = code_of(&mail.text).unwrap().to_owned();
+    assert!(mail.subject.contains("Connect GitHub to your Shop account"), "{}", mail.subject);
+
+    // Typed into the app instead, it is no code: as any wrong one, and it still works on the page.
+    let verify = json!({ "email": EMAIL, "token": code, "type": "email" });
+    let r = site.call(&api, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("otp_expired")), "{}", r.text);
+
+    let form = vec![
+        ("csrf", field(&sent.text, "csrf")),
+        ("flow", String::new()),
+        ("link", field(&sent.text, "link")),
+        ("code_id", field(&sent.text, "code_id")),
+        ("code", code),
+    ];
+    let r = post("/signin/provider/link/verify", form).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(r.headers.contains_key("x-test-refreshed"), "a refresh after the form post, no redirect");
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    assert!(to.as_str().starts_with(&format!("{CALLBACK}?code=")), "{to}");
+    let code = to.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let exchange = json!({ "auth_code": code, "code_verifier": verifier });
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["email"], EMAIL, "{}", r.text);
+    let person = format!(
+        "SELECT count(*) FROM auth.identities i JOIN auth.users u ON u.id = i.user_id \
+          WHERE i.provider = 'github' AND i.subject = '777' AND i.project_id IS NULL AND u.email = '{EMAIL}'"
+    );
+    assert_eq!(site.stack.scalar(&person).await, 1, "the identity is the person's");
+}

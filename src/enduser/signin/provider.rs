@@ -235,7 +235,7 @@ pub async fn callback(
     }
     // An app's flow ends at the app, never on these pages.
     if let Some(app) = &pending.app {
-        let answer = app_callback(&state, &ctx, lang, &q, &pending, app).await;
+        let answer = app_callback(&state, &ctx, lang, &q, (pre.as_str(), &pending), app).await;
         return web::with_cookies(answer, &[clear]);
     }
     let c = match context(&state, &ctx, Some(&pending.flow), None).await {
@@ -314,7 +314,7 @@ async fn app_callback(
     ctx: &Ctx,
     lang: crate::enduser::pages::Lang,
     q: &std::collections::HashMap<String, String>,
-    pending: &Pending,
+    (pre, pending): (&str, &Pending),
     app: &AppFlow,
 ) -> Response {
     let (app_ctx, client) = match oauth::app_of(state, ctx, app).await {
@@ -354,26 +354,27 @@ async fn app_callback(
             return fail(Failed::Provider);
         }
     };
-    app_signed_in(state, &app_ctx, &client, app, &person, &name).await
+    app_signed_in(state, (ctx, &app_ctx), &client, (pre, app), &person, &name).await
 }
 
 /// Who the person of an app's flow is ([`known`] in the app's place), and
-/// the end at the app: its session, or why there is none.
+/// the end at the app: its session, why there is none, or A3's code page
+/// for the address, in this browser.
 async fn app_signed_in(
     state: &AppState,
-    app_ctx: &Ctx,
+    (ctx, app_ctx): (&Ctx, &Ctx),
     client: &Client,
-    app: &AppFlow,
+    (pre, app): (&str, &AppFlow),
     person: &Person,
     name: &str,
 ) -> Response {
-    let fail = |failed: Failed| match oauth::failed_location(app, name, &failed) {
+    let to_app = |location: Option<String>| match location {
         Some(location) => see_other(&location, &[]),
-        None => message_page(app_ctx, Some(client), app_ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
+        None => message_page(ctx, Some(client), ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
     };
     let mut conn = match connect(state, app_ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
-        Err(_) => return fail(Failed::Unavailable),
+        Err(_) => return to_app(oauth::failed_location(app, name, &Failed::Unavailable)),
     };
     let place = Place::App {
         project: client.row.project_id,
@@ -381,28 +382,116 @@ async fn app_signed_in(
         preview: app.preview.is_some(),
     };
     let user = match known(&mut conn, &app_ctx.macs, person, place).await {
-        Ok(Known::Account(user) | Known::Linked(user)) if user.active() => user,
-        Ok(Known::Created(user)) => user,
-        Ok(Known::Account(_) | Known::Linked(_) | Known::Banned) => return fail(Failed::Denied("user_banned")),
-        Ok(Known::Closed) => return fail(Failed::Denied("signup_disabled")),
-        // The code page of an app's flow is not served yet.
-        Ok(Known::NoAddress | Known::Exists | Known::Unproven) => {
-            return fail(Failed::Denied("provider_email_needs_verification"));
+        Ok(Known::Account(user) | Known::Linked(user)) if user.active() => Ok(user),
+        Ok(Known::Created(user)) => Ok(user),
+        Ok(Known::Account(_) | Known::Linked(_) | Known::Banned) => Err(Failed::Denied("user_banned")),
+        Ok(Known::Closed) => Err(Failed::Denied("signup_disabled")),
+        Ok(Known::NoAddress) => Err(Failed::Denied("provider_email_needs_verification")),
+        // The address is proven by a code first: the page names the app,
+        // the provider and the address, and its form ends at the app.
+        Ok(Known::Exists | Known::Unproven) => {
+            let mut person = person.clone();
+            person.app = Some(app.clone());
+            let c = match context(state, ctx, None, Some(&client.id().to_owned())).await {
+                Ok(c) => c,
+                Err(page) => return page,
+            };
+            return link_page(ctx, &c, pre, &person, name, &mut conn, None, StatusCode::OK).await;
         }
         Err(err) => {
             tracing::warn!(workspace = %app_ctx.tenant.workspace_id, error = %err, "app provider sign-in");
-            return fail(Failed::Unavailable);
+            Err(Failed::Unavailable)
         }
     };
+    let location = match user {
+        Ok(user) => app_finish(state, app_ctx, &mut conn, client, app, &user).await,
+        Err(failed) => Err(failed),
+    };
+    to_app(location.or_else(|failed| oauth::failed_location(app, name, &failed).ok_or(())).ok())
+}
+
+/// The session of `user` for the app of the flow, and where its end is.
+async fn app_finish(
+    state: &AppState,
+    app_ctx: &Ctx,
+    conn: &mut Conn,
+    client: &Client,
+    app: &AppFlow,
+    user: &User,
+) -> Result<String, Failed> {
     let back_to = app.redirect();
     let end = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: app.challenge.as_deref(), amr: "oauth" };
-    match app_end(state, app_ctx, &mut conn, client, &user, &end, None).await {
-        Ok(location) => see_other(&location, &[]),
+    match app_end(state, app_ctx, conn, client, user, &end, None).await {
+        Ok(location) => Ok(location),
         // A closed project that the person has no account in, as GoTrue's
         // `signup_disabled`; a ban of the project.
-        Err(err) if err.code() == "otp_expired" => fail(Failed::Denied("signup_disabled")),
-        Err(err) if err.code() == "user_banned" => fail(Failed::Denied("user_banned")),
-        Err(_) => fail(Failed::Unavailable),
+        Err(err) if err.code() == "otp_expired" => Err(Failed::Denied("signup_disabled")),
+        Err(err) if err.code() == "user_banned" => Err(Failed::Denied("user_banned")),
+        Err(_) => Err(Failed::Unavailable),
+    }
+}
+
+/// The app of a link form's person, when it came in an app's flow: its
+/// API host's context and client, and the page's context for that app;
+/// the expired page when the app went away.
+async fn app_of_person(
+    state: &AppState,
+    ctx: &Ctx,
+    p: &Person,
+    c: Context,
+) -> Result<(Context, Option<(Ctx, std::sync::Arc<Client>)>), Response> {
+    let Some(app) = &p.app else { return Ok((c, None)) };
+    let (app_ctx, client) = match oauth::app_of(state, ctx, app).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Err(message_page(ctx, None, c.lang, StatusCode::BAD_REQUEST, T::Expired)),
+        Err(err) => return Err(failure_page(ctx, c.lang, err)),
+    };
+    let c = context(state, ctx, None, Some(&client.id().to_owned())).await?;
+    Ok((c, Some((app_ctx, client))))
+}
+
+/// The code proved the address of an app's flow: then as an address the
+/// provider owns (a sign-in with proof; the identity becomes the
+/// person's), and the end at the app. A form post ends there with a
+/// refresh page.
+async fn app_verified(
+    state: &AppState,
+    (ctx, app_ctx): (&Ctx, &Ctx),
+    client: &Client,
+    c: &Context,
+    conn: &mut Conn,
+    p: &Person,
+) -> Response {
+    let Some(app) = &p.app else { return message_page(ctx, None, c.lang, StatusCode::BAD_REQUEST, T::Expired) };
+    let name = name_of(c, p);
+    let email = p.email.as_deref().unwrap_or("");
+    let open = crate::enduser::gotrue::signup_open(app_ctx, client);
+    let project = Some(client.row.project_id);
+    let user = match store::user_by_verified_email(conn, &ctx.macs, email, open, "email", project).await {
+        Ok(Some(_)) => match link(conn, p).await {
+            Ok(Some(user)) if user.active() => Ok(user),
+            Ok(Some(_)) => Err(Failed::Denied("user_banned")),
+            Ok(None) => Err(Failed::Denied("identity_already_exists")),
+            Err(_) => Err(Failed::Unavailable),
+        },
+        Ok(None) => Err(Failed::Denied("signup_disabled")),
+        Err(_) => Err(Failed::Unavailable),
+    };
+    let location = match user {
+        Ok(user) => app_finish(state, app_ctx, conn, client, app, &user).await,
+        Err(failed) => Err(failed),
+    };
+    match location.or_else(|failed| oauth::failed_location(app, &name, &failed).ok_or(())) {
+        Ok(location) => web::to_app(ctx, c.lang, &location, &[]),
+        Err(()) => message_page(ctx, Some(client), c.lang, StatusCode::BAD_REQUEST, T::BadRequest),
+    }
+}
+
+/// Where a link form may end: an app's flow at the app, else the page's.
+fn targets(c: &Context, p: &Person) -> Vec<String> {
+    match &p.app {
+        Some(app) => crate::enduser::pages::form_target(&app.redirect).into_iter().collect(),
+        None => c.form_targets(),
     }
 }
 
@@ -645,7 +734,9 @@ async fn link_page(
     let email = p.email.as_deref().unwrap_or("");
     // The password is offered only where the provider called the address
     // verified; otherwise the page is the same whoever has the address.
-    let has_password = p.email_verified
+    // An app's flow proves the address with the code only.
+    let has_password = p.app.is_none()
+        && p.email_verified
         && conn
             .query_one::<Value>(
                 "SELECT jsonb_build_object('p', EXISTS (SELECT 1 FROM auth.users u JOIN auth_private.passwords pw \
@@ -680,8 +771,10 @@ async fn link_page(
     page.form("/signin/provider/link/code", &csrf, &hidden);
     page.button(page.t(T::SendCode), None, has_password);
     page.end_form();
-    page.link(&c.href("signin"), page.t(T::StartOver));
-    html_to(status, page.render(&title, &ctx.brand(c.client.as_deref())), &c.form_targets())
+    if p.app.is_none() {
+        page.link(&c.href("signin"), page.t(T::StartOver));
+    }
+    html_to(status, page.render(&title, &ctx.brand(c.client.as_deref())), &targets(c, p))
 }
 
 /// The person of a link form, still fresh and with an address.
@@ -723,7 +816,9 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
         Ok(post) => post,
         Err(page) => return page,
     };
-    let Some(p) = person_of(&ctx, &pre, &form) else {
+    // An app's flow proves the address with the code only: a password of
+    // the workspace's pages opens nothing there.
+    let Some(p) = person_of(&ctx, &pre, &form).filter(|p| p.app.is_none()) else {
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::Expired);
     };
     let name = name_of(&c, &p);
@@ -766,14 +861,25 @@ pub async fn link_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> 
     let Some(p) = person_of(&ctx, &pre, &form) else {
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::Expired);
     };
+    let (c, app) = match app_of_person(&state, &ctx, &p, c).await {
+        Ok(found) => found,
+        Err(page) => return page,
+    };
+    // Whose code it is: the workspace's pages, or the app's project.
+    let (allow_new, place) = match &app {
+        Some((app_ctx, client)) => {
+            (crate::enduser::gotrue::signup_open(app_ctx, client), client.branding.app_name.clone())
+        }
+        None => (c.signup_open(&ctx), ctx.tenant.workspace_name.clone()),
+    };
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
     let code_id = Uuid::now_v7();
-    match send_code(&state, &ctx, &c, &mut conn, &pre, &p, code_id).await {
+    match send_code(&state, &ctx, (&c, allow_new, place.as_str()), &mut conn, &pre, &p, code_id).await {
         // Not sent (limits): the same page; the code just never arrives.
-        Ok(()) => code_page(&ctx, &c, &pre, &form, code_id, None, StatusCode::OK),
+        Ok(()) => code_page(&ctx, &c, (pre.as_str(), &p), &form, code_id, None, StatusCode::OK),
         Err(err) => failure_page(&ctx, c.lang, err),
     }
 }
@@ -781,7 +887,7 @@ pub async fn link_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> 
 async fn send_code(
     state: &AppState,
     ctx: &Ctx,
-    c: &Context,
+    (c, allow_new, place): (&Context, bool, &str),
     conn: &mut Conn,
     pre: &str,
     p: &Person,
@@ -812,7 +918,7 @@ async fn send_code(
             flow: &link_flow(p),
             // An unknown address gets it when sign-up is open: the code then
             // makes the person (`link_verify`).
-            allow_new: c.signup_open(ctx),
+            allow_new,
             link_minutes: store::CODE_MINUTES,
             project: None,
         },
@@ -824,12 +930,12 @@ async fn send_code(
     let name = name_of(c, p);
     let (subject, intro, valid) = match c.lang {
         crate::enduser::pages::Lang::En => (
-            format!("Connect {name} to your {} account", ctx.tenant.workspace_name),
+            format!("Connect {name} to your {place} account"),
             format!("Use this code to connect your {name} account:"),
             "The code is valid for 10 minutes. If you did not ask for it, you can ignore this email.",
         ),
         crate::enduser::pages::Lang::Id => (
-            format!("Hubungkan {name} ke akun {} Anda", ctx.tenant.workspace_name),
+            format!("Hubungkan {name} ke akun {place} Anda"),
             format!("Gunakan kode ini untuk menghubungkan akun {name} Anda:"),
             "Kode berlaku 10 menit. Jika Anda tidak memintanya, abaikan email ini.",
         ),
@@ -841,7 +947,7 @@ async fn send_code(
 fn code_page(
     ctx: &Ctx,
     c: &Context,
-    pre: &str,
+    (pre, p): (&str, &Person),
     form: &std::collections::HashMap<String, String>,
     code_id: Uuid,
     error: Option<T>,
@@ -868,8 +974,10 @@ fn code_page(
     );
     page.button(page.t(T::Verify), None, false);
     page.end_form();
-    page.link(&c.href("signin"), page.t(T::StartOver));
-    html_to(status, page.render(title, &ctx.brand(c.client.as_deref())), &c.form_targets())
+    if p.app.is_none() {
+        page.link(&c.href("signin"), page.t(T::StartOver));
+    }
+    html_to(status, page.render(title, &ctx.brand(c.client.as_deref())), &targets(c, p))
 }
 
 /// `POST /signin/provider/link/verify` (`link`, `code_id`, `code`).
@@ -881,10 +989,14 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     let Some(p) = person_of(&ctx, &pre, &form) else {
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::Expired);
     };
+    let (c, app) = match app_of_person(&state, &ctx, &p, c).await {
+        Ok(found) => found,
+        Err(page) => return page,
+    };
     let email = p.email.clone().unwrap_or_default();
     let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
     let code = form.get("code").map(|c| c.trim().to_owned()).unwrap_or_default();
-    let wrong = || code_page(&ctx, &c, &pre, &form, code_id, Some(T::BadCode), StatusCode::UNAUTHORIZED);
+    let wrong = || code_page(&ctx, &c, (pre.as_str(), &p), &form, code_id, Some(T::BadCode), StatusCode::UNAUTHORIZED);
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return wrong();
     }
@@ -904,6 +1016,9 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     }
     match store::consume_code(&mut conn, code_id).await {
         Ok(true) => {
+            if let Some((app_ctx, client)) = &app {
+                return app_verified(&state, (&ctx, app_ctx), client, &c, &mut conn, &p).await;
+            }
             // The code proved the address: it is marked, and the person is
             // made when there is none and sign-up is open.
             match store::user_by_verified_email(&mut conn, &ctx.macs, &email, c.signup_open(&ctx), "email", None).await

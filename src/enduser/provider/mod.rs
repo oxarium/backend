@@ -164,6 +164,9 @@ pub struct Person {
     pub flow: String,
     #[serde(rename = "t")]
     pub issued_at: i64,
+    /// The app's flow it came in, whose end is at the app.
+    #[serde(rename = "ap", default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<crate::enduser::gotrue::oauth::AppFlow>,
 }
 
 /// What the provider's callback brought, with the flow it belongs to.
@@ -663,6 +666,7 @@ impl Configured {
             picture,
             flow: String::new(),
             issued_at: now,
+            app: None,
         })
     }
 }
