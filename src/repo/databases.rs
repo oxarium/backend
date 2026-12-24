@@ -1163,29 +1163,51 @@ pub async fn route_sessions(conn: &mut PgConnection) -> Result<Vec<RouteSessionR
 
 // ------------------------------------------------------------------ routers
 
-/// The `control` listener of a node with a running DB router.
+/// The generation of an instance (`i`) that serves: the reported one when it runs. Until then the
+/// one before it does, which its agent stops only after the new one has run for a moment.
+macro_rules! serving_generation {
+    () => {
+        "coalesce(i.state_generation, 0) - (i.state <> 'running')::int"
+    };
+}
+
+/// The `control` listener of a node with a DB router that serves.
 #[derive(Clone, Debug, FromRow)]
 pub struct RouterEndpoint {
     /// Newest first. While a router is replaced there are two: both listen on the port
     /// (`SO_REUSEPORT`), and either may answer.
     pub instance_ids: Vec<Uuid>,
+    /// Of each instance, the generation that serves.
+    pub generations: Vec<i64>,
     pub advertise_address: String,
 }
 
-pub async fn running_routers(db: impl PgExecutor<'_>) -> Result<Vec<RouterEndpoint>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT array_agg(i.id ORDER BY i.id DESC) AS instance_ids, n.advertise_address FROM instances i \
+impl RouterEndpoint {
+    pub fn generation(&self, instance: Uuid) -> Option<i64> {
+        self.instance_ids.iter().zip(&self.generations).find(|(id, _)| **id == instance).map(|(_, g)| *g)
+    }
+}
+
+/// An instance with an earlier generation serves also while the new one is on its way.
+pub async fn serving_routers(db: impl PgExecutor<'_>) -> Result<Vec<RouterEndpoint>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT array_agg(i.id ORDER BY i.id DESC) AS instance_ids, array_agg((",
+        serving_generation!(),
+        ")::bigint ORDER BY i.id DESC) AS generations, n.advertise_address FROM instances i \
          JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
          WHERE w.spec->>'identity' = 'db-router' AND n.status <> 'removed' AND n.health IN ('healthy', 'suspect') \
-         GROUP BY n.id HAVING bool_or(i.state = 'running') ORDER BY n.id",
-    )
+         GROUP BY n.id HAVING bool_or(i.state = 'running' OR i.created_at < i.generation_since) ORDER BY n.id",
+    ))
     .fetch_all(db)
     .await
 }
 
-/// Which of these instances are still placed.
-pub async fn still_placed(db: impl PgExecutor<'_>, instances: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM instances WHERE id = ANY($1)").bind(instances).fetch_all(db).await
+/// Those of these instances that are still placed, each with the generation that serves.
+pub async fn serving_generations(db: impl PgExecutor<'_>, instances: &[Uuid]) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT i.id, (", serving_generation!(), ")::bigint FROM instances i WHERE i.id = ANY($1)"))
+        .bind(instances)
+        .fetch_all(db)
+        .await
 }
 
 /// Overlay addresses (`/32`) of nodes with a placed DB router (`ingress_from`).

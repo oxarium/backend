@@ -17,6 +17,9 @@ use crate::fleet::model::{
 pub const GENERATION_CHANNEL: &str = "oxarium_fleet";
 /// LISTEN/NOTIFY channel that asks the scheduler for a pass.
 pub const SCHEDULER_CHANNEL: &str = "oxarium_sched";
+/// LISTEN/NOTIFY channel that says a DB router began to run: every replica looks which of the
+/// routers its connections go through that one replaces.
+pub const ROUTERS_CHANNEL: &str = "oxarium_db_routers";
 /// Advisory lock keys (namespace "oxarium", purpose).
 pub const IPAM_LOCK: i64 = 0x7061_6173_0001;
 pub const SCHEDULER_LOCK: i64 = 0x7061_6173_0002;
@@ -240,6 +243,10 @@ pub async fn bump_peers_version(conn: &mut PgConnection) -> Result<(), sqlx::Err
 
 pub async fn notify_scheduler(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_notify($1, '')").bind(SCHEDULER_CHANNEL).execute(conn).await.map(|_| ())
+}
+
+pub async fn notify_routers(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, '')").bind(ROUTERS_CHANNEL).execute(conn).await.map(|_| ())
 }
 
 /// Lock order of the fleet tables: workload rows, then node rows in id order,
@@ -754,6 +761,8 @@ pub struct InstanceReportOutcome {
     /// An app instance changed state, health or address: its environment
     /// was queued for the deployment controller and HTTP routes may change.
     pub apps_changed: bool,
+    /// A DB router began to run: the one before it ends within seconds.
+    pub router_runs: bool,
 }
 
 pub async fn record_instance_reports(
@@ -776,7 +785,7 @@ pub async fn record_instance_reports(
     // `q`: the one place a transaction writes the attention queue (0005):
     // the report holds its node's lock only, and the queue row is the last
     // thing it takes.
-    let (moved, postgres_changed, routes_changed, apps_changed): (bool, bool, bool, bool) = sqlx::query_as(
+    let changed: (bool, bool, bool, bool, bool) = sqlx::query_as(
         "WITH r AS (SELECT * FROM UNNEST($2::uuid[], $3::bigint[], $4::text[], $5::text[], $6::int[], \
                                          $7::timestamptz[], $8::bool[], $9::text[], $10::jsonb[]) \
                     AS t(id, generation, state, message, restarts, started_at, healthy, address, app)), \
@@ -788,7 +797,7 @@ pub async fn record_instance_reports(
                                       THEN r.app || jsonb_build_object('run_in_progress', i.app->'run_in_progress') \
                                       ELSE r.app END \
                     FROM r WHERE i.id = r.id AND i.node_id = $1 \
-                    RETURNING i.id, i.kind, new.state, new.state_generation, i.generation, \
+                    RETURNING i.id, i.kind, i.workload_id, new.state, new.state_generation, i.generation, \
                               old.state AS old_state, old.state_generation AS old_generation, \
                               old.address AS old_address, new.address, i.environment_id, \
                               old.healthy AS old_healthy, new.healthy), \
@@ -811,7 +820,10 @@ pub async fn record_instance_reports(
                 EXISTS (SELECT 1 FROM u JOIN databases d ON d.instance_id = u.id \
                         WHERE u.address IS DISTINCT FROM u.old_address \
                            OR (u.state = 'sleeping') <> (u.old_state = 'sleeping')), \
-                EXISTS (SELECT 1 FROM a)",
+                EXISTS (SELECT 1 FROM a), \
+                EXISTS (SELECT 1 FROM u JOIN system_workloads sw ON sw.id = u.workload_id \
+                        WHERE sw.spec->>'identity' = 'db-router' AND u.state = 'running' \
+                          AND (u.old_state <> 'running' OR u.state_generation IS DISTINCT FROM u.old_generation))",
     )
     .bind(node_id)
     .bind(&ids)
@@ -825,7 +837,8 @@ pub async fn record_instance_reports(
     .bind(&apps)
     .fetch_one(conn)
     .await?;
-    Ok(InstanceReportOutcome { moved, postgres_changed, routes_changed, apps_changed })
+    let (moved, postgres_changed, routes_changed, apps_changed, router_runs) = changed;
+    Ok(InstanceReportOutcome { moved, postgres_changed, routes_changed, apps_changed, router_runs })
 }
 
 /// Applies operation results for the node's own operations; final states

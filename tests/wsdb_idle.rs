@@ -8,9 +8,13 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::stack::Stack;
+use common::stack::{Stack, schedule};
 use http::StatusCode;
+use oxarium_backend::repo::fleet::ROUTERS_CHANNEL;
+use oxarium_backend::wsdb::REPLACED_FOR;
 use serde_json::json;
+use sqlx::postgres::PgListener;
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -68,7 +72,7 @@ async fn a_connection_through_a_replaced_router_is_used_no_more() {
     let rename = |from: Uuid, to: Uuid| {
         sqlx::query("UPDATE instances SET id = $2 WHERE id = $1").bind(from).bind(to).execute(&app.db)
     };
-    let ended = || tokio::time::sleep(oxarium_backend::wsdb::REPLACED_FOR + Duration::from_millis(100));
+    let ended = || sleep(REPLACED_FOR + Duration::from_millis(100));
     let opened = list().await;
     app.state.wsdb.follow_routers(&app.state).await;
     ended().await;
@@ -80,6 +84,59 @@ async fn a_connection_through_a_replaced_router_is_used_no_more() {
     rename(new, old).await.unwrap();
     ended().await;
     assert!(list().await > opened, "a new connection, with the old one still open");
+    stack.teardown().await;
+}
+
+/// An upgrade gives a router a new generation of the same instance. The one before serves until the
+/// new one runs, and ends its sessions within seconds after that: neither costs a request.
+#[tokio::test]
+async fn a_router_upgraded_in_place_costs_no_request() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let users = format!("/v1/workspaces/{}/users", owner.workspace_id);
+    let list = async || {
+        app.get(&users, &owner.auth).await.assert(StatusCode::OK, "");
+        stack.router.connections.load(Ordering::SeqCst)
+    };
+    let mut told = PgListener::connect_with(&app.owner_db).await.unwrap();
+    told.listen(ROUTERS_CHANNEL).await.unwrap();
+    // What the node's agent says of the router at the generation it is asked for.
+    let report = async |state: &str| {
+        let desired = stack.edge.desired(0, 0).await.body;
+        let instances = desired["instances"].as_array().unwrap();
+        let router = instances.iter().find(|i| i["spec"]["identity"] == "db-router").unwrap();
+        let seen = json!([{ "id": router["id"], "generation": router["generation"], "state": state, "restarts": 0 }]);
+        stack.edge.report(desired["generation"].as_i64().unwrap(), seen, json!([])).await.assert(200, "");
+        router["generation"].as_i64().unwrap()
+    };
+    let opened = list().await;
+
+    let upgrade = "UPDATE system_workloads SET generation = generation + 1 WHERE spec->>'identity' = 'db-router'";
+    sqlx::query(upgrade).execute(&app.owner_db).await.unwrap();
+    schedule(app).await;
+    assert_eq!(report("pulling").await, 2);
+    assert!(timeout(Duration::from_millis(300), told.recv()).await.is_err(), "no new router runs yet");
+    app.state.wsdb.follow_routers(&app.state).await;
+    sleep(REPLACED_FOR + Duration::from_millis(100)).await;
+    assert_eq!(list().await, opened, "the old one serves on");
+    stack.router.end_sessions();
+    sleep(Duration::from_millis(200)).await;
+    let opened = list().await;
+
+    // The router of this test goes on as both. Its open connections are the old one's.
+    assert_eq!(report("running").await, 2);
+    timeout(Duration::from_secs(5), told.recv()).await.expect("every replica is told").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fresh = loop {
+        let now = list().await;
+        if now > opened {
+            break now;
+        }
+        assert!(Instant::now() < deadline, "requests still go through the old router");
+        sleep(Duration::from_millis(50)).await;
+    };
+    sleep(REPLACED_FOR + Duration::from_millis(100)).await;
+    assert_eq!(list().await, fresh, "through the new one, and there it stays");
     stack.teardown().await;
 }
 

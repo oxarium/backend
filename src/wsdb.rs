@@ -74,9 +74,10 @@ const PREVIEW_VIEW: &str = "SELECT set_config('oxarium.accounts', 'preview', tru
 pub const IDLE_FOR: Duration = Duration::from_secs(30);
 /// How long a caller waits for a connection before `503`.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the connections through a router that was replaced still serve. Until its agent has
-/// stopped it, it and the new one both take new connections; from then on it goes on for 6 s.
-pub const REPLACED_FOR: Duration = Duration::from_secs(1);
+/// How long the connections through a router that was replaced still serve. Its agent tells it to
+/// stop within a good second. Until then it and the new one both take new connections, and nobody
+/// knows which one did; from then on it goes on for 6 s.
+pub const REPLACED_FOR: Duration = Duration::from_secs(2);
 /// Rows one statement may answer (lists page with `LIMIT`, far below this).
 const MAX_ROWS: usize = 10_000;
 const DATABASE_NAME: &str = "postgres";
@@ -185,14 +186,22 @@ macro_rules! params {
 
 type Wire = PgConn<TlsStream<TcpStream>>;
 
-/// A DB router that connections go through.
-#[derive(Default)]
+/// A DB router that connections go through: one generation of its instance.
 struct Via {
+    generation: i64,
     /// When it was found to be replaced.
     replaced: OnceLock<Instant>,
 }
 
 impl Via {
+    fn new(generation: i64) -> Arc<Self> {
+        Arc::new(Self { generation, replaced: OnceLock::new() })
+    }
+
+    fn mark_replaced(&self) {
+        self.replaced.get_or_init(Instant::now);
+    }
+
     fn replaced_within(&self, time: Duration) -> bool {
         self.replaced.get().is_some_and(|at| at.elapsed() < time)
     }
@@ -315,9 +324,29 @@ impl WsDb {
         });
     }
 
-    /// Looks which of the routers in use were replaced meanwhile: after every change of a node's
-    /// desired state, whichever replica made it (`fleet/hub.rs`). Without connections it asks
-    /// nothing.
+    /// What a connection just opened goes through. Until a replaced router has stopped to listen
+    /// that may still be the old one: such a connection ends with those opened before.
+    fn via(&self, router: Uuid, generation: i64) -> Arc<Via> {
+        let mut routers = lock(&self.routers);
+        let known = routers.entry(router).or_insert_with(|| Via::new(generation));
+        if generation < known.generation {
+            // It took long to open, and the router was replaced meanwhile.
+            let old = Via::new(generation);
+            old.mark_replaced();
+            return old;
+        }
+        if generation > known.generation {
+            known.mark_replaced();
+            if known.ends() {
+                *known = Via::new(generation);
+            }
+        }
+        known.clone()
+    }
+
+    /// Looks which of the routers in use were replaced meanwhile, by a new instance or by a new
+    /// generation of theirs: after every change of a node's desired state and when a router began
+    /// to run, whichever replica heard of it (`fleet/hub.rs`). Without connections it asks nothing.
     pub async fn follow_routers(&self, state: &AppState) {
         let used: Vec<Uuid> = {
             let mut routers = lock(&self.routers);
@@ -328,11 +357,14 @@ impl WsDb {
         if used.is_empty() {
             return;
         }
-        match crate::repo::databases::still_placed(&state.db, &used).await {
+        match crate::repo::databases::serving_generations(&state.db, &used).await {
             Ok(placed) => {
+                let placed: HashMap<Uuid, i64> = placed.into_iter().collect();
                 let routers = lock(&self.routers);
-                for via in used.iter().filter(|id| !placed.contains(id)).filter_map(|id| routers.get(id)) {
-                    via.replaced.get_or_init(Instant::now);
+                for (id, via) in used.iter().filter_map(|id| routers.get_key_value(id)) {
+                    if placed.get(id).is_none_or(|serving| *serving > via.generation) {
+                        via.mark_replaced();
+                    }
                 }
             }
             Err(err) => tracing::warn!(error = %err, "looking for replaced database routers failed"),
@@ -385,30 +417,28 @@ impl WsDb {
                     .map_err(|_| DbError::Unavailable("pool closed".into()))?
             }
         };
-        let (wire, router) = tokio::time::timeout(ACQUIRE_TIMEOUT, open(state, db_ref))
+        let (wire, via) = tokio::time::timeout(ACQUIRE_TIMEOUT, self.open(state, db_ref))
             .await
             .map_err(|_| waited("answer from the database router"))??;
-        let via = lock(&self.routers).entry(router).or_default().clone();
         Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) })
     }
-}
 
-/// A connection, and the instance of the router it goes through.
-async fn open(state: &AppState, db_ref: &str) -> DbResult<(Wire, Uuid)> {
-    let role = crate::db::spec::PLATFORM_ROLE;
-    let stream = control::connect_any(state, &control::trusted_preamble(db_ref, role))
-        .await
-        .map_err(|e| DbError::Unavailable(e.to_string()))?;
-    let router = control::router_of(&stream).ok_or_else(|| DbError::Unavailable("a router without a name".into()))?;
-    let mut wire = PgConn::new(stream);
-    let user = format!("{role}.{db_ref}");
-    wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
-        .await
-        .map_err(|e| DbError::Unavailable(e.to_string()))?;
-    // The DB router gives a platform session a server connection of its own for as long as it lives, so a
-    // statement named on it stays there: each is parsed and planned once, not at every call.
-    wire.name_statements();
-    Ok((wire, router))
+    async fn open(&self, state: &AppState, db_ref: &str) -> DbResult<(Wire, Arc<Via>)> {
+        let role = crate::db::spec::PLATFORM_ROLE;
+        let routed = control::connect_any(state, &control::trusted_preamble(db_ref, role))
+            .await
+            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+        let via = self.via(routed.router, routed.generation);
+        let mut wire = PgConn::new(routed.stream);
+        let user = format!("{role}.{db_ref}");
+        wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
+            .await
+            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+        // The DB router gives a platform session a server connection of its own for as long as it lives, so a
+        // statement named on it stays there: each is parsed and planned once, not at every call.
+        wire.name_statements();
+        Ok((wire, via))
+    }
 }
 
 /// A checked-out connection; it returns to its pool when dropped, unless it
@@ -591,6 +621,27 @@ mod tests {
         );
         let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).ok();
         assert_eq!(params![at], vec![Some("2027-01-15T08:00:00Z".to_owned())]);
+    }
+
+    /// Until a replaced router has stopped to listen, nobody knows which one took a connection.
+    #[test]
+    fn a_connection_opened_while_a_router_is_replaced_ends_with_the_old_ones() {
+        let (db, router) = (WsDb::new(1, 1), Uuid::nil());
+        let first = db.via(router, 1);
+        assert!(Arc::ptr_eq(&first, &db.via(router, 1)));
+        assert!(first.replaced.get().is_none());
+
+        assert!(Arc::ptr_eq(&first, &db.via(router, 2)), "the second one runs, the first may still listen");
+        assert!(first.replaced.get().is_some() && !first.ends());
+
+        let ended = Via { generation: 1, replaced: OnceLock::from(Instant::now() - REPLACED_FOR) };
+        lock(&db.routers).insert(router, Arc::new(ended));
+        let second = db.via(router, 2);
+        assert!(second.generation == 2 && Arc::ptr_eq(&second, &db.via(router, 2)));
+
+        let late = db.via(router, 1);
+        assert!(late.replaced.get().is_some(), "dialled before the second one ran");
+        assert!(second.replaced.get().is_none());
     }
 
     #[test]

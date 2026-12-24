@@ -189,6 +189,7 @@ pub async fn run_listener(state: AppState) {
         let channels = [
             repo::fleet::GENERATION_CHANNEL,
             repo::fleet::SCHEDULER_CHANNEL,
+            repo::fleet::ROUTERS_CHANNEL,
             repo::databases::ROUTES_CHANNEL,
             repo::compute::HTTP_ROUTES_CHANNEL,
             repo::webhooks::WEBHOOKS_CHANNEL,
@@ -207,6 +208,8 @@ pub async fn run_listener(state: AppState) {
                     Ok(Some(notification)) => {
                         if notification.channel() == repo::fleet::SCHEDULER_CHANNEL {
                             state.fleet.kick_scheduler();
+                        } else if notification.channel() == repo::fleet::ROUTERS_CHANNEL {
+                            rereads.ask(ROUTERS);
                         } else if notification.channel() == repo::webhooks::WEBHOOKS_CHANNEL {
                             state.webhooks.kick();
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {

@@ -386,7 +386,7 @@ pub async fn tunnel(
     if upgrade.selected_protocol().is_none() {
         return Err(AppError::field("Sec-WebSocket-Protocol", "invalid_value"));
     }
-    let upstream = control::connect_any(&state, &control::relay_preamble(&row.db_ref)).await?;
+    let upstream = control::connect_any(&state, &control::relay_preamble(&row.db_ref)).await?.stream;
     let audit = AuditCtx::from_caller(&caller);
     let mut conn = state.db.acquire().await?;
     let mut event = audit

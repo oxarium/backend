@@ -218,20 +218,32 @@ fn is_handover(err: &std::io::Error) -> bool {
         )
 }
 
-/// The router at the other end; the handshake checked its certificate.
-pub fn router_of(stream: &TlsStream<TcpStream>) -> Option<Uuid> {
-    let (_, tls) = stream.get_ref();
-    pki::service_instance(tls.peer_certificates()?.first()?)
+/// A connection through a router.
+pub struct Routed {
+    pub stream: TlsStream<TcpStream>,
+    /// The router at the other end.
+    pub router: Uuid,
+    /// The generation of it that served when it was dialled. While the next one starts beside it,
+    /// either may have answered.
+    pub generation: i64,
 }
 
-/// Connects through any running router (starting at a random one). A router
-/// that was replaced is forgotten a moment before its agent stops it, and
-/// may answer until then: a short wait and another try.
-pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppResult<TlsStream<TcpStream>> {
+impl Routed {
+    /// The handshake checked that the certificate names a router of this node.
+    fn new(stream: TlsStream<TcpStream>, node: &RouterEndpoint) -> Option<Self> {
+        let router = pki::service_instance(stream.get_ref().1.peer_certificates()?.first()?)?;
+        Some(Self { router, generation: node.generation(router)?, stream })
+    }
+}
+
+/// Connects through any router that serves (starting at a random one). A
+/// router that was replaced is forgotten a moment before its agent stops it,
+/// and may answer until then: a short wait and another try.
+pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppResult<Routed> {
     let listener = super::ControlListener::of(&state.config.databases);
     let mut pauses = HANDOVER_PAUSES_MS.iter();
     loop {
-        let routers = repo::databases::running_routers(&state.db).await?;
+        let routers = repo::databases::serving_routers(&state.db).await?;
         if routers.is_empty() {
             return Err(AppError::database_not_ready("No database router is running."));
         }
@@ -241,7 +253,9 @@ pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppR
         for i in 0..routers.len().min(3) {
             let router = &routers[(start + i) % routers.len()];
             match state.databases.control.connect(router, listener, preamble).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    return Routed::new(stream, router).ok_or_else(|| AppError::internal("a router without a name"));
+                }
                 Err(err) => {
                     handover |= is_handover(&err);
                     tracing::warn!(routers = ?router.instance_ids, error = %err, "router control connection failed");
