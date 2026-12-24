@@ -346,10 +346,11 @@ fn route_of(row: &repo::databases::RouteRow, edition: crate::config::Edition) ->
         database_id: row.id,
         status: row.status.clone(),
         upstream,
-        pool: Pool {
-            size: spec::pool_size(tier),
-            max_clients: spec::max_clients(edition, tier),
-            platform: spec::platform_share(tier),
+        pool: {
+            // Never more than the running Postgres has room for (database.md "Self-hosted servers").
+            let (size, platform) =
+                crate::limits::database_pool(edition, tier, row.node_cpu_millis, row.running_max_connections);
+            Pool { size, max_clients: spec::max_clients(edition, tier), platform }
         },
         roles: BTreeMap::new(),
         logins: Vec::with_capacity(4),

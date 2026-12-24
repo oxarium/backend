@@ -1105,6 +1105,10 @@ pub struct RouteRow {
     pub previous_server_key: Option<Vec<u8>>,
     pub previous_until: Option<OffsetDateTime>,
     pub traffic: Option<Value>,
+    /// The serving node's CPUs, and `max_connections` of the running server as its agent
+    /// reported it: a self-hosted database's pool follows them (`crate::limits::database_pool`).
+    pub node_cpu_millis: Option<i64>,
+    pub running_max_connections: Option<i64>,
 }
 
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
@@ -1115,7 +1119,8 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                 c.role, c.client_key_key_id, c.client_key_sealed, c.iterations, c.salt, c.stored_key, c.server_key, \
                 p.client_key_key_id AS previous_client_key_key_id, p.client_key_sealed AS previous_client_key_sealed, \
                 p.stored_key AS previous_stored_key, p.server_key AS previous_server_key, \
-                p.until AS previous_until, d.traffic \
+                p.until AS previous_until, d.traffic, n.cpu_millis AS node_cpu_millis, \
+                (i.postgres->>'max_connections')::bigint AS running_max_connections \
          FROM databases d LEFT JOIN instances i ON i.id = d.instance_id LEFT JOIN nodes n ON n.id = i.node_id \
          LEFT JOIN database_credentials c ON c.database_id = d.id \
          LEFT JOIN LATERAL (SELECT c.previous_client_key_key_id AS client_key_key_id, \
@@ -1560,6 +1565,9 @@ pub struct ReportChange {
     pub disk_high_after: bool,
     pub disk_full_before: bool,
     pub disk_full_after: bool,
+    /// `max_connections` of the running server: a change moves the database's route pool.
+    pub max_connections_before: Option<i64>,
+    pub max_connections_after: Option<i64>,
 }
 
 /// Stores each postgres instance's report block. Returns, for every block
@@ -1589,7 +1597,9 @@ pub async fn record_postgres_reports(
                    COALESCE((old.postgres->>'disk_high')::boolean, false) AS disk_high_before, \
                    COALESCE((new.postgres->>'disk_high')::boolean, false) AS disk_high_after, \
                    COALESCE((old.postgres->>'disk_full')::boolean, false) AS disk_full_before, \
-                   COALESCE((new.postgres->>'disk_full')::boolean, false) AS disk_full_after",
+                   COALESCE((new.postgres->>'disk_full')::boolean, false) AS disk_full_after, \
+                   (old.postgres->>'max_connections')::bigint AS max_connections_before, \
+                   (new.postgres->>'max_connections')::bigint AS max_connections_after",
     )
     .bind(node_id)
     .bind(&ids)

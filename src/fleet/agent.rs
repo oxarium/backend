@@ -570,9 +570,10 @@ fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_v
     }
 }
 
-/// `resources.memory_max_bytes` for the databases of a self-hosted server: their size stays the
-/// guarantee, the limit is up to half of the node (`crate::limits::database_memory_max`). Added
-/// when the state is sent, like the CPU share, so a stored spec never changes with the node.
+/// `resources.memory_max_bytes` and the settings of a self-hosted server's databases: their size
+/// stays the guarantee, the limit is up to half of the node (`crate::limits::database_memory_max`),
+/// the settings are the server's (`crate::limits::database_settings`). Added when the state is
+/// sent, like the CPU share, so a stored spec never changes with the node or the edition.
 fn inject_database_memory(
     state: &AppState,
     instances: &mut [DesiredInstance],
@@ -586,6 +587,18 @@ fn inject_database_memory(
         let Some(memory_bytes) = resources.get("memory_bytes").and_then(Value::as_i64) else { continue };
         if let Some(max) = crate::limits::database_memory_max(edition, memory_bytes, node_memory_bytes, knows) {
             resources.insert("memory_max_bytes".to_owned(), json!(max));
+        }
+        // The server's settings, whatever the tier (database.md "Self-hosted servers"): they
+        // arrive with the restart that lifts the CPU cap, so a database restarts once for all.
+        // Restores, moves, unarchives and verification copies get them from their first start.
+        let settings = if knows { crate::limits::database_settings(edition, memory_bytes) } else { None };
+        if let Some(Value::Object(server)) = settings
+            && let Some(own) = inst.spec.get_mut("settings").and_then(Value::as_object_mut)
+        {
+            // Not the tier's: the agent writes the cache size from the limit, and no naptime.
+            own.remove("effective_cache_size");
+            own.remove("autovacuum_naptime");
+            own.extend(server);
         }
     }
 }
@@ -807,7 +820,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
         .collect();
     repo::service_metrics::record_app_reports(&mut tx, &apps_before, &apps_after).await?;
     let finished = repo::fleet::record_operation_reports(&mut tx, node_id, &operations).await?;
-    record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
+    let pools_changed = record_database_reports(&mut tx, node_id, &postgres, &report.volumes, &usage).await?;
     repo::compute::record_cron_runs(&mut tx, node_id, &runs).await?;
     let mut builds_changed = false;
     for i in report.instances.iter().filter(|i| i.build.is_some()) {
@@ -865,7 +878,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let effects = Effects {
         bumped,
         kick: schedule,
-        routes_changed: changed.routes_changed,
+        routes_changed: changed.routes_changed || pools_changed,
         http_routes_changed: changed.apps_changed,
         ..Effects::default()
     };
@@ -886,14 +899,15 @@ fn unique_names(backups: &[crate::fleet::model::BackupReport]) -> bool {
 }
 
 /// Postgres report blocks, the serving instances' backup catalogues, and
-/// volume usage.
+/// volume usage. `true` when a running server's `max_connections` changed: its route's pool
+/// follows it.
 async fn record_database_reports(
     conn: &mut sqlx::PgConnection,
     node_id: Uuid,
     postgres: &[(Uuid, Value, PostgresReport)],
     volumes: &[VolumeReport],
     usage: &Value,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let blocks: Vec<repo::databases::PostgresReport<'_>> = postgres
         .iter()
         .map(|(id, block, _)| repo::databases::PostgresReport { instance_id: *id, postgres: block })
@@ -1066,7 +1080,7 @@ async fn record_database_reports(
         })
         .collect();
     repo::databases::record_volume_reports(conn, node_id, &volumes).await?;
-    Ok(())
+    Ok(changes.iter().any(|c| c.max_connections_before != c.max_connections_after))
 }
 
 #[cfg(test)]

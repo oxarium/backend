@@ -6,6 +6,7 @@
 use crate::compute::routes::FREE_MAX_REQUESTS;
 use crate::config::{Config, Edition};
 use crate::domain::{DatabaseTier, ServiceTier};
+use serde_json::{Value, json};
 
 /// Instances of one app on a self-hosted server.
 pub const SELF_HOST_MAX_REPLICAS: i32 = 10;
@@ -105,6 +106,46 @@ pub fn database_memory_max(
     Some(half.max(memory_bytes))
 }
 
+/// `max_connections` of a self-hosted server's databases, whatever the server has, so that more
+/// CPUs need no restart (database.md "Self-hosted servers", *Connections and settings*).
+pub const SELF_HOST_MAX_CONNECTIONS: i64 = 75;
+
+/// The Postgres settings of a self-hosted server's database, whatever its tier: what a Free plan
+/// sells is not what a server can do. `effective_cache_size` is the agent's (it follows the
+/// container's limit). `None` in the cloud, where the tier's stay (`db::spec::settings`).
+pub fn database_settings(edition: Edition, memory_bytes: i64) -> Option<Value> {
+    if edition != Edition::SelfHost {
+        return None;
+    }
+    let mib = memory_bytes.max(0) >> 20;
+    Some(json!({
+        "max_connections": SELF_HOST_MAX_CONNECTIONS,
+        "shared_buffers": format!("{}MB", (mib / 4).max(32)),
+        "work_mem": "4MB",
+        "maintenance_work_mem": "64MB",
+        "max_wal_size": "1GB",
+        "autovacuum_max_workers": 3,
+    }))
+}
+
+/// The route's pool of a database, `(size, platform)`. On a self-hosted server 10 and 5 for each
+/// CPU of its node (60 at most) and 6, but only once the running Postgres has the connections
+/// for them (`running_max_connections`, from the agent's report: it is read at the server's
+/// start, so a new spec alone does not raise it). Until then, and in the cloud, the tier's.
+pub fn database_pool(
+    edition: Edition,
+    tier: DatabaseTier,
+    node_cpu_millis: Option<i64>,
+    running_max_connections: Option<i64>,
+) -> (u32, u32) {
+    let ready = running_max_connections.is_some_and(|n| n >= SELF_HOST_MAX_CONNECTIONS);
+    if edition != Edition::SelfHost || !ready {
+        return (crate::db::spec::pool_size(tier), crate::db::spec::platform_share(tier));
+    }
+    let cpus = node_cpu_millis.unwrap_or(0).max(0) / 1000;
+    (u32::try_from((10 + 5 * cpus).min(60)).unwrap_or(60), 6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +210,35 @@ mod tests {
         assert_eq!(cpu_max_millis(false, true), Some(0));
         assert_eq!(cpu_max_millis(false, false), None);
         assert_eq!(cpu_max_millis(true, true), None);
+    }
+
+    #[test]
+    fn a_self_hosted_database_has_the_servers_connections_once_it_runs_with_them() {
+        let (free, paid) = (DatabaseTier::Free, DatabaseTier::Paid);
+        // Not yet restarted (17), or no number from the agent: the tier's 5 and 4.
+        assert_eq!(database_pool(Edition::SelfHost, free, Some(2000), Some(17)), (5, 4));
+        assert_eq!(database_pool(Edition::SelfHost, free, Some(2000), None), (5, 4));
+        // Running with 75: 10 and 5 a CPU (1: 15, 2: 20, 4: 30), 60 at most, platform 6.
+        assert_eq!(database_pool(Edition::SelfHost, free, Some(1000), Some(75)), (15, 6));
+        assert_eq!(database_pool(Edition::SelfHost, free, Some(2000), Some(75)), (20, 6));
+        assert_eq!(database_pool(Edition::SelfHost, paid, Some(4000), Some(75)), (30, 6));
+        assert_eq!(database_pool(Edition::SelfHost, free, Some(64_000), Some(75)), (60, 6));
+        // The cloud keeps its tiers.
+        assert_eq!(database_pool(Edition::Cloud, free, Some(4000), Some(75)), (5, 4));
+        assert_eq!(database_pool(Edition::Cloud, paid, Some(4000), Some(75)), (15, 6));
+    }
+
+    #[test]
+    fn a_self_hosted_database_has_the_servers_settings() {
+        let s = database_settings(Edition::SelfHost, 1 << 30).unwrap_or_default();
+        assert_eq!(
+            s,
+            json!({ "max_connections": 75, "shared_buffers": "256MB", "work_mem": "4MB",
+                    "maintenance_work_mem": "64MB", "max_wal_size": "1GB", "autovacuum_max_workers": 3 })
+        );
+        // A quarter of the guarantee, at least 32 MB.
+        assert_eq!(database_settings(Edition::SelfHost, 64 << 20).unwrap_or_default()["shared_buffers"], "32MB");
+        assert!(database_settings(Edition::Cloud, 1 << 30).is_none());
     }
 
     #[test]
