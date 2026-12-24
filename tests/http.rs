@@ -500,3 +500,63 @@ async fn a_slow_write_whose_client_left_keeps_its_place_until_it_ends() {
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["name"], "Renamed", "the write ran to its end");
 }
+
+/// A write whose body never ends gives its place back once the request's limit has passed, also
+/// while its client keeps the body open.
+#[tokio::test]
+async fn a_write_whose_body_never_ends_gives_its_place_back() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("REQUEST_TIMEOUT_SECS".into(), "1".into());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let path = format!("/v1/workspaces/{}/projects", owner.workspace_id);
+    let mut req = common::build(Method::POST, &path, &owner.auth, Some(json!({})));
+    req.headers_mut().remove(http::header::CONTENT_LENGTH);
+    // One byte, then nothing, and the stream stays open.
+    let first = futures_util::stream::iter([Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{"))]);
+    let open = futures_util::StreamExt::chain(first, futures_util::stream::pending());
+    *req.body_mut() = Body::from_stream(open);
+    let started = std::time::Instant::now();
+    let r = app.send(req).await;
+    // The answer's limit and the body's end at the same moment: either answers.
+    assert!(r.status == StatusCode::SERVICE_UNAVAILABLE || r.status.is_client_error(), "{} {}", r.status, r.text);
+    until("the place came back", || app.state.api_in_flight.in_flight() == 0).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+}
+
+/// The graceful end waits for a write whose client left: it is in no connection any more.
+#[tokio::test]
+async fn the_end_waits_for_a_write_whose_client_left() {
+    use tokio::io::AsyncWriteExt;
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let Auth::Cookie(cookie) = owner.auth.clone() else { panic!("a cookie") };
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Ending").await;
+    let mut lock = app.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE").bind(project).execute(&mut *lock).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(oxarium_backend::server::serve(listener, app.router.clone(), async {
+        let _ = stopped.await;
+    }));
+    let body = r#"{"name":"Ended"}"#;
+    let request = format!(
+        "PATCH /v1/projects/{project} HTTP/1.1\r\nhost: {addr}\r\ncookie: sid={cookie}\r\norigin: {ORIGIN_OK}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    until("the rename started", || app.state.api_in_flight.in_flight() == 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(client);
+    assert!(stop.send(()).is_ok());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!server.is_finished(), "the end waits for the write");
+    lock.rollback().await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(5), server).await.is_ok(), "ends once it ended");
+    let r = app.get(&format!("/v1/projects/{project}"), &owner.auth).await;
+    assert_eq!(r.body["name"], "Ended", "{}", r.text);
+}

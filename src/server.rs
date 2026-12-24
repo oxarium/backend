@@ -133,9 +133,17 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
     drop(alive_rx);
     tracing::info!(connections = alive_tx.receiver_count(), "shutting down: draining connections");
     stop_tx.send_replace(true);
+    // Writes whose client left run in no connection: they are waited for too, within the same grace.
+    let drained = async {
+        alive_tx.closed().await;
+        crate::http::to_end::drained().await;
+    };
     tokio::select! {
-        () = alive_tx.closed() => tracing::info!("all connections closed"),
-        () = tokio::time::sleep(DRAIN_TIMEOUT) => tracing::warn!("drain timeout elapsed; closing remaining connections"),
+        () = drained => tracing::info!("all connections closed, no write running"),
+        () = tokio::time::sleep(DRAIN_TIMEOUT) => tracing::warn!(
+            writes = crate::http::to_end::running(),
+            "drain timeout elapsed; closing remaining connections"
+        ),
     }
 }
 
