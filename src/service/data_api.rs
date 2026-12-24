@@ -596,6 +596,7 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
     )
     .await?;
     Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
+    crate::service::data_revocations::switched(state, turning_on).await;
     view(state, &project, &after).await
 }
 

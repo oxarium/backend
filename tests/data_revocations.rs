@@ -129,3 +129,78 @@ async fn no_data_listener_no_switching_on() {
         .assert(StatusCode::CONFLICT, "data_api_not_ready");
     app.patch(&path, &owner.auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
 }
+
+#[tokio::test]
+async fn a_late_entry_keeps_its_time_and_many_sessions_take_several_rows() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    switch(&app, project, true).await;
+    revocations::refresh(&app.state).await;
+
+    // 2,500 sessions: rows of 1,000, 1,000 and 500, in their order.
+    let ids: Vec<Uuid> = (0..2500).map(|_| Uuid::now_v7()).collect();
+    revocations::sessions_ended(&app.state, Scope::Project(project), &ids).await;
+    let rows: Vec<Vec<Uuid>> = sqlx::query_scalar("SELECT session_ids FROM data_revocations ORDER BY seq")
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), vec![1000, 1000, 500]);
+    assert_eq!(rows.concat(), ids);
+    sqlx::query("DELETE FROM data_revocations").execute(&app.owner_db).await.unwrap();
+
+    // The table is held for 2.5 s: the first try gives up after 1 s, a retry writes the entry later,
+    // with the time of the ban, not its own.
+    let mut lock = app.owner_db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE data_revocations IN ACCESS EXCLUSIVE MODE").execute(&mut *lock).await.unwrap();
+    let sub = Uuid::now_v7();
+    let asked = time::OffsetDateTime::now_utc();
+    revocations::account_closed(&app.state, project, sub).await;
+    let waited = time::OffsetDateTime::now_utc() - asked;
+    assert!(waited < time::Duration::milliseconds(1500), "the caller waits 1 s at most: {waited}");
+    tokio::time::sleep(
+        std::time::Duration::from_millis(2500) - waited.unsigned_abs().min(std::time::Duration::from_millis(2500)),
+    )
+    .await;
+    lock.commit().await.unwrap();
+    let mut found = None;
+    for _ in 0..100 {
+        let row: (i64, i64, Option<time::OffsetDateTime>, Option<f64>) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT before), min(before), \
+                    extract(epoch FROM max(created_at) - min(before))::float8 \
+             FROM data_revocations WHERE sub = $1",
+        )
+        .bind(sub)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        if row.0 > 0 && row.3.is_some_and(|late| late >= 1.2) {
+            found = Some(row);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (_, distinct, before, _) = found.unwrap_or_else(|| panic!("no retried entry"));
+    assert_eq!(distinct, 1, "a first try that commits after all carries the same time");
+    let before = before.unwrap();
+    assert!((before - asked).abs() < time::Duration::milliseconds(50), "{before} vs {asked}");
+}
+
+#[tokio::test]
+async fn switching_on_is_known_here_before_the_answer() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    revocations::refresh(&app.state).await;
+    assert!(!app.state.data_on.may_have(Scope::Project(project)));
+    let generation = || async {
+        sqlx::query_scalar::<_, i64>("SELECT data_generation FROM fleet_state").fetch_one(&app.owner_db).await.unwrap()
+    };
+    let at_first = generation().await;
+    let path = format!("/v1/projects/{project}/data-api");
+    app.patch(&path, &owner.auth, json!({ "enabled": true, "server_bypasses_rls": false }))
+        .await
+        .assert(StatusCode::OK, "");
+    assert!(app.state.data_on.may_have(Scope::Project(project)), "read again before the answer");
+    assert!(generation().await > at_first, "oxa-data hears of it after that");
+}

@@ -42,6 +42,21 @@ impl DataApiRow {
 const COLUMNS: &str = "project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, schemas, \
                        auto_rls, server_bypasses_rls, max_rows, anon_exact_count";
 
+/// NOTIFY channel of `GET /agent/v1/data/projects` (payload: the new generation).
+pub const GENERATION_CHANNEL: &str = "oxarium_data_generation";
+
+/// Moves `data_generation`: the held `/agent/v1/data/projects` long-polls answer.
+pub async fn bump_generation(db: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH g AS (UPDATE fleet_state SET data_generation = data_generation + 1 RETURNING data_generation) \
+         SELECT pg_notify($1, data_generation::text) FROM g",
+    )
+    .bind(GENERATION_CHANNEL)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 pub async fn get(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<DataApiRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM project_data_api WHERE project_id = $1")))
         .bind(project_id)

@@ -41,6 +41,11 @@ const LATE_COMMIT_S: i64 = 5;
 const ANSWER_MAX: i64 = 10_000;
 /// Long-polls waiting at once (a `data` instance holds one).
 const WAITERS_MAX: usize = 256;
+/// Session ids in one entry at most (fleet-protocol.md): a global sign-out, a new password or a ban
+/// ends many sessions at once; split like this, one entry, one snapshot and one answer of the
+/// long-poll have a known upper size.
+pub const IDS_PER_ENTRY: i64 = 1000;
+
 /// Which sessions ended: in one project, or in every project of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -99,7 +104,8 @@ impl OnProjects {
         self.known.store(true, Ordering::Release);
     }
 
-    fn forget(&self) {
+    /// The LISTEN connection is lost: until the set is read again, every project may have it on.
+    pub fn forget(&self) {
         self.known.store(false, Ordering::Release);
     }
 
@@ -116,9 +122,11 @@ impl OnProjects {
     }
 }
 
-/// Reads which projects have the Data API on (at the start, when the setting changed on any
-/// replica, after a lost LISTEN connection). A failed read leaves "not known": entries are then
-/// written wherever the database says the API is on.
+/// Reads which projects have the Data API on: at the start, when the setting changed on any replica
+/// (its NOTIFY), once the LISTEN connection is back (it forgets the set the moment it is lost), and
+/// on the replica that switched it on, after the commit and before anything lets `oxa-data` serve
+/// the project ([`switched`]). A failed read leaves "not known": entries are then written wherever
+/// the database says the API is on.
 pub async fn refresh(state: &AppState) {
     let rows: Result<Vec<(Uuid, Uuid)>, sqlx::Error> = sqlx::query_as(
         "SELECT p.workspace_id, d.project_id FROM project_data_api d JOIN projects p ON p.id = d.project_id \
@@ -135,9 +143,28 @@ pub async fn refresh(state: &AppState) {
     }
 }
 
+/// One revocation, with `before` taken once when it was asked for: a retry minutes later must not
+/// refuse the tokens of an account that was opened again and signed in meanwhile. The process'
+/// clock, as the tokens' `iat` is.
+/// After a change of the setting is committed. Switching on: this replica reads the set again first,
+/// so a sign-out here right after the answer writes its entry; only then `data_generation` moves,
+/// which is what makes `oxa-data` serve the project. Other replicas get the setting's NOTIFY with
+/// the commit (milliseconds; one that lost its LISTEN connection treats every project as on until it
+/// has read the set again), and `oxa-data` cannot serve the project sooner than the database's new
+/// `authenticator` login, which the agent makes after its next long-poll and reports back.
+pub async fn switched(state: &AppState, turned_on: bool) {
+    if turned_on {
+        refresh(state).await;
+    }
+    if let Err(err) = crate::repo::data_api::bump_generation(&state.db).await {
+        // The agent's report of the database's login moves it again.
+        tracing::warn!(error = %err, "the Data API's generation could not be moved");
+    }
+}
+
 enum Entry {
-    Sessions(Scope, Arc<[Uuid]>),
-    Account(Uuid, Uuid),
+    Sessions(Scope, Arc<[Uuid]>, OffsetDateTime),
+    Account(Uuid, Uuid, OffsetDateTime),
 }
 
 /// Sessions ended (sign-out, a new password, a reused refresh token, ended on the account page or in
@@ -147,7 +174,7 @@ pub async fn sessions_ended(state: &AppState, scope: Scope, session_ids: &[Uuid]
     if session_ids.is_empty() || !state.data_on.may_have(scope) {
         return;
     }
-    record(state, Entry::Sessions(scope, session_ids.into())).await;
+    record(state, Entry::Sessions(scope, session_ids.into(), OffsetDateTime::now_utc())).await;
 }
 
 /// An account is banned or deleted: every token of it issued up to now is refused. Call it before
@@ -156,7 +183,7 @@ pub async fn account_closed(state: &AppState, project_id: Uuid, sub: Uuid) {
     if !state.data_on.may_have(Scope::Project(project_id)) {
         return;
     }
-    record(state, Entry::Account(project_id, sub)).await;
+    record(state, Entry::Account(project_id, sub, OffsetDateTime::now_utc())).await;
 }
 
 async fn record(state: &AppState, entry: Entry) {
@@ -202,35 +229,42 @@ async fn retry(state: &AppState, entry: &Entry) {
 }
 
 /// One statement: the entries for the projects of the scope that have the API on (checked in the same
-/// statement), and the NOTIFY for the long-poll when there was one.
+/// statement), session ids split into rows of [`IDS_PER_ENTRY`], and the NOTIFY for the long-poll
+/// when there was one.
 async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
     const NOTIFY: &str = "SELECT pg_notify($1, max(seq)::text) FROM written HAVING count(*) > 0";
     let query = match entry {
-        Entry::Sessions(Scope::Project(project), ids) => sqlx::query(sqlx::AssertSqlSafe(format!(
-            "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
-               SELECT d.project_id, $3, now() FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \
-               RETURNING seq) {NOTIFY}"
-        )))
-        .bind(REVOCATIONS_CHANNEL)
-        .bind(*project)
-        .bind(ids.to_vec()),
-        Entry::Sessions(Scope::Workspace(workspace), ids) => sqlx::query(sqlx::AssertSqlSafe(format!(
-            "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
-               SELECT d.project_id, $3, now() FROM project_data_api d JOIN projects p ON p.id = d.project_id \
-               WHERE p.workspace_id = $2 AND d.enabled \
-               RETURNING seq) {NOTIFY}"
-        )))
-        .bind(REVOCATIONS_CHANNEL)
-        .bind(*workspace)
-        .bind(ids.to_vec()),
-        Entry::Account(project, sub) => sqlx::query(sqlx::AssertSqlSafe(format!(
+        Entry::Sessions(scope, ids, before) => {
+            let (join, by) = match scope {
+                Scope::Project(_) => ("", "d.project_id = $2"),
+                Scope::Workspace(_) => ("JOIN projects p ON p.id = d.project_id", "p.workspace_id = $2"),
+            };
+            let id = match scope {
+                Scope::Project(id) | Scope::Workspace(id) => *id,
+            };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
+                   SELECT d.project_id, array_agg(u.id ORDER BY u.n), $4 \
+                   FROM project_data_api d {join} CROSS JOIN unnest($3::uuid[]) WITH ORDINALITY AS u(id, n) \
+                   WHERE {by} AND d.enabled \
+                   GROUP BY d.project_id, (u.n - 1) / $5 \
+                   RETURNING seq) {NOTIFY}"
+            )))
+            .bind(REVOCATIONS_CHANNEL)
+            .bind(id)
+            .bind(ids.to_vec())
+            .bind(*before)
+            .bind(IDS_PER_ENTRY)
+        }
+        Entry::Account(project, sub, before) => sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH written AS (INSERT INTO data_revocations (project_id, sub, before) \
-               SELECT d.project_id, $3, now() FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \
+               SELECT d.project_id, $3, $4 FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \
                RETURNING seq) {NOTIFY}"
         )))
         .bind(REVOCATIONS_CHANNEL)
         .bind(*project)
-        .bind(*sub),
+        .bind(*sub)
+        .bind(*before),
     };
     query.execute(&state.db).await.map(|_| ())
 }

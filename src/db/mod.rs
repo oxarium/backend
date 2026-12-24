@@ -89,6 +89,8 @@ async fn load_or_create_scram_mock(db: &crate::pool::Db, keyring: &Keyring) -> A
 
 /// The built-in DB router workload's name.
 pub const ROUTER_WORKLOAD: &str = "db-router";
+/// The Data API's workload (`oxa-data`), also its service identity.
+pub const DATA_WORKLOAD: &str = "data";
 /// Where the router listens for `control`; the control plane dials `ROUTER_CONTROL_PORT`, the same
 /// unless a port mapping sits between them.
 const ROUTER_CONTROL_PORT: u16 = 7432;

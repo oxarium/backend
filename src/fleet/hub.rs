@@ -236,13 +236,17 @@ pub async fn run_listener(state: AppState) {
                         }
                     }
                     Ok(None) => {
-                        // The connection dropped; sqlx reconnects on the next call.
+                        // Reconnected below, where everything is read again once LISTEN is back
+                        // (not sqlx's own reconnect: nothing would say when it is listening again).
+                        // Until then a sign-out asks the database whether its project has the
+                        // Data API on.
                         tracing::warn!("LISTEN connection lost; reconnecting");
-                        rereads.ask(ALL | DATA_PROJECTS);
-                        state.fleet.kick_scheduler();
+                        state.data_on.forget();
+                        break;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "LISTEN failed; reconnecting");
+                        state.data_on.forget();
                         break;
                     }
                 },
