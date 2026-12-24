@@ -24,7 +24,7 @@ CREATE TABLE platform_installation (
     id               uuid NOT NULL DEFAULT uuidv7(),
     epoch            bigint NOT NULL DEFAULT 1 CHECK (epoch >= 1),
     -- Made by every recover: two restores of one backup at the same epoch tell each other apart.
-    claim            uuid,
+    restore_id       uuid,
     recovered_at     timestamptz,
     recovered_from   timestamptz,
     superseded_at    timestamptz,

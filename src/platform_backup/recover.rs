@@ -15,13 +15,13 @@
 //!   a database whose deletion was under way goes on being deleted;
 //! - a database without a whole base backup in the bucket is `failed` with `no_backup` (and a
 //!   sentence that says why) instead of being queued: the queue takes one at a time;
-//! - the epoch becomes the higher of this one and the bucket's, plus one, with a new claim (a
+//! - the epoch becomes the higher of this one and the bucket's, plus one, with a new random restore id (a
 //!   superseded mark of the backup goes), audit `platform.recovered`.
 //!
 //! The bucket is read before anything changes: its `platform/owner.json` and every database's
 //! base backups. A bucket that is configured but cannot be read refuses the recover (its
 //! databases could not come back either). Then `platform/owner.json` gets the new epoch and
-//! claim: the old server, or another restore of the same backup, stops its backups and its
+//! restore id: the old server, or another restore of the same backup, stops its backups and its
 //! databases' archiving within 10 minutes. If that write fails, the first timer run writes it.
 
 use std::collections::HashSet;
@@ -117,8 +117,8 @@ async fn read_bucket(config: &Config, db: &Db) -> Result<Option<Bucket>, String>
 pub async fn recover(config: &Config, db: &Db, backup_time: OffsetDateTime) -> Result<Recovered, String> {
     let bucket = read_bucket(config, db).await?;
     let mut tx = db.begin().await.map_err(database)?;
-    let (installation, epoch, claim, recovered_from): (Uuid, i64, Option<Uuid>, Option<OffsetDateTime>) =
-        sqlx::query_as("SELECT id, epoch, claim, recovered_from FROM platform_installation FOR UPDATE")
+    let (installation, epoch, restore_id, recovered_from): (Uuid, i64, Option<Uuid>, Option<OffsetDateTime>) =
+        sqlx::query_as("SELECT id, epoch, restore_id, recovered_from FROM platform_installation FOR UPDATE")
             .fetch_one(&mut *tx)
             .await
             .map_err(database)?;
@@ -132,7 +132,7 @@ pub async fn recover(config: &Config, db: &Db, backup_time: OffsetDateTime) -> R
     }
     if recovered_from == Some(backup_time) {
         tx.rollback().await.map_err(database)?;
-        let ours = Owner { installation, epoch, claim };
+        let ours = Owner { installation, epoch, restore_id };
         // Written again only while no later restore has written its own.
         let owner_error = match &bucket {
             Some(b) => {
@@ -287,13 +287,15 @@ pub async fn recover(config: &Config, db: &Db, backup_time: OffsetDateTime) -> R
 
     // Above the bucket's too: another restore of this backup that already wrote its record loses.
     let next = epoch.max(theirs.map_or(0, |t| t.epoch)) + 1;
-    let claim = Uuid::now_v7();
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| format!("OS randomness unavailable: {e}"))?;
+    let restore_id = uuid::Builder::from_random_bytes(random).into_uuid();
     sqlx::query(
-        "UPDATE platform_installation SET epoch = $1, claim = $2, recovered_at = now(), recovered_from = $3, \
+        "UPDATE platform_installation SET epoch = $1, restore_id = $2, recovered_at = now(), recovered_from = $3, \
                 superseded_at = NULL, superseded_epoch = NULL",
     )
     .bind(next)
-    .bind(claim)
+    .bind(restore_id)
     .bind(backup_time)
     .execute(&mut *tx)
     .await
@@ -315,7 +317,7 @@ pub async fn recover(config: &Config, db: &Db, backup_time: OffsetDateTime) -> R
     repo::fleet::notify_scheduler(&mut tx).await.map_err(database)?;
     tx.commit().await.map_err(database)?;
 
-    let owner = Owner { installation, epoch: next, claim: Some(claim) };
+    let owner = Owner { installation, epoch: next, restore_id: Some(restore_id) };
     let owner_error = match &bucket {
         Some(b) => b.s3.put(OWNER, Bytes::from(owner.record())).await.err().map(|e| format!("bucket: {e}")),
         None => None,

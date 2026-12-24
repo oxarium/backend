@@ -5931,9 +5931,9 @@ async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
     let second = recover::recover(&other.state.config, &other.db, at).await.unwrap();
     assert_eq!((first.epoch, second.epoch), (start + 1, start + 2), "above the bucket's epoch");
     let record: run::Owner = serde_json::from_slice(&c.s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
-    let claim: Option<Uuid> =
-        sqlx::query_scalar("SELECT claim FROM platform_installation").fetch_one(&other.db).await.unwrap();
-    assert_eq!((record.epoch, record.claim), (start + 2, claim));
+    let restore_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT restore_id FROM platform_installation").fetch_one(&other.db).await.unwrap();
+    assert_eq!((record.epoch, record.restore_id), (start + 2, restore_id));
 
     let dir = std::env::temp_dir().join(format!("oxarium-twice-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();

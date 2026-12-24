@@ -89,7 +89,7 @@ pub struct Owner {
     /// Made by `recover` (none before the first): two restores of one backup that reached the
     /// same epoch differ here, and the one whose record is in the bucket goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim: Option<Uuid>,
+    pub restore_id: Option<Uuid>,
 }
 
 /// Why a run stops at the owner record; `later_epoch`: this installation was recovered on
@@ -103,16 +103,16 @@ pub struct Stopped {
 impl Owner {
     /// This installation's record.
     pub async fn of(db: impl sqlx::PgExecutor<'_>) -> Result<Self, sqlx::Error> {
-        let (installation, epoch, claim) =
-            sqlx::query_as("SELECT id, epoch, claim FROM platform_installation").fetch_one(db).await?;
-        Ok(Self { installation, epoch, claim })
+        let (installation, epoch, restore_id) =
+            sqlx::query_as("SELECT id, epoch, restore_id FROM platform_installation").fetch_one(db).await?;
+        Ok(Self { installation, epoch, restore_id })
     }
 
     /// `platform/owner.json`: the id, the epoch and when it was written.
     pub fn record(&self) -> Vec<u8> {
         let at = OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
         serde_json::to_vec(
-            &serde_json::json!({ "installation": self.installation, "epoch": self.epoch, "claim": self.claim,
+            &serde_json::json!({ "installation": self.installation, "epoch": self.epoch, "restore_id": self.restore_id,
                                  "written_at": at }),
         )
         .unwrap_or_default()
@@ -146,7 +146,7 @@ pub fn owner_verdict(ours: &Owner, found: Option<&[u8]>) -> Result<bool, Stopped
             Some(theirs.epoch),
         ));
     }
-    if theirs.epoch == ours.epoch && theirs.claim != ours.claim {
+    if theirs.epoch == ours.epoch && theirs.restore_id != ours.restore_id {
         // Two restores of one backup at the same time: the one that wrote last goes on.
         return Err(stop(
             format!(
@@ -729,9 +729,10 @@ mod tests {
     #[test]
     fn the_owner_record_stops_another_installation_and_a_later_epoch() {
         let id = Uuid::now_v7();
-        let ours = Owner { installation: id, epoch: 2, claim: None };
-        let record =
-            |installation: Uuid, epoch: i64| serde_json::to_vec(&Owner { installation, epoch, claim: None }).unwrap();
+        let ours = Owner { installation: id, epoch: 2, restore_id: None };
+        let record = |installation: Uuid, epoch: i64| {
+            serde_json::to_vec(&Owner { installation, epoch, restore_id: None }).unwrap()
+        };
         assert_eq!(owner_verdict(&ours, None), Ok(true), "none yet: written");
         assert_eq!(owner_verdict(&ours, Some(&record(id, 2))), Ok(false), "ours: as it is");
         assert_eq!(owner_verdict(&ours, Some(&record(id, 1))), Ok(true), "older: written again");
@@ -741,14 +742,14 @@ mod tests {
         assert!(other.message.contains("another installation") && other.later_epoch.is_none());
         assert_eq!(owner_verdict(&ours, Some(&ours.record())), Ok(false), "the written form reads back");
         assert!(owner_verdict(&ours, Some(b"{")).is_err(), "unreadable: stopped");
-        // Two restores of one backup at the same epoch: the claim in the bucket goes on.
+        // Two restores of one backup at the same epoch: the restore id in the bucket goes on.
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let mine = Owner { installation: id, epoch: 3, claim: Some(a) };
-        let theirs = Owner { installation: id, epoch: 3, claim: Some(b) };
+        let mine = Owner { installation: id, epoch: 3, restore_id: Some(a) };
+        let theirs = Owner { installation: id, epoch: 3, restore_id: Some(b) };
         assert_eq!(owner_verdict(&mine, Some(&mine.record())), Ok(false));
         let same_time = owner_verdict(&mine, Some(&theirs.record())).unwrap_err();
         assert!(same_time.message.contains("wrote last") && same_time.later_epoch == Some(3), "{same_time:?}");
-        assert_eq!(owner_verdict(&mine, Some(&record(id, 2))), Ok(true), "an older record without a claim");
+        assert_eq!(owner_verdict(&mine, Some(&record(id, 2))), Ok(true), "an older record without a restore id");
     }
 
     #[test]
