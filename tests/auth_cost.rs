@@ -256,15 +256,17 @@ async fn parallel_guesses_cannot_pass_the_failure_limit() {
     }
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, signed_in);
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.refresh_tokens").await, signed_in);
-    // At most the limit of wrong guesses was hashed, each counted; every
-    // other hash is the sign-in (once it signed in, it is no failure, so one
-    // more wrong guess may still fit under the limit). The rest were
-    // refused before hashing, without counting.
+    // At most the limit of wrong guesses was hashed, each counted, each
+    // twice: at a project's API a failure also tries the waiting sign-up's
+    // password, or a dummy (auth.md "Sign-up"). Every other hash is the
+    // sign-in, once (once it signed in, it is no failure, so one more wrong
+    // guess may still fit under the limit). The rest were refused before
+    // hashing, without counting.
     let hashed = i64::try_from(state.passwords.hashes() - hashed_before).unwrap();
     let counted = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'password_user'").await;
     let seen = format!("hashed {hashed}, counted {counted}, signed in {signed_in}");
     assert!((1..=5).contains(&counted), "{seen}");
-    assert_eq!(hashed, counted + signed_in, "every hash is a counted failure or the sign-in: {seen}");
+    assert_eq!(hashed, 2 * counted + signed_in, "two hashes per counted failure, one for the sign-in: {seen}");
     // Sent at once, they still tell the owner once.
     let notices = stack.scalar("SELECT count(*) FROM auth_private.attempts WHERE kind = 'lockout_notice'").await;
     if counted == 5 {
@@ -310,7 +312,8 @@ async fn a_guess_beyond_the_limit_is_refused_while_earlier_ones_hash() {
         let (status, code) = task.await.unwrap();
         assert_eq!((status, code.as_deref()), (StatusCode::BAD_REQUEST, Some("invalid_credentials")));
     }
-    assert_eq!(state.passwords.hashes() - hashed, 5, "only the five wrong guesses were hashed");
+    // Two each: at the API a failure also tries a waiting sign-up's password.
+    assert_eq!(state.passwords.hashes() - hashed, 10, "only the five wrong guesses were hashed");
     assert_eq!(stack.scalar("SELECT count(*) FROM auth_private.sessions").await, 0);
     stack.teardown().await;
 }

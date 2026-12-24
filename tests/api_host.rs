@@ -166,13 +166,28 @@ impl Site {
             .await
     }
 
-    /// The code and the link of the newest mail to `to`.
+    /// The code and the link of the newest mail to `to` that has them: a notice after it (a changed password)
+    /// is passed over.
     fn mail(&self, to: &str) -> (String, String) {
-        let mail = self.stack.app.state.mailer.captured().into_iter().rev().find(|m| m.to == to).expect("a mail");
-        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+        let mail = self
+            .stack
+            .app
+            .state
+            .mailer
+            .captured()
+            .into_iter()
+            .rev()
+            .find(|m| m.to == to && code_of(&m.text).is_some())
+            .expect("a mail with a code");
+        let code = code_of(&mail.text).expect("a code").to_owned();
         let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
-        (code.expect("a code").to_owned(), link.expect("a link").to_owned())
+        (code, link.expect("a link").to_owned())
     }
+}
+
+/// The six-digit code of a mail's text, if it has one.
+fn code_of(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn claims_of(token: &str) -> Value {
@@ -961,10 +976,1377 @@ async fn settings_and_health_follow_the_projects_settings() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'new@example.test'").await, 0);
+    let live = "SELECT count(*) FROM auth_private.codes WHERE email = 'new@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(live).await, 0);
 
     let r = site.call(&host, Method::GET, "/auth/v1/health", &[], None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["name"], "oxarium-auth");
+    site.stack.teardown().await;
+}
+
+/// An answer with its ids, times and address taken out.
+fn signup_shape(v: &Value, email: &str) -> Value {
+    match v {
+        Value::String(s) if s == email => json!("<email>"),
+        Value::String(s) if Uuid::parse_str(s).is_ok() => json!("<id>"),
+        Value::String(s) if s.len() >= 20 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b'T' => json!("<time>"),
+        Value::Array(a) => Value::Array(a.iter().map(|x| signup_shape(x, email)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), signup_shape(x, email))).collect()),
+        other => other.clone(),
+    }
+}
+
+impl Site {
+    async fn signup(&self, email: &str, password: &str) -> Answer {
+        self.signup_with(email, password, json!({ "plan": "free" })).await
+    }
+
+    async fn signup_with(&self, email: &str, password: &str, data: Value) -> Answer {
+        let body = json!({ "email": email, "password": password, "data": data });
+        self.call(&api_host(&self.a), Method::POST, "/auth/v1/signup", &[("apikey", self.a.as_str())], Some(body)).await
+    }
+
+    async fn password_at_a(&self, email: &str, password: &str) -> Answer {
+        let body = json!({ "email": email, "password": password });
+        let path = "/auth/v1/token?grant_type=password";
+        self.call(&api_host(&self.a), Method::POST, path, &[("apikey", self.a.as_str())], Some(body)).await
+    }
+
+    /// Opens the newest mailed link of `email` at A in a browser and exchanges its code with `verifier` (PKCE).
+    async fn exchange_link(&self, email: &str, verifier: &str) -> Answer {
+        let host = api_host(&self.a);
+        let (_, link) = self.mail(email);
+        let url = url::Url::parse(&link).unwrap();
+        let page = self.call(&host, Method::GET, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        let token =
+            page.text.split("name=\"token\" value=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+        let form =
+            format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+        let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+        let r = self
+            .call_from("203.0.113.7:40000", &host, Method::POST, "/auth/v1/verify/link", &headers, Some(form))
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        let location = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+        let code = location.query_pairs().find(|(k, _)| k == "code").map(|(_, v)| v.into_owned()).expect("a code");
+        let exchange = json!({ "auth_code": code, "code_verifier": verifier });
+        let key = [("apikey", self.a.as_str())];
+        self.call(&host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await
+    }
+
+    /// `confirmed_by` of the account of `email` at A.
+    async fn confirmed_by(&self, email: &str) -> Option<String> {
+        let mut admin = self.stack.admin().await;
+        sqlx::query_scalar("SELECT confirmed_by FROM auth.consents WHERE project_id = $1 AND email = $2")
+            .bind(self.a_id)
+            .bind(email)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+    }
+
+    /// The mails of the last minutes no longer hold the next one back.
+    async fn age_mails(&self) {
+        let mut admin = self.stack.admin().await;
+        sqlx::query("UPDATE auth_private.codes SET created_at = created_at - interval '2 minutes'")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+}
+
+/// auth.md "Sign-up" and docs/auth-parity.md "Case / Result": every address gets the same answer; a typed code confirms
+/// outside, so the password works and the account does not join; after two sign-ups with different passwords a typed code
+/// starts neither.
+#[tokio::test]
+async fn a_sign_up_answers_alike_and_a_typed_code_confirms_without_joining() {
+    let site = site().await;
+    const NEW: &str = "new@example.test";
+    const OTHER: &str = "other@example.test";
+    const SECOND: &str = "violet lantern orbit seven";
+    site.stack.user("person-only@example.test").await;
+
+    let mut shapes = Vec::new();
+    for email in [NEW, EMAIL, "person-only@example.test"] {
+        let r = site.signup(email, PASSWORD).await;
+        assert_eq!(r.status, StatusCode::OK, "{email}: {}", r.text);
+        assert_eq!(r.body["user_metadata"]["plan"], "free");
+        shapes.push(signup_shape(&r.body, email));
+    }
+    let made: Uuid = account_id(&site, NEW).await;
+    site.age_mails().await;
+    let r = site.signup(NEW, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_ne!(r.body["id"], json!(made), "a sign-up that waits gets a random id");
+    shapes.push(signup_shape(&r.body, NEW));
+    assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{shapes:#?}");
+
+    // Before the confirmation the right password is `email_not_confirmed`, a wrong one `invalid_credentials`.
+    let r = site.password_at_a(NEW, PASSWORD).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("email_not_confirmed")),
+        "{}",
+        r.text
+    );
+    let r = site.password_at_a(NEW, "not the password at all").await;
+    assert_eq!(r.body["code"], "invalid_credentials", "{}", r.text);
+    let (code, _) = site.mail(NEW);
+    let verify = json!({ "email": NEW, "token": code, "type": "signup" });
+    let host = api_host(&site.a);
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.password_at_a(NEW, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "the password works after a confirmation outside: {}", r.text);
+    let joined: i64 = site.stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE email = '{NEW}'")).await;
+    assert_eq!(joined, 0, "no person: the account did not join");
+
+    let metadata = |email: &'static str| {
+        format!(
+            "SELECT user_metadata::text FROM auth.consents WHERE project_id = '{}' AND email = '{email}'",
+            site.a_id
+        )
+    };
+    let mut admin = site.stack.admin().await;
+    let kept: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(NEW))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(kept, r#"{"plan": "free"}"#, "the confirmed sign-up's data");
+
+    // Two parties: neither password starts, neither one's data is taken.
+    assert_eq!(site.signup_with(OTHER, PASSWORD, json!({ "who": "first" })).await.status, StatusCode::OK);
+    let waiting: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OTHER))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(waiting, "{}", "a sign-up that waits keeps its data in its challenge");
+    site.age_mails().await;
+    assert_eq!(site.signup_with(OTHER, SECOND, json!({ "who": "second" })).await.status, StatusCode::OK);
+    let (code, _) = site.mail(OTHER);
+    let verify = json!({ "email": OTHER, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for password in [PASSWORD, SECOND] {
+        assert_eq!(site.password_at_a(OTHER, password).await.status, StatusCode::BAD_REQUEST, "{password}");
+    }
+    let taken: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OTHER))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(taken, "{}", "a contested sign-up takes neither one's data");
+    let mails = site.stack.app.state.mailer.captured();
+    let offer = mails.iter().any(|m| m.to == OTHER && m.subject.starts_with("Choose a password"));
+    assert!(offer, "a mail offers to set a password");
+
+    // A stranger's sign-up waits; the address's owner signs in with a mailed code and gets nothing of it.
+    const OWNER: &str = "owner@example.test";
+    assert_eq!(site.signup_with(OWNER, PASSWORD, json!({ "role": "admin" })).await.status, StatusCode::OK);
+    site.age_mails().await;
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/otp", &[("apikey", site.a.as_str())], Some(json!({ "email": OWNER })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(OWNER);
+    let verify = json!({ "email": OWNER, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["user_metadata"].get("role"), None, "{}", r.text);
+    let owned: String = sqlx::query_scalar(sqlx::AssertSqlSafe(metadata(OWNER))).fetch_one(&mut admin).await.unwrap();
+    assert_eq!(owned, "{}");
+    assert_eq!(site.password_at_a(OWNER, PASSWORD).await.status, StatusCode::BAD_REQUEST, "the stranger's password");
+
+    // Refusals.
+    let r = site.signup("third@example.test", "short").await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("weak_password")));
+    assert_eq!(r.body["weak_password"]["reasons"], json!(["length"]), "{}", r.text);
+    // `{"bio":"…"}` is 10 bytes and the text: 16 KiB exactly goes through, one byte more is 422 (not 413).
+    let fits = json!({ "bio": "x".repeat(16 * 1024 - 10) });
+    let r = site.signup_with("fifth@example.test", PASSWORD, fits).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", &r.text[..r.text.len().min(300)]);
+    let big = json!({ "bio": "x".repeat(16 * 1024 - 9) });
+    let r = site.signup_with("third@example.test", PASSWORD, big).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")),
+        "{}",
+        r.text
+    );
+    let r = site.signup("not an address", PASSWORD).await;
+    assert_eq!(r.body["code"], "email_address_invalid", "{}", r.text);
+    // OWNER's mail went last, after the codes were aged for it.
+    let r = site.signup(OWNER, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "a mail went a moment ago: {}", r.text);
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "signup": "closed" } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.signup("fourth@example.test", PASSWORD).await;
+    assert_eq!(r.body["code"], "signup_disabled", "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// With confirmations off a sign-up opens a session at once; a known address is GoTrue's `user_already_exists`.
+#[tokio::test]
+async fn a_sign_up_without_confirmations_opens_a_session() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.signup("quick@example.test", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(r.body["user"]["email"], "quick@example.test");
+    let r = site.signup("quick@example.test", PASSWORD).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("user_already_exists")));
+    assert_eq!(site.password_at_a("quick@example.test", PASSWORD).await.status, StatusCode::OK);
+    site.stack.teardown().await;
+}
+
+/// The id of the account of `email` in project A.
+async fn account_id(site: &Site, email: &str) -> Uuid {
+    let mut admin = site.stack.admin().await;
+    sqlx::query_scalar("SELECT coalesce(subject, user_id) FROM auth.consents WHERE project_id = $1 AND email = $2")
+        .bind(site.a_id)
+        .bind(email)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+}
+
+/// auth.md "Sign-up": `resend` renews the sign-up that waits, with its password; for an address without one it is the
+/// same `{}` and sends nothing.
+#[tokio::test]
+async fn resend_renews_the_sign_up_that_waits() {
+    let site = site().await;
+    const LATE: &str = "late@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    assert_eq!(site.signup(LATE, PASSWORD).await.status, StatusCode::OK);
+    let resend = |email: &str| json!({ "type": "signup", "email": email });
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(LATE))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "a mail went a moment ago: {}", r.text);
+    site.age_mails().await;
+    for email in [LATE, "nobody@example.test"] {
+        let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(email))).await;
+        assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{email}: {}", r.text);
+    }
+    let nobody = "SELECT count(*) FROM auth_private.codes WHERE email = 'nobody@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(nobody).await, 0, "nothing to send");
+    // The limits count the call: a second one is 429 for both addresses alike.
+    for email in [LATE, "nobody@example.test"] {
+        let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(email))).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{email}: {}", r.text);
+    }
+    let codes = site
+        .stack
+        .scalar("SELECT count(*) FROM auth_private.codes WHERE email = 'late@example.test' AND consumed_at IS NULL")
+        .await;
+    assert_eq!(codes, 2, "a new code");
+    let (code, _) = site.mail(LATE);
+    let verify = json!({ "email": LATE, "token": code, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.password_at_a(LATE, PASSWORD).await.status, StatusCode::OK, "the first password works");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Anonymous accounts": `signInAnonymously` while the project allows it, an account without an address.
+#[tokio::test]
+async fn an_anonymous_sign_in_follows_the_projects_setting() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let body = json!({ "data": { "theme": "dark" } });
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body.clone())).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("anonymous_provider_disabled"))
+    );
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "anonymous": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
+    assert_eq!(r.body["user"]["user_metadata"]["theme"], "dark", "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(claims_of(&access)["is_anonymous"], true);
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/signup", &key, Some(json!({ "password": "a long and unusual pass" })))
+        .await;
+    assert_eq!(r.body["code"], "validation_failed", "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md "Mails and their limits": the limits count the call, also when no mail may go out, so `signInWithOtp`
+/// answers the second call within a minute with 429 for a known address, an unknown one while sign-up is closed and a
+/// banned person alike.
+#[tokio::test]
+async fn the_mail_limits_count_calls_for_every_kind_of_address() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "signup": "closed" } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let banned = site.stack.user("barred@example.test").await;
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day' WHERE id = $1")
+        .bind(banned)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    for email in [EMAIL, "unknown@example.test", "barred@example.test"] {
+        let first = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": email }))).await;
+        assert_eq!((first.status, first.body.clone()), (StatusCode::OK, json!({})), "{email}: {}", first.text);
+        let second = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": email }))).await;
+        assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS, "{email}: {}", second.text);
+        assert_eq!(second.body["code"], "over_email_send_rate_limit");
+    }
+    let live = site.stack.scalar("SELECT count(*) FROM auth_private.codes WHERE consumed_at IS NULL").await;
+    assert_eq!(live, 1, "only the known address got a code");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Sign-up": a person's own password goes first, so a stranger's sign-up that waits for their address in a
+/// project does not lock them out; they enter and take the waiting account over.
+#[tokio::test]
+async fn a_persons_password_gets_in_while_a_strangers_sign_up_waits() {
+    let site = site().await;
+    const PERSON: &str = "pia@example.test";
+    let person = site.stack.user(PERSON).await;
+    let hash = site.stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
+        .bind(person)
+        .bind(hash)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let body = json!({ "email": PERSON, "password": "the strangers own pass", "code_challenge": challenge,
+                       "code_challenge_method": "s256" });
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.password_at_a(PERSON, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "the person's own password: {}", r.text);
+    let user_id: Uuid = sqlx::query_scalar("SELECT user_id FROM auth.consents WHERE project_id = $1 AND email = $2")
+        .bind(site.a_id)
+        .bind(PERSON)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(user_id, person, "the waiting account joined the person");
+    let r = site.password_at_a(PERSON, "the strangers own pass").await;
+    assert_eq!(r.body["code"], "invalid_credentials", "the stranger's sign-up ended as it joined: {}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md "Sign-up": a sign-up's mailed link that comes back to the browser that asked (PKCE exchange) is a
+/// confirmation inside: the account joins its person (made now) with its password and its data.
+#[tokio::test]
+async fn a_pkce_sign_up_link_exchanged_by_its_browser_joins() {
+    let site = site().await;
+    const INSIDE: &str = "inside@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let body = json!({ "email": INSIDE, "password": PASSWORD, "data": { "plan": "pro" },
+                       "code_challenge": challenge, "code_challenge_method": "s256" });
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (_, link) = site.mail(INSIDE);
+    let url = url::Url::parse(&link).unwrap();
+    let page = site.call(&host, Method::GET, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    let token =
+        page.text.split("name=\"token\" value=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+    let form = format!("csrf=&token={}", url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
+    let headers = [("content-type", "application/x-www-form-urlencoded"), ("sec-fetch-site", "same-origin")];
+    let r =
+        site.call_from("203.0.113.7:40000", &host, Method::POST, "/auth/v1/verify/link", &headers, Some(form)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let location = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let code = location.query_pairs().find(|(k, _)| k == "code").map(|(_, v)| v.into_owned()).expect("a code");
+    let exchange = json!({ "auth_code": code, "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" });
+    let r = site.call(&host, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+
+    let mut admin = site.stack.admin().await;
+    let (person, confirmed_by, metadata): (Option<Uuid>, Option<String>, String) = sqlx::query_as(
+        "SELECT (SELECT u.id FROM auth.users u WHERE u.id = c.user_id AND u.email = c.email), c.confirmed_by, \
+                c.user_metadata::text \
+           FROM auth.consents c WHERE c.project_id = $1 AND c.email = $2",
+    )
+    .bind(site.a_id)
+    .bind(INSIDE)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(person.is_some(), "the account joined a person with the address");
+    assert_eq!(confirmed_by.as_deref(), Some("inside"));
+    assert_eq!(metadata, r#"{"plan": "pro"}"#);
+    assert_eq!(site.password_at_a(INSIDE, PASSWORD).await.status, StatusCode::OK, "its password works");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Recovery": `resetPasswordForEmail` mails a sign-in taken with `type: recovery` only; it is proof, so for an
+/// address whose sign-up waits it confirms the address and starts none of the waiting passwords. Nothing for an unknown
+/// address, `403 not_in_preview` at a preview.
+#[tokio::test]
+async fn recovery_is_a_mailed_sign_in_of_its_own_type() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let recover = |email: &str| json!({ "email": email });
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(recover(EMAIL))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let (code, _) = site.mail(EMAIL);
+    for kind in ["email", "magiclink", "signup"] {
+        let verify = json!({ "email": EMAIL, "token": code, "type": kind });
+        let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+        assert_eq!(r.body["code"], "otp_expired", "{kind}: {}", r.text);
+    }
+    let verify = json!({ "email": EMAIL, "token": code, "type": "recovery" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(recover("nobody@example.test"))).await;
+    assert_eq!(r.body, json!({}), "{}", r.text);
+    let live = "SELECT count(*) FROM auth_private.codes WHERE email = 'nobody@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(live).await, 0);
+    let r = site.call(&host, Method::POST, "/preview/pr-7/auth/v1/recover", &key, Some(recover(EMAIL))).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::FORBIDDEN, json!("not_in_preview")), "{}", r.text);
+
+    // A sign-up waits: recovery confirms the address and ends the waiting password.
+    const WAITS: &str = "waits@example.test";
+    assert_eq!(site.signup(WAITS, PASSWORD).await.status, StatusCode::OK);
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(recover(WAITS))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(WAITS);
+    let verify = json!({ "email": WAITS, "token": code, "type": "recovery" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.password_at_a(WAITS, PASSWORD).await;
+    assert_eq!(r.body["code"], "invalid_credentials", "no waiting password started: {}", r.text);
+    let person = format!("SELECT count(*) FROM auth.users WHERE email = '{WAITS}' AND email_verified");
+    assert_eq!(site.stack.scalar(&person).await, 1, "the address is proven: a person");
+    site.stack.teardown().await;
+}
+
+/// The `token` of the mailed link, as `verifyOtp({ token_hash, type })` sends it.
+fn link_token(link: &str) -> String {
+    let url = url::Url::parse(link).unwrap();
+    url.query_pairs().find(|(k, _)| k == "token").map(|(_, v)| v.into_owned()).expect("a token")
+}
+
+/// auth.md "`token_hash`": the link's token completes a link asked for with PKCE without the verifier, and is then
+/// outside: the sign-up's password works and the account does not join. Its `type` follows the row.
+#[tokio::test]
+async fn a_token_hash_completes_a_link_outside() {
+    let site = site().await;
+    const HASHED: &str = "hashed@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let body = json!({ "email": HASHED, "password": PASSWORD, "code_challenge": challenge,
+                       "code_challenge_method": "s256" });
+    assert_eq!(site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await.status, StatusCode::OK);
+    let (_, link) = site.mail(HASHED);
+    let token = link_token(&link);
+    let wrong = json!({ "token_hash": token, "type": "recovery" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(wrong)).await;
+    assert_eq!(r.body["code"], "otp_expired", "{}", r.text);
+    let right = json!({ "token_hash": token, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(right)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(site.password_at_a(HASHED, PASSWORD).await.status, StatusCode::OK, "the password works");
+    let person = format!("SELECT count(*) FROM auth.users WHERE email = '{HASHED}'");
+    assert_eq!(site.stack.scalar(&person).await, 0, "outside: no join");
+    let again = json!({ "token_hash": token, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(again)).await;
+    assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
+    // `{ token_hash, type }` and nothing else: an address or a code beside it is refused, and uses nothing up.
+    assert_eq!(site.signup("other-hashed@example.test", PASSWORD).await.status, StatusCode::OK);
+    let token = link_token(&site.mail("other-hashed@example.test").1);
+    for extra in [json!({ "email": EMAIL }), json!({ "token": "123456" })] {
+        let mut body = json!({ "token_hash": token, "type": "signup" });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(body)).await;
+        assert_eq!((r.status, r.body["code"].clone()), (StatusCode::BAD_REQUEST, json!("validation_failed")));
+    }
+    let meta = json!({ "token_hash": token, "type": "signup", "gotrue_meta_security": {} });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(meta)).await;
+    assert_eq!(r.status, StatusCode::OK, "the client's own field is no field of the request: {}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md "At a preview's address": `updateUser({ data })` at a preview is kept apart and shown over production's
+/// metadata only at previews; anything else there is `403 not_in_preview` and writes no `data` either.
+#[tokio::test]
+async fn a_previews_data_stays_with_the_previews() {
+    let site = site().await;
+    const PREVIEW: &str = "/preview/pr-7";
+    let host = api_host(&site.a);
+    let r = site.sign_in(&site.a, "").await;
+    let production = r.body["access_token"].as_str().unwrap().to_owned();
+    let r = site.sign_in(&site.a, PREVIEW).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let preview = r.body["access_token"].as_str().unwrap().to_owned();
+    let put = |prefix: &str, access: &str, body: Value| {
+        let path = format!("{prefix}/auth/v1/user");
+        let bearer = format!("Bearer {access}");
+        let site = &site;
+        let host = host.clone();
+        async move {
+            let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+            site.call(&host, Method::PUT, &path, &headers, Some(body)).await
+        }
+    };
+    let r = put("", &production, json!({ "data": { "theme": "dark", "plan": "free" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = put(PREVIEW, &preview, json!({ "data": { "theme": "light" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        (r.body["user_metadata"]["theme"].clone(), r.body["user_metadata"]["plan"].clone()),
+        (json!("light"), json!("free"))
+    );
+    let r = put(PREVIEW, &preview, json!({ "data": { "theme": "blue" }, "password": "another long passphrase" })).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::FORBIDDEN, json!("not_in_preview")), "{}", r.text);
+    let r = site.get_user(&site.a, PREVIEW, &preview).await;
+    assert_eq!(r.body["user_metadata"]["theme"], "light", "nothing written by a refused call: {}", r.text);
+    let r = site.get_user(&site.a, "", &production).await;
+    assert_eq!(r.body["user_metadata"]["theme"], "dark", "production does not see it: {}", r.text);
+    let claims = claims_of(site.sign_in(&site.a, PREVIEW).await.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["user_metadata"]["theme"], "light", "a preview's token shows it: {claims}");
+    let claims = claims_of(site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["user_metadata"]["theme"], "dark", "{claims}");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Sign-up": every sign-up leaves a password that waits, so the answers after it tell nothing. For a new
+/// address, one whose sign-up waits, an account here with and without a password, a person elsewhere and a banned
+/// account, with and without PKCE: `signUp`, then `signInWithPassword` with that password and with another one, then
+/// `resend`, all answer the same.
+#[tokio::test]
+async fn after_a_sign_up_every_address_answers_alike() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let older = site.stack.app.state.passwords.hash("an older password here".to_owned()).await.unwrap();
+    // An account of project A without a person: `password` its own, `banned` a ban here.
+    let account = |email: String, password: Option<String>, banned: bool| {
+        let site = &site;
+        async move {
+            let mut admin = site.stack.admin().await;
+            let holder = Uuid::now_v7();
+            sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, NULL)")
+                .bind(holder)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO auth.consents (user_id, project_id, email, email_confirmed_at, confirmed_by, \
+                                            banned_until) \
+                 VALUES ($1, $2, $3, now(), 'outside', CASE WHEN $4 THEN now() + interval '1 day' END)",
+            )
+            .bind(holder)
+            .bind(site.a_id)
+            .bind(&email)
+            .bind(banned)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+            if let Some(hash) = password {
+                sqlx::query(
+                    "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) VALUES ($1, $2, $3)",
+                )
+                .bind(site.a_id)
+                .bind(holder)
+                .bind(hash)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            }
+        }
+    };
+    let mut seen = Vec::new();
+    let mut n = 0;
+    for pkce in [false, true] {
+        for kind in ["new", "waiting", "account-password", "account-bare", "person-elsewhere", "banned"] {
+            n += 1;
+            let email = format!("{kind}-{pkce}@example.test");
+            let peer = format!("198.51.100.{n}:4000");
+            match kind {
+                "waiting" => {
+                    let body = json!({ "email": email, "password": "a first stranger's pass" });
+                    let other = format!("198.51.100.{}:4000", n + 100);
+                    let r = site
+                        .call_from(
+                            &other,
+                            &host,
+                            Method::POST,
+                            "/auth/v1/signup",
+                            &[("apikey", site.a.as_str())],
+                            Some(body.to_string()),
+                        )
+                        .await;
+                    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+                    site.age_mails().await;
+                }
+                "account-password" => account(email.clone(), Some(older.clone()), false).await,
+                "account-bare" => account(email.clone(), None, false).await,
+                "banned" => account(email.clone(), None, true).await,
+                "person-elsewhere" => {
+                    site.stack.user(&email).await;
+                }
+                _ => {}
+            }
+            let mut body = json!({ "email": email, "password": PASSWORD });
+            if pkce {
+                body["code_challenge"] = json!("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+                body["code_challenge_method"] = json!("s256");
+            }
+            let call = |path: &'static str, body: Value| {
+                let (site, host, peer) = (&site, host.clone(), peer.clone());
+                async move {
+                    site.call_from(
+                        &peer,
+                        &host,
+                        Method::POST,
+                        path,
+                        &[("apikey", site.a.as_str())],
+                        Some(body.to_string()),
+                    )
+                    .await
+                }
+            };
+            let signup = call("/auth/v1/signup", body).await;
+            let token = "/auth/v1/token?grant_type=password";
+            let right = call(token, json!({ "email": email, "password": PASSWORD })).await;
+            let wrong = call(token, json!({ "email": email, "password": "not the one at all" })).await;
+            site.age_mails().await;
+            let resend = call("/auth/v1/resend", json!({ "type": "signup", "email": email })).await;
+            let answers = (
+                signup.status,
+                right.status,
+                right.body["code"].clone(),
+                wrong.status,
+                wrong.body["code"].clone(),
+                resend.status,
+                resend.body.clone(),
+            );
+            seen.push((email.clone(), answers));
+            if kind.starts_with("account-") {
+                let mails = site.stack.app.state.mailer.captured();
+                let last = mails.iter().rev().find(|m| m.to == email).expect("a mail");
+                assert!(last.text.contains("the new password was not used"), "{}", last.text);
+            }
+        }
+    }
+    let first = seen[0].1.clone();
+    assert_eq!(
+        first,
+        (
+            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
+            json!("email_not_confirmed"),
+            StatusCode::BAD_REQUEST,
+            json!("invalid_credentials"),
+            StatusCode::OK,
+            json!({})
+        ),
+        "{seen:#?}"
+    );
+    assert!(seen.iter().all(|(_, a)| *a == first), "{seen:#?}");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Mails and their limits": a link lives as long as its purpose allows (sign-up 24 h, recovery 1 h) while its
+/// typed code lives 10 minutes; the 60 s rule counts per address and purpose, so a sign-up's mail does not hold back a
+/// recovery.
+#[tokio::test]
+async fn links_live_by_purpose_and_limits_count_per_purpose() {
+    let site = site().await;
+    const LONG: &str = "lifetime@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    assert_eq!(site.signup(LONG, PASSWORD).await.status, StatusCode::OK);
+    let lifetime = |email: &str| {
+        format!(
+            "SELECT round(extract(epoch FROM expires_at - created_at) / 60)::bigint FROM auth_private.codes \
+              WHERE email = '{email}' ORDER BY created_at DESC LIMIT 1"
+        )
+    };
+    assert_eq!(site.stack.scalar(&lifetime(LONG)).await, 24 * 60);
+    let (code, link) = site.mail(LONG);
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.codes SET created_at = now() - interval '20 minutes' WHERE email = $1")
+        .bind(LONG)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let verify = json!({ "email": LONG, "token": code, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.body["code"], "otp_expired", "the code is past its 10 minutes: {}", r.text);
+    let hashed = json!({ "token_hash": link_token(&link), "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(hashed)).await;
+    assert_eq!(r.status, StatusCode::OK, "the link still lives: {}", r.text);
+
+    // A sign-up's mail to a known address, then a recovery at once: another purpose.
+    assert_eq!(site.signup(EMAIL, PASSWORD).await.status, StatusCode::OK);
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar(&lifetime(EMAIL)).await, 60, "a recovery link lives an hour");
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the same purpose within 60 s: {}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md "`updateUser`": `data` merges into the account's `user_metadata` at the top level and `null` removes a key;
+/// past 16 KiB it is `422 validation_failed`; `phone` is `422 phone_provider_disabled`; a preview changes nothing.
+#[tokio::test]
+async fn update_user_merges_data() {
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {access}");
+    let host = api_host(&site.a);
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let put = |body: Value| site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(body));
+    let r = put(json!({ "data": { "theme": "dark", "lang": "id" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user_metadata"]["theme"], "dark", "{}", r.text);
+    let r = put(json!({ "data": { "theme": null, "plan": "free" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user_metadata"].get("theme"), None, "{}", r.text);
+    assert_eq!(
+        (r.body["user_metadata"]["lang"].clone(), r.body["user_metadata"]["plan"].clone()),
+        (json!("id"), json!("free"))
+    );
+    let r = put(json!({ "data": { "bio": "x".repeat(16 * 1024) } })).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")),
+        "{}",
+        r.text
+    );
+    let r = put(json!({ "phone": "6281234567890" })).await;
+    assert_eq!(r.body["code"], "phone_provider_disabled", "{}", r.text);
+    // Two changes at once: each one that was answered is kept (the write
+    // stands under the metadata it read, and reads again when it changed).
+    let (one, two) = tokio::join!(put(json!({ "data": { "one": 1 } })), put(json!({ "data": { "two": 2 } })));
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.body["user_metadata"]["plan"], "free", "{}", r.text);
+    for (answer, key) in [(one, "one"), (two, "two")] {
+        assert!(matches!(answer.status, StatusCode::OK | StatusCode::CONFLICT), "{}", answer.text);
+        if answer.status == StatusCode::OK {
+            assert!(r.body["user_metadata"].get(key).is_some(), "{key} was answered but lost: {}", r.text);
+        }
+    }
+    site.stack.teardown().await;
+}
+
+/// auth.md "Changing a password": the account's own password; weak and same are refused; it ends the other sessions and
+/// keeps the caller's; with `secure_password_change` it needs a recent sign-in or the right `current_password`.
+#[tokio::test]
+async fn update_user_changes_the_accounts_password() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    const KEEPER: &str = "keeper@example.test";
+    const SECOND: &str = "violet lantern orbit seven";
+    const THIRD: &str = "copper meadow falcon ninety";
+    const FOURTH: &str = "silver harbor maple thirty";
+    const FIFTH: &str = "amber canyon river twelve";
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.signup(KEEPER, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let other = site.password_at_a(KEEPER, PASSWORD).await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    let host = api_host(&site.a);
+    let put = |access: String, body: Value| {
+        let (site, host) = (&site, host.clone());
+        async move {
+            let bearer = format!("Bearer {access}");
+            let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+            site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(body)).await
+        }
+    };
+    let code = |r: &Answer| (r.status, r.body["code"].clone());
+    let r = put(access.clone(), json!({ "password": "short" })).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("weak_password")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": PASSWORD })).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("same_password")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": SECOND })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let refreshed = site.refresh(&site.a, "", other.body["refresh_token"].as_str().unwrap()).await;
+    assert_ne!(refreshed.status, StatusCode::OK, "the other session ended: {}", refreshed.text);
+    assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK, "the caller's stays");
+    assert_ne!(site.password_at_a(KEEPER, PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(site.password_at_a(KEEPER, SECOND).await.status, StatusCode::OK);
+
+    let set = json!({ "api_auth": { "secure_password_change": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let mut admin = site.stack.admin().await;
+    sqlx::query("UPDATE auth_private.sessions SET auth_time = now() - interval '20 minutes'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let r = put(access.clone(), json!({ "password": THIRD })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("reauthentication_needed")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": THIRD, "current_password": "not the one at all" })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("current_password_mismatch")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": THIRD, "current_password": SECOND })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // The nonce of `reauthenticate`: a wrong one is no proof, the right one is, once.
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&host, Method::GET, "/auth/v1/reauthenticate", &headers, None).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    let mail = mails.iter().rev().find(|m| m.to == KEEPER && m.subject.contains("confirmation code")).expect("a nonce");
+    let nonce = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+    let nonce = nonce.expect("six digits").to_owned();
+    let wrong = if nonce == "000000" { "111111" } else { "000000" };
+    let r = put(access.clone(), json!({ "password": FOURTH, "nonce": wrong })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("reauthentication_needed")), "{}", r.text);
+    let r = put(access.clone(), json!({ "password": FOURTH, "nonce": nonce })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = put(access.clone(), json!({ "password": FIFTH, "nonce": nonce })).await;
+    assert_eq!(code(&r), (StatusCode::BAD_REQUEST, json!("reauthentication_needed")), "once: {}", r.text);
+    // A sign-in a moment ago is proof enough.
+    let fresh = site.password_at_a(KEEPER, FOURTH).await;
+    let fresh = fresh.body["access_token"].as_str().unwrap().to_owned();
+    let r = put(fresh, json!({ "password": FIFTH })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// auth.md "The user" and "Identities": the user object lists the account's `email` identity; `unlinkIdentity` needs
+/// manual linking, refuses the last way in and an unknown id.
+#[tokio::test]
+async fn identities_list_the_account_and_the_last_way_in_stays() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let user = site.get_user(&site.a, "", &access).await;
+    let identities = user.body["identities"].as_array().cloned().unwrap_or_default();
+    assert_eq!(identities.len(), 1, "{}", user.text);
+    assert_eq!((identities[0]["provider"].clone(), identities[0]["email"].clone()), (json!("email"), json!(EMAIL)));
+    let id = identities[0]["identity_id"].as_str().unwrap().to_owned();
+    let again = site.get_user(&site.a, "", &access).await;
+    assert_eq!(again.body["identities"][0]["identity_id"], json!(id), "the same id every time");
+
+    let host = api_host(&site.a);
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let unlink = |id: String| {
+        let (site, host) = (&site, host.clone());
+        async move { site.call(&host, Method::DELETE, &format!("/auth/v1/user/identities/{id}"), &headers, None).await }
+    };
+    let code = |r: &Answer| (r.status, r.body["code"].clone());
+    let r = unlink(id.clone()).await;
+    assert_eq!(code(&r), (StatusCode::NOT_FOUND, json!("manual_linking_disabled")), "{}", r.text);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = unlink(id.clone()).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("single_identity_not_deletable")), "{}", r.text);
+    let r = unlink(Uuid::now_v7().to_string()).await;
+    assert_eq!(code(&r), (StatusCode::UNPROCESSABLE_ENTITY, json!("identity_not_found")), "{}", r.text);
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.body["identities"].as_array().map(Vec::len), Some(1), "nothing went");
+    site.stack.teardown().await;
+}
+
+/// auth.md "Sign-up": a sign-up waits seven days, then it goes with its account, and the project is told
+/// `user.deleted`; a confirmed one stays.
+#[tokio::test]
+async fn a_sign_up_goes_after_seven_days() {
+    let site = site().await;
+    const GONE: &str = "gone@example.test";
+    const KEPT: &str = "kept@example.test";
+    assert_eq!(site.signup(GONE, PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(site.signup(KEPT, PASSWORD).await.status, StatusCode::OK);
+    let host = api_host(&site.a);
+    let (code, _) = site.mail(KEPT);
+    let verify = json!({ "email": KEPT, "token": code, "type": "signup" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut admin = site.stack.admin().await;
+    for sql in [
+        "UPDATE auth.consents SET granted_at = now() - interval '8 days'",
+        "UPDATE auth_private.challenges \
+            SET expires_at = now() - interval '1 day', created_at = now() - interval '8 days'",
+    ] {
+        sqlx::query(sql).execute(&mut admin).await.unwrap();
+    }
+    let state = &site.stack.app.state;
+    let mut conn = oxarium_backend::enduser::connect(state, site.stack.owner.workspace_id).await.unwrap();
+    oxarium_backend::enduser::store::purge_expired(&mut conn).await.unwrap();
+    let accounts = |email: &str| format!("SELECT count(*) FROM auth.consents WHERE email = '{email}'");
+    assert_eq!(site.stack.scalar(&accounts(GONE)).await, 0, "the waiting sign-up went");
+    assert_eq!(site.stack.scalar(&accounts(KEPT)).await, 1, "the confirmed one stays");
+    let told = "SELECT count(*) FROM auth_private.outbox WHERE type = 'user.deleted'";
+    assert_eq!(site.stack.scalar(told).await, 1);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// The S256 challenge of a PKCE verifier.
+fn s256(verifier: &str) -> String {
+    BASE64URL_NOPAD.encode(&oxarium_backend::crypto::sha256(verifier.as_bytes()))
+}
+
+/// auth.md "What a confirmation does": only the browser that chose the password confirms inside. A link that `resend`
+/// mailed, exchanged by another browser, opens a session outside: the stranger's password does not join and ends with
+/// the first mailed sign-in. A second `signUp` with the same password makes its browser the one that counts.
+#[tokio::test]
+async fn a_resent_link_is_not_inside() {
+    let site = site().await;
+    const VICTIM: &str = "victim@example.test";
+    const AGAIN: &str = "again@example.test";
+    let (first, second) = ("f".repeat(43), "g".repeat(43));
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let signup = |email: &str, verifier: &str| {
+        let challenge = s256(verifier);
+        json!({ "email": email, "password": PASSWORD, "code_challenge": challenge, "code_challenge_method": "s256" })
+    };
+    // A stranger signs up with the victim's address; the victim asks for the mail again in their own browser.
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(signup(VICTIM, &first))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.age_mails().await;
+    let resend = json!({ "type": "signup", "email": VICTIM, "code_challenge": s256(&second),
+                         "code_challenge_method": "s256" });
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.exchange_link(VICTIM, &second).await;
+    assert_eq!(r.status, StatusCode::OK, "the exchange still opens a session: {}", r.text);
+    assert_eq!(site.confirmed_by(VICTIM).await.as_deref(), Some("outside"), "a resent link is not inside");
+    // The victim signs in with a mailed code: the stranger's password goes.
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": VICTIM }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(VICTIM);
+    let verify = json!({ "email": VICTIM, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_ne!(site.password_at_a(VICTIM, PASSWORD).await.status, StatusCode::OK, "the stranger's password is dead");
+
+    // The same password again from another browser: that browser counts.
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(signup(AGAIN, &first))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(signup(AGAIN, &second))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.exchange_link(AGAIN, &second).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.confirmed_by(AGAIN).await.as_deref(), Some("inside"));
+    site.stack.teardown().await;
+}
+
+/// auth.md "What a confirmation does": after two sign-ups with different passwords, the link exchanged by the browser
+/// that asked starts its own password and takes its own data; the other password does not work.
+#[tokio::test]
+async fn a_contested_sign_up_finished_inside_starts_its_own() {
+    let site = site().await;
+    const BOTH: &str = "both@example.test";
+    const SECOND: &str = "violet lantern orbit seven";
+    let (first, second) = ("f".repeat(43), "g".repeat(43));
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    for (password, verifier, who) in [(PASSWORD, &first, "first"), (SECOND, &second, "second")] {
+        let challenge = s256(verifier);
+        let body = json!({ "email": BOTH, "password": password, "data": { "who": who },
+                           "code_challenge": challenge, "code_challenge_method": "s256" });
+        let r = site.call(&host, Method::POST, "/auth/v1/signup", &key, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        site.age_mails().await;
+    }
+    let r = site.exchange_link(BOTH, &second).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.confirmed_by(BOTH).await.as_deref(), Some("inside"));
+    assert_eq!(site.password_at_a(BOTH, SECOND).await.status, StatusCode::OK, "its own password works");
+    assert_ne!(site.password_at_a(BOTH, PASSWORD).await.status, StatusCode::OK, "the other one does not");
+    let mut admin = site.stack.admin().await;
+    let data: String =
+        sqlx::query_scalar("SELECT user_metadata::text FROM auth.consents WHERE project_id = $1 AND email = $2")
+            .bind(site.a_id)
+            .bind(BOTH)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(data, r#"{"who": "second"}"#);
+    let mails = site.stack.app.state.mailer.captured();
+    let offer = mails.iter().any(|m| m.to == BOTH && m.subject.starts_with("Choose a password"));
+    assert!(!offer, "a link that will be exchanged inside offers nothing");
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// auth.md "Changing a password": a change writes only while its session lasts. A change that waits in the hashing
+/// queue while its session is ended (as the owner's own change ends every other session) answers `403
+/// session_not_found` and writes nothing.
+#[tokio::test]
+async fn a_password_change_without_its_session_writes_nothing() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    const OWNED: &str = "owned@example.test";
+    const THIEF: &str = "violet lantern orbit seven";
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    assert_eq!(site.signup(OWNED, PASSWORD).await.status, StatusCode::OK);
+    let stolen = site.password_at_a(OWNED, PASSWORD).await;
+    let access = stolen.body["access_token"].as_str().unwrap().to_owned();
+    let claims = claims_of(&access);
+    let session = Uuid::parse_str(claims["session_id"].as_str().unwrap()).unwrap();
+    let host = api_host(&site.a);
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let state = &site.stack.app.state;
+    // Every hashing slot is held: the change reads its session, then waits in the queue.
+    let mut slots = Vec::new();
+    for _ in 0..4 {
+        slots.push(state.passwords.hold_slot().await.unwrap());
+    }
+    let change = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "password": THIEF })));
+    let end = async {
+        while state.passwords.queued() < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut admin = site.stack.admin().await;
+        sqlx::query("DELETE FROM auth_private.sessions WHERE id = $1").bind(session).execute(&mut admin).await.unwrap();
+        drop(slots);
+    };
+    let (r, ()) = tokio::join!(change, end);
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::FORBIDDEN, json!("session_not_found")), "{}", r.text);
+    assert_eq!(site.password_at_a(OWNED, PASSWORD).await.status, StatusCode::OK, "the owner's password counts");
+    assert_ne!(site.password_at_a(OWNED, THIEF).await.status, StatusCode::OK);
+    site.stack.teardown().await;
+}
+
+/// auth.md "`type` picks, the row decides": a typed code is the newest of its client, place and purpose. A newer
+/// sign-in code does not hide a live recovery code, another project's code does not hide this one's, and a code typed
+/// at the wrong project costs that code nothing.
+#[tokio::test]
+async fn a_typed_code_is_taken_where_it_belongs() {
+    let site = site().await;
+    let (a, b) = (api_host(&site.a), api_host(&site.b));
+    let (key_a, key_b) = ([("apikey", site.a.as_str())], [("apikey", site.b.as_str())]);
+    let email = json!({ "email": EMAIL });
+    let r = site.call(&a, Method::POST, "/auth/v1/recover", &key_a, Some(email.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (recovery, _) = site.mail(EMAIL);
+    let r = site.call(&a, Method::POST, "/auth/v1/otp", &key_a, Some(email.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (signin_a, _) = site.mail(EMAIL);
+    site.age_mails().await;
+    let r = site.call(&b, Method::POST, "/auth/v1/otp", &key_b, Some(email.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (signin_b, _) = site.mail(EMAIL);
+    let verify = |token: &str, kind: &str| json!({ "email": EMAIL, "token": token, "type": kind });
+
+    let r = site.call(&a, Method::POST, "/auth/v1/verify", &key_a, Some(verify(&recovery, "recovery"))).await;
+    assert_eq!(r.status, StatusCode::OK, "the recovery code is not hidden by newer ones: {}", r.text);
+    if signin_b != signin_a {
+        let r = site.call(&a, Method::POST, "/auth/v1/verify", &key_a, Some(verify(&signin_b, "email"))).await;
+        assert_eq!(r.body["code"], "otp_expired", "B's code is nothing at A: {}", r.text);
+    }
+    let attempts = "SELECT attempts::bigint FROM auth_private.codes ORDER BY created_at DESC LIMIT 1";
+    assert_eq!(site.stack.scalar(attempts).await, 0, "a wrong code at A costs B's code nothing");
+    let r = site.call(&a, Method::POST, "/auth/v1/verify", &key_a, Some(verify(&signin_a, "email"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.call(&b, Method::POST, "/auth/v1/verify", &key_b, Some(verify(&signin_b, "email"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// auth.md `signup`: a closed project takes no new account in any way. A person of the workspace without an account
+/// there is an unknown address: their password is `invalid_credentials`, a mailed code makes no account. A person
+/// whose account waits there still comes in.
+#[tokio::test]
+async fn a_closed_project_takes_no_new_account() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    const OUTSIDER: &str = "outsider@example.test";
+    const AWAITED: &str = "awaited@example.test";
+    let hash = site.stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    for email in [OUTSIDER, AWAITED] {
+        let person = site.stack.user(email).await;
+        sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
+            .bind(person)
+            .bind(&hash)
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+    // A stranger's sign-up (with PKCE, so an account waits) for AWAITED's address, then the project closes.
+    let challenge = s256(&"f".repeat(43));
+    let body = json!({ "email": AWAITED, "password": "violet lantern orbit seven", "code_challenge": challenge,
+                       "code_challenge_method": "s256" });
+    let r = site
+        .call(&api_host(&site.a), Method::POST, "/auth/v1/signup", &[("apikey", site.a.as_str())], Some(body))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let set = json!({ "api_auth": { "signup": "closed" } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let accounts = |email: &str| format!("SELECT count(*) FROM auth.consents WHERE email = '{email}'");
+
+    let r = site.password_at_a(OUTSIDER, PASSWORD).await;
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("invalid_credentials")),
+        "{}",
+        r.text
+    );
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": OUTSIDER }))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    if let Some(mail) = mails.iter().rev().find(|m| m.to == OUTSIDER) {
+        let code = mail.text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()));
+        let verify = json!({ "email": OUTSIDER, "token": code.unwrap(), "type": "email" });
+        let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+        assert_ne!(r.status, StatusCode::OK, "a mailed code makes no account: {}", r.text);
+    }
+    assert_eq!(site.stack.scalar(&accounts(OUTSIDER)).await, 0, "no account was made");
+
+    let r = site.password_at_a(AWAITED, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK, "the account that waits is the project's: {}", r.text);
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// auth.md "Recovery" and rule 6: `recover`, and `signInWithOtp` without new sign-ups, mail only an address with an
+/// account in this project. A person of the workspace without one gets no code and the same answer.
+#[tokio::test]
+async fn only_an_account_here_gets_a_recovery_mail() {
+    let site = site().await;
+    const ELSEWHERE: &str = "elsewhere@example.test";
+    site.stack.user(ELSEWHERE).await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let live = |email: &str| {
+        format!("SELECT count(*) FROM auth_private.codes WHERE email = '{email}' AND consumed_at IS NULL")
+    };
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": ELSEWHERE }))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar(&live(ELSEWHERE)).await, 0, "no recovery code for a person without an account here");
+    site.age_mails().await;
+    let otp = json!({ "email": ELSEWHERE, "create_user": false });
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(otp)).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    assert_eq!(site.stack.scalar(&live(ELSEWHERE)).await, 0, "no sign-in code without sign-up either");
+    let r = site.call(&host, Method::POST, "/auth/v1/recover", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.stack.scalar(&live(EMAIL)).await, 1, "an account here gets one");
+    site.stack.teardown().await;
+}
+
+/// auth.md "`updateUser`": `email` mails a code to the new address and to the current one; the first confirmation
+/// answers GoTrue's `{ msg, code: "200" }`, the second makes the change. A code is taken only with
+/// `type: email_change`.
+#[tokio::test]
+async fn an_address_change_needs_both_addresses() {
+    let site = site().await;
+    const NEW: &str = "ana.new@example.test";
+    let r = site.sign_in(&site.a, "").await;
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {access}");
+    let host = api_host(&site.a);
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "email": NEW }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!((r.body["email"].clone(), r.body["new_email"].clone()), (json!(EMAIL), json!(NEW)), "{}", r.text);
+    assert!(r.body["email_change_sent_at"].is_string(), "{}", r.text);
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    let key = [("apikey", site.a.as_str())];
+    let verify = |email: &str, token: &str, kind: &str| json!({ "email": email, "token": token, "type": kind });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(NEW, &to_new, "email"))).await;
+    assert_eq!(r.body["code"], "otp_expired", "the type picks: {}", r.text);
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(NEW, &to_new, "email_change"))).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::OK, json!("200")), "{}", r.text);
+    assert!(r.body["access_token"].is_null(), "no session after the first: {}", r.text);
+    let r =
+        site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(EMAIL, &to_current, "email_change"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap_or_else(|| panic!("a session: {}", r.text)).to_owned();
+    let r = site.get_user(&site.a, "", &access).await;
+    assert_eq!(r.body["email"], NEW, "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    let notice = mails.iter().rev().find(|m| m.to == EMAIL).expect("a mail");
+    assert!(notice.subject.starts_with("Your email address for"), "the old address is told: {}", notice.subject);
+    assert!(!notice.text.contains(NEW), "the new address is not named to the old one: {}", notice.text);
+    let r =
+        site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify(EMAIL, &to_current, "email_change"))).await;
+    assert_eq!(r.body["code"], "otp_expired", "used: {}", r.text);
+    site.stack.teardown().await;
+}
+
+/// An address change asked by the user (`PUT /auth/v1/user { email }`) with a fresh session; returns the bearer.
+async fn ask_change(site: &Site, to: &str, extra: Value) -> String {
+    let r = site.sign_in(&site.a, "").await;
+    let bearer = format!("Bearer {}", r.body["access_token"].as_str().unwrap());
+    let mut body = json!({ "email": to });
+    body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&api_host(&site.a), Method::PUT, "/auth/v1/user", &headers, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    bearer
+}
+
+async fn confirm_change(site: &Site, email: &str, code: &str) -> Answer {
+    let body = json!({ "email": email, "token": code, "type": "email_change" });
+    site.call(&api_host(&site.a), Method::POST, "/auth/v1/verify", &[("apikey", site.a.as_str())], Some(body)).await
+}
+
+fn consents_with(email: &str) -> String {
+    format!("SELECT count(*) FROM auth.consents WHERE email = '{email}'")
+}
+
+/// A new password in the same call as an address change ends every other waiting change, not the one just asked;
+/// a sign-in code of the same address is taken apart from the change's.
+#[tokio::test]
+async fn an_address_change_with_a_new_password_keeps_its_own_mails() {
+    let site = site().await;
+    const NEW: &str = "ana.moved@example.test";
+    ask_change(&site, NEW, json!({ "password": "a brand new long passphrase" })).await;
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    // A sign-in code of the same address neither hides the change's code nor is hidden by it.
+    site.age_mails().await;
+    let key = [("apikey", site.a.as_str())];
+    let host = api_host(&site.a);
+    let otp = json!({ "email": EMAIL, "create_user": false });
+    assert_eq!(site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(otp)).await.status, StatusCode::OK);
+    let (sign_in, _) = site.mail(EMAIL);
+    assert_ne!(sign_in, to_current);
+    let wrong = json!({ "email": EMAIL, "token": to_current, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(wrong)).await;
+    assert_eq!(r.body["code"], "otp_expired", "a change's code is no sign-in: {}", r.text);
+    let right = json!({ "email": EMAIL, "token": sign_in, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(right)).await;
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+    let r = confirm_change(&site, EMAIL, &to_current).await;
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
+    site.stack.teardown().await;
+}
+
+/// A banned account (the project's ban, then the person's) whose halves are both confirmed: `user_banned`, no
+/// session, no change.
+#[tokio::test]
+async fn a_banned_account_does_not_change_its_address() {
+    let site = site().await;
+    const NEW: &str = "ana.banned@example.test";
+    for ban in [
+        format!("UPDATE auth.consents SET banned_until = 'infinity' WHERE project_id = '{}'", site.a_id),
+        format!(
+            "UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day' WHERE email = '{EMAIL}'"
+        ),
+    ] {
+        site.age_mails().await;
+        ask_change(&site, NEW, json!({})).await;
+        let (to_new, _) = site.mail(NEW);
+        let (to_current, _) = site.mail(EMAIL);
+        assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+        let mut admin = site.stack.admin().await;
+        sqlx::query(sqlx::AssertSqlSafe(ban.clone())).execute(&mut admin).await.unwrap();
+        let r = confirm_change(&site, EMAIL, &to_current).await;
+        assert_eq!(r.body["code"], "user_banned", "{ban}: {}", r.text);
+        assert!(r.body["access_token"].is_null(), "{}", r.text);
+        assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 0, "{ban}");
+        sqlx::query("UPDATE auth.consents SET banned_until = NULL").execute(&mut admin).await.unwrap();
+        sqlx::query("UPDATE auth.users SET status = 'active', banned_until = NULL").execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+    }
+    site.stack.teardown().await;
+}
+
+/// Both halves confirmed at the same moment: one change, one session.
+#[tokio::test]
+async fn two_confirmations_at_once_make_one_change() {
+    let site = site().await;
+    const NEW: &str = "ana.race@example.test";
+    ask_change(&site, NEW, json!({})).await;
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    let (one, two) = tokio::join!(confirm_change(&site, NEW, &to_new), confirm_change(&site, EMAIL, &to_current));
+    let sessions = [&one, &two].iter().filter(|r| r.body["access_token"].is_string()).count();
+    let waits = [&one, &two].iter().filter(|r| r.body["code"] == "200").count();
+    assert_eq!((sessions, waits), (1, 1), "{} / {}", one.text, two.text);
+    assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
+    site.stack.teardown().await;
+}
+
+/// `@supabase/ssr` asks an address change with PKCE: both mails carry the challenge, and the half that completes
+/// the change answers with `?code=` for the browser that asked.
+#[tokio::test]
+async fn an_address_change_with_pkce_ends_in_a_code() {
+    let site = site().await;
+    const NEW: &str = "ana.pkce@example.test";
+    let verifier = "a-verifier-of-the-browser-that-asked-for-the-change-0123456789";
+    let pkce = json!({ "code_challenge": s256(verifier), "code_challenge_method": "s256" });
+    ask_change(&site, NEW, pkce).await;
+    let (to_new, _) = site.mail(NEW);
+    assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+    let r = site.exchange_link(EMAIL, verifier).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(site.get_user(&site.a, "", &access).await.body["email"], NEW);
+    site.stack.teardown().await;
+}
+
+/// `resend` with `type: email_change` mails every half that still waits again; the same answer when none waits.
+#[tokio::test]
+async fn resend_mails_the_waiting_halves_of_an_address_change() {
+    let site = site().await;
+    const NEW: &str = "ana.again@example.test";
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let resend = |email: &str| json!({ "type": "email_change", "email": email });
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend("nobody@example.test"))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    ask_change(&site, NEW, json!({})).await;
+    let (first, _) = site.mail(NEW);
+    assert_eq!(confirm_change(&site, NEW, &first).await.body["code"], "200");
+    site.age_mails().await;
+    let r = site.call(&host, Method::POST, "/auth/v1/resend", &key, Some(resend(EMAIL))).await;
+    assert_eq!((r.status, r.body.clone()), (StatusCode::OK, json!({})), "{}", r.text);
+    let (again, _) = site.mail(EMAIL);
+    let r = confirm_change(&site, EMAIL, &again).await;
+    assert!(r.body["access_token"].is_string(), "{}", r.text);
+    assert_eq!(site.stack.scalar(&consents_with(NEW)).await, 1);
+    site.stack.teardown().await;
+}
+
+/// An address change to an address that a person already has: both halves confirmed, nothing changes and nothing
+/// merges, the same answer as while a half waits, and the address hears why.
+#[tokio::test]
+async fn a_taken_address_is_told_and_nothing_changes() {
+    let site = site().await;
+    const TAKEN: &str = "taken@example.test";
+    site.stack.user(TAKEN).await;
+    ask_change(&site, TAKEN, json!({})).await;
+    let (to_new, _) = site.mail(TAKEN);
+    let (to_current, _) = site.mail(EMAIL);
+    assert_eq!(confirm_change(&site, TAKEN, &to_new).await.body["code"], "200");
+    let r = confirm_change(&site, EMAIL, &to_current).await;
+    assert_eq!((r.status, r.body["code"].clone()), (StatusCode::OK, json!("200")), "{}", r.text);
+    let at_a = format!("SELECT count(*) FROM auth.consents WHERE email = '{EMAIL}' AND project_id = '{}'", site.a_id);
+    assert_eq!(site.stack.scalar(&at_a).await, 1, "the account keeps its address");
+    let mails = site.stack.app.state.mailer.captured();
+    let told = mails.iter().rev().find(|m| m.to == TAKEN).expect("a mail");
+    assert!(told.subject.starts_with("This email address already has an account"), "{}", told.subject);
     site.stack.teardown().await;
 }

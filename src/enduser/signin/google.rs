@@ -358,7 +358,7 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
         Ok(PasswordOutcome::TooMany) => {
             return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS).await;
         }
-        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive) => {
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive | PasswordOutcome::NotConfirmed) => {
             return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::BadCredentials), StatusCode::UNAUTHORIZED).await;
         }
         Err(err) => return failure_page(&ctx, c.lang, err),
@@ -425,10 +425,12 @@ async fn send_code(
             // An unknown address gets it when sign-up is open: the code then
             // makes the person (`link_verify`).
             allow_new: c.signup_open(ctx),
+            link_minutes: store::CODE_MINUTES,
+            project: None,
         },
     )
     .await?;
-    if !created {
+    if !created.live() {
         return Ok(());
     }
     let (subject, intro, valid) = match c.lang {

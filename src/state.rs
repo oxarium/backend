@@ -98,6 +98,8 @@ pub struct AppInner {
     pub analytics: crate::analytics::Analytics,
     /// Outgoing mail (sign-in codes, notices).
     pub mailer: crate::mailer::Mailer,
+    /// Background work takes turns on `db` (`turns.rs`).
+    pub turns: crate::turns::Turns,
     /// Requests in flight on the public API and on the agent listener.
     pub api_in_flight: crate::http::inflight::InFlight,
     /// A planned control-database restart (self-host.md "upgrade").
@@ -147,8 +149,10 @@ impl AppState {
         let config_limits = (config.max_in_flight, config.fleet.max_in_flight);
         let config_mail = (config.auth.mail_capture, config.auth.mail_dir.clone());
         let wsdb = crate::wsdb::WsDb::new(config.billing.workspace_db_pool, config.billing.workspace_db_connections);
+        let turns = crate::turns::Turns::new(config.db_max_connections);
         Ok(Self(Arc::new(AppInner {
             db,
+            turns,
             csrf_origins: config.csrf_origins(),
             config,
             keyring,

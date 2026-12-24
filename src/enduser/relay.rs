@@ -86,7 +86,14 @@ async fn sweep(
     let mut moved = 0;
     let mut after = None;
     loop {
-        let page = match crate::repo::enduser::relay_targets(&state.db, schema::LATEST, after, PAGE).await {
+        // A background turn for the sweep's own read of the control plane
+        // (turns.rs), given back before the workspaces run four at once in
+        // this task: a turn there would be a second one in the same task.
+        let listed = {
+            let _turn = state.turns.take("auth outbox relay").await;
+            crate::repo::enduser::relay_targets(&state.db, schema::LATEST, after, PAGE).await
+        };
+        let page = match listed {
             Ok(page) => page,
             Err(err) => {
                 tracing::warn!(error = %err, "auth outbox relay: listing workspaces failed");

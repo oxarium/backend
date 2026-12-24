@@ -240,6 +240,19 @@ pub(crate) fn mint(
 /// The longest access token (docs/auth-parity.md section 6).
 pub const TOKEN_MAX_BYTES: usize = 4096;
 
+/// What a user's own `user_metadata` may hold, as compact JSON (auth.md
+/// "`updateUser`"); past it a write is refused (`422 validation_failed`).
+/// The token carries it only while the whole token fits
+/// [`TOKEN_MAX_BYTES`] (`mint`), and `{}` otherwise.
+pub const USER_METADATA_MAX_BYTES: usize = 16 * 1024;
+
+/// Whether `metadata` is within [`USER_METADATA_MAX_BYTES`].
+/// Every write of `user_metadata` by the user asks it: sign-up, anonymous
+/// sign-in, `updateUser`.
+pub fn user_metadata_fits(metadata: &Value) -> bool {
+    metadata.to_string().len() <= USER_METADATA_MAX_BYTES
+}
+
 /// The claims policies and backends written for GoTrue read: `role`,
 /// `aal`, `amr` with times, `session_id`, `email` and `phone` (`""` when
 /// none, or without the `email` scope), `is_anonymous` and both metadata

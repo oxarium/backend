@@ -51,6 +51,81 @@ pub fn password_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str)
     queue(state, tenant, to, subject, &[&body, &help], "password_changed");
 }
 
+/// After an address change (auth.md "`updateUser`"), to the address the
+/// account had: also one that was never confirmed, which nobody asked. The
+/// new address is not named: the old one may be a stranger's.
+pub fn address_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Your email address for {app} was changed"),
+            format!("Your account at {app} uses another email address from now on; this one no longer signs in to it."),
+            "If you did not do this, contact the app's support now.".to_owned(),
+        ),
+        Lang::Id => (
+            format!("Alamat email Anda untuk {app} telah diganti"),
+            format!(
+                "Akun Anda di {app} kini memakai alamat email lain; alamat ini tidak lagi bisa dipakai untuk masuk."
+            ),
+            "Jika bukan Anda, segera hubungi dukungan aplikasi tersebut.".to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "address_changed");
+}
+
+/// An address change to an address that already has an account here (or a
+/// person of the workspace) was confirmed by both halves: nothing changed;
+/// the address hears why (docs/auth-parity.md: nothing merges).
+pub fn address_taken(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("This email address already has an account at {app}"),
+            format!("Someone asked to move an account at {app} to this address, but it already has an account there."),
+            "Nothing was changed. Sign in with this address instead. If you did not ask for this, you can ignore \
+             this email."
+                .to_owned(),
+        ),
+        Lang::Id => (
+            format!("Alamat email ini sudah punya akun di {app}"),
+            format!(
+                "Ada yang meminta memindahkan akun di {app} ke alamat ini, padahal alamat ini sudah punya akun di sana."
+            ),
+            "Tidak ada yang diubah. Masuklah dengan alamat ini. Jika Anda tidak memintanya, abaikan email ini."
+                .to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "address_taken");
+}
+
+/// After a contested sign-up was confirmed (auth.md "Sign-up"): two
+/// sign-ups with different passwords, so neither password was kept; the
+/// mail offers to set one.
+pub fn set_a_password(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("Choose a password for {app}"),
+            format!(
+                "Your email address for {app} is confirmed and you are signed in. It was used for two sign-ups with \
+                 different passwords, and nobody can tell which one was yours, so neither password was kept."
+            ),
+            "To sign in with a password later, choose a new one in the app, or use \"Forgot password\" when you sign \
+             in. If you did not sign up, you can ignore this email."
+                .to_owned(),
+        ),
+        Lang::Id => (
+            format!("Pilih kata sandi untuk {app}"),
+            format!(
+                "Alamat email Anda untuk {app} sudah dikonfirmasi dan Anda sudah masuk. Alamat ini dipakai untuk dua \
+                 pendaftaran dengan kata sandi berbeda, dan tidak ada yang bisa tahu mana milik Anda, jadi keduanya \
+                 tidak disimpan."
+            ),
+            "Untuk masuk dengan kata sandi nanti, pilih kata sandi baru di aplikasi, atau gunakan \"Lupa kata sandi\" \
+             saat masuk. Jika Anda tidak mendaftar, abaikan email ini."
+                .to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "set_a_password");
+}
+
 /// "Was this you?": the password failures that just locked the user out
 /// for 15 minutes (auth.md "Limits"), at most once a day.
 pub fn locked_out(state: &AppState, tenant: &Tenant, lang: Lang, to: &str) {

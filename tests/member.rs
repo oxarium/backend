@@ -348,7 +348,7 @@ async fn an_account_ends_with_all_its_rows_in_the_project() {
         picture: None,
         status: "active".to_owned(),
     };
-    oxarium_backend::enduser::store::consent(&mut conn, &macs, &user, p, "openid").await.unwrap();
+    oxarium_backend::enduser::store::consent(&mut conn, &macs, &user, p, "openid", true).await.unwrap();
     let subject: Option<Uuid> =
         sqlx::query_scalar("SELECT subject FROM auth.consents WHERE user_id = $1 AND project_id = $2")
             .bind(person)
@@ -467,7 +467,7 @@ async fn a_person_whose_account_left_comes_back_with_a_new_id() {
         picture: None,
         status: "active".to_owned(),
     };
-    oxarium_backend::enduser::store::consent(&mut conn, &macs, &user, p, "openid").await.unwrap();
+    oxarium_backend::enduser::store::consent(&mut conn, &macs, &user, p, "openid", true).await.unwrap();
     let ids: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT user_id, coalesce(subject, user_id) FROM auth.consents WHERE project_id = $1 ORDER BY granted_at",
     )

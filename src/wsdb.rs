@@ -274,6 +274,8 @@ impl WsDb {
 
     /// A `platform` connection to the Workspace DB `db_ref`.
     pub async fn acquire(&self, state: &AppState, db_ref: &str) -> DbResult<Conn> {
+        // A Workspace DB is another server: a background pass gives its turn back first.
+        crate::turns::outside();
         let pool = self.pool(db_ref);
         let waited = |what: &str| DbError::Unavailable(format!("no {what} within {ACQUIRE_TIMEOUT:?}"));
         let permit = tokio::time::timeout(ACQUIRE_TIMEOUT, pool.permits.clone().acquire_owned())

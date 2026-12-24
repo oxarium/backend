@@ -161,6 +161,8 @@ impl PasswordService {
     }
 
     pub async fn hash(&self, password: String) -> AppResult<String> {
+        // Seconds of CPU: a background pass gives its turn back first (`turns.rs`).
+        crate::turns::outside();
         let permit = self.admit().await?;
         self.done.fetch_add(1, Ordering::Relaxed);
         let salt = random_array::<16>()?;
@@ -177,6 +179,7 @@ impl PasswordService {
     /// a dummy hash is verified and the result is always invalid.
     pub async fn verify(&self, password: String, stored: Option<String>) -> AppResult<Verification> {
         let stored = stored.filter(|hash| hash != NO_PASSWORD);
+        crate::turns::outside();
         let permit = self.admit().await?;
         self.done.fetch_add(1, Ordering::Relaxed);
         let params = self.params.clone();

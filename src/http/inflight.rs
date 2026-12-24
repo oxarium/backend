@@ -188,14 +188,26 @@ const MAX_DEFERRALS: u32 = 3;
 
 /// Background passes give way to requests: a pass that finds every pool
 /// connection taken is deferred to its next turn ([`MAX_DEFERRALS`] times in
-/// a row at most, so the fleet's work is late, never stopped).
+/// a row at most, so the fleet's work is late, never stopped). A pass that
+/// runs takes its turn here ([`PassGate::enter`], `turns.rs`).
 #[derive(Default)]
 pub struct PassGate {
     deferred: AtomicU32,
 }
 
 impl PassGate {
-    /// Whether to skip this pass (counted with the shed requests).
+    /// The pass's turn, or `None` when it is deferred (counted under `pass`).
+    /// The turn is given back when dropped, or by the first call to another
+    /// server (`turns::outside`).
+    pub async fn enter(&self, state: &crate::state::AppState, pass: &'static str) -> Option<crate::turns::Turn> {
+        if self.defer(&state.db, pass) {
+            return None;
+        }
+        Some(state.turns.take(pass).await)
+    }
+
+    /// Whether to skip this pass (counted with the shed requests). A pass
+    /// that takes its turns step by step (maintenance) asks this first.
     pub fn defer(&self, db: &sqlx::PgPool, pass: &'static str) -> bool {
         let saturated = db.size() >= db.options().get_max_connections() && db.num_idle() == 0;
         if saturated && self.deferred.load(Ordering::Relaxed) < MAX_DEFERRALS {

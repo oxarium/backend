@@ -16,7 +16,7 @@ use oxarium_backend::password::PasswordService;
 use oxarium_backend::repo::{self, audit::Resource};
 use oxarium_backend::service::AuditCtx;
 use oxarium_backend::state::AppState;
-use oxarium_backend::{connect, fleet, http, jobs, prepare_database, server, telemetry};
+use oxarium_backend::{connect, fleet, http, prepare_database, server, telemetry};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -284,24 +284,8 @@ async fn run(config: Config) -> Result<(), String> {
     } else {
         tracing::info!("compute disabled (set APPS_DOMAIN and HTTP_ROUTER_IMAGE)");
     }
-    let maintenance = tokio::spawn(jobs::run(state.clone()));
-    let mut background = fleet::spawn_background(&state);
-    background.extend(oxarium_backend::db::spawn_background(&state));
-    // Webhook attempts are leased: an attempt cut off by shutdown is retried
-    // by another replica (or this one) after the lease.
-    background.push(oxarium_backend::webhooks::spawn_worker(&state));
-    // Imports are leased the same way: a job cut off here is taken over
-    // after its lease and run again (migration.md).
-    background.push(oxarium_backend::imports::spawn_worker(&state));
-    let analytics = oxarium_backend::analytics::spawn_worker(&state);
-    background.extend(oxarium_backend::mailer::spawn_worker(&state));
-    background.extend(oxarium_backend::http::hold::spawn_signals(state.hold.clone()));
-    background.extend(oxarium_backend::alerts::spawn(&state));
-    background.push(oxarium_backend::status::spawn(&state));
-    // Operator notices on Telegram (outbox, leased: any replica sends), only when a bot is set.
-    if state.config.operator_telegram.is_some() {
-        background.push(oxarium_backend::platform::notify::spawn_worker(&state));
-    }
+    let oxarium_backend::background::Background { tasks: background, analytics } =
+        oxarium_backend::background::spawn(&state);
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -354,7 +338,6 @@ async fn run(config: Config) -> Result<(), String> {
     for task in background {
         task.abort();
     }
-    maintenance.abort();
     state.db.close().await;
     tracing::info!("stopped");
     Ok(())

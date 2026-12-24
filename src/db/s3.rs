@@ -255,6 +255,8 @@ impl S3Client {
     }
 
     async fn send_inner(&self, method: hyper::Method, url: &url::Url, body: Payload) -> Result<Answer, S3Error> {
+        // Another server: a background pass gives its turn back first (`turns.rs`).
+        crate::turns::outside();
         let host = url.host_str().ok_or_else(|| err("endpoint without host"))?.to_owned();
         let port = url.port_or_known_default().ok_or_else(|| err("endpoint without port"))?;
         let authority = match url.port() {

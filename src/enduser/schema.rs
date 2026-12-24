@@ -365,8 +365,9 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// bans (phase A) sign-in reads `auth_0006`'s columns and writes
 /// `views_0002`'s `preview_seen_at`; since withdrawn consents it reads
 /// `auth_0007`'s. On a new database `auth_0007` comes before `views_0002`;
-/// both are in the same batch, recorded together.
-pub const LATEST: &str = WITHDRAWN;
+/// both are in the same batch, recorded together. Since a preview's own
+/// metadata every account read asks `auth_0008`'s column.
+pub const LATEST: &str = PREVIEW_METADATA;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -707,6 +708,20 @@ RESET ROLE;
 
 /// Name of [`WITHDRAWN_SQL`].
 pub const WITHDRAWN: &str = "auth_0007_withdrawn";
+
+/// A preview's own `updateUser({ data })` (auth.md "At a preview's
+/// address"): kept apart from the account's `user_metadata`, shown over it
+/// only at previews. Only an addition.
+pub const PREVIEW_METADATA_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth.consents ADD COLUMN IF NOT EXISTS preview_user_metadata jsonb;
+
+RESET ROLE;
+"#;
+
+/// Name of [`PREVIEW_METADATA_SQL`].
+pub const PREVIEW_METADATA: &str = "auth_0008_preview_metadata";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).

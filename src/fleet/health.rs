@@ -35,7 +35,10 @@ fn may_mark_down(started: Option<Instant>, reported: i64, newly_silent: i64) -> 
 }
 
 pub async fn run_once(state: &AppState) -> AppResult<usize> {
-    let (reported, newly_silent) = repo::fleet::silence(&state.db).await?;
+    // One connection for the whole sweep: sqlx returns a dropped connection in a task of its
+    // own, so taking the pool again right away would open a second one.
+    let mut conn = state.db.acquire().await?;
+    let (reported, newly_silent) = repo::fleet::silence(&mut *conn).await?;
     let allow_down = may_mark_down(STARTED.get().copied(), reported, newly_silent);
     if !allow_down && newly_silent > 0 {
         tracing::warn!(
@@ -44,13 +47,13 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
             "nodes silent: not marked down (startup grace or mass silence)"
         );
     }
-    let changes = repo::fleet::refresh_health(&state.db, allow_down).await?;
+    let changes = repo::fleet::refresh_health(&mut *conn, allow_down).await?;
     let mut reschedule = false;
     // HTTP routers stop sending requests to a node that is down, and start
     // again when it is back, without waiting for the controller.
     let mut routes = false;
     let audit = AuditCtx::system();
-    let mut tx = state.db.begin().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     for change in &changes {
         tracing::info!(node_id = %change.id, hostname = %change.hostname, from = %change.old, to = %change.new,
             "node health changed");
@@ -78,6 +81,7 @@ pub async fn run_once(state: &AppState) -> AppResult<usize> {
         repo::fleet::notify_scheduler(&mut tx).await?;
     }
     tx.commit().await?;
+    drop(conn);
     if reschedule {
         state.fleet.kick_scheduler();
     }
@@ -95,10 +99,10 @@ pub async fn run(state: AppState) {
     let gate = crate::http::inflight::PassGate::default();
     loop {
         ticker.tick().await;
-        if gate.defer(&state.db, "node health sweep deferred") {
-            continue;
-        }
-        match run_once(&state).await {
+        let Some(turn) = gate.enter(&state, "node health sweep").await else { continue };
+        let swept = run_once(&state).await;
+        drop(turn);
+        match swept {
             Err(err) if crate::http::inflight::starved(&err, "node health sweep") => {}
             Err(err) => tracing::warn!(error = %err, "node health sweep failed"),
             Ok(_) => {}

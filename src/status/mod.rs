@@ -331,6 +331,9 @@ async fn run(state: AppState) {
             () = POKE.notified() => true,
             () = tokio::time::sleep(CHECK_EVERY) => false,
         };
+        // The checks and the document in one background turn; writing to the
+        // bucket ends it (`turns::outside`).
+        let _turn = state.turns.take("status checks").await;
         let changed = match check_all(&state).await {
             Ok(changed) => changed,
             Err(e) => {

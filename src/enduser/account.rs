@@ -521,10 +521,12 @@ async fn send_code(state: &AppState, ctx: &Ctx, me: &mut Me, pre: &str, m: CodeM
             browser_hash: &token_hash(pre),
             flow: m.stored_flow,
             allow_new: true,
+            link_minutes: store::CODE_MINUTES,
+            project: None,
         },
     )
     .await?;
-    if !created {
+    if !created.live() {
         return Ok(None);
     }
     let valid = match me.lang {
@@ -617,7 +619,7 @@ pub async fn reauth(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
             let text = crate::enduser::pages::t(lang, T::TooMany);
             return again(&state, &ctx, &mut me, text, StatusCode::TOO_MANY_REQUESTS).await;
         }
-        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive) => {
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive | PasswordOutcome::NotConfirmed) => {
             return again(&state, &ctx, &mut me, bad, StatusCode::UNAUTHORIZED).await;
         }
         Err(err) => return failure_page(&ctx, lang, err),

@@ -56,7 +56,7 @@ pub(crate) fn project_banned(project: &str) -> String {
 /// phone, metadata and anonymity, the session's level, and its methods with
 /// their times, newest first (GoTrue's `amr`). `provider` and `providers`
 /// in `app_metadata` are ours.
-fn token_account(project: &str) -> String {
+fn token_account(project: &str, preview: &str) -> String {
     format!(
         "'account', {account}, \
          'aal', s.aal, \
@@ -65,7 +65,7 @@ fn token_account(project: &str) -> String {
                                      'method', CASE m WHEN 'pwd' THEN 'password' WHEN 'fed' THEN 'oauth' ELSE m END, \
                                      'timestamp', floor(extract(epoch FROM s.auth_time))::bigint)) \
                                      FROM unnest(s.amr) m), '[]'::jsonb) END",
-        account = account_fields(project),
+        account = account_fields(project, preview),
     )
 }
 
@@ -75,8 +75,10 @@ fn token_account(project: &str) -> String {
 /// `app_metadata`, and its own times: when it came to this project and
 /// last signed in here, never the person's, which would tell one project
 /// about another (docs/auth-parity.md rule 6). With a
-/// session `s` (null where there is none) it is that session's view.
-fn account_fields(project: &str) -> String {
+/// session `s` (null where there is none) it is that session's view. Where
+/// `preview` (SQL) holds, a preview's own `data` shows over the account's
+/// (`preview_user_metadata`, auth.md "At a preview's address").
+fn account_fields(project: &str, preview: &str) -> String {
     format!(
         "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), \
                    'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
@@ -86,7 +88,9 @@ fn account_fields(project: &str) -> String {
                    'user_metadata', jsonb_strip_nulls(jsonb_build_object( \
                                         'name', CASE WHEN {open} THEN u.name END, \
                                         'picture', CASE WHEN {open} THEN u.picture_url END)) \
-                                    || coalesce(c.user_metadata, '{{}}'::jsonb), \
+                                    || coalesce(c.user_metadata, '{{}}'::jsonb) \
+                                    || CASE WHEN {preview} THEN coalesce(c.preview_user_metadata, '{{}}'::jsonb) \
+                                            ELSE '{{}}'::jsonb END, \
                    'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
@@ -116,11 +120,24 @@ fn providers(project: &str) -> String {
 
 /// [`USER_JSON`] whose status is also `banned` while `project` bans them.
 fn user_json_in(project: &str) -> String {
+    // A holder has no address of its own: its account's in the project.
     format!(
-        "jsonb_build_object('id', u.id, 'email', u.email, 'email_verified', u.email_verified, \
+        "jsonb_build_object('id', u.id, \
+                            'email', coalesce(u.email, (SELECT c.email FROM auth.consents c \
+                                                         WHERE c.user_id = u.id AND c.project_id = {project}), ''), \
+                            'email_verified', u.email_verified, \
                             'name', u.name, 'picture', u.picture_url, \
                             'status', CASE WHEN {banned} THEN 'banned' ELSE {PERSON_STATUS} END)",
         banned = project_banned(project)
+    )
+}
+
+/// [`USER_JSON`] of a token's user in `project`: a holder has no address of
+/// its own, so it reads its account's (`""` for an anonymous account).
+fn token_user_json(project: &str) -> String {
+    format!(
+        "({USER_JSON} || jsonb_build_object('email', coalesce(u.email, \
+             (SELECT ue.email FROM auth.consents ue WHERE ue.user_id = u.id AND ue.project_id = {project}), '')))"
     )
 }
 
@@ -141,6 +158,14 @@ pub struct PasswordCheck {
     hash_project: Option<Uuid>,
     pub user_failures: i64,
     pub address_failures: i64,
+    /// At a project's API: the password of the newest sign-up that waits
+    /// for the address there.
+    #[serde(default)]
+    pub waiting_hash: Option<String>,
+    /// At a project's API: an account without a person waits there for the
+    /// address, other than `user`'s (it joins them on a right password).
+    #[serde(default)]
+    pub waits: bool,
 }
 
 impl PasswordCheck {
@@ -204,6 +229,10 @@ pub enum PasswordWay {
     Api,
     /// The workspace's pages: the person and their password.
     Pages,
+    /// A closed project's API: as [`Self::Api`], but the person only when
+    /// an account with the address is here, joined or waiting; a person
+    /// without one is an unknown address (auth.md `signup`, rule 5).
+    ApiClosed,
 }
 
 /// With `project`, the user reads `banned` while that project bans them.
@@ -218,12 +247,21 @@ pub async fn password_check(
 ) -> DbResult<PasswordCheck> {
     let window = super::limits::FAILURE_WINDOW_MIN;
     // `who`: at a project's API the account with the address in that
-    // project (`consents_project_email_key`), else the person with it.
+    // project (`consents_project_email_key`), else the person with it. An
+    // account whose sign-up waits is not yet one: a stranger's sign-up
+    // does not lock the person out (auth.md "Sign-up").
     let sql = format!(
         "WITH who AS (SELECT coalesce( \
                         (SELECT c.user_id FROM auth.consents c \
-                          WHERE $5::boolean AND c.project_id = $4::uuid AND c.email = $1), \
-                        (SELECT u.id FROM auth.users u WHERE u.email = $1)) AS id), \
+                          WHERE $5::boolean AND c.project_id = $4::uuid AND c.email = $1 \
+                            AND NOT EXISTS (SELECT 1 FROM auth_private.challenges ch \
+                                             WHERE ch.kind = 'signup' AND ch.project_id = $4::uuid \
+                                               AND ch.user_id = c.user_id AND ch.consumed_at IS NULL)), \
+                        (SELECT u.id FROM auth.users u \
+                          WHERE u.email = $1 \
+                            AND (NOT $6::boolean \
+                                 OR EXISTS (SELECT 1 FROM auth.consents w \
+                                             WHERE w.project_id = $4::uuid AND w.email = $1)))) AS id), \
               pw AS (SELECT hash, project_id FROM ( \
                        SELECT pp.hash, pp.project_id, 0 AS o FROM auth_private.project_passwords pp \
                         WHERE $5::boolean AND pp.project_id = $4::uuid AND pp.user_id = (SELECT id FROM who) \
@@ -233,14 +271,22 @@ pub async fn password_check(
          SELECT jsonb_build_object( \
            'user', (SELECT {user} FROM auth.users u WHERE u.id = (SELECT id FROM who)), \
            'hash', (SELECT hash FROM pw), 'hash_project', (SELECT project_id FROM pw), \
+           'waits', $5::boolean AND EXISTS (SELECT 1 FROM auth.consents w JOIN auth.users h ON h.id = w.user_id \
+                                             WHERE w.project_id = $4::uuid AND w.email = $1 AND h.email IS NULL \
+                                               AND w.user_id IS DISTINCT FROM (SELECT id FROM who)), \
+           'waiting_hash', (SELECT ch.password_hash FROM auth_private.challenges ch \
+                             WHERE $5::boolean AND ch.kind = 'signup' AND ch.project_id = $4::uuid AND ch.email = $1 \
+                               AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                             ORDER BY ch.created_at DESC LIMIT 1), \
            'user_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_user' AND key = decode($2, 'hex') AND at > now() - interval '{window} minutes'), \
            'address_failures', (SELECT count(*) FROM auth_private.attempts \
                               WHERE kind = 'password_address' AND key = decode($3, 'hex') AND at > now() - interval '{window} minutes'))",
         user = user_json_in("$4::uuid"),
     );
-    let api = way == PasswordWay::Api;
-    conn.query_one(&sql, params![email, user_key, address_key, project, api]).await
+    let api = way != PasswordWay::Pages;
+    let closed = way == PasswordWay::ApiClosed;
+    conn.query_one(&sql, params![email, user_key, address_key, project, api, closed]).await
 }
 
 /// Counts a failed password attempt for the user (by email) and the address.
@@ -383,6 +429,13 @@ pub async fn user_by_verified_email(
         ),
     ];
     statements.push(statement(&given.0, given.1.clone()));
+    // A sign-in with proof here ends the password that waits for the
+    // address without an account (auth.md "Sign-up").
+    statements.push(statement(
+        "DELETE FROM auth_private.challenges WHERE kind = 'signup' AND project_id = $1::uuid AND email = $2 \
+            AND user_id IS NULL",
+        params![project, email],
+    ));
     let select = format!("SELECT {USER_JSON} FROM auth.users u WHERE u.email = $1");
     statements.push(statement(&select, params![email]));
     let results = conn.run(&statements).await?;
@@ -533,6 +586,8 @@ pub struct Opening<'a> {
     pub rehash: Option<&'a Rehash>,
     /// [`give_back_bans`] of the project, for an account made here.
     pub give_back: (String, Vec<Option<String>>),
+    /// The project takes new accounts; else only an account it has opens.
+    pub open: bool,
 }
 
 /// Opens a session ([`create_session`]) with the user's consent to the
@@ -543,15 +598,16 @@ pub struct Opening<'a> {
 pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<Granted>> {
     let (s, r) = (&o.session, &o.refresh);
     let parts = session_statements(s);
-    let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)");
+    let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)", o.open);
     let (refresh, refresh_params) = insert_refresh(r);
     let answer = format!(
         "SELECT jsonb_build_object({granted}, 'profile', {profile}) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
-          WHERE t.id = $1",
+          WHERE t.id = $1 \
+            AND EXISTS (SELECT 1 FROM auth.consents ac WHERE ac.user_id = t.user_id AND ac.project_id = t.project_id)",
         granted = token_granted(),
-        profile = gotrue_user_json("t.project_id"),
+        profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
     );
     let seen = format!(
         "UPDATE auth.consents SET last_seen_at = now(), {preview} \
@@ -645,16 +701,36 @@ pub async fn consent(
     user: &User,
     project_id: Uuid,
     scopes: &str,
+    open: bool,
 ) -> DbResult<Consented> {
     let (give_back, params) = give_back_bans(macs, &user.email, Some(project_id));
     let results = conn
         .run(&[
-            statement(&consent_sql("true"), params![user.id, project_id, scopes, Uuid::now_v7()]),
+            statement(&consent_sql("true", open), params![user.id, project_id, scopes, Uuid::now_v7()]),
             statement(&give_back, params),
+            statement(
+                "SELECT jsonb_build_object('here', EXISTS (SELECT 1 FROM auth.consents \
+                                                            WHERE user_id = $1 AND project_id = $2 \
+                                                              AND withdrawn_at IS NULL))",
+                params![user.id, project_id],
+            ),
         ])
         .await?;
     let affected = |i: usize| results.get(i).map_or(0, crate::wsdb::affected);
-    Ok(Consented { told: affected(0) == 1, banned: affected(1) > 0 })
+    let here = results.get(2).map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    let here = here.and_then(|v| v["here"].as_bool()).unwrap_or(false);
+    Ok(Consented { told: affected(0) == 1, banned: affected(1) > 0, here })
+}
+
+/// Whether `user` has an account in `project` (withdrawn or not).
+pub async fn has_account(conn: &mut Conn, user: Uuid, project: Uuid) -> DbResult<bool> {
+    let found: Option<Value> = conn
+        .query_opt(
+            "SELECT jsonb_build_object('here', true) FROM auth.consents WHERE user_id = $1 AND project_id = $2",
+            params![user, project],
+        )
+        .await?;
+    Ok(found.is_some())
 }
 
 /// What [`consent`] did.
@@ -664,16 +740,23 @@ pub struct Consented {
     pub told: bool,
     /// A kept ban of the project came back to the account: it may not go on.
     pub banned: bool,
+    /// The person has an account in the project now (a closed project makes
+    /// none: auth.md `signup`).
+    pub here: bool,
 }
 
 /// The statement of [`consent`] (`$1` user, `$2` project, `$3` scopes, `$4`
-/// the event's id), recorded only when `only_if` holds.
-fn consent_sql(only_if: &str) -> String {
+/// the event's id), recorded only when `only_if` holds. The one place that
+/// makes an account for a person: without `open` (the project takes no new
+/// accounts) only one the project has is given again.
+fn consent_sql(only_if: &str, open: bool) -> String {
     format!(
         "WITH c AS (INSERT INTO auth.consents AS prior (user_id, project_id, scopes, subject) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), \
                            CASE WHEN {taken} THEN gen_random_uuid() END \
                      WHERE {only_if} \
+                       AND ({open} OR EXISTS (SELECT 1 FROM auth.consents e \
+                                               WHERE e.user_id = $1::uuid AND e.project_id = $2::uuid)) \
                     ON CONFLICT (user_id, project_id) DO UPDATE \
                        SET withdrawn_at = NULL, scopes = EXCLUDED.scopes, updated_at = now() \
                      WHERE prior.withdrawn_at IS NOT NULL RETURNING *) \
@@ -713,25 +796,110 @@ pub struct NewCode<'a> {
     pub flow: &'a str,
     /// An address without a user may get a code (sign-up open).
     pub allow_new: bool,
+    /// How long the link lives (`expires_at`): sign-up 24 h, recovery 1 h,
+    /// a sign-in [`CODE_MINUTES`]. The typed code lives [`CODE_MINUTES`].
+    pub link_minutes: i32,
+    /// At a project's API: without `allow_new`, only an address with an
+    /// account in this project (joined or waiting) gets a live code; none:
+    /// any person of the workspace (the pages).
+    pub project: Option<Uuid>,
 }
 
-/// Stores a code unless the address had one in the last 60 s or five in
-/// the last hour, or may not sign in (auth.md "Limits": silently not sent).
-/// Returns whether it was stored (and so is to be sent).
-pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<bool> {
-    let n = conn
-        .execute(
-            "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at) \
-             SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), decode($6::text, 'hex'), $7::text, \
-                    now() + interval '10 minutes' \
-              WHERE NOT EXISTS (SELECT 1 FROM auth_private.codes WHERE email = $2 AND created_at > now() - interval '60 seconds') \
-                AND (SELECT count(*) FROM auth_private.codes WHERE email = $2 AND created_at > now() - interval '1 hour') < 5 \
-                AND NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
-                AND ($8::boolean OR EXISTS (SELECT 1 FROM auth.users WHERE email = $2))",
-            params![c.id, c.email, c.purpose, c.code_hash, c.link_hash, c.browser_hash, c.flow, c.allow_new],
+/// The mail limits of an address (auth.md "Mails and their limits"): one
+/// call per address and purpose per 60 s, five per hour and address in
+/// all, for SQL expressions `email` and `purpose` (`signin`, `password`).
+/// They count calls, not mails: a call that sends nothing writes a used row
+/// ([`create_code`]).
+fn mail_allowed(email: &str, purpose: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM auth_private.codes \
+                      WHERE email = {email} AND purpose = {purpose} AND created_at > now() - interval '60 seconds') \
+         AND (SELECT count(*) FROM auth_private.codes \
+               WHERE email = {email} AND created_at > now() - interval '1 hour') < 5"
+    )
+}
+
+/// How long a typed code lives, whatever its link's lifetime (auth.md
+/// "Mails and their limits").
+pub const CODE_MINUTES: i32 = 10;
+
+/// What [`create_code`] wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeWritten {
+    /// A live code: mail it.
+    Live,
+    /// The call is counted, but the address may not get a code (unknown
+    /// without sign-up, not active): the row is born used, nothing is sent.
+    Used,
+    /// Over the address's mail limits: no row.
+    Limited,
+}
+
+impl CodeWritten {
+    pub fn live(self) -> bool {
+        self == Self::Live
+    }
+}
+
+/// Stores a code unless the address had a call in the last 60 s or five in
+/// the last hour. An address that may not get one gets a used row, so that
+/// the limits answer the same for every address (rule 6).
+pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<CodeWritten> {
+    #[derive(Deserialize)]
+    struct Written {
+        live: bool,
+    }
+    let sql = format!(
+        "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at, \
+                                         consumed_at) \
+         SELECT $1::uuid, $2::text, $3::text, decode($4::text, 'hex'), decode($5::text, 'hex'), \
+                decode($6::text, 'hex'), $7::text, now() + make_interval(mins => $9::int), \
+                CASE WHEN NOT EXISTS (SELECT 1 FROM auth.users WHERE email = $2 AND status <> 'active') \
+                      AND ($8::boolean \
+                           OR ($10::uuid IS NULL AND EXISTS (SELECT 1 FROM auth.users WHERE email = $2)) \
+                           OR EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = $10::uuid AND c.email = $2)) \
+                     THEN NULL ELSE now() END \
+          WHERE {allowed} \
+         RETURNING jsonb_build_object('live', consumed_at IS NULL)",
+        allowed = mail_allowed("$2", "$3"),
+    );
+    let written: Option<Written> = conn
+        .query_opt(
+            &sql,
+            params![
+                c.id,
+                c.email,
+                c.purpose,
+                c.code_hash,
+                c.link_hash,
+                c.browser_hash,
+                c.flow,
+                c.allow_new,
+                c.link_minutes,
+                c.project
+            ],
         )
         .await?;
-    Ok(n == 1)
+    Ok(match written {
+        Some(Written { live: true }) => CodeWritten::Live,
+        Some(_) => CodeWritten::Used,
+        None => CodeWritten::Limited,
+    })
+}
+
+/// A call that asks for a mail and has nothing to send (a `resend` without
+/// a waiting sign-up): counted as [`create_code`] counts it, with a used
+/// row nobody can redeem. `false`: over the limits.
+pub async fn count_mail_call(conn: &mut Conn, email: &str) -> DbResult<bool> {
+    let sql = format!(
+        "INSERT INTO auth_private.codes (id, email, purpose, code_hash, link_hash, browser_hash, flow, expires_at, \
+                                         consumed_at) \
+         SELECT $1::uuid, $2::text, 'signin', h, h, h, 'none', now(), now() \
+           FROM (SELECT sha256(convert_to($1::text || random()::text, 'UTF8')) AS h) n \
+          WHERE {allowed}",
+        allowed = mail_allowed("$2", "'signin'"),
+    );
+    Ok(conn.execute(&sql, params![Uuid::now_v7(), email]).await? == 1)
 }
 
 /// A code row as an attempt sees it.
@@ -776,6 +944,335 @@ pub async fn consume_code(conn: &mut Conn, id: Uuid) -> DbResult<bool> {
         .execute("UPDATE auth_private.codes SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL", params![id])
         .await?
         == 1)
+}
+
+// ------------------------------------------------------------------ sign-up at a project's API
+
+/// What a sign-up finds for an address in a project (auth.md "Phase A
+/// client calls (A4)"). Only for the caller's decision; never in the
+/// answer (rule 6).
+#[derive(Debug, Deserialize)]
+pub struct SignupLook {
+    /// An account of the project has the address (also a waiting one).
+    pub account: bool,
+    /// The sign-up that waits for the address with an account, if any.
+    pub waiting: Option<WaitingSignup>,
+    /// The newest waiting password of the address here, with an account or
+    /// without (the one hash of the attempt checks it).
+    pub newest_hash: Option<String>,
+    /// A person of the workspace has the address.
+    pub person: bool,
+    /// Over the address's mail limits (read before the rest, the same for
+    /// every address).
+    pub too_soon: bool,
+}
+
+/// A sign-up that waits for its confirmation.
+#[derive(Debug, Deserialize)]
+pub struct WaitingSignup {
+    pub id: Uuid,
+    /// The account's holder.
+    pub holder: Uuid,
+    pub hash: Option<String>,
+    pub contested: bool,
+}
+
+pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<SignupLook> {
+    let sql = format!(
+        "SELECT jsonb_build_object('too_soon', NOT ({allowed}), \
+           'waiting', (SELECT jsonb_build_object('id', ch.id, 'holder', ch.user_id, \
+                                              'hash', ch.password_hash, 'contested', ch.contested) \
+                         FROM auth_private.challenges ch \
+                        WHERE ch.kind = 'signup' AND ch.project_id = $1 AND ch.email = $2 \
+                          AND ch.user_id IS NOT NULL AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                        ORDER BY ch.created_at DESC LIMIT 1), \
+           'newest_hash', (SELECT ch.password_hash FROM auth_private.challenges ch \
+                            WHERE ch.kind = 'signup' AND ch.project_id = $1 AND ch.email = $2 \
+                              AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                            ORDER BY ch.created_at DESC LIMIT 1), \
+           'account', EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = $1 AND c.email = $2), \
+           'person', EXISTS (SELECT 1 FROM auth.users u WHERE u.email = $2))",
+        allowed = mail_allowed("$2", "'signin'"),
+    );
+    conn.query_one(&sql, params![project, email]).await
+}
+
+/// Whether a call for a mail of `purpose` (`signin`, `password`) to
+/// `email` is over its limits ([`mail_allowed`]), read before anything is
+/// looked up.
+pub async fn mail_too_soon(conn: &mut Conn, email: &str, purpose: &str) -> DbResult<bool> {
+    #[derive(Deserialize)]
+    struct Soon {
+        soon: bool,
+    }
+    let sql = format!("SELECT jsonb_build_object('soon', NOT ({}))", mail_allowed("$1::text", "$2::text"));
+    let soon: Soon = conn.query_one(&sql, params![email, purpose]).await?;
+    Ok(soon.soon)
+}
+
+/// A new account of a project without a person (a holder): its address,
+/// metadata and, when given, its own password.
+pub struct NewAccount<'a> {
+    pub project: Uuid,
+    /// `None`: an anonymous account.
+    pub email: Option<&'a str>,
+    pub metadata: &'a Value,
+    pub password_hash: Option<&'a str>,
+    pub scopes: &'a str,
+    /// Made at a preview's address: seen there (`preview_seen_at`).
+    pub preview: bool,
+}
+
+/// What [`create_account`] made.
+#[derive(Debug, Clone, Copy)]
+pub struct CreatedAccount {
+    /// The holder (`auth.users`) of the account.
+    pub holder: Uuid,
+    /// The account's id (`sub`).
+    pub id: Uuid,
+    /// A ban kept for the address in this project came back.
+    pub banned: bool,
+}
+
+/// Makes an account in one transaction, announced with `user.created`; a
+/// ban kept for its address comes back. `None`: the project has an account
+/// for the address already (nothing is left behind).
+pub async fn create_account(
+    conn: &mut Conn,
+    macs: &super::flow::Macs,
+    a: &NewAccount<'_>,
+) -> DbResult<Option<CreatedAccount>> {
+    #[derive(Deserialize)]
+    struct Made {
+        id: Option<Uuid>,
+    }
+    let holder = Uuid::now_v7();
+    let account = format!(
+        "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes, email, user_metadata, subject, \
+                                               preview_seen_at, is_anonymous) \
+                    SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), $4::text, $5::jsonb, \
+                           CASE WHEN {taken} THEN gen_random_uuid() END, CASE WHEN $7::boolean THEN now() END, \
+                           $4::text IS NULL \
+                    ON CONFLICT DO NOTHING RETURNING *) \
+         INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
+         SELECT $6::uuid, 'user.created', $2::uuid, u.id, \
+                jsonb_build_object('subject', coalesce(c.email, coalesce(c.subject, c.user_id)::text), \
+                                   'data', jsonb_build_object('user', {user})) \
+           FROM c JOIN auth.users u ON u.id = c.user_id",
+        taken = super::users::id_taken("$2::uuid", "$1::uuid"),
+        user = super::users::user_object_from("c acc", "$2::uuid"),
+    );
+    let mine = "EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2)";
+    let password = format!(
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+         SELECT $2::uuid, $1::uuid, $3::text WHERE $3::text IS NOT NULL AND {mine}"
+    );
+    // A ban is kept for an address: an anonymous account has none to get back.
+    let (give_back, give_params) = match a.email {
+        Some(email) => give_back_bans(macs, email, Some(a.project)),
+        None => ("SELECT 1 WHERE false".to_owned(), Vec::new()),
+    };
+    let results = conn
+        .run(&[
+            statement("INSERT INTO auth.users (id, email, email_verified) VALUES ($1, NULL, false)", params![holder]),
+            statement(
+                &account,
+                params![holder, a.project, a.scopes, a.email, a.metadata.to_string(), Uuid::now_v7(), a.preview],
+            ),
+            statement(&password, params![holder, a.project, a.password_hash]),
+            statement(&give_back, give_params),
+            statement(
+                "DELETE FROM auth.users u WHERE u.id = $1 \
+                   AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)",
+                params![holder],
+            ),
+            statement(
+                "SELECT jsonb_build_object('id', (SELECT coalesce(subject, user_id) FROM auth.consents \
+                                                   WHERE user_id = $1 AND project_id = $2))",
+                params![holder, a.project],
+            ),
+        ])
+        .await?;
+    let banned = results.get(3).is_some_and(|r| affected(r) > 0);
+    let made = results.last().map(rows::<Made>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(made.and_then(|m| m.id).map(|id| CreatedAccount { holder, id, banned }))
+}
+
+/// The challenge of a sign-up that waits: its password and metadata wait in
+/// it, seven days (auth.md "Sign-up").
+pub struct NewSignup<'a> {
+    pub id: Uuid,
+    pub project: Uuid,
+    pub holder: Uuid,
+    pub email: &'a str,
+    pub password_hash: &'a str,
+    pub pkce: Option<&'a str>,
+    pub metadata: &'a Value,
+}
+
+/// With `contest`, every waiting sign-up of the address in the project is
+/// contested in the same transaction, the new one included.
+pub async fn create_signup(conn: &mut Conn, s: &NewSignup<'_>, contest: bool) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, password_hash, pkce_challenge, \
+                                                  data, expires_at) \
+             VALUES ($1, 'signup', $2, $3, $4, $5, $6, jsonb_build_object('user_metadata', $7::jsonb), \
+                     now() + interval '7 days')",
+            params![s.id, s.project, s.holder, s.email, s.password_hash, s.pkce, s.metadata.to_string()],
+        ),
+        statement(
+            "UPDATE auth_private.challenges SET contested = true \
+              WHERE $3::boolean AND kind = 'signup' AND project_id = $1 AND email = $2 AND consumed_at IS NULL",
+            params![s.project, s.email, contest],
+        ),
+    ])
+    .await
+    .map(|_| ())
+}
+
+/// A renewed sign-up ([`renew_signup`]).
+#[derive(Debug, Deserialize)]
+pub struct Renewed {
+    pub id: Uuid,
+    /// It has an account (else it waits without one: `resend` sends the
+    /// sign-in mail again).
+    pub bound: bool,
+}
+
+/// `resend` of a sign-up: the newest waiting one of the address in
+/// `project` lives seven days from now, with the same password and
+/// metadata. `None` when none waits.
+pub async fn renew_signup(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<Option<Renewed>> {
+    conn.query_opt(
+        "UPDATE auth_private.challenges SET expires_at = now() + interval '7 days' \
+              WHERE id = (SELECT id FROM auth_private.challenges \
+                           WHERE kind = 'signup' AND project_id = $1 AND email = $2 \
+                             AND consumed_at IS NULL AND expires_at > now() \
+                           ORDER BY created_at DESC LIMIT 1) \
+             RETURNING jsonb_build_object('id', id, 'bound', user_id IS NOT NULL)",
+        params![project, email],
+    )
+    .await
+}
+
+/// The password of a sign-up for an address that has an account here or a
+/// person (auth.md "Sign-up": every sign-up leaves a password that waits),
+/// so that trying it answers as for a new address: a challenge without an
+/// account, which no code or link starts. One per project and address: a
+/// new sign-up replaces it. It ends after seven days, or when the address
+/// signs in here with proof ([`user_by_verified_email`]).
+pub async fn park_signup(conn: &mut Conn, project: Uuid, email: &str, hash: &str) -> DbResult<()> {
+    conn.run(&[
+        statement(
+            "DELETE FROM auth_private.challenges \
+              WHERE kind = 'signup' AND project_id = $1 AND email = $2 AND user_id IS NULL",
+            params![project, email],
+        ),
+        statement(
+            "INSERT INTO auth_private.challenges (id, kind, project_id, email, password_hash, expires_at) \
+             VALUES ($1, 'signup', $2, $3, $4, now() + interval '7 days')",
+            params![Uuid::now_v7(), project, email, hash],
+        ),
+    ])
+    .await
+    .map(|_| ())
+}
+
+/// A mailed link exchanged with PKCE by the browser that asked is a
+/// confirmation *inside* (auth.md "Sign-up"): the account of holder `holder`
+/// in `project`, whose address a link confirmed, becomes vouched for
+/// (`confirmed_by: inside`), so that it joins its person with its password.
+/// Its address, or `None` when `holder` is no such account's.
+///
+/// Only the browser that chose the password counts: a used sign-up
+/// challenge of this account must hold `challenge`, the S256 of the
+/// exchange's verifier. `resend` needs an address only and never writes
+/// it, so a link it mailed, exchanged anywhere, stays outside.
+pub async fn confirmed_inside(
+    conn: &mut Conn,
+    project: Uuid,
+    holder: Uuid,
+    challenge: &str,
+) -> DbResult<Option<String>> {
+    #[derive(Deserialize)]
+    struct Inside {
+        email: String,
+    }
+    // A contested sign-up started neither password as it was confirmed;
+    // inside, its own starts now and its metadata is taken (auth.md "What a
+    // confirmation does").
+    let inside: Option<Inside> = conn
+        .query_opt(
+            "WITH ch AS (SELECT password_hash, contested, data FROM auth_private.challenges \
+                          WHERE kind = 'signup' AND project_id = $2 AND user_id = $1 \
+                            AND consumed_at IS NOT NULL AND pkce_challenge = $3 \
+                          ORDER BY consumed_at DESC LIMIT 1), \
+                  acc AS (UPDATE auth.consents c \
+                             SET confirmed_by = 'inside', updated_at = now(), \
+                                 user_metadata = CASE WHEN ch.contested \
+                                                      THEN coalesce(ch.data -> 'user_metadata', c.user_metadata) \
+                                                      ELSE c.user_metadata END \
+                            FROM auth.users h, ch \
+                           WHERE c.user_id = $1 AND c.project_id = $2 AND h.id = c.user_id AND h.email IS NULL \
+                             AND c.email IS NOT NULL AND c.email_confirmed_at IS NOT NULL \
+                             AND c.confirmed_by = 'outside' \
+                          RETURNING c.email, ch.contested, ch.password_hash), \
+                  pw AS (INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+                         SELECT $2::uuid, $1::uuid, acc.password_hash FROM acc \
+                          WHERE acc.contested AND acc.password_hash IS NOT NULL \
+                         ON CONFLICT (project_id, user_id) DO NOTHING RETURNING 1) \
+             SELECT jsonb_build_object('email', email) FROM acc",
+            params![holder, project, challenge],
+        )
+        .await?;
+    Ok(inside.map(|i| i.email))
+}
+
+/// `signUp` again with the same password: the same party, so its newest
+/// browser counts for the exchange inside ([`confirmed_inside`]); `pkce`
+/// none clears it. `resend` never calls this.
+pub async fn set_signup_pkce(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbResult<()> {
+    conn.execute(
+        "UPDATE auth_private.challenges SET pkce_challenge = $2 \
+          WHERE id = $1 AND kind = 'signup' AND consumed_at IS NULL",
+        params![id, pkce],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Confirms the sign-up `id` of `project` for `email` (a code or link that
+/// came back, *outside*): the account's address is confirmed, its waiting
+/// password starts and its metadata is taken, unless the sign-up was
+/// contested. The account does not join a person. Its user, or `None`
+/// when the sign-up is no longer waiting.
+pub async fn confirm_signup(conn: &mut Conn, id: Uuid, project: Uuid, email: &str) -> DbResult<Option<User>> {
+    let sql = format!(
+        "WITH ch AS (UPDATE auth_private.challenges SET consumed_at = now() \
+                      WHERE id = $1 AND kind = 'signup' AND project_id = $2 AND email = $3 \
+                        AND consumed_at IS NULL AND expires_at > now() \
+                     RETURNING user_id, password_hash, contested, data), \
+              others AS (UPDATE auth_private.challenges o SET consumed_at = now() FROM ch \
+                          WHERE o.kind = 'signup' AND o.project_id = $2 AND o.user_id = ch.user_id \
+                            AND o.id <> $1 AND o.consumed_at IS NULL RETURNING 1), \
+              acc AS (UPDATE auth.consents c \
+                         SET email_confirmed_at = coalesce(c.email_confirmed_at, now()), \
+                             confirmed_by = coalesce(c.confirmed_by, 'outside'), \
+                             user_metadata = CASE WHEN ch.contested THEN c.user_metadata \
+                                                  ELSE c.user_metadata \
+                                                       || coalesce(ch.data->'user_metadata', '{{}}') END, \
+                             updated_at = now() \
+                        FROM ch WHERE c.user_id = ch.user_id AND c.project_id = $2 \
+                         AND c.email_confirmed_at IS NULL RETURNING c.user_id), \
+              pw AS (INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+                     SELECT $2::uuid, ch.user_id, ch.password_hash FROM ch JOIN acc ON acc.user_id = ch.user_id \
+                      WHERE NOT ch.contested AND ch.password_hash IS NOT NULL \
+                     ON CONFLICT (project_id, user_id) DO NOTHING RETURNING 1) \
+         SELECT {user} FROM auth.users u JOIN acc ON acc.user_id = u.id",
+        user = user_json_in("$2::uuid"),
+    );
+    conn.query_opt(&sql, params![id, project, email]).await
 }
 
 // ------------------------------------------------------------------ authorization codes
@@ -899,12 +1396,13 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -
          RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
-                     'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
+                     'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
                      'project_banned', {banned}, {account}, 'profile', {profile})",
+        user = token_user_json("g.project_id"),
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),
-        account = token_account("g.project_id"),
-        profile = gotrue_user_json("g.project_id"),
+        account = token_account("g.project_id", "g.env = 'preview'"),
+        profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env]).await? {
         return Ok(Some(granted));
@@ -974,11 +1472,12 @@ fn token_granted() -> String {
     format!(
         "'family_id', t.family_id, 'client_id', t.client_id, 'project_id', t.project_id, 'session_id', t.session_id, \
          'scope', t.scope, 'env', t.env, 'expired', t.expires_at <= now() OR s.expires_at <= now(), \
-         'user', {USER_JSON}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
+         'user', {user}, 'auth_time', s.auth_time, 'amr', s.amr, 'attrs', {attrs}, \
          'project_banned', {banned}, {account}",
+        user = token_user_json("t.project_id"),
         attrs = visible_attributes("u.id", "t.project_id", true),
         banned = project_banned("t.project_id"),
-        account = token_account("t.project_id"),
+        account = token_account("t.project_id", "t.env = 'preview'"),
     )
 }
 
@@ -1016,7 +1515,7 @@ pub async fn lock_refresh(
            JOIN auth_private.sessions s ON s.id = t.session_id \
           WHERE t.token_hash = decode($1, 'hex') AND ($3::text IS NULL OR t.env = $3::text) FOR UPDATE OF t",
         granted = token_granted(),
-        profile = gotrue_user_json("t.project_id"),
+        profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
     );
     let results =
         conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile, env])]).await?;
@@ -1100,12 +1599,505 @@ pub async fn userinfo(conn: &mut Conn, sub: Uuid, session_id: Uuid, project: Uui
 }
 
 /// GoTrue's user object of the user `u` (auth.md "`supabase-js` compatibility").
-pub fn gotrue_user_json(project: &str) -> String {
+pub fn gotrue_user_json(project: &str, preview: &str) -> String {
     format!(
-        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', '[]'::jsonb) \
+        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', {identities}) \
          || {account}",
-        account = account_fields(project),
+        identities = identities_json(project),
+        account = account_fields(project, preview),
     )
+}
+
+/// `identities` of GoTrue's user object (auth.md "The user"): one per way
+/// in of the account of `u` in `project`, `email` for its address first,
+/// then its own providers; never the person's. `identity_data` is `sub`,
+/// `email`, `email_verified`, `phone_verified` over the metadata, as
+/// GoTrue. The `email` identity has no row: its `identity_id` is made from
+/// the account's id, so it stays the same.
+fn identities_json(project: &str) -> String {
+    format!(
+        "(SELECT coalesce(jsonb_agg(x ORDER BY x ->> 'provider' <> 'email', x ->> 'created_at'), '[]'::jsonb) \
+            FROM (SELECT jsonb_build_object( \
+                           'identity_id', md5('email:' || {ACCOUNT_ID}::text)::uuid, 'id', {ACCOUNT_ID}, \
+                           'user_id', {ACCOUNT_ID}, 'provider', 'email', 'email', c.email, \
+                           'identity_data', coalesce(c.user_metadata, '{{}}'::jsonb) \
+                                            || jsonb_build_object('sub', {ACCOUNT_ID}::text, 'email', c.email, \
+                                                                  'email_verified', c.email_confirmed_at IS NOT NULL, \
+                                                                  'phone_verified', false), \
+                           'last_sign_in_at', c.last_seen_at, 'created_at', c.granted_at, 'updated_at', c.updated_at) \
+                    FROM auth.consents c \
+                   WHERE c.user_id = u.id AND c.project_id = {project} AND c.email IS NOT NULL AND {consented} \
+                  UNION ALL \
+                  SELECT jsonb_build_object( \
+                           'identity_id', i.id, 'id', i.subject, 'user_id', {ACCOUNT_ID}, 'provider', i.provider, \
+                           'email', i.email, \
+                           'identity_data', i.data || jsonb_build_object('sub', i.subject, 'email', i.email), \
+                           'last_sign_in_at', i.last_sign_in_at, 'created_at', i.created_at, \
+                           'updated_at', i.updated_at) \
+                    FROM auth.identities i \
+                    JOIN auth.consents c ON c.user_id = i.user_id AND c.project_id = {project} AND {consented} \
+                   WHERE i.user_id = u.id AND i.project_id = {project} \
+                     AND i.provider NOT IN ('email', 'password')) ids(x))",
+        consented = super::users::consented("c"),
+    )
+}
+
+/// What `updateUser`, `reauthenticate` and `unlinkIdentity` need of the
+/// account `sub` of `project` while session `session` lasts, read once
+/// without a lock ([`password_change_look`]).
+#[derive(Debug, Deserialize)]
+pub struct PasswordChangeLook {
+    /// A ban (the person's or the project's) keeps it out.
+    pub banned: bool,
+    /// Its own `user_metadata`, at a preview its `preview_user_metadata`
+    /// (`{}` when none): what `updateUser({ data })` merges into.
+    pub metadata: Value,
+    /// The `auth.users` row of the account (a person or a holder).
+    pub holder: Uuid,
+    /// Its address; none for an anonymous account.
+    pub email: Option<String>,
+    /// Its own password's hash, never the person's.
+    pub hash: Option<String>,
+    /// The session began with a sign-in within the last ten minutes (a
+    /// refresh is no sign-in).
+    pub recent: bool,
+    /// Its address was confirmed (an anonymous account's was not).
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// Reads [`PasswordChangeLook`]; `None` when the session or the account
+/// is gone.
+pub async fn password_change_look(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    session: Uuid,
+    preview: bool,
+) -> DbResult<Option<PasswordChangeLook>> {
+    let sql = format!(
+        "SELECT jsonb_build_object('holder', c.user_id, 'email', coalesce(c.email, u.email), 'hash', pp.hash, \
+                                   'recent', s.auth_time > now() - interval '10 minutes', \
+                                   'confirmed', c.email_confirmed_at IS NOT NULL, \
+                                   'banned', {PERSON_STATUS} = 'banned' OR NOT ({act}), \
+                                   'metadata', CASE WHEN $4::boolean THEN coalesce(c.preview_user_metadata, '{{}}') \
+                                                    ELSE coalesce(c.user_metadata, '{{}}') END) \
+           FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+           JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $1 AND {ACCOUNT_ID} = $2 \
+           LEFT JOIN auth_private.project_passwords pp ON pp.project_id = $1 AND pp.user_id = c.user_id \
+          WHERE s.id = $3 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
+        act = super::users::may_act(Some("$2")),
+        consented = super::users::consented("c"),
+    );
+    conn.query_opt(&sql, params![project, sub, session, preview]).await
+}
+
+/// SQL that holds while the session `s` of the account `sub` of project
+/// `p` lasts, the account has not withdrawn, and, unless `read` is NULL,
+/// its metadata `column` is still `read` (all SQL expressions). Every write
+/// of a bearer call stands under it, after the session row was locked in
+/// the same transaction ([`update_account`]).
+pub fn session_guard(p: &str, sub: &str, s: &str, read: &str, column: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM auth_private.sessions gs \
+                   JOIN auth.consents gc ON gc.user_id = gs.user_id AND gc.project_id = {p} \
+                                        AND coalesce(gc.subject, gc.user_id) = {sub} \
+                  WHERE gs.id = {s} AND gs.expires_at > now() AND {consented} \
+                    AND ({read} IS NULL OR coalesce(gc.{column}, '{{}}'::jsonb) = {read}))",
+        consented = super::users::consented("gc"),
+    )
+}
+
+/// The lock that opens every write of a bearer call: the session row and
+/// the account's, `$1` project, `$2` sub, `$3` session, `$4` the metadata
+/// read (or NULL); answers whether the metadata `column` is still that.
+fn session_lock_sql(column: &str) -> String {
+    format!(
+        "SELECT jsonb_build_object('same', $4::jsonb IS NULL \
+                                           OR coalesce(c.{column}, '{{}}'::jsonb) = $4::jsonb) \
+           FROM auth_private.sessions s \
+           JOIN auth.consents c ON c.user_id = s.user_id AND c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid \
+          WHERE s.id = $3::uuid AND s.expires_at > now() AND {consented} \
+            FOR UPDATE OF s, c",
+        consented = super::users::consented("c"),
+    )
+}
+
+/// What `updateUser` writes ([`update_account`]).
+pub struct AccountUpdate<'a> {
+    pub project: Uuid,
+    /// The account's id (the token's `sub`) and the token's session.
+    pub sub: Uuid,
+    pub session: Uuid,
+    /// The account's address and the client.
+    pub email: &'a str,
+    pub client: &'a str,
+    /// The new password's hash, if any.
+    pub hash: Option<&'a str>,
+    /// The metadata as it was read, and as it is to be written.
+    pub read: Option<&'a Value>,
+    pub metadata: Option<&'a Value>,
+    /// At a preview: the metadata is `preview_user_metadata`, and nothing
+    /// else is written (the caller sends no hash).
+    pub preview: bool,
+    /// The challenges of an address change asked in the same call: a new
+    /// password ends every other waiting change, not these.
+    pub keep: &'a [Uuid],
+}
+
+/// What [`update_account`] did.
+pub enum Updated {
+    /// Written; GoTrue's user object.
+    Done(Value),
+    /// The session is gone: nothing was written.
+    Gone,
+    /// The metadata changed since it was read: nothing was written.
+    Changed,
+}
+
+/// `updateUser` in one round trip and one transaction (auth.md
+/// "`updateUser`"): the session and account rows are locked first, and
+/// every write stands under [`session_guard`]. With a hash: the account's
+/// own password (`set_by: user`), `sign_out` (the API's `signOut({ scope:
+/// "others" })` with the guard, `$6` the metadata read), a waiting address
+/// change and re-authentication, and this client's waiting recovery codes
+/// of the address. With metadata: `user_metadata`, last. Then the user.
+pub async fn update_account(
+    conn: &mut Conn,
+    u: &AccountUpdate<'_>,
+    sign_out: Option<crate::db::pgwire::Statement<'_>>,
+) -> DbResult<Updated> {
+    let read = u.read.map(Value::to_string);
+    let column = metadata_column(u.preview);
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "$4::jsonb", column);
+    let lock = session_lock_sql(column);
+    // The account's row as it is now: an account that joined its person
+    // inside after the read has no holder any more.
+    let row =
+        format!("(SELECT c.user_id FROM auth.consents c WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid)");
+    let password = format!(
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+         SELECT $1::uuid, {row}, $5::text, 'user' WHERE {guard} \
+         ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'user', updated_at = now()"
+    );
+    let waiting = format!(
+        "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = {row} \
+            AND kind IN ('email_change_current', 'email_change_new', 'reauthentication') AND {guard} \
+            AND NOT (id = ANY($5::uuid[]))"
+    );
+    let recovery = format!(
+        "UPDATE auth_private.codes SET consumed_at = now() \
+          WHERE email = $5::text AND purpose = 'password' AND flow LIKE 'gotrue|%' AND consumed_at IS NULL \
+            AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $6::text AND {guard}"
+    );
+    let metadata = format!(
+        "UPDATE auth.consents c SET {column} = $5::jsonb, updated_at = now() \
+          WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid AND {guard}"
+    );
+    let answer = gotrue_user_sql();
+    let mut statements = vec![statement(&lock, params![u.project, u.sub, u.session, read])];
+    if let Some(hash) = u.hash {
+        statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
+        statements.extend(sign_out);
+        let keep = format!("{{{}}}", u.keep.iter().map(Uuid::to_string).collect::<Vec<_>>().join(","));
+        statements.push(statement(&waiting, params![u.project, u.sub, u.session, read, keep]));
+        statements.push(statement(&recovery, params![u.project, u.sub, u.session, read, u.email, u.client]));
+    }
+    if let Some(new) = u.metadata {
+        statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
+    }
+    statements.push(statement(&answer, params![u.sub, u.session, u.project, u.preview]));
+    let results = conn.run(&statements).await?;
+    let same = results.first().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    let Some(same) = same else { return Ok(Updated::Gone) };
+    if same["same"] != Value::Bool(true) {
+        return Ok(Updated::Changed);
+    }
+    let user = results.last().map(rows::<BearerUser>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(user.map_or(Updated::Gone, |found| Updated::Done(found.user)))
+}
+
+/// The two challenges of `updateUser({ email })` (auth.md "`updateUser`"):
+/// `email_change_new` to `new` and, when the account has a confirmed
+/// address, `email_change_current` to `current`; 24 h, each holding the
+/// other's id (`other` in `data`). A request replaces the account's waiting
+/// one. Written only while the caller's session lasts, as every bearer
+/// write ([`session_guard`]): `None` when it is gone. Else their ids, the
+/// new one's first.
+pub async fn request_email_change(
+    conn: &mut Conn,
+    project: Uuid,
+    sub: Uuid,
+    session: Uuid,
+    current: Option<&str>,
+    new: &str,
+) -> DbResult<Option<(Uuid, Option<Uuid>)>> {
+    let new_id = Uuid::now_v7();
+    let current_id = current.map(|_| Uuid::now_v7());
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb", "user_metadata");
+    // The account's row as it is now, by its id (`sub`).
+    let row =
+        format!("(SELECT c.user_id FROM auth.consents c WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid)");
+    let lock = session_lock_sql("user_metadata");
+    let delete = format!(
+        "DELETE FROM auth_private.challenges WHERE project_id = $1::uuid AND user_id = {row} \
+            AND kind IN ('email_change_current', 'email_change_new') AND {guard}"
+    );
+    let insert = format!(
+        "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, email, data, expires_at) \
+         SELECT $4::uuid, $5::text, $1::uuid, {row}, $6::text, jsonb_build_object('other', $7::uuid), \
+                now() + interval '24 hours' \
+          WHERE {guard}"
+    );
+    let mut statements = vec![
+        statement(&lock, params![project, sub, session, None::<String>]),
+        statement(&delete, params![project, sub, session]),
+        statement(&insert, params![project, sub, session, new_id, "email_change_new", new, current_id]),
+    ];
+    if let (Some(id), Some(current)) = (current_id, current) {
+        statements
+            .push(statement(&insert, params![project, sub, session, id, "email_change_current", current, new_id]));
+    }
+    let results = conn.run(&statements).await?;
+    let held = results.first().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
+    Ok(held.then_some((new_id, current_id)))
+}
+
+/// A half of an address change that still waits: its id and the address
+/// it goes to.
+#[derive(Debug, Deserialize)]
+pub struct WaitingHalf {
+    pub id: Uuid,
+    pub email: String,
+}
+
+/// The halves of the address change that wait for the account with the
+/// address `email` in `project` (`resend` with `type: email_change`).
+pub async fn waiting_change(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<Vec<WaitingHalf>> {
+    let found: Option<Vec<WaitingHalf>> = conn
+        .query_opt(
+            "SELECT jsonb_agg(jsonb_build_object('id', ch.id, 'email', ch.email) ORDER BY ch.kind DESC) \
+               FROM auth_private.challenges ch \
+               JOIN auth.consents c ON c.user_id = ch.user_id AND c.project_id = ch.project_id \
+              WHERE ch.project_id = $1 AND c.email = $2 \
+                AND ch.kind IN ('email_change_current', 'email_change_new') \
+                AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+             HAVING count(*) > 0",
+            params![project, email],
+        )
+        .await?;
+    Ok(found.unwrap_or_default())
+}
+
+/// What confirming one half of an address change did.
+#[derive(Debug, Deserialize)]
+pub struct ChangeHalf {
+    /// The account's `auth.users` row (a person or a holder).
+    pub holder: Uuid,
+    /// The address it changes to.
+    pub new_email: String,
+    /// Every half of the request is confirmed now.
+    pub ready: bool,
+    /// The person or the project bans the account (or it withdrew): no change.
+    pub banned: bool,
+    /// The account's address before the change, if it had one.
+    #[serde(default)]
+    pub old_email: Option<String>,
+}
+
+/// Uses up the challenge `id` of an address change, mailed to `email` for
+/// `project`. Both halves are locked first, by id, so of two confirmations
+/// at once the second sees the first. `None` when it is not live.
+pub async fn confirm_change_half(
+    conn: &mut Conn,
+    id: Uuid,
+    email: &str,
+    project: Uuid,
+) -> DbResult<Option<ChangeHalf>> {
+    let lock = "SELECT 1 FROM auth_private.challenges \
+                 WHERE id = $1 OR id = (SELECT (data ->> 'other')::uuid FROM auth_private.challenges WHERE id = $1) \
+                 ORDER BY id FOR UPDATE";
+    let done = format!(
+        "WITH done AS ( \
+                  UPDATE auth_private.challenges SET consumed_at = now() \
+                   WHERE id = $1 AND email = $2 AND project_id = $3 \
+                     AND kind IN ('email_change_current', 'email_change_new') \
+                     AND consumed_at IS NULL AND expires_at > now() \
+                  RETURNING id, kind, user_id, email, (data ->> 'other')::uuid AS other) \
+                SELECT jsonb_build_object( \
+                         'holder', d.user_id, \
+                         'new_email', CASE WHEN d.kind = 'email_change_new' THEN d.email \
+                                           ELSE (SELECT o.email FROM auth_private.challenges o \
+                                                  WHERE o.id = d.other) END, \
+                         'ready', NOT EXISTS (SELECT 1 FROM auth_private.challenges o \
+                                               WHERE o.id = d.other AND o.consumed_at IS NULL), \
+                         'old_email', (SELECT c.email FROM auth.consents c \
+                                        WHERE c.user_id = d.user_id AND c.project_id = $3), \
+                         'banned', coalesce((SELECT {PERSON_STATUS} = 'banned' OR NOT ({act}) \
+                                               FROM auth.users u \
+                                               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 \
+                                              WHERE u.id = d.user_id), true)) \
+                  FROM done d",
+        act = super::users::may_act(None),
+    );
+    let results = conn.run(&[statement(lock, params![id]), statement(&done, params![id, email, project])]).await?;
+    Ok(results.last().map(rows::<ChangeHalf>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Whether `email` is taken for an address change in `project`: a person
+/// has it, or an account here (docs/auth-parity.md: nothing merges).
+pub async fn address_taken(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<bool> {
+    #[derive(Deserialize)]
+    struct Taken {
+        taken: bool,
+    }
+    let taken: Taken = conn
+        .query_one(
+            "SELECT jsonb_build_object('taken', \
+                      EXISTS (SELECT 1 FROM auth.users WHERE email = $2) \
+                      OR EXISTS (SELECT 1 FROM auth.consents WHERE project_id = $1 AND email = $2))",
+            params![project, email],
+        )
+        .await?;
+    Ok(taken.taken)
+}
+
+/// The account of `holder` (now a holder, after it left its person) in
+/// `project` takes `new`, confirmed outside: nobody vouches for it beyond
+/// the mail (rule 3). The codes and links of this client that wait for the
+/// old address end. An anonymous account is one no more.
+pub async fn take_address(conn: &mut Conn, project: Uuid, holder: Uuid, new: &str, client: &str) -> DbResult<bool> {
+    let results = conn
+        .run(&[
+            statement(
+                "UPDATE auth_private.codes SET consumed_at = now() \
+                  WHERE email = (SELECT email FROM auth.consents WHERE project_id = $1 AND user_id = $2) \
+                    AND consumed_at IS NULL AND flow LIKE 'gotrue|%' \
+                    AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $3::text",
+                params![project, holder, client],
+            ),
+            statement(
+                "UPDATE auth.consents SET email = $3, email_confirmed_at = now(), confirmed_by = 'outside', \
+                                          is_anonymous = false, \
+                                          updated_at = now() \
+                  WHERE project_id = $1 AND user_id = $2 \
+                    AND NOT EXISTS (SELECT 1 FROM auth.consents o WHERE o.project_id = $1 AND o.email = $3)",
+                params![project, holder, new],
+            ),
+        ])
+        .await?;
+    Ok(results.last().is_some_and(|r| affected(r) == 1))
+}
+
+/// The metadata `updateUser({ data })` writes: a preview's own, kept apart
+/// (auth.md "At a preview's address"), or the account's.
+pub fn metadata_column(preview: bool) -> &'static str {
+    if preview { "preview_user_metadata" } else { "user_metadata" }
+}
+
+/// What [`unlink_identity`] did.
+pub enum Unlinked {
+    Removed,
+    /// Not the account's own provider identity.
+    Missing,
+    /// It was the last way in.
+    Last,
+    /// The session is gone.
+    Gone,
+}
+
+/// `unlinkIdentity` in one round trip and one transaction: the session and
+/// account rows are locked first; the account's own provider identity `id`
+/// goes only while another way in stays (another identity, the address, or
+/// the account's password), counted after the lock, so two calls at once
+/// cannot remove the last two.
+pub async fn unlink_identity(conn: &mut Conn, project: Uuid, sub: Uuid, session: Uuid, id: Uuid) -> DbResult<Unlinked> {
+    #[derive(Deserialize)]
+    struct Done {
+        found: bool,
+        removed: bool,
+    }
+    let lock = session_lock_sql("user_metadata");
+    let guard = session_guard("$1::uuid", "$2::uuid", "$3::uuid", "NULL::jsonb", "user_metadata");
+    let delete = format!(
+        "WITH target AS ( \
+                SELECT i.id, i.user_id FROM auth.identities i \
+                 WHERE i.id = $4::uuid AND i.project_id = $1::uuid AND i.provider NOT IN ('email', 'password') \
+                   AND i.user_id = (SELECT c.user_id FROM auth.consents c \
+                                     WHERE c.project_id = $1::uuid AND {ACCOUNT_ID} = $2::uuid) \
+                   AND {guard}), \
+              gone AS ( \
+                DELETE FROM auth.identities i USING target t \
+                 WHERE i.id = t.id \
+                   AND (SELECT count(*) FROM auth.identities o \
+                         WHERE o.user_id = t.user_id AND o.project_id = $1::uuid AND o.id <> t.id \
+                           AND o.provider NOT IN ('email', 'password')) \
+                     + (SELECT count(*) FROM auth.consents a \
+                         WHERE a.user_id = t.user_id AND a.project_id = $1::uuid AND a.email IS NOT NULL) \
+                     + (SELECT count(*) FROM auth_private.project_passwords pp \
+                         WHERE pp.user_id = t.user_id AND pp.project_id = $1::uuid) >= 1 \
+                RETURNING i.id) \
+         SELECT jsonb_build_object('found', EXISTS (SELECT 1 FROM target), 'removed', EXISTS (SELECT 1 FROM gone))"
+    );
+    let results = conn
+        .run(&[
+            statement(&lock, params![project, sub, session, None::<String>]),
+            statement(&delete, params![project, sub, session, id]),
+        ])
+        .await?;
+    let held = results.first().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty());
+    if !held {
+        return Ok(Unlinked::Gone);
+    }
+    let done = results.get(1).map(rows::<Done>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(match done {
+        Some(Done { removed: true, .. }) => Unlinked::Removed,
+        Some(Done { found: true, .. }) => Unlinked::Last,
+        _ => Unlinked::Missing,
+    })
+}
+
+/// The live nonce of `reauthenticate` with `flow` (bound to its session)
+/// for `email`, one attempt counted: its id and code hash (hex). `None`
+/// when there is none or its attempts are used up.
+pub async fn nonce_attempt(conn: &mut Conn, email: &str, flow: &str) -> DbResult<Option<(Uuid, String)>> {
+    #[derive(Deserialize)]
+    struct Live {
+        id: Uuid,
+        code_hash: String,
+    }
+    let sql = format!(
+        "UPDATE auth_private.codes SET attempts = attempts + 1 \
+          WHERE id = (SELECT id FROM auth_private.codes WHERE email = $1 AND flow = $2 AND consumed_at IS NULL \
+                         AND expires_at > now() ORDER BY created_at DESC LIMIT 1) \
+            AND attempts < {} \
+         RETURNING jsonb_build_object('id', id, 'code_hash', encode(code_hash, 'hex'))",
+        super::limits::CODE_ATTEMPTS
+    );
+    let live: Option<Live> = conn.query_opt(&sql, params![email, flow]).await?;
+    Ok(live.map(|l| (l.id, l.code_hash)))
+}
+
+/// Whether confirming the sign-up challenge `id` should offer to choose a
+/// password: it was contested (two sign-ups with different passwords), and
+/// the link does not carry `pkce`, the PKCE challenge of a sign-up of this
+/// account, whose exchange inside starts its own password.
+pub async fn signup_offer(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbResult<bool> {
+    #[derive(Deserialize)]
+    struct Offer {
+        offer: bool,
+    }
+    let found: Option<Offer> = conn
+        .query_opt(
+            "SELECT jsonb_build_object('offer', ch.contested AND NOT EXISTS ( \
+                      SELECT 1 FROM auth_private.challenges o \
+                       WHERE o.kind = 'signup' AND o.project_id = ch.project_id AND o.user_id = ch.user_id \
+                         AND o.pkce_challenge = $2::text)) \
+               FROM auth_private.challenges ch WHERE ch.id = $1 AND ch.kind = 'signup'",
+            params![id, pkce],
+        )
+        .await?;
+    Ok(found.is_some_and(|f| f.offer))
 }
 
 /// The user of a GoTrue bearer token: its object, or that a ban (the
@@ -1124,17 +2116,23 @@ pub async fn gotrue_user(
     sub: Uuid,
     session_id: Uuid,
     project_id: Uuid,
+    preview: bool,
 ) -> DbResult<Option<BearerUser>> {
-    let sql = format!(
+    conn.query_opt(&gotrue_user_sql(), params![sub, session_id, project_id, preview]).await
+}
+
+/// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project,
+/// `$4` at a preview.
+fn gotrue_user_sql() -> String {
+    format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
            JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $3 AND {ACCOUNT_ID} = $1 \
           WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} <> 'deleted' AND {consented}",
-        user = gotrue_user_json("$3::uuid"),
+        user = gotrue_user_json("$3::uuid", "$4::boolean"),
         act = super::users::may_act(Some("$1")),
         consented = super::users::consented("c"),
-    );
-    conn.query_opt(&sql, params![sub, session_id, project_id]).await
+    )
 }
 
 /// Makes `auth.project_roles` the control plane's list of the projects'
@@ -1211,6 +2209,33 @@ pub async fn sync_project_roles(
     conn.run(&statements).await.map(|_| ())
 }
 
+/// A sign-up waits seven days, then it goes with an account that has
+/// nothing else (auth.md "Sign-up"): an account without a person or an
+/// address of its own (a holder), never confirmed, not anonymous, without
+/// a ban, a session, a password, an identity or another project, whose
+/// sign-ups all ended, made over seven days ago. Its project is told
+/// `user.deleted`, as it was told `user.created`. Its challenges go when
+/// they expire, with the password and metadata they hold. Before the
+/// challenges' own purge, so it sees their end.
+fn waited_out_sql() -> String {
+    format!(
+        "WITH gone AS (SELECT u.id FROM auth.users u JOIN auth.consents c ON c.user_id = u.id \
+                        WHERE u.email IS NULL AND c.email_confirmed_at IS NULL AND NOT c.is_anonymous \
+                          AND c.banned_until IS NULL AND c.granted_at < now() - interval '7 days' \
+                          AND NOT EXISTS (SELECT 1 FROM auth_private.challenges ch \
+                                           WHERE ch.user_id = u.id AND ch.kind = 'signup' AND ch.expires_at > now()) \
+                          AND NOT EXISTS (SELECT 1 FROM auth_private.sessions s WHERE s.user_id = u.id) \
+                          AND NOT EXISTS (SELECT 1 FROM auth_private.project_passwords p WHERE p.user_id = u.id) \
+                          AND NOT EXISTS (SELECT 1 FROM auth.identities i WHERE i.user_id = u.id) \
+                          AND NOT EXISTS (SELECT 1 FROM auth.consents o \
+                                           WHERE o.user_id = u.id AND o.project_id <> c.project_id) \
+                        LIMIT 1000), \
+              told AS ({told} RETURNING 1) \
+         DELETE FROM auth.users WHERE id IN (SELECT id FROM gone)",
+        told = super::users::events_sql("user.deleted", "c.user_id IN (SELECT id FROM gone)", true),
+    )
+}
+
 /// Deletes what expired (codes, authorization codes, sessions with their
 /// tokens, failure rows, kept bans that are over), a bounded number per
 /// table and call.
@@ -1238,6 +2263,7 @@ pub async fn purge_expired(conn: &mut Conn) -> DbResult<()> {
         ),
     );
     conn.run(&[
+        statement(&waited_out_sql(), Vec::new()),
         statement(&codes, Vec::new()),
         statement(&grants, Vec::new()),
         statement(&refresh, Vec::new()),

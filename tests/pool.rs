@@ -1,14 +1,17 @@
 //! The control-plane pool keeps its demand plus one spare connection and
-//! gives the rest back, even under light periodic work (1 GB servers: each
-//! connection is a ~5–12 MB server process), without churn under a steady
-//! load. Counted as server connections in `pg_stat_activity`, not memory.
+//! gives the rest back, even under light periodic work, without churn under a
+//! steady load; background work takes turns (`turns.rs`). Counted as server
+//! connections in `pg_stat_activity`, not memory.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use common::{RUNTIME_ROLE, TestApp};
 use oxarium_backend::spare::{self, Demand};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool};
@@ -122,4 +125,148 @@ async fn the_pool_keeps_its_demand_and_one_spare() {
     pool.close().await;
     assert_eq!(settles_at_most(&mut probe, &name, 0).await, 0);
     probe.close().await.ok();
+}
+
+/// The app's own server connections (the pool and the LISTEN one), as Postgres counts them.
+async fn app_connections(app: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = $1")
+        .bind(RUNTIME_ROLE)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+}
+
+/// What each of the app's server connections does, for a failure message.
+async fn activity(app: &TestApp) -> String {
+    let rows: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state, to_char(backend_start, 'HH24:MI:SS.MS'), left(query, 120) FROM pg_stat_activity \
+         WHERE datname = current_database() AND usename = $1 ORDER BY backend_start",
+    )
+    .bind(RUNTIME_ROLE)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(state, start, query)| format!("  {start:?} {state:?} {query:?}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn an_idle_app_stays_within_its_pool_and_the_listen_one() {
+    let app = TestApp::spawn().await;
+    let max = i64::from(app.state.db.options().get_max_connections());
+    // Every task main.rs starts, and no requests.
+    let background = oxarium_backend::background::spawn(&app.state);
+    // All tickers start together; the first passes may meet the pool's 10 s minimum age.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let (mut most, mut samples) = (0, 0);
+    let until = tokio::time::Instant::now() + Duration::from_secs(70);
+    while tokio::time::Instant::now() < until {
+        let count = app_connections(&app).await;
+        most = most.max(count);
+        samples += 1;
+        // The pool keeps its demand, one spare and what is younger than a minute; sqlx gives
+        // a dropped connection back in a task of its own, so a statement right after another
+        // may open one more. What holds for sure: the pool's maximum and the LISTEN one.
+        if count > max + 1 {
+            panic!(
+                "{count} server connections at sample {samples} (pool of {max} and LISTEN); \
+                 pool size {}, idle {}, \
+                 turns free {}:\n{}",
+                app.state.db.size(),
+                app.state.db.num_idle(),
+                app.state.turns.available(),
+                activity(&app).await
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(samples > 200, "{samples} samples");
+    assert!(most >= 1, "the pool keeps one");
+    eprintln!("an idle app: at most {most} server connections over {samples} samples");
+    for task in background.tasks {
+        task.abort();
+    }
+    background.analytics.abort();
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_for_a_slow_background_step() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let state = app.state.clone();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let pass = tokio::spawn(async move {
+        let _turn = state.turns.take("pool test").await;
+        let mut conn = state.db.acquire().await.unwrap();
+        held_tx.send(()).unwrap();
+        sqlx::query("SELECT pg_sleep(3)").execute(&mut *conn).await.unwrap();
+    });
+    held_rx.await.unwrap();
+    assert_eq!(app.state.turns.available(), 0, "the pass holds the only turn");
+    let started = std::time::Instant::now();
+    let listed = app.get("/v1/workspaces", &owner.auth).await;
+    let took = started.elapsed();
+    assert_eq!(listed.status, http::StatusCode::OK, "{}", listed.text);
+    assert!(took < Duration::from_secs(1), "the request waited {took:?} behind the pass");
+    pass.await.unwrap();
+    assert_eq!(app.state.turns.available(), app.state.turns.size());
+}
+
+#[tokio::test]
+async fn a_pass_refused_a_connection_gives_its_turn_back() {
+    let app = TestApp::spawn().await;
+    let max = app.state.db.options().get_max_connections();
+    // Requests hold every connection.
+    let mut held = Vec::new();
+    for _ in 0..max {
+        held.push(app.state.db.acquire().await.unwrap());
+    }
+    // The gate defers a pass then, without a turn.
+    let gate = oxarium_backend::http::inflight::PassGate::default();
+    assert!(gate.enter(&app.state, "pool test pass").await.is_none());
+    assert_eq!(app.state.turns.available(), app.state.turns.size());
+    // A pass that waits for a connection anyway fails after the acquire timeout and
+    // gives its turn back with the error.
+    let state = app.state.clone();
+    let pass = tokio::spawn(async move {
+        let _turn = state.turns.take("pool test").await;
+        sqlx::query("SELECT 1").execute(&state.db).await.map(|_| ())
+    });
+    let refused = tokio::time::timeout(Duration::from_secs(30), pass).await.unwrap().unwrap();
+    assert!(matches!(refused, Err(sqlx::Error::PoolTimedOut)), "{refused:?}");
+    assert_eq!(app.state.turns.available(), app.state.turns.size());
+    drop(held);
+    let again = tokio::time::timeout(Duration::from_secs(1), app.state.turns.take("pool test")).await;
+    assert!(again.is_ok(), "the next pass takes the turn at once");
+}
+
+#[tokio::test]
+async fn the_listen_loop_reads_a_route_change_while_a_turn_is_held() {
+    let app = TestApp::spawn().await;
+    let _fleet = app.start_fleet().await;
+    let (mut routes, _) = app.state.compute.routes.subscribe();
+    let generation = *routes.borrow() + 1_000;
+    // A long step holds the only turn past the loop's 5 s re-read, which now waits for it.
+    let state = app.state.clone();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+    let step = tokio::spawn(async move {
+        let _turn = state.turns.take("pool test: a long step").await;
+        held_tx.send(()).unwrap();
+        let _ = end_rx.await;
+    });
+    held_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(oxarium_backend::repo::compute::HTTP_ROUTES_CHANNEL)
+        .bind(generation.to_string())
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let arrived = tokio::time::timeout(Duration::from_millis(100), routes.wait_for(|g| *g >= generation)).await;
+    assert!(arrived.is_ok_and(|seen| seen.is_ok()), "the route change waited for the turn");
+    drop(end_tx);
+    step.await.unwrap();
 }

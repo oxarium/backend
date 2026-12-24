@@ -9,7 +9,7 @@ use data_encoding::BASE64;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::config::BackupStorage;
+use crate::config::{BackupStorage, Edition};
 use crate::domain::{DatabaseKind, DatabaseTier};
 use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow};
@@ -29,7 +29,17 @@ pub const PORT: u16 = 5432;
 pub const RETAIN_FULL: u32 = 7;
 pub const RETENTION_DAYS: i32 = 7;
 pub const BASE_BACKUP_INTERVAL_H: u32 = 24;
-pub const MAX_CLIENTS: u32 = 200;
+
+/// Client connections of one database through a router (database.md "Clients per database"): a
+/// self-hosted server sets no number of its own (the most a route may say; the router's own caps
+/// decide), the cloud 200 on Free and 1 000 on Pro.
+pub fn max_clients(edition: Edition, tier: DatabaseTier) -> u32 {
+    match (edition, tier) {
+        (Edition::SelfHost, _) => 100_000,
+        (Edition::Cloud, DatabaseTier::Free) => 200,
+        (Edition::Cloud, DatabaseTier::Paid) => 1_000,
+    }
+}
 
 /// `daily` (free) or `pitr` (paid).
 pub fn backup_mode(tier: DatabaseTier) -> &'static str {
@@ -300,6 +310,22 @@ pub fn connection_url(login: &str, db_ref: &str, password: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_self_hosted_database_sets_no_number_of_clients() {
+        assert_eq!(max_clients(Edition::SelfHost, DatabaseTier::Free), 100_000);
+        assert_eq!(max_clients(Edition::SelfHost, DatabaseTier::Paid), 100_000);
+    }
+
+    #[test]
+    fn a_free_cloud_database_takes_200_clients() {
+        assert_eq!(max_clients(Edition::Cloud, DatabaseTier::Free), 200);
+    }
+
+    #[test]
+    fn a_paid_cloud_database_takes_1000_clients() {
+        assert_eq!(max_clients(Edition::Cloud, DatabaseTier::Paid), 1_000);
+    }
 
     #[test]
     fn secrets_are_added_in_place() {

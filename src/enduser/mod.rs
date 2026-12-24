@@ -35,6 +35,7 @@ pub mod member;
 pub mod notices;
 pub mod pages;
 pub mod project_end;
+pub mod providers;
 pub mod relay;
 pub mod runtime;
 pub mod schema;
@@ -115,6 +116,15 @@ const RESERVED_LABELS: &[&str] = &[
     "oauth",
     "oidc",
 ];
+
+/// Whether a project gives an account to a person of the workspace who
+/// enters it the first time: not when the project is `closed` (auth.md
+/// `signup`, docs/auth-parity.md rule 5). The workspace's `invite_only`
+/// keeps strangers out of the workspace, not its people out of its apps.
+/// Read at the moment an account would be made, never from a mail's flow.
+pub fn takes_new_accounts(client: &clients::Client) -> bool {
+    client.row.signup.as_deref() != Some("closed")
+}
 
 /// `^[a-z][a-z0-9-]{0,29}[a-z0-9]$` and not reserved: the label of a
 /// workspace's sign-in host (auth.md "Hosts").

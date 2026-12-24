@@ -149,6 +149,30 @@ pub fn password_acceptable(password: &str, email: &str) -> bool {
     !(local.chars().count() >= 3 && lower.contains(local))
 }
 
+/// Why a new password of a project's API is weak, as GoTrue's
+/// `weak_password.reasons` (auth.md "Sign-up"): `length` below the
+/// project's `min_length` (or above the maximum), `pwned` for the common
+/// list or one repeated character, `characters` for the address's local
+/// part. Empty: acceptable.
+pub fn weak_reasons(password: &str, email: &str, min_length: usize) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    let length = password.chars().count();
+    if length < min_length.max(PASSWORD_MIN) || length > PASSWORD_MAX {
+        reasons.push("length");
+    }
+    let lower = password.to_lowercase();
+    let mut chars = lower.chars();
+    let first = chars.next();
+    if chars.all(|c| Some(c) == first) || COMMON.contains(&lower.as_str()) || COMMON_LIST.contains(&lower) {
+        reasons.push("pwned");
+    }
+    let local = email.split('@').next().unwrap_or("");
+    if local.chars().count() >= 3 && lower.contains(local) {
+        reasons.push("characters");
+    }
+    reasons
+}
+
 /// The page's flow (optional: a sign-in may start on the bare page) and
 /// the client it names.
 struct Context {
@@ -428,7 +452,9 @@ pub(crate) enum PasswordOutcome {
     /// Right password. `rehash` replaces a hash with older parameters; the
     /// caller stores it with the sign-in's write, and keeps `guess` until
     /// the session is open.
-    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, keys: FailureKeys },
+    /// `waits`: at a project's API, an account without a person waits there
+    /// for the address; the sign-in takes it over.
+    Valid { user: store::User, rehash: Option<store::Rehash>, guess: Guess, keys: FailureKeys, waits: bool },
     /// Unknown user, wrong password, or the user's failures are over the limit.
     Wrong,
     /// The address's failures are over the limit.
@@ -436,6 +462,10 @@ pub(crate) enum PasswordOutcome {
     /// Right password, but the user may not sign in: banned, as a person or
     /// by the project signed in to.
     Inactive,
+    /// At a project's API: not the account's or the person's password, but
+    /// the newest waiting sign-up's for the address (auth.md "Sign-up":
+    /// `email_not_confirmed`). Not a failure.
+    NotConfirmed,
 }
 
 /// Checks an email and password against the limits of auth.md: unknown users
@@ -488,6 +518,17 @@ pub(crate) async fn check_password(
     let stored = check.user.as_ref().and(check.hash.clone());
     let source = check.source();
     let verified = state.passwords.verify(password.clone(), stored).await?;
+    // At a project's API a failed attempt costs a second hash: the newest
+    // waiting sign-up's password, else a dummy, so its time tells nothing
+    // (rule 6). One that gets in costs one hash (auth.md "Cost per
+    // operation"). The person's password went first: a stranger's sign-up
+    // does not lock them out (rule 5).
+    if !verified.valid && way != store::PasswordWay::Pages {
+        let waiting = state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid;
+        if waiting {
+            return Ok(PasswordOutcome::NotConfirmed);
+        }
+    }
     let known = check.user.is_some();
     let mut over = false;
     if verified.valid && limits == Recheck::Here {
@@ -523,7 +564,8 @@ pub(crate) async fn check_password(
             Err(err) => tracing::warn!(error = %err, "password rehash failed"),
         }
     }
-    Ok(PasswordOutcome::Valid { user, rehash, guess, keys: FailureKeys { user: user_key, address: address_key } })
+    let keys = FailureKeys { user: user_key, address: address_key };
+    Ok(PasswordOutcome::Valid { user, rehash, guess, keys, waits: check.waits })
 }
 
 /// `POST /signin/password`.
@@ -548,8 +590,11 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     let outcome =
         check_password(&state, &ctx, &email, password, Recheck::InTheWrite, project, store::PasswordWay::Pages).await;
     let (user, rehash, _guess, failure) = match outcome {
-        Ok(PasswordOutcome::Valid { user, rehash, guess, keys }) => (user, rehash, guess, keys),
-        Ok(PasswordOutcome::Wrong) => return again(T::BadCredentials, StatusCode::UNAUTHORIZED),
+        Ok(PasswordOutcome::Valid { user, rehash, guess, keys, .. }) => (user, rehash, guess, keys),
+        // Only a project's API reads a waiting sign-up's password.
+        Ok(PasswordOutcome::Wrong | PasswordOutcome::NotConfirmed) => {
+            return again(T::BadCredentials, StatusCode::UNAUTHORIZED);
+        }
         Ok(PasswordOutcome::TooMany) => return again(T::TooMany, StatusCode::TOO_MANY_REQUESTS),
         Ok(PasswordOutcome::Inactive) => return again(T::CannotSignIn, StatusCode::FORBIDDEN),
         Err(err) => return failure_page(&ctx, c.lang, err),
@@ -651,7 +696,7 @@ pub async fn email_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) ->
     }
     let code_id = Uuid::now_v7();
     match send_code(&state, &ctx, &c, &pre, code_id, &email, purpose).await {
-        Ok(true) | Ok(false) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
+        Ok(_) => render_code(&ctx, &c, &pre, code_id, None, StatusCode::OK),
         Err(CodeError::Mail) => {
             render_signin(&ctx, &c, &pre, view, raw_email, Some((T::MailFailed, StatusCode::SERVICE_UNAVAILABLE)), &[])
         }
@@ -673,8 +718,8 @@ impl<E: Into<crate::error::AppError>> From<E> for CodeError {
     }
 }
 
-/// Stores and mails a code when the address may get one; `Ok(false)` when
-/// it is silently not sent (limits, unknown address without sign-up).
+/// Stores and mails a code when the address may get one; anything else is
+/// silently not sent (limits, unknown address without sign-up).
 async fn send_code(
     state: &AppState,
     ctx: &Ctx,
@@ -683,9 +728,9 @@ async fn send_code(
     code_id: Uuid,
     email: &str,
     purpose: Purpose,
-) -> Result<bool, CodeError> {
+) -> Result<store::CodeWritten, CodeError> {
     let intent = match purpose {
-        Purpose::SignIn => "signin",
+        Purpose::SignIn | Purpose::EmailChange => "signin",
         Purpose::SignUp => "signup",
         Purpose::Reset => "reset",
     };
@@ -699,9 +744,12 @@ async fn send_code(
             flow: &format!("{intent}|{}", c.sealed),
             browser_hash: &token_hash(pre),
             allow_new: purpose != Purpose::Reset && c.signup_open(ctx),
+            link_minutes: store::CODE_MINUTES,
+            project: None,
             lang: c.lang,
             app: c.app_name(ctx),
             link_path: "/signin/link",
+            note: None,
         },
     )
     .await
@@ -718,21 +766,31 @@ pub(crate) struct CodeRequest<'a> {
     pub browser_hash: &'a str,
     /// An address without a user may get one (sign-up open).
     pub allow_new: bool,
+    /// How long the link lives ([`store::NewCode::link_minutes`]).
+    pub link_minutes: i32,
+    /// [`store::NewCode::project`].
+    pub project: Option<Uuid>,
     pub lang: Lang,
     pub app: &'a str,
     /// Path of the magic link on the sign-in host (`?token=` is appended).
     pub link_path: &'a str,
+    /// What the mail says first, if anything.
+    pub note: Option<mail::Note>,
 }
 
-/// Stores a code and mails it with its magic link; `Ok(false)` when it is
-/// silently not sent.
-pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) -> Result<bool, CodeError> {
+/// Stores a code and mails it with its magic link when it is
+/// [`store::CodeWritten::Live`]; otherwise nothing is sent.
+pub(crate) async fn mail_code(
+    state: &AppState,
+    ctx: &Ctx,
+    r: &CodeRequest<'_>,
+) -> Result<store::CodeWritten, CodeError> {
     let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(CodeError::Mail) };
     if sender.instance {
         let ws = ctx.tenant.workspace_id;
         if state.enduser.limits.mail_minute.check(&ws).is_err() || state.enduser.limits.mail_day.check(&ws).is_err() {
             crate::enduser::limit_tripped(state, ws, "mail");
-            return Ok(false);
+            return Ok(store::CodeWritten::Used);
         }
     }
     // The plan's hourly quota of the instance's sender (platform::mail_quota).
@@ -747,7 +805,7 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
     let link_token = BASE64URL_NOPAD.encode(&link_token);
     let hex = data_encoding::HEXLOWER;
     let db_purpose = match r.purpose {
-        Purpose::SignIn | Purpose::SignUp => "signin",
+        Purpose::SignIn | Purpose::SignUp | Purpose::EmailChange => "signin",
         Purpose::Reset => "password",
     };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
@@ -762,11 +820,13 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
             browser_hash: r.browser_hash,
             flow: r.flow,
             allow_new: r.allow_new,
+            link_minutes: r.link_minutes,
+            project: r.project,
         },
     )
     .await?;
-    if !created {
-        return Ok(false);
+    if !created.live() {
+        return Ok(created);
     }
     let link = format!("{}{}?token={link_token}", ctx.base(), r.link_path);
     let mail = mail::code_mail(
@@ -779,10 +839,11 @@ pub(crate) async fn mail_code(state: &AppState, ctx: &Ctx, r: &CodeRequest<'_>) 
             workspace: &ctx.tenant.workspace_name,
             code: &code,
             link: &link,
+            note: r.note,
         },
     );
     state.mailer.send(mail, Priority::Code).map_err(|_| CodeError::Mail)?;
-    Ok(true)
+    Ok(store::CodeWritten::Live)
 }
 
 /// A verified code's next step: sign in (email codes), or choose a
@@ -1008,6 +1069,14 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_reasons_name_each_rule() {
+        assert!(weak_reasons("violet-lantern-orbit", "ana@example.test", 10).is_empty());
+        assert_eq!(weak_reasons("violet-lan", "ana@example.test", 12), ["length"]);
+        assert_eq!(weak_reasons("Password123", "ana@example.test", 10), ["pwned"]);
+        assert_eq!(weak_reasons("my-anastasia-pw", "anastasia@example.test", 10), ["characters"]);
+    }
 
     #[test]
     fn password_rules() {

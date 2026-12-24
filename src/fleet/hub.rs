@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use sqlx::postgres::PgListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::repo;
@@ -100,6 +101,59 @@ pub async fn resync(state: &AppState) {
     }
 }
 
+/// What the LISTEN loop asks to be read again.
+const NODES: u8 = 1;
+const DATABASE_ROUTES: u8 = 2;
+const HTTP_ROUTES: u8 = 4;
+const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES;
+
+/// Re-reads asked for by the LISTEN loop. They wait for a background turn
+/// (`turns.rs`), so they run in a task of their own, one at a time: the loop
+/// never waits and reads every notification while a long step holds the
+/// turn. What is asked while one runs is read again after it (a late
+/// generation does no harm: `publish` only ever raises it).
+#[derive(Default)]
+struct Rereads {
+    asked: AtomicU8,
+    wake: Notify,
+}
+
+impl Rereads {
+    fn ask(&self, what: u8) {
+        self.asked.fetch_or(what, Ordering::AcqRel);
+        self.wake.notify_one();
+    }
+
+    async fn run(&self, state: &AppState) {
+        loop {
+            self.wake.notified().await;
+            let what = self.asked.swap(0, Ordering::AcqRel);
+            if what == 0 {
+                continue;
+            }
+            let _turn = state.turns.take("LISTEN re-reads").await;
+            if what & NODES != 0 {
+                resync(state).await;
+            }
+            if what & DATABASE_ROUTES != 0 {
+                crate::db::routes::resync(state).await;
+            }
+            if what & HTTP_ROUTES != 0 {
+                crate::compute::routes::resync(state).await;
+            }
+        }
+    }
+}
+
+/// Aborts the task when the LISTEN loop ends (it is aborted on shutdown).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// LISTEN loop: wakes long-polls and the scheduler for changes made by any
 /// replica. Runs until the task is aborted.
 pub async fn run_listener(state: AppState) {
@@ -112,6 +166,11 @@ pub async fn run_listener(state: AppState) {
         .min_connections(0)
         .acquire_timeout(Duration::from_secs(15))
         .connect_lazy_with((*state.db.connect_options()).clone());
+    let rereads = std::sync::Arc::new(Rereads::default());
+    let _rereading = AbortOnDrop(tokio::spawn({
+        let (rereads, state) = (rereads.clone(), state.clone());
+        async move { rereads.run(&state).await }
+    }));
     loop {
         let mut listener = match PgListener::connect_with(&listen_pool).await {
             Ok(listener) => listener,
@@ -134,9 +193,7 @@ pub async fn run_listener(state: AppState) {
             continue;
         }
         // Anything published while we were not listening.
-        resync(&state).await;
-        crate::db::routes::resync(&state).await;
-        crate::compute::routes::resync(&state).await;
+        rereads.ask(ALL);
         state.fleet.kick_scheduler();
         loop {
             tokio::select! {
@@ -149,15 +206,15 @@ pub async fn run_listener(state: AppState) {
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.databases.routes.publish(generation),
-                                Err(_) => crate::db::routes::resync(&state).await,
+                                Err(_) => rereads.ask(DATABASE_ROUTES),
                             }
                         } else if notification.channel() == repo::compute::HTTP_ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.compute.routes.publish(generation),
-                                Err(_) => crate::compute::routes::resync(&state).await,
+                                Err(_) => rereads.ask(HTTP_ROUTES),
                             }
                         } else if notification.payload() == "*" {
-                            resync(&state).await;
+                            rereads.ask(NODES);
                         } else {
                             state.fleet.hub.publish_all(&parse_payload(notification.payload()));
                         }
@@ -165,9 +222,7 @@ pub async fn run_listener(state: AppState) {
                     Ok(None) => {
                         // The connection dropped; sqlx reconnects on the next call.
                         tracing::warn!("LISTEN connection lost; reconnecting");
-                        resync(&state).await;
-                        crate::db::routes::resync(&state).await;
-                        crate::compute::routes::resync(&state).await;
+                        rereads.ask(ALL);
                         state.fleet.kick_scheduler();
                     }
                     Err(err) => {
@@ -175,11 +230,7 @@ pub async fn run_listener(state: AppState) {
                         break;
                     }
                 },
-                _ = ticker.tick() => {
-                    resync(&state).await;
-                    crate::db::routes::resync(&state).await;
-                    crate::compute::routes::resync(&state).await;
-                }
+                _ = ticker.tick() => rereads.ask(ALL),
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;

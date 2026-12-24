@@ -49,11 +49,16 @@ use crate::state::AppState;
 use crate::wsdb::{Conn, statement};
 
 /// Every token of the adapter carries these scopes.
+mod signup;
+mod user;
+
 const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
-/// Largest JSON body.
-const BODY_MAX: usize = 16 * 1024;
+/// Largest JSON body: room for `data` of 16 KiB
+/// ([`token::USER_METADATA_MAX_BYTES`]) and the rest of a sign-up, so that
+/// too much `data` is the contract's `422`, not a `413`.
+const BODY_MAX: usize = 24 * 1024;
 /// `flow` of the codes this adapter stores (never matched by the pages).
 const FLOW_PREFIX: &str = "gotrue|";
 
@@ -61,9 +66,14 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/v1/token", post(token_grant))
         .route("/auth/v1/otp", post(otp))
+        .route("/auth/v1/recover", post(recover))
+        .route("/auth/v1/signup", post(signup::signup))
+        .route("/auth/v1/resend", post(signup::resend))
         .route("/auth/v1/verify", get(link_page).post(verify_otp))
         .route("/auth/v1/verify/link", post(link))
-        .route("/auth/v1/user", get(user))
+        .route("/auth/v1/user", get(user).put(user::update_user))
+        .route("/auth/v1/reauthenticate", get(user::reauthenticate))
+        .route("/auth/v1/user/identities/{id}", axum::routing::delete(user::unlink_identity))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
         .route("/auth/v1/settings", get(settings))
@@ -426,7 +436,14 @@ async fn open(
     .await?;
     // The user typed their credentials into the app itself: that is the
     // consent (the first one announces the user to the project).
-    let consented = store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE).await?;
+    let consented =
+        store::consent(conn, &ctx.macs, user, client.row.project_id, SCOPE, crate::enduser::takes_new_accounts(client))
+            .await?;
+    if !consented.here {
+        // A closed project takes no new account: as an unknown address.
+        conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
+        return Err(Error::otp_expired());
+    }
     if consented.banned {
         // A ban kept for this address came back with the new account.
         conn.execute("DELETE FROM auth_private.sessions WHERE id = $1", crate::params![session_id]).await?;
@@ -463,9 +480,15 @@ async fn signed_in(
     proof: Proof<'_>,
     env: EnvironmentKind,
 ) -> Result<Value, Error> {
-    match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE }).await {
+    let password = proof.amr == "pwd";
+    let open = crate::enduser::takes_new_accounts(client);
+    match session::complete(state, ctx, conn, proof, ForApp { client, env, scope: SCOPE, open }).await {
         Ok(done) => Ok(gotrue_session(done.tokens, done.granted.profile.ok_or(Error::session_not_found())?)),
         Err(Refused::OverLimits) => Err(Error::invalid_credentials()),
+        // A closed project and a person without an account here: as an
+        // unknown address.
+        Err(Refused::Closed) if password => Err(Error::invalid_credentials()),
+        Err(Refused::Closed) => Err(Error::otp_expired()),
         Err(Refused::Banned) => Err(Error::banned()),
         Err(Refused::Failed(err)) => Err(err.into()),
     }
@@ -511,7 +534,7 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
             }
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
-                let redeemed = token::redeem(&state, &ctx, &caller(client), &code, None, &verifier).await;
+                let redeemed = token::redeem(&state, &ctx, &caller(Arc::clone(&client)), &code, None, &verifier).await;
                 let (tokens, granted) = redeemed.map_err(|err| match Error::from(err) {
                     e if e.code == "refresh_token_not_found" => {
                         state.enduser.limits.token_failed(ctx.ip);
@@ -519,12 +542,44 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
                     }
                     e => e,
                 })?;
+                joined_inside(&state, &ctx, &client, &granted, &verifier).await?;
                 Ok(gotrue_session(tokens, granted.profile.ok_or(Error::session_not_found())?))
             }
             _ => Err(Error::validation("Unsupported grant_type")),
         }
     };
     reply(result.await)
+}
+
+/// After a PKCE exchange: the grants of this host come from its mailed
+/// links only, so the browser that asked has the mail. A sign-up's account
+/// confirmed by it is confirmed inside and joins the address's person
+/// (made when there is none), with its password (docs/auth-parity.md rule 2).
+async fn joined_inside(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    granted: &store::Granted,
+    verifier: &str,
+) -> Result<(), Error> {
+    let project = client.row.project_id;
+    // The browser that chose the password holds the verifier of its
+    // sign-up's challenge; one of `resend` does not.
+    let challenge = data_encoding::BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let Some(email) = store::confirmed_inside(&mut conn, project, granted.user.id, &challenge).await? else {
+        return Ok(());
+    };
+    let person = store::user_by_verified_email(&mut conn, &ctx.macs, &email, true, "email", Some(project))
+        .await?
+        .ok_or(Error::otp_expired())?;
+    if !person.active() {
+        return Err(Error::banned());
+    }
+    match crate::enduser::member::join_waiting(&mut conn, project, person.id, &person.email).await? {
+        Waiting::Banned | Waiting::Joined { banned: true } => Err(Error::banned()),
+        _ => Ok(()),
+    }
 }
 
 async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) -> Result<Value, Error> {
@@ -537,11 +592,25 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         return Err(Error::invalid_credentials());
     }
     let project = Some(client.row.project_id);
-    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, PasswordWay::Api)
-        .await?
-    {
-        PasswordOutcome::Valid { user, rehash, guess, keys } => {
+    // A closed project does not offer the password of a person without an
+    // account here: that address is unknown here (two hashes, as any).
+    let open = crate::enduser::takes_new_accounts(client);
+    let way = if open { PasswordWay::Api } else { PasswordWay::ApiClosed };
+    match signin::check_password(state, ctx, &email, password, signin::Recheck::InTheWrite, project, way).await? {
+        PasswordOutcome::Valid { user, rehash, guess, keys, waits } => {
             let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+            // The person's own password goes first and takes over an
+            // account that waits here for their address (auth.md "Sign-up",
+            // rule 5); a stranger's sign-up ends as it joins (rule 3). Read
+            // in the check's query: no round trip when none waits.
+            if waits {
+                match crate::enduser::member::join_waiting(&mut conn, client.row.project_id, user.id, &user.email)
+                    .await?
+                {
+                    Waiting::Banned | Waiting::Joined { banned: true } => return Err(Error::banned()),
+                    _ => {}
+                }
+            }
             let proof = Proof { user: &user, amr: "pwd", limits: Some(keys), rehash };
             let answer = signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await;
             drop(guess);
@@ -550,6 +619,9 @@ async fn password(state: &AppState, ctx: &Ctx, client: &Client, b: TokenBody) ->
         PasswordOutcome::Wrong => Err(Error::invalid_credentials()),
         PasswordOutcome::TooMany => Err(Error::rate_limited()),
         PasswordOutcome::Inactive => Err(Error::banned()),
+        PasswordOutcome::NotConfirmed => {
+            Err(Error::new(StatusCode::BAD_REQUEST, "email_not_confirmed", "Email not confirmed"))
+        }
     }
 }
 
@@ -573,9 +645,60 @@ struct LinkFlow {
     /// other address.
     #[serde(default)]
     p: Option<Uuid>,
+    /// The waiting sign-up (`auth_private.challenges`) this mail confirms.
+    #[serde(default)]
+    s: Option<Uuid>,
+    /// `recovery` for `resetPasswordForEmail`'s mail, `email_change` for
+    /// one half of `updateUser({ email })`; none for the others.
+    #[serde(default)]
+    t: Option<String>,
+    /// The address change's challenge this mail confirms.
+    #[serde(default)]
+    x: Option<Uuid>,
 }
 
 impl LinkFlow {
+    fn recovery(&self) -> bool {
+        self.t.as_deref() == Some("recovery")
+    }
+
+    fn email_change(&self) -> bool {
+        self.t.as_deref() == Some("email_change")
+    }
+
+    /// The `type` it is taken with ("`type` picks, the row decides"): a
+    /// sign-up's with `signup` or `email`; a recovery's with `recovery` only;
+    /// `signInWithOtp`'s with `email`, `magiclink` or `signup`.
+    fn takes(&self, kind: &str) -> bool {
+        if self.recovery() {
+            return kind == "recovery";
+        }
+        if self.email_change() {
+            return kind == "email_change";
+        }
+        match self.s {
+            Some(_) => matches!(kind, "signup" | "email"),
+            None => matches!(kind, "email" | "magiclink" | "signup"),
+        }
+    }
+
+    /// What the link's fragment says it was, and the session's `amr`.
+    fn kind(&self) -> &'static str {
+        if self.recovery() {
+            "recovery"
+        } else if self.email_change() {
+            "email_change"
+        } else if self.s.is_some() {
+            "signup"
+        } else {
+            "magiclink"
+        }
+    }
+
+    fn amr(&self) -> &'static str {
+        if self.recovery() { "recovery" } else { "otp" }
+    }
+
     fn encode(&self) -> String {
         format!("{FLOW_PREFIX}{}", serde_json::to_string(self).unwrap_or_default())
     }
@@ -609,7 +732,12 @@ const fn yes() -> bool {
 
 /// A PKCE challenge as supabase-js sends it: S256, base64url of 32 bytes.
 fn challenge_of(b: &OtpBody) -> Result<Option<String>, Error> {
-    match (b.code_challenge.as_deref(), b.code_challenge_method.as_deref()) {
+    pkce_of(b.code_challenge.as_deref(), b.code_challenge_method.as_deref())
+}
+
+/// [`challenge_of`] of any body.
+fn pkce_of(challenge: Option<&str>, method: Option<&str>) -> Result<Option<String>, Error> {
+    match (challenge, method) {
         (None | Some(""), _) => Ok(None),
         (Some(c), Some(m)) if m.eq_ignore_ascii_case("s256") => {
             let ok = c.len() == 43 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
@@ -638,6 +766,9 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             ch: challenge_of(&b)?,
             n: b.create_user && signup_open(&ctx, &client),
             p: ctx.preview(),
+            s: None,
+            t: None,
+            x: None,
         };
         let lang = ctx.lang(None);
         let request = CodeRequest {
@@ -647,12 +778,85 @@ async fn otp(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, r
             flow: &flow.encode(),
             // Not bound to a browser (auth.md); no browser hash matches it.
             browser_hash: &token_hash(&new_token()?),
+            // Without sign-up only an address with an account here, joined
+            // or waiting, gets a code; the answer is the same (rule 6).
             allow_new: flow.n,
+            link_minutes: store::CODE_MINUTES,
+            project: Some(client.row.project_id),
             lang,
             app: &client.branding.app_name,
             link_path: "/auth/v1/verify",
+            note: None,
+        };
+        // The limits count the call, also when no mail may go out, so
+        // the second call answers the same for every address.
+        match signin::mail_code(&state, &ctx, &request).await {
+            Ok(store::CodeWritten::Limited) => Err(Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "over_email_send_rate_limit",
+                "Email rate limit exceeded",
+            )),
+            Ok(_) => Ok(json!({})),
+            Err(CodeError::Mail) => Err(Error::unavailable()),
+            Err(CodeError::App(err)) => Err(err.into()),
+        }
+    };
+    reply(result.await)
+}
+
+/// `POST /auth/v1/recover?redirect_to=` (`resetPasswordForEmail`): a
+/// mailed sign-in, taken with `type: recovery` only (auth.md "Recovery").
+/// It is proof: whoever uses it joins as with any mailed code, and for an
+/// address whose sign-up waits it confirms the address and starts none of
+/// the waiting passwords. `{}` for every address; `403 not_in_preview` at a
+/// preview, whatever the address.
+async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
+    let result = async {
+        let client = client(&state, &ctx).await?;
+        if ctx.preview().is_some() {
+            return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
+        }
+        if !methods(&ctx, &client).password {
+            return Err(Error::new(StatusCode::BAD_REQUEST, "email_provider_disabled", "Email logins are disabled"));
+        }
+        let b: OtpBody = body(&raw_body)?;
+        let email = b.email.as_deref().and_then(web::email).ok_or(Error::validation("Unable to validate email"))?;
+        let q = query(raw.as_deref());
+        let redirect = redirect_of(&ctx, &client, q.get("redirect_to").map(String::as_str))?;
+        let flow = LinkFlow {
+            c: client.id().to_owned(),
+            r: redirect,
+            e: env_of(&ctx).as_str().to_owned(),
+            ch: challenge_of(&b)?,
+            n: false,
+            p: ctx.preview(),
+            s: None,
+            t: Some("recovery".to_owned()),
+            x: None,
+        };
+        let request = CodeRequest {
+            code_id: Uuid::now_v7(),
+            email: &email,
+            purpose: Purpose::Reset,
+            flow: &flow.encode(),
+            browser_hash: &token_hash(&new_token()?),
+            // Only an address with an account here, joined or waiting; nobody
+            // else gets a mail (the call is counted all the same).
+            allow_new: false,
+            // A recovery link lives an hour (auth.md "Mails and their limits").
+            link_minutes: 60,
+            project: Some(client.row.project_id),
+            lang: ctx.lang(None),
+            app: &client.branding.app_name,
+            link_path: "/auth/v1/verify",
+            note: None,
         };
         match signin::mail_code(&state, &ctx, &request).await {
+            Ok(store::CodeWritten::Limited) => Err(Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "over_email_send_rate_limit",
+                "Email rate limit exceeded",
+            )),
             Ok(_) => Ok(json!({})),
             Err(CodeError::Mail) => Err(Error::unavailable()),
             Err(CodeError::App(err)) => Err(err.into()),
@@ -672,28 +876,52 @@ struct LiveCode {
     flow: String,
 }
 
-async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Result<Option<LiveCode>, Error> {
-    // One parameter only: Postgres cannot type a parameter a query leaves unused.
-    let (target, param) = match id {
-        Some(id) => (
-            "SELECT id FROM auth_private.codes WHERE id = $1::uuid AND flow LIKE 'gotrue|%' \
-               AND consumed_at IS NULL AND expires_at > now()",
-            params![id],
-        ),
-        None => (
-            "SELECT id FROM auth_private.codes WHERE email = $1::text AND flow LIKE 'gotrue|%' \
-               AND consumed_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
-            params![email],
-        ),
+/// One attempt at the live code `id` of the adapter (a link).
+async fn attempt(conn: &mut Conn, id: Uuid) -> Result<Option<LiveCode>, Error> {
+    let target = "SELECT id FROM auth_private.codes WHERE id = $1::uuid AND flow LIKE 'gotrue|%' \
+                    AND consumed_at IS NULL AND expires_at > now()";
+    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![id]).await?)
+}
+
+/// One attempt at the newest live typed code of `email` that was mailed
+/// for this client, at this place (environment and preview) and for this
+/// purpose (`recovery` → `password`, else `signin`): a newer code of
+/// another project or purpose neither hides it nor takes its attempts. A
+/// typed code lives ten minutes, whatever its link's lifetime.
+async fn attempt_typed(
+    conn: &mut Conn,
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    kind: &str,
+) -> Result<Option<LiveCode>, Error> {
+    // The code's own kind too (`t`), so that codes of one address for
+    // different things neither hide one another nor use up each other's
+    // attempts: an address change's, a recovery's, or none for a sign-in.
+    let made_for = match kind {
+        "email_change" | "recovery" => Some(kind),
+        _ => None,
     };
-    let sql = format!(
+    let place = json!({ "c": client.id(), "e": env_of(ctx).as_str(), "p": ctx.preview(), "t": made_for });
+    let purpose = if kind == "recovery" { "password" } else { "signin" };
+    // The JSON cast only where the prefix is ours: Postgres may evaluate
+    // the conditions in any order.
+    let target = "SELECT id FROM auth_private.codes \
+                   WHERE email = $1::text AND purpose = $2::text AND flow LIKE 'gotrue|%' \
+                     AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb END) @> $3::jsonb \
+                     AND consumed_at IS NULL AND expires_at > now() AND created_at > now() - interval '10 minutes' \
+                   ORDER BY created_at DESC LIMIT 1";
+    Ok(conn.query_opt::<LiveCode>(&attempt_sql(target), params![email, purpose, place]).await?)
+}
+
+fn attempt_sql(target: &str) -> String {
+    format!(
         "UPDATE auth_private.codes SET attempts = attempts + 1 \
           WHERE id = ({target}) AND attempts < {} \
          RETURNING jsonb_build_object('id', id, 'email', email, 'code_hash', encode(code_hash, 'hex'), \
                                       'link_hash', encode(link_hash, 'hex'), 'flow', flow)",
         crate::enduser::limits::CODE_ATTEMPTS
-    );
-    Ok(conn.query_opt::<LiveCode>(&sql, param).await?)
+    )
 }
 
 /// After a valid link or code: the person (created when allowed, or when
@@ -701,16 +929,43 @@ async fn attempt(conn: &mut Conn, id: Option<Uuid>, email: Option<&str>) -> Resu
 /// proof: an account of `project` that waits for the address joins them
 /// ([`member::join_waiting`]).
 async fn verified_user(
+    state: &AppState,
     conn: &mut Conn,
     ctx: &Ctx,
     code: &LiveCode,
     flow: &LinkFlow,
-    project: Uuid,
+    client: &Client,
 ) -> Result<User, Error> {
+    let project = client.row.project_id;
     if !store::consume_code(conn, code.id).await? {
         return Err(Error::otp_expired());
     }
-    match store::user_by_verified_email(conn, &ctx.macs, &code.email, flow.n, "email", Some(project)).await? {
+    if flow.email_change() {
+        return changed_address(state, ctx, conn, (code, flow), client).await;
+    }
+    // A sign-up's confirmation: outside (a typed code, a link), so the
+    // account's address is confirmed and its waiting password starts, but
+    // it joins no person (docs/auth-parity.md rule 2).
+    if let Some(signup) = flow.s {
+        // Contested: the session opens, neither password starts, and a mail
+        // offers to set one; not when the link carries the PKCE challenge
+        // of a sign-up of this account, whose exchange starts its own.
+        let offer = store::signup_offer(conn, signup, flow.ch.as_deref()).await?;
+        return match store::confirm_signup(conn, signup, project, &code.email).await? {
+            Some(user) if user.active() => {
+                if offer {
+                    let (lang, app) = (ctx.lang(None), &client.branding.app_name);
+                    crate::enduser::notices::set_a_password(state, &ctx.tenant, lang, &code.email, app);
+                }
+                Ok(user)
+            }
+            Some(_) => Err(Error::banned()),
+            None => Err(Error::otp_expired()),
+        };
+    }
+    // Whether a person may be made is asked now, not when the mail went out.
+    let create = flow.n && signup_open(ctx, client);
+    match store::user_by_verified_email(conn, &ctx.macs, &code.email, create, "email", Some(project)).await? {
         Some(user) if user.active() => {
             match crate::enduser::member::join_waiting(conn, project, user.id, &user.email).await? {
                 Waiting::Banned | Waiting::Joined { banned: true } => Err(Error::banned()),
@@ -722,21 +977,95 @@ async fn verified_user(
     }
 }
 
+/// One half of `updateUser({ email })` confirmed (auth.md "`updateUser`"):
+/// while the other waits, GoTrue's `200 { msg, code: "200" }`; with both,
+/// the account takes the new address, confirmed outside, and leaves its
+/// person, as `updateUserById` (docs/auth-parity.md). An address that a
+/// person or an account here has changes nothing and nothing merges; the
+/// answer is the same as while the other half waits.
+async fn changed_address(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    (code, flow): (&LiveCode, &LinkFlow),
+    client: &Client,
+) -> Result<User, Error> {
+    let project = client.row.project_id;
+    let id = flow.x.ok_or(Error::otp_expired())?;
+    let half = store::confirm_change_half(conn, id, &code.email, project).await?.ok_or(Error::otp_expired())?;
+    let waits = || {
+        let msg = "Confirmation link accepted. Please proceed to confirm link sent to the other email";
+        Error::new(StatusCode::OK, "200", msg)
+    };
+    if half.banned {
+        return Err(Error::banned());
+    }
+    if !half.ready {
+        return Err(waits());
+    }
+    // A taken address: nothing changes and nothing merges; the answer is the
+    // same, and the address hears why.
+    let taken = || {
+        let app = &client.branding.app_name;
+        crate::enduser::notices::address_taken(state, &ctx.tenant, ctx.lang(None), &half.new_email, app);
+        waits()
+    };
+    if store::address_taken(conn, project, &half.new_email).await? {
+        return Err(taken());
+    }
+    let holder = match crate::enduser::member::leave(conn, project, half.holder).await? {
+        crate::enduser::member::Left::Holder(holder) => holder,
+        crate::enduser::member::Left::Kept => half.holder,
+        crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
+    };
+    if !store::take_address(conn, project, holder, &half.new_email, client.id()).await? {
+        return Err(taken());
+    }
+    tracing::info!(%project, "an account took a new address");
+    if let Some(old) = half.old_email.as_deref().filter(|old| *old != half.new_email) {
+        let app = &client.branding.app_name;
+        crate::enduser::notices::address_changed(state, &ctx.tenant, ctx.lang(None), old, app);
+    }
+    Ok(User {
+        id: holder,
+        email: half.new_email,
+        email_verified: false,
+        name: None,
+        picture: None,
+        status: "active".to_owned(),
+    })
+}
+
 #[derive(Deserialize)]
 struct VerifyBody {
     email: Option<String>,
     token: Option<String>,
+    /// The mailed link's `token` (`verifyOtp({ token_hash, type })`).
+    token_hash: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
 
-/// `POST /auth/v1/verify` `{ email, token, type }`: the 6-digit code.
+/// `POST /auth/v1/verify` `{ email, token, type }`: the 6-digit code; or
+/// `{ token_hash, type }`: the mailed link's token, which needs no PKCE
+/// verifier and is then a confirmation outside (auth.md "`token_hash`").
 async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
     let result = async {
         let client = client(&state, &ctx).await?;
         let b: VerifyBody = body(&raw_body)?;
-        if !matches!(b.kind.as_deref(), Some("email" | "magiclink")) {
+        if !matches!(b.kind.as_deref(), Some("email" | "magiclink" | "signup" | "recovery" | "email_change")) {
             return Err(Error::validation("Only email codes are supported"));
+        }
+        if let Some(token_hash) = b.token_hash.as_deref() {
+            // `{ token_hash, type }`, nothing else (auth.md "`POST /verify`"):
+            // an address or a code beside the token does not pick another
+            // account or flow. The client's `gotrue_meta_security` is no field
+            // of the request.
+            let fields: serde_json::Map<String, Value> = serde_json::from_slice(&raw_body).unwrap_or_default();
+            if fields.keys().any(|k| !matches!(k.as_str(), "token_hash" | "type" | "gotrue_meta_security")) {
+                return Err(Error::validation("token_hash is sent with type and nothing else"));
+            }
+            return by_token_hash(&state, &ctx, &client, token_hash, b.kind.as_deref().unwrap_or("")).await;
         }
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::otp_expired())?;
         let code = b.token.as_deref().map(str::trim).unwrap_or("");
@@ -744,18 +1073,40 @@ async fn verify_otp(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) ->
             return Err(Error::otp_expired());
         }
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let live = attempt(&mut conn, None, Some(&email)).await?.ok_or(Error::otp_expired())?;
+        let kind = b.kind.as_deref().unwrap_or("");
+        let live = attempt_typed(&mut conn, &ctx, &client, &email, kind).await?.ok_or(Error::otp_expired())?;
         let expected = HEXLOWER.encode(&ctx.macs.code_hash(live.id, code));
         let flow =
             LinkFlow::decode(&live.flow).filter(|f| f.c == client.id() && f.here(&ctx)).ok_or(Error::otp_expired())?;
+        if !flow.takes(b.kind.as_deref().unwrap_or("")) {
+            return Err(Error::otp_expired());
+        }
         if !bool::from(expected.as_bytes().ct_eq(live.code_hash.as_bytes())) {
             return Err(Error::otp_expired());
         }
-        let user = verified_user(&mut conn, &ctx, &live, &flow, client.row.project_id).await?;
-        let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
+        let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
+        let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
         signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await
     };
     reply(result.await)
+}
+
+/// `verifyOtp({ token_hash, type })`: the link's token, used up as the link
+/// page's form uses it, for this host's project only. No PKCE: outside.
+async fn by_token_hash(state: &AppState, ctx: &Ctx, client: &Client, token: &str, kind: &str) -> Result<Value, Error> {
+    let (code_id, secret) = signin::parse_link(token).ok_or(Error::otp_expired())?;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let live = attempt(&mut conn, code_id).await?.ok_or(Error::otp_expired())?;
+    let expected = HEXLOWER.encode(&sha256(&secret));
+    if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
+        return Err(Error::otp_expired());
+    }
+    let flow = LinkFlow::decode(&live.flow)
+        .filter(|f| f.c == client.id() && f.here(ctx) && f.takes(kind))
+        .ok_or(Error::otp_expired())?;
+    let user = verified_user(state, &mut conn, ctx, &live, &flow, client).await?;
+    let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
+    signed_in(state, ctx, &mut conn, client, proof, flow.env()).await
 }
 
 /// `GET /auth/v1/verify?token=…`: asks before using the link, so a mail
@@ -813,7 +1164,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
     };
     let result = async {
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let live = attempt(&mut conn, Some(code_id), None).await?.ok_or(Error::otp_expired())?;
+        let live = attempt(&mut conn, code_id).await?.ok_or(Error::otp_expired())?;
         let expected = HEXLOWER.encode(&sha256(&secret));
         if !bool::from(expected.as_bytes().ct_eq(live.link_hash.as_bytes())) {
             return Err(Error::otp_expired());
@@ -826,16 +1177,16 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         if !ours || !client.redirect_in(&flow.r, ctx.preview()) {
             return Err(Error::otp_expired());
         }
-        let user = verified_user(&mut conn, &ctx, &live, &flow, client.row.project_id).await?;
+        let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
         let location = match &flow.ch {
             Some(challenge) => {
-                let code = open(&ctx, &mut conn, &client, &user, "otp", flow.env(), &flow.r, challenge).await?;
+                let code = open(&ctx, &mut conn, &client, &user, flow.amr(), flow.env(), &flow.r, challenge).await?;
                 web::redirect_with(&flow.r, &[("code", &code)])
             }
             None => {
-                let proof = Proof { user: &user, amr: "otp", limits: None, rehash: None };
+                let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
                 let session = signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await?;
-                implicit_location(&flow.r, &session)
+                implicit_location(&flow.r, &session, flow.kind())
             }
         };
         location.ok_or(Error::otp_expired())
@@ -845,6 +1196,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE || err.status.is_server_error() => {
             failure_page(&ctx, lang, AppError::overloaded())
         }
+        Err(err) if err.code == "200" => message_page(&ctx, None, lang, StatusCode::OK, T::ConfirmOther),
         Err(err) if err.code == "user_banned" || err.code == "signup_disabled" => {
             message_page(&ctx, None, lang, StatusCode::FORBIDDEN, T::CannotSignIn)
         }
@@ -867,7 +1219,7 @@ fn same_origin(ctx: &Ctx) -> bool {
 }
 
 /// `redirect_to#access_token=…` as GoTrue's implicit links answer.
-fn implicit_location(redirect: &str, session: &Value) -> Option<String> {
+fn implicit_location(redirect: &str, session: &Value, kind: &str) -> Option<String> {
     let mut url = url::Url::parse(redirect).ok()?;
     let text = |name: &str| match &session[name] {
         Value::String(s) => s.clone(),
@@ -879,7 +1231,7 @@ fn implicit_location(redirect: &str, session: &Value) -> Option<String> {
         .append_pair("expires_in", &text("expires_in"))
         .append_pair("refresh_token", &text("refresh_token"))
         .append_pair("token_type", "bearer")
-        .append_pair("type", "magiclink")
+        .append_pair("type", kind)
         .finish();
     url.set_fragment(Some(&fragment));
     Some(url.into())
@@ -902,7 +1254,8 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
     let result = async {
         let (client, token) = bearer(&state, &ctx).await?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        match store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id).await? {
+        let preview = ctx.preview().is_some();
+        match store::gotrue_user(&mut conn, token.user_id, token.session_id, client.row.project_id, preview).await? {
             Some(found) if found.banned => Err(Error::banned_bearer()),
             Some(found) => Ok(found.user),
             None => Err(Error::session_not_found()),
@@ -923,10 +1276,15 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
 /// project's or production's token hangs on stays.
 /// `$1` is the token's `sub`, the account's id; the rows hold the person's.
 fn sign_out_sql() -> String {
+    sign_out_sql_if("true")
+}
+
+/// [`sign_out_sql`] that ends nothing unless `guard` (SQL) holds.
+fn sign_out_sql_if(guard: &str) -> String {
     format!(
         "WITH who AS (SELECT {person} AS user_id), \
               gone AS (DELETE FROM auth_private.refresh_tokens \
-                        WHERE user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
+                        WHERE {guard} AND user_id = (SELECT user_id FROM who) AND project_id = $2::uuid \
                           AND ($5::text IS NULL OR env = $5::text) \
                           AND CASE $4::text WHEN 'local' THEN session_id = $3::uuid \
                                             WHEN 'others' THEN session_id <> $3::uuid ELSE true END \
@@ -992,6 +1350,9 @@ mod tests {
             ch: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
             n: true,
             p: Some(Uuid::now_v7()),
+            s: None,
+            t: None,
+            x: None,
         };
         let stored = flow.encode();
         assert!(stored.starts_with(FLOW_PREFIX));
@@ -1021,7 +1382,8 @@ mod tests {
     fn implicit_links_put_the_tokens_in_the_fragment() {
         let session = json!({ "access_token": "a.b.c", "expires_at": 1700000600, "expires_in": 600,
                               "refresh_token": "r-1", "token_type": "bearer" });
-        let location = implicit_location("https://app.example.test/auth/callback?x=1", &session).expect("url");
+        let location =
+            implicit_location("https://app.example.test/auth/callback?x=1", &session, "magiclink").expect("url");
         let url = url::Url::parse(&location).expect("parses");
         assert_eq!(url.query(), Some("x=1"));
         let fragment: HashMap<String, String> =
