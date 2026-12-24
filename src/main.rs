@@ -293,6 +293,11 @@ async fn run(config: Config) -> Result<(), String> {
         let _ = rx.wait_for(|stop| *stop).await;
     };
     let agents = tokio::spawn(fleet::listener::serve(agent_listener, state.clone(), stopped(stop_rx.clone())));
+    // The overlay address may come up after us (the agent brings up its link): the data listener
+    // binds when it can, the rest does not wait for it.
+    let data = state.config.fleet.data_addr.map(|addr| {
+        tokio::spawn(fleet::listener::serve_data_when_bound(addr, state.clone(), stopped(stop_rx.clone())))
+    });
     // `user.*` events from the Workspace DBs to the webhook queue.
     let auth_relay =
         state.config.auth_enabled().then(|| oxarium_backend::enduser::relay::spawn(&state, stop_rx.clone()));
@@ -318,6 +323,11 @@ async fn run(config: Config) -> Result<(), String> {
         stop_tx.send_replace(true);
     });
     server::serve(listener, http::router(state.clone()), stopped(stop_rx)).await;
+    if let Some(task) = data
+        && let Err(err) = task.await
+    {
+        tracing::warn!(error = %err, "data listener task ended abnormally");
+    }
     if let Err(err) = agents.await {
         tracing::warn!(error = %err, "agent listener task ended abnormally");
     }

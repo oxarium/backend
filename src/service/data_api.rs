@@ -487,6 +487,13 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
         }
     };
     let opening = opens(&before, &after);
+    if after.enabled && !before.enabled && state.config.fleet.data_addr.is_none() {
+        // `oxa-data` would have no control plane to ask (switching off stays possible).
+        return Err(AppError::conflict(
+            ErrorCode::DataApiNotReady,
+            "This installation has no data listener (DATA_ADDR); the Data API cannot be switched on.",
+        ));
+    }
     if after.enabled && after.server_bypasses_rls.is_none() {
         // Only production's own answer, read for this very switch-on, decides it without the caller.
         match rls_tables {

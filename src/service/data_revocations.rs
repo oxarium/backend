@@ -10,13 +10,17 @@
 //! deletion. Neither returns an error: the entry is written within 1 s, or logged and written in
 //! the background until the longest token lifetime has passed.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use serde::Serialize;
+use time::OffsetDateTime;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::enduser::token::TOKEN_TTL_S;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 /// NOTIFY channel: the Data API was switched on or off for a project (payload: the project id).
@@ -30,7 +34,13 @@ pub const KEEP_S: i64 = TOKEN_TTL_S + 60;
 /// Entries being retried in the background at once; beyond that one is logged and given up (the
 /// token's own end, 10 minutes, is then the limit, as when the control plane dies).
 const RETRIES_MAX: usize = 1024;
-
+/// The long-poll also reads entries this young below `since`: `seq` is not in commit order, and a
+/// statement that took its number first may commit after a later one was answered.
+const LATE_COMMIT_S: i64 = 5;
+/// Entries in one answer at most; `seq` then says where the next one starts.
+const ANSWER_MAX: i64 = 10_000;
+/// Long-polls waiting at once (a `data` instance holds one).
+const WAITERS_MAX: usize = 256;
 /// Which sessions ended: in one project, or in every project of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -38,13 +48,27 @@ pub enum Scope {
     Workspace(Uuid),
 }
 
-/// The projects with the Data API switched on, as (workspace, project), on this replica.
-#[derive(Default)]
+/// The projects with the Data API switched on, as (workspace, project), on this replica, and the
+/// newest revocation it heard of (for the long-poll).
 pub struct OnProjects {
     on: RwLock<Arc<Vec<(Uuid, Uuid)>>>,
     /// False until the first read (and after a failed one): then every scope may have it on.
     known: AtomicBool,
     retrying: AtomicUsize,
+    newest: watch::Sender<i64>,
+    pruned_at: AtomicI64,
+}
+
+impl Default for OnProjects {
+    fn default() -> Self {
+        Self {
+            on: RwLock::default(),
+            known: AtomicBool::new(false),
+            retrying: AtomicUsize::new(0),
+            newest: watch::Sender::new(0),
+            pruned_at: AtomicI64::new(0),
+        }
+    }
 }
 
 impl OnProjects {
@@ -77,6 +101,18 @@ impl OnProjects {
 
     fn forget(&self) {
         self.known.store(false, Ordering::Release);
+    }
+
+    /// A revocation was written (its NOTIFY, on any replica): wakes the long-polls.
+    pub fn heard(&self, seq: i64) {
+        self.newest.send_if_modified(|newest| {
+            if seq > *newest {
+                *newest = seq;
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -206,4 +242,105 @@ pub async fn prune(state: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&state.db)
         .await?;
     Ok(done.rows_affected())
+}
+
+#[derive(Serialize)]
+struct Answer {
+    seq: i64,
+    entries: Vec<AnswerEntry>,
+}
+
+#[derive(Serialize)]
+struct AnswerEntry {
+    project_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_ids: Option<Vec<Uuid>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub: Option<Uuid>,
+    /// Whole seconds: a token's `iat` up to and including this second is refused.
+    #[serde(with = "time::serde::rfc3339")]
+    before: OffsetDateTime,
+}
+
+/// `GET /agent/v1/data/revocations?since=&wait=`: everything a still valid token could need without
+/// `since`; with it, what came after (and the last few seconds again: duplicates do no harm), as
+/// soon as there is something newer than `since`.
+pub async fn long_poll(
+    state: &AppState,
+    since: Option<i64>,
+    wait: Duration,
+    slot: Option<&crate::http::inflight::Slot>,
+) -> AppResult<Option<Vec<u8>>> {
+    prune_now_and_then(state).await;
+    if let Some(since) = since {
+        let mut rx = state.data_on.newest.subscribe();
+        if state.data_on.newest.receiver_count() > WAITERS_MAX {
+            return Err(AppError::rate_limited(1));
+        }
+        let newest: Option<i64> =
+            sqlx::query_scalar("SELECT max(seq) FROM data_revocations").fetch_one(&state.db).await?;
+        state.data_on.heard(newest.unwrap_or(0));
+        if *rx.borrow_and_update() <= since {
+            if let Some(slot) = slot {
+                slot.release();
+            }
+            let mut shutdown = state.fleet.shutdown.subscribe();
+            let deadline = tokio::time::Instant::now() + wait;
+            loop {
+                if *shutdown.borrow() {
+                    return Ok(None);
+                }
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow_and_update() > since {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep_until(deadline) => return Ok(None),
+                    _ = shutdown.changed() => return Ok(None),
+                }
+            }
+            if let Some(slot) = slot {
+                slot.reacquire().await?;
+            }
+        }
+    }
+    type Row = (i64, Uuid, Option<Vec<Uuid>>, Option<Uuid>, OffsetDateTime);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT seq, project_id, session_ids, sub, before FROM data_revocations \
+         WHERE created_at > now() - make_interval(secs => $1) \
+           AND ($2::bigint IS NULL OR seq > $2 OR created_at > now() - make_interval(secs => $3)) \
+         ORDER BY seq LIMIT $4",
+    )
+    .bind(KEEP_S as f64)
+    .bind(since)
+    .bind(LATE_COMMIT_S as f64)
+    .bind(ANSWER_MAX)
+    .fetch_all(&state.db)
+    .await?;
+    let seq = rows.iter().map(|r| r.0).max().unwrap_or(0).max(since.unwrap_or(0));
+    let entries = rows
+        .into_iter()
+        .map(|(_, project_id, session_ids, sub, before)| AnswerEntry {
+            project_id,
+            session_ids,
+            sub,
+            before: before.replace_nanosecond(0).unwrap_or(before),
+        })
+        .collect();
+    serde_json::to_vec(&Answer { seq, entries }).map(Some).map_err(|e| AppError::internal(e.to_string()))
+}
+
+/// At most once a minute per replica, from the long-poll: entries no token can need any more.
+async fn prune_now_and_then(state: &AppState) {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let last = state.data_on.pruned_at.load(Ordering::Acquire);
+    if now - last < 60
+        || state.data_on.pruned_at.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return;
+    }
+    if let Err(err) = prune(state).await {
+        tracing::warn!(error = %err, "pruning the Data API's revocations failed");
+    }
 }

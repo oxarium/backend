@@ -7,8 +7,10 @@
 mod common;
 
 use common::TestApp;
+use http::StatusCode;
 use oxarium_backend::repo::data_api::DataApiRow;
 use oxarium_backend::service::data_revocations::{self as revocations, Scope};
+use serde_json::json;
 use sqlx::postgres::PgListener;
 use uuid::Uuid;
 
@@ -111,4 +113,19 @@ async fn an_entry_needs_a_kind_and_a_before() {
         .execute(&app.owner_db)
         .await;
     assert!(refused.is_err(), "before is always there");
+}
+
+#[tokio::test]
+async fn no_data_listener_no_switching_on() {
+    let app = TestApp::spawn_with(|env| {
+        env.remove("DATA_ADDR");
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Shop").await;
+    let path = format!("/v1/projects/{project}/data-api");
+    app.patch(&path, &owner.auth, json!({ "enabled": true, "server_bypasses_rls": false }))
+        .await
+        .assert(StatusCode::CONFLICT, "data_api_not_ready");
+    app.patch(&path, &owner.auth, json!({ "enabled": false })).await.assert(StatusCode::OK, "");
 }

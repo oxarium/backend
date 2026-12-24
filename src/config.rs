@@ -45,6 +45,10 @@ pub struct FleetConfig {
     pub public_url: String,
     pub overlay_cidr: Ipv4Cidr,
     pub instance_cidr: Ipv4Cidr,
+    /// `DATA_ADDR`: the data listener (`/agent/v1/data/*` for `oxa-data`, mTLS), on the overlay.
+    /// `:port` means the first node's overlay address (the server itself when self-hosted), so it
+    /// follows `FLEET_OVERLAY_CIDR`. Unset: no listener, and the Data API cannot be switched on.
+    pub data_addr: Option<SocketAddr>,
     /// Join attempts per source IP and minute (also the burst).
     pub join_rate_per_minute: u32,
     /// Concurrent agent connections (TLS sessions) accepted.
@@ -790,6 +794,35 @@ fn is_postgres_url(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
 }
 
+/// `DATA_ADDR`: `host:port`, or `:port` for the first overlay address. Never a wildcard: the
+/// listener belongs on the overlay, not on every address of the machine.
+fn parse_data_addr(
+    raw: Option<String>,
+    overlay: Ipv4Cidr,
+    taken: &[u16],
+    errors: &mut Vec<String>,
+) -> Option<SocketAddr> {
+    let raw = raw.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty())?;
+    let addr = match raw.strip_prefix(':') {
+        Some(port) => match (port.parse::<u16>(), crate::fleet::ipam::Ipam::first_overlay_address(overlay)) {
+            (Ok(port), Some(ip)) if port != 0 => Some(SocketAddr::from((ip, port))),
+            _ => None,
+        },
+        None => raw.parse::<SocketAddr>().ok().filter(|a| a.port() != 0),
+    };
+    let Some(addr) = addr else {
+        errors.push("DATA_ADDR must be host:port or :port (the first overlay address), e.g. :8444".into());
+        return None;
+    };
+    if addr.ip().is_unspecified() {
+        errors.push("DATA_ADDR must name one address (on the overlay), not 0.0.0.0 or ::".into());
+    }
+    if taken.contains(&addr.port()) {
+        errors.push("DATA_ADDR must use a port of its own (not BIND_ADDR's or AGENT_BIND_ADDR's)".into());
+    }
+    Some(addr)
+}
+
 fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, errors: &mut Vec<String>) -> FleetConfig {
     let bind_addr = match get("AGENT_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8443".into()).parse::<SocketAddr>() {
         Ok(addr) => addr,
@@ -855,6 +888,8 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         errors.push("FLEET_OVERLAY_CIDR and FLEET_INSTANCE_CIDR must not overlap".into());
     }
 
+    let data_addr = parse_data_addr(get("DATA_ADDR"), overlay_cidr, &[api_bind.port(), bind_addr.port()], errors);
+
     let join_rate_per_minute =
         parse_num(get("AGENT_JOIN_RATE_PER_MINUTE"), 30, 1..=100_000, "AGENT_JOIN_RATE_PER_MINUTE", errors);
     let max_connections =
@@ -868,6 +903,7 @@ fn parse_fleet(get: &impl Fn(&str) -> Option<String>, api_bind: SocketAddr, erro
         public_url,
         overlay_cidr,
         instance_cidr,
+        data_addr,
         join_rate_per_minute,
         max_connections,
         max_in_flight,
@@ -1985,6 +2021,24 @@ mod tests {
         .map(|e| e.0)
         .unwrap_or_default();
         assert_eq!(err.len(), 7, "{err:?}");
+    }
+
+    #[test]
+    fn the_data_listener_follows_the_overlay() {
+        let overlay = |raw: &str| Ipv4Cidr::parse(raw).unwrap_or(Ipv4Cidr::ZERO);
+        let parse = |raw: Option<&str>, cidr: &str| {
+            let mut errors = Vec::new();
+            let addr = parse_data_addr(raw.map(str::to_owned), overlay(cidr), &[8080, 8443], &mut errors);
+            (addr.map(|a| a.to_string()), errors.len())
+        };
+        assert_eq!(parse(None, "10.90.0.0/16"), (None, 0));
+        assert_eq!(parse(Some(" "), "10.90.0.0/16"), (None, 0));
+        assert_eq!(parse(Some(":8444"), "10.90.0.0/16"), (Some("10.90.0.1:8444".into()), 0));
+        assert_eq!(parse(Some(":8444"), "172.30.8.0/22"), (Some("172.30.8.1:8444".into()), 0), "not a constant");
+        assert_eq!(parse(Some("10.1.2.3:9000"), "10.90.0.0/16"), (Some("10.1.2.3:9000".into()), 0));
+        for bad in [":0", ":x", "8444", "10.1.2.3", "0.0.0.0:8444", "[::]:8444", ":8443", "10.1.2.3:8080"] {
+            assert_eq!(parse(Some(bad), "10.90.0.0/16").1, 1, "{bad}");
+        }
     }
 
     #[test]

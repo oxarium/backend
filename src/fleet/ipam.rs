@@ -72,6 +72,11 @@ impl Ipam {
         u32::try_from(overlay_hosts.min(subnets)).unwrap_or(u32::MAX)
     }
 
+    /// The overlay address of node index 1: the first node, the server itself when self-hosted.
+    pub fn first_overlay_address(overlay: Ipv4Cidr) -> Option<Ipv4Addr> {
+        (overlay.size() >= 4).then(|| Ipv4Addr::from(overlay.base + 1))
+    }
+
     pub fn overlay_address(&self, index: u32) -> Option<Ipv4Addr> {
         (index >= 1 && index <= self.capacity()).then(|| Ipv4Addr::from(self.overlay.base + index))
     }

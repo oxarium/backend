@@ -99,6 +99,21 @@ impl FromRequestParts<AppState> for HttpRouterCaller {
     }
 }
 
+/// An authenticated `oxa-data` (its `data` service certificate): `(instance_id, node_id)`. Only on
+/// the data listener ([`data_router`]).
+pub struct DataCaller(pub Uuid, pub Uuid);
+
+impl FromRequestParts<AppState> for DataCaller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let conn = agent_conn(parts)?;
+        agent::authenticate_router(state, &conn, crate::db::DATA_WORKLOAD)
+            .await
+            .map(|(instance, node)| DataCaller(instance, node))
+    }
+}
+
 /// Like [`NodeCaller`], but an expired certificate within the renewal grace
 /// is accepted (only for `POST /agent/v1/certificate`).
 pub struct RenewingNode(pub Uuid);
@@ -247,6 +262,38 @@ async fn http_router_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn data_revocations(
+    State(state): State<AppState>,
+    slot: Option<Extension<inflight::Slot>>,
+    DataCaller(_, _): DataCaller,
+    Query(query): Query<DesiredQuery>,
+) -> AppResult<Response> {
+    let mut v = crate::validation::Validator::new();
+    let since = match query.since.as_deref() {
+        None | Some("") => None,
+        Some(raw) => raw.parse::<u64>().ok().and_then(|n| i64::try_from(n).ok()).or_else(|| {
+            v.error("since", "invalid_format");
+            None
+        }),
+    };
+    let wait = match query.wait.as_deref() {
+        None | Some("") => agent::DEFAULT_WAIT,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if n <= agent::MAX_WAIT => n,
+            _ => {
+                v.error("wait", "invalid_value");
+                0
+            }
+        },
+    };
+    v.finish()?;
+    let slot = slot.as_ref().map(|Extension(slot)| slot);
+    match crate::service::data_revocations::long_poll(&state, since, Duration::from_secs(wait), slot).await? {
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+        Some(body) => Ok(json_body(body)),
+    }
+}
+
 async fn desired(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
@@ -312,6 +359,23 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The data listener's router (`DATA_ADDR`): `/agent/v1/data/*` and nothing else, for `data`
+/// certificates only. The agent listener does not serve these paths.
+pub fn data_router(state: AppState) -> Router {
+    Router::new()
+        .route("/agent/v1/data/revocations", get(data_revocations))
+        .fallback(|| async { AppError::not_found().into_response() })
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))
+        .layer(from_fn_with_state(state.agent_in_flight.clone(), inflight::limit))
+        .layer(CatchPanicLayer::new())
+        .layer(from_fn_with_state(state.clone(), middleware::envelope))
+        .with_state(state)
+}
+
+/// Connections at once on the data listener: a few `data` instances, each with its long-polls.
+const DATA_CONNECTIONS: usize = 64;
+
 /// Descriptors kept back from agents for the API, the database pool and the
 /// rest of the process, so a crowd of agents cannot lock operators out.
 const RESERVED_FILES: u64 = 256;
@@ -335,9 +399,44 @@ fn connection_cap(configured: usize, open_files: Option<u64>) -> usize {
 /// Accepts agent connections until `shutdown` resolves, then drains.
 pub async fn serve(listener: TcpListener, state: AppState, shutdown: impl std::future::Future<Output = ()>) {
     let app = router(state.clone());
+    let cap = connection_cap(state.config.fleet.max_connections, crate::server::open_files_limit());
+    serve_app(listener, state, app, cap, shutdown).await;
+}
+
+/// Binds `DATA_ADDR` (again and again until the address exists: the agent brings up the overlay),
+/// then accepts `oxa-data` connections until `shutdown` resolves, then drains.
+pub async fn serve_data_when_bound(
+    addr: std::net::SocketAddr,
+    state: AppState,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(shutdown);
+    let mut pause = Duration::from_secs(1);
+    let listener = loop {
+        match crate::server::listener("data", addr).await {
+            Ok(listener) => break listener,
+            Err(err) => tracing::warn!(addr = %addr, error = %err, "data listener: cannot bind yet"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = &mut shutdown => return,
+        }
+        pause = (pause * 2).min(Duration::from_secs(30));
+    };
+    tracing::info!(addr = %addr, "data listener ready");
+    let app = data_router(state.clone());
+    serve_app(listener, state, app, DATA_CONNECTIONS, shutdown).await;
+}
+
+async fn serve_app(
+    listener: TcpListener,
+    state: AppState,
+    app: Router,
+    cap: usize,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
     let acceptor = TlsAcceptor::from(state.fleet.tls.clone());
-    let slots =
-        Arc::new(Semaphore::new(connection_cap(state.config.fleet.max_connections, crate::server::open_files_limit())));
+    let slots = Arc::new(Semaphore::new(cap));
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())

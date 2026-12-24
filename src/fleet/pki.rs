@@ -35,7 +35,7 @@ const SERVICE_URI_PREFIX: &str = "urn:oxarium:service:";
 /// SAN URI of the control plane's client certificate (router `control` listeners).
 pub const CONTROL_PLANE_URI: &str = "urn:oxarium:control-plane";
 /// Service identities the fleet CA signs for (`ContainerSpec.identity`).
-pub const SERVICE_IDENTITIES: &[&str] = &["db-router", "http-router"];
+pub const SERVICE_IDENTITIES: &[&str] = &["db-router", "http-router", "data"];
 pub const SERVICE_CERT_LIFETIME: Duration = Duration::hours(24);
 pub const SERVICE_CERT_RENEW_AFTER: Duration = Duration::hours(16);
 
