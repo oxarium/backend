@@ -140,7 +140,7 @@ impl S3Client {
 
     /// Uploads exactly `len` bytes received from `parts` to `key` in one `PUT`, as they come
     /// (never whole in memory). An error received, or fewer bytes, aborts the upload: S3 keeps
-    /// nothing of it. It may take as long as 256 KiB/s needs.
+    /// nothing of it. A slow uplink may take hours; nothing moving for 60 s ends it.
     pub async fn put_stream(
         &self,
         key: &str,
@@ -148,15 +148,27 @@ impl S3Client {
         parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
     ) -> Result<(), S3Error> {
         let url = self.bucket.put_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
-        let body = ChannelBody { parts, left: len };
+        const STALL: Duration = Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+        let moved = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let body = ChannelBody { parts, left: len, start, moved: moved.clone() };
         let request = Self::builder(hyper::Method::PUT, &url)?
             .header(hyper::header::CONTENT_LENGTH, len)
             .body(body)
             .map_err(err)?;
-        let limit = TIMEOUT + Duration::from_secs(len / (256 << 10));
-        let (status, _, _) = tokio::time::timeout(limit, self.dispatch(&url, request))
-            .await
-            .map_err(|_| err(format_args!("put {key}: timed out")))??;
+        let send = self.dispatch(&url, request);
+        tokio::pin!(send);
+        let (status, _, _) = loop {
+            tokio::select! {
+                answer = &mut send => break answer?,
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    let last = Duration::from_millis(moved.load(std::sync::atomic::Ordering::Relaxed));
+                    if start.elapsed().saturating_sub(last) > STALL {
+                        return Err(err(format_args!("put {key}: nothing moved for {} s", STALL.as_secs())));
+                    }
+                }
+            }
+        };
         if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
     }
 
@@ -308,7 +320,7 @@ impl S3Client {
     }
 
     /// A request to `url` with its path and `Host`.
-    fn builder(method: hyper::Method, url: &url::Url) -> Result<hyper::http::request::Builder, S3Error> {
+    fn builder(method: hyper::Method, url: &url::Url) -> Result<http::request::Builder, S3Error> {
         let host = url.host_str().ok_or_else(|| err("endpoint without host"))?;
         let authority = match url.port() {
             Some(p) => format!("{host}:{p}"),
@@ -381,6 +393,9 @@ type Answer = (hyper::StatusCode, hyper::HeaderMap, Bytes);
 struct ChannelBody {
     parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
     left: u64,
+    start: tokio::time::Instant,
+    /// When the upload last moved, in ms after `start` (its end counts too).
+    moved: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl hyper::body::Body for ChannelBody {
@@ -406,6 +421,8 @@ impl hyper::body::Body for ChannelBody {
             }
             Poll::Ready(Some(Ok(data))) => {
                 this.left -= data.len() as u64;
+                let at = u64::try_from(this.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                this.moved.store(at, std::sync::atomic::Ordering::Relaxed);
                 Poll::Ready(Some(Ok(hyper::body::Frame::data(data))))
             }
         }

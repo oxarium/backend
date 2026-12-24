@@ -100,8 +100,8 @@ fn platform_backup() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let work_dir =
-        std::env::var_os("RUNTIME_DIRECTORY").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    // On disk (systemd's CacheDirectory=), never tmpfs: a dump there would be memory of the unit.
+    let work_dir = std::env::var_os("CACHE_DIRECTORY").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let pg_dump = std::env::var_os("PG_DUMP")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/usr/lib/postgresql/18/bin/pg_dump".into());
@@ -115,7 +115,11 @@ fn platform_backup() -> ExitCode {
         };
         // The bucket may be set with `oxa settings storage`: read it the way the server does.
         let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
-        let opts = Options { trigger, key, backend_env: env_path, work_dir, pg_dump };
+        let release = std::env::var("OXARIUM_RELEASE")
+            .ok()
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let opts = Options { trigger, key, backend_env: env_path, work_dir, pg_dump, release, disk_reserve: None };
         match run::run(&config, &db, &opts).await {
             Ok(Outcome::Busy) => {
                 println!("another platform backup is under way");

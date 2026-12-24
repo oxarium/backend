@@ -53,6 +53,8 @@ impl Scratch {
             backend_env: self.0.join("backend.env"),
             work_dir: self.0.clone(),
             pg_dump: pg_dump.to_owned(),
+            release: "0.1.0-test".to_owned(),
+            disk_reserve: None,
         }
     }
 }
@@ -64,7 +66,10 @@ impl Drop for Scratch {
 }
 
 async fn with_bucket(s3: &FakeS3) -> TestApp {
-    let endpoint = s3.endpoint.clone();
+    with_endpoint(s3.endpoint.clone()).await
+}
+
+async fn with_endpoint(endpoint: String) -> TestApp {
     TestApp::spawn_with(|env| {
         for (k, v) in [
             ("BACKUP_S3_ENDPOINT", endpoint),
@@ -162,6 +167,7 @@ async fn a_backup_goes_to_the_bucket_once_and_opens_with_its_key_only() {
     let meta: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
     assert_eq!(meta["installation"], installation.to_string());
     assert_eq!(meta["key_id"], key.id_hex());
+    assert_eq!(meta["release"], "0.1.0-test");
     assert_eq!(entries[1].1, ENV_FILE);
     assert!(entries[2].1.starts_with(b"PGDMP"), "a pg_dump custom archive");
     // The dump leaves nothing behind: the private directory is gone.
@@ -276,6 +282,107 @@ async fn without_a_bucket_only_a_file_is_written_and_never_over_another() {
     let again =
         run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::File(target.clone()))).await;
     assert!(again.unwrap_err().contains("exists"));
+}
+
+/// The last attempt's error.
+async fn last_error(app: &TestApp) -> Option<String> {
+    sqlx::query_scalar("SELECT error FROM platform_backups ORDER BY started_at DESC LIMIT 1")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_bucket_that_cannot_be_reached_is_a_failed_attempt() {
+    let Some(pg_dump) = pg_dump() else { return };
+    // Nothing listens on port 9 of the loopback.
+    let app = with_endpoint("http://127.0.0.1:9".to_owned()).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    for _ in 0..3 {
+        let err =
+            run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap_err();
+        assert!(err.starts_with("bucket:"), "{err}");
+    }
+    let failed: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT error, key_id FROM platform_backups").fetch_all(&app.owner_db).await.unwrap();
+    assert_eq!(failed.len(), 3, "three failures in a row can be counted");
+    assert!(failed.iter().all(|(e, k)| e.as_deref().is_some_and(|e| e.starts_with("bucket:")) && k.is_some()));
+}
+
+#[tokio::test]
+async fn no_dump_without_room_on_the_disk() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let full = Options { disk_reserve: Some(u64::MAX / 2), ..scratch.options(&pg_dump, &key, Trigger::Now) };
+    let err = run::run(&app.state.config, &app.db, &full).await.unwrap_err();
+    assert!(err.contains("not enough room on the disk"), "{err}");
+    assert!(last_error(&app).await.is_some_and(|e| e.contains("not enough room")));
+    assert!(s3.keys().iter().all(|k| retention::time_of(k).is_none()), "nothing uploaded: {:?}", s3.keys());
+    let left: Vec<_> = std::fs::read_dir(&scratch.0).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("backend.env")], "the private directory is gone");
+}
+
+#[tokio::test]
+async fn an_object_without_its_whole_length_in_the_bucket_fails_and_deletes_nothing() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let ancient = retention::object_key(time::OffsetDateTime::now_utc() - time::Duration::days(30));
+    s3.put(&ancient);
+    s3.cut_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap_err();
+    assert!(err.contains("were sent"), "{err}");
+    assert!(last_error(&app).await.is_some_and(|e| e.contains("were sent")));
+    assert_eq!(
+        s3.keys().iter().filter(|k| retention::time_of(k).is_some()).collect::<Vec<_>>(),
+        [&ancient],
+        "nothing deleted but the damaged one"
+    );
+    // Not a good backup either: the timer does not skip after it.
+    s3.cut_uploads.store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let next = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap();
+    assert!(matches!(next, Outcome::Written { deleted: 1, .. }), "{next:?}");
+}
+
+#[tokio::test]
+async fn attempts_older_than_90_days_go_but_the_last_good_one_stays() {
+    let app = TestApp::spawn().await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let good = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO platform_backups (id, started_at, finished_at, trigger, object_key, bytes) \
+         VALUES ($1, now() - interval '100 days', now() - interval '100 days', 'timer', 'platform/x.oxp', 1)",
+    )
+    .bind(good)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO platform_backups (started_at, finished_at, trigger, error) \
+         VALUES (now() - interval '95 days', now() - interval '95 days', 'timer', 'old failure')",
+    )
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // A run that fails at once (no bucket) still tidies up.
+    let opts = scratch.options(Path::new("/nonexistent/pg_dump"), &key, Trigger::Timer);
+    assert!(run::run(&app.state.config, &app.db, &opts).await.is_err());
+    let left: Vec<(Uuid, Option<String>)> =
+        sqlx::query_as("SELECT id, error FROM platform_backups ORDER BY started_at")
+            .fetch_all(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(left[0].0, good);
+    assert!(left[1].1.as_deref().is_some_and(|e| e.contains("--to")));
 }
 
 /// Writes a row into `table` (`insert`, run with foreign keys off) and a marker row into a saved

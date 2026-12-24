@@ -59,6 +59,11 @@ pub struct Options {
     pub work_dir: PathBuf,
     /// The `pg_dump` program (PostgreSQL 18).
     pub pg_dump: PathBuf,
+    /// The release (`OXARIUM_RELEASE` of `release.env`; the package's version without it).
+    pub release: String,
+    /// Bytes kept free on the disk of `work_dir` besides the dump; `None`: the disk guard's
+    /// reserve (5 % of the disk, at least 1 GiB, at most 10 GiB).
+    pub disk_reserve: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,7 +90,8 @@ pub fn owner_verdict(ours: &Owner, found: Option<&[u8]>) -> Result<bool, String>
         .map_err(|_| "platform/owner.json cannot be read: backups stay stopped until it is fixed".to_owned())?;
     if theirs.installation != ours.installation {
         return Err(format!(
-            "the bucket holds backups of another installation ({}): backups stopped",
+            "the bucket holds backups of another installation ({}): backups stopped. Restore that installation \
+             (oxarium-install restore), or give this one a prefix of its own (BACKUP_S3_PREFIX)",
             theirs.installation
         ));
     }
@@ -117,7 +123,45 @@ pub async fn run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome, St
     outcome
 }
 
+/// Every run that ends in an error leaves its row (a bucket that cannot be reached too), so
+/// that "three failures in a row" counts them; old rows go after 90 days.
 async fn locked_run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome, String> {
+    let mut row = None;
+    let outcome = attempt(config, db, opts, &mut row).await;
+    if let Err(error) = &outcome {
+        let error = clip(error, 2000);
+        let _ = match row {
+            Some(id) => {
+                sqlx::query("UPDATE platform_backups SET finished_at = now(), error = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(error)
+                    .execute(db)
+                    .await
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO platform_backups (trigger, key_id, finished_at, error) VALUES ($1, $2, now(), $3)",
+                )
+                .bind(opts.trigger.name())
+                .bind(opts.key.id_hex())
+                .bind(error)
+                .execute(db)
+                .await
+            }
+        };
+    }
+    if !matches!(outcome, Ok(Outcome::Busy | Outcome::Unchanged)) {
+        let _ = sqlx::query(
+            "DELETE FROM platform_backups WHERE started_at < now() - interval '90 days' AND id IS DISTINCT FROM \
+             (SELECT id FROM platform_backups WHERE object_key IS NOT NULL ORDER BY started_at DESC LIMIT 1)",
+        )
+        .execute(db)
+        .await;
+    }
+    outcome
+}
+
+async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid>) -> Result<Outcome, String> {
     let s3 = match (&opts.trigger, &config.databases.backup) {
         (Trigger::File(_), _) => None,
         (_, Some(storage)) => {
@@ -132,16 +176,9 @@ async fn locked_run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome,
     let ours = Owner { installation, epoch };
     if let Some(s3) = &s3 {
         let found = s3.get(OWNER).await.map_err(|e| format!("bucket: {e}"))?;
-        match owner_verdict(&ours, found.as_deref()) {
-            Ok(false) => {}
-            Ok(true) => {
-                let body = serde_json::to_vec(&ours).map_err(|e| e.to_string())?;
-                s3.put(OWNER, Bytes::from(body)).await.map_err(|e| format!("bucket: {e}"))?;
-            }
-            Err(stopped) => {
-                record_failed(db, &opts.trigger, &opts.key, &stopped).await;
-                return Err(stopped);
-            }
+        if owner_verdict(&ours, found.as_deref())? {
+            let body = serde_json::to_vec(&ours).map_err(|e| e.to_string())?;
+            s3.put(OWNER, Bytes::from(body)).await.map_err(|e| format!("bucket: {e}"))?;
         }
     }
     let fingerprint = fingerprint(db, &opts.key, epoch).await?;
@@ -165,49 +202,28 @@ async fn locked_run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome,
         .fetch_one(db)
         .await
         .map_err(|e| format!("database: {e}"))?;
+    *row = Some(id);
     let started = OffsetDateTime::now_utc();
-    match write(config, db, opts, s3.as_ref(), &ours, started).await {
-        Ok((object, bytes)) => {
-            let object_key = s3.is_some().then_some(object.as_str());
-            sqlx::query(
-                "UPDATE platform_backups SET finished_at = now(), object_key = $2, bytes = $3, fingerprint = $4 \
-                 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(object_key)
-            .bind(i64::try_from(bytes).unwrap_or(i64::MAX))
-            .bind(&fingerprint)
-            .execute(db)
-            .await
-            .map_err(|e| format!("database: {e}"))?;
-            let deleted = match &s3 {
-                Some(s3) => prune(s3, started, &object).await.unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "platform backup: old objects were not deleted");
-                    0
-                }),
-                None => 0,
-            };
-            Ok(Outcome::Written { object, bytes, deleted })
-        }
-        Err(error) => {
-            let _ = sqlx::query("UPDATE platform_backups SET finished_at = now(), error = $2 WHERE id = $1")
-                .bind(id)
-                .bind(clip(&error, 2000))
-                .execute(db)
-                .await;
-            Err(error)
-        }
-    }
-}
-
-async fn record_failed(db: &Db, trigger: &Trigger, key: &RecoveryKey, error: &str) {
-    let _ =
-        sqlx::query("INSERT INTO platform_backups (trigger, key_id, finished_at, error) VALUES ($1, $2, now(), $3)")
-            .bind(trigger.name())
-            .bind(key.id_hex())
-            .bind(clip(error, 2000))
-            .execute(db)
-            .await;
+    let (object, bytes) = write(config, db, opts, s3.as_ref(), &ours, started).await?;
+    let object_key = s3.is_some().then_some(object.as_str());
+    sqlx::query(
+        "UPDATE platform_backups SET finished_at = now(), object_key = $2, bytes = $3, fingerprint = $4 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(object_key)
+    .bind(i64::try_from(bytes).unwrap_or(i64::MAX))
+    .bind(&fingerprint)
+    .execute(db)
+    .await
+    .map_err(|e| format!("database: {e}"))?;
+    let deleted = match &s3 {
+        Some(s3) => prune(s3, started, &object).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "platform backup: old objects were not deleted");
+            0
+        }),
+        None => 0,
+    };
+    Ok(Outcome::Written { object, bytes, deleted })
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -251,7 +267,7 @@ async fn write(
     owner: &Owner,
     started: OffsetDateTime,
 ) -> Result<(String, u64), String> {
-    let meta = meta(config, db, owner, &opts.key, started).await?;
+    let meta = meta(config, db, owner, opts, started).await?;
     let env = std::fs::read(&opts.backend_env).map_err(|e| format!("{}: {e}", opts.backend_env.display()))?;
     let operator = match (&config.compute.tls_cert_file, &config.compute.tls_key_file) {
         (Some(cert), Some(key)) => Some((
@@ -262,6 +278,17 @@ async fn write(
     };
     let source = DumpSource::of(config)?;
     let work = WorkDir::new(&opts.work_dir).map_err(|e| format!("{}: {e}", opts.work_dir.display()))?;
+    let need: i64 = sqlx::query_scalar("SELECT pg_database_size(current_database())")
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("database: {e}"))?;
+    let disk = rustix::fs::statvfs(work.path()).map_err(|e| format!("{}: {e}", opts.work_dir.display()))?;
+    room(
+        disk.f_bavail.saturating_mul(disk.f_frsize),
+        disk.f_blocks.saturating_mul(disk.f_frsize),
+        u64::try_from(need).unwrap_or(0),
+        opts.disk_reserve,
+    )?;
     let dump_path = work.path().join("db.dump");
     let pg_dump = opts.pg_dump.clone();
     let dump_len = {
@@ -309,10 +336,35 @@ async fn write(
             if sealed != len {
                 return Err(format!("seal: {sealed} bytes, {len} announced"));
             }
-            Ok((object, len))
+            // Only an object found with its whole length counts (and lets older ones go).
+            match s3.size(&object).await.map_err(|e| format!("bucket: {e}"))? {
+                Some(found) if found == len => Ok((object, len)),
+                found => {
+                    // Ours and damaged: nobody is to find it.
+                    let _ = s3.delete_keys(std::slice::from_ref(&object)).await;
+                    Err(format!("{object} in the bucket has {found:?} bytes, {len} were sent"))
+                }
+            }
         }
         (_, None) => Err("no bucket".into()),
     }
+}
+
+/// Whether the dump fits: up to the database's size beside it, above the disk guard's line
+/// (fleet-protocol.md "A disk that is almost full"), so a backup never makes databases read-only.
+fn room(available: u64, size: u64, need: u64, reserve: Option<u64>) -> Result<(), String> {
+    const GIB: u64 = 1 << 30;
+    let reserve = reserve.unwrap_or_else(|| (size / 20).clamp(GIB, 10 * GIB));
+    if available >= need.saturating_add(reserve) {
+        return Ok(());
+    }
+    let mib = |b: u64| b >> 20;
+    Err(format!(
+        "not enough room on the disk for the dump: {} MiB free, {} MiB needed (the database) and {} MiB kept free",
+        mib(available),
+        mib(need),
+        mib(reserve)
+    ))
 }
 
 /// What goes into an object besides the dump.
@@ -370,18 +422,33 @@ fn seal_to_file(parts: &Parts, key: &RecoveryKey, target: &Path) -> Result<(Stri
         file.sync_all()?;
         Ok(len)
     });
-    let result = result.and_then(|len| {
-        // Never over a file that appeared meanwhile.
-        std::fs::hard_link(&part, target)?;
-        std::fs::remove_file(&part)?;
-        Ok(len)
-    });
+    let result = result.and_then(|len| place(&part, target, |a, b| std::fs::hard_link(a, b)).map(|()| len));
     match result {
         Ok(len) => Ok((target.display().to_string(), len)),
         Err(e) => {
             let _ = std::fs::remove_file(&part);
             Err(format!("{}: {e}", target.display()))
         }
+    }
+}
+
+/// Puts the whole `part` at `target`, never over a file that appeared meanwhile: a hard link,
+/// or where the file system has none (FAT, exFAT, some network shares) a rename when the
+/// target does not exist.
+fn place(part: &Path, target: &Path, link: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    match link(part, target) {
+        Ok(()) => std::fs::remove_file(part),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(e)
+            if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported)
+                || e.raw_os_error() == Some(95) =>
+        {
+            if target.exists() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the target appeared meanwhile"));
+            }
+            std::fs::rename(part, target)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -402,13 +469,7 @@ impl Write for Sender {
 }
 
 /// `meta.json`.
-async fn meta(
-    config: &Config,
-    db: &Db,
-    owner: &Owner,
-    key: &RecoveryKey,
-    at: OffsetDateTime,
-) -> Result<Vec<u8>, String> {
+async fn meta(config: &Config, db: &Db, owner: &Owner, opts: &Options, at: OffsetDateTime) -> Result<Vec<u8>, String> {
     let (workspaces, projects, databases): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM workspaces), (SELECT count(*) FROM projects), (SELECT count(*) FROM databases)",
     )
@@ -419,13 +480,13 @@ async fn meta(
     let created_at = at.format(&time::format_description::well_known::Rfc3339).map_err(|e| e.to_string())?;
     let meta = serde_json::json!({
         "format": format::FORMAT,
-        "release": env!("CARGO_PKG_VERSION"),
+        "release": opts.release,
         "last_migration": last_migration(),
         "created_at": created_at,
         "console_host": console_host,
         "installation": owner.installation,
         "epoch": owner.epoch,
-        "key_id": key.id_hex(),
+        "key_id": opts.key.id_hex(),
         "counts": { "workspaces": workspaces, "projects": projects, "databases": databases },
     });
     serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())
@@ -612,6 +673,42 @@ mod tests {
         assert_eq!(url_param(url, "sslmode").as_deref(), Some("disable"));
         assert_eq!(url_password("postgres://user@localhost/db"), None);
         assert_eq!(url_password("postgres://localhost/db?user=a:b@c"), None);
+    }
+
+    #[test]
+    fn the_dump_starts_only_with_room_above_the_disk_guards_line() {
+        const GIB: u64 = 1 << 30;
+        // 100 GiB disk: 5 GiB kept free.
+        assert!(room(7 * GIB, 100 * GIB, 2 * GIB, None).is_ok());
+        let err = room(6 * GIB, 100 * GIB, 2 * GIB, None).unwrap_err();
+        assert!(err.contains("not enough room") && err.contains("5120 MiB kept free"), "{err}");
+        // A small disk keeps at least 1 GiB, a large one at most 10 GiB.
+        assert!(room(GIB + 10, 4 * GIB, 10, None).is_ok());
+        assert!(room(GIB - 1, 4 * GIB, 0, None).is_err());
+        assert!(room(11 * GIB, 1000 * GIB, GIB, None).is_ok());
+        assert!(room(u64::MAX - 1, u64::MAX, u64::MAX, None).is_err(), "no overflow");
+    }
+
+    #[test]
+    fn a_file_system_without_hard_links_gets_a_rename_never_over_a_file() {
+        let dir = std::env::temp_dir().join(format!("oxarium-pb-place-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let (part, target) = (dir.join("a.oxp.part"), dir.join("a.oxp"));
+        let no_links = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(95));
+        std::fs::write(&part, b"object").unwrap();
+        place(&part, &target, no_links).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"object");
+        assert!(!part.exists());
+        // A target that exists stays as it is, with or without hard links.
+        std::fs::write(&part, b"other").unwrap();
+        assert!(place(&part, &target, no_links).is_err());
+        assert!(place(&part, &target, |a, b| std::fs::hard_link(a, b)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"object");
+        let eperm = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(1));
+        let other = dir.join("b.oxp");
+        place(&part, &other, eperm).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"other");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
