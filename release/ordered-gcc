@@ -1,7 +1,9 @@
 #!/bin/sh
 # The release link: the toolchain's own lld, and the functions that run next to each other.
 #
-# Cargo calls this as the linker (CARGO_TARGET_<triple>_LINKER, see the Dockerfile). It passes
+# Cargo calls this as the linker (CARGO_TARGET_<triple>_LINKER, see the Dockerfile); its name
+# ends in -gcc because rustc picks the arguments' form by the linker's name (a name "link" gets
+# bare ld arguments). It passes
 # everything on to `cc`, adding only `-fuse-ld=lld` and, for the program named by $ORDER_FOR
 # (default oxarium_backend), lld's --symbol-ordering-file. That file holds the symbols of the
 # functions in $HOT_FUNCTIONS (default: hot-functions.txt beside this script), in the list's
@@ -17,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 host=$(rustc -vV | sed -n 's/^host: //p')
 lld=$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld
 if [ ! -x "$lld/ld.lld" ]; then
-	echo "link.sh: the toolchain has no ld.lld in $lld" >&2
+	echo "ordered-gcc: the toolchain has no ld.lld in $lld" >&2
 	exit 1
 fi
 list=${HOT_FUNCTIONS:-$here/hot-functions.txt}
@@ -56,6 +58,6 @@ done |
 	awk -F '\t' 'NR == FNR { if (!($0 in rank)) rank[$0] = NR; next } ($1 in rank) { print rank[$1] "\t" $2 }' "$list" - |
 	sort -t "$(printf '\t')" -k1,1n -k2,2 |
 	cut -f2 >"$order"
-echo "link.sh: $(wc -l <"$order") symbols of $(wc -l <"$list") paths in order for $out" >&2
+echo "ordered-gcc: $(wc -l <"$order") symbols of $(wc -l <"$list") paths in order for $out" >&2
 
 exec cc -fuse-ld=lld -B"$lld" -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering "$@"

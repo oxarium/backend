@@ -1,4 +1,4 @@
-# What release/link.sh changes, and that it changes nothing else. Builds the control plane three
+# What release/ordered-gcc changes, and that it changes nothing else. Builds the control plane three
 # times from the repo's Dockerfile, with its symbols (STRIP=false): the toolchain's default
 # linker, lld without the list, lld with release/hot-functions.txt. Then compares:
 #   - hardening (readelf): static-pie, full RELRO (GNU_RELRO, BIND_NOW), no executable stack,

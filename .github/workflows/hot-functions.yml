@@ -1,4 +1,4 @@
-# The list of functions that run, for release/link.sh: from the profile an instrumented control
+# The list of functions that run, for release/ordered-gcc: from the profile an instrumented control
 # plane wrote during the one-server traffic (oxarium/oxarium, workflow one-server, input
 # profile_functions; its binary from a release dry run with profile_generate, on a branch other
 # than main). Writes release/hot-functions.txt as an artifact: the paths of the functions that ran

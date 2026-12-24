@@ -4,7 +4,7 @@
 # as an unprivileged user. Base images are pinned by digest; dependencies are
 # locked (`--locked`) and cached in their own layer with cargo-chef.
 #
-# Linked with the toolchain's lld through release/link.sh, which puts the
+# Linked with the toolchain's lld through release/ordered-gcc, which puts the
 # functions of release/hot-functions.txt next to each other: only their place
 # changes, never their code. Build arguments, for the workflows only:
 #   PROFILE_GENERATE=1  an instrumented binary that writes which functions ran
@@ -24,7 +24,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 ARG PROFILE_GENERATE=
-ARG LINKER=/build/release/link.sh
+ARG LINKER=/build/release/ordered-gcc
 ARG STRIP=true
 ENV CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0 \
@@ -33,14 +33,14 @@ ENV CARGO_TERM_COLOR=never \
     RUSTFLAGS=${PROFILE_GENERATE:+-Cprofile-generate=/var/lib/oxarium-profile}
 # The linker before the dependencies (the list comes with the sources, so that a
 # new list does not rebuild them).
-COPY release/link.sh release/symbol-paths.awk release/
+COPY release/ordered-gcc release/symbol-paths.awk release/
 COPY --from=planner /build/recipe.json recipe.json
 # oxa-rollup is a path dependency outside this workspace, so chef's recipe lacks it.
 COPY analytics/rollup analytics/rollup
 # Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
 RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
-# Read by release/link.sh (empty: release/hot-functions.txt). Declared here, so that another
+# Read by release/ordered-gcc (empty: release/hot-functions.txt). Declared here, so that another
 # value does not rebuild the dependencies.
 ARG HOT_FUNCTIONS=
 RUN cargo build --release --locked --bin oxarium-backend \
