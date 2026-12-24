@@ -688,12 +688,15 @@ async fn server_side_events_in(cloud: bool) {
     // counts nothing, so its key can be spent here without filling the queue.
     let mut accepted = 1; // its one event above
     if cloud {
+        // The budget refills with 100 a second while the loop runs: bounded by the time that passed.
+        let started = std::time::Instant::now();
         let refused = loop {
             match track(ws, Some(&quiet_key), event.clone()).await {
                 None => accepted += 1,
                 other => break other,
             }
-            assert!(accepted <= 1_100, "no limit after {accepted} events");
+            let refilled = (started.elapsed().as_millis() as u64).div_ceil(10);
+            assert!(accepted <= 1_001 + refilled, "no limit after {accepted} events");
         };
         assert_eq!(refused, Some(429), "past the burst: rate_limited");
         assert!(accepted >= 1_000, "the burst of 1 000 is allowed, refused after {accepted}");
