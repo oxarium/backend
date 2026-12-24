@@ -1183,6 +1183,11 @@ pub async fn running_routers(db: impl PgExecutor<'_>) -> Result<Vec<RouterEndpoi
     .await
 }
 
+/// Which of these instances are still placed.
+pub async fn still_placed(db: impl PgExecutor<'_>, instances: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM instances WHERE id = ANY($1)").bind(instances).fetch_all(db).await
+}
+
 /// Overlay addresses (`/32`) of nodes with a placed DB router (`ingress_from`).
 pub async fn router_overlay_addresses(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(

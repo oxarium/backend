@@ -105,7 +105,9 @@ pub async fn resync(state: &AppState) {
 const NODES: u8 = 1;
 const DATABASE_ROUTES: u8 = 2;
 const HTTP_ROUTES: u8 = 4;
-const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES;
+/// Whether the DB routers our own connections go through are still there.
+const ROUTERS: u8 = 8;
+const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES | ROUTERS;
 
 /// Re-reads asked for by the LISTEN loop. They wait for a background turn
 /// (`turns.rs`), so they run in a task of their own, one at a time: the loop
@@ -132,6 +134,10 @@ impl Rereads {
                 continue;
             }
             let _turn = state.turns.take("LISTEN re-reads").await;
+            // First: a replaced router ends within seconds.
+            if what & ROUTERS != 0 {
+                state.wsdb.follow_routers(state).await;
+            }
             if what & NODES != 0 {
                 resync(state).await;
             }
@@ -214,9 +220,10 @@ pub async fn run_listener(state: AppState) {
                                 Err(_) => rereads.ask(HTTP_ROUTES),
                             }
                         } else if notification.payload() == "*" {
-                            rereads.ask(NODES);
+                            rereads.ask(NODES | ROUTERS);
                         } else {
                             state.fleet.hub.publish_all(&parse_payload(notification.payload()));
+                            rereads.ask(ROUTERS);
                         }
                     }
                     Ok(None) => {

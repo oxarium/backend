@@ -49,15 +49,47 @@ async fn a_connection_that_ended_while_idle_fails_no_request() {
     stack.teardown().await;
 }
 
+const ROUTERS: &str = "SELECT i.id FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
+                       WHERE w.spec->>'identity' = 'db-router'";
+
+/// A replaced router ends its sessions within seconds, whatever they do: its connections serve no
+/// new request, although they still answer.
+#[tokio::test]
+async fn a_connection_through_a_replaced_router_is_used_no_more() {
+    let stack = Stack::start().await;
+    let (app, owner) = (&stack.app, &stack.owner);
+    let users = format!("/v1/workspaces/{}/users", owner.workspace_id);
+    let list = async || {
+        app.get(&users, &owner.auth).await.assert(StatusCode::OK, "");
+        stack.router.connections.load(Ordering::SeqCst)
+    };
+    let old: Uuid = sqlx::query_scalar(ROUTERS).fetch_one(&app.db).await.unwrap();
+    let new = Uuid::now_v7();
+    let rename = |from: Uuid, to: Uuid| {
+        sqlx::query("UPDATE instances SET id = $2 WHERE id = $1").bind(from).bind(to).execute(&app.db)
+    };
+    let ended = || tokio::time::sleep(oxarium_backend::wsdb::REPLACED_FOR + Duration::from_millis(100));
+    let opened = list().await;
+    app.state.wsdb.follow_routers(&app.state).await;
+    ended().await;
+    assert_eq!(list().await, opened, "its router is there: the connection serves on");
+
+    rename(old, new).await.unwrap();
+    app.state.wsdb.follow_routers(&app.state).await;
+    // The one router of this test goes on as the new one.
+    rename(new, old).await.unwrap();
+    ended().await;
+    assert!(list().await > opened, "a new connection, with the old one still open");
+    stack.teardown().await;
+}
+
 /// Both listen on the port while one is replaced, and the old one is forgotten a moment before it stops.
 #[tokio::test]
 async fn a_router_that_was_just_replaced_may_answer_first() {
     let stack = Stack::start().await;
     let (app, owner) = (&stack.app, &stack.owner);
     let users = format!("/v1/workspaces/{}/users", owner.workspace_id);
-    let routers = "SELECT i.id FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
-                   WHERE w.spec->>'identity' = 'db-router'";
-    let old: Uuid = sqlx::query_scalar(routers).fetch_one(&app.db).await.unwrap();
+    let old: Uuid = sqlx::query_scalar(ROUTERS).fetch_one(&app.db).await.unwrap();
     let rename = |from: Uuid, to: Uuid| {
         sqlx::query("UPDATE instances SET id = $2 WHERE id = $1").bind(from).bind(to).execute(&app.db)
     };

@@ -30,9 +30,9 @@ use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ROTATION_CHECK: Duration = Duration::from_secs(600);
-/// Pauses before the next try while a router that was just replaced still answers.
-const HANDOVER_PAUSES: [Duration; 4] =
-    [Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(400)];
+/// Pauses before the next try while a router that was just replaced still answers: until its agent
+/// has stopped it. About 4 s together.
+const HANDOVER_PAUSES_MS: [u64; 12] = [50, 100, 200, 400, 400, 400, 400, 400, 400, 400, 400, 400];
 pub const PREAMBLE_MAX: usize = 1024;
 
 /// The name the verifier receives for a node's routers: carries the expected
@@ -207,12 +207,21 @@ pub fn relay_preamble(db_ref: &str) -> serde_json::Value {
     json!({ "mode": "relay", "ref": db_ref })
 }
 
-/// A router of ours answered that is not placed there (any more).
-fn answered_by_another(err: &std::io::Error) -> bool {
-    matches!(
-        err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
-        Some(rustls::Error::InvalidCertificate(CertificateError::NotValidForName))
-    )
+/// Signs of a router that is being replaced: one of ours answered that is not placed there any
+/// more, or the connection waited to be taken when the old one stopped to listen.
+fn is_handover(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(err.kind(), ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof)
+        || matches!(
+            err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(CertificateError::NotValidForName))
+        )
+}
+
+/// The router at the other end; the handshake checked its certificate.
+pub fn router_of(stream: &TlsStream<TcpStream>) -> Option<Uuid> {
+    let (_, tls) = stream.get_ref();
+    pki::service_instance(tls.peer_certificates()?.first()?)
 }
 
 /// Connects through any running router (starting at a random one). A router
@@ -220,7 +229,7 @@ fn answered_by_another(err: &std::io::Error) -> bool {
 /// may answer until then: a short wait and another try.
 pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppResult<TlsStream<TcpStream>> {
     let listener = super::ControlListener::of(&state.config.databases);
-    let mut pauses = HANDOVER_PAUSES.iter();
+    let mut pauses = HANDOVER_PAUSES_MS.iter();
     loop {
         let routers = repo::databases::running_routers(&state.db).await?;
         if routers.is_empty() {
@@ -234,13 +243,13 @@ pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppR
             match state.databases.control.connect(router, listener, preamble).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
-                    handover |= answered_by_another(&err);
+                    handover |= is_handover(&err);
                     tracing::warn!(routers = ?router.instance_ids, error = %err, "router control connection failed");
                 }
             }
         }
         match pauses.next() {
-            Some(pause) if handover => tokio::time::sleep(*pause).await,
+            Some(pause) if handover => tokio::time::sleep(Duration::from_millis(*pause)).await,
             _ => return Err(AppError::database_not_ready("No database router is reachable.")),
         }
     }
