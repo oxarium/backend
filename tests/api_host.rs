@@ -2770,3 +2770,59 @@ async fn named_statements_plans_and_memory() {
     admin.close().await.ok();
     site.stack.teardown().await;
 }
+
+/// CPU time of this process (user and system), from `/proc/self/stat`, in clock ticks of 10 ms.
+fn process_cpu() -> std::time::Duration {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+    std::time::Duration::from_millis(ticks * 10)
+}
+
+/// Measures (not a check): the control plane's CPU per `getUser` in this process (the server and
+/// the test's client; Postgres is another process), and what the token's signature check and a
+/// SHA-256 of the token take of it. For numbers that count, a release build:
+/// `cargo test --release --test api_host get_user_cpu -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn get_user_cpu() {
+    use oxarium_backend::enduser::keys::{KeySet, Signer, generate};
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    for _ in 0..50 {
+        assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+    }
+    let calls = 2_000u32;
+    let (cpu, wall) = (process_cpu(), std::time::Instant::now());
+    for _ in 0..calls {
+        assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+    }
+    let (cpu, wall) = (process_cpu() - cpu, wall.elapsed());
+    // A token of the same size, signed by a key of the same kind.
+    let key = generate().unwrap();
+    let set = KeySet {
+        signer: Signer::from_pkcs8(key.kid.clone(), &key.pkcs8).unwrap(),
+        public: vec![(key.kid, key.public_key)],
+    };
+    let token = set.signer.sign(&claims_of(&access)).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..calls {
+        assert!(set.verify(&token).is_some());
+    }
+    let verify = started.elapsed();
+    let started = std::time::Instant::now();
+    for _ in 0..calls {
+        std::hint::black_box(oxarium_backend::crypto::sha256(token.as_bytes()));
+    }
+    let hash = started.elapsed();
+    println!(
+        "getUser: {} µs CPU, {} µs wall per call; signature check {} µs, SHA-256 of the token {} µs ({} bytes)",
+        cpu.as_micros() / u128::from(calls),
+        wall.as_micros() / u128::from(calls),
+        verify.as_micros() / u128::from(calls),
+        hash.as_micros() / u128::from(calls),
+        token.len(),
+    );
+    site.stack.teardown().await;
+}
