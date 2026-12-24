@@ -11,7 +11,7 @@
 //!   the caller compares with its cache: a change that committed while no connection listened.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ pub struct Pool<D: Dial> {
     returned: Notify,
     /// `NOTIFY pgrst` was heard on one of its connections.
     stale: AtomicBool,
+    /// Requests that found no idle connection and no place, since the last [`Pool::take_waited`].
+    waited: AtomicU64,
 }
 
 struct Idle<S> {
@@ -84,6 +86,7 @@ impl<D: Dial> Pool<D> {
             idle: Mutex::new(Vec::new()),
             returned: Notify::new(),
             stale: AtomicBool::new(false),
+            waited: AtomicU64::new(0),
         }
     }
 
@@ -99,6 +102,7 @@ impl<D: Dial> Pool<D> {
     /// A connection: an idle one that passes the look, else a new one while there is a place, else
     /// it waits for one to come back or a place to free up.
     pub async fn get(&self) -> Result<Lease<D::Stream>, ConnError> {
+        let mut waited = false;
         loop {
             let returned = self.returned.notified();
             let now = Instant::now();
@@ -125,6 +129,10 @@ impl<D: Dial> Pool<D> {
                 Ok(place) => place,
                 Err(TryAcquireError::Closed) => return Err(ConnError::Timeout),
                 Err(TryAcquireError::NoPermits) => {
+                    if !waited {
+                        waited = true;
+                        self.waited.fetch_add(1, Ordering::Relaxed);
+                    }
                     tokio::select! {
                         () = returned => continue,
                         place = self.places.clone().acquire_owned() => match place {
@@ -168,6 +176,11 @@ impl<D: Dial> Pool<D> {
     pub fn out(&self) -> usize {
         let idle = lock(&self.idle).len();
         (self.size - self.places.available_permits()).saturating_sub(idle)
+    }
+
+    /// Requests that waited for a connection since the last call.
+    pub fn take_waited(&self) -> u64 {
+        self.waited.swap(0, Ordering::Relaxed)
     }
 
     /// What opens its connections.

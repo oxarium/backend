@@ -21,6 +21,8 @@ use oxa_data::tls::Identity;
 
 /// How often the identity files are read again (the certificate renews at 2/3 of 24 h).
 const IDENTITY_EVERY: Duration = Duration::from_secs(600);
+/// How often the counts go to the control plane.
+const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How often idle connections past their time are closed.
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
 /// A request's head must arrive within this, and may be this large.
@@ -95,6 +97,22 @@ async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity
     tokio::spawn({
         let control = control.clone();
         async move { follow_revocations(&control, &revocations, unix_now).await }
+    });
+    tokio::spawn({
+        let (service, control) = (service.clone(), control.clone());
+        async move {
+            let mut every = tokio::time::interval(REPORT_EVERY);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let body = service.report().take(env!("CARGO_PKG_VERSION"), |db_ref| service.pool_counts(db_ref));
+                let sent = control.post("/agent/v1/data/report", body.to_string().into(), REPORT_EVERY).await;
+                if let Err(e) = sent {
+                    tracing::warn!(error = %e, "the report could not be sent");
+                    service.report().give_back(&body);
+                }
+            }
+        }
     });
     tokio::spawn({
         let (service, shared, control) = (service.clone(), shared.clone(), control.clone());

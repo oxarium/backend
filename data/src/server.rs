@@ -25,6 +25,7 @@ use crate::cache::{self, Cache};
 use crate::parse::{Limits, parse_query};
 use crate::plan::{Count, PlanLimits, Read, Role, plan_read};
 use crate::pool::{Dial, Pool};
+use crate::report::Report;
 use crate::revocations::Revocations;
 use crate::run::{Cancel, Failure, Request as RunRequest, run};
 use crate::snapshot::{Routes, Served};
@@ -89,6 +90,7 @@ pub struct Service<C: Connect> {
     parse_limits: Limits,
     /// Connections per database: `(authenticator, oxa_service)`.
     pools: (usize, usize),
+    report: Report,
 }
 
 type Answer = Response<Full<Bytes>>;
@@ -106,6 +108,7 @@ impl<C: Connect> Service<C> {
             dbs: Mutex::new(HashMap::new()),
             parse_limits: Limits::default(),
             pools: (POOL_USER, POOL_SERVICE),
+            report: Report::new(),
         }
     }
 
@@ -127,6 +130,22 @@ impl<C: Connect> Service<C> {
 
     pub fn routes(&self) -> Option<Arc<Routes>> {
         read(&self.routes).clone()
+    }
+
+    /// What was counted for the report.
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// For the report: requests of a database that waited for a connection since the last call,
+    /// and its connections now.
+    pub fn pool_counts(&self, db_ref: &str) -> (u64, u64) {
+        let db = self.dbs.lock().unwrap_or_else(PoisonError::into_inner).get(db_ref).cloned();
+        db.map_or((0, 0), |db| {
+            let waited = db.user.take_waited() + db.service.take_waited();
+            let open = db.user.out() + db.user.idle() + db.service.out() + db.service.idle();
+            (waited, u64::try_from(open).unwrap_or(u64::MAX))
+        })
     }
 
     /// Closes idle connections past their time.
@@ -186,10 +205,23 @@ impl<C: Connect> Service<C> {
     /// One request (its body is not read: reads have none).
     pub async fn handle<B>(&self, req: Request<B>) -> Result<Answer, Infallible> {
         let (parts, _body) = req.into_parts();
-        Ok(self.answer(&parts.method, &parts.uri, &parts.headers).await.unwrap_or_else(|a| a))
+        let started = Instant::now();
+        let mut db_ref = None;
+        let answer = self.answer(&parts.method, &parts.uri, &parts.headers, &mut db_ref).await.unwrap_or_else(|a| a);
+        if let Some(db_ref) = db_ref {
+            let status = answer.status().as_u16();
+            self.report.answered(&db_ref, status, started.elapsed(), status == 503);
+        }
+        Ok(answer)
     }
 
-    async fn answer(&self, method: &Method, uri: &hyper::Uri, headers: &HeaderMap) -> Result<Answer, Answer> {
+    async fn answer(
+        &self,
+        method: &Method,
+        uri: &hyper::Uri,
+        headers: &HeaderMap,
+        db_ref: &mut Option<String>,
+    ) -> Result<Answer, Answer> {
         let path = uri.path();
         if path == "/healthz" {
             let routes = self.routes();
@@ -203,6 +235,7 @@ impl<C: Connect> Service<C> {
         let host = host_of(headers).ok_or_else(not_found)?;
         let target = routes.target(&host, path).ok_or_else(not_found)?;
         let served = target.served.clone();
+        *db_ref = Some(served.db.db_ref.clone());
         let relation = relation_of(target.rest).ok_or_else(not_found)?;
         if method != Method::GET && method != Method::HEAD {
             return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
@@ -338,7 +371,7 @@ impl<C: Connect> Service<C> {
         resolve(served, &presented, now, &now_text, |claims| revocations.revoked(project, claims)).map_err(|r| {
             if let Refused::SecretFromBrowser { sha256 } = &r {
                 // The data report tells the project's admins (by the key's hash, never the key).
-                tracing::warn!(project_id = project, key_sha256 = %sha256, "a secret key came from a browser");
+                self.report.exposed(&served.db.db_ref, sha256, &now_text);
             }
             error(StatusCode::UNAUTHORIZED, "PGRST301", "Invalid API key or token".to_owned())
         })

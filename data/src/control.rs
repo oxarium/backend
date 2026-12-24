@@ -79,7 +79,18 @@ impl Control {
         tokio::time::timeout(within, self.get_inner(path_and_query)).await.map_err(|_| ControlError::Timeout)?
     }
 
+    /// `POST path` with a JSON body, answered within `within`.
+    pub async fn post(&self, path: &str, body: Bytes, within: Duration) -> Result<Answer, ControlError> {
+        tokio::time::timeout(within, self.send(hyper::Method::POST, path, body))
+            .await
+            .map_err(|_| ControlError::Timeout)?
+    }
+
     async fn get_inner(&self, path_and_query: &str) -> Result<Answer, ControlError> {
+        self.send(hyper::Method::GET, path_and_query, Bytes::new()).await
+    }
+
+    async fn send(&self, method: hyper::Method, path_and_query: &str, body: Bytes) -> Result<Answer, ControlError> {
         let tcp = TcpStream::connect(self.addr).await.map_err(ControlError::Io)?;
         tcp.set_nodelay(true).map_err(ControlError::Io)?;
         let config = self.tls.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -87,10 +98,14 @@ impl Control {
         let (mut send, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.map_err(ControlError::Http)?;
         let driver = tokio::spawn(conn);
-        let request = hyper::Request::get(path_and_query)
-            .header(hyper::header::HOST, &self.host)
+        let mut request =
+            hyper::Request::builder().method(method).uri(path_and_query).header(hyper::header::HOST, &self.host);
+        if !body.is_empty() {
+            request = request.header(hyper::header::CONTENT_TYPE, "application/json");
+        }
+        let request = request
             .header(hyper::header::USER_AGENT, concat!("oxa-data/", env!("CARGO_PKG_VERSION")))
-            .body(http_body_util::Empty::<Bytes>::new())
+            .body(http_body_util::Full::new(body))
             .map_err(|e| ControlError::Bad(e.to_string()))?;
         let answer = send.send_request(request).await.map_err(ControlError::Http);
         let answer = match answer {

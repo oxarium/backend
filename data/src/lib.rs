@@ -11,8 +11,8 @@
 //! of a database and login, `run` one request with what may be tried again, `server` the HTTP side
 //! and `router` its connections through the DB routers. Who calls: `snapshot` (the addresses served
 //! and their keys), `revocations` (tokens refused early), `control` (both read from the control
-//! plane), `jws` (the token check, shared with the backend by path) and `token` (the role); `tls`
-//! the fleet's certificates.
+//! plane), `report` (what goes back to it), `jws` (the token check, shared with the backend by
+//! path) and `token` (the role); `tls` the fleet's certificates.
 
 pub mod cache;
 pub mod catalog;
@@ -23,6 +23,7 @@ pub mod parse;
 pub mod pipeline;
 pub mod plan;
 pub mod pool;
+pub mod report;
 pub mod revocations;
 pub mod router;
 pub mod run;
