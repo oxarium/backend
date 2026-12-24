@@ -1,0 +1,715 @@
+//! The hosted sign-in with a project's own issuer, as an app and a browser see it: from the discovery document on the
+//! project's API host over the pages of the sign-in host to its tokens and the sign-out; and what one address says
+//! to what belongs to another.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+#[path = "common/two_projects.rs"]
+mod two_projects;
+
+use std::collections::HashMap;
+
+use common::stack::{APPS_DOMAIN, HOST};
+use data_encoding::{BASE64, BASE64URL_NOPAD};
+use http::{Method, StatusCode};
+use oxarium_backend::enduser::keys::KeyKind;
+use oxarium_backend::enduser::project_key_set;
+use serde_json::{Value, json};
+use two_projects::{Answer, CALLBACK, EMAIL, PASSWORD, Site, claims_of, issuer, site};
+use uuid::Uuid;
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const SCOPE: &str = "openid email profile offline_access";
+const SIGNED_OUT: &str = "https://app.example.test/";
+/// The label of Blog's address: that of the server it was moved from, not its ref.
+const LABEL: &str = "abcdefghijklmnopqrst";
+
+/// An app that signs people in on the hosted pages: one environment of a project.
+struct App {
+    /// `https://<API host>/auth/v1`, a preview's with `/preview/<name>` before that path.
+    issuer: String,
+    client: String,
+    secret: String,
+    redirect: String,
+    signed_out: String,
+    env: &'static str,
+}
+
+/// Shop with two previews, and Blog. A person has an account in both.
+struct Hosted {
+    site: Site,
+    shop: App,
+    pr_7: App,
+    pr_8: App,
+    blog: App,
+}
+
+async fn hosted() -> Hosted {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    // Before anything has read Blog's address.
+    sqlx::query("UPDATE projects SET api_label = $2 WHERE id = $1")
+        .bind(site.b_id)
+        .bind(LABEL)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let pr_8 = app.create_environment(&owner.auth, site.a_id, "pr-8").await;
+    let r = app.post_empty(&format!("/v1/environments/{pr_8}/auth/secret-key/rotate"), &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    let pr_8_secret = r.body["secret_key"].as_str().unwrap().to_owned();
+    // A web service with an address in every environment of Shop.
+    let service = Uuid::now_v7();
+    sqlx::query("INSERT INTO services (id, project_id, workspace_id, name, kind) VALUES ($1, $2, $3, 'web', 'web')")
+        .bind(service)
+        .bind(site.a_id)
+        .bind(owner.workspace_id)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, public) \
+         SELECT gen_random_uuid(), $1, e.id, e.project_id, 250, 268435456, true FROM environments e \
+          WHERE e.project_id = $2",
+    )
+    .bind(service)
+    .bind(site.a_id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    for project in [site.a_id, site.b_id] {
+        let body = json!({ "post_logout_redirect_uris": [SIGNED_OUT] });
+        app.patch(&format!("/v1/projects/{project}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    }
+    let production = |label: &str, client: &str, secret: &str| App {
+        issuer: issuer(label, ""),
+        client: client.to_owned(),
+        secret: secret.to_owned(),
+        redirect: CALLBACK.to_owned(),
+        signed_out: SIGNED_OUT.to_owned(),
+        env: "production",
+    };
+    let preview = |name: &str, secret: &str| {
+        let own = format!("https://web-{name}-{}.{APPS_DOMAIN}", site.a);
+        App {
+            issuer: issuer(&site.a, &format!("/preview/{name}")),
+            client: site.a.clone(),
+            secret: secret.to_owned(),
+            redirect: format!("{own}/auth/callback"),
+            signed_out: format!("{own}/"),
+            env: "preview",
+        }
+    };
+    let shop = production(&site.a, &site.a, &site.a_secret);
+    let blog = production(LABEL, &site.b, &site.b_secret);
+    let (pr_7, pr_8) = (preview("pr-7", &site.preview_secret), preview("pr-8", &pr_8_secret));
+    Hosted { site, shop, pr_7, pr_8, blog }
+}
+
+impl App {
+    /// An address below the issuer.
+    fn at(&self, path: &str) -> String {
+        format!("{}{path}", self.issuer)
+    }
+
+    /// An address of the project's server API, in this environment.
+    fn server_api(&self, path: &str) -> String {
+        format!("{}{path}", self.issuer.strip_suffix("/auth/v1").unwrap())
+    }
+
+    /// The path that starts a sign-in on the sign-in host. `with` replaces parameters, or takes them out (`""`).
+    fn start(&self, with: &[(&str, &str)]) -> String {
+        let mut asked = vec![
+            ("response_type", "code"),
+            ("client_id", self.client.as_str()),
+            ("redirect_uri", self.redirect.as_str()),
+            ("scope", SCOPE),
+            ("state", "st-1"),
+            ("nonce", "n-1"),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+        ];
+        asked.retain(|(name, _)| !with.iter().any(|(other, _)| other == name));
+        asked.extend(with.iter().filter(|(_, value)| !value.is_empty()));
+        format!("/oauth/authorize?{}", form(&asked))
+    }
+
+    /// The app's server at its token endpoint.
+    async fn token(&self, site: &Site, peer: &str, asked: &[(&str, &str)]) -> Answer {
+        let key = Some((self.client.as_str(), self.secret.as_str()));
+        post(site, peer, &self.at("/oauth/token"), key, &[], asked).await
+    }
+
+    fn redeeming<'a>(&'a self, code: &'a str) -> [(&'a str, &'a str); 4] {
+        [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", self.redirect.as_str()),
+            ("code_verifier", VERIFIER),
+        ]
+    }
+}
+
+fn refreshing(token: &str) -> [(&str, &str); 2] {
+    [("grant_type", "refresh_token"), ("refresh_token", token)]
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+/// An absolute address as the test's calls take it: the host, and the path with its query.
+fn split(address: &str) -> (String, String) {
+    let url = url::Url::parse(address).unwrap();
+    assert_eq!(url.scheme(), "https", "{address}");
+    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+    (url.host_str().unwrap().to_owned(), format!("{}{query}", url.path()))
+}
+
+/// The parameters an address carries.
+fn carried(address: &str) -> HashMap<String, String> {
+    url::Url::parse(address).unwrap().query_pairs().into_owned().collect()
+}
+
+/// A form to an address, with a client's id and secret key as HTTP Basic.
+async fn post(
+    site: &Site,
+    peer: &str,
+    address: &str,
+    basic: Option<(&str, &str)>,
+    more: &[(&str, &str)],
+    asked: &[(&str, &str)],
+) -> Answer {
+    let (host, path) = split(address);
+    let basic = basic.map(|(id, secret)| format!("Basic {}", BASE64.encode(format!("{id}:{secret}").as_bytes())));
+    let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
+    headers.extend(basic.iter().map(|b| ("authorization", b.as_str())));
+    headers.extend_from_slice(more);
+    site.call_from(peer, &host, Method::POST, &path, &headers, Some(form(asked))).await
+}
+
+async fn get(site: &Site, peer: &str, address: &str, headers: &[(&str, &str)]) -> Answer {
+    let (host, path) = split(address);
+    site.call_from(peer, &host, Method::GET, &path, headers, None).await
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+fn text<'a>(value: &'a Value, name: &str) -> &'a str {
+    value[name].as_str().unwrap_or_else(|| panic!("no {name} in {value}"))
+}
+
+/// The claims of a token that a key of `jwks` has signed, looked up as a library does it.
+fn verified(jwks: &Value, token: &str) -> Value {
+    let parts: Vec<&str> = token.split('.').collect();
+    let decoded = |text: &str| BASE64URL_NOPAD.decode(text.as_bytes()).unwrap();
+    let head: Value = serde_json::from_slice(&decoded(parts[0])).unwrap();
+    assert_eq!(head["alg"], "ES256");
+    let key = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == head["kid"]).expect("its key is listed");
+    let mut point = vec![4];
+    point.extend(decoded(text(key, "x")));
+    point.extend(decoded(text(key, "y")));
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, point)
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &decoded(parts[2]))
+        .expect("signed with that key");
+    claims_of(token)
+}
+
+/// The value of a page's field.
+fn field(page: &Answer, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = page.text.find(&marker).unwrap_or_else(|| panic!("no {name} in {}", page.text)) + marker.len();
+    let end = start + page.text[start..].find('"').unwrap();
+    page.text[start..end].replace("&amp;", "&")
+}
+
+/// Where an answer sends the browser: a redirect, or a page that refreshes.
+fn onward(answer: &Answer) -> Option<String> {
+    if let Some(location) = answer.headers.get("location") {
+        return Some(location.to_str().unwrap().to_owned());
+    }
+    let marker = "<meta http-equiv=\"refresh\" content=\"0;url=";
+    let start = answer.text.find(marker)? + marker.len();
+    let end = start + answer.text[start..].find('"')?;
+    Some(answer.text[start..end].replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&"))
+}
+
+/// A person's browser: its cookies of the sign-in host, and its address.
+struct Browser<'a> {
+    site: &'a Site,
+    peer: String,
+    cookies: HashMap<String, String>,
+}
+
+impl<'a> Browser<'a> {
+    fn new(site: &'a Site, peer: &str) -> Self {
+        Self { site, peer: peer.to_owned(), cookies: HashMap::new() }
+    }
+
+    async fn send(&mut self, method: Method, path: &str, body: Option<String>) -> Answer {
+        let cookies = self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
+        let mut headers = Vec::new();
+        if body.is_some() {
+            headers.push(("content-type", "application/x-www-form-urlencoded"));
+        }
+        if !cookies.is_empty() {
+            headers.push(("cookie", cookies.as_str()));
+        }
+        let answer = self.site.call_from(&self.peer, HOST, method, path, &headers, body).await;
+        for cookie in answer.headers.get_all("set-cookie") {
+            let (name, value) = cookie.to_str().unwrap().split(';').next().unwrap().split_once('=').unwrap();
+            if value.is_empty() {
+                self.cookies.remove(name);
+            } else {
+                self.cookies.insert(name.to_owned(), value.to_owned());
+            }
+        }
+        answer
+    }
+
+    async fn open(&mut self, path: &str) -> Answer {
+        self.send(Method::GET, path, None).await
+    }
+
+    /// Sends the form of `page`, with what the person filled in.
+    async fn submit(&mut self, page: &Answer, path: &str, filled: &[(&str, &str)]) -> Answer {
+        let (csrf, flow) = (field(page, "csrf"), field(page, "flow"));
+        let mut asked = vec![("csrf", csrf.as_str()), ("flow", flow.as_str())];
+        asked.extend_from_slice(filled);
+        self.send(Method::POST, path, Some(form(&asked))).await
+    }
+
+    /// Goes through the pages from `path` on: signs in where one asks, allows the project where one asks. What the
+    /// app then finds in the address it is called back at.
+    async fn through(&mut self, app: &App, path: &str) -> HashMap<String, String> {
+        let mut answer = self.open(path).await;
+        for _ in 0..4 {
+            let to = onward(&answer).unwrap_or_else(|| panic!("{} {}", answer.status, answer.text));
+            if to.starts_with(&app.redirect) {
+                return carried(&to);
+            }
+            let page = self.open(&to).await;
+            assert_eq!(page.status, StatusCode::OK, "{to}: {}", page.text);
+            answer = if to.starts_with("/signin?") {
+                self.submit(&page, "/signin/password", &[("email", EMAIL), ("password", PASSWORD)]).await
+            } else {
+                self.submit(&page, "/consent", &[("decision", "allow")]).await
+            };
+        }
+        panic!("the pages never end: {} {}", answer.status, answer.text);
+    }
+
+    async fn sign_in(&mut self, app: &App) -> HashMap<String, String> {
+        self.through(app, &app.start(&[])).await
+    }
+
+    /// Signs in and redeems the code: the app's tokens.
+    async fn tokens(&mut self, app: &App) -> Value {
+        let back = self.sign_in(app).await;
+        let code = back.get("code").unwrap_or_else(|| panic!("no code: {back:?}"));
+        let r = app.token(self.site, &self.peer, &app.redeeming(code)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    }
+
+    /// Whether the single sign-on still lasts: the app asks without letting anybody see a page.
+    async fn is_signed_in(&mut self, app: &App) -> bool {
+        let r = self.open(&app.start(&[("prompt", "none")])).await;
+        let back = carried(&onward(&r).unwrap());
+        assert_eq!(back["iss"], app.issuer, "{back:?}");
+        assert_eq!(back["state"], "st-1");
+        match back.get("error").map(String::as_str) {
+            None => back.contains_key("code"),
+            Some(error) => {
+                assert_eq!(error, "login_required");
+                assert!(!back.contains_key("code"));
+                false
+            }
+        }
+    }
+}
+
+/// An app knows its issuer, its client id and its secret key, and finds the rest: in production, in a preview, and in
+/// a project whose address has another label than its ref.
+#[tokio::test]
+async fn the_issuer_is_all_an_app_has_to_know() {
+    let hosted = hosted().await;
+    let site = &hosted.site;
+    for (i, app) in [&hosted.shop, &hosted.pr_7, &hosted.blog].into_iter().enumerate() {
+        let (peer, about) = (format!("198.51.100.{}:40000", 50 + i), &app.issuer);
+        let r =
+            get(site, &peer, &app.at("/.well-known/openid-configuration"), &[("origin", "https://x.example")]).await;
+        assert_eq!(r.status, StatusCode::OK, "{about}: {}", r.text);
+        assert_eq!(r.headers["access-control-allow-origin"], "*");
+        let document = r.body;
+        assert_eq!(document["issuer"], app.issuer.as_str());
+        // The calls are below the issuer, the pages on the sign-in host.
+        for (name, address) in [
+            ("token_endpoint", app.at("/oauth/token")),
+            ("userinfo_endpoint", app.at("/oauth/userinfo")),
+            ("revocation_endpoint", app.at("/oauth/revoke")),
+            ("jwks_uri", app.at("/.well-known/jwks.json")),
+            ("authorization_endpoint", format!("https://{HOST}/oauth/authorize")),
+            ("end_session_endpoint", format!("https://{HOST}/logout")),
+        ] {
+            assert_eq!(document[name], address, "{about}");
+        }
+        let r = get(site, &peer, text(&document, "jwks_uri"), &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{about}: {}", r.text);
+        let jwks = r.body;
+
+        // The sign-in: the way back names the issuer, and the code brings the tokens.
+        let mut browser = Browser::new(site, &peer);
+        assert!(!browser.is_signed_in(app).await);
+        let back = browser.sign_in(app).await;
+        assert_eq!((back["iss"].as_str(), back["state"].as_str()), (app.issuer.as_str(), "st-1"));
+        let r = app.token(site, &peer, &app.redeeming(&back["code"])).await;
+        assert_eq!(r.status, StatusCode::OK, "{about}: {}", r.text);
+        assert_eq!(r.headers["cache-control"], "no-store");
+        assert_eq!((text(&r.body, "token_type"), text(&r.body, "scope")), ("Bearer", SCOPE));
+        let (access_token, id_token) = (text(&r.body, "access_token"), text(&r.body, "id_token"));
+        let (access, id) = (verified(&jwks, access_token), verified(&jwks, id_token));
+        for claims in [&access, &id] {
+            assert_eq!(claims["iss"], app.issuer.as_str());
+            assert_eq!(claims["email"], EMAIL, "{about}");
+            assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 600);
+        }
+        assert_eq!((&id["aud"], &id["nonce"]), (&json!(app.client), &json!("n-1")));
+        assert!(id["auth_time"].is_i64());
+        assert_eq!((&access["aud"], &access["client_id"]), (&json!("authenticated"), &json!(app.client)));
+        assert_eq!(access["env"], app.env, "{about}");
+        assert_eq!((&access["sub"], &access["sid"]), (&id["sub"], &id["sid"]));
+
+        // The access token says who it is at the hosted sign-in, at supabase-js's calls and at the server API. The ID
+        // token opens nothing.
+        let (asks, wrong) = (bearer(access_token), bearer(id_token));
+        for (address, name) in
+            [(app.at("/oauth/userinfo"), "sub"), (app.at("/user"), "id"), (app.server_api("/v1/me"), "id")]
+        {
+            let headers = [("apikey", app.client.as_str()), ("authorization", asks.as_str())];
+            let r = get(site, &peer, &address, &headers).await;
+            assert_eq!(r.status, StatusCode::OK, "{address}: {}", r.text);
+            assert_eq!((&r.body[name], &r.body["email"]), (&access["sub"], &json!(EMAIL)), "{address}");
+            let headers = [("apikey", app.client.as_str()), ("authorization", wrong.as_str())];
+            let r = get(site, &peer, &address, &headers).await;
+            assert!(matches!(r.status.as_u16(), 401 | 403), "an ID token at {address}: {} {}", r.status, r.text);
+        }
+
+        // A refresh: the same person and session, and no nonce.
+        let refreshed = app.token(site, &peer, &refreshing(text(&r.body, "refresh_token"))).await;
+        assert_eq!(refreshed.status, StatusCode::OK, "{about}: {}", refreshed.text);
+        let next = verified(&jwks, text(&refreshed.body, "id_token"));
+        assert_eq!((&next["iss"], &next["sub"], &next["sid"]), (&id["iss"], &id["sub"], &id["sid"]));
+        assert!(next.get("nonce").is_none(), "{next}");
+        let refresh_token = text(&refreshed.body, "refresh_token").to_owned();
+
+        // Signed in already: no page. A second browser's token ends alone when it is given up.
+        assert!(browser.is_signed_in(app).await);
+        let other = Browser::new(site, &peer).tokens(app).await;
+        let key = Some((app.client.as_str(), app.secret.as_str()));
+        let given_up = text(&other, "refresh_token");
+        let r = post(site, &peer, text(&document, "revocation_endpoint"), key, &[], &[("token", given_up)]).await;
+        assert_eq!(r.status, StatusCode::OK, "{about}: {}", r.text);
+        let r = app.token(site, &peer, &refreshing(given_up)).await;
+        assert_eq!((r.status, &r.body["error"]), (StatusCode::BAD_REQUEST, &json!("invalid_grant")), "{}", r.text);
+        assert!(browser.is_signed_in(app).await);
+
+        // The sign-out. A preview holds its visitors' ID tokens, so one of those does not speak for the person: they
+        // are asked.
+        let (_, path) = split(text(&document, "end_session_endpoint"));
+        let hint = text(&refreshed.body, "id_token");
+        let asked = [("id_token_hint", hint), ("post_logout_redirect_uri", app.signed_out.as_str()), ("state", "bye")];
+        let mut r = browser.open(&format!("{path}?{}", form(&asked))).await;
+        if app.env == "preview" {
+            assert_eq!(r.status, StatusCode::OK, "{about}: {}", r.text);
+            assert_eq!(onward(&r), None, "{about}: a question");
+            assert!(browser.is_signed_in(app).await, "{about}: nothing ended before the answer");
+            let page = r;
+            let kept: Vec<(&str, String)> = ["csrf", "client_id", "post_logout_redirect_uri", "state"]
+                .into_iter()
+                .map(|name| (name, field(&page, name)))
+                .collect();
+            let kept: Vec<(&str, &str)> = kept.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            r = browser.send(Method::POST, &path, Some(form(&kept))).await;
+        }
+        assert_eq!(onward(&r), Some(format!("{}?state=bye", app.signed_out)), "{about}: {}", r.text);
+        assert!(!browser.is_signed_in(app).await, "{about}");
+        let r = app.token(site, &peer, &refreshing(&refresh_token)).await;
+        assert_eq!((r.status, &r.body["error"]), (StatusCode::BAD_REQUEST, &json!("invalid_grant")), "{}", r.text);
+        let headers = [("authorization", asks.as_str())];
+        let r = get(site, &peer, text(&document, "userinfo_endpoint"), &headers).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{about}: {}", r.text);
+    }
+    hosted.site.stack.teardown().await;
+}
+
+/// Every way back to the app names the issuer of the environment that its address belongs to. An address that is
+/// not the app's gets nobody: a page says so.
+#[tokio::test]
+async fn every_way_back_names_the_issuer() {
+    let hosted = hosted().await;
+    let site = &hosted.site;
+    for (i, app) in [&hosted.shop, &hosted.pr_7, &hosted.blog].into_iter().enumerate() {
+        let mut browser = Browser::new(site, &format!("198.51.100.{}:40000", 60 + i));
+        for (with, error) in [
+            (("response_type", "token"), "unsupported_response_type"),
+            (("scope", "email"), "invalid_scope"),
+            (("code_challenge_method", "plain"), "invalid_request"),
+            (("code_challenge", ""), "invalid_request"),
+        ] {
+            let r = browser.open(&app.start(&[with])).await;
+            let to = onward(&r).unwrap_or_else(|| panic!("{with:?}: {} {}", r.status, r.text));
+            assert!(to.starts_with(&app.redirect), "{to}");
+            let back = carried(&to);
+            assert_eq!((back["error"].as_str(), back["iss"].as_str()), (error, app.issuer.as_str()), "{with:?}");
+            assert_eq!(back["state"], "st-1");
+        }
+        // The person says no.
+        browser.sign_in(app).await;
+        let r = browser.open(&app.start(&[("prompt", "consent")])).await;
+        let page = browser.open(&onward(&r).unwrap()).await;
+        let r = browser.submit(&page, "/consent", &[("decision", "deny")]).await;
+        let back = carried(&onward(&r).unwrap());
+        assert_eq!((back["error"].as_str(), back["iss"].as_str()), ("access_denied", app.issuer.as_str()));
+    }
+    let mut browser = Browser::new(site, "198.51.100.63:40000");
+    let (shop, pr_7, blog) = (&hosted.shop, &hosted.pr_7, &hosted.blog);
+    for (what, path) in [
+        ("another project's address", blog.start(&[("redirect_uri", &pr_7.redirect)])),
+        ("an address nobody registered", shop.start(&[("redirect_uri", "https://evil.example.test/auth/callback")])),
+        ("a client nobody has", shop.start(&[("client_id", "zzzzzzzzzz")])),
+        ("no address", shop.start(&[("redirect_uri", "")])),
+    ] {
+        let r = browser.open(&path).await;
+        assert_eq!((r.status, onward(&r)), (StatusCode::BAD_REQUEST, None), "{what}: {}", r.text);
+    }
+    hosted.site.stack.teardown().await;
+}
+
+/// A scope says what the tokens tell: without `email` neither names the address, and without `offline_access` there is
+/// nothing to refresh.
+#[tokio::test]
+async fn a_scope_says_what_the_tokens_tell() {
+    let hosted = hosted().await;
+    let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.70:40000");
+    let mut browser = Browser::new(site, peer);
+    let back = browser.through(app, &app.start(&[("scope", "openid")])).await;
+    let r = app.token(site, peer, &app.redeeming(&back["code"])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body.get("refresh_token").is_none(), "{}", r.text);
+    let (access, id) = (claims_of(text(&r.body, "access_token")), claims_of(text(&r.body, "id_token")));
+    assert_eq!((&access["email"], &access["phone"]), (&json!(""), &json!("")));
+    assert!(id.get("email").is_none() && id.get("name").is_none(), "{id}");
+    let asks = bearer(text(&r.body, "access_token"));
+    let r = get(site, peer, &app.at("/oauth/userinfo"), &[("authorization", asks.as_str())]).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({ "sub": access["sub"] })), "{}", r.text);
+    hosted.site.stack.teardown().await;
+}
+
+/// What an address has issued, and its secret key, are nothing at any other: production's at a preview, a preview's at
+/// production and at the next preview, another project's anywhere. Trying it there uses nothing up and ends nothing.
+#[tokio::test]
+async fn what_belongs_to_an_address_exists_only_there() {
+    let hosted = hosted().await;
+    let site = &hosted.site;
+    let apps = [&hosted.shop, &hosted.pr_7, &hosted.pr_8, &hosted.blog];
+    let tried = apps.iter().enumerate().map(|(i, home)| async move {
+        // Unknown codes and wrong keys count against an address: each its own.
+        let peer = format!("198.51.100.{}:40000", 10 + i);
+        let mut browser = Browser::new(site, &peer);
+        let tokens = browser.tokens(home).await;
+        let (access, refresh) = (bearer(text(&tokens, "access_token")), text(&tokens, "refresh_token"));
+        let back = browser.sign_in(home).await;
+        let code = back["code"].as_str();
+        let home_key = (home.client.as_str(), home.secret.as_str());
+        for there in apps.iter().filter(|there| there.issuer != home.issuer) {
+            let about = format!("{} at {}", home.issuer, there.issuer);
+            let address = there.at("/oauth/token");
+            let its_key = (there.client.as_str(), there.secret.as_str());
+            for asked in [&home.redeeming(code)[..], &refreshing(refresh)[..]] {
+                let r = post(site, &peer, &address, Some(its_key), &[], asked).await;
+                assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"), "{about}: {asked:?}");
+            }
+            let r = post(site, &peer, &address, Some(home_key), &[], &refreshing(refresh)).await;
+            assert_eq!((r.status.as_u16(), text(&r.body, "error")), (401, "invalid_client"), "{about}: its key");
+            // Nothing to take back there either.
+            let r = post(site, &peer, &there.at("/oauth/revoke"), Some(its_key), &[], &[("token", refresh)]).await;
+            assert_eq!(r.status, StatusCode::OK, "{about}: {}", r.text);
+            let headers = [("apikey", there.client.as_str()), ("authorization", access.as_str())];
+            let r = get(site, &peer, &there.at("/oauth/userinfo"), &headers).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{about}: {}", r.text);
+            let r = get(site, &peer, &there.at("/user"), &headers).await;
+            assert_eq!((r.status.as_u16(), text(&r.body, "code")), (403, "bad_jwt"), "{about}");
+            let r = get(site, &peer, &there.server_api("/v1/me"), &headers).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{about}: {}", r.text);
+        }
+        for asked in [&home.redeeming(code)[..], &refreshing(refresh)[..]] {
+            let r = home.token(site, &peer, asked).await;
+            assert_eq!(r.status, StatusCode::OK, "{} at home: {asked:?}: {}", home.issuer, r.text);
+        }
+    });
+    futures_util::future::join_all(tried).await;
+    hosted.site.stack.teardown().await;
+}
+
+/// The server API of an environment's address takes that environment's secret key alone.
+#[tokio::test]
+async fn the_server_api_takes_the_key_of_its_address() {
+    let hosted = hosted().await;
+    let site = &hosted.site;
+    let apps = [&hosted.shop, &hosted.pr_7, &hosted.pr_8, &hosted.blog];
+    for (i, home) in apps.iter().enumerate() {
+        let peer = format!("198.51.100.{}:40000", 20 + i);
+        let key = bearer(&home.secret);
+        for there in apps {
+            let own = there.issuer == home.issuer;
+            let about = format!("{} at {}", home.issuer, there.issuer);
+            for path in ["/v1/users", "/v1/payments"] {
+                let r = get(site, &peer, &there.server_api(path), &[("authorization", key.as_str())]).await;
+                let expected = if own { StatusCode::OK } else { StatusCode::UNAUTHORIZED };
+                assert_eq!(r.status, expected, "{about}: {path}: {}", r.text);
+            }
+            let (host, path) = split(&there.server_api("/v1/events"));
+            let event = json!({ "name": "order_paid" }).to_string();
+            let headers = [("authorization", key.as_str())];
+            let r = site.call_from(&peer, &host, Method::POST, &path, &headers, Some(event)).await;
+            let expected = if own { StatusCode::ACCEPTED } else { StatusCode::UNAUTHORIZED };
+            assert_eq!(r.status, expected, "{about}: {path}: {}", r.text);
+        }
+    }
+    hosted.site.stack.teardown().await;
+}
+
+/// A secret key that a page sends is refused wherever it stands, and nothing it came with is used up. A page needs
+/// none: it redeems with the verifier alone.
+#[tokio::test]
+async fn a_secret_key_from_a_browser_opens_nothing() {
+    let hosted = hosted().await;
+    let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.71:40000");
+    let mut browser = Browser::new(site, peer);
+    let tokens = browser.tokens(app).await;
+    let refresh = text(&tokens, "refresh_token");
+    let address = app.at("/oauth/token");
+    let (its_key, key) = (Some((app.client.as_str(), app.secret.as_str())), bearer(&app.secret));
+    for page in [("origin", "https://shop.example"), ("sec-fetch-site", "cross-site")] {
+        let asked = refreshing(refresh);
+        let basic = post(site, peer, &address, its_key, &[page], &asked).await;
+        let mut asked = asked.to_vec();
+        asked.extend([("client_id", app.client.as_str()), ("client_secret", app.secret.as_str())]);
+        let in_the_form = post(site, peer, &address, None, &[page], &asked).await;
+        for r in [basic, in_the_form] {
+            assert_eq!((r.status.as_u16(), text(&r.body, "error")), (401, "invalid_client"), "{page:?}: {}", r.text);
+        }
+        let body = json!({ "refresh_token": refresh }).to_string();
+        let (host, path) = split(&app.at("/token?grant_type=refresh_token"));
+        let headers = [("apikey", app.secret.as_str()), page];
+        let r = site.call_from(peer, &host, Method::POST, &path, &headers, Some(body)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{page:?} as apikey: {}", r.text);
+        let r = get(site, peer, &app.server_api("/v1/users"), &[("authorization", key.as_str()), page]).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{page:?} as bearer: {}", r.text);
+    }
+    let r = app.token(site, peer, &refreshing(refresh)).await;
+    assert_eq!(r.status, StatusCode::OK, "from the app's server: {}", r.text);
+
+    let back = browser.sign_in(app).await;
+    let mut asked = app.redeeming(&back["code"]).to_vec();
+    asked.push(("client_id", app.client.as_str()));
+    let r = post(site, peer, &address, None, &[("origin", "https://shop.example")], &asked).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.headers["access-control-allow-origin"], "*");
+    hosted.site.stack.teardown().await;
+}
+
+/// An app that moves from the workspace's issuer to its own signs nobody out: production's refresh tokens go on there,
+/// with the new issuer. A preview's do not, and still work where they came from.
+#[tokio::test]
+async fn nobody_signs_in_again_when_an_app_moves() {
+    let hosted = hosted().await;
+    let (site, peer) = (&hosted.site, "198.51.100.72:40000");
+    let before = format!("https://{HOST}");
+    for (app, goes_on) in [(&hosted.shop, true), (&hosted.pr_7, false)] {
+        let key = Some((app.client.as_str(), app.secret.as_str()));
+        let old_way = app.start(&[]).replacen("/oauth/authorize", "/authorize", 1);
+        let back = Browser::new(site, peer).through(app, &old_way).await;
+        assert_eq!(back["iss"], before);
+        let r = post(site, peer, &format!("{before}/token"), key, &[], &app.redeeming(&back["code"])).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let was = claims_of(text(&r.body, "access_token"));
+        assert_eq!(was["iss"], before);
+        let refresh = text(&r.body, "refresh_token");
+        let r = app.token(site, peer, &refreshing(refresh)).await;
+        if goes_on {
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            let now = claims_of(text(&r.body, "access_token"));
+            assert_eq!(now["iss"], app.issuer.as_str());
+            assert_eq!((&now["sub"], &now["sid"]), (&was["sub"], &was["sid"]));
+        } else {
+            assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"));
+            let r = post(site, peer, &format!("{before}/token"), key, &[], &refreshing(refresh)).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        }
+    }
+    hosted.site.stack.teardown().await;
+}
+
+/// Without a question a sign-out needs an ID token that production's key of the named project has signed. Any other
+/// is no hint at all, or names the app only.
+#[tokio::test]
+async fn only_productions_id_token_signs_out_without_a_question() {
+    let hosted = hosted().await;
+    let (site, app, peer) = (&hosted.site, &hosted.shop, "198.51.100.73:40000");
+    let state = &site.stack.app.state;
+    let owner = &site.stack.owner;
+    let r = site.stack.app.post("/v1/workspaces", &owner.auth, json!({ "name": "Elsewhere" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let (elsewhere, _) = site.stack.app.create_project(&owner.auth, r.id_at("/id"), "Theirs").await;
+    let their_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+        .bind(elsewhere)
+        .fetch_one(&site.stack.app.owner_db)
+        .await
+        .unwrap();
+
+    let mut browser = Browser::new(site, peer);
+    let tokens = browser.tokens(app).await;
+    let own = text(&tokens, "id_token");
+    let said = claims_of(own);
+    let with = |iss: &str, aud: &str| {
+        let mut claims = said.clone();
+        (claims["iss"], claims["aud"]) = (json!(iss), json!(aud));
+        claims
+    };
+    let key = |project: Uuid, kind: KeyKind| async move { project_key_set(state, project, kind).await.unwrap() };
+    let production = key(site.a_id, KeyKind::Production).await;
+    let preview = key(site.a_id, KeyKind::Preview).await;
+    let blogs = key(site.b_id, KeyKind::Production).await;
+    let theirs = key(elsewhere, KeyKind::Production).await;
+    for (what, hint) in [
+        ("a preview's", preview.signer.sign(&with(&hosted.pr_7.issuer, &app.client))),
+        ("production's words with a preview's key", preview.signer.sign(&said)),
+        ("a preview's words with production's key", production.signer.sign(&with(&hosted.pr_7.issuer, &app.client))),
+        ("production's words with another project's key", blogs.signer.sign(&said)),
+        ("another project's words with this one's key", production.signer.sign(&with(&hosted.blog.issuer, &site.b))),
+        ("another workspace's", theirs.signer.sign(&with(&issuer(&their_ref, ""), &their_ref))),
+        ("an access token", Ok(text(&tokens, "access_token").to_owned())),
+        ("no token", Ok("not.a.token".to_owned())),
+    ] {
+        let r = browser.open(&format!("/logout?{}", form(&[("id_token_hint", hint.unwrap().as_str())]))).await;
+        assert_eq!((r.status, onward(&r)), (StatusCode::OK, None), "{what}: {}", r.text);
+        assert!(r.text.contains("action=\"/logout\""), "{what}: a question: {}", r.text);
+        assert!(browser.is_signed_in(app).await, "{what}: nothing ended");
+    }
+    // Its own, said to be another app's: neither.
+    let asked = [("id_token_hint", own), ("client_id", site.b.as_str())];
+    let r = browser.open(&format!("/logout?{}", form(&asked))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(browser.is_signed_in(app).await);
+    // Its own.
+    let r = browser.open(&format!("/logout?{}", form(&[("id_token_hint", own)]))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(!browser.is_signed_in(app).await);
+    hosted.site.stack.teardown().await;
+}
