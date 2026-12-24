@@ -3388,6 +3388,13 @@ async fn create_user_makes_an_account_of_this_project_only() {
         );
     }
 
+    // `null` is "not given" for every field, as at GoTrue.
+    let nulls = json!({ "email": "go@example.test", "id": null, "aud": null, "role": null, "phone": null,
+                        "password": null, "password_hash": null, "email_confirm": null, "phone_confirm": null,
+                        "user_metadata": null, "app_metadata": null, "ban_duration": null });
+    let r = create(nulls).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
     // What the key may not give.
     let refused = [
         (json!({ "email": "ed@example.test", "role": "service_role" }), StatusCode::BAD_REQUEST, "validation_failed"),
@@ -3438,6 +3445,88 @@ async fn create_user_makes_an_account_of_this_project_only() {
     let r = create(json!({ "email": "fa@example.test", "ban_duration": "24h" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(r.body["banned_until"].is_string(), "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A5 `updateUserById`: the account of A whose person is also in B takes a new address, password
+/// and ban; at B everything works as before, and another project's id is unknown here.
+#[tokio::test]
+async fn update_user_by_id_changes_the_account_of_this_project_only() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let update = |id: String, body: Value| {
+        let (host, good, site) = (host.clone(), good.clone(), &site);
+        async move {
+            let auth = [("authorization", good.as_str())];
+            site.call(&host, Method::PUT, &format!("/auth/v1/admin/users/{id}"), &auth, Some(body)).await
+        }
+    };
+    let at_a = site.sign_in(&site.a, "").await;
+    assert_eq!(at_a.status, StatusCode::OK, "{}", at_a.text);
+    let id = at_a.body["user"]["id"].as_str().unwrap().to_owned();
+    let refresh = at_a.body["refresh_token"].as_str().unwrap().to_owned();
+    let at_b = site.sign_in(&site.b, "").await;
+    assert_eq!(at_b.status, StatusCode::OK, "{}", at_b.text);
+    let b_id = at_b.body["user"]["id"].as_str().unwrap().to_owned();
+
+    // The id of a person whose account is in B only, and an unknown one: the same 404.
+    let bo = site.stack.user("bo@example.test").await;
+    site.stack.join(site.b_id, &[bo]).await;
+    for unknown in [bo.to_string(), Uuid::now_v7().to_string()] {
+        let r = update(unknown.clone(), json!({ "user_metadata": { "x": 1 } })).await;
+        assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::NOT_FOUND, Some("user_not_found")), "{unknown}");
+    }
+    // An address another account here has: nothing is written.
+    let other = json!({ "email": "cy@example.test", "email_confirm": true });
+    let auth = [("authorization", good.as_str())];
+    let r = site.call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(other)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = update(id.clone(), json!({ "email": "cy@example.test", "user_metadata": { "x": 1 } })).await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("email_exists")),
+        "{}",
+        r.text
+    );
+    let r = update(id.clone(), json!({ "password_hash": "x" })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+
+    // Address, password and metadata in one call.
+    let pass = "a brand new unusual pass";
+    let body = json!({ "email": "ana.new@example.test", "password": pass, "email_confirm": null,
+                       "user_metadata": { "plan": "pro" }, "app_metadata": { "tier": "gold", "providers": ["x"] } });
+    let r = update(id.clone(), body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!((r.body["id"].as_str(), r.body["email"].as_str()), (Some(id.as_str()), Some("ana.new@example.test")));
+    assert_eq!(r.body["user_metadata"]["plan"], "pro");
+    assert_eq!(r.body["app_metadata"]["tier"], "gold");
+    assert_eq!(site.confirmed_by("ana.new@example.test").await, None, "nobody vouches for the new address");
+    // The old sessions are gone; the new address and password sign in, to the same id.
+    let r = site.refresh(&site.a, "", &refresh).await;
+    assert_ne!(r.status, StatusCode::OK, "signed out everywhere: {}", r.text);
+    let r = site.password_at_a("ana.new@example.test", pass).await;
+    assert_eq!((r.status, r.body["user"]["id"].as_str()), (StatusCode::OK, Some(id.as_str())), "{}", r.text);
+    // B: the person, their address and password, as before.
+    let r = site.sign_in(&site.b, "").await;
+    assert_eq!((r.status, r.body["user"]["id"].as_str()), (StatusCode::OK, Some(b_id.as_str())), "{}", r.text);
+    let r = site.refresh(&site.b, "", at_b.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "B's session stays: {}", r.text);
+    let person: i64 =
+        site.stack.scalar(&format!("SELECT count(*) FROM auth.users WHERE email = '{EMAIL}' AND email_verified")).await;
+    assert_eq!(person, 1, "the person keeps their address");
+
+    // A ban is the project's: A refuses, B does not; `none` lifts it.
+    let r = update(id.clone(), json!({ "ban_duration": "24h" })).await;
+    assert!(r.body["banned_until"].is_string(), "{}", r.text);
+    let r = site.password_at_a("ana.new@example.test", pass).await;
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(site.sign_in(&site.b, "").await.status, StatusCode::OK);
+    let r = update(id.clone(), json!({ "ban_duration": "none", "user_metadata": { "plan": null } })).await;
+    assert!(r.body.get("banned_until").is_none(), "{}", r.text);
+    assert!(r.body["user_metadata"].get("plan").is_none(), "null removes: {}", r.text);
+    let r = site.password_at_a("ana.new@example.test", pass).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     site.stack.teardown().await;
 }
 

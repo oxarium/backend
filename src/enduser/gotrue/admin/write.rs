@@ -4,8 +4,11 @@
 //! importer use too (docs/auth-parity.md section 4).
 
 use argon2::password_hash::phc::PasswordHash;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::Response;
 use http::StatusCode;
 use serde::Deserialize;
@@ -14,14 +17,18 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
-use super::super::{Error, answer_raw, body};
-use super::{USER_BY_ID, project_of};
+use super::super::{Error, answer_raw, body, sign_out_sql};
+use super::{USER_BY_ID, admin_user_json, project_of};
+use crate::crypto::sha256;
+use crate::db::pgwire::Statement;
 use crate::enduser::store::{self, KeyAccount, NewAccount};
+use crate::enduser::users::{ACCOUNT_ID, consented, events_sql};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{connect, signin, token};
+use crate::enduser::{connect, member, notices, signin, token};
 use crate::params;
 use crate::password;
 use crate::state::AppState;
+use crate::wsdb::{rows, statement};
 
 /// `app_metadata` past this is refused (docs/auth-parity.md section 4).
 const APP_METADATA_MAX_BYTES: usize = 1024;
@@ -46,8 +53,9 @@ pub(super) struct UserBody {
     pub phone: Option<String>,
     pub password: Option<String>,
     pub password_hash: Option<String>,
-    pub email_confirm: bool,
-    pub phone_confirm: bool,
+    /// `null` is "not given", as at GoTrue (Go's JSON), for every field.
+    pub email_confirm: Option<bool>,
+    pub phone_confirm: Option<bool>,
     pub user_metadata: Option<Value>,
     pub app_metadata: Option<Value>,
     pub ban_duration: Option<String>,
@@ -74,7 +82,7 @@ fn refused_fields(b: &UserBody) -> Result<(), Error> {
             return Err(bad("Only role and aud 'authenticated' exist: put roles of your app into app_metadata"));
         }
     }
-    if b.phone.as_deref().is_some_and(|p| !p.is_empty()) || b.phone_confirm {
+    if b.phone.as_deref().is_some_and(|p| !p.is_empty()) || b.phone_confirm == Some(true) {
         return Err(unprocessable("phone_provider_disabled", "Phone logins are disabled"));
     }
     if b.password.is_some() && b.password_hash.is_some() {
@@ -244,7 +252,7 @@ async fn create(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Box<serd
         scopes: super::super::SCOPE,
         preview: false,
         outside: None,
-        key: Some(KeyAccount { id, confirm: b.email_confirm, app_metadata: &app_metadata, banned_until }),
+        key: Some(KeyAccount { id, confirm: b.email_confirm == Some(true), app_metadata: &app_metadata, banned_until }),
     };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let Some(made) = store::create_account(&mut conn, &ctx.macs, &account).await? else {
@@ -266,6 +274,247 @@ async fn create(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Box<serd
     Ok(user.ok_or_else(Error::unavailable)?)
 }
 
+/// The codes and links of this project's API that wait for an address
+/// (`$3`, the client `$4`).
+const END_CODES: &str = "UPDATE auth_private.codes SET consumed_at = now() \
+     WHERE email = $3::text AND consumed_at IS NULL AND flow LIKE 'gotrue|%' \
+       AND (CASE WHEN flow LIKE 'gotrue|%' THEN substr(flow, 8)::jsonb ->> 'c' END) = $4::text \
+       AND $1::uuid IS NOT NULL AND $2::uuid IS NOT NULL";
+/// What waits for the account `$2` of `$1`: a sign-up, an address change,
+/// a re-authentication.
+const END_WAITING: &str = "DELETE FROM auth_private.challenges \
+     WHERE project_id = $1 AND user_id = $2 AND consumed_at IS NULL \
+       AND kind IN ('signup', 'email_change_current', 'email_change_new', 'reauthentication')";
+
+/// The addresses told today that a key changed their account: at most one
+/// mail a day and address. Keyed by a hash, so no address is kept here.
+static TOLD: LazyLock<Mutex<HashMap<[u8; 32], i64>>> = LazyLock::new(Mutex::default);
+
+fn first_today(address: &str) -> bool {
+    let day = OffsetDateTime::now_utc().unix_timestamp() / 86_400;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&sha256(address.as_bytes())[..32]);
+    TOLD.lock().is_ok_and(|mut told| {
+        told.retain(|_, d| *d == day);
+        told.insert(key, day) != Some(day)
+    })
+}
+
+/// A metadata object of `updateUserById` merged into `read` at the top
+/// level: `null` removes a key, `ours` are ignored. `None`: not an object.
+fn merged(read: &Value, patch: Option<&Value>, ours: &[&str]) -> Option<Value> {
+    let mut out = read.as_object().cloned().unwrap_or_default();
+    match patch {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (k, v) in map.iter().filter(|(k, _)| !ours.contains(&k.as_str())) {
+                if v.is_null() {
+                    out.remove(k);
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    Some(Value::Object(out))
+}
+
+/// The account `updateUserById` changes, read first.
+#[derive(Deserialize)]
+struct Current {
+    holder: Uuid,
+    email: Option<String>,
+    /// The holder is a person (it has an address of its own).
+    person: bool,
+    user_metadata: Value,
+    app_metadata: Value,
+    /// The new address has an account here already.
+    taken: bool,
+}
+
+/// `PUT /admin/users/{id}`: `updateUserById`. Everything is checked
+/// before anything is written; the writes are one transaction, the user
+/// is read in it.
+pub(super) async fn update_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    raw_body: Bytes,
+) -> Response {
+    match update(&state, &ctx, &id, &raw_body).await {
+        Ok(user) => answer_raw(StatusCode::OK, user),
+        Err(refused) => refused_answer(refused),
+    }
+}
+
+async fn update(
+    state: &AppState,
+    ctx: &Ctx,
+    id: &str,
+    raw_body: &[u8],
+) -> Result<Box<serde_json::value::RawValue>, Refused> {
+    let project = project_of(ctx)?;
+    let id = Uuid::try_parse(id)
+        .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
+    let b: UserBody = body(raw_body)?;
+    refused_fields(&b)?;
+    if b.password_hash.is_some() {
+        return Err(bad("password_hash is taken by createUser only").into());
+    }
+    let new_email = match b.email.as_deref().filter(|e| !e.is_empty()) {
+        None => None,
+        Some(raw) => Some(web::email(raw).ok_or(bad("Unable to validate email address: invalid format"))?),
+    };
+    let ban = ban_of(&b)?;
+    let password = b.password.as_deref().filter(|p| !p.is_empty());
+    let confirm = b.email_confirm == Some(true);
+    let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
+    let client = web::client_of(state, ctx, &api.project.project_ref).await?.ok_or_else(super::invalid_api_key)?;
+    let not_found = || Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found");
+
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let read = format!(
+        "SELECT jsonb_build_object('holder', c.user_id, 'email', c.email, 'person', u.email IS NOT NULL, \
+                                   'user_metadata', c.user_metadata, 'app_metadata', c.app_metadata, \
+                                   'taken', EXISTS (SELECT 1 FROM auth.consents o \
+                                                     WHERE o.project_id = $1 AND o.email = $3::text \
+                                                       AND o.user_id <> c.user_id)) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented}",
+        consented = consented("c"),
+    );
+    let current: Current =
+        conn.query_opt(&read, params![project, id, new_email.as_deref()]).await?.ok_or_else(not_found)?;
+    let new_email = new_email.filter(|new| current.email.as_deref() != Some(new.as_str()));
+    if new_email.is_some() && current.taken {
+        return Err(email_exists().into());
+    }
+    let user_metadata =
+        merged(&current.user_metadata, b.user_metadata.as_ref(), &[]).ok_or(bad("user_metadata must be an object"))?;
+    let app_metadata = merged(&current.app_metadata, b.app_metadata.as_ref(), &["provider", "providers"])
+        .ok_or(bad("app_metadata must be an object"))?;
+    if !token::user_metadata_fits(&user_metadata) {
+        return Err(unprocessable("validation_failed", "user_metadata is larger than 16 KiB").into());
+    }
+    if app_metadata.to_string().len() > APP_METADATA_MAX_BYTES {
+        return Err(unprocessable("validation_failed", "app_metadata is larger than 1 KiB").into());
+    }
+    let address = new_email.as_deref().or(current.email.as_deref()).unwrap_or("");
+    let hash = match password {
+        None => None,
+        Some(password) => {
+            let min = usize::try_from(client.row.password_min_length).unwrap_or(signin::PASSWORD_MIN);
+            let reasons = signin::weak_reasons(password, address, min);
+            if !reasons.is_empty() {
+                return Err(Refused::Weak(reasons, min));
+            }
+            Some(state.passwords.hash(password.to_owned()).await?)
+        }
+    };
+
+    // A new address: the account leaves its person first (rule 1), in a
+    // transaction of its own that only moves rows between holders.
+    let holder = match &new_email {
+        Some(_) if current.person => match member::leave(&mut conn, project, current.holder).await? {
+            member::Left::Holder(holder) => holder,
+            member::Left::Kept => current.holder,
+            member::Left::NoAccount => return Err(not_found().into()),
+        },
+        _ => current.holder,
+    };
+    let client_id = client.id();
+    let old = current.email.as_deref();
+    let take = "UPDATE auth.consents SET email = $3, is_anonymous = false, updated_at = now(), \
+                       confirmed_by = CASE WHEN $4::boolean THEN 'key' END, \
+                       email_confirmed_at = CASE WHEN $4::boolean THEN coalesce(email_confirmed_at, now()) \
+                                                 ELSE email_confirmed_at END \
+                 WHERE project_id = $1 AND user_id = $2";
+    // `email_confirm` alone: the project vouches; a sign-up that waits
+    // starts its password and metadata, unless two sign-ups contest it.
+    let start_signup = "WITH ch AS (UPDATE auth_private.challenges SET consumed_at = now() \
+                                     WHERE kind = 'signup' AND project_id = $1 AND user_id = $2 \
+                                       AND consumed_at IS NULL \
+                                    RETURNING password_hash, contested, data, created_at, expires_at), \
+                             newest AS (SELECT * FROM ch WHERE expires_at > now() AND NOT contested \
+                                         ORDER BY created_at DESC LIMIT 1), \
+                             meta AS (UPDATE auth.consents c \
+                                         SET user_metadata = c.user_metadata \
+                                                             || coalesce(n.data -> 'user_metadata', '{}'::jsonb) \
+                                        FROM newest n WHERE c.project_id = $1 AND c.user_id = $2 RETURNING 1) \
+         INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
+         SELECT $1, $2, n.password_hash FROM newest n WHERE n.password_hash IS NOT NULL \
+         ON CONFLICT (project_id, user_id) DO NOTHING";
+    let vouch = "UPDATE auth.consents SET email_confirmed_at = coalesce(email_confirmed_at, now()), \
+                        confirmed_by = 'key', updated_at = now() \
+                  WHERE project_id = $1 AND user_id = $2";
+    let set_password = "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+                        VALUES ($1, $2, $3, 'key') \
+                        ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'key', \
+                                                                        updated_at = now()";
+    let metadata = "UPDATE auth.consents SET user_metadata = $3::jsonb, app_metadata = $4::jsonb, updated_at = now() \
+                     WHERE project_id = $1 AND user_id = $2 \
+                       AND (user_metadata IS DISTINCT FROM $3::jsonb OR app_metadata IS DISTINCT FROM $4::jsonb)";
+    let set_ban = "UPDATE auth.consents SET banned_until = $3::timestamptz, updated_at = now() \
+                    WHERE project_id = $1 AND user_id = $2";
+    let sign_out = sign_out_sql();
+    let event = events_sql("user.updated", "c.project_id = $1 AND c.user_id = $2 AND c.updated_at = now()", false);
+    let answer = format!(
+        "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {no_session} \
+          WHERE c.project_id = $1 AND c.user_id = $2",
+        user = admin_user_json(),
+        no_session = super::NO_SESSION,
+    );
+    let nil = Uuid::nil();
+    let mut statements: Vec<Statement<'_>> = Vec::new();
+    if let Some(new) = &new_email {
+        statements.push(statement(END_CODES, params![project, holder, old, client_id]));
+        statements.push(statement(END_WAITING, params![project, holder]));
+        statements.push(statement(take, params![project, holder, new.as_str(), confirm]));
+    } else if confirm {
+        statements.push(statement(start_signup, params![project, holder]));
+        statements.push(statement(vouch, params![project, holder]));
+    }
+    if let Some(hash) = &hash {
+        statements.push(statement(set_password, params![project, holder, hash.as_str()]));
+        statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
+        statements.push(statement(END_WAITING, params![project, holder]));
+        statements.push(statement(END_CODES, params![project, holder, address, client_id]));
+    }
+    if b.user_metadata.is_some() || b.app_metadata.is_some() {
+        let (user, app) = (user_metadata.to_string(), app_metadata.to_string());
+        statements.push(statement(metadata, params![project, holder, user, app]));
+    }
+    if let Some(until) = ban {
+        statements.push(statement(set_ban, params![project, holder, until]));
+        if until.is_some() && hash.is_none() {
+            statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
+        }
+    }
+    statements.push(statement(&event, params![project, holder]));
+    statements.push(statement(&answer, params![project, holder]));
+    let results = match conn.run(&statements).await {
+        Ok(results) => results,
+        Err(err) if err.unique_violation().is_some() && new_email.is_some() => return Err(email_exists().into()),
+        Err(err) => return Err(err.into()),
+    };
+    crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
+    let user = results
+        .last()
+        .map(rows::<Box<serde_json::value::RawValue>>)
+        .transpose()?
+        .and_then(|r| r.into_iter().next())
+        .ok_or_else(not_found)?;
+    // Told at the address the account had: a new address, a new password.
+    let app = &client.branding.app_name;
+    if let Some(old) = old.filter(|_| new_email.is_some()).filter(|old| first_today(old)) {
+        notices::address_changed(state, &ctx.tenant, ctx.lang(None), old, app);
+    } else if let Some(to) = old.filter(|_| hash.is_some()).filter(|to| first_today(to)) {
+        notices::password_changed(state, &ctx.tenant, ctx.lang(None), to);
+    }
+    Ok(user)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +532,16 @@ mod tests {
         for wrong in ["", "h", "1", "1d", "1h30", "1..5h", "876601h", "none", ".h"] {
             assert_eq!(go_duration(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn metadata_merges_at_the_top_level_and_null_removes() {
+        let read = serde_json::json!({ "a": 1, "b": { "x": 1 }, "c": 3 });
+        let patch = serde_json::json!({ "b": { "y": 2 }, "c": null, "provider": "x" });
+        let out = merged(&read, Some(&patch), &["provider", "providers"]);
+        assert_eq!(out, Some(serde_json::json!({ "a": 1, "b": { "y": 2 } })));
+        assert_eq!(merged(&read, None, &[]), Some(read.clone()));
+        assert_eq!(merged(&read, Some(&serde_json::json!([1])), &[]), None);
     }
 
     #[test]

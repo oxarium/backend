@@ -42,7 +42,7 @@ mod write;
 /// router from this list, and the tests walk it.
 pub const ROUTES: &[(&str, &[Method])] = &[
     ("/auth/v1/admin/users", &[Method::GET, Method::POST]),
-    ("/auth/v1/admin/users/{id}", &[Method::GET]),
+    ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT]),
     // The providers are the workspace's (docs/auth-parity.md section 5).
     ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
     // Factors, passkeys, OAuth clients, SSO and the audit come later.
@@ -69,7 +69,7 @@ pub struct AdminKey {
 fn handlers(path: &str) -> MethodRouter<AppState> {
     match path {
         "/auth/v1/admin/users" => get(list_users).post(write::create_user),
-        "/auth/v1/admin/users/{id}" => get(get_user_by_id),
+        "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user),
         "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),
         _ => any(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found").into_response() }),
     }
