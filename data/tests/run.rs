@@ -1,6 +1,6 @@
 //! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing
 //! tested without it): a broken connection (a read once more, a write not), statements that went
-//! bad, and the deadline's cancel.
+//! bad, the deadline's cancel, and the schema cache loaded through the pool.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -144,6 +144,28 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     assert_eq!(&busy[..], b"0", "the query ended and its connection is not handed on");
     eprintln!("deadline: {took:?} from start to the answer");
 
+    // The schema cache through the same pool: the version first, the roles' own timeouts.
+    let roles = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        DO $$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        DO $$BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        DO $$BEGIN CREATE ROLE run_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        ALTER SCHEMA run_test OWNER TO run_owner; GRANT USAGE ON SCHEMA run_test TO anon, service_role; \
+        GRANT SELECT ON run_test.t TO anon, service_role; \
+        CREATE TABLE run_test.open_t (id int8 PRIMARY KEY); ALTER TABLE run_test.open_t ENABLE ROW LEVEL SECURITY; \
+        GRANT SELECT ON run_test.open_t TO anon; \
+        ALTER ROLE anon SET statement_timeout = '5s'";
+    assert!(admin.simple(roles).await.unwrap().is_none(), "roles");
+    let schemas = ["run_test".to_owned(), "auth".to_owned()];
+    let cache = oxa_data::cache::load(&pool, &cancel, &schemas, Instant::now() + second).await.unwrap();
+    assert_eq!(cache.version.as_deref(), Some(&b"e:1"[..]));
+    assert!(cache.anon.find("run_test", "open_t").is_some());
+    assert!(cache.anon.find("run_test", "t").is_none(), "no RLS: closed to anon");
+    assert!(cache.service_role.find("run_test", "t").is_some());
+    assert!(cache.authenticated.find("run_test", "open_t").is_none(), "no grant, no USAGE");
+    assert_eq!(cache.timeouts.anon, Some(5000));
+    assert_eq!(cache.timeouts.authenticated, None);
+
+    admin.simple("ALTER ROLE anon RESET statement_timeout").await.unwrap();
     admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
     admin.close().await.unwrap();
 }
