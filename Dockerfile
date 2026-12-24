@@ -26,10 +26,14 @@ FROM chef AS builder
 ARG PROFILE_GENERATE=
 ARG LINKER=/build/release/ordered-gcc
 ARG STRIP=true
+# CFLAGS: ring builds its C and assembler parts with debug information, which this image's
+# assembler compresses, and the toolchain's lld (built without zlib) refuses compressed sections
+# even when it is to drop them.
 ENV CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0 \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=${LINKER} \
     CARGO_PROFILE_RELEASE_STRIP=${STRIP} \
+    CFLAGS=-gz=none \
     RUSTFLAGS=${PROFILE_GENERATE:+-Cprofile-generate=/var/lib/oxarium-profile}
 # The linker before the dependencies (the list comes with the sources, so that a
 # new list does not rebuild them).
