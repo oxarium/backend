@@ -194,7 +194,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     if out.over_budget {
                         continue;
                     }
-                    uncharged += body.len();
+                    uncharged += body.len() + size_of::<Bytes>();
                     out.rows.push(body);
                     if let Some(r) = rows
                         && uncharged >= crate::budget::PART

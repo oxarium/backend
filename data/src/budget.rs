@@ -148,8 +148,8 @@ pub enum BodyError {
     Broken,
 }
 
-/// Reads a body of at most `max` bytes by `until`, charging what arrives; room is waited for until
-/// `room_until` each time.
+/// Reads a body of at most `max` bytes by `until`, charging what it takes; room is waited for at
+/// most `room_until` each time.
 pub async fn read_body<B>(
     budget: &Budget,
     project: &Arc<Semaphore>,
@@ -163,13 +163,13 @@ where
 {
     let mut body = std::pin::pin!(body);
     let mut held = Charge::default();
-    let mut parts: Vec<Bytes> = Vec::new();
-    let mut len = 0usize;
+    let mut all: Vec<u8> = Vec::new();
     loop {
-        // Room for the next part before reading it.
-        let ask = PART.min(max + 1 - len.min(max));
-        let room = budget.charge(Some(project), ask, Instant::now() + room_until).await.ok_or(BodyError::NoRoom)?;
-        let mut room = Some(room);
+        // Room for the next part before it is read: one that waits leaves it in the socket. A byte
+        // more than `max` never fits, so a buffer of `max` needs none to see the end.
+        if all.len() == all.capacity() && all.len() < max {
+            grow(budget, project, &mut all, &mut held, 1, max, room_until).await?;
+        }
         let frame = match tokio::time::timeout_at(until, body.as_mut().frame()).await {
             Err(_) => return Err(BodyError::Late),
             Ok(None) => break,
@@ -177,37 +177,37 @@ where
             Ok(Some(Ok(frame))) => frame,
         };
         let Ok(data) = frame.into_data() else { continue };
-        len += data.len();
-        if len > max {
+        if data.len() > max - all.len() {
             return Err(BodyError::TooLarge);
         }
-        let mut have = room.take().unwrap_or_default();
-        if data.len() > have.bytes() {
-            // A part larger than asked for (it is here already): charge the rest.
-            let more = budget
-                .charge(Some(project), data.len() - have.bytes(), Instant::now() + room_until)
-                .await
-                .ok_or(BodyError::NoRoom)?;
-            have.merge(more);
-        } else {
-            let spare = have.bytes() - data.len();
-            have.give_back(spare);
+        if data.len() > all.capacity() - all.len() {
+            grow(budget, project, &mut all, &mut held, data.len(), max, room_until).await?;
         }
-        held.merge(have);
-        parts.push(data);
+        // Copied, never kept: a part is a piece of the connection's read buffer, and a few bytes
+        // of it would hold all of that buffer.
+        all.extend_from_slice(&data);
     }
-    let bytes = match parts.len() {
-        0 => Bytes::new(),
-        1 => parts.pop().unwrap_or_default(),
-        _ => {
-            let mut all = bytes::BytesMut::with_capacity(len);
-            for p in &parts {
-                all.extend_from_slice(p);
-            }
-            all.freeze()
-        }
-    };
-    Ok((bytes, held))
+    Ok((Bytes::from(all), held))
+}
+
+/// Makes room for `more` bytes in a body's buffer (at most `max` in all). The charge is what the
+/// buffer takes, not what is in it: at most a quarter more, or a [`PART`].
+async fn grow(
+    budget: &Budget,
+    project: &Arc<Semaphore>,
+    all: &mut Vec<u8>,
+    held: &mut Charge,
+    more: usize,
+    max: usize,
+    wait: Duration,
+) -> Result<(), BodyError> {
+    let step = more.max(PART).max(all.capacity() / 4);
+    let size = (all.len() + step).min(max).max(all.len() + more);
+    let charge =
+        budget.charge(Some(project), size - held.bytes(), Instant::now() + wait).await.ok_or(BodyError::NoRoom)?;
+    held.merge(charge);
+    all.reserve_exact(size - all.len());
+    Ok(())
 }
 
 /// What a connection has taken of its answers but not yet written to its socket: charged until
@@ -403,13 +403,46 @@ mod tests {
         let body = http_body_util::Full::new(Bytes::from(vec![7u8; 100 << 10]));
         let until = Instant::now() + Duration::from_secs(1);
         let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
-        assert_eq!((bytes.len(), charge.bytes()), (100 << 10, 100 << 10));
-        assert_eq!(budget.free(), (1 << 20) - (100 << 10));
+        assert_eq!(bytes.len(), 100 << 10);
+        assert!((100 << 10..=125 << 10).contains(&charge.bytes()), "a quarter more at most: {}", charge.bytes());
+        assert_eq!(budget.free(), (1 << 20) - charge.bytes());
         drop(charge);
+        // Exactly `max` is taken, a byte more is not.
+        let full = http_body_util::Full::new(Bytes::from(vec![7u8; 100 << 10]));
+        assert!(read_body(&budget, &a, full, 100 << 10, until, Duration::from_millis(50)).await.is_ok());
         let big = http_body_util::Full::new(Bytes::from(vec![7u8; 200 << 10]));
         let err = read_body(&budget, &a, big, 100 << 10, until, Duration::from_millis(50)).await.err();
         assert_eq!(err, Some(BodyError::TooLarge));
         assert_eq!(budget.free(), 1 << 20, "nothing held after a refusal");
+    }
+
+    /// Bodies whose parts are a few bytes each, every one a piece of a large buffer.
+    #[tokio::test]
+    async fn small_parts_of_large_buffers_are_not_kept() {
+        let budget = Budget::new(1 << 20);
+        let a = budget.project();
+        let buffers: Vec<Bytes> = (0..3000).map(|_| Bytes::from(vec![b'x'; 64])).collect();
+        let parts = buffers.iter().map(|b| Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(b.slice(..10))));
+        let body = Parts(parts.collect::<Vec<_>>().into_iter());
+        let until = Instant::now() + Duration::from_secs(5);
+        let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
+        assert_eq!(bytes.len(), 30_000);
+        assert!(charge.bytes() >= 30_000 && charge.bytes() <= 30_000 + PART, "{}", charge.bytes());
+        assert!(buffers.iter().all(Bytes::is_unique), "nothing holds the buffers");
+    }
+
+    struct Parts(std::vec::IntoIter<Result<hyper::body::Frame<Bytes>, std::convert::Infallible>>);
+
+    impl hyper::body::Body for Parts {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.0.next())
+        }
     }
 
     #[tokio::test]

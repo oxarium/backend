@@ -101,6 +101,11 @@ fn status_mib(field: &str) -> u64 {
     kib / 1024
 }
 
+/// The peak counts from here (`5`: reset VmHWM to VmRSS).
+fn new_peak() {
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+}
+
 fn open_files_limit() -> usize {
     let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
     let line = limits.lines().find(|l| l.starts_with("Max open files")).unwrap();
@@ -172,9 +177,9 @@ fn keep_asking_b(addr: SocketAddr, stop: Arc<AtomicBool>) -> tokio::task::JoinHa
 /// The body every slow sender sends from: one buffer for all of them.
 static PIECE: [u8; 4096] = [b' '; 4096];
 
-/// Announces a 1 MiB body and sends 4 KiB of it every 100 ms until the server answers or closes;
-/// the status it answered (0: none).
-async fn slow_sender(addr: SocketAddr, key: Option<&'static str>, sent: Arc<AtomicUsize>) -> u16 {
+/// Announces a 1 MiB body, sends the first `at_once` bytes of it as fast as they are taken and then
+/// 4 KiB every 100 ms until the server answers or closes; the status it answered (0: none).
+async fn slow_sender(addr: SocketAddr, key: Option<&'static str>, at_once: usize, sent: Arc<AtomicUsize>) -> u16 {
     let Ok(mut s) = TcpStream::connect(addr).await else { return 0 };
     let key = key.map(|k| format!("apikey: {k}\r\n")).unwrap_or_default();
     let head = format!(
@@ -194,7 +199,9 @@ async fn slow_sender(addr: SocketAddr, key: Option<&'static str>, sent: Arc<Atom
             }
             total += PIECE.len();
             sent.fetch_add(PIECE.len(), Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if total >= at_once {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         std::future::pending::<()>().await;
     };
@@ -311,14 +318,20 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
     whole_again(&service, "before").await;
     eprintln!("before: VmRSS {} MiB, VmHWM {} MiB", status_mib("VmRSS:"), status_mib("VmHWM:"));
 
-    // 1 and 2: slow bodies, without a key and with A's publishable key.
-    for (what, key) in [("no key", None), ("A's publishable key", Some("pka"))] {
+    let mut over = Vec::new();
+    // 1 and 2: slow bodies, without a key and with A's publishable key; then the first half at once.
+    for (what, key, at_once) in [
+        ("no key", None, 0),
+        ("A's publishable key", Some("pka"), 0),
+        ("A's publishable key, half at once", Some("pka"), 512 << 10),
+    ] {
+        new_peak();
         let stop = Arc::new(AtomicBool::new(false));
         let b = keep_asking_b(addr, stop.clone());
         let sent = Arc::new(AtomicUsize::new(0));
         let mut senders = tokio::task::JoinSet::new();
         for _ in 0..attackers {
-            senders.spawn(slow_sender(addr, key, sent.clone()));
+            senders.spawn(slow_sender(addr, key, at_once, sent.clone()));
         }
         let mut statuses = Vec::new();
         let all = async {
@@ -339,14 +352,20 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
         let planned = statuses.iter().filter(|s| matches!(s, 200 | 201)).count();
         assert_eq!(planned, 0, "{what}: an unfinished body was planned");
         if key.is_none() {
-            assert!(statuses.iter().all(|s| *s == 401), "{what}: {}", tally(&statuses));
+            // 0: closed while the client was still sending, which can overtake the answer.
+            let lost = statuses.iter().filter(|s| **s == 0).count();
+            let refused = statuses.iter().filter(|s| **s == 401).count();
+            assert!(lost <= attackers / 50 && lost + refused == attackers, "{what}: {}", tally(&statuses));
         }
         check_b(what, &answers);
-        assert!(status_mib("VmHWM:") < LIMIT_MIB, "{what}: the process went over {LIMIT_MIB} MiB");
+        if status_mib("VmHWM:") >= LIMIT_MIB {
+            over.push(what);
+        }
         whole_again(&service, what).await;
     }
 
     // 3: large pages that nobody reads; past 30 s their connections are closed.
+    new_peak();
     let stop = Arc::new(AtomicBool::new(false));
     let b = keep_asking_b(addr, stop.clone());
     let quiet = UNREAD + Duration::from_secs(5);
@@ -376,8 +395,11 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
     assert!(statuses.contains(&503), "the budget turned some pages away");
     assert_eq!(stuck_open, 0, "an answer not taken for {UNREAD:?} keeps its connection");
     check_b("pages not read", &answers);
-    assert!(status_mib("VmHWM:") < LIMIT_MIB, "pages: the process went over {LIMIT_MIB} MiB");
+    if status_mib("VmHWM:") >= LIMIT_MIB {
+        over.push("pages not read");
+    }
     whole_again(&service, "pages not read").await;
+    assert!(over.is_empty(), "the process went over {LIMIT_MIB} MiB: {over:?}");
 
     admin.simple("DROP SCHEMA atk CASCADE").await.unwrap();
     admin.close().await.unwrap();
