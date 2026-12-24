@@ -53,7 +53,7 @@ impl Cancel for DirectCancel {
 
 struct Straight {
     addr: String,
-    cancel: DirectCancel,
+    cancel: Arc<DirectCancel>,
 }
 
 impl Connect for Straight {
@@ -64,8 +64,8 @@ impl Connect for Straight {
         Direct { addr: self.addr.clone() }
     }
 
-    fn canceller(&self) -> &DirectCancel {
-        &self.cancel
+    fn canceller(&self) -> Arc<DirectCancel> {
+        self.cancel.clone()
     }
 }
 
@@ -132,7 +132,7 @@ async fn a_request_goes_from_its_address_to_its_rows() {
     assert!(admin.simple(&embed).await.unwrap().is_none(), "embed cap");
 
     let revocations = Arc::new(RwLock::new(Revocations::new()));
-    let connect = Straight { addr: addr.clone(), cancel: DirectCancel { addr: addr.clone() } };
+    let connect = Straight { addr: addr.clone(), cancel: Arc::new(DirectCancel { addr: addr.clone() }) };
     let service = Service::new(connect, revocations.clone());
     let anon = [("apikey", "pk1")];
 

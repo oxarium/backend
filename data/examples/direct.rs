@@ -59,7 +59,7 @@ impl Cancel for DirectCancel {
 struct Straight {
     addr: String,
     login: String,
-    cancel: DirectCancel,
+    cancel: Arc<DirectCancel>,
 }
 
 impl Connect for Straight {
@@ -71,8 +71,8 @@ impl Connect for Straight {
         Direct { addr: self.addr.clone(), login: self.login.clone(), database }
     }
 
-    fn canceller(&self) -> &DirectCancel {
-        &self.cancel
+    fn canceller(&self) -> Arc<DirectCancel> {
+        self.cancel.clone()
     }
 }
 
@@ -116,7 +116,7 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
         .write()
         .unwrap()
         .apply(serde_json::from_value::<Answer>(json!({ "seq": 0, "entries": [] })).unwrap(), 0);
-    let connect = Straight { addr: pg.clone(), login, cancel: DirectCancel { addr: pg } };
+    let connect = Straight { addr: pg.clone(), login, cancel: Arc::new(DirectCancel { addr: pg }) };
     let service = Arc::new(Service::new(connect, revocations).with_pool_data(pool));
     service.set_routes(Routes::new(snapshot));
     let listener = tokio::net::TcpListener::bind(listen).await.unwrap();

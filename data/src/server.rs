@@ -73,9 +73,10 @@ impl Login {
 /// What opens the connections of a database (through the DB routers in the service).
 pub trait Connect: Send + Sync + 'static {
     type D: Dial;
-    type C: Cancel;
+    type C: Cancel + 'static;
     fn dialer(&self, db_ref: &str, login: Login) -> Self::D;
-    fn canceller(&self) -> &Self::C;
+    /// Shared: a request's task holds it while the request runs.
+    fn canceller(&self) -> Arc<Self::C>;
 }
 
 struct Db<D: Dial> {
@@ -225,7 +226,7 @@ impl<C: Connect> Service<C> {
             return Ok(c);
         }
         db.stale.store(false, Ordering::Release);
-        let loaded = cache::load(&db.user, self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
+        let loaded = cache::load(&db.user, &*self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
             .await
             .map_err(|e| {
                 db.stale.store(true, Ordering::Release);
@@ -518,34 +519,51 @@ impl<C: Connect> Service<C> {
         let headers_text = request_headers(headers);
         let cookies_text = request_cookies(headers);
         let search_path = search_path(&schema);
-        let settings = crate::pipeline::Settings {
-            role: caller.role(),
-            claims: &claims_text,
-            sub,
-            method: method.as_str(),
-            path,
-            headers: &headers_text,
-            cookies: &cookies_text,
-            statement_timeout_ms: timeout_ms,
-            search_path: &search_path,
-            work_mem: "4MB",
-            // A call runs read-only unless it is a POST of a volatile function.
-            read_only: called.map_or(!writes, |(_, volatile)| !(writes && volatile)),
-        };
-        let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
-        let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
+        // A call runs read-only unless it is a POST of a volatile function.
+        let read_only = called.map_or(!writes, |(_, volatile)| !(writes && volatile));
+        let write = called.map_or(writes, |(_, volatile)| writes && volatile);
+        let role_name = caller.role();
+        let (sub, method_name, path) = (sub.to_owned(), method.as_str().to_owned(), path.to_owned());
         let started = Instant::now();
-        let request = RunRequest {
-            settings,
-            sql: &plan.sql,
-            types: &types,
-            params: &values,
-            write: called.map_or(writes, |(_, volatile)| writes && volatile),
-            queue: started + QUEUE_WAIT,
-            deadline: started + Duration::from_millis(timeout_ms) + CANCEL_AFTER,
+        let (queue, deadline) = (started + QUEUE_WAIT, started + Duration::from_millis(timeout_ms) + CANCEL_AFTER);
+        let pool = if role == Role::Service { db.service.clone() } else { db.user.clone() };
+        let cancel = self.connect.canceller();
+        let (db_run, cache_version) = (db.clone(), cache.version.clone());
+        // Once taken, a connection finishes its request in a task of its own, even when the client
+        // goes away meanwhile (hyper then drops this future): it goes back to the pool clean instead
+        // of being closed mid-exchange, and a write that was sent runs to its end. The deadline still
+        // bounds it.
+        let task = tokio::spawn(async move {
+            let settings = crate::pipeline::Settings {
+                role: role_name,
+                claims: &claims_text,
+                sub: &sub,
+                method: &method_name,
+                path: &path,
+                headers: &headers_text,
+                cookies: &cookies_text,
+                statement_timeout_ms: timeout_ms,
+                search_path: &search_path,
+                work_mem: "4MB",
+                read_only,
+            };
+            let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
+            let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
+            let request =
+                RunRequest { settings, sql: &plan.sql, types: &types, params: &values, write, queue, deadline };
+            let ran = run(&pool, &*cancel, &request).await;
+            if let Ok(ran) = &ran
+                && (ran.version.as_ref().is_some_and(|v| cache_version.as_ref() != Some(v))
+                    || ran.outcome.schema_changed)
+            {
+                db_run.stale.store(true, Ordering::Release);
+            }
+            ran
+        });
+        let Ok(ran) = task.await else {
+            return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "PGRST000", "the request's task failed".into()));
         };
-        let pool = if role == Role::Service { &db.service } else { &db.user };
-        let ran = match run(pool, self.connect.canceller(), &request).await {
+        let ran = match ran {
             Ok(ran) => ran,
             // No connection within the queue's wait, or none could be opened.
             Err(Failure::Unavailable(_)) => return Err(unavailable(2)),
@@ -558,14 +576,6 @@ impl<C: Connect> Service<C> {
                 ));
             }
         };
-        if let Some(v) = &ran.version
-            && cache.version.as_ref() != Some(v)
-        {
-            db.stale.store(true, Ordering::Release);
-        }
-        if ran.outcome.schema_changed {
-            db.stale.store(true, Ordering::Release);
-        }
         if let Err(e) = &ran.outcome.answered {
             return Err(server_error(e, role));
         }

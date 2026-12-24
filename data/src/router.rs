@@ -84,12 +84,12 @@ impl Cancel for RouterCancel {
 
 pub struct Routers {
     shared: Arc<Shared>,
-    cancel: RouterCancel,
+    cancel: Arc<RouterCancel>,
 }
 
 impl Routers {
     pub fn new(shared: Arc<Shared>) -> Self {
-        Self { cancel: RouterCancel { shared: shared.clone() }, shared }
+        Self { cancel: Arc::new(RouterCancel { shared: shared.clone() }), shared }
     }
 }
 
@@ -101,7 +101,7 @@ impl Connect for Routers {
         RouterDial { shared: self.shared.clone(), db_ref: db_ref.to_owned(), login }
     }
 
-    fn canceller(&self) -> &RouterCancel {
-        &self.cancel
+    fn canceller(&self) -> Arc<RouterCancel> {
+        self.cancel.clone()
     }
 }
