@@ -1,0 +1,4 @@
+{
+  "about": "Differences between PostgREST v14.18 and oxa-data on data/conformance/requests.txt that are known, each with its reason. A difference not listed here fails the conformance run, and so does an entry that no difference needs any more. request is the line of requests.txt, or its beginning when it ends with *; field is status, content-range, content-type, body or * (the default). Narrow an entry, or remove it, as soon as the request it covers conforms.",
+  "differences": []
+}

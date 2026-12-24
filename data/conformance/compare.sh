@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# The same requests to oxa-data and to PostgREST (data/conformance/requests.txt), the answers
+# compared: status, Content-Range, media type and body (JSON with its keys sorted, else as is).
+# A difference that known-differences.json does not list fails the run, and so does an entry that
+# no difference needs any more.
+#
+# compare.sh <oxa-data base url> <postgrest base url> <requests> <known differences> <out dir>
+set -euo pipefail
+OXA=$1 PGRST=$2 REQUESTS=$3 KNOWN=$4 OUT=$5
+mkdir -p "$OUT"
+: > "$OUT/differences.txt"
+: > "$OUT/answers.txt"
+
+# The known differences, one "request<TAB>field" a line: a request is the line of requests.txt, or
+# its beginning when it ends with *; a field is status, content-range, content-type, body or *.
+mapfile -t known < <(jq -r '.differences[] | [.request, (.field // "*")] | @tsv' "$KNOWN")
+declare -A used=()
+
+encode() { # what curl would send raw and a server may refuse: spaces, quotes, brackets
+  sed -e 's/ /%20/g' -e 's/"/%22/g' -e 's/\\/%5C/g' -e 's/{/%7B/g' -e 's/}/%7D/g' \
+      -e 's/\[/%5B/g' -e 's/\]/%5D/g' -e 's/\^/%5E/g' -e 's/|/%7C/g' <<< "$1"
+}
+
+ask() { # server base method target headers… → "status<TAB>content-range<TAB>media type" and the body in $tmp/body
+  local base=$1 method=$2 target=$3; shift 3
+  local args=(-s -o "$tmp/body" -D "$tmp/head" -w '%{http_code}' --globoff --max-time 20)
+  if [ "$method" = HEAD ]; then args+=(--head); else args+=(-X "$method"); fi
+  local status
+  status=$(curl "${args[@]}" "$@" "$base$target") || true
+  local range type
+  range=$(tr -d '\r' < "$tmp/head" | awk -F': ' 'tolower($1) == "content-range" { print $2 }' | tail -1)
+  type=$(tr -d '\r' < "$tmp/head" | awk -F': ' 'tolower($1) == "content-type" { print $2 }' | tail -1 | cut -d';' -f1)
+  if [ "$method" = HEAD ]; then : > "$tmp/body"; fi
+  printf '%s\t%s\t%s' "$status" "$range" "$type"
+}
+
+body() { # the body as compared
+  if jq -e . "$1" > /dev/null 2>&1; then jq -cS . "$1"; else cat "$1"; fi
+}
+
+is_known() { # request field
+  local i req field
+  for i in "${!known[@]}"; do
+    IFS=$'\t' read -r req field <<< "${known[$i]}"
+    if [[ ($1 == "$req" || ($req == *'*' && $1 == "${req%'*'}"*)) && ($field == '*' || $2 == "$field") ]]; then
+      used[$i]=1
+      return 0
+    fi
+  done
+  return 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+total=0 same=0 listed=0 new=0
+while IFS= read -r line || [ -n "$line" ]; do
+  [[ -z $line || $line == \#* ]] && continue
+  total=$((total + 1))
+  rest=$line parts=()
+  while [[ $rest == *" ## "* ]]; do parts+=("${rest%% ## *}"); rest=${rest#* ## }; done
+  parts+=("$rest")
+  request=${parts[0]} method=${request%% *} target=${request#* }
+  headers=()
+  for h in "${parts[@]:1}"; do headers+=(-H "$h"); done
+  target=$(encode "$target")
+
+  IFS=$'\t' read -r o_status o_range o_type <<< "$(ask "$OXA" "$method" "$target" -H 'Host: bench.local' -H 'apikey: bench' "${headers[@]}")"
+  o_body=$(body "$tmp/body")
+  IFS=$'\t' read -r p_status p_range p_type <<< "$(ask "$PGRST" "$method" "$target" "${headers[@]}")"
+  p_body=$(body "$tmp/body")
+  printf '%s\n  oxa-data:  %s %s %s %.300s\n  postgrest: %s %s %s %.300s\n' "$request" \
+    "$o_status" "${o_range:--}" "${o_type:--}" "$o_body" "$p_status" "${p_range:--}" "${p_type:--}" "$p_body" >> "$OUT/answers.txt"
+
+  differs=()
+  [ "$o_status" = "$p_status" ] || differs+=(status)
+  [ "$o_range" = "$p_range" ] || differs+=(content-range)
+  [ "$o_type" = "$p_type" ] || differs+=(content-type)
+  [ "$o_body" = "$p_body" ] || differs+=(body)
+  if [ ${#differs[@]} = 0 ]; then same=$((same + 1)); continue; fi
+  unlisted=()
+  for f in "${differs[@]}"; do is_known "$request" "$f" || unlisted+=("$f"); done
+  if [ ${#unlisted[@]} = 0 ]; then listed=$((listed + 1)); tag=known; else new=$((new + 1)); tag="NEW (${unlisted[*]})"; fi
+  printf '%s: %s\n  oxa-data:  %s %s %s %.600s\n  postgrest: %s %s %s %.600s\n' "$tag" "$request" \
+    "$o_status" "${o_range:--}" "${o_type:--}" "$o_body" "$p_status" "${p_range:--}" "${p_type:--}" "$p_body" \
+    >> "$OUT/differences.txt"
+done < "$REQUESTS"
+
+stale=0
+for i in "${!known[@]}"; do
+  if [ -z "${used[$i]:-}" ]; then
+    stale=$((stale + 1))
+    printf 'STALE: no difference needs %s\n' "${known[$i]}" >> "$OUT/differences.txt"
+  fi
+done
+grep -v '^  ' "$OUT/differences.txt" | sed 's/^/  /' || true
+echo "conformance: $total requests, $same the same, $listed known differences, $new new, $stale stale entries"
+[ "$new" = 0 ] && [ "$stale" = 0 ]

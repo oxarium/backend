@@ -1,0 +1,192 @@
+# The requests of the conformance run: each goes to oxa-data and to PostgREST 14.18, and the status,
+# the Content-Range, the media type and the body are compared (compare.sh). One per line:
+# METHOD path?query, then " ## Header: value" for each header. Lines starting with # are comments.
+
+# --- Every operator
+GET /authors?id=eq.3
+GET /authors?select=id&id=neq.3&order=id
+GET /authors?select=id&id=gt.15&order=id
+GET /authors?select=id&id=gte.18&order=id
+GET /authors?select=id&id=lt.3&order=id
+GET /authors?select=id&id=lte.2&order=id
+GET /authors?select=id,name&name=like.*a*&order=id
+GET /authors?select=id,name&name=ilike.*A*&order=id
+GET /authors?select=id,name&name=like.Ada%25&order=id
+GET /authors?select=id,name&name=match.^[AB]&order=id
+GET /authors?select=id,name&name=imatch.^[ab]&order=id
+GET /authors?select=id,name&name=in.(Ada,Bo,Nobody)&order=id
+GET /authors?select=id&id=in.(1,2,3)&order=id
+GET /authors?select=id&id=in.()&order=id
+GET /reviews?select=id&body=in.("review 4 with \"quotes\", commas and (parens)",x)&order=id
+GET /authors?select=id,nick&nick=is.null&order=id
+GET /authors?select=id&nick=not.is.null&order=id
+GET /authors?select=id&alive=is.true&order=id
+GET /authors?select=id&alive=is.false&order=id
+GET /authors?select=id&alive=is.unknown&order=id
+GET /authors?select=id&alive=is.TRUE&order=id
+GET /authors?select=id,nick&nick=isdistinct.n1&order=id
+GET /authors?select=id&id=not.eq.1&order=id
+GET /authors?select=id&id=not.in.(1,2)&order=id
+GET /authors?select=id,name&name=like(any).{A*,B*}&order=id
+GET /authors?select=id,name&name=like(all).{A*,*a}&order=id
+GET /authors?select=id&id=eq(any).{1,5,9}&order=id
+GET /authors?select=id&id=gt(all).{3,17}&order=id
+GET /authors?select=id,tags&tags=cs.{poetry}&order=id
+GET /authors?select=id,tags&tags=cd.{poetry,prose,drama}&order=id
+GET /authors?select=id,tags&tags=ov.{drama,essay}&order=id
+GET /authors?select=id,scores&scores=cs.{1,2}&order=id
+GET /authors?select=id&meta=cs.{"kind":"poet"}&order=id
+GET /authors?select=id&meta=cd.{"kind":"poet","score":1,"nested":{"deep":"v1"},"list":[1,2],"x":1}&order=id
+GET /books?select=id,pages&pages=sl.[600,700)&order=id&limit=5
+GET /books?select=id,pages&pages=sr.[500,550)&order=id&limit=5
+GET /books?select=id,pages&pages=nxr.[100,200)&order=id&limit=5
+GET /books?select=id,pages&pages=nxl.[300,400)&order=id&limit=5
+GET /books?select=id,pages&pages=adj.[0,100)&order=id
+GET /books?select=id,pages&pages=ov.[95,105)&order=id
+GET /books?select=id,pages&pages=cs.150&order=id
+GET /books?select=id,pages&pages=cs.[150,160)&order=id
+GET /books?select=id,sold&sold=ov.[2020-03-01,2020-03-10)&order=id
+GET /books?select=id&doc=fts.cat&order=id
+GET /books?select=id&doc=fts(english).cats&order=id
+GET /books?select=id&doc=plfts.black cat&order=id
+GET /books?select=id&doc=phfts(english).the black cat&order=id
+GET /books?select=id&doc=wfts.cat or dog&order=id
+GET /books?select=id&doc=not.fts.cat&order=id
+GET /books?select=id,title&title=fts.cat&order=id
+GET /books?select=id,title&title=fts(simple).cat&order=id
+
+# --- and / or / not
+GET /authors?select=id&or=(id.eq.1,id.eq.2)&order=id
+GET /authors?select=id&and=(id.gte.2,id.lte.4)&order=id
+GET /authors?select=id&or=(id.eq.1,and(id.gt.5,id.lt.7))&order=id
+GET /authors?select=id&not.or=(id.lt.18,id.eq.20)&order=id
+GET /authors?select=id&or=(nick.is.null,name.like.B*)&order=id
+GET /authors?select=id&or=(tags.cs.{drama},scores.cs.{4})&order=id
+GET /authors?select=id&or=(name.in.(Ada,Bo),id.eq.20)&order=id
+GET /authors?select=id&or=(meta->>kind.eq.poet,id.eq.1)&order=id
+GET /authors?select=id&id=gte.2&or=(id.eq.2,id.eq.3,id.eq.9)&order=id
+GET /authors?select=id&or=(id.eq.1,id.not.lt.19)&order=id
+
+# --- JSON paths and casts
+GET /authors?select=id,meta->kind&order=id&limit=3
+GET /authors?select=id,meta->>kind&order=id&limit=3
+GET /authors?select=id,kind:meta->>kind&order=id&limit=3
+GET /authors?select=id,meta->nested->>deep&order=id&limit=3
+GET /authors?select=id,meta->list->0&order=id&limit=3
+GET /authors?select=id,meta->list->>-1&order=id&limit=3
+GET /authors?select=id&meta->>kind=eq.poet&order=id
+GET /authors?select=id&meta->score=gt.5&order=id
+GET /authors?select=id&meta->nested->>deep=like.v1*&order=id
+GET /books?select=id,data->g,data->>even&order=id&limit=3
+GET /books?select=id&data->>even=eq.true&order=id&limit=5
+GET /authors?select=id,rating::text&order=id&limit=3
+GET /authors?select=id::text,born::text&order=id&limit=3
+GET /authors?select=id,score:meta->score::int&order=id&limit=3
+GET /authors?select=id,address&order=id&limit=2
+GET /authors?select=id,address->>city&order=id&limit=3
+GET /authors?select=id&address->>city=eq.Oslo&order=id
+GET /authors?select=id,tags->0,scores->1&order=id&limit=3
+
+# --- select, aliases, quoted names, types
+GET /authors?order=id&limit=2
+GET /authors?select=*&order=id&limit=2
+GET /authors?select=ident:id,full:name&order=id&limit=2
+GET /authors?select=id,%22Display%20Name%22&order=id&limit=2
+GET /Weird%20Names?order=%22Some%20Col%22
+GET /Weird%20Names?select=%22Some%20Col%22,%22a.b%22&%22a.b%22=eq.one
+GET /Weird%20Names?select=%22with%22%22quote%22,UPPER&%22UPPER%22=gte.15
+GET /books?select=id,price,pages,sold,doc,isbn&order=id&limit=2
+GET /authors?select=id,born,alive,rating,tags,scores&order=id&limit=3
+GET /book_titles?order=id&limit=3
+GET /book_titles?select=id,author&author=like.Ada*&order=id
+
+# --- order, limit, offset
+GET /authors?select=id,name&order=name.desc&limit=5
+GET /authors?select=id,nick&order=nick.asc.nullsfirst,id&limit=6
+GET /authors?select=id,nick&order=nick.desc.nullslast,id&limit=6
+GET /authors?select=id,nick&order=nick.desc,id&limit=6
+GET /authors?select=id,born&order=born.desc,id
+GET /authors?select=id&order=meta->>kind,id&limit=6
+GET /authors?select=id&order=meta->score.desc,id&limit=6
+GET /authors?select=id&limit=5
+GET /authors?select=id&order=id&offset=3&limit=2
+GET /authors?select=id&order=id&limit=0
+GET /authors?select=id&order=id&offset=30
+GET /authors?select=id&order=id ## Range: 0-4
+GET /authors?select=id&order=id ## Range: 5-
+GET /authors?select=id&order=id ## Range-Unit: items ## Range: 2-3
+
+# --- Embeds
+GET /books?select=id,title,authors(name)&order=id&limit=5
+GET /books?select=id,author:authors(name,born)&order=id&limit=3
+GET /authors?select=id,books(id,title)&order=id&limit=3
+GET /books?select=id,publishers(name)&order=id&limit=5
+GET /publishers?select=name,books(id)&order=id
+GET /authors?select=id,author_profiles(bio)&order=id&limit=5
+GET /author_profiles?select=bio,authors(name)&order=author_id
+GET /authors?select=id,books(id,editions(number,year))&order=id&limit=2
+GET /authors?select=id,books(id,publishers(name,books(id)))&id=eq.1
+GET /reviews?select=id,reviewer:authors!reviewer_id(name),editor:authors!editor_id(name)&order=id&limit=6
+GET /reviews?select=id,authors!reviews_reviewer_id_fkey(name)&order=id&limit=3
+GET /reviews?select=id,authors(name)&order=id&limit=3
+GET /authors?select=id,reviews!reviewer_id(id)&order=id&limit=3
+GET /authors?select=id,books!inner(id)&books.published=gt.2015&order=id
+GET /authors?select=id,books!inner(id,published)&books.published=gt.2015&books.order=id&order=id&limit=4
+GET /authors?select=id,books!left(id)&books.published=gt.2017&order=id&limit=4
+GET /books?select=id,...authors(author_name:name)&order=id&limit=3
+GET /books?select=id,...authors(name,...author_profiles(bio))&order=id&limit=4
+GET /authors?select=id,books(id)&books.order=id.desc&books.limit=2&order=id&limit=3
+GET /authors?select=id,books(id)&books.order=id&books.offset=1&books.limit=1&order=id&limit=3
+GET /authors?select=id,books(id,published)&books.published=gte.2010&order=id&limit=3
+GET /authors?select=id,books(id,published)&books.or=(published.lt.1995,published.is.null)&order=id&limit=5
+GET /authors?select=id,books(count)&order=id&limit=3
+GET /authors?select=id,books()&books.published=gt.2015&order=id&limit=5
+GET /authors?select=id,books(id)&books=not.is.null&books.published=gt.2017&order=id
+GET /authors?select=id,books(id)&books=is.null&books.published=gt.2017&order=id
+GET /books?select=id,authors(name)&authors.name=eq.Ada&order=id&limit=4
+GET /books?select=id,authors!inner(name)&authors.name=eq.Ada&order=id
+GET /book_titles?select=id,authors(name)&order=id&limit=3
+GET /authors?select=id,book_titles(id)&order=id&limit=2
+GET /books?select=id,reviews(stars)&order=id&limit=4
+
+# --- Counts and HEAD
+GET /authors?select=id&order=id&limit=5 ## Prefer: count=exact
+GET /authors?select=id&id=gt.30 ## Prefer: count=exact
+GET /authors?select=id&order=id&offset=18 ## Prefer: count=exact
+GET /authors?select=id&order=id ## Prefer: count=exact ## Range: 0-1
+GET /authors?select=id&order=id&limit=5 ## Prefer: count=planned
+GET /authors?select=id&order=id&limit=5 ## Prefer: count=estimated
+HEAD /authors?select=id&order=id ## Prefer: count=exact
+HEAD /authors?id=eq.1
+
+# --- Media types
+GET /authors?select=id,name&id=eq.1 ## Accept: application/vnd.pgrst.object+json
+GET /authors?select=id,name&id=lt.3 ## Accept: application/vnd.pgrst.object+json
+GET /authors?select=id,name&order=id&limit=2 ## Accept: text/csv
+GET /authors?select=id&id=eq.1 ## Accept: application/json
+GET /authors?select=id&id=eq.1 ## Accept: */*
+GET /authors?select=id&id=eq.1 ## Accept: text/html
+
+# --- Errors
+GET /nothing
+GET /authors?select=nothing
+GET /authors?nothing=eq.1
+GET /authors?id=nope.1
+GET /authors?id=eq.abc
+GET /authors?select=id,
+GET /authors?select=id,books(
+GET /authors?order=nothing
+GET /authors?order=id.sideways
+GET /authors?limit=-1
+GET /authors?limit=x
+GET /authors?select=id,nothing(id)
+GET /publishers?select=id,editions(id)
+GET /authors?select=id,books!nothing(id)
+GET /authors?select=count()
+GET /authors?select=id&or=(id.eq.1
+GET /authors?select=id&id=in.(1,2
+GET /authors?id=eq.1 ## Accept-Profile: other
+GET /authors?select=id&meta->>kind=eq.poet&meta->=eq.x
+GET /books?select=id&pages=sl.notarange
+POST /authors?select=id
+DELETE /authors?id=eq.1

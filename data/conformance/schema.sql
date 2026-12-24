@@ -1,0 +1,146 @@
+-- The database both servers read in the conformance run (data/conformance/compare.sh): the roles as
+-- a project has them, RLS on every table with a policy that lets anon read, and the kinds of
+-- columns and relationships the planner meets.
+CREATE ROLE anon NOLOGIN;
+CREATE ROLE authenticated NOLOGIN;
+CREATE ROLE service_role NOLOGIN;
+CREATE ROLE authenticator LOGIN NOINHERIT;
+GRANT anon, authenticated, service_role TO authenticator;
+CREATE ROLE api_owner NOLOGIN;
+
+CREATE SCHEMA api AUTHORIZATION api_owner;
+GRANT USAGE ON SCHEMA api TO anon, authenticated, service_role;
+
+CREATE TYPE api.address AS (street text, city text, zip text);
+
+CREATE TABLE api.authors (
+    id int8 PRIMARY KEY,
+    name text NOT NULL,
+    born date,
+    alive bool,
+    rating numeric(4, 2),
+    tags text[],
+    scores int[],
+    meta jsonb,
+    nick text,
+    address api.address,
+    "Display Name" text
+);
+INSERT INTO api.authors
+SELECT g,
+       (ARRAY['Ada', 'Bo', 'Cleo', 'Dag', 'Eve', 'Finn', 'Gus', 'Hana', 'Ivo', 'Juno'])[1 + (g - 1) % 10]
+           || CASE WHEN g > 10 THEN ' ' || g ELSE '' END,
+       CASE WHEN g % 7 = 0 THEN NULL ELSE date '1950-01-01' + g * 400 END,
+       CASE g % 3 WHEN 0 THEN NULL WHEN 1 THEN true ELSE false END,
+       CASE WHEN g % 5 = 0 THEN NULL ELSE (g * 37 % 500) / 100.0 END,
+       (ARRAY[ARRAY['poetry', 'prose'], ARRAY['drama'], ARRAY['essay', 'poetry'], ARRAY[]::text[]])[1 + g % 4],
+       ARRAY[g % 3, g % 5, g],
+       jsonb_build_object('kind', (ARRAY['novelist', 'poet', 'critic'])[1 + g % 3], 'score', g % 10,
+                          'nested', jsonb_build_object('deep', 'v' || g), 'list', jsonb_build_array(g, g * 2)),
+       CASE WHEN g % 4 = 0 THEN NULL ELSE 'n' || (g % 6) END,
+       ROW('Street ' || g, (ARRAY['Paris', 'Oslo', 'Lima'])[1 + g % 3], lpad(g::text, 5, '0'))::api.address,
+       'Author "' || g || '" ünïcode'
+FROM generate_series(1, 20) g;
+
+CREATE TABLE api.author_profiles (author_id int8 PRIMARY KEY REFERENCES api.authors, bio text, site text);
+INSERT INTO api.author_profiles SELECT g, 'bio of ' || g, CASE WHEN g % 2 = 0 THEN 'https://example.com/' || g END
+FROM generate_series(1, 20, 3) g;
+
+CREATE TABLE api.books (
+    id int8 PRIMARY KEY,
+    author_id int8 NOT NULL REFERENCES api.authors,
+    title text NOT NULL,
+    published int,
+    price numeric(8, 2),
+    pages int4range,
+    sold tstzrange,
+    doc tsvector,
+    data json,
+    isbn text UNIQUE
+);
+INSERT INTO api.books
+SELECT g, 1 + (g * 7) % 18,
+       (ARRAY['The black cat', 'A dog and a cat', 'Cats of the sea', 'Running dogs', 'The quiet house',
+              'Old houses', 'Sea and sky', 'Black and white'])[1 + g % 8] || ' ' || g,
+       CASE WHEN g % 9 = 0 THEN NULL ELSE 1990 + g % 30 END,
+       (g * 13 % 4000) / 100.0 + 0.5,
+       int4range(g * 10, g * 10 + 100 + g % 50),
+       tstzrange(timestamptz '2020-01-01 00:00:00+00' + g * interval '9 days',
+                 timestamptz '2020-01-01 00:00:00+00' + g * interval '9 days' + interval '30 days'),
+       to_tsvector('english', (ARRAY['The black cat', 'A dog and a cat', 'Cats of the sea', 'Running dogs',
+                                     'The quiet house', 'Old houses', 'Sea and sky', 'Black and white'])[1 + g % 8]),
+       json_build_object('g', g, 'even', g % 2 = 0),
+       'isbn-' || lpad(g::text, 4, '0')
+FROM generate_series(1, 60) g;
+CREATE INDEX ON api.books (author_id);
+
+CREATE TABLE api.publishers (id int8 PRIMARY KEY, name text NOT NULL, country text);
+INSERT INTO api.publishers VALUES (1, 'North', 'NO'), (2, 'South', NULL), (3, 'East', 'JP'), (4, 'West', 'US'), (5, 'Nobody', 'FR');
+
+CREATE TABLE api.book_publishers (
+    book_id int8 REFERENCES api.books,
+    publisher_id int8 REFERENCES api.publishers,
+    since int,
+    PRIMARY KEY (book_id, publisher_id)
+);
+INSERT INTO api.book_publishers SELECT g, 1 + g % 4, 2000 + g % 20 FROM generate_series(1, 60) g;
+INSERT INTO api.book_publishers SELECT g, 1 + (g + 1) % 4, 2010 FROM generate_series(1, 60, 5) g;
+
+CREATE TABLE api.editions (id int8 PRIMARY KEY, book_id int8 NOT NULL REFERENCES api.books, number int NOT NULL, year int);
+INSERT INTO api.editions SELECT g, 1 + g % 30, 1 + g / 30, 2000 + g % 24 FROM generate_series(1, 90) g;
+
+CREATE TABLE api.reviews (
+    id int8 PRIMARY KEY,
+    book_id int8 NOT NULL REFERENCES api.books,
+    reviewer_id int8 NOT NULL REFERENCES api.authors,
+    editor_id int8 REFERENCES api.authors,
+    stars int,
+    body text
+);
+INSERT INTO api.reviews
+SELECT g, 1 + g % 60, 1 + (g * 3) % 20, CASE WHEN g % 3 = 0 THEN NULL ELSE 1 + (g * 5) % 20 END, 1 + g % 5,
+       'review ' || g || CASE WHEN g % 4 = 0 THEN ' with "quotes", commas and (parens)' ELSE '' END
+FROM generate_series(1, 40) g;
+
+CREATE TABLE api."Weird Names" ("Some Col" int PRIMARY KEY, "a.b" text, "with""quote" text, "UPPER" int);
+INSERT INTO api."Weird Names" VALUES (1, 'one', 'q1', 10), (2, 'two', NULL, 20), (3, NULL, 'q3', NULL);
+
+CREATE VIEW api.book_titles WITH (security_invoker = true) AS
+SELECT b.id, b.title, b.author_id, a.name AS author, b.published FROM api.books b JOIN api.authors a ON a.id = b.author_id;
+
+ALTER TABLE api.authors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.author_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.books ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.publishers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.book_publishers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.editions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api."Weird Names" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY read ON api.authors FOR SELECT USING (true);
+CREATE POLICY read ON api.author_profiles FOR SELECT USING (true);
+CREATE POLICY read ON api.books FOR SELECT USING (true);
+CREATE POLICY read ON api.publishers FOR SELECT USING (true);
+CREATE POLICY read ON api.book_publishers FOR SELECT USING (true);
+CREATE POLICY read ON api.editions FOR SELECT USING (true);
+-- Anon sees only some reviews: a policy that filters.
+CREATE POLICY read ON api.reviews FOR SELECT USING (stars >= 2);
+CREATE POLICY read ON api."Weird Names" FOR SELECT USING (true);
+GRANT SELECT ON ALL TABLES IN SCHEMA api TO anon, authenticated, service_role;
+
+-- What the platform gives every database with the API on (plan::EMBED_TOO_LARGE_SQL).
+CREATE SCHEMA auth;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+CREATE OR REPLACE FUNCTION auth.data_api_embed_too_large()
+RETURNS json LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path = '' AS $$ BEGIN
+RAISE EXCEPTION USING ERRCODE = '54000', MESSAGE = 'embedded result too large: select fewer rows or columns, or give the database more memory';
+END $$;
+REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;
+
+CREATE SCHEMA _platform;
+CREATE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp AS $$SELECT 'e:1'$$;
+REVOKE ALL ON FUNCTION _platform.data_api_version() FROM PUBLIC;
+GRANT USAGE ON SCHEMA _platform TO authenticator;
+GRANT EXECUTE ON FUNCTION _platform.data_api_version() TO authenticator;
+ANALYZE;
