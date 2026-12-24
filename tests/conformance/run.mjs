@@ -412,7 +412,8 @@ function compare(basePath, oursPath, knownPath) {
 	const steps = base.steps.length;
 	const same = base.steps.filter((b) => !differences({ steps: [b] }, ours).length).length;
 	console.log(JSON.stringify({ steps, identical: same, unknown, no_longer_needed: unused.map((k) => `${k.phase ?? '*'} | ${k.step ?? '*'} | ${k.field ?? '*'}`) }, null, 1));
-	process.exit(unknown.length ? 1 : 0);
+	// An entry nothing needs any more fails too: the list is public evidence of what differs.
+	process.exit(unknown.length || unused.length ? 1 : 0);
 }
 
 if (process.argv[2] === '--compare') compare(process.argv[3], process.argv[4], process.argv[5]);

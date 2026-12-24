@@ -69,6 +69,11 @@ docker run -d --name "$name-auth" --network "$name" --memory 256m --read-only \
 	-e GOTRUE_SMTP_HOST="$name-mail" -e GOTRUE_SMTP_PORT=2525 \
 	-e GOTRUE_SMTP_ADMIN_EMAIL=noreply@example.test \
 	-e GOTRUE_MAILER_TEMPLATES_MAGIC_LINK="http://$name-mail:8025/template" \
+	-e GOTRUE_MAILER_TEMPLATES_CONFIRMATION="http://$name-mail:8025/template" \
+	-e GOTRUE_MAILER_TEMPLATES_RECOVERY="http://$name-mail:8025/template" \
+	-e GOTRUE_MAILER_TEMPLATES_EMAIL_CHANGE="http://$name-mail:8025/template" \
+	-e GOTRUE_MAILER_TEMPLATES_REAUTHENTICATION="http://$name-mail:8025/template" \
+	-e GOTRUE_MAILER_TEMPLATES_INVITE="http://$name-mail:8025/template" \
 	"$gotrue_image" >/dev/null
 
 base="http://127.0.0.1:$port"

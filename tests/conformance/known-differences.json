@@ -1,10 +1,6 @@
 {
- "about": "Differences between GoTrue v2.200.0 and the sign-in host that are known, each with its reason. A difference not listed here fails tests/conformance.rs. Narrow an entry, or remove it, as soon as the call it covers conforms; a phase entry is replaced by per-call entries when that phase starts.",
+ "about": "Differences between GoTrue v2.200.0 and Oxarium's auth API that are known, each with its reason. A difference not listed here fails tests/conformance.rs, and so does an entry that no difference needs any more. Narrow an entry, or remove it, as soon as the call it covers conforms.",
  "differences": [
-  {
-   "phase": "A",
-   "reason": "Not served yet: phase A (sign-up, user updates, recovery, identities, providers, settings, admin). Each answers 404 until it is built."
-  },
   {
    "phase": "B",
    "reason": "Not served yet: phase B (MFA, passkeys). Passkey calls need a browser's WebAuthn and are not in this script."
@@ -47,48 +43,71 @@
   {
    "step": "token claims",
    "field": "note:*",
-   "reason": "Gap, phase A: the access token gains role, aal, amr, session_id, app_metadata, user_metadata, is_anonymous and phone. Ours also carries sid, scope, env and attrs."
-  },
-  {
-   "field": "*.body:error_code",
-   "reason": "Defect, to fix: with X-Supabase-Api-Version 2024-01-01 GoTrue answers errors as {code, message}; ours sends {code, error_code, msg}. supabase-js reads code first, so the error code reaches the app either way, but not the text."
-  },
-  {
-   "field": "*.body:msg",
-   "reason": "The same error shape."
-  },
-  {
-   "field": "*.body:message",
-   "reason": "The same error shape."
-  },
-  {
-   "field": "*.api_version",
-   "reason": "Defect, minor: ours sends x-supabase-api-version on every answer, GoTrue only on errors. supabase-js reads it only on errors."
-  },
-  {
-   "field": "*identities[]*",
-   "reason": "Gap, phase A: identities (section 4). Ours lists none yet; GoTrue lists the email identity."
-  },
-  {
-   "field": "*user_metadata*",
-   "reason": "Gap, phase A: metadata per account. GoTrue copies the identity's data (email, email_verified, phone_verified, sub) into user_metadata; ours shows the person's name."
+   "reason": "By design: our access token also carries sid, scope, env, client_id and jti (auth.md \"Tokens\"), which GoTrue's has not."
   },
   {
    "field": "*.body:*confirmation_sent_at",
-   "reason": "Gap, phase A: confirmation_sent_at comes with sign-up and confirmations."
+   "reason": "Not kept per account: a sign-up's code belongs to the address, not to the account, and reading it would cost every answer a further query."
   },
   {
    "field": "*.body:*recovery_sent_at",
-   "reason": "Gap, phase A: recovery_sent_at comes with password recovery. GoTrue sets it when it mails a magic link too."
+   "reason": "The same: a recovery's code belongs to the address. GoTrue also sets it when it mails a magic link."
   },
   {
-   "field": "*.body:weak_password",
-   "reason": "Gap, phase A: weak_password (null unless the password policy flags it) comes with the password policy."
+   "field": "*.body:reauthentication_sent_at",
+   "reason": "The same: a reauthentication's code belongs to the address and its session, not to the account."
   },
   {
-   "step": "mfa.getAuthenticatorAssuranceLevel",
-   "field": "note:*",
-   "reason": "Gap, phase A: supabase-js reads the level from the token's aal and amr claims, which ours does not carry yet."
+   "step": "linkIdentity github",
+   "reason": "Not served yet: linkIdentity (auth.md \"Phase A provider calls (A6)\"). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "signInWithOAuth github",
+   "reason": "Not served yet: signInWithOAuth (A6). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "signInWithIdToken google",
+   "reason": "Not served yet: grant_type=id_token (A6). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.createUser",
+   "reason": "Not served yet: admin.createUser (auth.md \"Phase A admin calls (A5)\"). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.createUser: existing email",
+   "reason": "Not served yet: admin.createUser (A5). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.getUserById",
+   "reason": "Asks for the account that admin.createUser made, which is not served yet (A5): ours answers 404 user_not_found. Remove with admin.createUser."
+  },
+  {
+   "step": "admin.listUsers",
+   "reason": "Lists the accounts that admin.createUser made, which is not served yet (A5), so the two pages hold other accounts. Remove with admin.createUser."
+  },
+  {
+   "step": "admin.updateUserById",
+   "reason": "Not served yet: admin.updateUserById (A5). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.generateLink magiclink",
+   "reason": "Not served yet: admin.generateLink (A5). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.inviteUserByEmail",
+   "reason": "Not served yet: admin.inviteUserByEmail (A5). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.signOut",
+   "reason": "Not served yet: admin.signOut (A5). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.deleteUser",
+   "reason": "Not served yet: admin.deleteUser (A5). Remove this entry with the commit that serves it."
+  },
+  {
+   "step": "admin.customProviders.listProviders",
+   "reason": "By design: providers are the workspace's and set in its sign-in settings, not per project through the API, so the call is 403."
   }
  ]
 }
