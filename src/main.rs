@@ -1,6 +1,7 @@
 //! `oxarium-backend [serve]` runs the API; `oxarium-backend healthcheck` probes a
 //! running instance (used by the container HEALTHCHECK: the image has no shell);
-//! `oxarium-backend join-token` makes a join token for the self-host installer.
+//! `oxarium-backend join-token` makes a join token for the self-host installer;
+//! `oxarium-backend storage` serves backups and logs from this server's disk.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         Some("recover") => recover(),
         Some("platform-open") => platform_open(),
         Some("recovery-key") => recovery_key(),
+        Some("storage") => storage(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}; usage: oxarium-backend \
-                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|version]"
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|storage|version]"
             );
             ExitCode::from(2)
         }
@@ -368,6 +370,109 @@ fn recovery_key() -> ExitCode {
         },
         _ => usage(USAGE),
     }
+}
+
+/// `oxarium-backend storage [--data <dir>] [--bucket <name>] [--env <file>] [--listen <addr>]...`
+/// (self-host.md "Backups on this server"): the S3 the platform's own clients use, from files under
+/// the data root (`$STATE_DIRECTORY` under systemd). Of the environment file systemd passes as the
+/// credential `backend.env` only `STORAGE_ROOT_SECRET` is read (64 hex digits: every key's secret is
+/// derived from it). The sockets come from systemd, then the process exits a minute after its last
+/// connection; without them it binds `--listen` and stays.
+fn storage() -> ExitCode {
+    use oxarium_backend::objects::{keys::Root, server};
+    const USAGE: &str =
+        "usage: oxarium-backend storage [--data <dir>] [--bucket <name>] [--env <file>] [--listen <addr>]...";
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+    let mut env_path = credentials.map(|dir| dir.join("backend.env"));
+    let mut data = std::env::var_os("STATE_DIRECTORY")
+        .map_or_else(|| std::path::PathBuf::from("/var/lib/oxarium/storage"), std::path::PathBuf::from);
+    let mut bucket = "oxarium-backups".to_owned();
+    let mut listen = Vec::new();
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        let Some(value) = args.next() else { return usage(USAGE) };
+        match flag.as_str() {
+            "--data" => data = std::path::PathBuf::from(value),
+            "--bucket" => bucket = value,
+            "--env" => env_path = Some(std::path::PathBuf::from(value)),
+            "--listen" => match value.parse::<std::net::SocketAddr>() {
+                Ok(addr) => listen.push(addr),
+                Err(_) => return usage(USAGE),
+            },
+            _ => return usage(USAGE),
+        }
+    }
+    let format = match std::env::var("LOG_FORMAT").as_deref() {
+        Ok("pretty") => oxarium_backend::config::LogFormat::Pretty,
+        _ => oxarium_backend::config::LogFormat::Json,
+    };
+    if let Err(err) = telemetry::init(format, &std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_owned())) {
+        eprintln!("storage: {err}");
+        return ExitCode::from(2);
+    }
+    let Some(env_path) = env_path else {
+        eprintln!("storage: no credentials directory: name --env");
+        return ExitCode::from(2);
+    };
+    let root = match storage_root(&env_path) {
+        Ok(root) => Root::new(root),
+        Err(err) => {
+            eprintln!("storage: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut passed = listenfd::ListenFd::from_env();
+    let mut listeners = Vec::new();
+    for index in 0..passed.len() {
+        match passed.take_tcp_listener(index) {
+            Ok(Some(socket)) => listeners.push(socket),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("storage: socket {index} from systemd: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let activated = !listeners.is_empty();
+    if !activated {
+        for addr in &listen {
+            match std::net::TcpListener::bind(addr) {
+                Ok(socket) => listeners.push(socket),
+                Err(err) => {
+                    eprintln!("storage: cannot bind {addr}: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+    if listeners.is_empty() {
+        eprintln!("storage: no socket from systemd and no --listen");
+        return ExitCode::from(2);
+    }
+    let settings = server::Settings { data, bucket, root, idle_exit: activated.then_some(server::IDLE_EXIT) };
+    match server::run(settings, listeners) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "storage stopped");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `STORAGE_ROOT_SECRET` from an environment file, and nothing else of it.
+fn storage_root(path: &std::path::Path) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let value = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("STORAGE_ROOT_SECRET="))
+        .next_back()
+        .ok_or_else(|| format!("{} has no STORAGE_ROOT_SECRET", path.display()))?;
+    let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode(value.as_bytes())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| "STORAGE_ROOT_SECRET is not 64 hex digits".to_owned())
 }
 
 fn usage(text: &str) -> ExitCode {

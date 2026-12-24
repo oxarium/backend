@@ -6,7 +6,8 @@
 //! [`request`] (what is asked), [`sigv4`] (who asks, and is it them), [`chunked`] (the body when
 //! it comes in signed or trailed chunks), [`checksum`] (what the body must hash to), [`keys`] (what
 //! a key id may touch) and [`xml`] (the two request bodies that are XML). [`store`] keeps the
-//! objects on disk. [`answer`] writes what the storage answers. [`error`] is S3's error answer.
+//! objects on disk. [`server`] answers requests (`oxarium-backend storage`) and [`answer`] writes
+//! what it answers. [`error`] is S3's error answer.
 
 pub mod answer;
 pub mod checksum;
@@ -16,6 +17,7 @@ pub mod error;
 mod golden;
 pub mod keys;
 pub mod request;
+pub mod server;
 pub mod sigv4;
 pub mod store;
 pub mod xml;
