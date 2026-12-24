@@ -1848,7 +1848,7 @@ pub async fn update_account(
     if let Some(new) = u.metadata {
         statements.push(statement(&metadata, params![u.project, u.sub, u.session, read, new.to_string()]));
     }
-    statements.push(statement(&answer, params![u.sub, u.session, u.project, u.preview]));
+    statements.push(statement(answer, params![u.sub, u.session, u.project, u.preview]));
     let results = conn.run(&statements).await?;
     let same = results.first().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
     let Some(same) = same else { return Ok(Updated::Gone) };
