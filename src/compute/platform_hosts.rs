@@ -73,6 +73,11 @@ async fn step_all(state: &AppState, deadline: tokio::time::Instant) -> AppResult
             super::domains::revoke(state, chain).await;
         }
     }
+    // The CA would find nobody on port 80: a new server's first minute, before its node has the
+    // router. The names stay due.
+    if !repo::platform_hosts::router_serves(&state.db, super::ROUTER_WORKLOAD).await? {
+        return Ok(());
+    }
     let issuer = state.compute.domains.issuer()?;
     for hostname in repo::platform_hosts::due(&state.db, 20).await? {
         if tokio::time::Instant::now() >= deadline {

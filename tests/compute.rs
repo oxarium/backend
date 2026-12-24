@@ -4810,6 +4810,24 @@ async fn platform_hosts_get_their_own_certificates() {
         sqlx::query("UPDATE platform_hosts SET next_check_at = now()").execute(&app.owner_db).await.unwrap();
     };
 
+    // A server whose router does not run yet: the CA is not asked, the names stay due.
+    let router = |state: &'static str| async move {
+        sqlx::query("UPDATE instances i SET state = $1 FROM system_workloads w WHERE w.id = i.workload_id AND w.name = 'http-router'")
+            .bind(state)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+    };
+    router("pulling").await;
+    sweep().await;
+    assert!(issuer.asked.lock().unwrap().is_empty(), "nobody would answer the CA");
+    let due: i64 = sqlx::query_scalar("SELECT count(*) FROM platform_hosts WHERE next_check_at <= now()")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(due > 0, "taken up at the next round");
+    router("running").await;
+
     // First sweep: the name is taken up and its challenge published for the routers.
     sweep().await;
     let (status, cert): (String, Option<Uuid>) =

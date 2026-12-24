@@ -46,6 +46,17 @@ pub async fn due(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<String>, sql
     .await
 }
 
+/// Whether an HTTP router (the system workload `name`) runs.
+pub async fn router_serves(db: impl PgExecutor<'_>, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
+           WHERE w.name = $1 AND i.desired_state = 'running' AND i.state = 'running' AND i.healthy IS NOT FALSE)",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await
+}
+
 /// Publishes a challenge for the routers; whether it is new.
 pub async fn put_challenge(
     db: impl PgExecutor<'_>,
