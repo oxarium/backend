@@ -2759,6 +2759,104 @@ async fn registry_tokens_and_pull_credentials() {
     assert!(!logged.contains(&basic_auth("robot", "s3cret-pull-password")));
 }
 
+/// The registry on a self-hosted server (self-host.md "The registry on the
+/// server"): the console's host sends `/v2` to it, retention deletes over its
+/// loopback address, and no push is let in while the server's disk is almost
+/// full.
+#[tokio::test]
+async fn the_registry_on_the_server() {
+    const CONSOLE: &str = "console.example.test";
+    let _ = logs();
+    let registry = common::web::FakeWeb::start().await;
+    let internal = registry.host.clone();
+    let c = Cluster::start_with(|env| {
+        for (k, v) in [
+            ("PUBLIC_DASHBOARD_URL", format!("https://{CONSOLE}")),
+            ("CONSOLE_UPSTREAMS", "10.90.0.1:8080".to_owned()),
+            ("REGISTRY_HOST", CONSOLE.to_owned()),
+            ("REGISTRY_INTERNAL_URL", format!("http://{internal}")),
+            ("IMAGE_RETENTION", "1".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let app = &c.app;
+    let owner = &c.owner.auth;
+    let ws = c.owner.workspace_id;
+    assert_eq!(app.get("/v1/meta", &Auth::None).await.body["registry_host"], CONSOLE);
+
+    // The routes: a platform service `registry` on the loopback address, at `/v2` of the console's host.
+    let snapshot = c.router.snapshot().await;
+    let service = snapshot.0["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["platform"] == "registry")
+        .unwrap_or_else(|| panic!("no registry service: {snapshot:?}"))
+        .clone();
+    let port: u16 = internal.rsplit_once(':').unwrap().1.parse().unwrap();
+    assert_eq!(
+        service["upstreams"],
+        json!([{ "address": "127.0.0.1", "port": port, "state": "running", "wake_url": null }])
+    );
+    assert_eq!(service["limits"]["max_body_bytes"], json!(1_u64 << 40), "a layer is often over 100 MiB");
+    let console = snapshot.host(CONSOLE).unwrap_or_else(|| panic!("no console host: {snapshot:?}"));
+    assert_eq!(console["paths"], json!([{ "prefix": "/v2", "service_id": service["id"] }]));
+
+    // Retention deletes over the loopback address, with the public name as Host and a delete token.
+    let (project, _prod) = app.create_project(owner, ws, "shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let project_ref = c.project_ref(project).await;
+    let web = |n: u8| format!("{CONSOLE}/{project_ref}/web@sha256:{}", format!("{n:02x}").repeat(32));
+    for n in 1..=3 {
+        c.released(staging, json!({ "web": web(n) }), Some(WEB_ONLY)).await;
+    }
+    registry.on(|seen| {
+        if seen.method == "DELETE" { common::web::Answer::empty(202) } else { common::web::Answer::empty(404) }
+    });
+    let ran = oxarium_backend::compute::retention::run(&app.state).await.unwrap();
+    assert_eq!(ran, (2, 2), "#1 and #2 are past retention");
+    let mut deletes = registry.requests();
+    deletes.sort_by(|a, b| a.path.cmp(&b.path));
+    let paths: Vec<&str> = deletes.iter().map(|d| d.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            format!("/v2/{project_ref}/web/manifests/sha256:{}", "01".repeat(32)),
+            format!("/v2/{project_ref}/web/manifests/sha256:{}", "02".repeat(32)),
+        ]
+    );
+    for delete in &deletes {
+        assert_eq!(delete.header("host"), Some(CONSOLE), "{delete:?}");
+        let bearer = delete.header("authorization").unwrap().strip_prefix("Bearer ").unwrap();
+        assert_eq!(jwt_claims(bearer)["aud"], CONSOLE);
+    }
+
+    // A disk almost full: `507 disk_full` for a push scope; pulls go on.
+    let server = app.ready_node(&c.fleet, owner, "system", "server-1").await;
+    let (_, write) = app.create_token(owner, ws, &["deployments:write"], None).await;
+    let Auth::Bearer(write) = write else { panic!("a bearer token") };
+    let auth = basic_auth("oxa", &write);
+    let scope = |actions: &str| format!("service={CONSOLE}&scope=repository:{project_ref}/web:{actions}");
+    let disk_high = |on: bool| {
+        let db = app.owner_db.clone();
+        let id = server.node_id.unwrap();
+        async move {
+            sqlx::query("UPDATE nodes SET disk_high = $2 WHERE id = $1").bind(id).bind(on).execute(&db).await.unwrap();
+        }
+    };
+    disk_high(true).await;
+    registry_token(app, Some(&auth), &scope("pull,push")).await.assert(StatusCode::INSUFFICIENT_STORAGE, "disk_full");
+    let pull = registry_token(app, Some(&auth), &scope("pull")).await;
+    pull.assert(StatusCode::OK, "");
+    assert_eq!(jwt_claims(pull.body["token"].as_str().unwrap())["access"][0]["actions"], json!(["pull"]));
+    disk_high(false).await;
+    let push = registry_token(app, Some(&auth), &scope("pull,push")).await;
+    push.assert(StatusCode::OK, "");
+    assert_eq!(jwt_claims(push.body["token"].as_str().unwrap())["access"][0]["actions"], json!(["pull", "push"]));
+}
+
 /// Deploy settings (admins, humans only), approval before production
 /// deployments, and image retention on the instance's registry.
 #[tokio::test]

@@ -291,6 +291,16 @@ pub async fn token_service(
         return Err(AppError::field("service", "invalid_value"));
     }
     let wanted = parse_scopes(scopes).ok_or_else(|| AppError::field("scope", "invalid_format"))?;
+    // The registry on this server takes no push while its disk is almost full (self-host.md "Disk");
+    // pulls go on, and running apps keep going.
+    if state.config.compute.registry_internal.is_some()
+        && wanted.iter().any(|(_, actions)| actions.contains(&"push"))
+        && repo::registry::system_disk_high(&state.db).await?
+    {
+        return Err(AppError::disk_full(
+            "The server's disk is almost full: no image can be pushed until there is room again.",
+        ));
+    }
     let mut access = Vec::new();
     for (repository, actions) in wanted {
         let allowed = match &client {

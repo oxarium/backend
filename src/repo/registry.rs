@@ -10,6 +10,17 @@ pub async fn secret(db: impl PgExecutor<'_>, name: &str) -> Result<Option<(Strin
     sqlx::query_as("SELECT key_id, sealed FROM instance_secrets WHERE name = $1").bind(name).fetch_optional(db).await
 }
 
+/// Whether a node of the system pool reports its disk almost full
+/// (`nodes.disk_high`, fleet-protocol.md): the registry on a self-hosted
+/// server lives there.
+pub async fn system_disk_high(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE pool = 'system' AND status <> 'removed' AND disk_high)",
+    )
+    .fetch_one(db)
+    .await
+}
+
 /// Stores the secret unless another replica was first.
 pub async fn init_secret(db: impl PgExecutor<'_>, name: &str, sealed: &Sealed) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO instance_secrets (name, key_id, sealed) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING")

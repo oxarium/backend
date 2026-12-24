@@ -224,6 +224,11 @@ pub struct ComputeConfig {
     /// The instance's registry (`host[:port]`); repositories are
     /// `<REGISTRY_HOST>/<project ref>/<service>`.
     pub registry_host: Option<String>,
+    /// The registry on this server (`REGISTRY_INTERNAL_URL`, self-host.md
+    /// "The registry on the server"): its loopback address. The routes send
+    /// the console host's `/v2` there and retention deletes over it. Set by
+    /// the installer only, and only with `REGISTRY_HOST`.
+    pub registry_internal: Option<std::net::SocketAddr>,
     /// DNS-over-HTTPS endpoint (JSON answers) that checks custom domains.
     pub dns_resolver_url: String,
     /// The ACME directory certificates come from (`ACME_DIRECTORY_URL`); none = no issuer.
@@ -1076,6 +1081,18 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         }
         None => None,
     };
+    let registry_internal = match text("REGISTRY_INTERNAL_URL") {
+        None => None,
+        Some(url) => match url.strip_prefix("http://").and_then(|a| a.trim_end_matches('/').parse::<SocketAddr>().ok())
+        {
+            Some(address) if address.ip().is_loopback() && registry_host.is_some() => Some(address),
+            _ => {
+                errors
+                    .push("REGISTRY_INTERNAL_URL must be http://<loopback address>:<port>, with REGISTRY_HOST".into());
+                None
+            }
+        },
+    };
     let dns_resolver_url =
         text("DNS_RESOLVER_URL").unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".to_owned());
     if !url::Url::parse(&dns_resolver_url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some()) {
@@ -1198,6 +1215,7 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
     ComputeConfig {
         apps_domain,
         registry_host,
+        registry_internal,
         dns_resolver_url,
         acme_directory_url,
         acme_contact_email,
@@ -2145,6 +2163,38 @@ mod tests {
         // domain, image, sandbox, certificate without key, certificate without
         // domain, paid maximum below the paid default, free memory
         assert_eq!(err.len(), 7, "{err:?}");
+    }
+
+    /// `REGISTRY_INTERNAL_URL` (self-host.md "The registry on the server"):
+    /// a loopback address over plain HTTP, and only beside `REGISTRY_HOST`.
+    #[test]
+    fn the_registry_on_the_server_is_reached_over_loopback() {
+        let base = [("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = base.to_vec();
+            vars.extend_from_slice(extra);
+            config(&vars)
+        };
+        let cfg = with(&[("REGISTRY_HOST", "console.example.com"), ("REGISTRY_INTERNAL_URL", "http://127.0.0.1:5050")])
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.compute.registry_internal, Some("127.0.0.1:5050".parse().unwrap()));
+        let cfg = with(&[("REGISTRY_HOST", "console.example.com"), ("REGISTRY_INTERNAL_URL", "http://[::1]:5050/")])
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.compute.registry_internal, Some("[::1]:5050".parse().unwrap()));
+        assert!(with(&[]).unwrap_or_else(|e| panic!("{e}")).compute.registry_internal.is_none());
+        for bad in [
+            "https://127.0.0.1:5050",
+            "http://10.0.0.5:5050",
+            "http://203.0.113.9:5050",
+            "http://localhost:5050",
+            "http://127.0.0.1",
+            "http://127.0.0.1:5050/v2",
+            "127.0.0.1:5050",
+        ] {
+            let err = with(&[("REGISTRY_HOST", "console.example.com"), ("REGISTRY_INTERNAL_URL", bad)]);
+            assert!(err.is_err(), "{bad}");
+        }
+        assert!(with(&[("REGISTRY_INTERNAL_URL", "http://127.0.0.1:5050")]).is_err(), "without REGISTRY_HOST");
     }
 
     #[test]
