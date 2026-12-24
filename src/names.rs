@@ -126,14 +126,27 @@ pub fn is_issuer(config: &Config, issuer: &str, now: &str) -> bool {
 
 /// Before anything is served: the configuration, with the names this server had before. When new
 /// names cannot be carried into the data, nothing of it has changed, the server starts all the
-/// same, and its next start tries again.
+/// same and leads people here from the names its data still has, and its next start tries again.
 pub async fn settle(mut config: Config, db: &Db) -> Config {
     let Some(now) = Names::of(&config) else { return config };
-    match carry(&config, db, &now).await {
-        Ok(former) => config.former = former,
-        Err(err) => tracing::error!(error = ?err, "the server's new names are not in its data yet"),
-    }
+    config.former = match carry(&config, db, &now).await {
+        Ok(former) => former,
+        Err(err) => {
+            tracing::error!(error = ?err, "the server's new names are not in its data yet");
+            still_there(db, &now).await.unwrap_or_default()
+        }
+    };
     config
+}
+
+async fn still_there(db: &Db, now: &Names) -> Result<Vec<Former>, sqlx::Error> {
+    let (was, Json(mut former)): (Option<Json<Names>>, Json<Vec<Former>>) =
+        sqlx::query_as("SELECT names, former_names FROM platform_installation").fetch_one(db).await?;
+    if let Some(Json(was)) = was {
+        former.insert(0, Former { names: was, until: OffsetDateTime::now_utc() + FORMER_FOR });
+    }
+    former.retain(|f| f.names != *now);
+    Ok(former)
 }
 
 async fn carry(config: &Config, db: &Db, now: &Names) -> AppResult<Vec<Former>> {

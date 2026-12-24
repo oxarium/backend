@@ -1227,6 +1227,18 @@ async fn a_server_that_gets_a_domain_takes_its_data_and_apps_along() {
     let before = of_service(&c.desired(&c.node).await, "web")[0].clone();
     assert_eq!(before["spec"]["env"]["OXARIUM_URL"], format!("https://{web_was}"));
 
+    // While its data cannot take the new names, nothing of it changes, and the ones it has lead here.
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$",
+        "CREATE TRIGGER refuse BEFORE UPDATE OF former_names ON platform_installation \
+           FOR EACH ROW EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&c.app.owner_db).await.unwrap();
+    }
+    let refused = names::settle(by_domain.clone(), &c.app.db).await;
+    assert_eq!(refused.former().map(|names| names.console.as_str()).collect::<Vec<_>>(), ["203.0.113.5"]);
+    sqlx::query("DROP TRIGGER refuse ON platform_installation").execute(&c.app.owner_db).await.unwrap();
+
     // It starts again, with a domain. Every part of the data has the new names at once.
     let config = names::settle(by_domain.clone(), &c.app.db).await;
     c.start_again(config).await;
