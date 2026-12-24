@@ -50,6 +50,10 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "pa
 bcrypt = { version = "0.19.3", default-features = false, features = ["std"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11.3", default-features = false }
+# Object storage on this server (`objects`): MD5 for ETags and `Content-MD5`, CRC32, CRC32C and
+# CRC64NVME for the checksums S3 clients send. Both were in the tree already (rusty-s3, sqlx).
+md-5 = { version = "0.11.0", default-features = false }
+crc = { version = "3.4.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
 # QRIS codes on the checkout page, drawn as SVG paths here (no image crate).

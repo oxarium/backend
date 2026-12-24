@@ -29,6 +29,7 @@ pub mod mailer;
 pub mod models;
 pub mod names;
 pub mod netutil;
+pub mod objects;
 pub mod outbound;
 pub mod password;
 pub mod platform;
