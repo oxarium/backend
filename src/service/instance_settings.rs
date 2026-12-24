@@ -574,6 +574,12 @@ async fn check_storage(state: &AppState, config: &Config) -> AppResult<String> {
     let Some(storage) = &config.databases.backup else {
         return Ok("no storage is set: nothing to check".to_owned());
     };
+    // Backups are encrypted before they leave; what the apps print is not.
+    if !crate::outbound::stays_private(&storage.endpoint).await {
+        return Err(failed(
+            "A bucket on the internet needs an https:// endpoint; http:// is for one in your own network.",
+        ));
+    }
     let client = crate::db::s3::S3Client::new(storage, state.fleet.provider.clone())
         .map_err(|e| failed(format!("The storage settings are not usable: {e}")))?;
     let key = format!("{}oxarium-settings-check/{}", storage.prefix, uuid::Uuid::now_v7());

@@ -161,6 +161,21 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || o[0] >= 240)
 }
 
+/// Whether nobody outside the operator's own network can read what goes to `url` on its way: it is
+/// encrypted, or every address of its host is a private one. A name that nothing answers passes;
+/// the request itself will say so.
+pub async fn stays_private(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else { return false };
+    if url.scheme() == "https" {
+        return true;
+    }
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else { return false };
+    match tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await {
+        Ok(mut addresses) => addresses.all(|a| !is_public(a.ip())),
+        Err(_) => true,
+    }
+}
+
 fn tls() -> Result<TlsConnector, FetchError> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     if let Some(config) = CONFIG.get() {
@@ -501,6 +516,16 @@ mod tests {
         assert_eq!(refused, Err(std::io::ErrorKind::ConnectionRefused));
         assert!(dial(Vec::new()).await.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn plain_http_stays_private_only_at_private_addresses() {
+        for url in ["https://s3.example.com", "http://10.0.0.5:9000", "http://100.99.1.2", "http://[fd00::5]:3900"] {
+            assert!(stays_private(url).await, "{url}");
+        }
+        for url in ["http://1.1.1.1:9000", "http://[2606:4700::1111]:9000", "no address"] {
+            assert!(!stays_private(url).await, "{url}");
+        }
     }
 
     #[tokio::test]
