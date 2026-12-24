@@ -47,6 +47,21 @@ impl Page {
         self.headers.get("location").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default()
     }
 
+    /// Where a provider's start sends the browser: a page of ours (`200`, no `Location`) whose refresh
+    /// and plain link name the same address, so that no redirect follows the form post.
+    fn onward(&self) -> String {
+        assert_eq!(self.status, StatusCode::OK, "{}", self.text);
+        assert!(self.headers.get("location").is_none(), "no redirect after the form post");
+        let between = |start: &str, end: &str| {
+            let from = self.text.find(start).unwrap_or_else(|| panic!("no {start} in {}", self.text)) + start.len();
+            self.text[from..from + self.text[from..].find(end).unwrap()].replace("&amp;", "&")
+        };
+        let refresh = between("<meta http-equiv=\"refresh\" content=\"0;url=", "\"");
+        let link = between("<p class=\"link\"><a href=\"", "\"");
+        assert_eq!(refresh, link, "the refresh and the link go to the same address");
+        refresh
+    }
+
     /// The value of a hidden or prefilled input.
     fn field(&self, name: &str) -> String {
         let marker = format!("name=\"{name}\" value=\"");
@@ -1709,17 +1724,15 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     ) -> Page {
         let page = site.start(b).await;
         assert!(page.text.contains("Continue with Google"), "{}", page.text);
-        // The page's forms may go on to the provider shown, and to the app.
+        // The page's forms go on to the app only: the provider comes after a refresh.
         let csp = page.headers["content-security-policy"].to_str().unwrap();
-        let form_action = format!("form-action 'self' {} https://app.example.test;", google.issuer());
-        assert!(csp.contains(&form_action), "{csp}");
+        assert!(csp.contains("form-action 'self' https://app.example.test;"), "{csp}");
         let r = site
             .post_form(Some(b), "/signin/google", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
             .await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
-        assert!(r.location().starts_with(&format!("{}/authorize?", google.issuer())), "{}", r.location());
+        assert!(r.onward().starts_with(&format!("{}/authorize?", google.issuer())), "{}", r.onward());
         assert!(b.cookies.contains_key("__Host-oxa_g"));
-        let back = google.approve(&r.location(), sub, email, verified);
+        let back = google.approve(&r.onward(), sub, email, verified);
         site.get(b, &format!("/signin/google/callback?{back}")).await
     }
 
@@ -1757,7 +1770,7 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
             None,
         )
         .await;
-    let back = google.approve(&r.location(), "g-101", "x@example.test", true);
+    let back = google.approve(&r.onward(), "g-101", "x@example.test", true);
     let forged = back.replacen("state=", "state=x", 1);
     let r = site.get(&mut other, &format!("/signin/google/callback?{forged}")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
@@ -1998,7 +2011,7 @@ async fn every_password_check_counts_the_guesses_in_flight() {
     let start = [("csrf", page.field("csrf")), ("flow", page.field("flow"))];
     let start: Vec<(&str, &str)> = start.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let r = site.post_form(Some(&mut l), "/signin/google", &start, None).await;
-    let back = google.approve(&r.location(), "g-300", "tari@example.test", true);
+    let back = google.approve(&r.onward(), "g-300", "tari@example.test", true);
     let page = site.get(&mut l, &format!("/signin/google/callback?{back}")).await;
     assert!(page.text.contains("Connect your Google account"), "{}", page.text);
     let base = [field(&page, "csrf"), field(&page, "flow"), field(&page, "link")];
@@ -2289,7 +2302,7 @@ async fn an_erasure_does_not_lift_a_ban() {
             None,
         )
         .await;
-    let back = google.approve(&r.location(), "g-900", "gil@gmail.com", true);
+    let back = google.approve(&r.onward(), "g-900", "gil@gmail.com", true);
     let r = site.get(&mut g, &format!("/signin/google/callback?{back}")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
     assert_eq!(status("gil@gmail.com").await, "banned");
@@ -2548,7 +2561,7 @@ async fn google_without_proof_tells_nothing_and_its_code_ends_what_was_set() {
         let r = site
             .post_form(Some(b), "/signin/google", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
             .await;
-        let back = google.approve(&r.location(), sub, email, false);
+        let back = google.approve(&r.onward(), sub, email, false);
         site.get(b, &format!("/signin/google/callback?{back}")).await
     }
     // The page without what differs per request (hidden values, the address shown).
@@ -2765,14 +2778,13 @@ async fn github_signs_in_after_a_code_proves_the_address() {
         let page = site.start(b).await;
         assert!(page.text.contains("Continue with GitHub"), "{}", page.text);
         let csp = page.headers["content-security-policy"].to_str().unwrap();
-        assert!(csp.contains(&format!("form-action 'self' {} https://app.example.test;", github.base)), "{csp}");
+        assert!(csp.contains("form-action 'self' https://app.example.test;"), "no provider: {csp}");
         let r = site
             .post_form(Some(b), "/signin/github", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
             .await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
         let authorize = format!("{}/github.com/login/oauth/authorize?", github.base);
-        assert!(r.location().starts_with(&authorize), "{}", r.location());
-        let back = github.approve(&r.location(), id, email, true);
+        assert!(r.onward().starts_with(&authorize), "{}", r.onward());
+        let back = github.approve(&r.onward(), id, email, true);
         site.get(b, &format!("/signin/github/callback?{back}")).await
     }
 
@@ -2787,7 +2799,7 @@ async fn github_signs_in_after_a_code_proves_the_address() {
             None,
         )
         .await;
-    let back = github.approve(&r.location(), 7, "x@example.test", true);
+    let back = github.approve(&r.onward(), 7, "x@example.test", true);
     let other = site.get(&mut x, &format!("/signin/google/callback?{back}")).await;
     assert_eq!(other.status, StatusCode::BAD_REQUEST, "{}", other.text);
 
@@ -2916,12 +2928,11 @@ async fn apple_answers_with_a_form_post_and_its_secret_is_a_signed_jwt() {
     let r = site
         .post_form(Some(&mut b), "/signin/apple", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
         .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
-    let target = url::Url::parse(&r.location()).unwrap();
+    let target = url::Url::parse(&r.onward()).unwrap();
     let q: HashMap<String, String> = target.query_pairs().into_owned().collect();
-    assert_eq!(q.get("response_mode").map(String::as_str), Some("form_post"), "{}", r.location());
+    assert_eq!(q.get("response_mode").map(String::as_str), Some("form_post"), "{}", r.onward());
     let claims = json!({ "sub": "001234.apple", "email": "ana@privaterelay.example", "email_verified": "true" });
-    let back = apple.approve_with(&r.location(), claims);
+    let back = apple.approve_with(&r.onward(), claims);
     let fields: HashMap<String, String> = url::form_urlencoded::parse(back.as_bytes()).into_owned().collect();
     let user = r#"{"name":{"firstName":"Ana","lastName":"Apple"},"email":"ana@privaterelay.example"}"#;
 
@@ -2992,9 +3003,8 @@ async fn microsoft_signs_in_at_its_tenant_issuer() {
             None,
         )
         .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     let claims = json!({ "sub": "ms-sub-1", "email": "ana@contoso.example", "name": "Ana" });
-    let back = ms.approve_with(&r.location(), claims);
+    let back = ms.approve_with(&r.onward(), claims);
     let done = site.get(&mut b, &format!("/signin/microsoft/callback?{back}")).await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.text);
     assert!(done.text.contains("Connect your Microsoft account") && b.sso().is_none(), "{}", done.text);

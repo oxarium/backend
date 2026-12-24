@@ -92,7 +92,19 @@ pub async fn start(State(state): State<AppState>, Path(key): Path<String>, ctx: 
         }
     };
     let cookie = flow::google_cookie(&ctx.macs.seal_json(PENDING, &pre, &pending), STATE_TTL_S);
-    see_other(&target, &[cookie])
+    // A page of ours that refreshes to the provider, not a `303`: Chrome
+    // applies `form-action` to every redirect after a form submission, and
+    // a provider sends on by itself (Microsoft to personal accounts'
+    // server, a company's own one). A refresh is no form submission, and
+    // the browser replaces the page in its history.
+    let name = configured.record.name.to_string();
+    let mut page = Page::new(c.lang);
+    let label = page.t(T::ContinueTo).replace("{name}", &name);
+    page.refresh(&target);
+    page.h1(&label);
+    page.link(&target, &label);
+    let document = page.render(&label, &ctx.brand(c.client.as_deref()));
+    web::with_cookies(html_to(StatusCode::OK, document, &c.form_targets()), &[cookie])
 }
 
 /// `POST /signin/{key}/callback`: Apple's `form_post`. Cross-site, so the

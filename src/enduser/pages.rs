@@ -12,8 +12,9 @@ use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 
-/// auth.md "Pages". `form-action` gains the app's origin and the
-/// authorization origins of the providers a page shows ([`csp_with`]).
+/// auth.md "Pages". `form-action` gains the app's origin ([`csp_with`]),
+/// never a provider's: the start goes on with a refresh
+/// ([`Page::refresh`]).
 pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https:; \
                        form-action 'self'; frame-ancestors 'none'";
 
@@ -114,6 +115,8 @@ pub enum T {
     StartOver,
     /// `{name}`: the provider's.
     ContinueWith,
+    /// `{name}`: the provider's.
+    ContinueTo,
     /// `{name}`: the provider's.
     ProviderLinkTitle,
     ProviderLinkAsk,
@@ -242,6 +245,8 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, StartOver) => "Mulai lagi",
         (Lang::En, ContinueWith) => "Continue with {name}",
         (Lang::Id, ContinueWith) => "Lanjutkan dengan {name}",
+        (Lang::En, ContinueTo) => "Continue to {name}",
+        (Lang::Id, ContinueTo) => "Lanjutkan ke {name}",
         (Lang::En, ProviderLinkTitle) => "Connect your {name} account",
         (Lang::Id, ProviderLinkTitle) => "Hubungkan akun {name} Anda",
         (Lang::En, ProviderLinkAsk) => {
@@ -288,11 +293,19 @@ pub struct Page {
     /// Where the stylesheets are: `/assets` on the sign-in host.
     assets: String,
     referrer: &'static str,
+    /// Where a `<meta http-equiv="refresh">` sends the browser on, if anywhere.
+    refresh: Option<String>,
 }
 
 impl Page {
     pub fn new(lang: Lang) -> Self {
-        Self { lang, body: String::with_capacity(2048), assets: "/assets".to_owned(), referrer: "no-referrer" }
+        Self {
+            lang,
+            body: String::with_capacity(2048),
+            assets: "/assets".to_owned(),
+            referrer: "no-referrer",
+            refresh: None,
+        }
     }
 
     /// The stylesheets below another path (a project's API host serves them
@@ -312,6 +325,14 @@ impl Page {
 
     pub fn t(&self, key: T) -> &'static str {
         t(self.lang, key)
+    }
+
+    /// Sends the browser on to `url` at once with a refresh, which is no
+    /// form submission: `form-action` does not follow it, nor whatever the
+    /// next site redirects to.
+    pub fn refresh(&mut self, url: &str) -> &mut Self {
+        self.refresh = Some(url.to_owned());
+        self
     }
 
     pub fn raw(&mut self, html: &str) -> &mut Self {
@@ -388,11 +409,14 @@ impl Page {
             out,
             "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-             <meta name=\"referrer\" content=\"{}\"><title>{}</title>\
+             <meta name=\"referrer\" content=\"{}\">{}<title>{}</title>\
              <link rel=\"stylesheet\" href=\"{}/signin.css\">\
              <link rel=\"stylesheet\" href=\"{}/accent/{}.css\"></head><body><main>",
             self.lang.code(),
             self.referrer,
+            self.refresh
+                .as_deref()
+                .map_or(String::new(), |url| format!("<meta http-equiv=\"refresh\" content=\"0;url={}\">", esc(url))),
             esc(title),
             esc(&self.assets),
             esc(&self.assets),

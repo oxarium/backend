@@ -183,9 +183,6 @@ struct Context {
     /// The sign-in providers this page shows: on for the workspace, with a
     /// client, not turned off by the project.
     providers: Vec<crate::enduser::provider::Configured>,
-    /// Their authorization origins, for `form-action` of the page that
-    /// shows them.
-    provider_origins: Vec<String>,
     lang: Lang,
 }
 
@@ -223,9 +220,7 @@ async fn context(
         .into_iter()
         .filter(|p| !disabled.iter().any(|d| *d == p.record.key) && (p.record.key != "google" || methods.google))
         .collect();
-    let mut provider_origins: Vec<String> = providers.iter().flat_map(|p| p.form_origins(state)).collect();
-    provider_origins.dedup();
-    Ok(Context { flow, sealed, client, methods, providers, provider_origins, lang })
+    Ok(Context { flow, sealed, client, methods, providers, lang })
 }
 
 impl Context {
@@ -244,14 +239,6 @@ impl Context {
     /// Where this page's forms may end: the app's redirect URI.
     fn form_targets(&self) -> Vec<String> {
         self.flow.as_ref().and_then(|f| origin_of(&f.redirect_uri)).into_iter().collect()
-    }
-
-    /// [`Self::form_targets`] of a page with the providers' buttons: their
-    /// authorization origins first.
-    fn form_targets_with_providers(&self) -> Vec<String> {
-        let mut targets = self.provider_origins.clone();
-        targets.extend(self.form_targets());
-        targets
     }
 
     fn signup_open(&self, ctx: &Ctx) -> bool {
@@ -339,8 +326,7 @@ fn render_signin(
         }
     }
     let document = page.render(title, &ctx.brand(c.client.as_deref()));
-    let targets = if view == View::SignIn { c.form_targets_with_providers() } else { c.form_targets() };
-    web::with_cookies(html_to(status, document, &targets), cookies)
+    web::with_cookies(html_to(status, document, &c.form_targets()), cookies)
 }
 
 /// `GET /signin?flow=…&view=signin|signup|forgot`.

@@ -376,30 +376,6 @@ impl Configured {
         self.record.quirk == Some(Quirk::AppleFormPost)
     }
 
-    /// The origins a sign-in form may be sent on to (CSP `form-action`):
-    /// the authorization endpoint's, as far as known without a call.
-    pub fn form_origins(&self, state: &AppState) -> Vec<String> {
-        let origin = |url: &str| url::Url::parse(url).ok().map(|u| u.origin().ascii_serialization());
-        let mut origins = Vec::new();
-        match self.record.kind {
-            Kind::Oidc => {
-                if let Some(issuer) = self.issuer(state) {
-                    origins.extend(origin(&issuer));
-                    if let Some(endpoint) = oidc::cached_authorization(&issuer) {
-                        origins.extend(origin(&endpoint));
-                    }
-                }
-            }
-            Kind::OAuth2 => {
-                if let Ok(endpoint) = self.endpoint(state, self.record.authorization_endpoint.as_deref()) {
-                    origins.extend(origin(&endpoint));
-                }
-            }
-        }
-        origins.dedup();
-        origins
-    }
-
     /// Where the browser goes to sign in at the provider.
     pub async fn authorization(
         &self,

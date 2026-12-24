@@ -158,12 +158,6 @@ async fn load(state: &AppState, issuer: &str) -> Result<Arc<Entry>, Error> {
     Ok(entry)
 }
 
-/// The authorization endpoint of `issuer` when its discovery document is
-/// in the cache (no call).
-pub fn cached_authorization(issuer: &str) -> Option<String> {
-    cached(issuer).map(|e| e.discovery.authorization_endpoint.clone())
-}
-
 /// Discovery and keys of `issuer`, from the cache while fresh.
 pub async fn entry(state: &AppState, issuer: &str) -> Result<Arc<Entry>, Error> {
     match cached(issuer) {
