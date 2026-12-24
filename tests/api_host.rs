@@ -3531,6 +3531,61 @@ async fn update_user_by_id_changes_the_account_of_this_project_only() {
     site.stack.teardown().await;
 }
 
+/// A5 `updateUserById` waits for its hash without a connection, so a script's parallel calls leave the
+/// workspace's sign-ins alone; and the account may get another holder while the hash waits.
+#[tokio::test]
+async fn update_user_by_id_holds_no_connection_while_its_hash_waits() {
+    use oxarium_backend::enduser::member;
+    let site = site().await;
+    let state = site.stack.app.state.clone();
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let at_a = site.sign_in(&site.a, "").await;
+    assert_eq!(at_a.status, StatusCode::OK, "{}", at_a.text);
+    let id = at_a.body["user"]["id"].as_str().unwrap().to_owned();
+    let person = Uuid::parse_str(&id).unwrap();
+    let access = at_a.body["access_token"].as_str().unwrap().to_owned();
+    // Every hashing slot held: the hashes wait.
+    let mut held = Vec::new();
+    while let Ok(Ok(slot)) =
+        tokio::time::timeout(std::time::Duration::from_millis(100), state.passwords.hold_slot()).await
+    {
+        held.push(slot);
+    }
+    assert!(!held.is_empty());
+    let pass = "a brand new unusual pass";
+    let path = format!("/auth/v1/admin/users/{id}");
+    let auth = [("authorization", good.as_str())];
+    // More calls than the workspace has connections (4).
+    let updates = futures_util::future::join_all(
+        (0..10).map(|_| site.call(&host, Method::PUT, &path, &auth, Some(json!({ "password": pass })))),
+    );
+    let meanwhile = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let r = site.get_user(&site.a, "", &access).await;
+        assert_eq!(r.status, StatusCode::OK, "a sign-in's call answers meanwhile: {}", r.text);
+        // Another holder while the hashes wait: the account leaves its person.
+        let mut conn = oxarium_backend::enduser::connect(&state, site.stack.owner.workspace_id).await.unwrap();
+        let left = member::leave(&mut conn, site.a_id, person).await.unwrap();
+        assert!(matches!(left, member::Left::Holder(_)), "{left:?}");
+        drop(conn);
+        drop(held);
+    };
+    let (answers, ()) = tokio::join!(updates, meanwhile);
+    for r in &answers {
+        assert_eq!((r.status, r.body["id"].as_str()), (StatusCode::OK, Some(id.as_str())), "{}", r.text);
+    }
+    let stray = format!(
+        "SELECT count(*) FROM auth_private.project_passwords p WHERE p.project_id = '{}' \
+            AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.project_id = p.project_id AND c.user_id = p.user_id)",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&stray).await, 0, "no password without an account");
+    let r = site.password_at_a(EMAIL, pass).await;
+    assert_eq!((r.status, r.body["user"]["id"].as_str()), (StatusCode::OK, Some(id.as_str())), "{}", r.text);
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

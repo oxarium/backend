@@ -4,8 +4,8 @@
 //! importer use too (docs/auth-parity.md section 4).
 
 use argon2::password_hash::phc::PasswordHash;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -288,16 +288,22 @@ const END_WAITING: &str = "DELETE FROM auth_private.challenges \
 
 /// The addresses told today that a key changed their account: at most one
 /// mail a day and address. Keyed by a hash, so no address is kept here.
-static TOLD: LazyLock<Mutex<HashMap<[u8; 32], i64>>> = LazyLock::new(Mutex::default);
+static TOLD: LazyLock<Mutex<(i64, HashSet<[u8; 32]>)>> = LazyLock::new(Mutex::default);
+/// Past this many addresses in a day nobody more is remembered, and each is
+/// told (the mail limits still hold): an importer's script stays cheap.
+const TOLD_MAX: usize = 20_000;
 
 fn first_today(address: &str) -> bool {
     let day = OffsetDateTime::now_utc().unix_timestamp() / 86_400;
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&sha256(address.as_bytes())[..32]);
-    TOLD.lock().is_ok_and(|mut told| {
-        told.retain(|_, d| *d == day);
-        told.insert(key, day) != Some(day)
-    })
+    let key = sha256(address.as_bytes());
+    let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if told.0 != day {
+        *told = (day, HashSet::new());
+    }
+    if told.1.len() >= TOLD_MAX {
+        return !told.1.contains(&key);
+    }
+    told.1.insert(key)
 }
 
 /// A metadata object of `updateUserById` merged into `read` at the top
@@ -424,22 +430,15 @@ async fn update(
             if !reasons.is_empty() {
                 return Err(Refused::Weak(reasons, min));
             }
-            Some(state.passwords.hash_behind(password.to_owned(), project).await?)
+            // No connection is held while the hash waits for its slot: a
+            // script's parallel calls would take every one of the workspace.
+            drop(conn);
+            let hash = state.passwords.hash_behind(password.to_owned(), project).await?;
+            conn = connect(state, ctx.tenant.workspace_id).await?;
+            Some(hash)
         }
     };
-
-    // A new address: the account leaves its person first (rule 1), in a
-    // transaction of its own that only moves rows between holders.
-    let holder = match &new_email {
-        Some(_) if current.person => match member::leave(&mut conn, project, current.holder).await? {
-            member::Left::Holder(holder) => holder,
-            member::Left::Kept => current.holder,
-            member::Left::NoAccount => return Err(not_found().into()),
-        },
-        _ => current.holder,
-    };
     let client_id = client.id();
-    let old = current.email.as_deref();
     let take = "UPDATE auth.consents SET email = $3, is_anonymous = false, updated_at = now(), \
                        confirmed_by = CASE WHEN $4::boolean THEN 'key' END, \
                        email_confirmed_at = CASE WHEN $4::boolean THEN coalesce(email_confirmed_at, now()) \
@@ -463,8 +462,11 @@ async fn update(
     let vouch = "UPDATE auth.consents SET email_confirmed_at = coalesce(email_confirmed_at, now()), \
                         confirmed_by = 'key', updated_at = now() \
                   WHERE project_id = $1 AND user_id = $2";
+    // Only for an account of this holder: `user_id` points at the holder,
+    // which may have lost the account while the hash waited.
     let set_password = "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
-                        VALUES ($1, $2, $3, 'key') \
+                        SELECT $1, $2, $3, 'key' \
+                         WHERE EXISTS (SELECT 1 FROM auth.consents WHERE project_id = $1 AND user_id = $2) \
                         ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'key', \
                                                                         updated_at = now()";
     // Merged in the UPDATE itself, as GoTrue merges in the transaction it
@@ -486,46 +488,75 @@ async fn update(
         no_session = super::NO_SESSION,
     );
     let nil = Uuid::nil();
-    let mut statements: Vec<Statement<'_>> = Vec::new();
-    if let Some(new) = &new_email {
-        statements.push(statement(END_CODES, params![project, holder, old, client_id]));
-        statements.push(statement(END_WAITING, params![project, holder]));
-        statements.push(statement(take, params![project, holder, new.as_str(), confirm]));
-    } else if confirm {
-        statements.push(statement(start_signup, params![project, holder]));
-        statements.push(statement(vouch, params![project, holder]));
-    }
-    if let Some(hash) = &hash {
-        statements.push(statement(set_password, params![project, holder, hash.as_str()]));
-        statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
-        statements.push(statement(END_WAITING, params![project, holder]));
-        statements.push(statement(END_CODES, params![project, holder, address, client_id]));
-    }
-    if b.user_metadata.is_some() || b.app_metadata.is_some() {
-        let (user, user_gone) = patch(b.user_metadata.as_ref(), &[]);
-        let (app, app_gone) = patch(b.app_metadata.as_ref(), &["provider", "providers"]);
-        statements.push(statement(metadata, params![project, holder, user, user_gone, app, app_gone]));
-    }
-    if let Some(until) = ban {
-        statements.push(statement(set_ban, params![project, holder, until]));
-        if until.is_some() && hash.is_none() {
-            statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
+    // The writes go by the holder read before. When the account got another
+    // holder meanwhile they match nothing and the answer is empty: the
+    // account is read again and the writes go once more.
+    let mut current = current;
+    let mut again = true;
+    let (user, old) = loop {
+        // A new address: the account leaves its person first (rule 1), in a
+        // transaction of its own that only moves rows between holders.
+        let holder = match &new_email {
+            Some(_) if current.person => match member::leave(&mut conn, project, current.holder).await? {
+                member::Left::Holder(holder) => holder,
+                member::Left::Kept => current.holder,
+                member::Left::NoAccount => current.holder,
+            },
+            _ => current.holder,
+        };
+        let old = current.email.clone();
+        let address = new_email.as_deref().or(old.as_deref()).unwrap_or("");
+        let mut statements: Vec<Statement<'_>> = Vec::new();
+        if let Some(new) = &new_email {
+            statements.push(statement(END_CODES, params![project, holder, old.as_deref(), client_id]));
+            statements.push(statement(END_WAITING, params![project, holder]));
+            statements.push(statement(take, params![project, holder, new.as_str(), confirm]));
+        } else if confirm {
+            statements.push(statement(start_signup, params![project, holder]));
+            statements.push(statement(vouch, params![project, holder]));
         }
-    }
-    statements.push(statement(&event, params![project, holder]));
-    statements.push(statement(&answer, params![project, holder]));
-    let results = match conn.run(&statements).await {
-        Ok(results) => results,
-        Err(err) if err.unique_violation().is_some() && new_email.is_some() => return Err(email_exists().into()),
-        Err(err) => return Err(err.into()),
+        if let Some(hash) = &hash {
+            statements.push(statement(set_password, params![project, holder, hash.as_str()]));
+            statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
+            statements.push(statement(END_WAITING, params![project, holder]));
+            statements.push(statement(END_CODES, params![project, holder, address, client_id]));
+        }
+        if b.user_metadata.is_some() || b.app_metadata.is_some() {
+            let (user, user_gone) = patch(b.user_metadata.as_ref(), &[]);
+            let (app, app_gone) = patch(b.app_metadata.as_ref(), &["provider", "providers"]);
+            statements.push(statement(metadata, params![project, holder, user, user_gone, app, app_gone]));
+        }
+        if let Some(until) = ban {
+            statements.push(statement(set_ban, params![project, holder, until]));
+            if until.is_some() && hash.is_none() {
+                statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
+            }
+        }
+        statements.push(statement(&event, params![project, holder]));
+        statements.push(statement(&answer, params![project, holder]));
+        let results = match conn.run(&statements).await {
+            Ok(results) => results,
+            Err(err) if err.unique_violation().is_some() && new_email.is_some() => return Err(email_exists().into()),
+            Err(err) => return Err(err.into()),
+        };
+        let user = results
+            .last()
+            .map(rows::<Box<serde_json::value::RawValue>>)
+            .transpose()?
+            .and_then(|r| r.into_iter().next());
+        if let Some(user) = user {
+            break (user, old);
+        }
+        if !std::mem::take(&mut again) {
+            return Err(not_found().into());
+        }
+        current = conn.query_opt(&read, params![project, id, new_email.as_deref()]).await?.ok_or_else(not_found)?;
+        if new_email.is_some() && current.taken {
+            return Err(email_exists().into());
+        }
     };
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
-    let user = results
-        .last()
-        .map(rows::<Box<serde_json::value::RawValue>>)
-        .transpose()?
-        .and_then(|r| r.into_iter().next())
-        .ok_or_else(not_found)?;
+    let old = old.as_deref();
     // Told at the address the account had: a new address, a new password.
     let app = &client.branding.app_name;
     if let Some(old) = old.filter(|_| new_email.is_some()).filter(|old| first_today(old)) {
@@ -647,6 +678,13 @@ mod tests {
         for wrong in ["", "h", "1", "1d", "1h30", "1..5h", "876601h", "none", ".h"] {
             assert_eq!(go_duration(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn an_address_is_told_once_a_day() {
+        assert!(first_today("once@example.test"));
+        assert!(!first_today("once@example.test"));
+        assert!(first_today("other@example.test"));
     }
 
     #[test]
