@@ -36,6 +36,9 @@ pub const PART: usize = 16 << 10;
 /// What a connection takes while a body is read from it: hyper's read buffer (8 KiB) and the part
 /// before, still in hand.
 pub const READER: usize = 16 << 10;
+/// A body arrives into pieces of this size: all alike, so that what one leaves the next can use. (One
+/// buffer that grows leaves holes of every size, and the allocator keeps them.)
+const SEGMENT: usize = 8 << 10;
 /// The most that one read takes from a connection: a byte less than hyper's first buffer.
 const READ: u64 = 8191;
 /// How many may wait for room at a time. A request that waits holds what its connection has read
@@ -215,30 +218,51 @@ where
     let _reader = room.charge(READER).await.ok_or(BodyError::NoRoom)?;
     let mut body = std::pin::pin!(body);
     let mut held = Charge::default();
-    let mut all: Vec<u8> = Vec::new();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut len = 0;
     loop {
         let frame = match tokio::time::timeout_at(until, body.as_mut().frame()).await {
             Err(_) => return Err(BodyError::Late),
-            Ok(None) => return Ok((Bytes::from(all), held)),
+            Ok(None) => return Ok((joined(parts, len), held)),
             Ok(Some(Err(_))) => return Err(BodyError::Broken),
             Ok(Some(Ok(frame))) => frame,
         };
         let Ok(data) = frame.into_data() else { continue };
-        let len = all.len() + data.len();
+        len += data.len();
         if len > max {
             return Err(BodyError::TooLarge);
         }
-        if len > all.capacity() {
-            // A quarter more than there is, so that small parts do not copy it each time. The
-            // charge is for what the buffer takes, not for what is in it.
-            let size = len.max((all.capacity() + all.capacity() / 4).min(max));
-            held.merge(room.charge(size - held.bytes()).await.ok_or(BodyError::NoRoom)?);
-            all.reserve_exact(size - all.len());
-        }
         // Copied, never kept: a part is a piece of the connection's read buffer, and a few bytes
         // of it would hold all of that buffer.
-        all.extend_from_slice(&data);
+        if parts.is_empty() && body.is_end_stream() {
+            // Whole in one part, as most are.
+            held.merge(room.charge(len).await.ok_or(BodyError::NoRoom)?);
+            return Ok((Bytes::copy_from_slice(&data), held));
+        }
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let free = parts.last().map_or(0, |p| p.capacity() - p.len());
+            if free == 0 {
+                held.merge(room.charge(SEGMENT).await.ok_or(BodyError::NoRoom)?);
+                parts.push(Vec::with_capacity(SEGMENT));
+                continue;
+            }
+            let (now, later) = rest.split_at(free.min(rest.len()));
+            if let Some(part) = parts.last_mut() {
+                part.extend_from_slice(now);
+            }
+            rest = later;
+        }
     }
+}
+
+/// The parts as one piece, each let go once it is copied.
+fn joined(parts: Vec<Vec<u8>>, len: usize) -> Bytes {
+    let mut all = Vec::with_capacity(len);
+    for part in parts {
+        all.extend_from_slice(&part);
+    }
+    Bytes::from(all)
 }
 
 /// Reads the rest of a body that is refused, at most `max` bytes and for at most `within`, and keeps
@@ -516,7 +540,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(5);
         let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
         assert_eq!(bytes.len(), 30_000);
-        assert!((30_000..=37_500).contains(&charge.bytes()), "a quarter more at most: {}", charge.bytes());
+        assert!((30_000..=30_000 + SEGMENT).contains(&charge.bytes()), "a segment more at most: {}", charge.bytes());
         assert!(buffers.iter().all(Bytes::is_unique), "nothing holds the buffers");
     }
 
