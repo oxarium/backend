@@ -2849,3 +2849,153 @@ async fn github_signs_in_after_a_code_proves_the_address() {
         1
     );
 }
+
+/// Apple, end to end against a stub under `AUTH_PROVIDER_ORIGIN`: the client secret is an ES256
+/// JWT signed with the workspace's key; the answer comes as a cross-site form post without the
+/// pre-session cookie, which only turns into the same GET; the name comes from the first answer.
+#[tokio::test]
+async fn apple_answers_with_a_form_post_and_its_secret_is_a_signed_jwt() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let public = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+    let encoded = BASE64.encode(pkcs8.as_ref());
+    let lines: Vec<&str> = encoded.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    let pem = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", lines.join("\n"));
+
+    // The stub accepts only a client secret signed with the workspace's key, for its team and client.
+    let audience = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let expected = audience.clone();
+    let check = Box::new(move |jwt: &str| {
+        let parts: Vec<&str> = jwt.split('.').collect();
+        let [header, claims, signature] = parts.as_slice() else { return false };
+        let decode = |s: &str| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).unwrap_or_default();
+        let key = ring::signature::UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &public);
+        let signed = format!("{header}.{claims}");
+        let claims: Value = serde_json::from_slice(&decode(claims)).unwrap_or_default();
+        let header: Value = serde_json::from_slice(&decode(header)).unwrap_or_default();
+        key.verify(signed.as_bytes(), &decode(signature)).is_ok()
+            && header["kid"] == "KEY1234567"
+            && claims["iss"] == "TEAM123456"
+            && claims["sub"] == "com.example.kopi"
+            && expected.get().is_some_and(|aud| claims["aud"] == aud.as_str())
+    });
+    let apple = google_stub::Google::start_at("/appleid.apple.com", "com.example.kopi", check).await;
+    audience.set(apple.issuer().to_owned()).unwrap();
+    let site =
+        Site::open_with(&[("AUTH_PROVIDER_ORIGIN", &apple.origin()), ("OUTBOUND_ALLOW_HOSTS", apple.host())]).await;
+    let ws = site.stack.owner.workspace_id;
+    let apple_entry = json!({
+        "key": "apple", "enabled": true, "client_id": "com.example.kopi",
+        "apple": { "team_id": "TEAM123456", "key_id": "KEY1234567", "private_key": pem },
+    });
+    let r = site
+        .stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({
+                "enabled": true, "slug": "kopi", "signup": "open",
+                "methods": { "email_code": true, "password": true }, "providers": [apple_entry],
+            }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert!(!r.text.contains("BEGIN PRIVATE KEY"), "the key is never returned");
+
+    let mut b = Browser::new("198.51.100.64:5000");
+    let page = site.start(&mut b).await;
+    assert!(page.text.contains("Continue with Apple"), "{}", page.text);
+    let r = site
+        .post_form(Some(&mut b), "/signin/apple", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let target = url::Url::parse(&r.location()).unwrap();
+    let q: HashMap<String, String> = target.query_pairs().into_owned().collect();
+    assert_eq!(q.get("response_mode").map(String::as_str), Some("form_post"), "{}", r.location());
+    let claims = json!({ "sub": "001234.apple", "email": "ana@privaterelay.example", "email_verified": "true" });
+    let back = apple.approve_with(&r.location(), claims);
+    let fields: HashMap<String, String> = url::form_urlencoded::parse(back.as_bytes()).into_owned().collect();
+    let user = r#"{"name":{"firstName":"Ana","lastName":"Apple"},"email":"ana@privaterelay.example"}"#;
+
+    // Cross-site: no cookie of ours comes with the post, which decides nothing and only moves on.
+    let posted = site
+        .post_form(
+            None,
+            "/signin/apple/callback",
+            &[("code", &fields["code"]), ("state", &fields["state"]), ("user", user)],
+            None,
+        )
+        .await;
+    assert_eq!(posted.status, StatusCode::SEE_OTHER, "{}", posted.text);
+    let moved = posted.location();
+    assert!(moved.contains("/signin/apple/callback?") && moved.contains("state="), "{moved}");
+    assert!(b.sso().is_none());
+    let path = url::Url::parse(&moved).map_or(moved.clone(), |u| format!("{}?{}", u.path(), u.query().unwrap_or("")));
+    let done = site.get(&mut b, &path).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.text);
+    assert!(done.location().starts_with("/consent?flow="), "Apple is proof of its address: {}", done.location());
+    assert_eq!(
+        site.stack
+            .scalar(
+                "SELECT count(*) FROM auth.users u JOIN auth.identities i ON i.user_id = u.id \
+                  WHERE u.email = 'ana@privaterelay.example' AND u.email_verified AND u.name = 'Ana Apple' \
+                    AND i.provider = 'apple' AND i.subject = '001234.apple'"
+            )
+            .await,
+        1
+    );
+}
+
+/// Microsoft's tenant is part of its issuer, and the ID token's address is not proof (no
+/// `xms_edov` here): a code comes first.
+#[tokio::test]
+async fn microsoft_signs_in_at_its_tenant_issuer() {
+    let tenant = "0b7a7a1e-6f0c-4c39-9d0a-6a0d3c1f2e11";
+    let prefix = format!("/login.microsoftonline.com/{tenant}/v2.0");
+    let check = Box::new(|secret: &str| secret == "ms-secret");
+    let ms = google_stub::Google::start_at(&prefix, "ms-client", check).await;
+    let site = Site::open_with(&[("AUTH_PROVIDER_ORIGIN", &ms.origin()), ("OUTBOUND_ALLOW_HOSTS", ms.host())]).await;
+    let ws = site.stack.owner.workspace_id;
+    let entry = json!({
+        "key": "microsoft", "enabled": true, "client_id": "ms-client", "client_secret": "ms-secret",
+        "microsoft": { "tenant": tenant },
+    });
+    let r = site
+        .stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({
+                "enabled": true, "slug": "kopi", "signup": "open",
+                "methods": { "email_code": true, "password": true }, "providers": [entry],
+            }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    let mut b = Browser::new("198.51.100.65:5000");
+    let page = site.start(&mut b).await;
+    assert!(page.text.contains("Continue with Microsoft"), "{}", page.text);
+    let r = site
+        .post_form(
+            Some(&mut b),
+            "/signin/microsoft",
+            &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let claims = json!({ "sub": "ms-sub-1", "email": "ana@contoso.example", "name": "Ana" });
+    let back = ms.approve_with(&r.location(), claims);
+    let done = site.get(&mut b, &format!("/signin/microsoft/callback?{back}")).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+    assert!(done.text.contains("Connect your Microsoft account") && b.sso().is_none(), "{}", done.text);
+}
