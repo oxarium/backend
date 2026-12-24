@@ -5,12 +5,14 @@
 //! but "ok" ends the connection.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -183,6 +185,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 }
                 b'Z' => return Ok(error),
                 _ => {}
+            }
+        }
+    }
+
+    /// The first value of the first row of a simple query (setting up a connection), or the error
+    /// it ended with; read to its `ReadyForQuery`.
+    pub async fn query_value(&mut self, sql: &str) -> Result<Result<Option<Bytes>, Box<ServerError>>, ConnError> {
+        frontend::query(&mut self.wbuf, sql)?;
+        self.flush().await?;
+        let mut answer = Ok(None);
+        loop {
+            let m = self.recv().await?;
+            match m.tag {
+                b'D' => {
+                    if let Ok(None) = answer {
+                        answer = Ok(wire::data_row(&m.body)?.into_iter().next().flatten());
+                    }
+                }
+                b'E' => {
+                    let e = Box::new(wire::server_error(&m.body)?);
+                    if e.is_fatal() {
+                        return Err(ConnError::Server(e));
+                    }
+                    answer = Err(e);
+                }
+                b'Z' => return Ok(answer),
+                _ => {}
+            }
+        }
+    }
+
+    /// Looks at an idle connection before it is used again, without waiting: whether `NOTIFY pgrst`
+    /// was heard. A farewell, EOF or anything a request did not ask for is an error, and nothing of
+    /// a request has been sent then, so the request may take another connection.
+    pub fn look(&mut self) -> Result<bool, ConnError> {
+        let mut heard = false;
+        loop {
+            while let Some(m) = wire::take(&mut self.rbuf)? {
+                match m.tag {
+                    b'A' => heard |= wire::notification_channel(&m.body)? == b"pgrst",
+                    b'S' | b'N' => {}
+                    b'E' => return Err(ConnError::Server(Box::new(wire::server_error(&m.body)?))),
+                    _ => return Err(ConnError::Wire(WireError("an unexpected message on an idle connection"))),
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let mut buf = ReadBuf::new(&mut chunk);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match Pin::new(&mut self.stream).poll_read(&mut cx, &mut buf) {
+                Poll::Pending => return Ok(heard),
+                Poll::Ready(Err(e)) => return Err(e.into()),
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                    return Err(ConnError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                Poll::Ready(Ok(())) => self.rbuf.extend_from_slice(buf.filled()),
             }
         }
     }
