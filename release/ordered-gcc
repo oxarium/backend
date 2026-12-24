@@ -38,10 +38,11 @@ args() {
 }
 out=$(args "$@" | awk 'prev == "-o" { print; exit } { prev = $0 }')
 
-# By the file's name, not its folder: Cargo moves its intermediate files between versions (1.100
-# writes the program to build/<package>/<hash>/out/, no longer to deps/).
+# By the file's name, not its folder: Cargo moves and renames its intermediate files between
+# versions (deps/oxarium_backend-<hash>; since 1.100 build/oxarium-backend/<hash>/out/oxarium_backend).
+name=${ORDER_FOR:-oxarium_backend}
 case ${out##*/} in
-"${ORDER_FOR:-oxarium_backend}"-*) ;;
+"$name" | "$name"-*) ;;
 *) exec cc "$@" ;;
 esac
 if [ ! -s "$list" ]; then
