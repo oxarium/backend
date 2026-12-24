@@ -124,6 +124,12 @@ async fn a_request_goes_from_its_address_to_its_rows() {
         CREATE SCHEMA IF NOT EXISTS _platform; \
         CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:1'$$";
     assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
+    // The function a level calls past its cap; the platform applies it with the API's roles.
+    let embed = format!(
+        "CREATE SCHEMA IF NOT EXISTS auth; GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role; {}",
+        oxa_data::plan::EMBED_TOO_LARGE_SQL
+    );
+    assert!(admin.simple(&embed).await.unwrap().is_none(), "embed cap");
 
     let revocations = Arc::new(RwLock::new(Revocations::new()));
     let connect = Straight { addr: addr.clone(), cancel: DirectCancel { addr: addr.clone() } };
