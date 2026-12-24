@@ -2687,7 +2687,9 @@ async fn names_survive_an_error_and_a_lost_name() {
     let failed =
         conn.run(&[statement("SELECT to_jsonb(1 / 0)", vec![]), statement(double, oxarium_backend::params![2])]).await;
     assert!(failed.is_err());
-    assert_eq!(conn.statements().1 as i64, held(&mut conn).await, "no name this side the server lacks");
+    // `held` runs first: its own statement may become a name.
+    let server = held(&mut conn).await;
+    assert_eq!(conn.statements().1 as i64, server, "no name this side the server lacks");
     for i in 0..3 {
         let n: Value = conn.query_one(double, oxarium_backend::params![i]).await.unwrap();
         assert_eq!(n, json!(i * 2));
@@ -2698,7 +2700,8 @@ async fn names_survive_an_error_and_a_lost_name() {
     let failed =
         conn.run(&[statement(first, oxarium_backend::params![1]), statement("SELECT to_jsonb(1 / 0)", vec![])]).await;
     assert!(failed.is_err());
-    assert_eq!(conn.statements().1 as i64, held(&mut conn).await);
+    let server = held(&mut conn).await;
+    assert_eq!(conn.statements().1 as i64, server, "the name made before the error is known");
     // The server forgets every name: the next call makes it again.
     conn.execute("DEALLOCATE ALL", vec![]).await.unwrap();
     let n: Value = conn.query_one(double, oxarium_backend::params![21]).await.unwrap();
