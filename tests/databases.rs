@@ -4907,6 +4907,14 @@ async fn without_a_bucket_databases_run_and_have_no_backups() {
     let confirmed = json!({ "confirm_name": db["ref"], "target": { "backup": "base_A" } });
     refused(app.post(&format!("{path}/restore/in-place"), auth, confirmed).await);
 
+    // An agent asks where to put the output of an app: nowhere, so it keeps none for later.
+    let at = |ago: i64| {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::seconds(ago);
+        at.format(&time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let chunk = json!({ "instance_id": Uuid::now_v7(), "first_ts": at(5), "last_ts": at(4), "lines": 1, "bytes": 10 });
+    c.db_node.call("POST", "/agent/v1/logs/chunks", Some(&chunk)).await.assert(501, "not_supported");
+
     sqlx::query("UPDATE databases SET created_at = now() - interval '2 days'").execute(&app.owner_db).await.unwrap();
     assert!(database_alerts(&app.state).await.is_empty(), "no backup is missed where none is made");
 
