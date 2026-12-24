@@ -44,3 +44,7 @@ function request()
     return wrk.format("POST", wrk.path, nil, '{"a":' .. (key % 1000) .. ',"b":2}')
   end
 end
+
+function done(summary, latency, requests)
+  io.write(string.format("p95 %.2fms\n", latency:percentile(95) / 1000))
+end
