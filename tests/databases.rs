@@ -5853,9 +5853,20 @@ async fn recover_ends_operations_queues_their_databases_and_passes_over_one_with
     assert_eq!(login.status, StatusCode::OK, "{}", login.text);
     let auth = Auth::Cookie(login.session_cookie().unwrap());
     let fresh = app.ready_node(&c.fleet, &auth, "db-free", "db-new").await;
-    for _ in 0..24 {
+    for round in 0..60 {
         c.pass().await;
         c.converge(&fresh).await;
+        let mut all_ready = true;
+        for id in [resize, moving, restoring] {
+            all_ready &= row_of(app, id).await.0 == "ready";
+        }
+        if all_ready {
+            break;
+        }
+        // The agents' report limit: 20 at once, then two a second; a real agent waits too.
+        if round >= 15 {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+        }
     }
     for id in [resize, moving, restoring] {
         let (status, message, op, _) = row_of(app, id).await;
