@@ -4,9 +4,12 @@
 # errors, and CPU per answer of the server and of Postgres (from /proc, user + system).
 #
 # compare.sh <oxa-data url> <postgrest url> <oxa-data pid> <postgrest pid>
+# FIRST, SECOND: the servers' names in the output; every one but "postgrest" is called as oxa-data is
+# (two builds of it beside each other: `data-versions.yml`).
 # SETS: "reads", "writes" or both. PGURI: the database, to count what a delete run deleted.
 set -euo pipefail
 OXA=$1 PGRST=$2 OXA_PID=$3 PGRST_PID=$4
+FIRST=${FIRST:-oxa-data} SECOND=${SECOND:-postgrest}
 ROUNDS=${ROUNDS:-3}
 SETS=${SETS:-reads writes}
 PGURI=${PGURI:-postgres://postgres@127.0.0.1:5432/postgres}
@@ -63,7 +66,7 @@ backends() { # server
 
 run() { # server url pid query-name query connections [write kind]
   local name=$1 base=$2 pid=$3 q_name=$4 q=$5 c=$6 kind=${7:-} extra=() first=0
-  if [ "$name" = oxa-data ]; then extra=(-H "Host: bench.local" -H "apikey: bench"); fi
+  if [ "$name" != postgrest ]; then extra=(-H "Host: bench.local" -H "apikey: bench"); fi
   if [ -n "$kind" ]; then extra+=(-s "$HERE/write.lua"); else extra+=(-s "$HERE/latency.lua"); fi
   # Warm: the schema cache, the prepared statements, the pool.
   if [ "$kind" = delete ]; then take_keys; first=$FIRST_KEY; fi
@@ -99,9 +102,9 @@ run() { # server url pid query-name query connections [write kind]
 echo "# server query connections answers/s p50 p95 p99 non-2xx socket-errors cpu-us/answer pg-cpu-us/answer"
 both() { # round name path connections [kind]
   if [ $(($1 % 2)) = 1 ]; then
-    run oxa-data "$OXA" "$OXA_PID" "$2" "$3" "$4" "${5:-}"; run postgrest "$PGRST" "$PGRST_PID" "$2" "$3" "$4" "${5:-}"
+    run "$FIRST" "$OXA" "$OXA_PID" "$2" "$3" "$4" "${5:-}"; run "$SECOND" "$PGRST" "$PGRST_PID" "$2" "$3" "$4" "${5:-}"
   else
-    run postgrest "$PGRST" "$PGRST_PID" "$2" "$3" "$4" "${5:-}"; run oxa-data "$OXA" "$OXA_PID" "$2" "$3" "$4" "${5:-}"
+    run "$SECOND" "$PGRST" "$PGRST_PID" "$2" "$3" "$4" "${5:-}"; run "$FIRST" "$OXA" "$OXA_PID" "$2" "$3" "$4" "${5:-}"
   fi
 }
 for round in $(seq 1 "$ROUNDS"); do
@@ -118,4 +121,4 @@ for round in $(seq 1 "$ROUNDS"); do
     done
   fi
 done
-echo "rss oxa-data $(awk '/VmHWM/ {print $2}' "/proc/$OXA_PID/status") KiB, postgrest $(awk '/VmHWM/ {print $2}' "/proc/$PGRST_PID/status") KiB (peak)"
+echo "rss $FIRST $(awk '/VmHWM/ {print $2}' "/proc/$OXA_PID/status") KiB, $SECOND $(awk '/VmHWM/ {print $2}' "/proc/$PGRST_PID/status") KiB (peak)"
