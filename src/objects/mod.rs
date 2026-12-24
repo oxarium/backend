@@ -5,8 +5,8 @@
 //! and fuzzed by itself. It is made of the request's parts in the order a request meets them:
 //! [`request`] (what is asked), [`sigv4`] (who asks, and is it them), [`chunked`] (the body when
 //! it comes in signed or trailed chunks), [`checksum`] (what the body must hash to), [`keys`] (what
-//! a key id may touch) and [`xml`] (the two request bodies that are XML). [`error`] is S3's error
-//! answer.
+//! a key id may touch) and [`xml`] (the two request bodies that are XML). [`store`] keeps the
+//! objects on disk. [`error`] is S3's error answer.
 
 pub mod checksum;
 pub mod chunked;
@@ -16,6 +16,7 @@ mod golden;
 pub mod keys;
 pub mod request;
 pub mod sigv4;
+pub mod store;
 pub mod xml;
 
 pub use error::{Code, S3Error};
