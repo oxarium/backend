@@ -8,6 +8,9 @@ on:
       rounds:
         description: Rounds (the servers take turns)
         default: "3"
+      sets:
+        description: What to measure (reads, writes, or both)
+        default: "reads writes"
   push:
     branches: ["bench/data*"]
 
@@ -21,7 +24,7 @@ env:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     services:
       postgres:
         image: postgres:18
@@ -75,6 +78,33 @@ jobs:
             if [ "$a" != "$b" ]; then echo "different answers for $q"; echo "oxa-data:  ${a:0:400}"; echo "postgrest: ${b:0:400}"; exit 1; fi
             echo "same answer: $q (${#a} bytes)"
           done
+          # A write gives the same status on both (on a key that both have, or a new one).
+          check_status() { # method path body [prefer]
+            local a b h=(-H 'Content-Type: application/json')
+            [ -n "${4:-}" ] && h+=(-H "Prefer: $4")
+            a=$(curl -sS -o /dev/null -w '%{http_code}' -X "$1" "${h[@]}" -H 'Host: bench.local' -H 'apikey: bench' \
+                --data-binary "$3" "http://127.0.0.1:8080/rest/v1/$2")
+            b=$(curl -sS -o /dev/null -w '%{http_code}' -X "$1" "${h[@]}" --data-binary "$3" "http://127.0.0.1:3000/$2")
+            if [ "$a" != "$b" ]; then echo "different status for $1 $2: oxa-data $a, postgrest $b"; exit 1; fi
+            echo "same status: $1 $2 ($a)"
+          }
+          check_status POST notes '{"body":"check","n":1}'
+          check_status POST kv '{"id":7,"v":"check","n":7}' resolution=merge-duplicates
+          check_status PATCH 'kv?id=eq.8' '{"n":8}'
+          check_status DELETE 'doomed?id=eq.7999999' ''
+          check_status DELETE 'doomed?id=eq.8000000' ''
+          for q in 'rpc/items_between?lo=4001&hi=4100'; do
+            a=$(curl -fsS -H 'Host: bench.local' -H 'apikey: bench' "http://127.0.0.1:8080/rest/v1/$q" | jq -cS .)
+            b=$(curl -fsS "http://127.0.0.1:3000/$q" | jq -cS .)
+            if [ "$a" != "$b" ]; then echo "different answers for $q"; exit 1; fi
+            echo "same answer: $q (${#a} bytes)"
+          done
+          a=$(curl -fsS -H 'Host: bench.local' -H 'apikey: bench' -H 'Content-Type: application/json' -d '{"a":1,"b":2}' \
+              http://127.0.0.1:8080/rest/v1/rpc/add)
+          b=$(curl -fsS -H 'Content-Type: application/json' -d '{"a":1,"b":2}' http://127.0.0.1:3000/rpc/add)
+          if [ "$a" != "$b" ]; then echo "different answers for rpc/add: $a, $b"; exit 1; fi
+          echo "same answer: POST rpc/add ($a)"
+          SETS="${{ inputs.sets || (contains(github.ref_name, 'writes') && 'writes' || 'reads writes') }}" \
           ROUNDS="${{ inputs.rounds || '3' }}" bash data/bench/compare.sh \
             http://127.0.0.1:8080/rest/v1 http://127.0.0.1:3000 "$OXA_PID" "$PGRST_PID" | tee bench.txt
           kill "$OXA_PID" "$PGRST_PID"
