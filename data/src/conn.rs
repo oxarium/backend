@@ -168,7 +168,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         settings: &Settings<'_>,
         statement: &Statement<'_>,
         params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
-        rows: Option<crate::budget::Rows<'_>>,
+        rows: Option<crate::budget::Room<'_>>,
     ) -> Result<Outcome, ConnError> {
         crate::pipeline::write(&mut self.wbuf, self.settings_prepared, settings, statement, params)?;
         self.flush().await?;

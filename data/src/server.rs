@@ -14,14 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::{BodyExt, Full};
+use bytes::Bytes;
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::budget::{BodyError, Budget, Charge, Charged, Ledger, SMALL};
+use crate::budget::{BodyError, Budget, Charge, Charged, Ledger, Payload, SMALL};
 use crate::cache::{self, Cache};
 use crate::parse::{Limits, parse_query};
 use crate::plan::{
@@ -130,7 +129,7 @@ struct Kept {
 }
 
 /// An answer as it is built.
-type Answer = Response<Full<Bytes>>;
+type Answer = Response<Payload>;
 /// An answer as it is sent: charged to the budget until the client has taken it.
 pub type Sent = Response<Charged>;
 
@@ -333,29 +332,18 @@ impl<C: Connect> Service<C> {
         ledger: Option<Arc<Ledger>>,
     ) -> Sent {
         let (head, body) = answer.into_parts();
-        let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
-        if bytes.len() < SMALL {
-            return Response::from_parts(head, Charged::plain(bytes));
+        if body.len() < SMALL {
+            return Response::from_parts(head, Charged::plain(body));
         }
-        let more = bytes.len().saturating_sub(held.bytes());
-        held.give_back(held.bytes().saturating_sub(bytes.len()));
-        let rest = if more == 0 {
-            Some(Charge::default())
-        } else {
-            self.budget.charge(project, more, Instant::now() + QUEUE_WAIT).await
-        };
-        match rest {
-            Some(rest) => {
-                held.merge(rest);
-                Response::from_parts(head, Charged::new(bytes, held, ledger))
-            }
-            None => {
-                drop(bytes);
-                let (head, body) = busy().into_parts();
-                let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
-                Response::from_parts(head, Charged::plain(bytes))
+        held.give_back(held.bytes().saturating_sub(body.len()));
+        let more = body.len() - held.bytes();
+        if more > 0 {
+            match self.budget.charge(project, more, Instant::now() + QUEUE_WAIT).await {
+                Some(rest) => held.merge(rest),
+                None => return busy().map(Charged::plain),
             }
         }
+        Response::from_parts(head, Charged::new(body, held, ledger))
     }
 
     async fn answer<B>(
@@ -683,7 +671,7 @@ impl<C: Connect> Service<C> {
                 write,
                 queue,
                 deadline,
-                rows: Some(crate::budget::Rows {
+                rows: Some(crate::budget::Room {
                     budget: &budget,
                     project: &bytes,
                     wait: QUEUE_WAIT,
@@ -728,7 +716,7 @@ impl<C: Connect> Service<C> {
         } else {
             query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value)
         };
-        let page = rows_body(std::mem::take(&mut ran.outcome.rows), offset).ok_or_else(|| {
+        let mut page = rows_body(std::mem::take(&mut ran.outcome.rows), offset).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "PGRST000",
@@ -764,7 +752,7 @@ impl<C: Connect> Service<C> {
             _ => StatusCode::OK,
         };
         let (body, content_type) = match media {
-            Media::Json => (page.body, "application/json; charset=utf-8"),
+            Media::Json => (page.array(), "application/json; charset=utf-8"),
             Media::Object => {
                 if page.rows != 1 {
                     return Err(error_with(
@@ -775,10 +763,10 @@ impl<C: Connect> Service<C> {
                     ));
                 }
                 // The array of one row without its brackets.
-                (page.body.slice(1..page.body.len() - 1), "application/vnd.pgrst.object+json; charset=utf-8")
+                (page.object(), "application/vnd.pgrst.object+json; charset=utf-8")
             }
         };
-        let mut answer = Response::new(Full::new(if method == Method::HEAD { Bytes::new() } else { body }));
+        let mut answer = Response::new(if method == Method::HEAD { Bytes::new().into() } else { body });
         *answer.status_mut() = status;
         let h = answer.headers_mut();
         h.insert("content-type", HeaderValue::from_static(content_type));
@@ -841,7 +829,7 @@ fn allow_any_origin(headers: &mut HeaderMap) {
 /// covers it; `*` covers an app's own headers. Good for two hours, so a page pays for one and not
 /// for one per call.
 fn preflight() -> Sent {
-    let mut answer = Response::new(Charged::plain(Bytes::new()));
+    let mut answer = Response::new(Charged::plain(Bytes::new().into()));
     *answer.status_mut() = StatusCode::NO_CONTENT;
     let headers = answer.headers_mut();
     allow_any_origin(headers);
@@ -1008,19 +996,19 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
 }
 
 /// The answer of a call: nothing (`204`), the one value or row itself, or the rows.
-fn call_answer(method: &Method, shape: Shape, page: Page, media: Media) -> Result<Answer, Answer> {
+fn call_answer(method: &Method, shape: Shape, mut page: Page, media: Media) -> Result<Answer, Answer> {
     let body = match shape {
         Shape::Void => {
-            let mut answer = Response::new(Full::new(Bytes::new()));
+            let mut answer = Response::new(Bytes::new().into());
             *answer.status_mut() = StatusCode::NO_CONTENT;
             answer.headers_mut().insert("content-range", HeaderValue::from_static("0-0/*"));
             return Ok(answer);
         }
         // The array of one without its brackets; `null` when there was no row.
-        Shape::One if page.rows == 1 && page.body.len() > 2 => page.body.slice(1..page.body.len() - 1),
-        Shape::One => Bytes::from_static(b"null"),
+        Shape::One if page.rows == 1 && !page.json.is_empty() => page.object(),
+        Shape::One => Bytes::from_static(b"null").into(),
         Shape::Many => match media {
-            Media::Json => page.body,
+            Media::Json => page.array(),
             Media::Object => {
                 if page.rows != 1 {
                     return Err(error_with(
@@ -1030,7 +1018,7 @@ fn call_answer(method: &Method, shape: Shape, page: Page, media: Media) -> Resul
                         Some(format!("The result contains {} rows", page.rows)),
                     ));
                 }
-                page.body.slice(1..page.body.len() - 1)
+                page.object()
             }
         },
     };
@@ -1039,7 +1027,7 @@ fn call_answer(method: &Method, shape: Shape, page: Page, media: Media) -> Resul
     } else {
         "application/json; charset=utf-8"
     };
-    let mut answer = Response::new(Full::new(if *method == Method::HEAD { Bytes::new() } else { body }));
+    let mut answer = Response::new(if *method == Method::HEAD { Bytes::new().into() } else { body });
     let h = answer.headers_mut();
     h.insert("content-type", HeaderValue::from_static(content_type));
     if let Ok(v) = HeaderValue::from_str(&page.range) {
@@ -1070,8 +1058,8 @@ fn write_answer(
         StatusCode::NO_CONTENT
     };
     let (body, content_type) = match (representation, media) {
-        (false, _) => (Bytes::new(), None),
-        (true, Media::Json) => (page.body, Some("application/json; charset=utf-8")),
+        (false, _) => (Bytes::new().into(), None),
+        (true, Media::Json) => (page.array(), Some("application/json; charset=utf-8")),
         (true, Media::Object) => {
             if page.rows != 1 {
                 return Err(error_with(
@@ -1081,10 +1069,10 @@ fn write_answer(
                     Some(format!("The result contains {} rows", page.rows)),
                 ));
             }
-            (page.body.slice(1..page.body.len() - 1), Some("application/vnd.pgrst.object+json; charset=utf-8"))
+            (page.object(), Some("application/vnd.pgrst.object+json; charset=utf-8"))
         }
     };
-    let mut answer = Response::new(Full::new(body));
+    let mut answer = Response::new(body);
     *answer.status_mut() = status;
     let h = answer.headers_mut();
     if let Some(content_type) = content_type {
@@ -1098,21 +1086,29 @@ fn write_answer(
 
 /// One page of a read.
 struct Page {
-    /// The JSON array of the rows.
-    body: Bytes,
+    /// The rows, each a JSON object.
+    json: Vec<Bytes>,
     range: String,
     rows: u64,
     total: Option<u64>,
 }
 
-/// The page of the rows `(total, n, j)` and its `Content-Range`. Each row is let go once it is copied,
-/// so the page and its rows are not held side by side.
+impl Page {
+    fn array(&mut self) -> Payload {
+        Payload::rows(std::mem::take(&mut self.json), true)
+    }
+
+    /// The one row, without the array's brackets.
+    fn object(&mut self) -> Payload {
+        Payload::rows(std::mem::take(&mut self.json), false)
+    }
+}
+
+/// The page of the rows `(total, n, j)` and its `Content-Range`.
 fn rows_body(rows: Vec<Bytes>, offset: u64) -> Option<Page> {
-    let mut body = BytesMut::with_capacity(rows.iter().map(Bytes::len).sum::<usize>() + 2);
-    body.put_u8(b'[');
+    let mut json = Vec::with_capacity(rows.len());
     let mut total: Option<String> = None;
     let mut n: Option<u64> = None;
-    let mut first = true;
     for row in rows {
         let values = data_row(&row).ok()?;
         let [t, count, j]: [Option<Bytes>; 3] = values.try_into().ok()?;
@@ -1122,26 +1118,19 @@ fn rows_body(rows: Vec<Bytes>, offset: u64) -> Option<Page> {
         if n.is_none() {
             n = count.and_then(|c| std::str::from_utf8(&c).ok()?.parse().ok());
         }
-        if let Some(j) = j {
-            if !first {
-                body.put_u8(b',');
-            }
-            first = false;
-            body.put_slice(&j);
-        }
+        json.extend(j);
     }
-    body.put_u8(b']');
     let counted = total.as_deref().and_then(|t| t.parse::<u64>().ok());
     let total = total.unwrap_or_else(|| "*".to_owned());
     let range = match n {
         Some(n) if n > 0 => format!("{offset}-{}/{total}", offset + n - 1),
         _ => format!("*/{total}"),
     };
-    Some(Page { body: body.freeze(), range, rows: n.unwrap_or(0), total: counted })
+    Some(Page { json, range, rows: n.unwrap_or(0), total: counted })
 }
 
 fn json_answer(status: StatusCode, body: &Value) -> Answer {
-    let mut answer = Response::new(Full::new(Bytes::from(body.to_string())));
+    let mut answer = Response::new(Bytes::from(body.to_string()).into());
     *answer.status_mut() = status;
     answer.headers_mut().insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
     answer
@@ -1238,12 +1227,12 @@ mod tests {
     #[test]
     fn rows_become_the_array_and_the_range() {
         let rows = [row(&[None, Some("2"), Some(r#"{"id":1}"#)]), row(&[None, Some("2"), Some(r#"{"id":2}"#)])];
-        let page = rows_body(rows.to_vec(), 10).unwrap();
-        assert_eq!(&page.body[..], br#"[{"id":1},{"id":2}]"#);
+        let mut page = rows_body(rows.to_vec(), 10).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
-        let page = rows_body(vec![row(&[Some("0"), None, None])], 0).unwrap();
-        assert_eq!(&page.body[..], b"[]");
+        assert_eq!(&page.array().part(usize::MAX)[..], br#"[{"id":1},{"id":2}]"#);
+        let mut page = rows_body(vec![row(&[Some("0"), None, None])], 0).unwrap();
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
+        assert_eq!(&page.array().part(usize::MAX)[..], b"[]");
         assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's three columns");
     }
 
