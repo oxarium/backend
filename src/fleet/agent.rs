@@ -557,12 +557,14 @@ fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_v
     let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
     let capped = crate::limits::cpu_capped(&state.config);
     for inst in instances.iter_mut().filter(|i| i.kind != "build") {
-        let router = inst.kind == "container"
+        // The platform's own instances (the two routers and the Data API's `data`): nobody bought
+        // them and they serve every project of the node, so no cap.
+        let platform = inst.kind == "container"
             && matches!(
                 inst.spec.get("identity").and_then(Value::as_str),
-                Some(crate::compute::ROUTER_WORKLOAD | crate::db::ROUTER_WORKLOAD)
+                Some(crate::compute::ROUTER_WORKLOAD | crate::db::ROUTER_WORKLOAD | crate::db::DATA_WORKLOAD)
             );
-        if let Some(max) = crate::limits::cpu_max_millis(capped && !router, knows)
+        if let Some(max) = crate::limits::cpu_max_millis(capped && !platform, knows)
             && let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut)
         {
             resources.insert("cpu_max_millis".to_owned(), json!(max));
