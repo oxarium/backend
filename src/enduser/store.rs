@@ -2192,6 +2192,10 @@ pub struct ChangeHalf {
     /// The account's address before the change, if it had one.
     #[serde(default)]
     pub old_email: Option<String>,
+    /// The new address's half was confirmed by a code of `generateLink`,
+    /// not by our mail: the key vouches for the address, nobody proved it.
+    #[serde(default)]
+    pub new_by_key: bool,
 }
 
 /// Uses up the challenge `id` of an address change, mailed to `email` for
@@ -2202,13 +2206,15 @@ pub async fn confirm_change_half(
     id: Uuid,
     email: &str,
     project: Uuid,
+    generated: bool,
 ) -> DbResult<Option<ChangeHalf>> {
     let lock = "SELECT 1 FROM auth_private.challenges \
                  WHERE id = $1 OR id = (SELECT (data ->> 'other')::uuid FROM auth_private.challenges WHERE id = $1) \
                  ORDER BY id FOR UPDATE";
     let done = format!(
         "WITH done AS ( \
-                  UPDATE auth_private.challenges SET consumed_at = now() \
+                  UPDATE auth_private.challenges SET consumed_at = now(), \
+                                                     data = data || jsonb_build_object('key', $4::boolean) \
                    WHERE id = $1 AND email = $2 AND project_id = $3 \
                      AND kind IN ('email_change_current', 'email_change_new') \
                      AND consumed_at IS NULL AND expires_at > now() \
@@ -2218,6 +2224,10 @@ pub async fn confirm_change_half(
                          'new_email', CASE WHEN d.kind = 'email_change_new' THEN d.email \
                                            ELSE (SELECT o.email FROM auth_private.challenges o \
                                                   WHERE o.id = d.other) END, \
+                         'new_by_key', CASE WHEN d.kind = 'email_change_new' THEN $4::boolean \
+                                            ELSE coalesce((SELECT (o.data ->> 'key')::boolean \
+                                                             FROM auth_private.challenges o WHERE o.id = d.other), \
+                                                          false) END, \
                          'ready', d.other IS NULL \
                                   OR EXISTS (SELECT 1 FROM auth_private.challenges o \
                                               WHERE o.id = d.other AND o.consumed_at IS NOT NULL), \
@@ -2230,8 +2240,22 @@ pub async fn confirm_change_half(
                   FROM done d",
         act = super::users::may_act(None),
     );
-    let results = conn.run(&[statement(lock, params![id]), statement(&done, params![id, email, project])]).await?;
+    let results =
+        conn.run(&[statement(lock, params![id]), statement(&done, params![id, email, project, generated])]).await?;
     Ok(results.last().map(rows::<ChangeHalf>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Whether an account of `project` has `email` (a change by the key's
+/// `generateLink`: whether a person has it is never told, docs/auth-parity.md
+/// rule 6, so only this project's accounts count).
+pub async fn address_taken_here(conn: &mut Conn, project: Uuid, email: &str) -> DbResult<bool> {
+    let taken: Option<Value> = conn
+        .query_opt(
+            "SELECT to_jsonb(1) FROM auth.consents WHERE project_id = $1 AND email = $2",
+            params![project, email],
+        )
+        .await?;
+    Ok(taken.is_some())
 }
 
 /// Whether `email` is taken for an address change in `project`: a person
@@ -2256,7 +2280,15 @@ pub async fn address_taken(conn: &mut Conn, project: Uuid, email: &str) -> DbRes
 /// `project` takes `new`, confirmed outside: nobody vouches for it beyond
 /// the mail (rule 3). The codes and links of this client that wait for the
 /// old address end. An anonymous account is one no more.
-pub async fn take_address(conn: &mut Conn, project: Uuid, holder: Uuid, new: &str, client: &str) -> DbResult<bool> {
+/// `confirmed_by` is `outside` when our mail proved the new address,
+/// `key` when only the key's `generateLink` vouches for it.
+pub async fn take_address(
+    conn: &mut Conn,
+    project: Uuid,
+    holder: Uuid,
+    (new, confirmed_by): (&str, &str),
+    client: &str,
+) -> DbResult<bool> {
     let results = conn
         .run(&[
             statement(
@@ -2267,12 +2299,12 @@ pub async fn take_address(conn: &mut Conn, project: Uuid, holder: Uuid, new: &st
                 params![project, holder, client],
             ),
             statement(
-                "UPDATE auth.consents SET email = $3, email_confirmed_at = now(), confirmed_by = 'outside', \
+                "UPDATE auth.consents SET email = $3, email_confirmed_at = now(), confirmed_by = $4::text, \
                                           is_anonymous = false, \
                                           updated_at = now() \
                   WHERE project_id = $1 AND user_id = $2 \
                     AND NOT EXISTS (SELECT 1 FROM auth.consents o WHERE o.project_id = $1 AND o.email = $3)",
-                params![project, holder, new],
+                params![project, holder, new, confirmed_by],
             ),
         ])
         .await?;

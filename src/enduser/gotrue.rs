@@ -1224,7 +1224,7 @@ async fn changed_address(
 ) -> Result<User, Error> {
     let project = client.row.project_id;
     let id = flow.x.ok_or(Error::otp_expired())?;
-    let half = store::confirm_change_half(conn, id, &code.email, project).await?.ok_or(Error::otp_expired())?;
+    let half = store::confirm_change_half(conn, id, &code.email, project, flow.a).await?.ok_or(Error::otp_expired())?;
     let waits = || {
         let msg = "Confirmation link accepted. Please proceed to confirm link sent to the other email";
         Error::new(StatusCode::OK, "200", msg)
@@ -1242,7 +1242,15 @@ async fn changed_address(
         crate::enduser::notices::address_taken(state, &ctx.tenant, ctx.lang(None), &half.new_email, app);
         waits()
     };
-    if store::address_taken(conn, project, &half.new_email).await? {
+    // A change by the key's generateLink counts only this project's
+    // accounts and mails nobody: an answer that differed for an address
+    // with a person would tell the key's holder that there is one (rule 6).
+    // The account takes the address and leaves its person; nothing merges.
+    if flow.a {
+        if store::address_taken_here(conn, project, &half.new_email).await? {
+            return Err(waits());
+        }
+    } else if store::address_taken(conn, project, &half.new_email).await? {
         return Err(taken());
     }
     let holder = match crate::enduser::member::leave(conn, project, half.holder).await? {
@@ -1250,8 +1258,9 @@ async fn changed_address(
         crate::enduser::member::Left::Kept => half.holder,
         crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
     };
-    if !store::take_address(conn, project, holder, &half.new_email, client.id()).await? {
-        return Err(taken());
+    let confirmed_by = if half.new_by_key { "key" } else { "outside" };
+    if !store::take_address(conn, project, holder, (&half.new_email, confirmed_by), client.id()).await? {
+        return Err(if flow.a { waits() } else { taken() });
     }
     tracing::info!(%project, "an account took a new address");
     if let Some(old) = half.old_email.as_deref().filter(|old| *old != half.new_email) {

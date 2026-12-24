@@ -3929,6 +3929,45 @@ async fn generated_address_change_links_prove_only_their_side() {
     .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
     assert_eq!(site.stack.scalar(waiting).await, 1, "a refused call changes nothing");
+
+    // An address whose person is only in project B: the same as a free address (rule 6): a session, the address
+    // taken, confirmed by the key, nothing merged, nothing mailed to it.
+    let his = site.stack.user("his@example.test").await;
+    site.stack.join(site.b_id, &[his]).await;
+    let made = json!({ "email": "mine@example.test", "email_confirm": true });
+    let r = site.call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(made)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mine = r.body["id"].as_str().unwrap().to_owned();
+    let mailed_before = site.stack.app.state.mailer.captured().len();
+    let half =
+        |kind: &'static str| json!({ "type": kind, "email": "mine@example.test", "new_email": "his@example.test" });
+    let r = generate(half("email_change_new")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = verify("his@example.test", r.body["email_otp"].as_str().unwrap().to_owned()).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::OK, Some("200")), "{}", r.text);
+    let r = generate(half("email_change_current")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = verify("mine@example.test", r.body["email_otp"].as_str().unwrap().to_owned()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["access_token"].is_string(), "the same answer as for a free address: {}", r.text);
+    let user = site.call(&host, Method::GET, &format!("/auth/v1/admin/users/{mine}"), &auth, None).await;
+    assert_eq!(user.body["email"], "his@example.test", "{}", user.text);
+    let by_key = format!(
+        "SELECT count(*) FROM auth.consents WHERE coalesce(subject, user_id) = '{mine}' AND confirmed_by = 'key' \
+            AND user_id <> '{his}'"
+    );
+    assert_eq!(site.stack.scalar(&by_key).await, 1, "confirmed by the key, and not the person's");
+    let to_him = site
+        .stack
+        .app
+        .state
+        .mailer
+        .captured()
+        .iter()
+        .skip(mailed_before)
+        .filter(|m| m.to == "his@example.test")
+        .count();
+    assert_eq!(to_him, 0, "no mail tells the address that it is taken");
     site.stack.teardown().await;
 }
 
