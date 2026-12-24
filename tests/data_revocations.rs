@@ -244,3 +244,72 @@ async fn the_data_workload_lives_while_a_project_has_the_api_on() {
     data_workload::ensure(&app.state).await.unwrap();
     assert!(spec().await.is_none(), "gone 10 minutes after the last project");
 }
+
+/// `seq` is in commit order (fleet-protocol.md): a statement that commits later never has a lower
+/// number than one already answered. Here A holds the lock before B asks, B waits for it, A takes its
+/// number and commits while a poll waits: both arrive, A before B, each once.
+#[tokio::test]
+async fn entries_are_numbered_in_commit_order() {
+    let app = TestApp::spawn().await;
+    // The LISTEN fan-out wakes the poll.
+    let _fleet = app.start_fleet().await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "On").await;
+    switch(&app, project, true).await;
+    revocations::refresh(&app.state).await;
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+
+    let mut held = app.owner_db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(revocations::SEQ_LOCK).execute(&mut *held).await.unwrap();
+    let state = app.state.clone();
+    let writer = tokio::spawn(async move { revocations::sessions_ended(&state, Scope::Project(project), &[b]).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(entries(&app).await.is_empty(), "B waits for the lock");
+    // A takes its number only now, after B asked for one.
+    sqlx::query(
+        "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
+           VALUES ($1, ARRAY[$2]::uuid[], now()) RETURNING seq) \
+         SELECT pg_notify($3, max(seq)::text) FROM written",
+    )
+    .bind(project)
+    .bind(a)
+    .bind(revocations::REVOCATIONS_CHANNEL)
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let state = app.state.clone();
+    let poll = tokio::spawn(async move {
+        revocations::long_poll(&state, Some(0), std::time::Duration::from_secs(5), None).await.unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    held.commit().await.unwrap();
+    writer.await.unwrap();
+
+    let mut seen: Vec<Uuid> = Vec::new();
+    let mut since = 0;
+    let mut next = Some(poll.await.unwrap().expect("an answer"));
+    while seen.len() < 2 {
+        let body = match next.take() {
+            Some(body) => body,
+            None => revocations::long_poll(&app.state, Some(since), std::time::Duration::from_secs(5), None)
+                .await
+                .unwrap()
+                .expect("the second entry within the wait"),
+        };
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        since = answer["seq"].as_i64().unwrap();
+        for entry in answer["entries"].as_array().unwrap() {
+            seen.push(entry["session_ids"][0].as_str().unwrap().parse().unwrap());
+        }
+    }
+    assert_eq!(seen, vec![a, b], "in commit order, each once");
+    let numbers: Vec<i64> =
+        sqlx::query_scalar("SELECT seq FROM data_revocations ORDER BY seq").fetch_all(&app.owner_db).await.unwrap();
+    assert_eq!(numbers.len(), 2);
+    let a_seq: i64 = sqlx::query_scalar("SELECT seq FROM data_revocations WHERE session_ids = ARRAY[$1]::uuid[]")
+        .bind(a)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(a_seq, numbers[0], "B drew its number after A's lock went");
+}

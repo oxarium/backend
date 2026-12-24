@@ -34,9 +34,10 @@ pub const KEEP_S: i64 = TOKEN_TTL_S + 60;
 /// Entries being retried in the background at once; beyond that one is logged and given up (the
 /// token's own end, 10 minutes, is then the limit, as when the control plane dies).
 const RETRIES_MAX: usize = 1024;
-/// The long-poll also reads entries this young below `since`: `seq` is not in commit order, and a
-/// statement that took its number first may commit after a later one was answered.
-const LATE_COMMIT_S: i64 = 5;
+/// Taken (for the transaction) by every statement that writes entries, before it draws `seq`: so
+/// `seq` is in commit order, and a long-poll that answered up to `seq` n never misses a lower one
+/// that commits later. Writers with a NOTIFY commit one after the other anyway.
+pub const SEQ_LOCK: i64 = 0x6461_7461_0001;
 /// Entries in one answer at most; `seq` then says where the next one starts.
 const ANSWER_MAX: i64 = 10_000;
 /// Long-polls waiting at once (a `data` instance holds one).
@@ -233,6 +234,9 @@ async fn retry(state: &AppState, entry: &Entry) {
 /// when there was one.
 async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
     const NOTIFY: &str = "SELECT pg_notify($1, max(seq)::text) FROM written HAVING count(*) > 0";
+    // Materialized and joined into the INSERT's rows: no row reaches the INSERT (where the identity
+    // is drawn) before the lock is held.
+    let gate = format!("gate AS MATERIALIZED (SELECT pg_advisory_xact_lock({SEQ_LOCK}) AS locked)");
     let query = match entry {
         Entry::Sessions(scope, ids, before) => {
             let (join, by) = match scope {
@@ -243,9 +247,10 @@ async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
                 Scope::Project(id) | Scope::Workspace(id) => *id,
             };
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
+                "WITH {gate}, written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
                    SELECT d.project_id, array_agg(u.id ORDER BY u.n), $4 \
-                   FROM project_data_api d {join} CROSS JOIN unnest($3::uuid[]) WITH ORDINALITY AS u(id, n) \
+                   FROM gate CROSS JOIN project_data_api d {join} \
+                   CROSS JOIN unnest($3::uuid[]) WITH ORDINALITY AS u(id, n) \
                    WHERE {by} AND d.enabled \
                    GROUP BY d.project_id, (u.n - 1) / $5 \
                    RETURNING seq) {NOTIFY}"
@@ -257,8 +262,9 @@ async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
             .bind(IDS_PER_ENTRY)
         }
         Entry::Account(project, sub, before) => sqlx::query(sqlx::AssertSqlSafe(format!(
-            "WITH written AS (INSERT INTO data_revocations (project_id, sub, before) \
-               SELECT d.project_id, $3, $4 FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \
+            "WITH {gate}, written AS (INSERT INTO data_revocations (project_id, sub, before) \
+               SELECT d.project_id, $3, $4 FROM gate CROSS JOIN project_data_api d \
+               WHERE d.project_id = $2 AND d.enabled \
                RETURNING seq) {NOTIFY}"
         )))
         .bind(REVOCATIONS_CHANNEL)
@@ -297,7 +303,7 @@ struct AnswerEntry {
 }
 
 /// `GET /agent/v1/data/revocations?since=&wait=`: everything a still valid token could need without
-/// `since`; with it, what came after (and the last few seconds again: duplicates do no harm), as
+/// `since`; with it, what came after (`seq` is in commit order: [`SEQ_LOCK`]), as
 /// soon as there is something newer than `since`.
 pub async fn long_poll(
     state: &AppState,
@@ -343,12 +349,11 @@ pub async fn long_poll(
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT seq, project_id, session_ids, sub, before FROM data_revocations \
          WHERE created_at > now() - make_interval(secs => $1) \
-           AND ($2::bigint IS NULL OR seq > $2 OR created_at > now() - make_interval(secs => $3)) \
-         ORDER BY seq LIMIT $4",
+           AND ($2::bigint IS NULL OR seq > $2) \
+         ORDER BY seq LIMIT $3",
     )
     .bind(KEEP_S as f64)
     .bind(since)
-    .bind(LATE_COMMIT_S as f64)
     .bind(ANSWER_MAX)
     .fetch_all(&state.db)
     .await?;
