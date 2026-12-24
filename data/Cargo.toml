@@ -13,6 +13,11 @@ description = "Data API (/rest/v1): PostgREST's dialect, planned into SQL with e
 [dependencies]
 # A message is taken out of the read buffer whole; rows go on as slices of it.
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+# Access tokens (ES256), secret keys' SHA-256; the backend's versions.
+ring = { version = "0.17.14", default-features = false, features = ["std"] }
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 
 [lints.rust]
