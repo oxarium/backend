@@ -327,8 +327,10 @@ async fn open(state: &AppState, db_ref: &str) -> DbResult<Wire> {
 }
 
 /// A checked-out connection; it returns to its pool when dropped, unless it
-/// broke or was left inside a transaction (then it is closed, which rolls
-/// the transaction back).
+/// broke, was left inside a transaction (then it is closed, which rolls the
+/// transaction back) or still owes an answer: a request whose client went
+/// away is dropped in the middle of its query, and what that query answers
+/// must not reach the next request ([`TxStatus::Owed`]).
 pub struct Conn {
     wire: Option<Wire>,
     slot: Option<OwnedSemaphorePermit>,

@@ -137,6 +137,9 @@ pub enum TxStatus {
     Idle,
     InTransaction,
     Failed,
+    /// None: a request was sent and its answer not read to the end. A call
+    /// that was dropped on its way leaves the connection like this for good.
+    Owed,
 }
 
 /// One step of reading a `COPY … TO STDOUT`.
@@ -157,7 +160,8 @@ pub struct PgConn<S> {
     /// Pending `CopyData` of a `COPY … FROM STDIN`.
     out: Vec<u8>,
     pub parameters: HashMap<String, String>,
-    /// As of the last ReadyForQuery a [`PgConn::pipeline`] read.
+    /// As of the last ReadyForQuery; [`TxStatus::Owed`] from a request on
+    /// until its own was read.
     pub tx_status: TxStatus,
     /// The statements [`PgConn::pipeline`] names on this connection, once
     /// [`PgConn::name_statements`] turned that on.
@@ -399,6 +403,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         Ok(())
     }
 
+    /// Every request begins here. What comes next on the wire is the answer
+    /// to it, and to nothing else: when its caller goes away before the end
+    /// of that answer, this connection sends no other request, and no pool
+    /// may take it back.
+    fn begin_request(&mut self) -> Result<(), PgError> {
+        if self.tx_status == TxStatus::Owed {
+            return Err(protocol("the answer to an earlier request was not read to its end"));
+        }
+        self.tx_status = TxStatus::Owed;
+        Ok(())
+    }
+
     /// Reads one backend message (NoticeResponse and ParameterStatus are
     /// consumed here).
     pub async fn recv(&mut self) -> Result<Message, PgError> {
@@ -521,6 +537,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         max_rows: u32,
         max_bytes: usize,
     ) -> Result<StatementResult, PgError> {
+        self.begin_request()?;
         let mut out = Vec::new();
         for (i, sql) in statements.iter().enumerate() {
             // One extra row tells whether more existed.
@@ -577,7 +594,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                         error = Some(parse_error(&msg.body));
                     }
                 }
-                b'Z' => break,
+                b'Z' => {
+                    self.set_tx_status(&msg.body);
+                    break;
+                }
                 other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
             }
         }
@@ -623,6 +643,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         statements: &[Statement<'_>],
         max_rows: usize,
     ) -> Result<Vec<StatementResult>, PgError> {
+        self.begin_request()?;
         let mut out = Vec::with_capacity(256);
         // The name each Parse makes (`None`: unnamed) and each Close ends, in order.
         let mut parsed: Vec<Option<u64>> = Vec::with_capacity(statements.len());
@@ -775,6 +796,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     }
 
     async fn send_query(&mut self, sql: &str) -> Result<(), PgError> {
+        self.begin_request()?;
         let mut body = Vec::with_capacity(sql.len() + 1);
         put_cstr(&mut body, sql);
         let mut out = Vec::with_capacity(body.len() + 5);
@@ -1112,5 +1134,38 @@ mod tests {
         assert_eq!(values, vec![Some("7".to_owned()), None]);
         assert_eq!(size, 1);
         assert!(parse_data_row(&row[..5]).is_err());
+    }
+
+    /// A call that is dropped with any part of its answer read: the rest is nobody else's.
+    #[tokio::test]
+    async fn an_answer_not_read_to_its_end_is_nobody_elses() {
+        let ask = || [Statement { sql: "SELECT 1", params: Vec::new() }];
+        let mut answer = Vec::new();
+        put_message(&mut answer, b'1', &[]);
+        put_message(&mut answer, b'2', &[]);
+        put_message(&mut answer, b'D', &[0, 1, 0, 0, 0, 1, b'7']);
+        put_message(&mut answer, b'C', b"SELECT 1\0");
+        put_message(&mut answer, b'Z', b"I");
+        for read in 0..answer.len() {
+            let (near, mut far) = tokio::io::duplex(4096);
+            let mut conn = PgConn::new(near);
+            assert!(far.write_all(&answer[..read]).await.is_ok());
+            let cut = tokio::time::timeout(std::time::Duration::ZERO, conn.pipeline(&ask(), 10)).await;
+            assert!(cut.is_err(), "{read} bytes are not the whole answer");
+            assert_eq!(conn.tx_status, TxStatus::Owed, "after {read} bytes");
+            assert!(far.write_all(&answer[read..]).await.is_ok());
+            assert!(conn.pipeline(&ask(), 10).await.is_err(), "after {read} bytes");
+            assert!(conn.run(&["SELECT 1"], 0, 10, 100).await.is_err(), "after {read} bytes");
+            assert!(conn.simple("SELECT 1").await.is_err(), "after {read} bytes");
+            assert_eq!(conn.tx_status, TxStatus::Owed, "after {read} bytes");
+        }
+        // Read to its end, it leaves the connection ready for the next request.
+        let (near, mut far) = tokio::io::duplex(4096);
+        let mut conn = PgConn::new(near);
+        for _ in 0..2 {
+            assert!(far.write_all(&answer).await.is_ok());
+            assert!(conn.pipeline(&ask(), 10).await.is_ok_and(|r| r[0].rows == [[Some("7".to_owned())]]));
+            assert_eq!(conn.tx_status, TxStatus::Idle);
+        }
     }
 }

@@ -2551,6 +2551,65 @@ async fn get_user_planning_and_execution() {
     site.stack.teardown().await;
 }
 
+// ------------------------------------------------------------ a request that ends early
+
+/// `work`, dropped once it was polled `polls` times: as the server drops a request whose client
+/// goes away.
+async fn cut_off<F: Future>(work: F, mut polls: usize) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if polls == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        polls -= 1;
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// A request that is cut off anywhere on its way leaves nothing of its answer to the next one: each
+/// gets the user of its own token, on the connections the cut ones used.
+#[tokio::test]
+async fn a_request_cut_off_leaves_its_answer_to_nobody() {
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ana = r.body["access_token"].as_str().unwrap().to_owned();
+    let other = "budi@example.test";
+    let budi = site.stack.account(site.a_id, other).await;
+    let mut admin = site.stack.admin().await;
+    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) SELECT $1, hash FROM auth_private.passwords")
+        .bind(budi)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let path = "/auth/v1/token?grant_type=password";
+    let body = json!({ "email": other, "password": PASSWORD });
+    let r = site.call(&api_host(&site.a), Method::POST, path, &[("apikey", site.a.as_str())], Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let mut refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+
+    let mut cut = 0;
+    loop {
+        cut += 1;
+        assert!(cut < 500, "the request never ended");
+        let whole = cut_off(site.get_user(&site.a, "", &ana), cut).await.is_some();
+        let r = site.get_user(&site.a, "", &access).await;
+        assert_eq!((r.status, r.body["email"].as_str()), (StatusCode::OK, Some(other)), "cut at {cut}: {}", r.text);
+        cut_off(site.get_user(&site.a, "", &ana), cut).await;
+        let r = site.refresh(&site.a, "", &refresh).await;
+        assert_eq!(r.status, StatusCode::OK, "cut at {cut}: {}", r.text);
+        assert_eq!(r.body["user"]["email"], other, "cut at {cut}");
+        refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+        if whole {
+            break;
+        }
+    }
+    assert!(cut > 2, "the request waited for its database");
+    site.stack.teardown().await;
+}
+
 // ------------------------------------------------------------ named statements on a Workspace DB
 
 /// A platform connection to the site's Workspace DB, with the account and session of a sign-in at A.
