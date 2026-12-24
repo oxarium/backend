@@ -17,8 +17,8 @@ WORK=$(mktemp -d)
 # Keys of the delete runs: a range of their own above the throughput runs'.
 "${PG[@]}" -c "INSERT INTO bench.doomed SELECT generate_series(90000001, 90000000 + 2 * $N) ON CONFLICT DO NOTHING"
 
-hundred=$(for i in $(seq 1 100); do printf '{"body":"row %d","n":%d}' "$i" "$i"; [ "$i" -lt 100 ] && printf ','; done)
-hundred="[$hundred]"
+hundred=$(for i in $(seq 1 100); do printf '{"body":"row %d","n":%d},' "$i" "$i"; done)
+hundred="[${hundred%,}]"
 
 # One curl config entry: method path body [prefer]
 entry() {
@@ -26,8 +26,8 @@ entry() {
   printf 'url = "%s"\nrequest = "%s"\noutput = "/dev/null"\nwrite-out = "%%{http_code}\\n"\n' "$url" "$1"
   printf 'header = "Content-Type: application/json"\n'
   if [ "$SERVER" = oxa-data ]; then printf 'header = "Host: bench.local"\nheader = "apikey: bench"\n'; fi
-  [ -n "${4:-}" ] && printf 'header = "Prefer: %s"\n' "$4"
-  [ -n "${3:-}" ] && printf 'data-binary = "%s"\n' "$(printf '%s' "$3" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  if [ -n "${4:-}" ]; then printf 'header = "Prefer: %s"\n' "$4"; fi
+  if [ -n "${3:-}" ]; then printf 'data-binary = "%s"\n' "$(printf '%s' "$3" | sed 's/\\/\\\\/g; s/"/\\"/g')"; fi
   printf 'next\n'
 }
 
@@ -57,11 +57,13 @@ stats() { # commits rollbacks wal_records wal_fpi wal_bytes statements
 measure() { # server base kind
   SERVER=$1 BASE=$2
   local kind=$3
-  KEY_BASE=0; [ "$SERVER" = postgrest ] && KEY_BASE=$N
+  KEY_BASE=0
+  if [ "$SERVER" = postgrest ]; then KEY_BASE=$N; fi
   # Request 0 first, not counted: the statement prepared, the connection open.
-  requests "$kind" 0 0 > "$WORK/first"
+  # (Without the last "next": curl wants a URL after each.)
+  requests "$kind" 0 0 | sed '$d' > "$WORK/first"
   curl -sS -K "$WORK/first" > /dev/null
-  requests "$kind" 1 "$N" > "$WORK/requests"
+  requests "$kind" 1 "$N" | sed '$d' > "$WORK/requests"
   "${PG[@]}" -c "CHECKPOINT" -c "SELECT pg_stat_statements_reset()" > /dev/null
   sleep 1
   local before after
