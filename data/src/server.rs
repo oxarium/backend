@@ -43,6 +43,8 @@ const CANCEL_AFTER: Duration = Duration::from_millis(250);
 pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// How long loading a schema cache may take.
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
+/// A database found not set up for the API is looked at again after this long.
+const SETUP_AGAIN: Duration = Duration::from_secs(5);
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
 pub const POOL_DATA: usize = 6;
 
@@ -81,6 +83,9 @@ struct Db<D: Dial> {
     loading: tokio::sync::Mutex<()>,
     /// A new connection read another version, or `NOTIFY pgrst` came.
     stale: AtomicBool,
+    /// The database is not set up for the API (`LoadError::Setup`): when it was seen, and why.
+    /// Requests answer `503` until [`SETUP_AGAIN`] has passed, without a catalogue read each.
+    unset: Mutex<Option<(Instant, &'static str)>>,
 }
 
 pub struct Service<C: Connect> {
@@ -186,12 +191,20 @@ impl<C: Connect> Service<C> {
                     cache: RwLock::new(None),
                     loading: tokio::sync::Mutex::new(()),
                     stale: AtomicBool::new(false),
+                    unset: Mutex::new(None),
                 })
             })
             .clone()
     }
 
-    async fn cache(&self, db: &Db<C::D>, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
+    async fn cache(&self, db: &Db<C::D>, db_ref: &str, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
+        let unset = *db.unset.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, code)) = unset
+            && at.elapsed() < SETUP_AGAIN
+        {
+            self.report.error(db_ref, code);
+            return Err(not_set_up());
+        }
         let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
         if stale {
             db.stale.store(true, Ordering::Release);
@@ -211,10 +224,18 @@ impl<C: Connect> Service<C> {
         let loaded = cache::load(&db.user, self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
             .await
             .map_err(|e| {
-                tracing::warn!(error = ?e, "the schema cache could not be loaded");
                 db.stale.store(true, Ordering::Release);
+                if let cache::LoadError::Setup(code) = e {
+                    tracing::warn!(db = db_ref, error = code, "the database is not set up for the Data API");
+                    self.report.error(db_ref, code);
+                    *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+                    return not_set_up();
+                }
+                tracing::warn!(error = ?e, "the schema cache could not be loaded");
                 unavailable(2)
             })?;
+        *db.unset.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.report.cleared(db_ref);
         let loaded = Arc::new(loaded);
         *db.cache.write().unwrap_or_else(PoisonError::into_inner) = Some((loaded.clone(), schemas.to_vec()));
         Ok(loaded)
@@ -283,7 +304,7 @@ impl<C: Connect> Service<C> {
             None => exposed.first().cloned().ok_or_else(not_found)?,
         };
         let db = self.db(&served.db.db_ref, served.db.pool_data);
-        let cache = self.cache(&db, &served.db.settings.schemas).await?;
+        let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
             Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
             Role::Authenticated => (&cache.authenticated, cache.timeouts.authenticated, USER_TIMEOUT_MS),
@@ -673,6 +694,18 @@ fn error(status: StatusCode, code: &str, message: String) -> Answer {
 
 fn not_found() -> Answer {
     error(StatusCode::NOT_FOUND, "PGRST125", "Invalid path specified in request URL".to_owned())
+}
+
+/// The database lacks what the platform sets up with the API (the project's state shows it, and
+/// the node puts it back at its next start or update).
+fn not_set_up() -> Answer {
+    let mut a = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PGRST002",
+        "The Data API is not set up on this database yet. Retrying.".to_owned(),
+    );
+    a.headers_mut().insert("retry-after", HeaderValue::from(SETUP_AGAIN.as_secs()));
+    a
 }
 
 fn unavailable(retry_after: u32) -> Answer {

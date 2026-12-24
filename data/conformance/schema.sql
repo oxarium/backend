@@ -132,9 +132,9 @@ GRANT SELECT ON ALL TABLES IN SCHEMA api TO anon, authenticated, service_role;
 CREATE SCHEMA auth;
 GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
 CREATE OR REPLACE FUNCTION auth.data_api_embed_too_large()
-RETURNS json LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path = '' AS $$ BEGIN
+RETURNS pg_catalog.json LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS $f$ BEGIN
 RAISE EXCEPTION USING ERRCODE = '54000', MESSAGE = 'embedded result too large: select fewer rows or columns, or give the database more memory';
-END $$;
+END $f$;
 REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;
 

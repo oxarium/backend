@@ -18,6 +18,16 @@ use crate::wire::{ServerError, data_row};
 /// What the version statement reads (only the two logins may call it).
 pub const VERSION_SQL: &str = "SELECT _platform.data_api_version()";
 
+/// Whether the function a level calls past its cap is there for the API's three roles: `ok`, or
+/// the error the project's state shows (a missing function would otherwise answer an embed with
+/// `42501` or `42883`, as if the caller had done something wrong).
+pub const EMBED_CHECK_SQL: &str = "SELECT CASE \
+WHEN pg_catalog.to_regprocedure('auth.data_api_embed_too_large()') IS NULL THEN 'embed_function_missing' \
+WHEN NOT (SELECT pg_catalog.bool_and(pg_catalog.has_schema_privilege(r, 'auth', 'USAGE') \
+AND pg_catalog.has_function_privilege(r, 'auth.data_api_embed_too_large()', 'EXECUTE')) \
+FROM pg_catalog.unnest(ARRAY['anon', 'authenticated', 'service_role']) r) THEN 'embed_function_denied' \
+ELSE 'ok' END";
+
 /// The three roles' own `statement_timeout` in milliseconds, where they set one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timeouts {
@@ -42,6 +52,9 @@ pub enum LoadError {
     Answered(Box<ServerError>),
     /// What it answered could not be read.
     Bad(&'static str),
+    /// The database lacks what the platform sets up with the API (a code for the project's state:
+    /// `embed_function_missing`, `embed_function_denied`).
+    Setup(&'static str),
 }
 
 /// A Postgres text array of `items`, every element quoted.
@@ -106,6 +119,12 @@ pub async fn load<D: Dial, C: Cancel>(
     deadline: Instant,
 ) -> Result<Cache, LoadError> {
     let version = Some(value(pool, cancel, VERSION_SQL, &[], &[], deadline).await?);
+    match &value(pool, cancel, EMBED_CHECK_SQL, &[], &[], deadline).await?[..] {
+        b"ok" => {}
+        b"embed_function_missing" => return Err(LoadError::Setup("embed_function_missing")),
+        b"embed_function_denied" => return Err(LoadError::Setup("embed_function_denied")),
+        _ => return Err(LoadError::Bad("the embed check")),
+    }
     let exposed = text_array(&catalog::exposed(schemas));
     let mut roles = Vec::with_capacity(3);
     for role in ["anon", "authenticated", "service_role"] {

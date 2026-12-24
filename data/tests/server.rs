@@ -178,6 +178,23 @@ async fn a_request_goes_from_its_address_to_its_rows() {
     let (status, body, _) = get(&service, "GET", "/healthz", &[]).await;
     assert_eq!((status, &body["generation"]), (200, &json!(1)));
 
+    // The function a level calls past its cap, no longer granted: the project's state says so, and
+    // requests answer 503 rather than an error that blames the caller.
+    let revoke = "REVOKE EXECUTE ON FUNCTION auth.data_api_embed_too_large() FROM anon; NOTIFY pgrst";
+    assert!(admin.simple(revoke).await.unwrap().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = service.report().take("t", |_| (0, 0));
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        let (status, body, _) = get(&service, "GET", "/rest/v1/notes", &anon).await;
+        answers.push((status, body["code"].clone()));
+    }
+    assert_eq!(answers.last(), Some(&(503, json!("PGRST002"))), "{answers:?}");
+    let report = service.report().take("t", |_| (0, 0));
+    let db = report["databases"].as_array().unwrap().iter().find(|d| d.get("error").is_some()).cloned();
+    assert_eq!(db.map(|d| d["error"].clone()), Some(json!("embed_function_denied")), "{report}");
+    admin.simple("GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon").await.unwrap();
+
     admin.simple("DROP SCHEMA srv CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
     admin.close().await.unwrap();
 }

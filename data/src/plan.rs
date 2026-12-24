@@ -121,11 +121,14 @@ fn too_many(what: &str, limit: usize) -> PlanError {
 /// which the API's roles use anyway: they get no USAGE on the platform's own schema.
 pub const EMBED_TOO_LARGE: &str = "auth.data_api_embed_too_large()";
 
-/// Its definition, applied with the Data API's roles.
+/// Its definition, as the node applies it with the Data API's roles (there also owned by `postgres`).
+/// `STABLE PARALLEL SAFE`: a function's default, `VOLATILE PARALLEL UNSAFE`, would take the parallel
+/// plan away from every statement that names it (`tests/embed.rs`). Not `IMMUTABLE`: the planner
+/// could run it while planning.
 pub const EMBED_TOO_LARGE_SQL: &str = "CREATE OR REPLACE FUNCTION auth.data_api_embed_too_large() \
-RETURNS json LANGUAGE plpgsql VOLATILE SET search_path = '' AS $$ BEGIN \
+RETURNS pg_catalog.json LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS $f$ BEGIN \
 RAISE EXCEPTION USING ERRCODE = '54000', MESSAGE = 'embedded result too large: select fewer rows or columns, or give the database more memory'; \
-END $$; \
+END $f$; \
 REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC; \
 GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;";
 
