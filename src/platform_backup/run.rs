@@ -347,10 +347,11 @@ async fn write(
     let meta = meta(config, db, owner, opts, started).await?;
     let env = std::fs::read(&opts.backend_env).map_err(|e| format!("{}: {e}", opts.backend_env.display()))?;
     let operator = match (&config.compute.tls_cert_file, &config.compute.tls_key_file) {
-        (Some(cert), Some(key)) => Some((
-            std::fs::read(cert).map_err(|e| format!("{cert}: {e}"))?,
-            std::fs::read(key).map_err(|e| format!("{key}: {e}"))?,
-        )),
+        (Some(cert), Some(key)) => Some(Operator {
+            ca: own_ca(Path::new(cert)),
+            cert: std::fs::read(cert).map_err(|e| format!("{cert}: {e}"))?,
+            key: std::fs::read(key).map_err(|e| format!("{key}: {e}"))?,
+        }),
         _ => None,
     };
     let source = DumpSource::of(config)?;
@@ -448,30 +449,56 @@ fn room(available: u64, size: u64, need: u64, reserve: Option<u64>) -> Result<()
 struct Parts {
     meta: Vec<u8>,
     env: Vec<u8>,
-    operator: Option<(Vec<u8>, Vec<u8>)>,
+    operator: Option<Operator>,
     dump: PathBuf,
 }
 
 impl Parts {
-    fn plain_len(&self, dump_len: u64) -> u64 {
-        let mut entries = vec![(bundle::META, self.meta.len() as u64), (bundle::BACKEND_ENV, self.env.len() as u64)];
-        if let Some((cert, key)) = &self.operator {
-            entries.push((bundle::OPERATOR_CERT, cert.len() as u64));
-            entries.push((bundle::OPERATOR_KEY, key.len() as u64));
+    /// Everything before the dump, in the bundle's order.
+    fn entries(&self) -> Vec<(&'static str, &[u8])> {
+        let mut entries = vec![(bundle::META, self.meta.as_slice()), (bundle::BACKEND_ENV, self.env.as_slice())];
+        if let Some(o) = &self.operator {
+            entries.extend([(bundle::OPERATOR_CERT, o.cert.as_slice()), (bundle::OPERATOR_KEY, o.key.as_slice())]);
+            entries.extend(o.ca.as_deref().map(|ca| (bundle::OPERATOR_CA, ca)));
         }
-        entries.push((bundle::DB_DUMP, dump_len));
-        bundle::plain_len(&entries)
+        entries
+    }
+
+    fn plain_len(&self, dump_len: u64) -> u64 {
+        let mut lens: Vec<(&str, u64)> =
+            self.entries().into_iter().map(|(name, content)| (name, content.len() as u64)).collect();
+        lens.push((bundle::DB_DUMP, dump_len));
+        bundle::plain_len(&lens)
+    }
+}
+
+/// The certificate the server itself was given or made.
+struct Operator {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    ca: Option<Vec<u8>>,
+}
+
+/// The CA that the installer made for its self-signed certificate lies beside it. Clients of the
+/// server trust it, and new ones ask for it after a restore. An operator's own certificate has none.
+fn own_ca(cert: &Path) -> Option<Vec<u8>> {
+    let path = cert.with_file_name("ca.pem");
+    match std::fs::read(&path) {
+        Ok(ca) => Some(ca),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(file = %path.display(), error = %e, "the CA is not in this backup");
+            }
+            None
+        }
     }
 }
 
 /// Seals the bundle into `out`; gives back `out` and the object's length.
 fn seal<W: Write>(parts: &Parts, key: &RecoveryKey, out: W) -> io::Result<(W, u64)> {
     let mut b = bundle::BundleWriter::new(format::Writer::new(out, key)?);
-    b.entry(bundle::META, parts.meta.len() as u64, &mut parts.meta.as_slice())?;
-    b.entry(bundle::BACKEND_ENV, parts.env.len() as u64, &mut parts.env.as_slice())?;
-    if let Some((cert, k)) = &parts.operator {
-        b.entry(bundle::OPERATOR_CERT, cert.len() as u64, &mut cert.as_slice())?;
-        b.entry(bundle::OPERATOR_KEY, k.len() as u64, &mut k.as_slice())?;
+    for (name, mut content) in parts.entries() {
+        b.entry(name, content.len() as u64, &mut content)?;
     }
     let mut dump = std::fs::File::open(&parts.dump)?;
     let len = dump.metadata()?.len();
@@ -781,6 +808,32 @@ mod tests {
         assert!(room(GIB - 1, 4 * GIB, 0, None).is_err());
         assert!(room(11 * GIB, 1000 * GIB, GIB, None).is_ok());
         assert!(room(u64::MAX - 1, u64::MAX, u64::MAX, None).is_err(), "no overflow");
+    }
+
+    #[test]
+    fn the_ca_of_a_self_signed_server_is_saved_beside_its_certificate() {
+        let dir = std::env::temp_dir().join(format!("oxarium-pb-ca-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let (cert, dump) = (dir.join("cert.pem"), dir.join("db.dump"));
+        assert_eq!(own_ca(&cert), None, "an operator's own certificate has none");
+        std::fs::write(dir.join("ca.pem"), b"the CA").unwrap();
+        std::fs::write(&dump, b"PGDMP").unwrap();
+        let operator = Operator { cert: b"cert".to_vec(), key: b"key".to_vec(), ca: own_ca(&cert) };
+        let parts = Parts { meta: b"{}".to_vec(), env: b"A=1\n".to_vec(), operator: Some(operator), dump };
+        let key = RecoveryKey::from_bytes([7; 32]);
+        let (object, len) = seal(&parts, &key, Vec::new()).unwrap();
+        assert_eq!(len, object.len() as u64);
+        assert_eq!(len, format::sealed_len(parts.plain_len(5)), "the length announced to the bucket");
+        let mut entries = bundle::BundleReader::new(format::Reader::new(object.as_slice(), &key).unwrap());
+        let mut names = Vec::new();
+        while let Some((name, _)) = entries.next_entry().unwrap() {
+            let mut content = Vec::new();
+            entries.content().read_to_end(&mut content).unwrap();
+            assert!(name != bundle::OPERATOR_CA || content == b"the CA");
+            names.push(name);
+        }
+        assert_eq!(names.join(" "), "meta.json backend.env operator-cert.pem operator-key.pem operator-ca.pem db.dump");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

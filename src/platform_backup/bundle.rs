@@ -10,10 +10,12 @@ pub const META: &str = "meta.json";
 pub const BACKEND_ENV: &str = "backend.env";
 pub const OPERATOR_CERT: &str = "operator-cert.pem";
 pub const OPERATOR_KEY: &str = "operator-key.pem";
+/// The CA behind that certificate when the installer made both: what a client trusts.
+pub const OPERATOR_CA: &str = "operator-ca.pem";
 pub const DB_DUMP: &str = "db.dump";
 
-/// The names in the order they are written; the operator's certificate and key are optional.
-const ORDER: [&str; 5] = [META, BACKEND_ENV, OPERATOR_CERT, OPERATOR_KEY, DB_DUMP];
+/// The names in the order they are written; the operator's certificate, key and CA are optional.
+const ORDER: [&str; 6] = [META, BACKEND_ENV, OPERATOR_CERT, OPERATOR_KEY, OPERATOR_CA, DB_DUMP];
 const REQUIRED: [&str; 3] = [META, BACKEND_ENV, DB_DUMP];
 
 fn invalid(message: impl Into<String>) -> io::Error {
