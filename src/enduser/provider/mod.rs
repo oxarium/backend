@@ -239,6 +239,18 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
+/// Microsoft's `xms_edov` (the tenant owns the address's domain): `true`,
+/// `"true"`, `"1"` or `1`. Absent or anything else: unverified (stricter
+/// than [`truthy`], on purpose).
+fn edov(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s == "true" || s == "1",
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        _ => false,
+    }
+}
+
 /// Whether Google is authoritative for `email`: Google's own domains, or
 /// the account's Workspace domain (`hd`).
 pub fn google_owns(email: &str, hd: Option<&str>) -> bool {
@@ -318,6 +330,18 @@ impl Configured {
         }
     }
 
+    /// `url` lies under the stub of every preset (`AUTH_PROVIDER_ORIGIN`) or
+    /// Google's (`AUTH_GOOGLE_ISSUER`).
+    fn stub(&self, state: &AppState, url: &url::Url) -> bool {
+        let origin = url.origin().ascii_serialization();
+        let auth = &state.config.auth;
+        [auth.provider_origin.as_deref(), auth.google_issuer.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|stub| url::Url::parse(stub).ok())
+            .any(|stub| stub.origin().ascii_serialization() == origin)
+    }
+
     /// The issuer of an `oidc` provider (Microsoft's with its tenant).
     pub fn issuer(&self, state: &AppState) -> Option<String> {
         if self.record.key == "google"
@@ -391,7 +415,12 @@ impl Configured {
             }
             Kind::OAuth2 => self.endpoint(state, self.record.authorization_endpoint.as_deref())?,
         };
+        // The one URL the browser is sent to without `outbound`: https, or a
+        // stub's own origin in dev and tests.
         let mut target = url::Url::parse(&endpoint).map_err(Error::unavailable)?;
+        if target.scheme() != "https" && !self.stub(state, &target) {
+            return Err(Error::unavailable("the authorization endpoint is not https"));
+        }
         let scope = self.record.scopes.iter().map(Cow::as_ref).collect::<Vec<&str>>().join(" ");
         {
             let mut query = target.query_pairs_mut();
@@ -587,7 +616,7 @@ impl Configured {
                 let email = map.email.as_deref().and_then(at).and_then(Value::as_str).map(str::to_owned);
                 let flag = match (quirk, map.email_verified.as_deref()) {
                     // The address counts only when the tenant owns its domain.
-                    (Some(Quirk::MicrosoftTenant), _) => truthy(at("/xms_edov")),
+                    (Some(Quirk::MicrosoftTenant), _) => edov(at("/xms_edov")),
                     (_, Some(pointer)) => truthy(at(pointer)),
                     // Facebook gives an address only when it is verified.
                     (_, None) => self.record.key == "facebook",

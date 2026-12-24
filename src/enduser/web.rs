@@ -263,6 +263,17 @@ pub async fn client_of(state: &AppState, ctx: &Ctx, client_id: &str) -> AppResul
 
 /// A page with a title and one message.
 pub fn message_page(ctx: &Ctx, client: Option<&Client>, lang: Lang, status: StatusCode, message: T) -> Response {
+    message_text_page(ctx, client, lang, status, crate::enduser::pages::t(lang, message))
+}
+
+/// [`message_page`] of a text made for it (one that names a provider).
+pub fn message_text_page(
+    ctx: &Ctx,
+    client: Option<&Client>,
+    lang: Lang,
+    status: StatusCode,
+    message: &str,
+) -> Response {
     let mut page = ctx.page(lang);
     let title = match status {
         s if s.is_success() => page.t(T::SignedInTitle),
@@ -270,9 +281,9 @@ pub fn message_page(ctx: &Ctx, client: Option<&Client>, lang: Lang, status: Stat
     };
     page.h1(title);
     if status.is_success() {
-        page.p(page.t(message));
+        page.p(message);
     } else {
-        page.error(Some(page.t(message)));
+        page.error(Some(message));
     }
     html(status, page.render(title, &ctx.brand(client)))
 }

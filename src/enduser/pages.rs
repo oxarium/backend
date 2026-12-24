@@ -12,9 +12,10 @@ use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 
-/// auth.md "Pages".
+/// auth.md "Pages". `form-action` gains the app's origin and the
+/// authorization origins of the providers a page shows ([`csp_with`]).
 pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https:; \
-                       form-action 'self' https://accounts.google.com; frame-ancestors 'none'";
+                       form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -111,10 +112,13 @@ pub enum T {
     LinkTitle,
     LinkAsk,
     StartOver,
-    ContinueWithGoogle,
-    GoogleLinkTitle,
-    GoogleLinkAsk,
-    GoogleFailed,
+    /// `{name}`: the provider's.
+    ContinueWith,
+    /// `{name}`: the provider's.
+    ProviderLinkTitle,
+    ProviderLinkAsk,
+    /// `{name}`: the provider's.
+    ProviderFailed,
 }
 
 pub fn t(lang: Lang, key: T) -> &'static str {
@@ -236,18 +240,18 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         (Lang::Id, LinkAsk) => "Lanjutkan masuk dengan tautan dari email Anda?",
         (Lang::En, StartOver) => "Start over",
         (Lang::Id, StartOver) => "Mulai lagi",
-        (Lang::En, ContinueWithGoogle) => "Continue with Google",
-        (Lang::Id, ContinueWithGoogle) => "Lanjutkan dengan Google",
-        (Lang::En, GoogleLinkTitle) => "Connect your Google account",
-        (Lang::Id, GoogleLinkTitle) => "Hubungkan akun Google Anda",
-        (Lang::En, GoogleLinkAsk) => {
+        (Lang::En, ContinueWith) => "Continue with {name}",
+        (Lang::Id, ContinueWith) => "Lanjutkan dengan {name}",
+        (Lang::En, ProviderLinkTitle) => "Connect your {name} account",
+        (Lang::Id, ProviderLinkTitle) => "Hubungkan akun {name} Anda",
+        (Lang::En, ProviderLinkAsk) => {
             "An account with this email already exists. Confirm it is yours once, with its password or a code we email to it."
         }
-        (Lang::Id, GoogleLinkAsk) => {
+        (Lang::Id, ProviderLinkAsk) => {
             "Akun dengan email ini sudah ada. Konfirmasi sekali bahwa ini milik Anda, dengan kata sandinya atau kode yang kami kirim."
         }
-        (Lang::En, GoogleFailed) => "Signing in with Google did not work. Try again or use another method.",
-        (Lang::Id, GoogleFailed) => "Masuk dengan Google tidak berhasil. Coba lagi atau gunakan cara lain.",
+        (Lang::En, ProviderFailed) => "Signing in with {name} did not work. Try again or use another method.",
+        (Lang::Id, ProviderFailed) => "Masuk dengan {name} tidak berhasil. Coba lagi atau gunakan cara lain.",
     }
 }
 
@@ -452,12 +456,12 @@ pub fn csp_with(form_targets: &[String]) -> String {
         // An origin is scheme, host and port: nothing that could end the
         // directive or the header.
         let safe = origin.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:/[]".contains(&b));
-        if safe && !extra.split(' ').any(|o| o == origin) && origin != "https://accounts.google.com" {
+        if safe && !extra.split(' ').any(|o| o == origin) {
             extra.push(' ');
             extra.push_str(origin);
         }
     }
-    CSP.replacen("https://accounts.google.com;", &format!("https://accounts.google.com{extra};"), 1)
+    CSP.replacen("form-action 'self';", &format!("form-action 'self'{extra};"), 1)
 }
 
 /// [`html`] for a page whose forms may end in a redirect to `form_targets`.

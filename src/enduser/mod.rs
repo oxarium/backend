@@ -17,7 +17,7 @@
 //! - [`relay`]: moves `auth_private.outbox` rows to the webhook queue.
 //! - Sign-in methods are listed in [`Method`]; `google` (`[D 4]`: each
 //!   workspace brings its own client) is [`google`], its pages in
-//!   [`signin::google`].
+//!   [`signin::provider`].
 
 pub mod account;
 pub mod api;

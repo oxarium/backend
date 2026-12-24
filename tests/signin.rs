@@ -1709,6 +1709,10 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     ) -> Page {
         let page = site.start(b).await;
         assert!(page.text.contains("Continue with Google"), "{}", page.text);
+        // The page's forms may go on to the provider shown, and to the app.
+        let csp = page.headers["content-security-policy"].to_str().unwrap();
+        let form_action = format!("form-action 'self' {} https://app.example.test;", google.issuer());
+        assert!(csp.contains(&form_action), "{csp}");
         let r = site
             .post_form(Some(b), "/signin/google", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
             .await;
@@ -1777,11 +1781,11 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     };
     let wrong = form(&r, "not the password");
     let pairs: Vec<(&str, &str)> = wrong.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let bad = site.post_form(Some(&mut l), "/signin/google/link", &pairs, None).await;
+    let bad = site.post_form(Some(&mut l), "/signin/provider/link", &pairs, None).await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
     let right = form(&r, PASSWORD);
     let pairs: Vec<(&str, &str)> = right.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let ok = site.post_form(Some(&mut l), "/signin/google/link", &pairs, None).await;
+    let ok = site.post_form(Some(&mut l), "/signin/provider/link", &pairs, None).await;
     assert_eq!(ok.status, StatusCode::SEE_OTHER, "{}", ok.text);
     assert!(l.sso().is_some());
     // ...then later Google sign-ins go straight through.
@@ -1802,7 +1806,7 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     let sent = site
         .post_form(
             Some(&mut m),
-            "/signin/google/link/code",
+            "/signin/provider/link/code",
             &[("csrf", &r.field("csrf")), ("flow", &r.field("flow")), ("link", &r.field("link"))],
             None,
         )
@@ -1813,7 +1817,7 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
     let verified = site
         .post_form(
             Some(&mut m),
-            "/signin/google/link/verify",
+            "/signin/provider/link/verify",
             &[
                 ("csrf", &sent.field("csrf")),
                 ("flow", &sent.field("flow")),
@@ -1861,12 +1865,12 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
 async fn forms_that_end_at_the_app_allow_its_origin_in_form_action() {
     let site = Site::open().await;
     let csp = |p: &Page| p.headers["content-security-policy"].to_str().unwrap().to_owned();
-    let allows_app = "form-action 'self' https://accounts.google.com https://app.example.test;";
+    let allows_app = "form-action 'self' https://app.example.test;";
     let mut b = Browser::new("198.51.100.90:5000");
     let page = site.start(&mut b).await;
     assert!(csp(&page).contains(allows_app), "sign-in page: {}", csp(&page));
     let bare = site.get(&mut Browser::new("198.51.100.91:5000"), "/signin").await;
-    assert!(csp(&bare).contains("form-action 'self' https://accounts.google.com;"), "{}", csp(&bare));
+    assert!(csp(&bare).contains("form-action 'self';"), "no provider, no app: {}", csp(&bare));
 
     let after = site.sign_up(&mut b, "csp@example.test").await;
     let consent = site.get(&mut b, &after.location()).await;
@@ -1998,7 +2002,7 @@ async fn every_password_check_counts_the_guesses_in_flight() {
     let page = site.get(&mut l, &format!("/signin/google/callback?{back}")).await;
     assert!(page.text.contains("Connect your Google account"), "{}", page.text);
     let base = [field(&page, "csrf"), field(&page, "flow"), field(&page, "link")];
-    guess_beyond_the_limit(&site, &l, "/signin/google/link", &base).await;
+    guess_beyond_the_limit(&site, &l, "/signin/provider/link", &base).await;
     assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE subject = 'g-300'").await, 0);
     site.stack.teardown().await;
 }
@@ -2584,7 +2588,7 @@ async fn google_without_proof_tells_nothing_and_its_code_ends_what_was_set() {
     let sent = site
         .post_form(
             Some(&mut k),
-            "/signin/google/link/code",
+            "/signin/provider/link/code",
             &[("csrf", &page.field("csrf")), ("flow", &page.field("flow")), ("link", &page.field("link"))],
             None,
         )
@@ -2593,7 +2597,7 @@ async fn google_without_proof_tells_nothing_and_its_code_ends_what_was_set() {
     let r = site
         .post_form(
             Some(&mut k),
-            "/signin/google/link/verify",
+            "/signin/provider/link/verify",
             &[
                 ("csrf", &sent.field("csrf")),
                 ("flow", &sent.field("flow")),

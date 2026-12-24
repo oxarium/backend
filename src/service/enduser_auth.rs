@@ -152,6 +152,10 @@ fn ensure_ready(state: &AppState) -> AppResult<()> {
     if state.config.auth_enabled() { Ok(()) } else { Err(AppError::auth_not_ready()) }
 }
 
+/// The longest `disabled_methods`: the three methods and every preset, with
+/// room for custom providers.
+const LIST_MAX: usize = 32;
+
 /// auth.md "Readiness": (`state`, `state_reason`) of sign-in on this workspace.
 async fn readiness(
     state: &AppState,
@@ -1003,18 +1007,31 @@ pub async fn patch_project(
     let mut errors = Vec::new();
     let mut changed = Vec::new();
     if let Some(disabled) = &req.disabled_methods {
+        // The three methods, and any provider's key (auth.md "Sign-in providers": a project
+        // turns a provider off for itself, never on).
         let mut list: Vec<String> = Vec::new();
-        for (i, name) in disabled.iter().take(8).enumerate() {
-            match Method::parse(name) {
-                Some(method) if !list.iter().any(|m| m == method.as_str()) => list.push(method.as_str().to_owned()),
+        for (i, name) in disabled.iter().take(LIST_MAX).enumerate() {
+            let parsed = Method::parse(name)
+                .map(|m| m.as_str())
+                .or_else(|| crate::enduser::providers::is_key(name).then_some(name.as_str()));
+            match parsed {
+                Some(key) if !list.iter().any(|m| m == key) => list.push(key.to_owned()),
                 Some(_) => {}
                 None => errors.push(FieldError::new(format!("disabled_methods[{i}]"), "invalid_value")),
             }
         }
+        if disabled.len() > LIST_MAX {
+            errors.push(FieldError::new("disabled_methods", "too_long"));
+        }
         let settings = repo::enduser::settings(&mut *tx, project.workspace_id).await?;
+        let providers = repo::enduser::providers(&mut *tx, project.workspace_id).await?;
+        // A provider still shown: on, with a client, and not in the list.
+        let provider_left =
+            providers.iter().any(|p| p.enabled && p.client_id.is_some() && p.key != "google" && !list.contains(&p.key));
         if let Some(settings) = settings
             && settings.enabled
             && !Methods::of(&settings).without(&list).any()
+            && !provider_left
         {
             // The project would have no way to sign in.
             errors.push(FieldError::new("disabled_methods", "last_method"));

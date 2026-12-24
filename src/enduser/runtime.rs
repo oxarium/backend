@@ -55,11 +55,13 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/code", post(signin::code))
         .route("/signin/link", get(signin::link_page).post(signin::link))
         .route("/signin/password/set", post(signin::set_password))
-        .route("/signin/google", post(signin::google::start))
-        .route("/signin/google/callback", get(signin::google::callback))
-        .route("/signin/google/link", post(signin::google::link_password))
-        .route("/signin/google/link/code", post(signin::google::link_code))
-        .route("/signin/google/link/verify", post(signin::google::link_verify))
+        // Every sign-in provider (auth.md "Sign-in providers"); the static
+        // paths above and below win over `{key}`.
+        .route("/signin/{key}", post(signin::provider::start))
+        .route("/signin/{key}/callback", get(signin::provider::callback).post(signin::provider::callback_post))
+        .route("/signin/provider/link", post(signin::provider::link_password))
+        .route("/signin/provider/link/code", post(signin::provider::link_code))
+        .route("/signin/provider/link/verify", post(signin::provider::link_verify))
         .route("/account", get(account::account_page))
         .route("/account/profile", post(account::profile))
         .route("/account/email", post(account::email_start))

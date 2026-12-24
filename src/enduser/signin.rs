@@ -36,7 +36,7 @@ use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
 use crate::wsdb::Conn;
 
-pub mod google;
+pub mod provider;
 
 /// auth.md "Sign-in methods": 10–128 characters.
 pub const PASSWORD_MIN: usize = 10;
@@ -180,6 +180,12 @@ struct Context {
     sealed: String,
     client: Option<Arc<Client>>,
     methods: Methods,
+    /// The sign-in providers this page shows: on for the workspace, with a
+    /// client, not turned off by the project.
+    providers: Vec<crate::enduser::provider::Configured>,
+    /// Their authorization origins, for `form-action` of the page that
+    /// shows them.
+    provider_origins: Vec<String>,
     lang: Lang,
 }
 
@@ -212,7 +218,14 @@ async fn context(
     let workspace = Methods::of(&ctx.tenant.settings);
     let methods = client.as_ref().map_or(workspace, |c| c.methods(workspace));
     let sealed = flow.as_ref().map(|f| ctx.macs.flow(f)).unwrap_or_default();
-    Ok(Context { flow, sealed, client, methods, lang })
+    let disabled: &[String] = client.as_ref().map_or(&[], |c| c.row.disabled_methods.as_slice());
+    let providers: Vec<_> = crate::enduser::provider::Configured::all(&ctx.tenant)
+        .into_iter()
+        .filter(|p| !disabled.iter().any(|d| *d == p.record.key) && (p.record.key != "google" || methods.google))
+        .collect();
+    let mut provider_origins: Vec<String> = providers.iter().flat_map(|p| p.form_origins(state)).collect();
+    provider_origins.dedup();
+    Ok(Context { flow, sealed, client, methods, providers, provider_origins, lang })
 }
 
 impl Context {
@@ -231,6 +244,14 @@ impl Context {
     /// Where this page's forms may end: the app's redirect URI.
     fn form_targets(&self) -> Vec<String> {
         self.flow.as_ref().and_then(|f| origin_of(&f.redirect_uri)).into_iter().collect()
+    }
+
+    /// [`Self::form_targets`] of a page with the providers' buttons: their
+    /// authorization origins first.
+    fn form_targets_with_providers(&self) -> Vec<String> {
+        let mut targets = self.provider_origins.clone();
+        targets.extend(self.form_targets());
+        targets
     }
 
     fn signup_open(&self, ctx: &Ctx) -> bool {
@@ -273,9 +294,10 @@ fn render_signin(
     page.error(error.map(|e| page.t(e)));
     match view {
         View::SignIn => {
-            if c.methods.google {
-                page.form("/signin/google", &csrf, &hidden);
-                page.button(page.t(T::ContinueWithGoogle), None, c.methods.password || c.methods.email_code);
+            for provider in &c.providers {
+                page.form(&format!("/signin/{}", provider.record.key), &csrf, &hidden);
+                let label = page.t(T::ContinueWith).replace("{name}", &provider.record.name);
+                page.button(&label, None, c.methods.password || c.methods.email_code);
                 page.end_form();
             }
             if c.methods.password {
@@ -317,7 +339,8 @@ fn render_signin(
         }
     }
     let document = page.render(title, &ctx.brand(c.client.as_deref()));
-    web::with_cookies(html_to(status, document, &c.form_targets()), cookies)
+    let targets = if view == View::SignIn { c.form_targets_with_providers() } else { c.form_targets() };
+    web::with_cookies(html_to(status, document, &targets), cookies)
 }
 
 /// `GET /signin?flow=…&view=signin|signup|forgot`.

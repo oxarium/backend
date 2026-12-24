@@ -108,6 +108,16 @@ fn claims(
     }
 }
 
+/// A provider's key: a preset's, or `custom-<slug>` (`[a-z0-9-]{1,30}`).
+pub fn is_key(key: &str) -> bool {
+    PRESETS.contains(&key)
+        || key.strip_prefix("custom-").is_some_and(|slug| {
+            !slug.is_empty()
+                && slug.len() <= 30
+                && slug.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
 /// The preset of `key`, or `None`.
 pub fn preset(key: &str) -> Option<Record<'static>> {
     let oidc = |key: &'static str, name: &'static str, issuer: &'static str, scopes: &[&'static str]| Record {

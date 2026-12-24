@@ -1,9 +1,22 @@
-//! The pages of Google sign-in ([`crate::enduser::google`] holds the
-//! protocol): start, callback, and the one-time proof that links Google to
-//! an account that already exists.
+//! The pages of the sign-in providers ([`crate::enduser::provider`] holds
+//! the protocol, auth.md "Sign-in providers"): start, callback, and the
+//! one-time proof that links a provider to an account that already exists.
+//!
+//! - `POST /signin/{key}` starts: state, nonce and verifier go into a
+//!   cookie MAC'd and bound to the pre-session (10 min); `303` to the
+//!   provider.
+//! - `GET /signin/{key}/callback` checks the state in constant time and
+//!   redeems the code. Apple answers with a form post (`POST`), which is
+//!   cross-site: the browser leaves the pre-session cookie out (`SameSite=
+//!   Lax`), so that post only turns into the same `GET` (a top-level
+//!   navigation, which carries it), and nothing is decided on it.
+//! - Who the identity joins is decided in one place ([`known`]): a known
+//!   identity signs in; an address the provider owns signs up (sign-up
+//!   open) or links after the account's password or a code; any other
+//!   address is proven by a code first; no address, no sign-in.
 
 use axum::body::Bytes;
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::response::Response;
 use http::StatusCode;
 use serde_json::Value;
@@ -12,10 +25,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{Context, PasswordOutcome, Post, Recheck, check_password, context, post, signed_in, six_digits};
-use crate::crypto::random_array;
+use crate::crypto::{random_array, sha256};
 use crate::enduser::flow::{self, token_hash};
-use crate::enduser::google::{self, GoogleError, Pending, Person, STATE_TTL_S};
 use crate::enduser::pages::{Page, T, html_to};
+use crate::enduser::provider::{self, Callback, Configured, Pending, Person, STATE_TTL_S};
 use crate::enduser::store::{self, USER_JSON, User};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, see_other};
 use crate::enduser::{connect, mail};
@@ -25,66 +38,85 @@ use crate::params;
 use crate::state::AppState;
 use crate::wsdb::Conn;
 
-const PENDING: &[u8] = b"google-state/v1/";
-const LINK: &[u8] = b"google-link/v1/";
-/// The link proof must happen within this long of Google's answer.
+const PENDING: &[u8] = b"provider-state/v1/";
+const LINK: &[u8] = b"provider-link/v1/";
+/// The link proof must happen within this long of the provider's answer.
 const LINK_TTL_S: i64 = 900;
+/// Longest `code` and `state` taken from a callback.
+const CODE_MAX: usize = 2048;
+/// Longest `user` (Apple's name at the first sign-in) taken from a callback.
+const APPLE_USER_MAX: usize = 1024;
 
-fn redirect_uri(ctx: &Ctx) -> String {
-    format!("{}/signin/google/callback", ctx.tenant.issuer)
+fn redirect_uri(ctx: &Ctx, key: &str) -> String {
+    format!("{}/signin/{key}/callback", ctx.tenant.issuer)
 }
 
-fn failed(ctx: &Ctx, c: &Context) -> Response {
-    message_page(ctx, c.client.as_deref(), c.lang, StatusCode::BAD_GATEWAY, T::GoogleFailed)
+/// The provider `key` as this page may use it: on for the workspace and
+/// not turned off by the project.
+fn shown(c: &Context, key: &str) -> Option<Configured> {
+    c.providers.iter().find(|p| p.record.key == key).cloned()
 }
 
-/// `POST /signin/google` (`flow`): to Google's authorization endpoint.
-pub async fn start(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+fn failed(ctx: &Ctx, c: &Context, name: &str) -> Response {
+    let text = crate::enduser::pages::t(c.lang, T::ProviderFailed).replace("{name}", name);
+    web::message_text_page(ctx, c.client.as_deref(), c.lang, StatusCode::BAD_GATEWAY, &text)
+}
+
+/// `POST /signin/{key}` (`flow`): to the provider's authorization endpoint.
+pub async fn start(State(state): State<AppState>, Path(key): Path<String>, ctx: Ctx, body: Bytes) -> Response {
     let Post { c, pre, .. } = match post(&state, &ctx, &body).await {
         Ok(post) => post,
         Err(page) => return page,
     };
-    let Some(client_id) = ctx.tenant.settings.google_client_id.clone().filter(|_| c.methods.google) else {
+    let Some(configured) = shown(&c, &key) else {
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::BadRequest);
-    };
-    let provider = match google::provider(&state).await {
-        Ok(p) => p,
-        Err(err) => {
-            tracing::warn!(workspace = %ctx.tenant.workspace_id, error = %err, "google discovery failed");
-            return failed(&ctx, &c);
-        }
     };
     let made = (|| AppResult::Ok((flow::new_token()?, flow::new_token()?, flow::new_token()?)))();
     let Ok((state_value, nonce, verifier)) = made else {
         return failure_page(&ctx, c.lang, AppError::internal("random"));
     };
     let pending = Pending {
+        key: key.clone(),
         state: state_value,
         nonce,
         verifier,
         flow: c.sealed.clone(),
         issued_at: OffsetDateTime::now_utc().unix_timestamp(),
     };
-    let Ok(mut target) = url::Url::parse(&provider.authorization_endpoint) else { return failed(&ctx, &c) };
-    target
-        .query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &redirect_uri(&ctx))
-        .append_pair("scope", "openid email profile")
-        .append_pair("state", &pending.state)
-        .append_pair("nonce", &pending.nonce)
-        .append_pair("code_challenge", &google::challenge(&pending.verifier))
-        .append_pair("code_challenge_method", "S256");
-    if let Some(hint) = c.flow.as_ref().and_then(|f| f.login_hint.as_deref()) {
-        target.query_pairs_mut().append_pair("login_hint", hint);
-    }
+    let hint = c.flow.as_ref().and_then(|f| f.login_hint.as_deref());
+    let target = match configured.authorization(&state, &redirect_uri(&ctx, &key), &pending, hint).await {
+        Ok(target) => target,
+        Err(err) => {
+            tracing::warn!(workspace = %ctx.tenant.workspace_id, provider = %key, error = %err, "provider start");
+            return failed(&ctx, &c, &configured.record.name);
+        }
+    };
     let cookie = flow::google_cookie(&ctx.macs.seal_json(PENDING, &pre, &pending), STATE_TTL_S);
-    see_other(target.as_str(), &[cookie])
+    see_other(&target, &[cookie])
 }
 
-/// `GET /signin/google/callback?state=…&code=…`.
-pub async fn callback(State(state): State<AppState>, ctx: Ctx, RawQuery(query): RawQuery) -> Response {
+/// `POST /signin/{key}/callback`: Apple's `form_post`. Cross-site, so the
+/// pre-session cookie is not here: the same fields go on to the `GET`
+/// callback, a top-level navigation that carries it.
+pub async fn callback_post(Path(key): Path<String>, ctx: Ctx, body: Bytes) -> Response {
+    let form = pairs(&body).unwrap_or_default();
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (name, max) in [("code", CODE_MAX), ("state", CODE_MAX), ("error", 100), ("user", APPLE_USER_MAX)] {
+        if let Some(value) = form.get(name).filter(|v| v.len() <= max) {
+            query.append_pair(name, value);
+        }
+    }
+    let target = format!("{}/signin/{key}/callback?{}", ctx.tenant.issuer, query.finish());
+    see_other(&target, &[])
+}
+
+/// `GET /signin/{key}/callback?state=…&code=…`.
+pub async fn callback(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    ctx: Ctx,
+    RawQuery(query): RawQuery,
+) -> Response {
     if let Err(limited) = ctx.page_limit(&state) {
         return limited;
     }
@@ -104,7 +136,9 @@ pub async fn callback(State(state): State<AppState>, ctx: Ctx, RawQuery(query): 
         (Some(pre), Some(raw)) => ctx.macs.open_json(PENDING, pre, raw),
         _ => None,
     };
-    let (Some(pre), Some(pending)) = (pre, pending.filter(|p| now - p.issued_at < STATE_TTL_S)) else {
+    // The state is this provider's: a callback of another one is no answer to it.
+    let fresh = |p: &Pending| now - p.issued_at < STATE_TTL_S && p.key == key;
+    let (Some(pre), Some(pending)) = (pre, pending.filter(fresh)) else {
         return expired();
     };
     let given = q.get("state").map(String::as_str).unwrap_or("");
@@ -127,26 +161,33 @@ async fn finish(
     q: &std::collections::HashMap<String, String>,
     pending: &Pending,
 ) -> Response {
-    let (Some(code), Some(client_id)) = (q.get("code"), ctx.tenant.settings.google_client_id.as_deref()) else {
-        // `error=access_denied` and the like: the user said no at Google.
-        return failed(ctx, c);
+    let Some(configured) = shown(c, &pending.key) else {
+        return message_page(ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::BadRequest);
     };
-    if !c.methods.google || code.is_empty() || code.len() > 2048 {
+    let name = configured.record.name.to_string();
+    let Some(code) = q.get("code") else {
+        // `error=access_denied` and the like: the person said no there.
+        return failed(ctx, c, &name);
+    };
+    if code.is_empty() || code.len() > CODE_MAX {
         return message_page(ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::BadRequest);
     }
-    let Some(secret) = google::client_secret(state, &ctx.tenant) else { return failed(ctx, c) };
-    let mut person = match google::redeem(state, client_id, &secret, &redirect_uri(ctx), code, pending).await {
+    let apple_name = configured.form_post().then(|| q.get("user").and_then(|u| provider::apple_name(u))).flatten();
+    let redirect = redirect_uri(ctx, &pending.key);
+    let back = Callback { redirect_uri: &redirect, code, pending, apple_name };
+    let mut person = match configured.redeem(state, ctx.tenant.workspace_id, back).await {
         Ok(person) => person,
         Err(err) => {
             match &err {
-                GoogleError::Unavailable(_) => {
-                    tracing::warn!(workspace = %ctx.tenant.workspace_id, error = %err, "google")
+                provider::Error::Unavailable(_) => {
+                    let ws = ctx.tenant.workspace_id;
+                    tracing::warn!(workspace = %ws, provider = %pending.key, error = %err, "provider sign-in")
                 }
-                GoogleError::Rejected(why) => {
-                    tracing::info!(workspace = %ctx.tenant.workspace_id, why, "google sign-in rejected")
-                }
+                provider::Error::Rejected(why) => tracing::info!(
+                    workspace = %ctx.tenant.workspace_id, provider = %pending.key, why, "provider sign-in rejected"
+                ),
             }
-            return failed(ctx, c);
+            return failed(ctx, c, &name);
         }
     };
     person.flow = pending.flow.clone();
@@ -155,57 +196,74 @@ async fn finish(
         Err(err) => return failure_page(ctx, c.lang, err),
     };
     // A session on these pages always means a proven address
-    // (docs/auth-parity.md rule 5): where Google is not authoritative for
-    // it, or the person's address is unproven, a code proves it first.
+    // (docs/auth-parity.md rule 5): where the provider is not authoritative
+    // for it, or the person's address is unproven, a code proves it first.
     match known(&mut conn, &ctx.macs, &person, c.signup_open(ctx)).await {
         Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() && user.email_verified => {
             signed_in(state, ctx, &mut conn, c, &user, "fed").await
         }
-        Ok(Known::Linked(user)) if user.active() => {
-            link_page(ctx, c, pre, &person, &mut conn, None, StatusCode::OK).await
+        Ok(Known::Linked(user)) if user.active() && person.email.is_some() => {
+            link_page(ctx, c, pre, &person, &name, &mut conn, None, StatusCode::OK).await
         }
-        Ok(Known::Exists | Known::Unproven) => link_page(ctx, c, pre, &person, &mut conn, None, StatusCode::OK).await,
+        Ok(Known::Exists | Known::Unproven) => {
+            link_page(ctx, c, pre, &person, &name, &mut conn, None, StatusCode::OK).await
+        }
         Ok(_) => message_page(ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => failure_page(ctx, c.lang, err),
     }
 }
 
 enum Known {
-    /// The Google identity is known: its user.
+    /// The identity is known: its user.
     Linked(User),
     /// A new user, created with the identity.
     Created(User),
     /// The email has an account without this identity: proof needed.
     Exists,
-    /// Unknown, and sign-up is closed.
+    /// Unknown, and sign-up is closed; or unknown without an address.
     Closed,
-    /// Unknown, and Google is not authoritative for the address: a code
-    /// proves it, then the person is made ([`link_verify`]).
+    /// Unknown, and the provider is not authoritative for the address: a
+    /// code proves it, then the person is made ([`link_verify`]).
     Unproven,
 }
 
-/// Finds the identity's user (the person's Google, not an account's);
-/// creates the user (email verified as Google says) when the email is
-/// unknown and sign-up is open, and gives a ban kept for it back.
+/// The identity's columns as statements take them: provider key, issuer
+/// (`None` for a preset), subject.
+fn identity(p: &Person) -> Vec<Option<String>> {
+    params![p.key, p.issuer, p.subject]
+}
+
+/// Finds the identity's user (the person's identity, not an account's) and
+/// keeps its address and last sign-in current in the same statement;
+/// creates the user (email verified as the provider says) when the email is
+/// unknown, the provider owns it and sign-up is open, and gives a ban kept
+/// for it back.
 async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool) -> AppResult<Known> {
+    let mut values = identity(p);
+    values.extend(params![p.email]);
     let found: Value = conn
         .query_one(
             &format!(
-                "SELECT jsonb_build_object( \
-                   'linked', (SELECT {USER_JSON} FROM auth.identities i JOIN auth.users u ON u.id = i.user_id \
-                               WHERE i.provider = 'google' AND i.subject = $1 AND i.project_id IS NULL), \
-                   'exists', EXISTS (SELECT 1 FROM auth.users WHERE email = $2))"
+                "WITH i AS (UPDATE auth.identities SET email = coalesce($4, email), last_sign_in_at = now(), \
+                                   updated_at = now() \
+                             WHERE provider = $1 AND issuer IS NOT DISTINCT FROM $2 AND subject = $3 \
+                               AND project_id IS NULL RETURNING user_id) \
+                 SELECT jsonb_build_object( \
+                   'linked', (SELECT {USER_JSON} FROM i JOIN auth.users u ON u.id = i.user_id LIMIT 1), \
+                   'exists', EXISTS (SELECT 1 FROM auth.users WHERE email = $4))"
             ),
-            params![p.subject, p.email],
+            values,
         )
         .await?;
     if let Some(user) = found.get("linked").filter(|u| !u.is_null()) {
         return Ok(Known::Linked(serde_json::from_value(user.clone()).map_err(AppError::internal)?));
     }
-    // Where Google is no proof, the answer must not tell whether the
+    // An identity nobody knows needs an address to join or make a person.
+    let Some(email) = p.email.as_deref() else { return Ok(Known::Closed) };
+    // Where the provider is no proof, the answer must not tell whether the
     // address has a person or sign-up is closed (rule 6): the same code page
     // for all, and "cannot sign in" only after the code.
-    if !p.authoritative() {
+    if !p.authoritative {
         return Ok(Known::Unproven);
     }
     if found["exists"].as_bool().unwrap_or(true) {
@@ -215,13 +273,15 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool
         return Ok(Known::Closed);
     }
     let id = Uuid::now_v7();
-    let given = store::give_back_bans(macs, &p.email, None);
+    let given = store::give_back_bans(macs, email, None);
+    let mut values = params![id, email, p.email_verified, p.name, p.picture];
+    values.extend(identity(p));
     let mut statements = vec![crate::wsdb::statement(
         "WITH u AS (INSERT INTO auth.users (id, email, email_verified, name, picture_url) \
                     VALUES ($1, $2, $3::boolean, $4, $5) ON CONFLICT (email) DO NOTHING RETURNING id) \
-         INSERT INTO auth.identities (user_id, provider, subject) SELECT id, 'google', $6 FROM u \
-         ON CONFLICT DO NOTHING",
-        params![id, p.email, p.email_verified, p.name, p.picture, p.subject],
+         INSERT INTO auth.identities (user_id, provider, issuer, subject, email, last_sign_in_at) \
+         SELECT id, $6, $7, $8, $2, now() FROM u ON CONFLICT DO NOTHING",
+        values,
     )];
     statements.push(crate::wsdb::statement(&given.0, given.1.clone()));
     let select = format!("SELECT {USER_JSON} FROM auth.users u WHERE u.id = $1");
@@ -232,31 +292,38 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool
     Ok(created.map_or(Known::Exists, Known::Created))
 }
 
-/// Stores the Google identity for the person of `email` and returns that
+/// Stores the identity for the person of its address and returns that
 /// user; `None` when the identity is another person's. A person may have
-/// more than one Google login (docs/auth-parity.md "One address, one
+/// more than one login of a provider (docs/auth-parity.md "One address, one
 /// account").
 async fn link(conn: &mut Conn, p: &Person) -> AppResult<Option<User>> {
+    let Some(email) = p.email.as_deref() else { return Ok(None) };
+    let mut insert = params![email];
+    insert.extend(identity(p));
+    let mut select = identity(p);
+    select.extend(params![email]);
     let results = conn
         .run(&[
             crate::wsdb::statement(
                 &store::add_event(
-                    "i AS (INSERT INTO auth.identities (user_id, provider, subject, set_by) \
-                           SELECT id, 'google', $2, 'user' FROM auth.users WHERE email = $1 \
+                    "i AS (INSERT INTO auth.identities (user_id, provider, issuer, subject, email, set_by, \
+                                                        last_sign_in_at) \
+                           SELECT id, $2, $3, $4, $1, 'user', now() FROM auth.users WHERE email = $1 \
                            ON CONFLICT DO NOTHING RETURNING user_id), ",
                     "SELECT c.project_id, c.user_id FROM i JOIN auth.consents c ON c.user_id = i.user_id",
                     "way_added",
                     "user",
-                    Some("google"),
+                    Some(way(p)),
                 ),
-                params![p.email, p.subject],
+                insert,
             ),
             crate::wsdb::statement(
                 &format!(
                     "SELECT {USER_JSON} FROM auth.identities i JOIN auth.users u ON u.id = i.user_id \
-                      WHERE i.provider = 'google' AND i.subject = $1 AND i.project_id IS NULL AND u.email = $2"
+                      WHERE i.provider = $1 AND i.issuer IS NOT DISTINCT FROM $2 AND i.subject = $3 \
+                        AND i.project_id IS NULL AND u.email = $4"
                 ),
-                params![p.subject, p.email],
+                select,
             ),
         ])
         .await?;
@@ -264,24 +331,27 @@ async fn link(conn: &mut Conn, p: &Person) -> AppResult<Option<User>> {
 }
 
 /// "This email has an account: prove it is yours once."
+#[allow(clippy::too_many_arguments)]
 async fn link_page(
     ctx: &Ctx,
     c: &Context,
     pre: &str,
     p: &Person,
+    name: &str,
     conn: &mut Conn,
     error: Option<T>,
     status: StatusCode,
 ) -> Response {
-    // The password is offered only where Google called the address verified;
-    // otherwise the page is the same whoever has the address.
+    let email = p.email.as_deref().unwrap_or("");
+    // The password is offered only where the provider called the address
+    // verified; otherwise the page is the same whoever has the address.
     let has_password = p.email_verified
         && conn
             .query_one::<Value>(
                 "SELECT jsonb_build_object('p', EXISTS (SELECT 1 FROM auth.users u JOIN auth_private.passwords pw \
                                                        ON pw.user_id = u.id \
                                                     WHERE u.email = $1 AND u.email_verified))",
-                params![p.email],
+                params![email],
             )
             .await
             .map(|v| v["p"].as_bool().unwrap_or(false))
@@ -289,14 +359,14 @@ async fn link_page(
     let sealed = ctx.macs.seal_json(LINK, pre, p);
     let csrf = ctx.macs.csrf(pre);
     let mut page = Page::new(c.lang);
-    let title = page.t(T::GoogleLinkTitle);
-    page.h1(title);
+    let title = page.t(T::ProviderLinkTitle).replace("{name}", name);
+    page.h1(&title);
     page.error(error.map(|e| page.t(e)));
-    page.p(page.t(T::GoogleLinkAsk));
-    page.p(&p.email);
+    page.p(page.t(T::ProviderLinkAsk));
+    page.p(email);
     let hidden = [("flow", c.sealed.as_str()), ("link", sealed.as_str())];
     if has_password {
-        page.form("/signin/google/link", &csrf, &hidden);
+        page.form("/signin/provider/link", &csrf, &hidden);
         page.input(
             page.t(T::Password),
             "password",
@@ -307,17 +377,35 @@ async fn link_page(
         page.button(page.t(T::Continue), None, false);
         page.end_form();
     }
-    page.form("/signin/google/link/code", &csrf, &hidden);
+    page.form("/signin/provider/link/code", &csrf, &hidden);
     page.button(page.t(T::SendCode), None, has_password);
     page.end_form();
     page.link(&c.href("signin"), page.t(T::StartOver));
-    html_to(status, page.render(title, &ctx.brand(c.client.as_deref())), &c.form_targets())
+    html_to(status, page.render(&title, &ctx.brand(c.client.as_deref())), &c.form_targets())
 }
 
-/// The person of a link form, still fresh.
+/// The person of a link form, still fresh and with an address.
 fn person_of(ctx: &Ctx, pre: &str, form: &std::collections::HashMap<String, String>) -> Option<Person> {
     let p: Person = ctx.macs.open_json(LINK, pre, form.get("link")?)?;
-    (OffsetDateTime::now_utc().unix_timestamp() - p.issued_at < LINK_TTL_S).then_some(p)
+    (OffsetDateTime::now_utc().unix_timestamp() - p.issued_at < LINK_TTL_S && p.email.is_some()).then_some(p)
+}
+
+/// The way an account event names: a preset's key, or `custom`. Static:
+/// it is part of the statement's text, so nothing of a setting goes in.
+fn way(p: &Person) -> &'static str {
+    crate::enduser::providers::PRESETS.iter().find(|k| **k == p.key).copied().unwrap_or("custom")
+}
+
+/// The provider's name for a link page (the key when it is gone).
+fn name_of(c: &Context, p: &Person) -> String {
+    shown(c, &p.key).map_or_else(|| p.key.clone(), |configured| configured.record.name.to_string())
+}
+
+/// What a link code is for: this identity only. `/signin/code` refuses it
+/// (no sign-in intent).
+fn link_flow(p: &Person) -> String {
+    let identity = format!("{}\0{}\0{}", p.key, p.issuer.as_deref().unwrap_or(""), p.subject);
+    format!("plink|{}", data_encoding::HEXLOWER.encode(&sha256(identity.as_bytes())))
 }
 
 async fn linked(state: &AppState, ctx: &Ctx, c: &Context, conn: &mut Conn, p: &Person, amr: &str) -> Response {
@@ -328,8 +416,8 @@ async fn linked(state: &AppState, ctx: &Ctx, c: &Context, conn: &mut Conn, p: &P
     }
 }
 
-/// `POST /signin/google/link` (`link`, `password`): the password proves the
-/// account; Google is linked and the user signed in.
+/// `POST /signin/provider/link` (`link`, `password`): the password proves
+/// the account; the identity is linked and the user signed in.
 pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
         Ok(post) => post,
@@ -338,35 +426,37 @@ pub async fn link_password(State(state): State<AppState>, ctx: Ctx, body: Bytes)
     let Some(p) = person_of(&ctx, &pre, &form) else {
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::Expired);
     };
+    let name = name_of(&c, &p);
+    let email = p.email.clone().unwrap_or_default();
     let password = form.get("password").cloned().unwrap_or_default();
     let outcome = if password.is_empty() || password.len() > super::PASSWORD_MAX * 4 {
         Ok(PasswordOutcome::Wrong)
     } else {
-        check_password(&state, &ctx, &p.email, password, Recheck::Here, None, store::PasswordWay::Pages).await
+        check_password(&state, &ctx, &email, password, Recheck::Here, None, store::PasswordWay::Pages).await
     };
     let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
         Err(err) => return failure_page(&ctx, c.lang, err),
     };
-    match outcome {
+    let again = |error, status| (error, status);
+    let retry = match outcome {
         // A password proves no address nobody proved (an import's): the
         // code does (the page then offers only the code).
-        Ok(PasswordOutcome::Valid { user, .. }) if !user.email_verified => {
-            return link_page(&ctx, &c, &pre, &p, &mut conn, None, StatusCode::OK).await;
-        }
-        Ok(PasswordOutcome::Valid { .. }) => {}
-        Ok(PasswordOutcome::TooMany) => {
-            return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS).await;
-        }
+        Ok(PasswordOutcome::Valid { user, .. }) if !user.email_verified => Some(again(None, StatusCode::OK)),
+        Ok(PasswordOutcome::Valid { .. }) => None,
+        Ok(PasswordOutcome::TooMany) => Some(again(Some(T::TooMany), StatusCode::TOO_MANY_REQUESTS)),
         Ok(PasswordOutcome::Wrong | PasswordOutcome::Inactive | PasswordOutcome::NotConfirmed) => {
-            return link_page(&ctx, &c, &pre, &p, &mut conn, Some(T::BadCredentials), StatusCode::UNAUTHORIZED).await;
+            Some(again(Some(T::BadCredentials), StatusCode::UNAUTHORIZED))
         }
         Err(err) => return failure_page(&ctx, c.lang, err),
+    };
+    if let Some((error, status)) = retry {
+        return link_page(&ctx, &c, &pre, &p, &name, &mut conn, error, status).await;
     }
     linked(&state, &ctx, &c, &mut conn, &p, "pwd").await
 }
 
-/// `POST /signin/google/link/code` (`link`): a code to the account's
+/// `POST /signin/provider/link/code` (`link`): a code to the account's
 /// address, for this browser.
 pub async fn link_code(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
@@ -397,6 +487,7 @@ async fn send_code(
     p: &Person,
     code_id: Uuid,
 ) -> AppResult<()> {
+    let Some(email) = p.email.as_deref() else { return Ok(()) };
     let Some(sender) = mail::sender(state, &ctx.tenant) else { return Err(AppError::database_unavailable()) };
     let ws = ctx.tenant.workspace_id;
     if sender.instance && !state.enduser.limits.mail(ws) {
@@ -413,13 +504,12 @@ async fn send_code(
         conn,
         &store::NewCode {
             id: code_id,
-            email: &p.email,
+            email,
             purpose: "signin",
             code_hash: &hex.encode(&ctx.macs.code_hash(code_id, &code)),
             link_hash: &hex.encode(&random_array::<32>()?),
             browser_hash: &token_hash(pre),
-            // Not a sign-in intent: `/signin/code` refuses it.
-            flow: &format!("glink|{}", p.subject),
+            flow: &link_flow(p),
             // An unknown address gets it when sign-up is open: the code then
             // makes the person (`link_verify`).
             allow_new: c.signup_open(ctx),
@@ -431,19 +521,20 @@ async fn send_code(
     if !created.live() {
         return Ok(());
     }
+    let name = name_of(c, p);
     let (subject, intro, valid) = match c.lang {
         crate::enduser::pages::Lang::En => (
-            format!("Connect Google to your {} account", ctx.tenant.workspace_name),
-            "Use this code to connect your Google account:",
+            format!("Connect {name} to your {} account", ctx.tenant.workspace_name),
+            format!("Use this code to connect your {name} account:"),
             "The code is valid for 10 minutes. If you did not ask for it, you can ignore this email.",
         ),
         crate::enduser::pages::Lang::Id => (
-            format!("Hubungkan Google ke akun {} Anda", ctx.tenant.workspace_name),
-            "Gunakan kode ini untuk menghubungkan akun Google Anda:",
+            format!("Hubungkan {name} ke akun {} Anda", ctx.tenant.workspace_name),
+            format!("Gunakan kode ini untuk menghubungkan akun {name} Anda:"),
             "Kode berlaku 10 menit. Jika Anda tidak memintanya, abaikan email ini.",
         ),
     };
-    let message = mail::plain_mail(&sender, &p.email, subject, &[intro, valid], Some(&code));
+    let message = mail::plain_mail(&sender, email, subject, &[intro.as_str(), valid], Some(&code));
     state.mailer.send(message, Priority::Code).map_err(|_| AppError::database_unavailable())
 }
 
@@ -464,7 +555,7 @@ fn code_page(
     let id = code_id.to_string();
     let link = form.get("link").map(String::as_str).unwrap_or("");
     page.form(
-        "/signin/google/link/verify",
+        "/signin/provider/link/verify",
         &ctx.macs.csrf(pre),
         &[("flow", c.sealed.as_str()), ("link", link), ("code_id", &id)],
     );
@@ -481,7 +572,7 @@ fn code_page(
     html_to(status, page.render(title, &ctx.brand(c.client.as_deref())), &c.form_targets())
 }
 
-/// `POST /signin/google/link/verify` (`link`, `code_id`, `code`).
+/// `POST /signin/provider/link/verify` (`link`, `code_id`, `code`).
 pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
     let Post { form, c, pre } = match post(&state, &ctx, &body).await {
         Ok(post) => post,
@@ -490,6 +581,7 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     let Some(p) = person_of(&ctx, &pre, &form) else {
         return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::BAD_REQUEST, T::Expired);
     };
+    let email = p.email.clone().unwrap_or_default();
     let code_id = form.get("code_id").and_then(|id| Uuid::try_parse(id).ok()).unwrap_or_else(Uuid::nil);
     let code = form.get("code").map(|c| c.trim().to_owned()).unwrap_or_default();
     let wrong = || code_page(&ctx, &c, &pre, &form, code_id, Some(T::BadCode), StatusCode::UNAUTHORIZED);
@@ -506,7 +598,7 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
     let expected = data_encoding::HEXLOWER.encode(&ctx.macs.code_hash(code_id, &code));
-    let same_link = row.flow == format!("glink|{}", p.subject) && row.email == p.email;
+    let same_link = row.flow == link_flow(&p) && row.email == email;
     if !same_link || !bool::from(expected.as_bytes().ct_eq(row.code_hash.as_bytes())) {
         return wrong();
     }
@@ -514,8 +606,7 @@ pub async fn link_verify(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
         Ok(true) => {
             // The code proved the address: it is marked, and the person is
             // made when there is none and sign-up is open.
-            match store::user_by_verified_email(&mut conn, &ctx.macs, &p.email, c.signup_open(&ctx), "email", None)
-                .await
+            match store::user_by_verified_email(&mut conn, &ctx.macs, &email, c.signup_open(&ctx), "email", None).await
             {
                 Ok(_) => linked(&state, &ctx, &c, &mut conn, &p, "otp").await,
                 Err(err) => failure_page(&ctx, c.lang, err.into()),

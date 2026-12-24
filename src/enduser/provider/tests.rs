@@ -55,6 +55,14 @@ fn apple_is_authoritative_and_its_name_comes_with_the_post() {
 fn microsoft_counts_the_address_only_with_xms_edov() {
     let p = person("microsoft", json!({ "sub": "s", "email": "ana@contoso.example", "xms_edov": true }));
     assert_eq!(word(&p), (Some("ana@contoso.example"), true, false));
+    for edov in [json!("1"), json!(1), json!("true")] {
+        let p = person("microsoft", json!({ "sub": "s", "email": "ana@contoso.example", "xms_edov": edov }));
+        assert_eq!(word(&p), (Some("ana@contoso.example"), true, false), "xms_edov {edov}");
+    }
+    for edov in [json!("0"), json!(0), json!(2), json!("yes"), json!(false)] {
+        let p = person("microsoft", json!({ "sub": "s", "email": "ana@contoso.example", "xms_edov": edov }));
+        assert_eq!(word(&p), (Some("ana@contoso.example"), false, false), "xms_edov {edov}");
+    }
     let p = person("microsoft", json!({ "sub": "s", "email": "ana@contoso.example", "email_verified": true }));
     assert_eq!(word(&p), (Some("ana@contoso.example"), false, false), "no xms_edov");
 }
