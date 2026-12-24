@@ -208,7 +208,13 @@ pub struct Expected<'a> {
     /// `https://`).
     pub also: Option<&'a str>,
     pub client_id: &'a str,
-    pub nonce: &'a str,
+    /// Other audiences taken by this call only: an app's own client ids
+    /// (`signInWithIdToken`); none at our callback, where `aud` is always
+    /// our own client.
+    pub extra: &'a [String],
+    /// The nonce the token must carry; `None` when the caller checks it
+    /// (`signInWithIdToken`, whose nonce the app chose).
+    pub nonce: Option<&'a str>,
 }
 
 /// Checks the claims of a signed ID token: `iss`, `aud` (and `azp` with
@@ -228,15 +234,14 @@ pub fn check(claims: &Value, expected: &Expected<'_>, now: i64) -> Result<(), Er
     if !issuer_ok {
         return Err(Error::Rejected("iss"));
     }
-    let client_id = expected.client_id;
-    let audience_ok = match claims.get("aud") {
+    let audience_ok = |client_id: &str| match claims.get("aud") {
         Some(Value::String(aud)) => aud == client_id,
         Some(Value::Array(list)) => {
             list.iter().any(|a| a.as_str() == Some(client_id)) && (list.len() == 1 || text("azp") == Some(client_id))
         }
         _ => false,
     };
-    if !audience_ok {
+    if !std::iter::once(expected.client_id).chain(expected.extra.iter().map(String::as_str)).any(audience_ok) {
         return Err(Error::Rejected("aud"));
     }
     let number = |name: &str| claims.get(name).and_then(Value::as_i64);
@@ -246,11 +251,34 @@ pub fn check(claims: &Value, expected: &Expected<'_>, now: i64) -> Result<(), Er
     if number("iat").is_some_and(|iat| iat > now + SKEW_S) {
         return Err(Error::Rejected("iat"));
     }
-    let (got, nonce) = (text("nonce").unwrap_or(""), expected.nonce);
-    if nonce.is_empty() || got.len() != nonce.len() || !bool::from(got.as_bytes().ct_eq(nonce.as_bytes())) {
-        return Err(Error::Rejected("nonce"));
+    if let Some(nonce) = expected.nonce {
+        let got = text("nonce").unwrap_or("");
+        if nonce.is_empty() || got.len() != nonce.len() || !bool::from(got.as_bytes().ct_eq(nonce.as_bytes())) {
+            return Err(Error::Rejected("nonce"));
+        }
     }
     Ok(())
+}
+
+/// Whether `access_token` is the one the signed `token` was issued with:
+/// its `at_hash` is the left half of the access token's hash under the
+/// algorithm's digest (SHA-256 for `RS256` and `ES256`, SHA-512 for
+/// `EdDSA`). A token without `at_hash` vouches for no access token.
+pub fn at_hash_fits(token: &str, claims: &Value, access_token: &str) -> bool {
+    let Some(at_hash) = claims.get("at_hash").and_then(Value::as_str) else { return false };
+    let header = token
+        .split('.')
+        .next()
+        .and_then(|h| BASE64URL_NOPAD.decode(h.as_bytes()).ok())
+        .and_then(|h| serde_json::from_slice::<Value>(&h).ok());
+    let digest = match header.as_ref().and_then(|h| h.get("alg")).and_then(Value::as_str) {
+        Some("RS256" | "ES256") => ring::digest::digest(&ring::digest::SHA256, access_token.as_bytes()),
+        Some("EdDSA") => ring::digest::digest(&ring::digest::SHA512, access_token.as_bytes()),
+        _ => return false,
+    };
+    let half = &digest.as_ref()[..digest.as_ref().len() / 2];
+    let expected = BASE64URL_NOPAD.encode(half);
+    expected.len() == at_hash.len() && bool::from(expected.as_bytes().ct_eq(at_hash.as_bytes()))
 }
 
 #[cfg(test)]
@@ -260,7 +288,7 @@ mod tests {
     use super::*;
 
     fn expected<'a>(issuer: &'a str) -> Expected<'a> {
-        Expected { issuer, also: None, client_id: "cid", nonce: "n-1" }
+        Expected { issuer, also: None, client_id: "cid", extra: &[], nonce: Some("n-1") }
     }
 
     #[test]
@@ -290,6 +318,24 @@ mod tests {
         short["iss"] = json!("id.example");
         assert!(check(&short, &bare, now).is_ok());
         assert!(check(&short, &expected("https://id.example"), now).is_err(), "one form only");
+    }
+
+    #[test]
+    fn an_apps_own_client_ids_count_only_where_they_are_given() {
+        let now = 1_800_000_000;
+        let ios = vec!["ios-cid".to_owned()];
+        let token = json!({ "iss": "https://id.example", "aud": "ios-cid", "exp": now + 300, "iat": now });
+        assert!(check(&token, &expected("https://id.example"), now).is_err(), "our callback: our client only");
+        let app = Expected { extra: &ios, nonce: None, ..expected("https://id.example") };
+        assert!(check(&token, &app, now).is_ok());
+        let mut two = token.clone();
+        two["aud"] = json!(["ios-cid", "other"]);
+        assert!(check(&two, &app, now).is_err(), "several audiences need azp");
+        two["azp"] = json!("ios-cid");
+        assert!(check(&two, &app, now).is_ok());
+        let mut other = token;
+        other["aud"] = json!("android-cid");
+        assert!(check(&other, &app, now).is_err());
     }
 
     #[test]

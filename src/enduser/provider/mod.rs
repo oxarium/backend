@@ -573,17 +573,12 @@ impl Configured {
                 let tokens = self.exchange(state, workspace_id, &endpoint, &back, now).await?;
                 let id_token = tokens.get("id_token").and_then(Value::as_str).ok_or(Error::Rejected("no id_token"))?;
                 let claims = oidc::verified_claims(state, &issuer, entry.clone(), id_token).await?;
-                // Another form of the issuer, never another issuer's keys:
-                // the token is verified with the JWKS of the one configured.
-                let also = match self.record.quirk {
-                    Some(Quirk::AppleFormPost) => Some(APPLE_ISSUER_ALSO),
-                    _ => (issuer == GOOGLE_ISSUER).then(|| GOOGLE_ISSUER.trim_start_matches("https://")),
-                };
                 let expected = oidc::Expected {
                     issuer: &entry.discovery.issuer,
-                    also,
+                    also: self.issuer_also(&issuer),
                     client_id: &self.client_id,
-                    nonce: &back.pending.nonce,
+                    extra: &[],
+                    nonce: Some(&back.pending.nonce),
                 };
                 oidc::check(&claims, &expected, now)?;
                 self.person(&claims, None, back.apple_name, now)
@@ -605,6 +600,46 @@ impl Configured {
                 self.person(&user, github, None, now)
             }
         }
+    }
+
+    /// Another form of the issuer, never another issuer's keys: the token
+    /// is verified with the JWKS of the one configured.
+    fn issuer_also(&self, issuer: &str) -> Option<&'static str> {
+        match self.record.quirk {
+            Some(Quirk::AppleFormPost) => Some(APPLE_ISSUER_ALSO),
+            _ => (issuer == GOOGLE_ISSUER).then(|| GOOGLE_ISSUER.trim_start_matches("https://")),
+        }
+    }
+
+    /// An ID token that an app got from the provider itself
+    /// (`signInWithIdToken`): signed with the provider's keys (fetched as
+    /// for the callback, an unknown `kid` at most once a minute), `aud` our
+    /// client or one of `extra`, the app's own ids, which count for this
+    /// call only. The nonce is the caller's to check. The claims and the
+    /// person.
+    pub async fn app_id_token(
+        &self,
+        state: &AppState,
+        token: &str,
+        extra: &[String],
+        now: i64,
+    ) -> Result<(Value, Person), Error> {
+        if !matches!(self.record.kind, Kind::Oidc) {
+            return Err(Error::Rejected("not an oidc provider"));
+        }
+        let issuer = self.issuer(state).ok_or_else(|| Error::unavailable("no issuer"))?;
+        let entry = oidc::entry(state, &issuer).await?;
+        let claims = oidc::verified_claims(state, &issuer, entry.clone(), token).await?;
+        let expected = oidc::Expected {
+            issuer: &entry.discovery.issuer,
+            also: self.issuer_also(&issuer),
+            client_id: &self.client_id,
+            extra,
+            nonce: None,
+        };
+        oidc::check(&claims, &expected, now)?;
+        let person = self.person(&claims, None, None, now)?;
+        Ok((claims, person))
     }
 
     /// The person of an ID token's claims or a user answer, through the

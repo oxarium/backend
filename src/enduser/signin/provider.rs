@@ -807,6 +807,39 @@ fn identity(p: &Person) -> Vec<Option<String>> {
 ///   person is found or made, and the identity becomes theirs); a verified
 ///   one that no account of the project has makes a new account at once,
 ///   confirmed outside, which joins nobody; any other needs proof first.
+/// Who signs in at an app where no page of ours is on the way
+/// (`signInWithIdToken`): the callback's rules ([`known`]), and where the
+/// callback shows the code page, `provider_email_needs_verification`, with
+/// nothing mailed. A proven person takes over the account that waits for
+/// the address here, as at the callback. The user, or the refusal's
+/// `error_code`.
+pub(crate) async fn app_without_page(
+    conn: &mut Conn,
+    macs: &flow::Macs,
+    p: &Person,
+    (project, open, preview): (Uuid, bool, bool),
+) -> AppResult<Result<User, &'static str>> {
+    const PROOF: &str = "provider_email_needs_verification";
+    let user = match known(conn, macs, p, Place::App { project, open, preview }).await? {
+        Known::Account(user) if user.active() => user,
+        Known::Linked(user) if user.active() && user.email_verified => user,
+        Known::Created(user) => user,
+        Known::Linked(user) if user.active() => return Ok(Err(PROOF)),
+        Known::Account(_) | Known::Linked(_) | Known::Banned => return Ok(Err("user_banned")),
+        Known::Closed => return Ok(Err("signup_disabled")),
+        Known::NoAddress | Known::Exists | Known::Unproven => return Ok(Err(PROOF)),
+    };
+    if user.email_verified {
+        use crate::enduser::member::{Waiting, join_waiting};
+        if let Waiting::Banned | Waiting::Joined { banned: true } =
+            join_waiting(conn, project, user.id, &user.email).await?
+        {
+            return Ok(Err("user_banned"));
+        }
+    }
+    Ok(Ok(user))
+}
+
 async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, place: Place) -> AppResult<Known> {
     let project = match place {
         Place::App { project, .. } => Some(project),

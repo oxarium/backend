@@ -4183,3 +4183,178 @@ async fn a_guest_accounts_yes_ends_everything_the_asker_still_holds() {
     assert_eq!(email, None, "the address change never finishes");
     admin.close().await.ok();
 }
+
+/// A site whose workspace signs in with the Google stub, with an iOS app's own client id and tokens without
+/// nonce allowed (auth.md "Phase A provider calls (A6)", `signInWithIdToken`).
+async fn google_site() -> (Site, google_stub::Google) {
+    let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
+    let (issuer, host) = (google.issuer().to_owned(), google.host().to_owned());
+    let site = site_with(move |vars| {
+        vars.insert("AUTH_GOOGLE_ISSUER".into(), issuer);
+        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi",
+                       "methods": { "google": true, "email_code": true, "password": true },
+                       "google": { "client_id": "cid.apps.googleusercontent.com",
+                                   "client_secret": "google-secret-value" },
+                       "providers": [{ "key": "google", "enabled": true,
+                                       "extra_client_ids": ["ios.apps.googleusercontent.com"],
+                                       "id_token_without_nonce": true }] });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    (site, google)
+}
+
+/// The claims of a Google ID token for `aud`, valid for five minutes.
+fn google_claims(google: &google_stub::Google, aud: &str, sub: &str, email: &str) -> Value {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    json!({ "iss": google.issuer(), "aud": aud, "sub": sub, "email": email, "email_verified": true,
+            "name": "Google User", "exp": now + 300, "iat": now })
+}
+
+const IOS: &str = "ios.apps.googleusercontent.com";
+
+/// `signInWithIdToken`: the app's own audience counts here only; the issuer, the signature and its key, and the
+/// nonce are checked; a token without nonce works once, also under two calls at the same moment; where the
+/// callback would show the code page, `provider_email_needs_verification` and no mail.
+#[tokio::test]
+async fn an_apps_own_id_token_signs_in_with_the_callbacks_rules() {
+    let (site, google) = google_site().await;
+    let api = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let grant = |body: Value| site.call(&api, Method::POST, "/auth/v1/token?grant_type=id_token", &key, Some(body));
+    let hashed = |raw: &str| data_encoding::HEXLOWER.encode(&oxarium_backend::crypto::sha256(raw.as_bytes()));
+
+    // The iOS app's token with a nonce (hashed in the token, raw in the body): a session.
+    let mut claims = google_claims(&google, IOS, "g-1", "nadia@gmail.com");
+    claims["nonce"] = json!(hashed("raw-nonce-1"));
+    let token = google.sign(&claims);
+    let r = grant(json!({ "provider": "google", "id_token": token, "nonce": "raw-nonce-1" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["email"], "nadia@gmail.com", "{}", r.text);
+    assert!(r.body["access_token"].is_string() && r.body.get("provider_token").is_none(), "{}", r.text);
+
+    // Wrong ones: another audience, another issuer, `alg: none`, a key the issuer does not publish.
+    let refused = |r: &Answer, what: &str| {
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid_credentials")),
+            "{what}: {}",
+            r.text
+        );
+    };
+    let mut other = google_claims(&google, "android.apps.googleusercontent.com", "g-1", "nadia@gmail.com");
+    other["nonce"] = json!("n");
+    refused(&grant(json!({ "provider": "google", "id_token": google.sign(&other), "nonce": "n" })).await, "audience");
+    let mut evil = google_claims(&google, IOS, "g-1", "nadia@gmail.com");
+    evil["iss"] = json!("https://evil.example");
+    evil["nonce"] = json!("n");
+    refused(&grant(json!({ "provider": "google", "id_token": google.sign(&evil), "nonce": "n" })).await, "issuer");
+    let b64 = |v: &Value| BASE64URL_NOPAD.encode(&serde_json::to_vec(v).unwrap());
+    let mut plain = google_claims(&google, IOS, "g-1", "nadia@gmail.com");
+    plain["nonce"] = json!("n");
+    let none = format!("{}.{}.", b64(&json!({ "alg": "none", "typ": "JWT" })), b64(&plain));
+    refused(&grant(json!({ "provider": "google", "id_token": none, "nonce": "n" })).await, "alg none");
+    let signed = google.sign(&plain);
+    let payload_and_sig = signed.split_once('.').unwrap().1;
+    let old = format!("{}.{payload_and_sig}", b64(&json!({ "alg": "RS256", "kid": "old", "typ": "JWT" })));
+    refused(&grant(json!({ "provider": "google", "id_token": old, "nonce": "n" })).await, "unknown key");
+
+    // The nonce on one side only.
+    for body in [
+        json!({ "provider": "google", "id_token": google.sign(&plain) }),
+        json!({ "provider": "google", "id_token": google.sign(&google_claims(&google, IOS, "g-1", "nadia@gmail.com")),
+                "nonce": "n" }),
+    ] {
+        let r = grant(body).await;
+        assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("invalid_nonce")), "{}", r.text);
+    }
+
+    // Without nonce (allowed for this record): once, also when two calls come at the same moment.
+    let bare = google.sign(&google_claims(&google, IOS, "g-1", "nadia@gmail.com"));
+    let body = json!({ "provider": "google", "id_token": bare });
+    let (first, second) = tokio::join!(grant(body.clone()), grant(body.clone()));
+    let mut statuses = [first.status, second.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST], "{} / {}", first.text, second.text);
+    refused(&grant(body).await, "the same token again");
+
+    // Where the callback asks for a code: no session, no mail, nothing written. An address with an account here
+    // that Google does not own, and an address Google does not call verified.
+    let mails = site.stack.app.state.mailer.captured().len();
+    let mut foreign = google_claims(&google, IOS, "g-2", EMAIL);
+    foreign["nonce"] = json!(hashed("n2"));
+    let mut unverified = google_claims(&google, IOS, "g-3", "someone@example.test");
+    unverified["email_verified"] = json!(false);
+    unverified["nonce"] = json!(hashed("n2"));
+    for claims in [foreign, unverified] {
+        let r = grant(json!({ "provider": "google", "id_token": google.sign(&claims), "nonce": "n2" })).await;
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("provider_email_needs_verification")),
+            "{}",
+            r.text
+        );
+    }
+    assert_eq!(site.stack.app.state.mailer.captured().len(), mails, "no mail");
+    let written = "SELECT count(*) FROM auth.identities WHERE provider = 'google' AND subject IN ('g-2', 'g-3')";
+    assert_eq!(site.stack.scalar(written).await, 0);
+    let made = "SELECT count(*) FROM auth.consents WHERE email = 'someone@example.test'";
+    assert_eq!(site.stack.scalar(made).await, 0);
+
+    // At a preview signing in works.
+    let mut at_preview = google_claims(&google, IOS, "g-1", "nadia@gmail.com");
+    at_preview["nonce"] = json!(hashed("n3"));
+    let body = json!({ "provider": "google", "id_token": google.sign(&at_preview), "nonce": "n3" });
+    let path = "/preview/pr-7/auth/v1/token?grant_type=id_token";
+    let r = site.call(&api, Method::POST, path, &key, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(claims_of(r.body["access_token"].as_str().unwrap())["env"], "preview");
+}
+
+/// `linkIdentity({ token })`: the user's token names the account, the ID token the login; manual linking, never
+/// at a preview, and a login that another account has is `identity_already_exists`.
+#[tokio::test]
+async fn an_id_token_links_a_login_to_the_account_whose_token_asks() {
+    let (site, google) = google_site().await;
+    let api = api_host(&site.a);
+    let hashed = |raw: &str| data_encoding::HEXLOWER.encode(&oxarium_backend::crypto::sha256(raw.as_bytes()));
+    let token_for = |sub: &str, nonce: &str| {
+        let mut claims = google_claims(&google, IOS, sub, "linked.login@gmail.com");
+        claims["nonce"] = json!(hashed(nonce));
+        google.sign(&claims)
+    };
+    let access = site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap().to_owned();
+    let link = |access: String, prefix: &'static str, token: String, nonce: &'static str| {
+        let site = &site;
+        let api = api.clone();
+        async move {
+            let bearer = format!("Bearer {access}");
+            let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+            let body = json!({ "provider": "google", "id_token": token, "nonce": nonce, "link_identity": true });
+            let path = format!("{prefix}/auth/v1/token?grant_type=id_token");
+            site.call(&api, Method::POST, &path, &headers, Some(body)).await
+        }
+    };
+    let r = link(access.clone(), "", token_for("g-10", "a"), "a").await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::NOT_FOUND, &json!("manual_linking_disabled")), "{}", r.text);
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let preview = site.sign_in(&site.a, "/preview/pr-7").await.body["access_token"].as_str().unwrap().to_owned();
+    let r = link(preview, "/preview/pr-7", token_for("g-10", "b"), "b").await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("not_in_preview")), "{}", r.text);
+
+    let r = link(access.clone(), "", token_for("g-10", "c"), "c").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["email"], EMAIL, "the account that asked, not the login's address");
+    assert!(site.account_identities(EMAIL).await.contains(&"google:g-10".to_owned()));
+    let r = link(access, "", token_for("g-10", "d"), "d").await;
+    assert_eq!(
+        (r.status, &r.body["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("identity_already_exists")),
+        "{}",
+        r.text
+    );
+}

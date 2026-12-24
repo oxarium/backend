@@ -84,11 +84,8 @@
   },
   {
    "step": "signInWithOAuth github",
-   "reason": "Not served yet: signInWithOAuth (A6). Remove this entry with the commit that serves it."
-  },
-  {
-   "step": "signInWithIdToken google",
-   "reason": "Not served yet: grant_type=id_token (A6). Remove this entry with the commit that serves it."
+   "field": "0.api_version",
+   "reason": "GoTrue sends no x-supabase-api-version with the error of /authorize, an address a browser opens; ours sends it with every answer of the API host. auth-js does not read this answer: the code and the message are the same."
   },
   {
    "step": "admin.createUser",

@@ -2537,6 +2537,24 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
     })
 }
 
+/// Spends an ID token that came without a nonce (`signInWithIdToken` of a
+/// record with `id_token_without_nonce`): its hash in a unique row until
+/// `exp` (seconds), so it works once also under two calls at the same
+/// moment. Rows of expired tokens go in the same statement. Kept as kind
+/// `oauth_state`, a provider's state of no other use. `false`: spent before.
+pub async fn spend_id_token(conn: &mut Conn, project: Uuid, hash: &str, exp: i64) -> DbResult<bool> {
+    let n = conn
+        .execute(
+            "WITH old AS (DELETE FROM auth_private.challenges WHERE kind = 'oauth_state' AND expires_at < now()) \
+             INSERT INTO auth_private.challenges (id, kind, project_id, code_hash, expires_at) \
+             VALUES ($1::uuid, 'oauth_state', $2::uuid, decode($3::text, 'hex'), to_timestamp($4::bigint)) \
+             ON CONFLICT (code_hash) WHERE code_hash IS NOT NULL DO NOTHING",
+            params![Uuid::now_v7(), project, hash, exp],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
 /// The user `user_id` as the account of `project` shows it now (after a
 /// statement whose own answer was read before its writes).
 pub async fn user_now(conn: &mut Conn, user_id: Uuid, project: Uuid) -> DbResult<Option<User>> {

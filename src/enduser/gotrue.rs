@@ -49,6 +49,7 @@ use crate::state::AppState;
 use crate::wsdb::{Conn, statement};
 
 pub mod admin;
+mod id_token;
 pub mod oauth;
 mod signup;
 mod user;
@@ -610,7 +611,7 @@ struct TokenBody {
     code_verifier: Option<String>,
 }
 
-/// `POST /auth/v1/token?grant_type=password|refresh_token|pkce`.
+/// `POST /auth/v1/token?grant_type=password|refresh_token|pkce|id_token`.
 async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery, raw_body: Bytes) -> Response {
     // The project's own secret key passes a blocked address (auth.md "Limits").
     if ctx.server_key.is_none() && state.enduser.limits.token_blocked(ctx.ip) {
@@ -619,6 +620,10 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
     }
     let grant = query(raw.as_deref()).remove("grant_type").unwrap_or_default();
     let result = async {
+        if grant == "id_token" {
+            // Its signature before the client is looked up (id_token.rs).
+            return id_token::grant(&state, &ctx, body(&raw_body)?).await;
+        }
         let client = client(&state, &ctx).await?;
         let b: TokenBody = body(&raw_body)?;
         match grant.as_str() {
