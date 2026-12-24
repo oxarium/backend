@@ -8,6 +8,8 @@
 //! a key id may touch) and [`xml`] (the two request bodies that are XML). [`error`] is S3's error
 //! answer.
 
+pub mod checksum;
+pub mod chunked;
 pub mod error;
 pub mod keys;
 pub mod sigv4;
