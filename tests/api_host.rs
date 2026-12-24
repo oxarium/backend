@@ -3553,9 +3553,10 @@ async fn an_apps_provider_flow_ends_at_the_app_with_a_code_tokens_or_an_error() 
     let before = counts();
     let r = back(&left, answer).await;
     let after = counts();
-    // The callback's cost (round trips, commits): who signs in, the new account, then the session and
-    // its code (auth.md "Limits and cost").
-    assert_eq!((after.0 - before.0, after.1 - before.1), (5, 5), "a new account with PKCE");
+    // The callback's cost (auth.md "Limits and cost"): five round trips, four of which must write: who
+    // signs in (its identity updates find no row for a new login: it writes nothing), the new account, the
+    // session, the consent and the code.
+    assert_eq!((after.0 - before.0, after.1 - before.1), (5, 4), "a new account with PKCE");
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     let set: Vec<&str> = r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
     assert!(set.iter().all(|c| c.starts_with("__Host-oxa_g=;")), "no session of the pages: {set:?}");
@@ -3593,8 +3594,17 @@ async fn an_apps_provider_flow_ends_at_the_app_with_a_code_tokens_or_an_error() 
     let before = counts();
     let r = back(&left, answer).await;
     let after = counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2), "a known identity, tokens in the fragment");
+    // Two round trips: who signs in, then the session. The first writes the identity's address and last
+    // sign-in in its own transaction, but under a SELECT tag, which the count of commits does not see: so one
+    // commit is counted, and the identity's write is checked below.
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 1), "a known identity, tokens in the fragment");
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let renamed = format!(
+        "SELECT count(*) FROM auth.identities WHERE provider = 'github' AND subject = '501' AND project_id = '{}' \
+            AND email = 'renamed@example.test' AND last_sign_in_at > now() - interval '1 minute'",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&renamed).await, 1, "who signs in wrote the identity");
     let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
     let fragment: std::collections::HashMap<String, String> =
         url::form_urlencoded::parse(to.fragment().unwrap().as_bytes()).into_owned().collect();
