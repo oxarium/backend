@@ -154,9 +154,11 @@ pub async fn refresh(state: &AppState) {
 /// has read the set again), and `oxa-data` cannot serve the project sooner than the database's new
 /// `authenticator` login, which the agent makes after its next long-poll and reports back.
 pub async fn switched(state: &AppState, turned_on: bool) {
-    if turned_on {
-        refresh(state).await;
+    // Switching off, and a change of the settings, moved the generation in their own commit (0109).
+    if !turned_on {
+        return;
     }
+    refresh(state).await;
     if let Err(err) = crate::repo::data_api::bump_generation(&state.db).await {
         // The agent's report of the database's login moves it again.
         tracing::warn!(error = %err, "the Data API's generation could not be moved");

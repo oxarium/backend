@@ -36,6 +36,30 @@ async fn the_generation_follows_what_the_snapshot_is_made_of() {
         .await
         .unwrap();
     assert_eq!(generation(&app).await, suspended, "a column the snapshot does not hold moves nothing");
+    // The minute's clean-ups that find nothing move nothing.
+    sqlx::query("DELETE FROM auth_secret_keys WHERE expires_at IS NOT NULL AND expires_at < now()")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM auth_project_signing_keys WHERE false").execute(&app.owner_db).await.unwrap();
+    assert_eq!(generation(&app).await, suspended, "nothing deleted, nothing moved");
+    // Several changes in one transaction: one bump, at its commit.
+    let (other, _) = app.create_project(&owner.auth, owner.workspace_id, "Other").await;
+    let mut tx = app.owner_db.begin().await.unwrap();
+    sqlx::query("UPDATE projects SET suspended_at = now() WHERE id = ANY($1)")
+        .bind(vec![project, other])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(generation(&app).await, suspended, "not before the commit");
+    tx.commit().await.unwrap();
+    assert_eq!(generation(&app).await, suspended + 1, "one bump for the transaction");
+    sqlx::query("UPDATE projects SET suspended_at = NULL WHERE id = $1")
+        .bind(other)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    let suspended = generation(&app).await;
 
     // Without `since`: the snapshot of now, with nothing on.
     let body = data_snapshot::long_poll(&app.state, 0, Duration::ZERO, None).await.unwrap().expect("a snapshot");
