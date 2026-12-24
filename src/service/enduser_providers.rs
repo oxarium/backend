@@ -363,8 +363,19 @@ pub fn views(
         view["id_token_without_nonce"] = json!(app.id_token_without_nonce);
         view["app_scopes"] = json!(app.app_scopes);
         view["app_tokens"] = json!(app.app_tokens);
+        view["protocol"] = json!(protocol(&key, view.get("kind").and_then(Value::as_str)));
     }
     list
+}
+
+/// What a provider speaks, presets too: a preset's own kind, a custom
+/// record's `kind`.
+fn protocol(key: &str, custom_kind: Option<&str>) -> &'static str {
+    let kind = providers::preset(key).map(|p| p.kind);
+    match (kind, custom_kind) {
+        (Some(providers::Kind::OAuth2), _) | (None, Some("oauth2")) => "oauth2",
+        _ => "oidc",
+    }
 }
 
 fn entries(issuer: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRow]) -> Vec<Value> {
@@ -417,6 +428,21 @@ mod tests {
 
     fn entry(key: &str) -> ProviderUpdate {
         ProviderUpdate { key: key.to_owned(), enabled: true, client_id: Some("id".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn every_provider_says_what_it_speaks() {
+        for (key, custom, protocol_of) in [
+            ("google", None, "oidc"),
+            ("apple", None, "oidc"),
+            ("microsoft", None, "oidc"),
+            ("github", None, "oauth2"),
+            ("x", None, "oauth2"),
+            ("custom-acme", Some("oidc"), "oidc"),
+            ("custom-old", Some("oauth2"), "oauth2"),
+        ] {
+            assert_eq!(protocol(key, custom), protocol_of, "{key}");
+        }
     }
 
     #[test]
