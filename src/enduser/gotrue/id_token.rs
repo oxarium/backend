@@ -43,15 +43,19 @@ fn needs_proof() -> Error {
 }
 
 /// The token's `nonce` claim against the one sent: the hex SHA-256 of the
-/// one sent, or that one itself. `Ok(true)`: neither has one, and the
-/// record allows it, so the token works once.
+/// one sent, never that one itself, or the holder of a stolen token would
+/// read the claim out of it and send it. `Ok(true)`: neither has one, and
+/// the record allows it, so the token works once.
 fn nonce_of(claims: &Value, sent: Option<&str>, without_nonce: bool) -> Result<bool, Error> {
     let claim = claims.get("nonce").and_then(Value::as_str).filter(|n| !n.is_empty());
     match (claim, sent.filter(|n| !n.is_empty())) {
         (Some(claim), Some(sent)) => {
             let hashed = HEXLOWER.encode(&sha256(sent.as_bytes()));
-            let same = |a: &str| a.len() == claim.len() && bool::from(a.as_bytes().ct_eq(claim.as_bytes()));
-            if same(&hashed) || same(sent) { Ok(false) } else { Err(invalid_nonce("Nonces mismatch")) }
+            if hashed.len() == claim.len() && bool::from(hashed.as_bytes().ct_eq(claim.as_bytes())) {
+                Ok(false)
+            } else {
+                Err(invalid_nonce("Nonces mismatch"))
+            }
         }
         (None, None) if without_nonce => Ok(true),
         (None, None) => Err(invalid_nonce("A nonce is required for this provider")),
@@ -94,8 +98,11 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
             return Err(err);
         }
     };
-    // `access_token` is used for nothing but this, and kept nowhere.
+    // `access_token` is used for nothing but this, and kept nowhere. A token
+    // without `at_hash` says nothing about it: then it is ignored, as at
+    // GoTrue (Google's on Android has none).
     if let Some(access) = b.access_token.as_deref().filter(|a| !a.is_empty())
+        && claims.get("at_hash").is_some()
         && !oidc::at_hash_fits(token, &claims, access)
     {
         state.enduser.limits.token_failed(ctx.ip);
@@ -132,8 +139,16 @@ pub(super) async fn grant(state: &AppState, ctx: &Ctx, b: IdTokenBody) -> Result
 /// in a unique row, so two calls at the same moment cannot both pass.
 async fn spend(conn: &mut crate::wsdb::Conn, project: uuid::Uuid, token: &str, claims: &Value) -> Result<bool, Error> {
     let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0) + oidc::SKEW_S;
-    let hash = HEXLOWER.encode(&sha256(format!("id_token:{token}").as_bytes()));
-    Ok(store::spend_id_token(conn, project, &hash, exp).await?)
+    Ok(store::spend_id_token(conn, project, &spent_hash(token), exp).await?)
+}
+
+/// What a spent token is known by: its signed part (`header.payload`), not
+/// the whole string. A signature can have more than one valid form (ES256's
+/// (r, s) and (r, n - s)), so the holder of a spent token could otherwise
+/// make another string of it.
+fn spent_hash(token: &str) -> String {
+    let signed = token.rsplit_once('.').map_or(token, |(signed, _)| signed);
+    HEXLOWER.encode(&sha256(format!("id_token:{signed}").as_bytes()))
 }
 
 /// `linkIdentity({ token })`: the user's token names the account and its
@@ -222,11 +237,20 @@ mod tests {
     fn the_nonce_is_the_hash_of_the_one_sent_or_that_one() {
         let hashed = HEXLOWER.encode(&sha256(b"raw-nonce"));
         assert_eq!(nonce_of(&json!({ "nonce": hashed }), Some("raw-nonce"), false).ok(), Some(false));
-        assert_eq!(nonce_of(&json!({ "nonce": "raw-nonce" }), Some("raw-nonce"), false).ok(), Some(false));
+        assert!(
+            nonce_of(&json!({ "nonce": "raw-nonce" }), Some("raw-nonce"), false).is_err(),
+            "never the claim itself"
+        );
         assert!(nonce_of(&json!({ "nonce": "other" }), Some("raw-nonce"), false).is_err());
         assert!(nonce_of(&json!({ "nonce": "raw-nonce" }), None, true).is_err(), "one side only");
         assert!(nonce_of(&json!({}), Some("raw-nonce"), true).is_err(), "one side only");
         assert!(nonce_of(&json!({}), None, false).is_err(), "neither, and the record wants one");
         assert_eq!(nonce_of(&json!({}), None, true).ok(), Some(true), "neither: works once");
+    }
+
+    #[test]
+    fn a_spent_token_is_known_by_its_signed_part_whatever_form_its_signature_has() {
+        assert_eq!(spent_hash("header.payload.signature-one"), spent_hash("header.payload.signature-two"));
+        assert_ne!(spent_hash("header.payload.sig"), spent_hash("header.other.sig"));
     }
 }

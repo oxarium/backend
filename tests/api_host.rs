@@ -4271,6 +4271,21 @@ async fn an_apps_own_id_token_signs_in_with_the_callbacks_rules() {
         assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("invalid_nonce")), "{}", r.text);
     }
 
+    // The token's own claim sent back as the nonce: what the holder of a stolen token could do.
+    let mut stolen = google_claims(&google, IOS, "g-1", "nadia@gmail.com");
+    stolen["nonce"] = json!(hashed("raw-nonce-9"));
+    let claim = stolen["nonce"].as_str().unwrap().to_owned();
+    let r = grant(json!({ "provider": "google", "id_token": google.sign(&stolen), "nonce": claim })).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::BAD_REQUEST, &json!("invalid_nonce")), "{}", r.text);
+
+    // An access token next to an ID token without `at_hash`: ignored, as at GoTrue.
+    let mut android = google_claims(&google, IOS, "g-1", "nadia@gmail.com");
+    android["nonce"] = json!(hashed("raw-nonce-10"));
+    let body = json!({ "provider": "google", "id_token": google.sign(&android), "nonce": "raw-nonce-10",
+                       "access_token": "ya29.an-access-token" });
+    let r = grant(body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
     // Without nonce (allowed for this record): once, also when two calls come at the same moment.
     let bare = google.sign(&google_claims(&google, IOS, "g-1", "nadia@gmail.com"));
     let body = json!({ "provider": "google", "id_token": bare });

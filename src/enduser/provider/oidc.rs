@@ -263,7 +263,7 @@ pub fn check(claims: &Value, expected: &Expected<'_>, now: i64) -> Result<(), Er
 /// Whether `access_token` is the one the signed `token` was issued with:
 /// its `at_hash` is the left half of the access token's hash under the
 /// algorithm's digest (SHA-256 for `RS256` and `ES256`, SHA-512 for
-/// `EdDSA`). A token without `at_hash` vouches for no access token.
+/// `EdDSA`). `false` without `at_hash`: the caller decides what that means.
 pub fn at_hash_fits(token: &str, claims: &Value, access_token: &str) -> bool {
     let Some(at_hash) = claims.get("at_hash").and_then(Value::as_str) else { return false };
     let header = token
