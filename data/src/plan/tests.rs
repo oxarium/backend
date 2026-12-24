@@ -224,6 +224,9 @@ fn values_are_typed_parameters() {
     assert!(has(&p, "a", 25) && has(&p, "b", 25) && has(&p, "x", 25));
     assert!(has(&p, "0", 23) && has(&p, "1", 3802));
     assert!(p.sql.contains("NOT (t1.\"id\" > $"), "{}", p.sql);
+    // A negative index counts from the end of an array, as in Postgres.
+    let p = plan("select=id,data->list->>-1&order=id&limit=3");
+    assert!(has(&p, "-1", 23) && p.sql.contains("->$2)->>$3)"), "{} {:?}", p.sql, p.params);
 }
 
 #[test]

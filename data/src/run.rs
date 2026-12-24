@@ -145,7 +145,7 @@ where
     C: Cancel,
 {
     let pooled = &mut lease.pooled;
-    let used = pooled.prepared.take(req.sql);
+    let used = pooled.prepared.take(req.sql, req.types);
     let statement = Statement {
         name: &used.name,
         sql: req.sql,
@@ -174,7 +174,7 @@ where
         Some(Err(e)) => Err(Sent::Broken(e)),
         Some(Ok(outcome)) => {
             if used.prepare && !outcome.parsed {
-                lease.pooled.prepared.failed(req.sql);
+                lease.pooled.prepared.failed(req.sql, req.types);
             }
             let close_skipped = used.close.is_some() && !outcome.closed;
             Ok((outcome, close_skipped))

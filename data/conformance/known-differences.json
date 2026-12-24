@@ -1,4 +1,87 @@
 {
-  "about": "Differences between PostgREST v14.18 and oxa-data on data/conformance/requests.txt that are known, each with its reason. A difference not listed here fails the conformance run, and so does an entry that no difference needs any more. request is the line of requests.txt, or its beginning when it ends with *; field is status, content-range, content-type, body or * (the default). Narrow an entry, or remove it, as soon as the request it covers conforms.",
-  "differences": []
+  "about": "Differences between PostgREST v14.18 and oxa-data on data/conformance/requests.txt that are known, each with its reason. A difference not listed here fails the conformance run, and so does an entry that no difference needs any more. request is the whole line of requests.txt (headers included), or its beginning when it ends with *; field is status, content-range, content-type, body or * (the default). Narrow an entry, or remove it, as soon as the request it covers conforms.",
+  "differences": [
+    {
+      "request": "GET /book_titles?select=id,authors(name)*",
+      "reason": "Not served yet: relationships through a view. PostgREST follows a view's columns to the foreign keys of its tables; oxa-data's schema cache knows the foreign keys of tables only, and answers PGRST200."
+    },
+    {
+      "request": "GET /authors?select=id,book_titles(id)*",
+      "reason": "The same: a view as the embedded side."
+    },
+    {
+      "request": "GET /authors?select=nothing",
+      "field": "body",
+      "reason": "The hint naming a similar column is Postgres's own: PostgREST sends the statement and passes Postgres's error on. oxa-data refuses from its schema cache before any statement is sent, with the same code, status and message and no hint; its cache holds only the columns the role may read, and Postgres's hint may name one it may not."
+    },
+    {
+      "request": "GET /authors?nothing=eq.1",
+      "field": "body",
+      "reason": "The same hint, for a filter."
+    },
+    {
+      "request": "GET /authors?order=nothing",
+      "field": "body",
+      "reason": "The same hint, for an order."
+    },
+    {
+      "request": "GET /authors?id=nope.1",
+      "field": "body",
+      "reason": "PostgREST's parser (parser combinators) lists in details every token it would have taken where it stopped; oxa-data's says in its own words what it needed. Code, status, message and column are the same."
+    },
+    {
+      "request": "GET /authors?select=id,",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id,books(",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id&or=(id.eq.1",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id&id=in.(1,2",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /Weird%20Names?select=%22with%22%22quote%22,UPPER&%22UPPER%22=gte.15",
+      "field": "body",
+      "reason": "The same: only details differ (neither reads a doubled quote inside a quoted name)."
+    },
+    {
+      "request": "GET /authors?select=id&meta->>kind=eq.poet&meta->=eq.x",
+      "field": "body",
+      "reason": "The same: only details differ."
+    },
+    {
+      "request": "GET /authors?select=id,name&order=id&limit=2 ## Accept: text/csv",
+      "reason": "Not served yet: CSV. oxa-data answers 406 PGRST107 instead of JSON under a CSV request."
+    },
+    {
+      "request": "GET /authors?select=id&id=eq.1 ## Accept: application/geo+json",
+      "reason": "By design: oxa-data offers no GeoJSON (406 PGRST107). PostgREST tries PostGIS's st_asgeojson and, without PostGIS, answers 404 42883."
+    },
+    {
+      "request": "GET /authors?select=id&order=id&limit=5 ## Prefer: count=planned",
+      "reason": "Not served yet: count=planned (the planner's estimate). oxa-data answers without a total."
+    },
+    {
+      "request": "GET /authors?select=id&order=id&limit=5 ## Prefer: count=estimated",
+      "reason": "Not served yet: count=estimated."
+    },
+    {
+      "request": "POST /authors?select=id",
+      "reason": "Not served yet: writes (D3). oxa-data answers 405 PGRST117."
+    },
+    {
+      "request": "DELETE /authors?id=eq.1",
+      "reason": "Not served yet: writes (D3)."
+    }
+  ]
 }

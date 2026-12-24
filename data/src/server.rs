@@ -276,8 +276,20 @@ impl<C: Connect> Service<C> {
             let status = if e.code == RANGE_CODE { StatusCode::RANGE_NOT_SATISFIABLE } else { StatusCode::BAD_REQUEST };
             error_with(status, e.code, e.message, e.details)
         })?;
-        if let Some(range) = range_header(headers) {
-            apply_range(&mut query, range);
+        match range_header(headers) {
+            Some(Ok(range)) => apply_range(&mut query, range),
+            Some(Err(())) => {
+                return Err(error_with(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    RANGE_CODE,
+                    "Requested range not satisfiable".to_owned(),
+                    Some(
+                        "The lower boundary must be lower than or equal to the upper boundary in the Range header."
+                            .into(),
+                    ),
+                ));
+            }
+            None => {}
         }
         let wants_count = prefer(headers, "count=exact");
         let count = if wants_count && (role != Role::Anon || served.db.settings.anon_exact_count) {
@@ -545,15 +557,18 @@ fn media(headers: &HeaderMap) -> Result<Media, String> {
     Err(text.chars().filter(|c| !c.is_control()).take(200).collect())
 }
 
-/// The `Range` header (`0-9`, `items=0-9`, `5-`): the first row and the last, if given.
-fn range_header(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
-    let v = headers.get("range")?.to_str().ok()?.trim();
-    let v = v.strip_prefix("items=").unwrap_or(v);
+/// The `Range` header as PostgREST reads it (`0-9`, `5-`; anything else is no range): the first
+/// row and the last, if given; `Err` when the last comes before the first (416).
+fn range_header(headers: &HeaderMap) -> Option<Result<(u64, Option<u64>), ()>> {
+    let v = headers.get("range")?.to_str().ok()?;
     let (first, last) = v.split_once('-')?;
-    let first: u64 = first.trim().parse().ok()?;
-    let last = last.trim();
-    let last = if last.is_empty() { None } else { Some(last.parse::<u64>().ok()?) };
-    last.is_none_or(|l| l >= first).then_some((first, last))
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(first) || !(last.is_empty() || digits(last)) {
+        return None;
+    }
+    let first = first.parse::<u64>().unwrap_or(u64::MAX);
+    let last = (!last.is_empty()).then(|| last.parse::<u64>().unwrap_or(u64::MAX));
+    Some(if last.is_some_and(|l| l < first) { Err(()) } else { Ok((first, last)) })
 }
 
 /// Narrows the top level's `limit` and `offset` to `range`, as PostgREST intersects the two.
@@ -715,9 +730,10 @@ mod tests {
         assert_eq!(media(&with("accept", "application/vnd.pgrst.object+json;nulls=stripped")), Ok(Media::Object));
         assert_eq!(media(&with("accept", "text/html, application/json;q=0.9")), Ok(Media::Json));
         assert_eq!(media(&with("accept", "text/csv")), Err("text/csv".to_owned()));
-        assert_eq!(range_header(&with("range", "0-4")), Some((0, Some(4))));
-        assert_eq!(range_header(&with("range", "items=5-")), Some((5, None)));
-        assert_eq!(range_header(&with("range", "4-2")), None);
+        assert_eq!(range_header(&with("range", "0-4")), Some(Ok((0, Some(4)))));
+        assert_eq!(range_header(&with("range", "5-")), Some(Ok((5, None))));
+        assert_eq!(range_header(&with("range", "4-2")), Some(Err(())));
+        assert_eq!(range_header(&with("range", "items=1-2")), None, "PostgREST ignores it");
         assert_eq!(range_header(&with("range", "x")), None);
         let mut q = crate::parse::parse_query("limit=3", &crate::parse::Limits::default()).unwrap();
         apply_range(&mut q, (1, Some(10)));
