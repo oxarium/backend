@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::config::{BackupStorage, Edition};
 use crate::domain::{DatabaseKind, DatabaseTier};
+use crate::objects::keys::Principal;
 use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow};
 
@@ -305,6 +306,27 @@ pub fn stored_init(spec: &Value) -> Value {
     spec.get("init").cloned().unwrap_or_else(init_new)
 }
 
+/// Who a database is to the server's own storage: itself, and while its `init` names another
+/// database's backups, a reader of those too (a restore into a new database).
+pub fn storage_principal(spec: &Value, id: Uuid) -> Principal {
+    let from = spec["init"]["from_prefix"]
+        .as_str()
+        .and_then(|p| p.strip_prefix("databases/")?.strip_suffix('/'))
+        .and_then(|p| Uuid::parse_str(p).ok())
+        .filter(|from| *from != id);
+    match from {
+        Some(from) => Principal::Restored { id, from },
+        None => Principal::Database(id),
+    }
+}
+
+/// Names the storage's key of this database instead of the installation's.
+pub fn set_access_key(spec: &mut Value, key_id: &str) {
+    if let Some(storage) = spec.pointer_mut("/backup/storage").and_then(Value::as_object_mut) {
+        storage.insert("access_key_id".to_owned(), Value::String(key_id.to_owned()));
+    }
+}
+
 /// Adds the storage secrets for the node's copy of the spec.
 pub fn inject_secrets(spec: &mut Value, secret_access_key: &str, encryption_key: &[u8]) {
     let Some(backup) = spec.get_mut("backup").and_then(Value::as_object_mut) else { return };
@@ -342,6 +364,24 @@ mod tests {
     #[test]
     fn a_paid_cloud_database_takes_1000_clients() {
         assert_eq!(max_clients(Edition::Cloud, DatabaseTier::Paid), 1_000);
+    }
+
+    #[test]
+    fn a_database_is_itself_to_the_storage_and_reads_what_it_is_made_from() {
+        let (id, from) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(storage_principal(&json!({ "init": init_new() }), id), Principal::Database(id));
+        assert_eq!(storage_principal(&json!({}), id), Principal::Database(id));
+        let own = json!({ "init": init_restore("", id, json!("latest")) });
+        assert_eq!(storage_principal(&own, id), Principal::Database(id));
+        for init in [init_restore("", from, json!("latest")), init_verify("", from)] {
+            assert_eq!(storage_principal(&json!({ "init": init }), id), Principal::Restored { id, from });
+        }
+        let mut spec = json!({ "backup": { "storage": { "access_key_id": "oxarium-control" } } });
+        set_access_key(&mut spec, "db-x");
+        assert_eq!(spec["backup"]["storage"]["access_key_id"], "db-x");
+        let mut none = json!({ "backup": { "storage": null } });
+        set_access_key(&mut none, "db-x");
+        assert!(none["backup"]["storage"].is_null());
     }
 
     #[test]

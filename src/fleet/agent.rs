@@ -616,7 +616,17 @@ fn inject_backup_secrets(
         let Some(database_id) = spec::database_id(&inst.spec) else { continue };
         let Some((_, key_id, blob)) = keys.iter().find(|(id, _, _)| *id == database_id) else { continue };
         let key = state.keyring.open(key_id, blob, Aad::DbBackupKey { database_id })?;
-        spec::inject_secrets(&mut inst.spec, &storage.secret_access_key, &key);
+        // The server's own storage: a key of this database's, never the installation's.
+        let own = state.config.databases.storage_root.as_ref().map(|root| {
+            let key_id = spec::storage_principal(&inst.spec, database_id).key_id();
+            let secret = root.secret_for(&key_id);
+            (key_id, secret)
+        });
+        if let Some((key_id, _)) = &own {
+            spec::set_access_key(&mut inst.spec, key_id);
+        }
+        let secret = own.as_ref().map_or(storage.secret_access_key.as_str(), |(_, secret)| secret.as_str());
+        spec::inject_secrets(&mut inst.spec, secret, &key);
     }
     Ok(())
 }

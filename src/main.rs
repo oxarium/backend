@@ -379,14 +379,14 @@ fn recovery_key() -> ExitCode {
 /// derived from it). The sockets come from systemd, then the process exits a minute after its last
 /// connection; without them it binds `--listen` and stays.
 fn storage() -> ExitCode {
-    use oxarium_backend::objects::{keys::Root, server};
+    use oxarium_backend::objects::{keys, server};
     const USAGE: &str =
         "usage: oxarium-backend storage [--data <dir>] [--bucket <name>] [--env <file>] [--listen <addr>]...";
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
     let mut env_path = credentials.map(|dir| dir.join("backend.env"));
     let mut data = std::env::var_os("STATE_DIRECTORY")
         .map_or_else(|| std::path::PathBuf::from("/var/lib/oxarium/storage"), std::path::PathBuf::from);
-    let mut bucket = "oxarium-backups".to_owned();
+    let mut bucket = keys::BUCKET.to_owned();
     let mut listen = Vec::new();
     let mut args = std::env::args().skip(2);
     while let Some(flag) = args.next() {
@@ -415,7 +415,7 @@ fn storage() -> ExitCode {
         return ExitCode::from(2);
     };
     let root = match storage_root(&env_path) {
-        Ok(root) => Root::new(root),
+        Ok(root) => root,
         Err(err) => {
             eprintln!("storage: {err}");
             return ExitCode::from(2);
@@ -467,7 +467,7 @@ fn storage() -> ExitCode {
 }
 
 /// `STORAGE_ROOT_SECRET` from an environment file, and nothing else of it.
-fn storage_root(path: &std::path::Path) -> Result<[u8; 32], String> {
+fn storage_root(path: &std::path::Path) -> Result<oxarium_backend::objects::keys::Root, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let value = text
         .lines()
@@ -475,10 +475,7 @@ fn storage_root(path: &std::path::Path) -> Result<[u8; 32], String> {
         .next_back()
         .ok_or_else(|| format!("{} has no STORAGE_ROOT_SECRET", path.display()))?;
     let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-    data_encoding::HEXLOWER_PERMISSIVE
-        .decode(value.as_bytes())
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    oxarium_backend::objects::keys::Root::from_hex(value)
         .ok_or_else(|| "STORAGE_ROOT_SECRET is not 64 hex digits".to_owned())
 }
 

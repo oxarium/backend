@@ -13,6 +13,7 @@ use data_encoding::BASE64;
 
 use crate::fleet::ipam::Ipv4Cidr;
 use crate::netutil::IpNet;
+use crate::objects::keys::{BUCKET, CONTROL_ID, Root};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogFormat {
@@ -113,6 +114,9 @@ pub struct DatabaseConfig {
     /// advertise address (127.0.0.1 on a one-server install; an IP address, nothing else).
     pub router_control_addr: Option<IpAddr>,
     pub backup: Option<BackupStorage>,
+    /// Set when `backup` is this server's own storage (`oxarium-backend storage`): every
+    /// database's key is derived from it, so none reaches another's backups.
+    pub storage_root: Option<Root>,
     pub free: TierDefaults,
     pub paid: TierDefaults,
     pub migration_lock: MigrationLock,
@@ -974,6 +978,32 @@ pub fn backup_storage(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<St
     }
 }
 
+/// The server's own storage (`oxarium-backend storage`): where it listens
+/// (`STORAGE_LOCAL_ENDPOINT`) and the secret its keys are derived from (`STORAGE_ROOT_SECRET`). Not
+/// `BACKUP_S3_*`: those in the environment would make `oxa settings storage` read-only.
+fn own_storage(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> Option<(BackupStorage, Root)> {
+    let text = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let endpoint = text("STORAGE_LOCAL_ENDPOINT")?;
+    if !is_endpoint_url(&endpoint) {
+        errors.push("STORAGE_LOCAL_ENDPOINT must look like http://host:port (no path)".into());
+        return None;
+    }
+    let Some(root) = text("STORAGE_ROOT_SECRET").and_then(|v| Root::from_hex(&v)) else {
+        errors.push("STORAGE_ROOT_SECRET must be 64 hex digits (with STORAGE_LOCAL_ENDPOINT)".into());
+        return None;
+    };
+    let storage = BackupStorage {
+        endpoint,
+        region: "local".to_owned(),
+        bucket: BUCKET.to_owned(),
+        access_key_id: CONTROL_ID.to_owned(),
+        secret_access_key: root.secret_for(CONTROL_ID),
+        force_path_style: true,
+        prefix: String::new(),
+    };
+    Some((storage, root))
+}
+
 fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -> DatabaseConfig {
     let image = |name: &str, errors: &mut Vec<String>| match get(name).map(|v| v.trim().to_owned()) {
         None => None,
@@ -1001,7 +1031,12 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         },
     };
 
-    let backup = backup_storage(get, errors);
+    let bucket = backup_storage(get, errors);
+    // A bucket wins, whichever was set first: `oxa settings storage` moves a server off its own.
+    let (backup, storage_root) = match bucket {
+        Some(bucket) => (Some(bucket), None),
+        None => own_storage(get, errors).unzip(),
+    };
 
     const MIB: i64 = 1024 * 1024;
     let tier = |prefix: &str,
@@ -1074,6 +1109,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         router_control_port,
         router_control_addr,
         backup,
+        storage_root,
         free,
         paid,
         migration_lock,
@@ -2101,6 +2137,28 @@ mod tests {
         assert!(cfg.databases.enabled() && cfg.databases.backup.is_some());
         assert_eq!(cfg.databases.free.sleep_after_s, None);
         assert!(!format!("{cfg:?}").contains("secret\""), "the S3 secret must not be printed");
+
+        assert!(cfg.databases.storage_root.is_none(), "a bucket's keys are its own");
+
+        // The server's own storage; a bucket, set later, wins over it.
+        let secret = "07".repeat(32);
+        let mut own = base.to_vec();
+        own.extend([("STORAGE_LOCAL_ENDPOINT", "http://10.96.0.1:3900"), ("STORAGE_ROOT_SECRET", secret.as_str())]);
+        let cfg = config(&own).unwrap_or_else(|e| panic!("{e}"));
+        let backup = cfg.databases.backup.as_ref().unwrap_or_else(|| panic!("the server's own storage"));
+        assert_eq!((backup.access_key_id.as_str(), backup.bucket.as_str()), ("oxarium-control", "oxarium-backups"));
+        assert!(cfg.databases.storage_root.is_some() && !format!("{cfg:?}").contains(&backup.secret_access_key));
+        assert!(!cfg.settings_env_groups().contains(&"storage"), "`oxa settings storage` stays open");
+        own.extend(full.iter().filter(|(name, _)| name.starts_with("BACKUP_S3_")).copied());
+        let cfg = config(&own).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.databases.backup.map(|b| b.access_key_id).as_deref(), Some("AKIA"));
+        assert!(cfg.databases.storage_root.is_none());
+        for (endpoint, secret) in [("http://10.96.0.1:3900/x", secret.as_str()), ("http://10.96.0.1:3900", "07")] {
+            let mut bad = base.to_vec();
+            bad.extend([("STORAGE_LOCAL_ENDPOINT", endpoint), ("STORAGE_ROOT_SECRET", secret)]);
+            let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
+            assert!(err.len() == 1 && err[0].contains("STORAGE_"), "{err:?}");
+        }
 
         let mut bad = base.to_vec();
         bad.extend([

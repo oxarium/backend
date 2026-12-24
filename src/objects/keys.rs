@@ -22,6 +22,8 @@ pub const PARTS_MAX: usize = 16;
 pub const SEGMENT_MAX: usize = 254;
 /// The control plane's key id.
 pub const CONTROL_ID: &str = "oxarium-control";
+/// The one bucket of a server's own storage.
+pub const BUCKET: &str = "oxarium-backups";
 const DATABASE_PREFIX: &str = "db-";
 const SOURCE_MARK: &str = ".from-";
 
@@ -95,6 +97,12 @@ impl std::fmt::Debug for Root {
 impl Root {
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    /// `STORAGE_ROOT_SECRET`: 64 hex digits.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let bytes = data_encoding::HEXLOWER_PERMISSIVE.decode(text.as_bytes()).ok()?;
+        <[u8; 32]>::try_from(bytes).ok().map(Self)
     }
 
     /// The secret of a key id, whether or not the id is ours: for an id that is not, a secret
@@ -236,6 +244,11 @@ mod tests {
         assert_ne!(a, root.secret_for(CONTROL_ID));
         assert_ne!(a, Root::new([7; 32]).secret_for(&format!("db-{DB}")));
         assert_eq!(format!("{root:?}"), "Root(..)");
+        let read = Root::from_hex(&"07".repeat(32)).unwrap();
+        assert_eq!(read.secret_for("x"), Root::new([7; 32]).secret_for("x"));
+        for wrong in [String::new(), "07".repeat(31), "07".repeat(33), "0g".repeat(32)] {
+            assert!(Root::from_hex(&wrong).is_none(), "{wrong}");
+        }
     }
 
     #[test]
