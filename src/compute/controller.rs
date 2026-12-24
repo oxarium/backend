@@ -29,7 +29,7 @@ use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
 use crate::error::AppResult;
-use crate::fleet::scheduler::{SchedNode, place_database};
+use crate::fleet::scheduler::{Placed, SchedNode, Share, place_as, pool_of};
 use crate::repo;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
@@ -86,12 +86,14 @@ impl Capacity {
         self.node(id).is_some_and(|n| n.status == NodeStatus::Draining)
     }
 
-    /// Places `count` instances or none.
-    fn place(&mut self, count: usize, cpu: i64, memory: i64) -> Option<Vec<Uuid>> {
+    /// Places `count` instances of `spec` (what they count: [`Placed::of_instance`]) or none.
+    fn place(&mut self, count: usize, cpu: i64, memory: i64, spec: &Value) -> Option<Vec<Uuid>> {
+        let what = Placed::of_instance("container", None, spec);
         let mut used = self.used.clone();
         let mut placed = Vec::with_capacity(count);
         for _ in 0..count {
-            let node = place_database(&self.nodes, &used, Pool::Compute, cpu, memory, &[]).ok()?;
+            let node = place_as(&self.nodes, &used, Pool::Compute, cpu, memory, what, &[]).ok()?;
+            let (cpu, memory) = self.counted(node, cpu, memory, what);
             let entry = used.entry(node).or_insert((0, 0));
             entry.0 += cpu;
             entry.1 += memory;
@@ -101,7 +103,13 @@ impl Capacity {
         Some(placed)
     }
 
-    fn release(&mut self, node: Uuid, cpu: i64, memory: i64) {
+    /// What an instance counts on `node`.
+    fn counted(&self, node: Uuid, cpu: i64, memory: i64, what: Placed) -> (i64, i64) {
+        Share::on(pool_of(&self.nodes, node).unwrap_or(Pool::Compute), what).count(cpu, memory)
+    }
+
+    fn release(&mut self, node: Uuid, cpu: i64, memory: i64, spec: &Value) {
+        let (cpu, memory) = self.counted(node, cpu, memory, Placed::of_instance("container", None, spec));
         if let Some(entry) = self.used.get_mut(&node) {
             entry.0 = (entry.0 - cpu).max(0);
             entry.1 = (entry.1 - memory).max(0);
@@ -643,7 +651,7 @@ async fn release_command(
             value["health"] = Value::Null;
             value["sleep_after_s"] = Value::Null;
             value["schedule"] = Value::Null;
-            let Some(placed) = cap.place(1, cpu, memory) else {
+            let Some(placed) = cap.place(1, cpu, memory, &value) else {
                 repo::migrations::set_release_command(&mut *conn, d.id, &with_state("failed"), false).await?;
                 let detail = "no node has room for the release command";
                 return fail(conn, cx, cap, world, d, "insufficient_capacity", detail).await.map(Some);
@@ -860,8 +868,8 @@ async fn place_instances(
     if count == 0 {
         return Ok(true);
     }
-    let (_, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
-    let Some(placed) = cap.place(count, cpu, memory) else { return Ok(false) };
+    let (probe, cpu, memory) = build_spec(cx, world, rt, Uuid::nil(), deployment_id, image, runtime, config, git_sha);
+    let Some(placed) = cap.place(count, cpu, memory, &probe) else { return Ok(false) };
     let mut sorted = placed.clone();
     sorted.sort();
     sorted.dedup();
@@ -903,7 +911,7 @@ async fn remove_instances(
     let ids: Vec<Uuid> = instances.iter().map(|i| i.id).collect();
     repo::compute::delete_instances(conn, &ids).await?;
     for inst in instances {
-        cap.release(inst.node_id, inst.cpu_millis, inst.memory_bytes);
+        cap.release(inst.node_id, inst.cpu_millis, inst.memory_bytes, &inst.spec);
     }
     cx.nodes.extend(nodes);
     cx.routes = true;

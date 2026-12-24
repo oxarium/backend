@@ -5,23 +5,33 @@
 //! or a transaction; functions taking `&mut PgConnection` run several and are
 //! meant to be called inside the caller's transaction.
 
-/// Every instance with what it costs on its node: the one definition of "placed" behind the
+/// Every instance with what it counts on its node: the one definition of "placed" behind the
 /// scheduler, both controllers, `does_not_fit`, the fleet summary, the free tier's check and the
-/// autoscaler (fleet-protocol.md "Fit on a `system` node"). The built-in routers (`db-router`,
-/// `http-router`: [`crate::fleet::scheduler::is_builtin_router`]) cost nothing on a `system`
-/// node, whose reserve holds them. Columns: `id`, `node_id`, `workload_id`, `kind`,
-/// `cpu_millis`, `memory_bytes`. Defined before the modules, which see it.
+/// autoscaler (fleet-protocol.md "Fit on a `system` node"). On a `system` node an instance counts
+/// by what it is ([`crate::fleet::scheduler::Share`]): the built-in routers nothing (the reserve
+/// holds them), what may sleep a quarter, an app that does not half, everything else whole; on
+/// every other node whole. Whether it sleeps or is an app is in its own `spec`. Integer division,
+/// as `Share::count`; a test holds the two together over every kind. Columns: `id`, `node_id`,
+/// `workload_id`, `kind`, `cpu_millis`, `memory_bytes`. Defined before the modules, which see it.
 macro_rules! placed_instances {
     () => {
         "(SELECT pi.id, pi.node_id, pi.workload_id, pi.kind, \
-                 CASE WHEN pn.pool = 'system' AND pw.name IN ('db-router', 'http-router') THEN 0 \
-                      ELSE pi.cpu_millis END AS cpu_millis, \
-                 CASE WHEN pn.pool = 'system' AND pw.name IN ('db-router', 'http-router') THEN 0 \
-                      ELSE pi.memory_bytes END AS memory_bytes \
+                 CASE pd.d WHEN 0 THEN 0 ELSE pi.cpu_millis / pd.d END AS cpu_millis, \
+                 CASE pd.d WHEN 0 THEN 0 ELSE pi.memory_bytes / pd.d END AS memory_bytes \
           FROM instances pi JOIN nodes pn ON pn.id = pi.node_id \
-          LEFT JOIN system_workloads pw ON pw.id = pi.workload_id)"
+          LEFT JOIN system_workloads pw ON pw.id = pi.workload_id \
+          CROSS JOIN LATERAL (SELECT CASE \
+              WHEN pn.pool <> 'system' THEN 1 \
+              WHEN pw.name IN ('db-router', 'http-router') THEN 0 \
+              WHEN pi.kind <> 'build' AND jsonb_typeof(pi.spec -> 'sleep_after_s') = 'number' THEN 4 \
+              WHEN pi.kind = 'container' AND jsonb_typeof(pi.spec -> 'service') = 'object' THEN 2 \
+              ELSE 1 END AS d) pd)"
     };
 }
+
+/// [`placed_instances!`] for the tests that hold it to [`crate::fleet::scheduler::Share`].
+#[doc(hidden)]
+pub const PLACED_INSTANCES_SQL: &str = placed_instances!();
 
 pub mod accounts;
 pub mod acme;

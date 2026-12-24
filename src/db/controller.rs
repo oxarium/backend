@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::db::{migrations, spec, window};
 use crate::domain::{Actor, DatabaseKind, DatabaseTier, NodeHealth, NodeStatus, Pool};
 use crate::error::{AppError, AppResult};
-use crate::fleet::scheduler::{SchedNode, place_database};
+use crate::fleet::scheduler::{Placed, Room, SchedNode, Share, place_as, pool_of};
 use crate::repo::data_api::DataApiRow;
 use crate::repo::databases::{CredentialRow, DatabaseRow, DbInstanceRow};
 use crate::repo::{self, audit::Resource};
@@ -63,6 +63,12 @@ impl RoutesDirty {
 /// scheduler's fit, as for containers (fleet-protocol.md "Fit").
 pub fn accounted(_tier: DatabaseTier, cpu_millis: i64, memory_bytes: i64) -> (i64, i64) {
     (cpu_millis, memory_bytes)
+}
+
+/// What a database is for its fit (fleet-protocol.md "Fit on a `system` node"): one that may
+/// sleep counts a quarter on a single server, one that never sleeps whole (its size is a guarantee).
+pub fn placed(row: &DatabaseRow) -> Placed {
+    if row.sleep_after_s.is_some() { Placed::Sleeps } else { Placed::Other }
 }
 
 /// The backup windows of a database: its workspace's plan with platform
@@ -333,14 +339,26 @@ impl Capacity {
         let node = match preferred {
             Some(id) => {
                 let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == id).cloned().collect();
-                place_database(&only, &self.used, pool, cpu, memory, &exclude)?
+                place_as(&only, &self.used, pool, cpu, memory, placed(row), &exclude)?
             }
-            None => place_database(&self.nodes, &self.used, pool, cpu, memory, &exclude)?,
+            None => place_as(&self.nodes, &self.used, pool, cpu, memory, placed(row), &exclude)?,
         };
+        self.take(node, row);
+        Ok(node)
+    }
+
+    /// `row`'s count on `node` (by the node's pool).
+    fn counted(&self, node: Uuid, row: &DatabaseRow) -> (i64, i64) {
+        let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+        let pool = pool_of(&self.nodes, node).unwrap_or(row.tier.pool());
+        Share::on(pool, placed(row)).count(cpu, memory)
+    }
+
+    fn take(&mut self, node: Uuid, row: &DatabaseRow) {
+        let (cpu, memory) = self.counted(node, row);
         let entry = self.used.entry(node).or_insert((0, 0));
         entry.0 += cpu;
         entry.1 += memory;
-        Ok(node)
     }
 
     /// Whether [`Capacity::place`] would find a node now, without taking the room.
@@ -350,7 +368,7 @@ impl Capacity {
         exclude.extend(&self.disk_full);
         let nodes: Vec<SchedNode> =
             self.nodes.iter().filter(|n| preferred.is_none_or(|id| n.id == id)).cloned().collect();
-        place_database(&nodes, &self.used, row.tier.pool(), cpu, memory, &exclude).is_ok()
+        place_as(&nodes, &self.used, row.tier.pool(), cpu, memory, placed(row), &exclude).is_ok()
     }
 
     /// Whether `row`, sized as `new`, still fits on `node`, where it runs: its own
@@ -358,14 +376,14 @@ impl Capacity {
     /// to leave.
     fn fits_in_place(&self, row: &DatabaseRow, new: &DatabaseRow, node: Uuid) -> bool {
         let mut used = self.used.clone();
-        let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
+        let (cpu, memory) = self.counted(node, row);
         if let Some(entry) = used.get_mut(&node) {
             entry.0 -= cpu;
             entry.1 -= memory;
         }
         let (cpu, memory) = accounted(new.tier, new.cpu_millis, new.memory_bytes);
         let only: Vec<SchedNode> = self.nodes.iter().filter(|n| n.id == node).cloned().collect();
-        place_database(&only, &used, new.tier.pool(), cpu, memory, &[]).is_ok()
+        place_as(&only, &used, new.tier.pool(), cpu, memory, placed(new), &[]).is_ok()
     }
 }
 
@@ -432,15 +450,17 @@ pub async fn room_for(
     pool: Pool,
     cpu_millis: i64,
     memory_bytes: i64,
+    what: Placed,
 ) -> AppResult<Result<(), &'static str>> {
     let cap = Capacity::load(conn).await?;
-    Ok(place_database(&cap.nodes, &cap.used, pool, cpu_millis, memory_bytes, &[]).map(|_| ()))
+    Ok(place_as(&cap.nodes, &cap.used, pool, cpu_millis, memory_bytes, what, &[]).map(|_| ()))
 }
 
-/// The most CPU and memory a node of `pool` has free now (`does_not_fit`'s numbers).
-pub async fn free_room(conn: &mut PgConnection, pool: Pool) -> AppResult<(i64, i64)> {
+/// What a node of `pool` has free now, counted, and the most one instance may have by itself
+/// (`does_not_fit`'s numbers).
+pub async fn free_room(conn: &mut PgConnection, pool: Pool) -> AppResult<Room> {
     let cap = Capacity::load(conn).await?;
-    Ok(crate::fleet::scheduler::most_free(&cap.nodes, &cap.used, pool))
+    Ok(crate::fleet::scheduler::most_room(&cap.nodes, &cap.used, pool))
 }
 
 /// Where `row` goes when it becomes `new` (its tier, CPU and memory).
