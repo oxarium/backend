@@ -142,9 +142,10 @@ impl Site {
         let response =
             oxarium_backend::enduser::runtime::router(self.stack.app.state.clone()).oneshot(req).await.unwrap();
         let status = response.status();
-        let headers = response.headers().clone();
+        let mut headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        let status = common::follow_app_refresh(status, &mut headers, &text);
         Answer { status, headers, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text }
     }
 

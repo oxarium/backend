@@ -27,7 +27,7 @@ use crate::enduser::connect;
 use crate::enduser::flow::{self, Flow, Ticket, token_hash};
 use crate::enduser::limits::{ADDRESS_FAILURES, Guess, USER_FAILURES, address_bytes, failure_key};
 use crate::enduser::mail::{self, Purpose};
-use crate::enduser::pages::{Lang, Page, T, html_to, origin_of};
+use crate::enduser::pages::{Lang, Page, T, form_target, html_to};
 use crate::enduser::store;
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs};
 use crate::error::AppResult;
@@ -238,7 +238,7 @@ impl Context {
 
     /// Where this page's forms may end: the app's redirect URI.
     fn form_targets(&self) -> Vec<String> {
-        self.flow.as_ref().and_then(|f| origin_of(&f.redirect_uri)).into_iter().collect()
+        self.flow.as_ref().and_then(|f| form_target(&f.redirect_uri)).into_iter().collect()
     }
 
     fn signup_open(&self, ctx: &Ctx) -> bool {
@@ -993,7 +993,11 @@ async fn link_targets(state: &AppState, ctx: &Ctx, token: &str) -> Vec<String> {
     let Ok(mut conn) = connect(state, ctx.tenant.workspace_id).await else { return Vec::new() };
     let Ok(Some(stored)) = store::code_flow(&mut conn, code_id).await else { return Vec::new() };
     let sealed = stored.split_once('|').map_or("", |(_, sealed)| sealed);
-    ctx.macs.open_flow(sealed, OffsetDateTime::now_utc()).and_then(|f| origin_of(&f.redirect_uri)).into_iter().collect()
+    ctx.macs
+        .open_flow(sealed, OffsetDateTime::now_utc())
+        .and_then(|f| form_target(&f.redirect_uri))
+        .into_iter()
+        .collect()
 }
 
 /// `POST /signin/link`: the magic link, in the browser that asked for it.

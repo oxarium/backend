@@ -422,7 +422,11 @@ impl Page {
             esc(&self.assets),
             esc(accent)
         );
-        if let Some(logo) = brand.logo_url.filter(|u| u.starts_with("https://")) {
+        // A page that refreshes loads nothing that is not cached: a browser
+        // starts the refresh only once the page has loaded, pictures too.
+        if self.refresh.is_none()
+            && let Some(logo) = brand.logo_url.filter(|u| u.starts_with("https://"))
+        {
             let _ = write!(out, "<img class=\"logo\" src=\"{}\" alt=\"\">", esc(logo));
         }
         let _ = write!(out, "<p class=\"brand\">{} ", esc(self.t(T::SignInTo)));
@@ -473,13 +477,50 @@ pub fn origin_of(uri: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+/// Whether a form that ends at `uri` answers with a page that refreshes to
+/// it ([`crate::enduser::web::to_app`]): `https`, or `http` at a loopback
+/// host.
+pub fn refreshable(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri) else { return false };
+    match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(host))) => host == "localhost",
+        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
+        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+/// What `form-action` must name for a form that ends at the redirect URI
+/// `uri`: nothing where the end is a refresh ([`refreshable`]); an app's
+/// own scheme (`com.example.app:`, RFC 3986 characters only) where it is a
+/// `303`, which Android needs to open the app; the origin of any other
+/// `http` URI.
+pub fn form_target(uri: &str) -> Option<String> {
+    if refreshable(uri) {
+        return None;
+    }
+    let url = url::Url::parse(uri).ok()?;
+    match url.scheme() {
+        "http" => origin_of(uri),
+        "https" | "javascript" | "data" | "file" | "blob" => None,
+        scheme
+            if scheme.starts_with(|c: char| c.is_ascii_lowercase())
+                && scheme.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b)) =>
+        {
+            Some(format!("{scheme}:"))
+        }
+        _ => None,
+    }
+}
+
 /// The CSP with these origins added to `form-action`.
 pub fn csp_with(form_targets: &[String]) -> String {
     let mut extra = String::new();
     for origin in form_targets {
         // An origin is scheme, host and port: nothing that could end the
         // directive or the header.
-        let safe = origin.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:/[]".contains(&b));
+        let safe = origin.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:/[]+".contains(&b));
         if safe && !extra.split(' ').any(|o| o == origin) {
             extra.push(' ');
             extra.push_str(origin);

@@ -423,8 +423,12 @@ impl World {
                 cookies.push((k.to_owned(), v.to_owned()));
             }
         }
+        let mut headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        (status, location, String::from_utf8_lossy(&bytes).into_owned())
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let status = common::follow_app_refresh(status, &mut headers, &text);
+        let location = headers.get("location").map(|v| v.to_str().unwrap().to_owned()).unwrap_or(location);
+        (status, location, text)
     }
 
     /// Password sign-in on the hosted page: the status of the form post.

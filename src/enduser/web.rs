@@ -319,6 +319,26 @@ pub fn see_other(location: &str, cookies: &[Option<HeaderValue>]) -> Response {
     response
 }
 
+/// The answer of a form that ends at the app (auth.md "Pages"). For an
+/// `https` (or loopback `http`) redirect URI a page of ours that refreshes
+/// to it: Chrome holds every redirect after a form post to `form-action`,
+/// also those the app makes itself, and a refresh is no form submission.
+/// For an app's own scheme a `303`: Android opens another app only from a
+/// redirect that a tap began, never from a refresh; the page with the
+/// form names that scheme in `form-action` ([`crate::enduser::pages::form_target`]).
+pub fn to_app(ctx: &Ctx, lang: Lang, location: &str, cookies: &[Option<HeaderValue>]) -> Response {
+    if !crate::enduser::pages::refreshable(location) {
+        return see_other(location, cookies);
+    }
+    let mut page = ctx.page(lang);
+    let label = page.t(T::Continue);
+    page.refresh(location);
+    page.h1(label);
+    page.link(location, label);
+    let document = page.render(label, &ctx.brand(None));
+    with_cookies(crate::enduser::pages::html_to(StatusCode::OK, document, &[]), cookies)
+}
+
 pub fn with_cookies(mut response: Response, cookies: &[Option<HeaderValue>]) -> Response {
     for cookie in cookies.iter().flatten() {
         response.headers_mut().append(SET_COOKIE, cookie.clone());

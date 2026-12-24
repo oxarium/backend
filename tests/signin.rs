@@ -155,8 +155,9 @@ impl Site {
         let router = oxarium_backend::enduser::runtime::router(self.stack.app.state.clone());
         let response = router.oneshot(req).await.unwrap();
         let status = response.status();
-        let headers = response.headers().clone();
+        let mut headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let status = common::follow_app_refresh(status, &mut headers, &String::from_utf8_lossy(&bytes));
         if let Some(b) = browser {
             for value in headers.get_all("set-cookie") {
                 let pair = value.to_str().unwrap().split(';').next().unwrap();
@@ -1726,7 +1727,7 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
         assert!(page.text.contains("Continue with Google"), "{}", page.text);
         // The page's forms go on to the app only: the provider comes after a refresh.
         let csp = page.headers["content-security-policy"].to_str().unwrap();
-        assert!(csp.contains("form-action 'self' https://app.example.test;"), "{csp}");
+        assert!(csp.contains("form-action 'self';"), "{csp}");
         let r = site
             .post_form(Some(b), "/signin/google", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
             .await;
@@ -1875,10 +1876,11 @@ async fn google_sign_in_creates_links_with_proof_and_checks_the_state() {
 }
 
 #[tokio::test]
-async fn forms_that_end_at_the_app_allow_its_origin_in_form_action() {
+async fn forms_that_end_at_an_https_app_name_only_self_in_form_action() {
     let site = Site::open().await;
     let csp = |p: &Page| p.headers["content-security-policy"].to_str().unwrap().to_owned();
-    let allows_app = "form-action 'self' https://app.example.test;";
+    // The app's end is a refresh page now: no page names the app (an https one) in `form-action`.
+    let allows_app = "form-action 'self';";
     let mut b = Browser::new("198.51.100.90:5000");
     let page = site.start(&mut b).await;
     assert!(csp(&page).contains(allows_app), "sign-in page: {}", csp(&page));
@@ -2778,7 +2780,7 @@ async fn github_signs_in_after_a_code_proves_the_address() {
         let page = site.start(b).await;
         assert!(page.text.contains("Continue with GitHub"), "{}", page.text);
         let csp = page.headers["content-security-policy"].to_str().unwrap();
-        assert!(csp.contains("form-action 'self' https://app.example.test;"), "no provider: {csp}");
+        assert!(csp.contains("form-action 'self';"), "no provider, no app: {csp}");
         let r = site
             .post_form(Some(b), "/signin/github", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
             .await;
@@ -3014,4 +3016,61 @@ async fn microsoft_signs_in_at_its_tenant_issuer() {
     let done = site.get(&mut b, &format!("/signin/microsoft/callback?{back}")).await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.text);
     assert!(done.text.contains("Connect your Microsoft account") && b.sso().is_none(), "{}", done.text);
+}
+
+/// The app's end (auth.md "Pages"): after a form, an https redirect URI gets a page of ours that
+/// refreshes to it (no logo, nothing of the app in `form-action`); an app's own scheme gets the
+/// `303` that Android needs, and the pages of its flow name the scheme in `form-action`.
+#[tokio::test]
+async fn the_apps_end_is_a_refresh_for_https_and_a_redirect_for_its_own_scheme() {
+    const NATIVE: &str = "com.example.app:/cb";
+    let site = Site::open().await;
+    let r = site
+        .stack
+        .app
+        .patch(
+            &format!("/v1/projects/{}/auth", site.project),
+            &site.stack.owner.auth,
+            json!({ "redirect_uris": [CALLBACK, NATIVE], "branding": { "logo_url": "https://cdn.example/logo.png" } }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+
+    let mut b = Browser::new("198.51.100.120:5000");
+    let after = site.sign_up(&mut b, "nat@example.test").await;
+    let back = site.consent(&mut b, &after).await;
+    assert_eq!(back.headers.get("x-test-refreshed").map(|v| v.to_str().unwrap()), Some("1"), "a refresh page");
+    assert!(back.location().starts_with(CALLBACK), "{}", back.location());
+    assert!(back.text.contains("<p class=\"link\"><a href=\"https://app.example.test/auth/callback?"), "{}", back.text);
+    assert!(!back.text.contains("class=\"logo\""), "a refresh page loads no picture: {}", back.text);
+    let csp = back.headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("form-action 'self';"), "{csp}");
+
+    // The same person, now at the app's own scheme: the form's page names it, its end is a `303`.
+    let mut n = Browser::new("198.51.100.121:5000");
+    let native = Site::authorize_path_for(&site.client_id, "").replace(
+        &url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>(),
+        "com.example.app%3A%2Fcb",
+    );
+    let r = site.get(&mut n, &native).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let page = site.get(&mut n, &r.location()).await;
+    let csp = page.headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("form-action 'self' com.example.app:;"), "{csp}");
+    let r = site
+        .post_form(
+            Some(&mut n),
+            "/signin/password",
+            &[
+                ("csrf", &page.field("csrf")),
+                ("flow", &page.field("flow")),
+                ("email", "nat@example.test"),
+                ("password", PASSWORD),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(r.location().starts_with("com.example.app:/cb?code="), "{}", r.location());
+    assert!(r.headers.get("x-test-refreshed").is_none(), "a real redirect, no page");
 }

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, Flow, token_hash};
 use crate::enduser::member::Waiting;
-use crate::enduser::pages::{Page, T, html, html_to, origin_of};
+use crate::enduser::pages::{Page, T, form_target, html, html_to};
 use crate::enduser::store::{self, Session};
 use crate::enduser::web::{self, Ctx, failure_page, message_page, pairs, redirect_with, see_other};
 use crate::enduser::{connect, key_set};
@@ -149,7 +149,7 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(query):
         }
         Some((mut conn, session)) => {
             if session.consented && !prompt.contains(&"consent") {
-                return finish(&ctx, &mut conn, &flow, &client, &session, &[]).await;
+                return finish(&ctx, &mut conn, &flow, &client, &session, &[], false).await;
             }
             if none {
                 return fail("consent_required", "the user has not consented to this app");
@@ -196,6 +196,7 @@ pub async fn finish(
     client: &Client,
     session: &Session,
     cookies: &[Option<http::HeaderValue>],
+    after_form: bool,
 ) -> Response {
     let lang = ctx.lang(Some(flow));
     let issued = async {
@@ -228,7 +229,9 @@ pub async fn finish(
         pairs.push(("state", s));
     }
     match redirect_with(&flow.redirect_uri, &pairs) {
-        Some(location) => see_other(&location, cookies),
+        // `GET /authorize` of a person signed in already: no form, a `303`.
+        Some(location) if !after_form => see_other(&location, cookies),
+        Some(location) => web::to_app(ctx, lang, &location, cookies),
         None => message_page(ctx, Some(client), lang, StatusCode::BAD_REQUEST, T::BadClient),
     }
 }
@@ -241,7 +244,7 @@ pub fn deny(ctx: &Ctx, flow: &Flow, error: &str) -> Response {
         pairs.push(("state", s));
     }
     match redirect_with(&flow.redirect_uri, &pairs) {
-        Some(location) => see_other(&location, &[]),
+        Some(location) => web::to_app(ctx, ctx.lang(Some(flow)), &location, &[]),
         None => message_page(ctx, None, ctx.lang(Some(flow)), StatusCode::BAD_REQUEST, T::BadClient),
     }
 }
@@ -268,7 +271,7 @@ pub async fn continue_flow(
     match store::session(conn, &token_hash(sso_token), Some(client.row.project_id)).await {
         // The SSO cookie stays: the person is signed in to other projects.
         Ok(Some(session)) if session.project_banned => web::with_cookies(banned(ctx, &client, lang, flow), cookies),
-        Ok(Some(session)) if session.consented => finish(ctx, conn, flow, &client, &session, cookies).await,
+        Ok(Some(session)) if session.consented => finish(ctx, conn, flow, &client, &session, cookies, true).await,
         Ok(Some(_)) => see_other(&format!("/consent?flow={}", ctx.macs.flow(flow)), cookies),
         Ok(None) => message_page(ctx, Some(&client), lang, StatusCode::BAD_REQUEST, T::Expired),
         Err(err) => failure_page(ctx, lang, err.into()),
@@ -340,7 +343,7 @@ pub async fn consent_page(State(state): State<AppState>, ctx: Ctx, RawQuery(quer
     page.button(page.t(T::Deny), Some(("decision", "deny")), true);
     page.end_form();
     // Allow and Deny both end in a redirect to the app.
-    let targets: Vec<String> = origin_of(&flow.redirect_uri).into_iter().collect();
+    let targets: Vec<String> = form_target(&flow.redirect_uri).into_iter().collect();
     web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(Some(&client))), &targets), &[cookie])
 }
 
@@ -391,7 +394,7 @@ pub async fn consent_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         }
         Err(err) => return failure_page(&ctx, lang, err.into()),
     }
-    finish(&ctx, &mut conn, &flow, &client, &session, &[]).await
+    finish(&ctx, &mut conn, &flow, &client, &session, &[], true).await
 }
 
 /// Whether the form's CSRF token belongs to this browser's pre-session.
@@ -448,10 +451,11 @@ async fn end_session(state: &AppState, ctx: &Ctx) -> AppResult<()> {
     Ok(())
 }
 
-fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>) -> Response {
+fn signed_out(ctx: &Ctx, client: Option<&Client>, location: Option<String>, after_form: bool) -> Response {
     let cookies = [flow::clear_sso_cookie()];
     match location {
-        Some(location) => see_other(&location, &cookies),
+        Some(location) if !after_form => see_other(&location, &cookies),
+        Some(location) => web::to_app(ctx, ctx.lang(None), &location, &cookies),
         None => {
             let lang = ctx.lang(None);
             let mut page = Page::new(lang);
@@ -487,7 +491,7 @@ pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): Ra
         if let Err(err) = end_session(&state, &ctx).await {
             return failure_page(&ctx, lang, err);
         }
-        return signed_out(&ctx, client.as_deref(), location);
+        return signed_out(&ctx, client.as_deref(), location, false);
     }
     let (pre, cookie) = match ctx.pre_session() {
         Ok(found) => found,
@@ -505,7 +509,7 @@ pub async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(query): Ra
     page.button(page.t(T::LogOut), None, false);
     page.end_form();
     // Confirming ends in a redirect to the registered logout URI.
-    let targets: Vec<String> = location.as_deref().and_then(origin_of).into_iter().collect();
+    let targets: Vec<String> = location.as_deref().and_then(form_target).into_iter().collect();
     web::with_cookies(html_to(StatusCode::OK, page.render(title, &ctx.brand(client.as_deref())), &targets), &[cookie])
 }
 
@@ -527,5 +531,5 @@ pub async fn logout_post(State(state): State<AppState>, ctx: Ctx, body: Bytes) -
     if let Err(err) = end_session(&state, &ctx).await {
         return failure_page(&ctx, lang, err);
     }
-    signed_out(&ctx, client.as_deref(), location)
+    signed_out(&ctx, client.as_deref(), location, true)
 }

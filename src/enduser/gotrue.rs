@@ -1138,7 +1138,7 @@ async fn link_page(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQu
     if let Some((code_id, _)) = signin::parse_link(link_token)
         && let Ok(mut conn) = connect(&state, ctx.tenant.workspace_id).await
         && let Ok(Some(stored)) = store::code_flow(&mut conn, code_id).await
-        && let Some(origin) = LinkFlow::decode(&stored).and_then(|f| origin_of(&f.r))
+        && let Some(origin) = LinkFlow::decode(&stored).and_then(|f| crate::enduser::pages::form_target(&f.r))
     {
         targets.push(origin);
     }
@@ -1204,7 +1204,7 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         location.ok_or(Error::otp_expired())
     };
     match result.await {
-        Ok(location) => web::see_other(&location, &[]),
+        Ok(location) => web::to_app(&ctx, lang, &location, &[]),
         Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE || err.status.is_server_error() => {
             failure_page(&ctx, lang, AppError::overloaded())
         }

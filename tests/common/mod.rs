@@ -565,3 +565,24 @@ pub fn totp_now(secret_b32: &str) -> String {
     let secret = oxarium_backend::totp::decode_secret(secret_b32).expect("valid secret");
     oxarium_backend::totp::generate(secret, oxarium_backend::totp::now_unix()).unwrap()
 }
+
+/// A browser goes on from our refresh page to the app as it would from the `303` that the page
+/// replaces (auth.md "Pages"): for the tests' apps (`https://app.example.test`, loopback `http`)
+/// such a page becomes that `303`, marked with `x-test-refreshed` for the tests that look at the
+/// page itself. Pages that refresh elsewhere (a provider) stay as they are.
+pub fn follow_app_refresh(status: StatusCode, headers: &mut HeaderMap, body: &str) -> StatusCode {
+    const MARKER: &str = "<meta http-equiv=\"refresh\" content=\"0;url=";
+    if status != StatusCode::OK || headers.contains_key(http::header::LOCATION) {
+        return status;
+    }
+    let Some(start) = body.find(MARKER).map(|i| i + MARKER.len()) else { return status };
+    let Some(end) = body[start..].find('"') else { return status };
+    let url = body[start..start + end].replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&");
+    let app = ["https://app.example.test", "http://localhost", "http://127.0.0.1"];
+    if !app.iter().any(|origin| url.starts_with(origin)) {
+        return status;
+    }
+    headers.insert(http::header::LOCATION, url.parse().unwrap());
+    headers.insert("x-test-refreshed", http::HeaderValue::from_static("1"));
+    StatusCode::SEE_OTHER
+}
