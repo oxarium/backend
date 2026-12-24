@@ -93,6 +93,8 @@ pub struct Conn<S> {
     pub settings_prepared: bool,
     /// The cancel key the router gave (`BackendKeyData`).
     pub cancel_key: Option<Bytes>,
+    /// The router it goes through: a cancel goes there, with the key.
+    pub origin: Option<SocketAddr>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
@@ -104,6 +106,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             wbuf: BytesMut::with_capacity(1024),
             settings_prepared: false,
             cancel_key: None,
+            origin: None,
         };
         frontend::startup(&mut conn.wbuf, params)?;
         conn.flush().await?;
@@ -306,7 +309,9 @@ async fn dial_inner(
     let mut line = serde_json::json!({ "mode": "data", "ref": db_ref, "login": login }).to_string();
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
-    let conn = Conn::start(stream, &[("user", login), ("database", "main"), ("application_name", "oxa-data")]).await?;
+    let mut conn =
+        Conn::start(stream, &[("user", login), ("database", "main"), ("application_name", "oxa-data")]).await?;
+    conn.origin = Some(addr);
     Ok(Dialed { conn, router })
 }
 

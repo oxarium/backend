@@ -1,0 +1,556 @@
+//! The HTTP side: a request from an HTTP router to an answer (`docs/data-api.md`).
+//!
+//! `GET`/`HEAD /rest/v1/<relation>` (and under `/preview/<name>`): the address and path pick the
+//! database from the snapshot, the keys and the token pick the role, the schema cache of that
+//! database and role resolves the names, the plan is run on a pool's connection, and its rows are
+//! the answer. Writes and `rpc` come next; until then they answer `405`.
+//!
+//! Errors have PostgREST's shape (`code`, `message`, `details`, `hint`). A closed object answers
+//! exactly as a missing one: the cache of `anon` and `authenticated` holds open objects only.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use http_body_util::Full;
+use hyper::header::{HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::cache::{self, Cache};
+use crate::parse::{Limits, parse_query};
+use crate::plan::{Count, PlanLimits, Read, Role, plan_read};
+use crate::pool::{Dial, Pool};
+use crate::revocations::Revocations;
+use crate::run::{Cancel, Failure, Request as RunRequest, run};
+use crate::snapshot::{Routes, Served};
+use crate::token::{Caller, Presented, Refused, resolve};
+use crate::wire::{ServerError, data_row};
+
+/// Statement timeouts by default (`docs/data-api.md` "Limits").
+pub const ANON_TIMEOUT_MS: u64 = 3000;
+pub const USER_TIMEOUT_MS: u64 = 8000;
+/// The longest a statement may run, whatever a role sets for itself.
+pub const DEADLINE_MS: u64 = 60_000;
+/// The external cancel comes this long after the statement timeout (Postgres ends it first).
+const CANCEL_AFTER: Duration = Duration::from_millis(250);
+/// How long a request waits for a connection before `503`.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// How long loading a schema cache may take.
+const LOAD_WITHIN: Duration = Duration::from_secs(10);
+/// Connections per database and login until the snapshot carries `pool.data`.
+pub const POOL_USER: usize = 4;
+pub const POOL_SERVICE: usize = 2;
+
+/// Which of the two logins a pool uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    /// `authenticator`: `anon` and `authenticated`.
+    Authenticator,
+    /// `oxa_service`: `service_role`.
+    Service,
+}
+
+impl Login {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Authenticator => "authenticator",
+            Self::Service => "oxa_service",
+        }
+    }
+}
+
+/// What opens the connections of a database (through the DB routers in the service).
+pub trait Connect: Send + Sync + 'static {
+    type D: Dial;
+    type C: Cancel;
+    fn dialer(&self, db_ref: &str, login: Login) -> Self::D;
+    fn canceller(&self) -> &Self::C;
+}
+
+struct Db<D: Dial> {
+    user: Pool<D>,
+    service: Pool<D>,
+    cache: RwLock<Option<(Arc<Cache>, Vec<String>)>>,
+    loading: tokio::sync::Mutex<()>,
+    /// A new connection read another version, or `NOTIFY pgrst` came.
+    stale: AtomicBool,
+}
+
+pub struct Service<C: Connect> {
+    connect: C,
+    routes: RwLock<Option<Arc<Routes>>>,
+    revocations: Arc<RwLock<Revocations>>,
+    dbs: Mutex<HashMap<String, Arc<Db<C::D>>>>,
+    parse_limits: Limits,
+}
+
+type Answer = Response<Full<Bytes>>;
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<C: Connect> Service<C> {
+    pub fn new(connect: C, revocations: Arc<RwLock<Revocations>>) -> Self {
+        Self {
+            connect,
+            routes: RwLock::new(None),
+            revocations,
+            dbs: Mutex::new(HashMap::new()),
+            parse_limits: Limits::default(),
+        }
+    }
+
+    /// A new snapshot; databases no longer in it lose their pools.
+    pub fn set_routes(&self, routes: Routes) {
+        let routes = Arc::new(routes);
+        {
+            let mut dbs = self.dbs.lock().unwrap_or_else(PoisonError::into_inner);
+            dbs.retain(|db_ref, _| routes.serves(db_ref));
+        }
+        *self.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(routes);
+    }
+
+    pub fn routes(&self) -> Option<Arc<Routes>> {
+        read(&self.routes).clone()
+    }
+
+    /// Closes idle connections past their time.
+    pub fn sweep(&self) {
+        let dbs: Vec<_> = self.dbs.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
+        let now = std::time::Instant::now();
+        for db in dbs {
+            db.user.sweep(now);
+            db.service.sweep(now);
+        }
+    }
+
+    fn db(&self, db_ref: &str) -> Arc<Db<C::D>> {
+        let mut dbs = self.dbs.lock().unwrap_or_else(PoisonError::into_inner);
+        dbs.entry(db_ref.to_owned())
+            .or_insert_with(|| {
+                Arc::new(Db {
+                    user: Pool::new(self.connect.dialer(db_ref, Login::Authenticator), POOL_USER),
+                    service: Pool::new(self.connect.dialer(db_ref, Login::Service), POOL_SERVICE),
+                    cache: RwLock::new(None),
+                    loading: tokio::sync::Mutex::new(()),
+                    stale: AtomicBool::new(false),
+                })
+            })
+            .clone()
+    }
+
+    async fn cache(&self, db: &Db<C::D>, schemas: &[String]) -> Result<Arc<Cache>, Answer> {
+        let stale = db.stale.load(Ordering::Acquire) || db.user.take_stale() || db.service.take_stale();
+        if stale {
+            db.stale.store(true, Ordering::Release);
+        }
+        let current =
+            |db: &Db<C::D>| read(&db.cache).as_ref().filter(|(_, s)| s.as_slice() == schemas).map(|(c, _)| c.clone());
+        if !stale && let Some(c) = current(db) {
+            return Ok(c);
+        }
+        let _one = db.loading.lock().await;
+        if !db.stale.load(Ordering::Acquire)
+            && let Some(c) = current(db)
+        {
+            return Ok(c);
+        }
+        db.stale.store(false, Ordering::Release);
+        let loaded = cache::load(&db.user, self.connect.canceller(), schemas, Instant::now() + LOAD_WITHIN)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = ?e, "the schema cache could not be loaded");
+                db.stale.store(true, Ordering::Release);
+                unavailable(2)
+            })?;
+        let loaded = Arc::new(loaded);
+        *db.cache.write().unwrap_or_else(PoisonError::into_inner) = Some((loaded.clone(), schemas.to_vec()));
+        Ok(loaded)
+    }
+
+    /// One request (its body is not read: reads have none).
+    pub async fn handle<B>(&self, req: Request<B>) -> Result<Answer, Infallible> {
+        let (parts, _body) = req.into_parts();
+        Ok(self.answer(&parts.method, &parts.uri, &parts.headers).await.unwrap_or_else(|a| a))
+    }
+
+    async fn answer(&self, method: &Method, uri: &hyper::Uri, headers: &HeaderMap) -> Result<Answer, Answer> {
+        let path = uri.path();
+        if path == "/healthz" {
+            let routes = self.routes();
+            let body = json!({
+                "generation": routes.as_ref().map(|r| r.generation),
+                "databases": routes.as_ref().map_or(0, |r| r.databases()),
+            });
+            return Ok(json_answer(StatusCode::OK, &body));
+        }
+        let Some(routes) = self.routes() else { return Err(unavailable(5)) };
+        let host = host_of(headers).ok_or_else(not_found)?;
+        let target = routes.target(&host, path).ok_or_else(not_found)?;
+        let served = target.served.clone();
+        let relation = relation_of(target.rest).ok_or_else(not_found)?;
+        if method != Method::GET && method != Method::HEAD {
+            return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
+        }
+        let caller = self.caller(&served, headers)?;
+        let role = match caller {
+            Caller::Anon => Role::Anon,
+            Caller::User { .. } => Role::Authenticated,
+            Caller::Service => Role::Service,
+        };
+
+        let exposed = crate::catalog::exposed(&served.db.settings.schemas);
+        let schema = match headers.get("accept-profile").and_then(|v| v.to_str().ok()) {
+            Some(p) if exposed.iter().any(|s| s == p) => p.to_owned(),
+            Some(p) => return Err(error(StatusCode::NOT_ACCEPTABLE, "PGRST106", format!("Invalid schema: {p}"))),
+            None => exposed.first().cloned().ok_or_else(not_found)?,
+        };
+        let db = self.db(&served.db.db_ref);
+        let cache = self.cache(&db, &served.db.settings.schemas).await?;
+        let (schema_cache, own_timeout, default_timeout) = match role {
+            Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
+            Role::Authenticated => (&cache.authenticated, cache.timeouts.authenticated, USER_TIMEOUT_MS),
+            Role::Service => (&cache.service_role, cache.timeouts.service_role, USER_TIMEOUT_MS),
+        };
+
+        let query = parse_query(uri.query().unwrap_or(""), &self.parse_limits)
+            .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+        let wants_count = prefer(headers, "count=exact");
+        let count = if wants_count && (role != Role::Anon || served.db.settings.anon_exact_count) {
+            Count::Exact
+        } else {
+            Count::None
+        };
+        let limits = PlanLimits { max_rows: served.db.settings.max_rows, ..PlanLimits::default() };
+        let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };
+        let plan = plan_read(schema_cache, &read_spec, &limits).map_err(|e| {
+            error_with(StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), e.code, e.message, e.details)
+        })?;
+
+        let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
+        let claims = match &caller {
+            Caller::User { claims } => claims.clone(),
+            Caller::Anon => json!({ "role": "anon" }),
+            Caller::Service => json!({ "role": "service_role" }),
+        };
+        let claims_text = claims.to_string();
+        let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
+        let headers_text = request_headers(headers);
+        let cookies_text = request_cookies(headers);
+        let search_path = search_path(&schema);
+        let settings = crate::pipeline::Settings {
+            role: caller.role(),
+            claims: &claims_text,
+            sub,
+            method: method.as_str(),
+            path,
+            headers: &headers_text,
+            cookies: &cookies_text,
+            statement_timeout_ms: timeout_ms,
+            search_path: &search_path,
+            work_mem: "4MB",
+            read_only: true,
+        };
+        let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
+        let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
+        let started = Instant::now();
+        let request = RunRequest {
+            settings,
+            sql: &plan.sql,
+            types: &types,
+            params: &values,
+            write: false,
+            queue: started + QUEUE_WAIT,
+            deadline: started + Duration::from_millis(timeout_ms) + CANCEL_AFTER,
+        };
+        let pool = if role == Role::Service { &db.service } else { &db.user };
+        let ran = match run(pool, self.connect.canceller(), &request).await {
+            Ok(ran) => ran,
+            // No connection within the queue's wait, or none could be opened.
+            Err(Failure::Unavailable(_)) => return Err(unavailable(2)),
+            Err(Failure::Lost(_)) => return Err(unavailable(1)),
+            Err(Failure::Deadline) => {
+                return Err(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "57014",
+                    "canceling statement due to statement timeout".to_owned(),
+                ));
+            }
+        };
+        if let Some(v) = &ran.version
+            && cache.version.as_ref() != Some(v)
+        {
+            db.stale.store(true, Ordering::Release);
+        }
+        if ran.outcome.schema_changed {
+            db.stale.store(true, Ordering::Release);
+        }
+        if let Err(e) = &ran.outcome.answered {
+            return Err(server_error(e, role));
+        }
+        let offset = query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value);
+        let (body, range) = rows_body(&ran.outcome.rows, offset).ok_or_else(|| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PGRST000",
+                "the database answered what the plan did not ask".into(),
+            )
+        })?;
+        let mut answer = Response::new(Full::new(if method == Method::HEAD { Bytes::new() } else { body }));
+        let h = answer.headers_mut();
+        h.insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
+        if let Ok(v) = HeaderValue::from_str(&range) {
+            h.insert("content-range", v);
+        }
+        Ok(answer)
+    }
+
+    fn caller(&self, served: &Served, headers: &HeaderMap) -> Result<Caller, Answer> {
+        let revocations = read(&self.revocations);
+        if revocations.seq.is_none() {
+            // A restarted service serves no token before it has read the whole window.
+            return Err(unavailable(1));
+        }
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let presented = Presented {
+            apikey: text("apikey"),
+            authorization: text("authorization"),
+            from_browser: headers.contains_key("origin") || headers.contains_key("sec-fetch-site"),
+        };
+        let now = unix_now();
+        let now_text = crate::revocations::rfc3339(now);
+        let project = served.db.project_id.as_str();
+        resolve(served, &presented, now, &now_text, |claims| revocations.revoked(project, claims)).map_err(|r| {
+            if let Refused::SecretFromBrowser { sha256 } = &r {
+                // The data report tells the project's admins (by the key's hash, never the key).
+                tracing::warn!(project_id = project, key_sha256 = %sha256, "a secret key came from a browser");
+            }
+            error(StatusCode::UNAUTHORIZED, "PGRST301", "Invalid API key or token".to_owned())
+        })
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The `Host` header without its port, lower case.
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get("host")?.to_str().ok()?;
+    let host =
+        host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
+    (!host.is_empty() && !host.contains('[')).then(|| host.to_ascii_lowercase())
+}
+
+/// `/<relation>`: one segment, percent-decoded.
+fn relation_of(rest: &str) -> Option<String> {
+    let segment = rest.strip_prefix('/')?;
+    if segment.is_empty() || segment.contains('/') {
+        return None;
+    }
+    let bytes = percent_decode(segment)?;
+    String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+}
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Whether a `Prefer` header holds `want`.
+fn prefer(headers: &HeaderMap, want: &str) -> bool {
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|p| p.trim().eq_ignore_ascii_case(want))
+}
+
+/// `request.headers`: the request's headers by lower-case name; a secret key is left out, so that
+/// SQL never sees one.
+fn request_headers(headers: &HeaderMap) -> String {
+    let mut map = serde_json::Map::new();
+    for (name, value) in headers {
+        let Ok(v) = value.to_str() else { continue };
+        let secret = v.starts_with(crate::token::SECRET_PREFIX)
+            || v.split_once(' ').is_some_and(|(_, t)| t.trim().starts_with(crate::token::SECRET_PREFIX));
+        if !secret && name.as_str() != "cookie" {
+            map.insert(name.as_str().to_owned(), Value::String(v.to_owned()));
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// `request.cookies`: the `Cookie` header as an object.
+fn request_cookies(headers: &HeaderMap) -> String {
+    let mut map = serde_json::Map::new();
+    for value in headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok()) {
+        for pair in value.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                map.insert(k.trim().to_owned(), Value::String(v.trim().to_owned()));
+            }
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// The schema asked for, then `public` (PostgREST's `db-extra-search-path`).
+fn search_path(schema: &str) -> String {
+    let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+    if schema == "public" { quoted } else { format!("{quoted}, \"public\"") }
+}
+
+/// The JSON array of the rows `(total, n, j)` and the `Content-Range`.
+fn rows_body(rows: &[Bytes], offset: u64) -> Option<(Bytes, String)> {
+    let mut body = BytesMut::with_capacity(rows.iter().map(Bytes::len).sum::<usize>() + 2);
+    body.put_u8(b'[');
+    let mut total: Option<String> = None;
+    let mut n: Option<u64> = None;
+    let mut first = true;
+    for row in rows {
+        let values = data_row(row).ok()?;
+        let [t, count, j]: [Option<Bytes>; 3] = values.try_into().ok()?;
+        if total.is_none() {
+            total = t.map(|t| String::from_utf8_lossy(&t).into_owned());
+        }
+        if n.is_none() {
+            n = count.and_then(|c| std::str::from_utf8(&c).ok()?.parse().ok());
+        }
+        if let Some(j) = j {
+            if !first {
+                body.put_u8(b',');
+            }
+            first = false;
+            body.put_slice(&j);
+        }
+    }
+    body.put_u8(b']');
+    let total = total.unwrap_or_else(|| "*".to_owned());
+    let range = match n {
+        Some(n) if n > 0 => format!("{offset}-{}/{total}", offset + n - 1),
+        _ => format!("*/{total}"),
+    };
+    Some((body.freeze(), range))
+}
+
+fn json_answer(status: StatusCode, body: &Value) -> Answer {
+    let mut answer = Response::new(Full::new(Bytes::from(body.to_string())));
+    *answer.status_mut() = status;
+    answer.headers_mut().insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
+    answer
+}
+
+fn error_with(status: StatusCode, code: &str, message: String, details: Option<String>) -> Answer {
+    json_answer(status, &json!({ "code": code, "message": message, "details": details, "hint": null }))
+}
+
+fn error(status: StatusCode, code: &str, message: String) -> Answer {
+    error_with(status, code, message, None)
+}
+
+fn not_found() -> Answer {
+    error(StatusCode::NOT_FOUND, "PGRST125", "Invalid path specified in request URL".to_owned())
+}
+
+fn unavailable(retry_after: u32) -> Answer {
+    let mut a = error(StatusCode::SERVICE_UNAVAILABLE, "PGRST001", "The database is not available now".to_owned());
+    a.headers_mut().insert("retry-after", HeaderValue::from(retry_after));
+    a
+}
+
+/// A database error as PostgREST answers it.
+fn server_error(e: &ServerError, role: Role) -> Answer {
+    let status = match e.code.as_str() {
+        "42501" if role == Role::Anon => StatusCode::UNAUTHORIZED,
+        "42501" => StatusCode::FORBIDDEN,
+        "23503" | "23505" => StatusCode::CONFLICT,
+        "25006" => StatusCode::METHOD_NOT_ALLOWED,
+        "42P01" | "42883" => StatusCode::NOT_FOUND,
+        "53300" | "53400" | "57P01" | "57P02" | "57P03" => StatusCode::SERVICE_UNAVAILABLE,
+        c if c.starts_with("22") || c.starts_with("23") => StatusCode::BAD_REQUEST,
+        c if c.starts_with("P0") => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_answer(status, &json!({ "code": e.code, "message": e.message, "details": e.detail, "hint": e.hint }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use bytes::{BufMut, Bytes, BytesMut};
+    use hyper::header::{HeaderMap, HeaderValue};
+
+    use super::{host_of, prefer, relation_of, request_cookies, request_headers, rows_body, search_path};
+
+    fn row(values: &[Option<&str>]) -> Bytes {
+        let mut b = BytesMut::new();
+        b.put_i16(i16::try_from(values.len()).unwrap());
+        for v in values {
+            match v {
+                Some(v) => {
+                    b.put_i32(i32::try_from(v.len()).unwrap());
+                    b.put_slice(v.as_bytes());
+                }
+                None => b.put_i32(-1),
+            }
+        }
+        b.freeze()
+    }
+
+    #[test]
+    fn rows_become_the_array_and_the_range() {
+        let rows = [row(&[None, Some("2"), Some(r#"{"id":1}"#)]), row(&[None, Some("2"), Some(r#"{"id":2}"#)])];
+        let (body, range) = rows_body(&rows, 10).unwrap();
+        assert_eq!(&body[..], br#"[{"id":1},{"id":2}]"#);
+        assert_eq!(range, "10-11/*");
+        let (body, range) = rows_body(&[row(&[Some("0"), None, None])], 0).unwrap();
+        assert_eq!(&body[..], b"[]");
+        assert_eq!(range, "*/0");
+        assert!(rows_body(&[row(&[Some("1")])], 0).is_none(), "not the plan's three columns");
+    }
+
+    #[test]
+    fn the_request_is_read_carefully() {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("P4K9.apps.example.com:443"));
+        assert_eq!(host_of(&h).as_deref(), Some("p4k9.apps.example.com"));
+        assert_eq!(relation_of("/notes").as_deref(), Some("notes"));
+        assert_eq!(relation_of("/my%20notes").as_deref(), Some("my notes"));
+        assert_eq!(relation_of("/a/b"), None);
+        assert_eq!(relation_of("/"), None);
+        assert_eq!(relation_of("/%zz"), None);
+        h.insert("prefer", HeaderValue::from_static("return=minimal, count=exact"));
+        assert!(prefer(&h, "count=exact"));
+        h.insert("apikey", HeaderValue::from_static("oxs_secret"));
+        h.insert("authorization", HeaderValue::from_static("Bearer oxs_secret"));
+        h.insert("x-app", HeaderValue::from_static("1"));
+        h.insert("cookie", HeaderValue::from_static("a=1; b = 2"));
+        let headers: serde_json::Value = serde_json::from_str(&request_headers(&h)).unwrap();
+        assert!(headers.get("apikey").is_none() && headers.get("authorization").is_none(), "no secret key in SQL");
+        assert_eq!(headers["x-app"], "1");
+        let cookies: serde_json::Value = serde_json::from_str(&request_cookies(&h)).unwrap();
+        assert_eq!(cookies["b"], "2");
+        assert_eq!(search_path("public"), "\"public\"");
+        assert_eq!(search_path("a\"b"), "\"a\"\"b\", \"public\"");
+    }
+}

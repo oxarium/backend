@@ -14,6 +14,7 @@
 //!   cancel does not end it within [`CANCEL_GRACE`], it is just closed.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,9 +28,10 @@ use crate::statements::goes_bad;
 /// How long a cancelled query may take to end.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
 
-/// Asks for a running query to be cancelled: the connection's key (`BackendKeyData`).
+/// Asks for a running query to be cancelled: the connection's key (`BackendKeyData`), sent to where
+/// the connection goes.
 pub trait Cancel: Send + Sync {
-    fn cancel(&self, key: Bytes) -> impl Future<Output = ()> + Send;
+    fn cancel(&self, key: Bytes, origin: Option<SocketAddr>) -> impl Future<Output = ()> + Send;
 }
 
 pub struct Request<'a> {
@@ -39,6 +41,8 @@ pub struct Request<'a> {
     pub params: &'a [Option<&'a [u8]>],
     /// It may change data (`settings.read_only` is off): never sent twice.
     pub write: bool,
+    /// The longest it waits for a connection (then `503`).
+    pub queue: Instant,
     pub deadline: Instant,
 }
 
@@ -66,7 +70,8 @@ pub async fn run<D: Dial, C: Cancel>(pool: &Pool<D>, cancel: &C, req: &Request<'
     let mut resent_read = false;
     let mut resent_bad = false;
     let mut version = None;
-    let mut lease = get(pool, req.deadline).await?;
+    // Waiting for a place is bounded by the queue; a second try only by the deadline.
+    let mut lease = get(pool, req.queue.min(req.deadline)).await?;
     loop {
         if lease.version.is_some() {
             version = lease.version.take();
@@ -148,7 +153,7 @@ where
         prepare: used.prepare,
         close: used.close.as_deref(),
     };
-    let key = pooled.conn.cancel_key.clone();
+    let (key, origin) = (pooled.conn.cancel_key.clone(), pooled.conn.origin);
     let result = {
         let fut = pooled.conn.exchange(&req.settings, &statement, req.params.iter().copied());
         tokio::pin!(fut);
@@ -156,7 +161,7 @@ where
             r = &mut fut => Some(r),
             () = tokio::time::sleep_until(req.deadline) => {
                 if let Some(key) = key {
-                    cancel.cancel(key).await;
+                    cancel.cancel(key, origin).await;
                 }
                 // Whatever it answers now, the connection is not handed on.
                 let _ = tokio::time::timeout(CANCEL_GRACE, &mut fut).await;

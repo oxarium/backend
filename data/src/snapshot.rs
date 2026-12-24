@@ -122,6 +122,11 @@ impl Routes {
         })
     }
 
+    /// Whether a database is still in the snapshot.
+    pub fn serves(&self, db_ref: &str) -> bool {
+        self.by_host.values().flatten().any(|s| s.db.db_ref == db_ref)
+    }
+
     pub fn databases(&self) -> usize {
         self.by_host.values().map(Vec::len).sum()
     }

@@ -90,7 +90,7 @@ async fn value<D: Dial, C: Cancel>(
     params: &[Option<&[u8]>],
     deadline: Instant,
 ) -> Result<Bytes, LoadError> {
-    let req = Request { settings: loader_settings(), sql, types, params, write: false, deadline };
+    let req = Request { settings: loader_settings(), sql, types, params, write: false, queue: deadline, deadline };
     let ran = run(pool, cancel, &req).await.map_err(LoadError::Run)?;
     ran.outcome.answered.map_err(LoadError::Answered)?;
     let row = ran.outcome.rows.first().ok_or(LoadError::Bad("no row"))?;

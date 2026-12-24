@@ -49,7 +49,8 @@ impl std::fmt::Display for ControlError {
 impl std::error::Error for ControlError {}
 
 pub struct Control {
-    tls: Arc<rustls::ClientConfig>,
+    /// Swapped when the identity is renewed.
+    tls: std::sync::RwLock<Arc<rustls::ClientConfig>>,
     addr: SocketAddr,
     name: ServerName<'static>,
     /// The `Host` header: the control plane URL's host.
@@ -65,7 +66,12 @@ impl Control {
     pub fn new(tls: Arc<rustls::ClientConfig>, addr: SocketAddr, url: &str) -> Result<Self, ControlError> {
         let host = host_of(url).ok_or_else(|| ControlError::Bad(format!("no host in {url:?}")))?;
         let name = ServerName::try_from(host.clone()).map_err(|e| ControlError::Bad(e.to_string()))?;
-        Ok(Self { tls, addr, name, host })
+        Ok(Self { tls: std::sync::RwLock::new(tls), addr, name, host })
+    }
+
+    /// The configuration with a renewed certificate.
+    pub fn set_tls(&self, tls: Arc<rustls::ClientConfig>) {
+        *self.tls.write().unwrap_or_else(std::sync::PoisonError::into_inner) = tls;
     }
 
     /// `GET path_and_query`, answered within `within`.
@@ -76,8 +82,8 @@ impl Control {
     async fn get_inner(&self, path_and_query: &str) -> Result<Answer, ControlError> {
         let tcp = TcpStream::connect(self.addr).await.map_err(ControlError::Io)?;
         tcp.set_nodelay(true).map_err(ControlError::Io)?;
-        let tls =
-            TlsConnector::from(self.tls.clone()).connect(self.name.clone(), tcp).await.map_err(ControlError::Tls)?;
+        let config = self.tls.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let tls = TlsConnector::from(config).connect(self.name.clone(), tcp).await.map_err(ControlError::Tls)?;
         let (mut send, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.map_err(ControlError::Http)?;
         let driver = tokio::spawn(conn);

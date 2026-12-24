@@ -41,7 +41,7 @@ struct DirectCancel {
 }
 
 impl Cancel for DirectCancel {
-    async fn cancel(&self, key: Bytes) {
+    async fn cancel(&self, key: Bytes, _origin: Option<std::net::SocketAddr>) {
         self.sent.fetch_add(1, Ordering::Relaxed);
         let mut buf = BytesMut::new();
         frontend::cancel_request(&mut buf, &key).unwrap();
@@ -68,7 +68,8 @@ fn settings(read_only: bool) -> Settings<'static> {
 }
 
 fn request(sql: &'static str, write: bool, within: Duration) -> Request<'static> {
-    Request { settings: settings(!write), sql, types: &[], params: &[], write, deadline: Instant::now() + within }
+    let deadline = Instant::now() + within;
+    Request { settings: settings(!write), sql, types: &[], params: &[], write, queue: deadline, deadline }
 }
 
 fn columns(ran: &oxa_data::run::Ran) -> usize {

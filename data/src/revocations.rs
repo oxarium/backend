@@ -132,6 +132,23 @@ pub fn unix_seconds(t: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + mi * 60 + s)
 }
 
+/// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ` (the form the secret keys' `expires_at` compare in).
+pub fn rfc3339(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // The civil date from days (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -139,6 +156,14 @@ mod tests {
     use serde_json::json;
 
     use super::{Answer, KEEP_S, Revocations, unix_seconds};
+
+    #[test]
+    fn times_are_written_as_utc() {
+        for unix in [0, 951_825_600, 1_798_044_000, 4_102_444_799] {
+            assert_eq!(unix_seconds(&super::rfc3339(unix)), Some(unix));
+        }
+        assert_eq!(super::rfc3339(1_798_044_000), "2026-12-23T16:40:00Z");
+    }
 
     #[test]
     fn times_are_read_as_utc() {
