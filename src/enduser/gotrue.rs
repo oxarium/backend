@@ -84,6 +84,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/assets/signin.css", get(crate::enduser::runtime::stylesheet))
         .route("/auth/v1/assets/accent/{file}", get(crate::enduser::runtime::accent))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
+        .layer(from_fn(error_shape))
         .layer(from_fn(cors))
 }
 
@@ -179,8 +180,7 @@ impl From<token::OAuthError> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let body = json!({ "code": self.code, "error_code": self.code, "msg": self.msg });
-        let mut response = answer(self.status, &body);
+        let mut response = error_answer(self.status, self.code, self.msg.to_string(), None);
         match self.status {
             StatusCode::TOO_MANY_REQUESTS => {
                 response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("60"));
@@ -203,10 +203,62 @@ pub(crate) fn invalid_forwarded_for() -> Response {
 fn answer(status: StatusCode, body: &Value) -> Response {
     let mut response = (status, axum::Json(body)).into_response();
     response.extensions_mut().insert(crate::http::middleware::ProtocolError);
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// What an error says, for [`error_shape`] to write in the shape the
+/// request asked for; `extra`: fields both shapes carry (`weak_password`).
+#[derive(Clone)]
+struct Shape {
+    code: &'static str,
+    msg: String,
+    extra: Option<Value>,
+}
+
+/// An error's answer, in GoTrue's shape before `2024-01-01`
+/// (`{code: <status>, error_code, msg}`) until [`error_shape`] has seen
+/// the request's version. Errors carry the version header, as GoTrue's.
+fn error_answer(status: StatusCode, code: &'static str, msg: String, extra: Option<Value>) -> Response {
+    let mut body = json!({ "code": status.as_u16(), "error_code": code, "msg": msg });
+    if let (Some(Value::Object(more)), Some(map)) = (&extra, body.as_object_mut()) {
+        map.extend(more.clone());
+    }
+    let mut response = answer(status, &body);
+    response.headers_mut().insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
+    response.extensions_mut().insert(Shape { code, msg, extra });
+    response
+}
+
+/// Whether a request's `X-Supabase-Api-Version` is `2024-01-01` or later:
+/// then errors are `{code, message}` (GoTrue `DetermineClosestAPIVersion`;
+/// a value that is no date counts as none).
+fn dated(req: &Request) -> bool {
+    let Some(v) = req.headers().get("x-supabase-api-version").and_then(|v| v.to_str().ok()) else { return false };
+    let v = v.trim();
+    let part = |range: std::ops::Range<usize>| v.get(range).filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    let date = match (v.len(), part(0..4), v.get(4..5), part(5..7), v.get(7..8), part(8..10)) {
+        (10, Some(y), Some("-"), Some(m), Some("-"), Some(d)) => (y.parse::<i32>(), m.parse::<u8>(), d.parse::<u8>()),
+        _ => return false,
+    };
+    let (Ok(year), Ok(month), Ok(day)) = date else { return false };
+    let Ok(month) = time::Month::try_from(month) else { return false };
+    // A real day, and the strings of two real days compare as the days do.
+    time::Date::from_calendar_date(year, month, day).is_ok() && v >= "2024-01-01"
+}
+
+/// Writes an error's body in the shape the request's version asks for.
+pub(crate) async fn error_shape(req: Request, next: Next) -> Response {
+    let dated = dated(&req);
+    let response = next.run(req).await;
+    let Some(shape) = response.extensions().get::<Shape>().cloned().filter(|_| dated) else { return response };
+    let mut body = json!({ "code": shape.code, "message": shape.msg });
+    if let (Some(Value::Object(more)), Some(map)) = (shape.extra, body.as_object_mut()) {
+        map.extend(more);
+    }
+    let (mut parts, _) = response.into_parts();
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(body.to_string()))
 }
 
 /// [`answer`] of a JSON text that is already whole.
@@ -220,9 +272,7 @@ fn answer_body(status: StatusCode, body: axum::body::Body) -> Response {
     *response.status_mut() = status;
     response.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response.extensions_mut().insert(crate::http::middleware::ProtocolError);
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -1350,7 +1400,6 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         Ok(()) => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response.headers_mut().insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
             response
         }
         Err(err) => err.into_response(),

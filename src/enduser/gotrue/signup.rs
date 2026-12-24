@@ -83,11 +83,8 @@ pub(super) fn refused_answer(refused: Refused) -> Response {
         Refused::Gotrue(err) => err.into_response(),
         Refused::Weak(reasons, min) => {
             let msg = format!("Password should be at least {min} characters, common and guessable ones are refused.");
-            answer(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &json!({ "code": "weak_password", "error_code": "weak_password", "msg": msg,
-                         "weak_password": { "reasons": reasons } }),
-            )
+            let extra = json!({ "weak_password": { "reasons": reasons } });
+            super::error_answer(StatusCode::UNPROCESSABLE_ENTITY, "weak_password", msg, Some(extra))
         }
     }
 }

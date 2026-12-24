@@ -80,6 +80,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .fold(Router::new(), |router, (path, _)| router.route(path, handlers(path)))
         .route_layer(from_fn_with_state(state.clone(), guard))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
+        .layer(axum::middleware::from_fn(super::error_shape))
 }
 
 const fn not_admin() -> Error {

@@ -75,6 +75,8 @@ async fn call(
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(path).header("host", api_host(key)).header("apikey", key);
+    // As supabase-js: errors as `{code, message}`.
+    req = req.header("x-supabase-api-version", "2024-01-01");
     if let Some(token) = bearer {
         req = req.header("authorization", format!("Bearer {token}"));
     }

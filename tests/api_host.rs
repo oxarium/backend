@@ -125,7 +125,12 @@ impl Site {
         body: Option<String>,
     ) -> Answer {
         let mut req = Request::builder().method(method).uri(path).header("host", host);
-        for (name, value) in headers {
+        // As supabase-js, unless the test names a version (or `none`): errors as `{code, message}`.
+        let version = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-supabase-api-version"));
+        if version.is_none() {
+            req = req.header("x-supabase-api-version", "2024-01-01");
+        }
+        for (name, value) in headers.iter().filter(|(_, value)| *value != "none") {
             req = req.header(*name, *value);
         }
         let body = match body {
@@ -965,6 +970,22 @@ async fn settings_and_health_follow_the_projects_settings() {
     let r = site.call(&host, Method::GET, "/auth/v1/settings", &[("apikey", site.a.as_str())], None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(r.headers.get("x-supabase-api-version").is_none());
+
+    // An error's shape follows the request's version, as GoTrue's; errors carry the version header.
+    let wrong = json!({ "email": EMAIL, "password": "not the right password" });
+    let path = "/auth/v1/token?grant_type=password";
+    for (version, shape) in [
+        ("2024-01-01", json!({ "code": "invalid_credentials", "message": "Invalid login credentials" })),
+        ("none", json!({ "code": 400, "error_code": "invalid_credentials", "msg": "Invalid login credentials" })),
+        ("2024-02-30", json!({ "code": 400, "error_code": "invalid_credentials", "msg": "Invalid login credentials" })),
+    ] {
+        let headers = [("apikey", site.a.as_str()), ("x-supabase-api-version", version)];
+        let r = site.call(&host, Method::POST, path, &headers, Some(wrong.clone())).await;
+        assert_eq!((r.status, r.body.clone()), (StatusCode::BAD_REQUEST, shape), "{version}");
+        assert_eq!(r.headers["x-supabase-api-version"], "2024-01-01", "{version}");
+    }
+    let r = site.sign_in(&site.a, "").await;
+    assert!(r.headers.get("x-supabase-api-version").is_none(), "only errors carry it");
     assert_eq!(r.body["external"]["email"], true);
     assert_eq!(r.body["external"]["github"], false);
     assert_eq!(r.body["external"]["anonymous_users"], false);
