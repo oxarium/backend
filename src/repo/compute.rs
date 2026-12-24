@@ -28,6 +28,7 @@ pub struct EnvRow {
     pub kind: EnvironmentKind,
     pub project_ref: String,
     pub project_name: String,
+    pub workspace_slug: String,
     pub variables_version: i64,
     pub active_deployment_id: Option<Uuid>,
 }
@@ -35,8 +36,9 @@ pub struct EnvRow {
 macro_rules! env_select {
     () => {
         "SELECT e.id, e.project_id, e.workspace_id, e.name, e.kind, p.ref AS project_ref, p.name AS project_name, \
-                v.variables AS variables_version, e.active_deployment_id \
+                w.slug AS workspace_slug, v.variables AS variables_version, e.active_deployment_id \
          FROM environments e JOIN projects p ON p.id = e.project_id \
+         JOIN workspaces w ON w.id = e.workspace_id \
          JOIN environment_versions v ON v.environment_id = e.id "
     };
 }
@@ -658,6 +660,18 @@ pub async fn router_overlays(db: impl PgExecutor<'_>, identity: &str) -> Result<
     )
     .bind(identity)
     .fetch_all(db)
+    .await
+}
+
+/// The address that a node with the system workload `identity` advertises (a self-hosted server has one).
+pub async fn router_address(db: impl PgExecutor<'_>, identity: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT n.advertise_address FROM instances i \
+         JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
+         WHERE w.spec->>'identity' = $1 AND n.status <> 'removed' ORDER BY n.id LIMIT 1",
+    )
+    .bind(identity)
+    .fetch_optional(db)
     .await
 }
 

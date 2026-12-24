@@ -1118,6 +1118,28 @@ async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
     );
 }
 
+/// On a self-hosted server the server side of an app calls its project's API and its own public
+/// services at the server's own address: by DNS these names lead to the public address, which a
+/// server behind address translation does not have.
+#[tokio::test]
+async fn a_self_hosted_servers_own_names_lead_to_itself() {
+    let c = Cluster::start_with(|env| {
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let project = app.get(&format!("/v1/projects/{project}"), owner).await.body;
+    let project_ref = project["ref"].as_str().unwrap();
+    let desired = c.desired(&c.node).await;
+    let hosts = &of_service(&desired, "web")[0]["spec"]["hosts"];
+    // What the edge node advertises (`common/agent.rs`).
+    assert_eq!(hosts[format!("{project_ref}.{APPS_DOMAIN}")], "192.0.2.10", "{hosts}");
+    assert_eq!(hosts[format!("web-{project_ref}.{APPS_DOMAIN}")], "192.0.2.10", "{hosts}");
+    assert_eq!(hosts["web.internal"], c.router_overlay, "{hosts}");
+}
+
 /// What a tier allows, what an operator may change, and how resource
 /// changes reach the running instances.
 #[tokio::test]

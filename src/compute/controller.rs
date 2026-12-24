@@ -25,6 +25,7 @@ use crate::compute::config::ServiceConfig;
 use crate::compute::release::{self, Drain, Observed, Phase, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
 use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs};
+use crate::config::Config;
 use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
@@ -118,10 +119,13 @@ impl Capacity {
 }
 
 /// The routers app instances talk to, as placed right now.
-pub async fn routers(conn: &mut PgConnection) -> AppResult<Routers> {
+pub async fn routers(conn: &mut PgConnection, config: &Config) -> AppResult<Routers> {
+    let edge = if config.cloud() { None } else { repo::compute::router_address(&mut *conn, ROUTER_WORKLOAD).await? };
     Ok(Routers {
         http: repo::compute::router_overlays(&mut *conn, ROUTER_WORKLOAD).await?,
         db: repo::compute::router_overlays(&mut *conn, crate::db::ROUTER_WORKLOAD).await?,
+        // The agent's hosts file takes IPv4 only.
+        edge: edge.filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok()),
     })
 }
 
@@ -155,7 +159,7 @@ pub async fn run_pass(state: &AppState) -> AppResult<Pass> {
 async fn pass(conn: &mut PgConnection, state: &AppState, effects: &mut Effects) -> AppResult<Pass> {
     // Instances carry router addresses (hosts, isolation): when the router
     // set changes, every environment converges.
-    let routers = routers(conn).await?;
+    let routers = routers(conn, &state.config).await?;
     let stored = routers.stored();
     if repo::compute::stored_routers(&mut *conn).await? != stored {
         repo::compute::set_stored_routers(&mut *conn, &stored).await?;
@@ -294,6 +298,8 @@ struct World {
     one_offs: Vec<AppInstanceRow>,
     /// Names of the routed services (`<name>.internal`).
     internal: Vec<String>,
+    /// Public names that lead to a self-hosted server itself (empty in the cloud).
+    own_names: Vec<String>,
     /// Primary custom domain per service id.
     primary: Vec<(Uuid, String)>,
     /// `PUBLIC_EDGE_PORT`: service URLs carry it when it is not 443.
@@ -355,6 +361,28 @@ async fn audit(
     Ok(())
 }
 
+/// The public names that an environment's apps call on a self-hosted server and that lead to the
+/// server itself: the project's API, the workspace's sign-in host, the console, and the
+/// environment's public services with their primary domains.
+fn own_names(config: &Config, env: &EnvRow, runtimes: &[RuntimeRow], primary: &[(Uuid, String)]) -> Vec<String> {
+    if config.cloud() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = config.console_host().into_iter().collect();
+    names.extend(crate::enduser::sign_in_host(config, &env.workspace_slug));
+    if let Some(apps_domain) = config.compute.apps_domain.as_deref() {
+        names.push(format!("{}.{apps_domain}", env.project_ref));
+        names.extend(
+            runtimes
+                .iter()
+                .filter(|r| r.kind.routed() && r.public)
+                .map(|r| hostnames::hostname(&r.service_name, &env.name, env.kind, &env.project_ref, apps_domain)),
+        );
+    }
+    names.extend(primary.iter().map(|(_, hostname)| hostname.clone()));
+    names
+}
+
 async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity, id: Uuid) -> AppResult<()> {
     let Some(env) = repo::compute::lock_environment(conn, id).await? else { return Ok(()) };
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, id).await?;
@@ -362,8 +390,9 @@ async fn reconcile(conn: &mut PgConnection, cx: &mut Cx<'_>, cap: &mut Capacity,
     let one_offs = repo::compute::one_offs_of_environment(&mut *conn, id).await?;
     let internal = runtimes.iter().filter(|r| r.kind.routed()).map(|r| r.service_name.clone()).collect();
     let primary = repo::domains::primary_domains(&mut *conn, id).await?;
-    let world =
-        World { env, runtimes, instances, one_offs, internal, primary, edge_port: cx.state.config.public_edge_port };
+    let own_names = own_names(&cx.state.config, &env, &runtimes, &primary);
+    let edge_port = cx.state.config.public_edge_port;
+    let world = World { env, runtimes, instances, one_offs, internal, own_names, primary, edge_port };
 
     let open = repo::compute::open_deployments(&mut *conn, id).await?;
     let active = open.iter().find(|d| matches!(d.status, DeploymentStatus::Migrating | DeploymentStatus::Releasing));
@@ -844,6 +873,7 @@ fn build_spec(
         sleep_after_s: rt.sleep_after_s,
         sandbox: rt.sandbox.as_deref().unwrap_or(compute.sandbox.as_str()),
         internal_services: &world.internal,
+        own_names: &world.own_names,
         routers: cx.routers,
     });
     (value, cpu, memory)
