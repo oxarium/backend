@@ -1,7 +1,8 @@
 //! What the console shows of the platform's own backup (`GET /v1/instance/backups`), the
 //! operators' word that the recovery key is kept safe, and the alert when backups are late
 //! (self-host.md "When"): `platform.backup_late` once per lapse, `platform.backup_ok` with the
-//! next good one, as operator events like `node.disk_high`.
+//! next good one, as operator events like `node.disk_high`. The control plane checks it itself
+//! every hour too ([`sweep`]): a timer that never runs leaves no attempt to look at.
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -29,17 +30,17 @@ fn rfc3339(t: OffsetDateTime) -> String {
 pub struct Lateness {
     /// The newest good backup to the bucket.
     pub last_good: Option<OffsetDateTime>,
-    /// The oldest attempt still recorded (a bucket that never took one is late after 24 h too).
-    pub first_attempt: Option<OffsetDateTime>,
+    /// Since when a bucket is configured (without a good backup, 24 h count from here).
+    pub bucket_since: Option<OffsetDateTime>,
     /// Failures among the three newest attempts that ended (three: three in a row).
     pub failures_in_a_row: i64,
 }
 
 impl Lateness {
     pub async fn of(db: impl sqlx::PgExecutor<'_>) -> Result<Self, sqlx::Error> {
-        let (last_good, first_attempt, failures_in_a_row) = sqlx::query_as(
+        let (last_good, bucket_since, failures_in_a_row) = sqlx::query_as(
             "SELECT (SELECT max(started_at) FROM platform_backups WHERE object_key IS NOT NULL AND trigger <> 'file'), \
-                    (SELECT min(started_at) FROM platform_backups WHERE trigger <> 'file'), \
+                    (SELECT bucket_since FROM platform_installation), \
                     (SELECT count(*) FROM ( \
                        SELECT error FROM platform_backups WHERE trigger <> 'file' AND finished_at IS NOT NULL \
                         ORDER BY started_at DESC LIMIT $1) newest WHERE error IS NOT NULL)",
@@ -47,12 +48,33 @@ impl Lateness {
         .bind(FAILURES)
         .fetch_one(db)
         .await?;
-        Ok(Self { last_good, first_attempt, failures_in_a_row })
+        Ok(Self { last_good, bucket_since, failures_in_a_row })
     }
 
     pub fn late(&self, now: OffsetDateTime) -> bool {
-        let since = self.last_good.or(self.first_attempt);
+        let since = self.last_good.or(self.bucket_since);
         self.failures_in_a_row >= FAILURES || since.is_some_and(|t| t + LATE_AFTER < now)
+    }
+}
+
+/// The hourly check of the control plane (self-host only): keeps since when a bucket is
+/// configured, and tells the operators when backups are late although no run said so (a
+/// disabled timer, a missing key, a unit that cannot start leave no attempt).
+pub async fn sweep(state: &AppState) {
+    let bucket = state.config.databases.backup.is_some();
+    let done = async {
+        sqlx::query(
+            "UPDATE platform_installation SET bucket_since = CASE WHEN $1 THEN coalesce(bucket_since, now()) END \
+              WHERE (bucket_since IS NULL) = $1",
+        )
+        .bind(bucket)
+        .execute(&state.db)
+        .await?;
+        if bucket { alert(&state.db).await } else { Ok(()) }
+    }
+    .await;
+    if let Err(err) = done {
+        tracing::warn!(error = %err, "platform backup: the hourly check failed");
     }
 }
 
@@ -208,10 +230,10 @@ mod tests {
     fn late_after_a_day_without_a_good_one_or_three_failures() {
         let now = OffsetDateTime::now_utc();
         let hours = |h: i64| Some(now - time::Duration::hours(h));
-        let at = |last_good, first_attempt, failures_in_a_row| Lateness { last_good, first_attempt, failures_in_a_row };
+        let at = |last_good, bucket_since, failures_in_a_row| Lateness { last_good, bucket_since, failures_in_a_row };
         assert!(!at(None, None, 0).late(now), "nothing tried yet");
         assert!(!at(None, hours(2), 1).late(now), "a new bucket, one failure");
-        assert!(at(None, hours(25), 1).late(now), "never a good one in a day");
+        assert!(at(None, hours(25), 0).late(now), "a bucket for a day and never a good one, not even an attempt");
         assert!(!at(hours(23), hours(100), 2).late(now));
         assert!(at(hours(25), hours(100), 0).late(now));
         assert!(at(hours(1), hours(100), 3).late(now), "three in a row");

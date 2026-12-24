@@ -864,3 +864,40 @@ async fn late_backups_are_told_once_and_the_next_good_one_too() {
     console::alert(&app.db).await.unwrap();
     assert_eq!(events().await, ["platform.backup_late", "platform.backup_ok"]);
 }
+
+#[tokio::test]
+async fn the_control_plane_tells_when_no_run_ever_came_but_not_for_a_bucket_added_now() {
+    use oxarium_backend::platform_backup::console;
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let late = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = 'platform.backup_late'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    // A bucket added now: quiet, and the moment is kept.
+    console::sweep(&app.state).await;
+    let since: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT bucket_since FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
+    assert!(since.is_some());
+    assert_eq!(late().await, 0);
+    // 25 hours later, and the timer never ran (no attempt at all): told once.
+    sqlx::query("UPDATE platform_installation SET bucket_since = now() - interval '25 hours'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    console::sweep(&app.state).await;
+    console::sweep(&app.state).await;
+    assert_eq!(late().await, 1);
+    // Without a bucket the moment goes (a bucket added a year later counts from then).
+    let none = TestApp::spawn().await;
+    sqlx::query("UPDATE platform_installation SET bucket_since = now() - interval '400 days'")
+        .execute(&none.owner_db)
+        .await
+        .unwrap();
+    console::sweep(&none.state).await;
+    let since: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT bucket_since FROM platform_installation").fetch_one(&none.owner_db).await.unwrap();
+    assert_eq!(since, None);
+}

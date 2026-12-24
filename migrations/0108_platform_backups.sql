@@ -33,6 +33,15 @@ CREATE TABLE platform_installation (
     key_confirmed_at timestamptz,
     key_confirmed_by uuid REFERENCES accounts (id) ON DELETE SET NULL,
     -- Since when backups to the bucket are late (platform.backup_late was sent); NULL: on time.
-    backup_late_at   timestamptz
+    backup_late_at   timestamptz,
+    -- Since when a bucket is configured (the hourly sweep keeps it): 24 h without a good backup
+    -- count from here when there was none yet.
+    bucket_since     timestamptz
 );
 INSERT INTO platform_installation DEFAULT VALUES;
+
+-- recover (self-host.md "Getting a server back"): a database that no backup in the bucket can
+-- bring back says so instead of waiting in the restore queue.
+ALTER TABLE databases DROP CONSTRAINT databases_status_message_check;
+ALTER TABLE databases ADD CONSTRAINT databases_status_message_check CHECK (status_message IN
+    ('node_down', 'provision_failed', 'restore_failed', 'image_pull_failed', 'unschedulable', 'no_backup'));
