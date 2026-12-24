@@ -2,13 +2,15 @@
 # The release link: the toolchain's own lld, and the functions that run next to each other.
 #
 # Cargo calls this as the linker (CARGO_TARGET_<triple>_LINKER, see the Dockerfile); its name
-# ends in -gcc because rustc picks the arguments' form by the linker's name (a name "link" gets
-# bare ld arguments). It passes
-# everything on to `cc`, adding only `-fuse-ld=lld` and, for the program named by $ORDER_FOR
-# (default oxarium_backend), lld's --symbol-ordering-file. That file holds the symbols of the
-# functions in $HOT_FUNCTIONS (default: hot-functions.txt beside this script), in the list's
-# order: the paths there are turned into the symbols of the objects this link is given. A path
-# that is new or gone is not moved, so an old list does no harm.
+# ends in -gcc because rustc picks the form of the arguments by the linker's name (a name "link"
+# gets bare ld arguments). Only the program named by $ORDER_FOR (default oxarium_backend) is
+# linked differently: with the toolchain's lld, --strip-debug (the C start files of the system
+# carry zlib-compressed debug sections that this lld cannot read; a release has no debug info
+# anyway) and lld's --symbol-ordering-file. Build scripts and proc macros, which are not part of
+# the program, are linked by `cc` as before. The ordering file holds the symbols of the functions
+# in $HOT_FUNCTIONS (default: hot-functions.txt beside this script), in the list's order: the
+# paths there are turned into the symbols of the objects this link is given. A path that is new or
+# gone is not moved, so an old list does no harm.
 #
 # Only the place of the functions changes, never their code: no profile is used for compiling,
 # nothing else is passed. Without the list (or with an empty one) it links with lld the same way.
@@ -38,10 +40,10 @@ out=$(args "$@" | awk 'prev == "-o" { print; exit } { prev = $0 }')
 
 case $out in
 */deps/"${ORDER_FOR:-oxarium_backend}"-*) ;;
-*) exec cc -fuse-ld=lld -B"$lld" "$@" ;;
+*) exec cc "$@" ;;
 esac
 if [ ! -s "$list" ]; then
-	exec cc -fuse-ld=lld -B"$lld" "$@"
+	exec cc -fuse-ld=lld -B"$lld" -Wl,--strip-debug "$@"
 fi
 
 # Every function symbol the objects and archives define, as "path<TAB>symbol"; then those whose
@@ -60,4 +62,4 @@ done |
 	cut -f2 >"$order"
 echo "ordered-gcc: $(wc -l <"$order") symbols of $(wc -l <"$list") paths in order for $out" >&2
 
-exec cc -fuse-ld=lld -B"$lld" -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering "$@"
+exec cc -fuse-ld=lld -B"$lld" -Wl,--strip-debug -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering "$@"
