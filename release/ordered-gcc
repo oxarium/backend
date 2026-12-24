@@ -56,7 +56,7 @@ args "$@" | while IFS= read -r a; do
 done |
 	awk '$2 ~ /^[TtWw]$/ && $1 !~ /\.cold/ { print $1 }' |
 	sort -u |
-	awk -v mode=pair -f "$here/symbol-paths.awk" |
+	"$here/symbol-paths" pair |
 	awk -F '\t' 'NR == FNR { if (!($0 in rank)) rank[$0] = NR; next } ($1 in rank) { print rank[$1] "\t" $2 }' "$list" - |
 	sort -t "$(printf '\t')" -k1,1n -k2,2 |
 	cut -f2 >"$order"

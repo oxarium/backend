@@ -1,0 +1,28 @@
+#!/bin/sh
+# Names of functions as their paths, without the crates' hashes: one per line in, one per line out.
+#
+#   release/symbol-paths         names in, paths out (the profile's names, for the list)
+#   release/symbol-paths pair    symbols in, "path<TAB>symbol" out (for the link)
+#
+# GNU c++filt demangles Rust's v0 symbols (_R…, rustc's mangling) and the legacy ones (_ZN…E); the
+# crates' hashes it shows ([7227ba04158c24b7], or a legacy ::h0123456789abcdef) change with every
+# version and are taken out, the path stays:
+#   _RNvMNtNtCs9NE0KmnAjyt_15oxarium_backend7compute4specNtB2_7Routers6stored
+#                                                  ->  <oxarium_backend::compute::spec::Routers>::stored
+# A profile's name of a local function ("file;symbol") counts from the symbol on; a suffix that
+# LLVM gives a local symbol it made global (.llvm.<digits>) is not part of the path. A name that is
+# not Rust's (C, assembly) is its own path. Instances of one generic function with the same types
+# share their path, and are moved together.
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+grep -v '^$' >"$tmp/names" || true
+sed 's/^.*;//; s/\.llvm\.[0-9]*$//' "$tmp/names" | c++filt |
+	sed -E 's/\[[0-9a-f]+\]//g; s/::h[0-9a-f]{16}$//' >"$tmp/paths"
+# c++filt gives one line for every line, or the names and the paths would not pair up.
+[ "$(wc -l <"$tmp/paths")" -eq "$(wc -l <"$tmp/names")" ] || { echo "symbol-paths: c++filt lost lines" >&2; exit 1; }
+if [ "${1:-}" = pair ]; then
+	paste "$tmp/paths" "$tmp/names"
+else
+	cat "$tmp/paths"
+fi

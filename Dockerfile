@@ -33,7 +33,7 @@ ENV CARGO_TERM_COLOR=never \
     RUSTFLAGS=${PROFILE_GENERATE:+-Cprofile-generate=/var/lib/oxarium-profile}
 # The linker before the dependencies (the list comes with the sources, so that a
 # new list does not rebuild them).
-COPY release/ordered-gcc release/symbol-paths.awk release/
+COPY release/ordered-gcc release/symbol-paths release/
 COPY --from=planner /build/recipe.json recipe.json
 # oxa-rollup is a path dependency outside this workspace, so chef's recipe lacks it.
 COPY analytics/rollup analytics/rollup
