@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::db::scram::{ClientSecret, ScramClient};
@@ -101,7 +102,7 @@ fn parse_error(body: &[u8]) -> ServerError {
 /// One backend message.
 pub struct Message {
     pub tag: u8,
-    pub body: Vec<u8>,
+    pub body: Bytes,
 }
 
 /// A column of a RowDescription.
@@ -146,7 +147,7 @@ pub enum TxStatus {
 #[derive(Debug)]
 pub enum CopyOut {
     /// One `CopyData` payload (a row in text format).
-    Data(Vec<u8>),
+    Data(Bytes),
     /// The copy ended: rows the server reported.
     Done(u64),
 }
@@ -156,7 +157,11 @@ const COPY_BUFFER: usize = 64 * 1024;
 
 pub struct PgConn<S> {
     stream: S,
-    buf: Vec<u8>,
+    /// What came from the server and was not taken out yet: only whole
+    /// messages are, so a read that is cut off loses nothing.
+    input: BytesMut,
+    /// The answer that is owed, while one is ([`TxStatus::Owed`]).
+    owed: Option<Owed>,
     /// Pending `CopyData` of a `COPY … FROM STDIN`.
     out: Vec<u8>,
     pub parameters: HashMap<String, String>,
@@ -168,6 +173,25 @@ pub struct PgConn<S> {
     named: Option<Named>,
     /// Parse messages [`PgConn::pipeline`] sent (tests count them).
     parses: u64,
+}
+
+/// What a request's answer still has to be read for, kept in the
+/// connection so that reading can go on where a caller was cut off
+/// ([`PgConn::settle`]). The rows are the caller's and are not kept here.
+struct Owed {
+    /// The request reached the stream whole (written and flushed).
+    written: bool,
+    /// The transaction state before the request.
+    started: TxStatus,
+    /// The server waits for `COPY` data: no answer ends without it.
+    copy_in: bool,
+    /// The name each Parse makes (`None`: unnamed), and each Close ends.
+    parsed: Vec<Option<u64>>,
+    closed: Vec<u64>,
+    parse_completes: usize,
+    close_completes: usize,
+    /// An error said the server lost names ([`names_in_doubt`]).
+    doubt: bool,
 }
 
 /// Names a connection keeps at most: the least recently used one is closed
@@ -365,7 +389,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream,
-            buf: Vec::with_capacity(8192),
+            input: BytesMut::with_capacity(8192),
+            owed: None,
             out: Vec::new(),
             parameters: HashMap::new(),
             tx_status: TxStatus::Idle,
@@ -404,35 +429,138 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     }
 
     /// Every request begins here. What comes next on the wire is the answer
-    /// to it, and to nothing else: when its caller goes away before the end
-    /// of that answer, this connection sends no other request, and no pool
-    /// may take it back.
-    fn begin_request(&mut self) -> Result<(), PgError> {
-        if self.tx_status == TxStatus::Owed {
+    /// to it, and to nothing else: until that answer was read to its end
+    /// (by its caller, or by [`PgConn::settle`] when the caller went away),
+    /// this connection sends no other request, and no pool may take it back.
+    fn begin_request(&mut self, parsed: Vec<Option<u64>>, closed: Vec<u64>) -> Result<(), PgError> {
+        if self.owed.is_some() {
             return Err(protocol("the answer to an earlier request was not read to its end"));
         }
+        self.owed = Some(Owed {
+            written: false,
+            started: self.tx_status,
+            copy_in: false,
+            parsed,
+            closed,
+            parse_completes: 0,
+            close_completes: 0,
+            doubt: false,
+        });
         self.tx_status = TxStatus::Owed;
         Ok(())
     }
 
+    /// Writes a request's bytes; it counts as written once they are flushed.
+    async fn send_request(&mut self, bytes: &[u8]) -> Result<(), PgError> {
+        self.send(bytes).await?;
+        if let Some(owed) = &mut self.owed {
+            owed.written = true;
+        }
+        Ok(())
+    }
+
+    /// The owed answer can be read to its end without its caller: the
+    /// request went out whole, outside a transaction block, and the server
+    /// is not waiting for `COPY` data.
+    pub fn settles(&self) -> bool {
+        self.owed.as_ref().is_some_and(|o| o.written && o.started == TxStatus::Idle && !o.copy_in)
+    }
+
+    /// Reads the owed answer to its ReadyForQuery and drops its rows; the
+    /// names and the transaction state end as if its caller had read it.
+    /// Nothing owed: nothing to do.
+    pub async fn settle(&mut self) -> Result<(), PgError> {
+        if self.owed.is_none() {
+            return Ok(());
+        }
+        if !self.settles() {
+            return Err(protocol("this answer cannot be read without its caller"));
+        }
+        loop {
+            let msg = self.recv().await?;
+            if self.note(&msg) {
+                return Ok(());
+            }
+            if self.owed.as_ref().is_some_and(|o| o.copy_in) {
+                return Err(protocol("the server waits for COPY data"));
+            }
+        }
+    }
+
+    /// What every message of an owed answer means for the connection,
+    /// whoever reads it: completes are counted, an error that lost names is
+    /// remembered, and ReadyForQuery ends the answer (true).
+    fn note(&mut self, msg: &Message) -> bool {
+        let Some(owed) = &mut self.owed else { return false };
+        match msg.tag {
+            b'1' => owed.parse_completes += 1,
+            b'3' => owed.close_completes += 1,
+            b'G' => owed.copy_in = true,
+            b'E' => {
+                if self.named.is_some() && names_in_doubt(&parse_error(&msg.body)) {
+                    owed.doubt = true;
+                }
+            }
+            b'Z' => {
+                let Some(owed) = self.owed.take() else { return true };
+                self.set_tx_status(&msg.body);
+                // After an error the server skipped the rest: a name whose
+                // Parse did not complete does not exist, one whose Close did
+                // not still does. (A name made in a transaction that rolled
+                // back exists.)
+                if let Some(named) = &mut self.named {
+                    for name in owed.parsed.iter().skip(owed.parse_completes).flatten() {
+                        named.forget(*name);
+                    }
+                    named.closing.extend(owed.closed.iter().skip(owed.close_completes));
+                    if owed.doubt {
+                        named.reset();
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Takes one whole message out of the input, if one is there.
+    fn take_message(&mut self) -> Result<Option<(u8, Bytes)>, PgError> {
+        if self.input.len() < 5 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([self.input[1], self.input[2], self.input[3], self.input[4]]) as usize;
+        if !(4..=MAX_MESSAGE).contains(&len) {
+            return Err(protocol(format!("message of {len} bytes")));
+        }
+        if self.input.len() < len + 1 {
+            self.input.reserve(len + 1 - self.input.len());
+            return Ok(None);
+        }
+        let tag = self.input[0];
+        self.input.advance(5);
+        Ok(Some((tag, self.input.split_to(len - 4).freeze())))
+    }
+
     /// Reads one backend message (NoticeResponse and ParameterStatus are
-    /// consumed here).
+    /// consumed here). It may be cut off anywhere: what was read stays in
+    /// the input for the next call.
     pub async fn recv(&mut self) -> Result<Message, PgError> {
         loop {
-            let mut header = [0u8; 5];
-            self.stream.read_exact(&mut header).await?;
-            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-            if !(4..=MAX_MESSAGE).contains(&len) {
-                return Err(protocol(format!("message of {len} bytes")));
-            }
-            self.buf.clear();
-            self.buf.resize(len - 4, 0);
-            self.stream.read_exact(&mut self.buf).await?;
-            match header[0] {
+            let Some((tag, body)) = self.take_message()? else {
+                if self.input.capacity() - self.input.len() < 4096 {
+                    self.input.reserve(8192);
+                }
+                if self.stream.read_buf(&mut self.input).await? == 0 {
+                    return Err(PgError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+                }
+                continue;
+            };
+            match tag {
                 b'N' => continue,
                 b'S' => {
-                    if let Some((k, next)) = read_cstr(&self.buf, 0)
-                        && let Some((v, _)) = read_cstr(&self.buf, next)
+                    if let Some((k, next)) = read_cstr(&body, 0)
+                        && let Some((v, _)) = read_cstr(&body, next)
                         && self.parameters.len() < 64
                     {
                         self.parameters
@@ -440,7 +568,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                     }
                     continue;
                 }
-                tag => return Ok(Message { tag, body: std::mem::take(&mut self.buf) }),
+                tag => return Ok(Message { tag, body }),
             }
         }
     }
@@ -537,7 +665,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         max_rows: u32,
         max_bytes: usize,
     ) -> Result<StatementResult, PgError> {
-        self.begin_request()?;
+        self.begin_request(Vec::new(), Vec::new())?;
         let mut out = Vec::new();
         for (i, sql) in statements.iter().enumerate() {
             // One extra row tells whether more existed.
@@ -545,7 +673,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             Self::queue_statement(&mut out, sql, limit, i == capture);
         }
         put_message(&mut out, b'S', &[]);
-        self.send(&out).await?;
+        self.send_request(&out).await?;
 
         let mut index = 0usize;
         let mut result = StatementResult::default();
@@ -553,6 +681,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         let mut error: Option<ServerError> = None;
         loop {
             let msg = self.recv().await?;
+            self.note(&msg);
             match msg.tag {
                 b'1' | b'2' | b'n' => {}
                 b'T' => {
@@ -625,10 +754,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     ) -> Result<Vec<StatementResult>, PgError> {
         let started = self.tx_status;
         match self.pipeline_once(statements, max_rows).await {
+            // The names were forgotten when the answer ended ([`PgConn::note`]).
             Err(PgError::Server(err)) if self.named.is_some() && names_in_doubt(&err) => {
-                if let Some(named) = &mut self.named {
-                    named.reset();
-                }
                 let alone = started == TxStatus::Idle
                     && self.tx_status == TxStatus::Idle
                     && !statements.iter().any(|s| controls_transaction(s.sql));
@@ -643,7 +770,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         statements: &[Statement<'_>],
         max_rows: usize,
     ) -> Result<Vec<StatementResult>, PgError> {
-        self.begin_request()?;
+        self.begin_request(Vec::new(), Vec::new())?;
         let mut out = Vec::with_capacity(256);
         // The name each Parse makes (`None`: unnamed) and each Close ends, in order.
         let mut parsed: Vec<Option<u64>> = Vec::with_capacity(statements.len());
@@ -678,19 +805,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         }
         put_message(&mut out, b'S', &[]);
         self.parses += parsed.len() as u64;
-        self.send(&out).await?;
+        if let Some(owed) = &mut self.owed {
+            (owed.parsed, owed.closed) = (parsed, closed);
+        }
+        self.send_request(&out).await?;
 
         let mut results: Vec<StatementResult> = Vec::with_capacity(statements.len());
         let mut current = StatementResult::default();
         let mut error: Option<ServerError> = None;
         let mut overflow = false;
-        let (mut parse_completes, mut close_completes) = (0usize, 0usize);
         loop {
             let msg = self.recv().await?;
+            // Completes, names and the end are the connection's ([`PgConn::note`]).
+            self.note(&msg);
             match msg.tag {
-                b'1' => parse_completes += 1,
-                b'3' => close_completes += 1,
-                b'2' | b'n' => {}
+                b'1' | b'3' | b'2' | b'n' => {}
                 b'T' => current.columns = parse_row_description(&msg.body)?,
                 b'D' => {
                     if current.rows.len() >= max_rows {
@@ -711,21 +840,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                         error = Some(parse_error(&msg.body));
                     }
                 }
-                b'Z' => {
-                    self.set_tx_status(&msg.body);
-                    break;
-                }
+                b'Z' => break,
                 other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
             }
-        }
-        // After an error the server skipped the rest: a name whose Parse did
-        // not complete does not exist, one whose Close did not still does.
-        // (A name made in a transaction that rolled back exists.)
-        if let Some(named) = &mut self.named {
-            for name in parsed.iter().skip(parse_completes).flatten() {
-                named.forget(*name);
-            }
-            named.closing.extend(closed.iter().skip(close_completes));
         }
         match error {
             Some(err) => Err(PgError::Server(Box::new(err))),
@@ -796,12 +913,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     }
 
     async fn send_query(&mut self, sql: &str) -> Result<(), PgError> {
-        self.begin_request()?;
+        self.begin_request(Vec::new(), Vec::new())?;
         let mut body = Vec::with_capacity(sql.len() + 1);
         put_cstr(&mut body, sql);
         let mut out = Vec::with_capacity(body.len() + 5);
         put_message(&mut out, b'Q', &body);
-        self.send(&out).await
+        self.send_request(&out).await
     }
 
     /// Runs `sql` with the simple query protocol and discards any rows.
@@ -813,6 +930,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         let mut error: Option<ServerError> = None;
         loop {
             let msg = self.recv().await?;
+            self.note(&msg);
             match msg.tag {
                 b'C' | b'I' | b'T' | b'D' => {}
                 b'E' => {
@@ -839,6 +957,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         let mut error: Option<ServerError> = None;
         loop {
             let msg = self.recv().await?;
+            self.note(&msg);
             match msg.tag {
                 tag if tag == want && error.is_none() => return Ok(()),
                 b'E' => {
@@ -872,6 +991,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         let mut error: Option<ServerError> = None;
         loop {
             let msg = self.recv().await?;
+            self.note(&msg);
             match msg.tag {
                 b'd' if error.is_none() => return Ok(CopyOut::Data(msg.body)),
                 b'd' | b'c' => {}
@@ -927,6 +1047,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         let mut error: Option<ServerError> = None;
         loop {
             let msg = self.recv().await?;
+            self.note(&msg);
             match msg.tag {
                 b'C' => rows = command_rows(&msg.body),
                 b'E' => {
@@ -957,6 +1078,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         self.send(&out).await?;
         loop {
             let msg = self.recv().await?;
+            self.note(&msg);
             match msg.tag {
                 b'Z' => {
                     self.set_tx_status(&msg.body);
@@ -1159,6 +1281,27 @@ mod tests {
             assert!(conn.simple("SELECT 1").await.is_err(), "after {read} bytes");
             assert_eq!(conn.tx_status, TxStatus::Owed, "after {read} bytes");
         }
+        // Settled, the connection serves the next request with its own answer.
+        let mut other = Vec::new();
+        put_message(&mut other, b'1', &[]);
+        put_message(&mut other, b'2', &[]);
+        put_message(&mut other, b'D', &[0, 1, 0, 0, 0, 1, b'8']);
+        put_message(&mut other, b'C', b"SELECT 1\0");
+        put_message(&mut other, b'Z', b"I");
+        for read in 0..answer.len() {
+            let (near, mut far) = tokio::io::duplex(4096);
+            let mut conn = PgConn::new(near);
+            assert!(far.write_all(&answer[..read]).await.is_ok());
+            let cut = tokio::time::timeout(std::time::Duration::ZERO, conn.pipeline(&ask(), 10)).await;
+            assert!(cut.is_err(), "{read} bytes are not the whole answer");
+            assert!(conn.settles(), "after {read} bytes");
+            assert!(far.write_all(&answer[read..]).await.is_ok());
+            assert!(far.write_all(&other).await.is_ok());
+            assert!(conn.settle().await.is_ok(), "after {read} bytes");
+            assert_eq!(conn.tx_status, TxStatus::Idle, "after {read} bytes");
+            let next = conn.pipeline(&ask(), 10).await;
+            assert!(next.is_ok_and(|r| r[0].rows == [[Some("8".to_owned())]]), "after {read} bytes");
+        }
         // Read to its end, it leaves the connection ready for the next request.
         let (near, mut far) = tokio::io::duplex(4096);
         let mut conn = PgConn::new(near);
@@ -1167,5 +1310,85 @@ mod tests {
             assert!(conn.pipeline(&ask(), 10).await.is_ok_and(|r| r[0].rows == [[Some("7".to_owned())]]));
             assert_eq!(conn.tx_status, TxStatus::Idle);
         }
+    }
+
+    /// The answer of a pipeline that makes a name: `ok` says whether its Parse completed (else the
+    /// server answers `code` and skips the rest).
+    fn making_answer(ok: bool, code: &str) -> Vec<u8> {
+        let mut answer = Vec::new();
+        if ok {
+            put_message(&mut answer, b'1', &[]);
+            put_message(&mut answer, b'2', &[]);
+            put_message(&mut answer, b'D', &[0, 1, 0, 0, 0, 1, b'7']);
+            put_message(&mut answer, b'C', b"SELECT 1\0");
+        } else {
+            let mut error = Vec::new();
+            for (field, value) in [(b'S', "ERROR"), (b'C', code), (b'M', "no")] {
+                error.push(field);
+                put_cstr(&mut error, value);
+            }
+            error.push(0);
+            put_message(&mut answer, b'E', &error);
+        }
+        put_message(&mut answer, b'Z', b"I");
+        answer
+    }
+
+    /// A cut answer that makes a name, settled: the name exists exactly when its Parse completed,
+    /// and an error that lost names forgets them all.
+    #[tokio::test]
+    async fn a_settled_answer_leaves_the_names_as_its_caller_would() {
+        let ask = || [Statement { sql: "SELECT 1", params: Vec::new() }];
+        for (ok, code, names) in [(true, "", 1), (false, "42601", 0), (false, "26000", 0)] {
+            let answer = making_answer(ok, code);
+            for read in 0..answer.len() {
+                let (near, mut far) = tokio::io::duplex(1 << 16);
+                let mut conn = PgConn::new(near);
+                conn.name_statements();
+                // The first use is unnamed; the second makes the name.
+                assert!(far.write_all(&making_answer(true, "")).await.is_ok());
+                assert!(conn.pipeline(&ask(), 10).await.is_ok());
+                assert!(far.write_all(&answer[..read]).await.is_ok());
+                let cut = tokio::time::timeout(std::time::Duration::ZERO, conn.pipeline(&ask(), 10)).await;
+                assert!(cut.is_err(), "{code} {read}");
+                assert!(far.write_all(&answer[read..]).await.is_ok());
+                assert!(conn.settle().await.is_ok(), "{code} {read}");
+                assert_eq!((conn.named(), conn.parses(), conn.tx_status), (names, 2, TxStatus::Idle), "{code} {read}");
+                // The next use binds the name when it exists, and makes it again when not.
+                assert!(far.write_all(&making_answer(true, "")).await.is_ok());
+                assert!(conn.pipeline(&ask(), 10).await.is_ok(), "{code} {read}");
+                assert_eq!(conn.parses(), if names == 1 { 2 } else { 3 }, "{code} {read}");
+            }
+        }
+    }
+
+    /// A request cut off while it was being written is not settled: what the server got of it is
+    /// unknown.
+    #[tokio::test]
+    async fn a_request_cut_while_written_is_not_settled() {
+        let (near, _far) = tokio::io::duplex(8);
+        let mut conn = PgConn::new(near);
+        let ask = [Statement { sql: "SELECT 1", params: Vec::new() }];
+        let cut = tokio::time::timeout(std::time::Duration::ZERO, conn.pipeline(&ask, 10)).await;
+        assert!(cut.is_err());
+        assert_eq!(conn.tx_status, TxStatus::Owed);
+        assert!(!conn.settles());
+        assert!(conn.settle().await.is_err());
+    }
+
+    /// A message read in pieces comes out whole, and a long one too.
+    #[tokio::test]
+    async fn messages_come_out_whole_whatever_the_reads() {
+        let mut wire = Vec::new();
+        put_message(&mut wire, b'D', &[0, 1, 0, 0, 0, 1, b'7']);
+        put_message(&mut wire, b'C', "x".repeat(100_000).as_bytes());
+        let (near, mut far) = tokio::io::duplex(3);
+        let mut conn = PgConn::new(near);
+        let writer = tokio::spawn(async move { far.write_all(&wire).await.is_ok() });
+        let first = conn.recv().await;
+        assert!(first.is_ok_and(|m| m.tag == b'D' && m.body[..] == [0, 1, 0, 0, 0, 1, b'7']));
+        let second = conn.recv().await;
+        assert!(second.is_ok_and(|m| m.tag == b'C' && m.body.len() == 100_000));
+        assert!(writer.await.is_ok_and(|ok| ok));
     }
 }

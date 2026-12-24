@@ -2611,6 +2611,30 @@ async fn a_request_cut_off_leaves_its_answer_to_nobody() {
     site.stack.teardown().await;
 }
 
+/// Cut requests make no request after them open a connection: the rest of each answer is read away
+/// and the connection goes back to its pool, so 200 of them open at most as many as a pool holds.
+#[tokio::test]
+async fn cut_requests_open_no_connections_of_their_own() {
+    use std::sync::atomic::Ordering;
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ana = r.body["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(site.get_user(&site.a, "", &ana).await.status, StatusCode::OK);
+    let state = &site.stack.app.state;
+    let (opened, settled) = (site.stack.router.connections.load(Ordering::SeqCst), state.wsdb.settled());
+    for i in 0..200 {
+        cut_off(site.get_user(&site.a, "", &ana), 1 + i % 25).await;
+        let r = site.get_user(&site.a, "", &ana).await;
+        assert_eq!((r.status, r.body["email"].as_str()), (StatusCode::OK, Some(EMAIL)), "after cut {i}: {}", r.text);
+    }
+    let opened = site.stack.router.connections.load(Ordering::SeqCst) - opened;
+    let pool = state.config.billing.workspace_db_pool;
+    assert!(opened <= pool, "200 cut requests opened {opened} connections; a pool holds {pool}");
+    assert!(state.wsdb.settled() > settled, "some answers were read away");
+    site.stack.teardown().await;
+}
+
 // ------------------------------------------------------------ named statements on a Workspace DB
 
 /// A platform connection to the site's Workspace DB, with the account and session of a sign-in at A.

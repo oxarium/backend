@@ -191,6 +191,9 @@ struct Pool {
 struct Counts {
     pipelines: AtomicU64,
     commits: AtomicU64,
+    /// Connections whose cut request's answer was read away and that went
+    /// back to their pool.
+    settled: AtomicU64,
 }
 
 /// A statement's command tag says it wrote, or committed a transaction
@@ -267,6 +270,12 @@ impl WsDb {
         (self.counts.pipelines.load(Ordering::Relaxed), self.counts.commits.load(Ordering::Relaxed))
     }
 
+    /// Connections given back after their cut request's answer was read
+    /// away, since start (tests).
+    pub fn settled(&self) -> u64 {
+        self.counts.settled.load(Ordering::Relaxed)
+    }
+
     /// Open connections that are idle right now (tests, metrics).
     pub fn idle_connections(&self) -> usize {
         lock(&self.pools).values().map(|pool| lock(&pool.idle).len()).sum()
@@ -286,7 +295,7 @@ impl WsDb {
             let reused = lock(&pool.idle).pop();
             match reused {
                 Some(idle) if idle.since.elapsed() < IDLE_FOR => {
-                    return Ok(Conn { wire: Some(idle.wire), slot: Some(idle.slot), pool, _permit: permit });
+                    return Ok(Conn { wire: Some(idle.wire), slot: Some(idle.slot), pool, permit: Some(permit) });
                 }
                 Some(_) => continue,
                 None => break,
@@ -306,7 +315,7 @@ impl WsDb {
         let wire = tokio::time::timeout(ACQUIRE_TIMEOUT, open(state, db_ref))
             .await
             .map_err(|_| waited("answer from the database router"))??;
-        Ok(Conn { wire: Some(wire), slot: Some(slot), pool, _permit: permit })
+        Ok(Conn { wire: Some(wire), slot: Some(slot), pool, permit: Some(permit) })
     }
 }
 
@@ -327,24 +336,45 @@ async fn open(state: &AppState, db_ref: &str) -> DbResult<Wire> {
 }
 
 /// A checked-out connection; it returns to its pool when dropped, unless it
-/// broke, was left inside a transaction (then it is closed, which rolls the
-/// transaction back) or still owes an answer: a request whose client went
-/// away is dropped in the middle of its query, and what that query answers
-/// must not reach the next request ([`TxStatus::Owed`]).
+/// broke or was left inside a transaction (then it is closed, which rolls
+/// the transaction back).
+///
+/// A request whose client goes away is dropped in the middle of its query,
+/// and what that query answers must not reach the next request
+/// ([`TxStatus::Owed`]). When the request went out whole, a task reads the
+/// rest of the answer away ([`SETTLE_FOR`] at most) and then gives the
+/// connection back; otherwise it is closed. Until then the connection keeps
+/// its slot and its workspace's permit, so the bounds hold.
 pub struct Conn {
     wire: Option<Wire>,
     slot: Option<OwnedSemaphorePermit>,
     pool: Arc<Pool>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
 }
+
+/// How long the rest of a cut request's answer may take to read away.
+const SETTLE_FOR: Duration = Duration::from_secs(5);
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        if let (Some(wire), Some(slot)) = (self.wire.take(), self.slot.take())
-            && wire.tx_status == TxStatus::Idle
-        {
+        let (Some(mut wire), Some(slot)) = (self.wire.take(), self.slot.take()) else { return };
+        if wire.tx_status == TxStatus::Idle {
             lock(&self.pool.idle).push(Idle { wire, since: Instant::now(), slot });
+            return;
         }
+        if !wire.settles() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (pool, permit) = (self.pool.clone(), self.permit.take());
+        runtime.spawn(async move {
+            let settled = tokio::time::timeout(SETTLE_FOR, wire.settle()).await;
+            if matches!(settled, Ok(Ok(()))) && wire.tx_status == TxStatus::Idle {
+                pool.counts.settled.fetch_add(1, Ordering::Relaxed);
+                lock(&pool.idle).push(Idle { wire, since: Instant::now(), slot });
+            }
+            drop(permit);
+        });
     }
 }
 
