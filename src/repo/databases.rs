@@ -2199,14 +2199,15 @@ pub async fn purge_database_events(db: impl PgExecutor<'_>) -> Result<u64, sqlx:
         .map(|r| r.rows_affected())
 }
 
-/// The next database a node-loss restore takes (#43): paid first, then
-/// free, each oldest first.
+/// The next database a node-loss restore takes (#43): paid first, then free;
+/// in each the workspace databases first, which every app's sign-ins wait for;
+/// then the oldest.
 pub async fn node_lost_next(db: impl PgExecutor<'_>) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM databases \
           WHERE maintenance->>'reason' = 'node_lost' AND NOT coalesce((maintenance->>'started')::boolean, false) \
             AND status <> 'deleting' \
-          ORDER BY (tier = 'paid') DESC, created_at, id LIMIT 1",
+          ORDER BY (tier = 'paid') DESC, (kind = 'workspace') DESC, created_at, id LIMIT 1",
     )
     .fetch_optional(db)
     .await
@@ -2240,7 +2241,7 @@ pub async fn on_node_for_restore(
     sqlx::query_as(
         "SELECT d.id, d.ref, d.tier FROM databases d JOIN instances i ON i.id = d.instance_id \
           WHERE i.node_id = $1 AND d.status NOT IN ('deleting', 'archived') AND d.op IS NULL \
-          ORDER BY (d.tier = 'paid') DESC, d.created_at, d.id",
+          ORDER BY (d.tier = 'paid') DESC, (d.kind = 'workspace') DESC, d.created_at, d.id",
     )
     .bind(node_id)
     .fetch_all(db)

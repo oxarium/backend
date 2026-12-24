@@ -177,11 +177,11 @@ pub async fn recover(
             .map_err(database)?;
     let lost: Vec<Uuid> = nodes.iter().map(|(id, _)| *id).collect();
     // Every database with an instance there, serving or the target of an operation, in the
-    // node-loss restore order (paid first, then free, each oldest first).
+    // node-loss restore order (paid first, then free, in each the workspace databases, then the oldest).
     let on_lost: Vec<Uuid> = sqlx::query_scalar(
         "SELECT d.id FROM databases d WHERE d.status <> 'deleting' AND EXISTS ( \
            SELECT 1 FROM instances i WHERE i.node_id = ANY($1) AND i.id IN (d.instance_id, d.target_instance_id)) \
-          ORDER BY (d.tier = 'paid') DESC, d.created_at, d.id",
+          ORDER BY (d.tier = 'paid') DESC, (d.kind = 'workspace') DESC, d.created_at, d.id",
     )
     .bind(&lost)
     .fetch_all(&mut *tx)

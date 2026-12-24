@@ -3258,7 +3258,7 @@ pub async fn admin_maintenance(
 }
 
 /// After a node loss (#43, database.md "Restore order"): queues a forced
-/// move of every database on the node, restored paid first, one at a time
+/// move of every database on the node, restored in that order, one at a time
 /// per target node by the controller.
 pub async fn admin_restore_elsewhere(state: &AppState, caller: &Caller, node_id: Uuid) -> AppResult<Value> {
     use crate::domain::{NodeHealth, NodeStatus};

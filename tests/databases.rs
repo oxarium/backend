@@ -4442,6 +4442,14 @@ async fn a_lost_node_is_restored_elsewhere_one_at_a_time() {
     let (_, prod2) = app.create_project(auth, c.owner.workspace_id, "lost-2").await;
     let id1 = uuid_at(&c.ready_db(auth, prod1).await, "/id");
     let id2 = uuid_at(&c.ready_db(auth, prod2).await, "/id");
+    // Made last, back first: every app's sign-ins wait for it.
+    let r = app.post_empty(&format!("/v1/workspaces/{}/database", c.owner.workspace_id), auth).await;
+    r.assert(StatusCode::CREATED, "");
+    let shared = uuid_at(&r.body, "/id");
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.pass().await;
+    assert_eq!(c.get_db(shared).await["status"], "ready");
     let lost = c.db_node.node_id.unwrap();
     let path = format!("/v1/admin/nodes/{lost}/restore-elsewhere");
     app.post(&path, auth, json!({})).await.assert(StatusCode::CONFLICT, "database_busy");
@@ -4459,24 +4467,22 @@ async fn a_lost_node_is_restored_elsewhere_one_at_a_time() {
     let r = app.post(&path, auth, json!({})).await;
     r.assert(StatusCode::OK, "");
     let order: Vec<Uuid> = r.body["data"].as_array().unwrap().iter().map(|d| uuid_at(d, "/database_id")).collect();
-    assert_eq!(order, vec![id1, id2], "oldest first within a tier");
+    assert_eq!(order, vec![shared, id1, id2], "within a tier the workspace database first, then the oldest");
 
-    // One target node: one restore at a time.
-    c.pass().await;
-    assert_eq!(postgres_instances(&spare.desired(0, 0).await.body).len(), 1, "one restore per target node");
-    assert_eq!(c.get_db(id1).await["status"], "moving");
-    assert_eq!(c.get_db(id2).await["status"], "failed");
-    c.converge(&spare).await;
-    c.pass().await;
-    assert_eq!(c.admin_db(id1).await["node_id"], spare.node_id.unwrap().to_string());
-    // The first is done: the second starts.
-    c.pass().await;
-    assert_eq!(c.get_db(id2).await["status"], "moving");
-    c.converge(&spare).await;
-    c.pass().await;
-    let second = c.admin_db(id2).await;
-    assert_eq!(second["status"], "ready", "{second}");
-    assert_eq!(second["node_id"], spare.node_id.unwrap().to_string());
+    // One target node: one restore at a time, in that order.
+    for (i, id) in order.iter().enumerate() {
+        c.pass().await;
+        assert_eq!(postgres_instances(&spare.desired(0, 0).await.body).len(), i + 1, "one restore per target node");
+        assert_eq!(c.get_db(*id).await["status"], "moving");
+        if let Some(next) = order.get(i + 1) {
+            assert_eq!(c.get_db(*next).await["status"], "failed");
+        }
+        c.converge(&spare).await;
+        c.pass().await;
+        let back = c.admin_db(*id).await;
+        assert_eq!(back["status"], "ready", "{back}");
+        assert_eq!(back["node_id"], spare.node_id.unwrap().to_string());
+    }
     assert!(c.audit_actions("database.moved").await.iter().any(|e| e["metadata"]["reason"] == "node_lost"));
     c.drop_test_databases().await;
 }
