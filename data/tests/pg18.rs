@@ -190,17 +190,15 @@ async fn the_pipeline_on_postgres() {
     }
     c.close().await.unwrap();
     admin.close().await.unwrap();
+    the_schema_cache_holds_open_objects_only(&addr).await;
 }
 
-/// The schema cache as `anon` sees it: open objects only, readable columns only.
-#[tokio::test]
-async fn the_schema_cache_holds_open_objects_only() {
-    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
-        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
-        return;
-    };
-    let mut admin = connect(&addr).await;
-    let setup = "CREATE SCHEMA IF NOT EXISTS cache; SET search_path = cache; \
+/// The schema cache as `anon` sees it: open objects only, readable columns only. (Run after the
+/// pipeline's test, not beside it: both create roles.)
+async fn the_schema_cache_holds_open_objects_only(addr: &str) {
+    let mut admin = connect(addr).await;
+    let setup = "DO $$BEGIN CREATE ROLE owner_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        CREATE SCHEMA IF NOT EXISTS cache AUTHORIZATION owner_role; SET search_path = cache; \
         DROP VIEW IF EXISTS inv, definer; DROP TABLE IF EXISTS child, open_t, norls CASCADE; DROP MATERIALIZED VIEW IF EXISTS mv; \
         DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
         DO $$BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
@@ -215,7 +213,7 @@ async fn the_schema_cache_holds_open_objects_only() {
         CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x; GRANT SELECT ON mv TO anon; \
         GRANT SELECT ON ALL TABLES IN SCHEMA cache TO service_role; RESET search_path";
     assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
-    let mut c = connect(&addr).await;
+    let mut c = connect(addr).await;
     let loader = Settings { role: "none", search_path: "pg_catalog", ..settings("none", "{}", true, 3000) };
     let load = async |c: &mut Conn<TcpStream>, role: &str, name: &str| {
         let st = Statement { name, sql: oxa_data::catalog::LOAD_SQL, types: &[25, 1009], prepare: true, close: None };
