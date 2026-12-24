@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::domains::Issued;
-use super::routes;
+use super::{hostnames, routes};
 use crate::crypto::Aad;
 use crate::error::AppResult;
 use crate::repo;
@@ -17,7 +17,19 @@ use crate::state::AppState;
 /// while its DNS record may be on its way, rarely later. The CA takes five failures an hour.
 const RETRY_FAILED_AT_LEAST_S: f64 = 900.0;
 const RETRY_FAILED_AT_MOST_S: f64 = 86_400.0;
-const RENEW_BEFORE: time::Duration = time::Duration::days(30);
+/// The same for what does not wait a day: an address (its certificate lives six), and a used-up
+/// limit of the name's registered domain, which frees a place every few seconds or minutes.
+const RETRY_SOON_AT_MOST_S: f64 = 3600.0;
+/// Until a name for which no order could be made is looked at again (the next minute's sweep).
+const LATER_S: f64 = 30.0;
+
+/// How long a new certificate serves before the next one is asked for (Let's Encrypt's advice):
+/// until a third of its lifetime is left, or half of it when that is under ten days.
+fn renew_in(lifetime: time::Duration) -> f64 {
+    let s = lifetime.as_seconds_f64();
+    let used = if lifetime < time::Duration::days(10) { s / 2.0 } else { s * 2.0 / 3.0 };
+    used.max(3600.0)
+}
 
 /// The platform's names in the routes snapshot: under `APPS_DOMAIN` or the sign-in domain, or the
 /// console host (custom domains are never under the first two).
@@ -101,15 +113,19 @@ async fn record(state: &AppState, hostname: &str, issued: Issued) -> AppResult<b
                 changed |=
                     repo::platform_hosts::put_challenge(&state.db, hostname, &c.token, &c.key_authorization).await?;
             }
-            // The CA is waiting: look again soon (the next minute's sweep).
-            repo::platform_hosts::wait(&state.db, hostname, if challenges.is_empty() { 30.0 } else { 5.0 }).await?;
+            // The CA is waiting: look again in the next round.
+            repo::platform_hosts::wait(&state.db, hostname, super::domains::ROUND_GAP.as_secs_f64()).await?;
             Ok(changed)
+        }
+        Issued::Later => {
+            repo::platform_hosts::wait(&state.db, hostname, LATER_S).await?;
+            Ok(false)
         }
         Issued::Ready { chain_pem, key_pem, not_after } => {
             let certificate_id = Uuid::now_v7();
             let sealed = state.keyring.seal(key_pem.as_bytes(), Aad::CertificateKey { certificate_id })?;
             drop(key_pem);
-            let renew_in = ((not_after - RENEW_BEFORE - OffsetDateTime::now_utc()).as_seconds_f64()).max(3600.0);
+            let renew_in = renew_in(not_after - OffsetDateTime::now_utc());
             let mut tx = state.db.begin().await?;
             repo::platform_hosts::set_certificate(
                 &mut tx,
@@ -126,12 +142,17 @@ async fn record(state: &AppState, hostname: &str, issued: Issued) -> AppResult<b
             Ok(true)
         }
         Issued::Failed(reason, detail) => {
-            tracing::warn!(hostname, reason, %detail, "platform host certificate failed; the fallback serves it");
-            repo::platform_hosts::failed(&state.db, hostname, reason, RETRY_FAILED_AT_LEAST_S, RETRY_FAILED_AT_MOST_S)
-                .await?;
-            Ok(repo::platform_hosts::clear_challenges(&state.db, hostname).await?)
+            let at_most = if hostnames::is_address(hostname) { RETRY_SOON_AT_MOST_S } else { RETRY_FAILED_AT_MOST_S };
+            failed(state, hostname, reason, &detail, at_most).await
         }
+        Issued::Limited(detail) => failed(state, hostname, "rate_limited", &detail, RETRY_SOON_AT_MOST_S).await,
     }
+}
+
+async fn failed(state: &AppState, hostname: &str, reason: &str, detail: &str, at_most_s: f64) -> AppResult<bool> {
+    tracing::warn!(hostname, reason, detail, "platform host certificate failed; the fallback serves it");
+    repo::platform_hosts::failed(&state.db, hostname, reason, RETRY_FAILED_AT_LEAST_S, at_most_s).await?;
+    Ok(repo::platform_hosts::clear_challenges(&state.db, hostname).await?)
 }
 
 #[cfg(test)]
@@ -155,5 +176,24 @@ mod tests {
             ["abcdefghij.apps.oxa.example", "acme.auth.oxa.example", "console.oxa.example", "web-abc.apps.oxa.example"]
         );
         assert!(names_in(b"not json", "apps.oxa.example", None, None).is_empty());
+    }
+
+    #[test]
+    fn a_console_at_the_servers_address_is_one_of_them() {
+        let body = br#"{"hosts":[{"hostname":"203.0.113.5"},{"hostname":"web-abc.apps.203-0-113-5.nip.io"}]}"#;
+        assert_eq!(
+            names_in(body, "apps.203-0-113-5.nip.io", None, Some("203.0.113.5")),
+            ["203.0.113.5", "web-abc.apps.203-0-113-5.nip.io"]
+        );
+    }
+
+    #[test]
+    fn certificates_are_renewed_in_time_whatever_their_lifetime() {
+        let day = 86_400.0;
+        assert_eq!(renew_in(time::Duration::days(90)), 60.0 * day);
+        assert_eq!(renew_in(time::Duration::days(45)), 30.0 * day);
+        // An address's certificate.
+        assert_eq!(renew_in(time::Duration::hours(160)), 80.0 * 3600.0);
+        assert_eq!(renew_in(time::Duration::minutes(10)), 3600.0);
     }
 }

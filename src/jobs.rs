@@ -68,6 +68,8 @@ pub async fn run_once(state: &AppState) {
     step(state, "service::databases::end_previous_passwords", crate::service::databases::end_previous_passwords(state))
         .await;
     step(state, "platform::maintenance", crate::platform::maintenance(state)).await;
+    // A bucket that came later or changed, or a server recovered elsewhere (its databases stop archiving).
+    step(state, "db::storage::follow", crate::db::storage::follow(state)).await;
     state.limits.prune();
     state.sessions.purge_expired();
     state.tokens.purge_expired();

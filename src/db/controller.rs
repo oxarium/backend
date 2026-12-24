@@ -176,6 +176,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
         repo::fleet::agent_versions(&mut *conn, &instances.iter().map(|i| i.node_id).collect::<Vec<_>>()).await?;
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     let retain_full = retain_full_of(windows);
+    let storage = crate::db::storage::of(&mut *conn, state).await?;
     let mut changed = BTreeSet::new();
     for inst in &instances {
         let spec = spec::build(&spec::SpecInput {
@@ -183,7 +184,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
             credentials: &credentials,
             volume_id: inst.volume_id,
             ingress_from: &ingress,
-            storage: state.config.databases.backup.as_ref(),
+            storage,
             init: spec::stored_init(&inst.spec),
             retain_full,
             preview_logins: crate::fleet::agent_knows(
@@ -255,12 +256,13 @@ pub(super) async fn create_instance(
     let windows = plan_windows(state, row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let versions = repo::fleet::agent_versions(&mut *conn, &[node_id]).await?;
+    let storage = crate::db::storage::of(&mut *conn, state).await?;
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
         volume_id,
         ingress_from: &ingress,
-        storage: state.config.databases.backup.as_ref(),
+        storage,
         init,
         retain_full: retain_full_of(windows),
         preview_logins: crate::fleet::agent_knows(
@@ -417,7 +419,7 @@ pub fn revert_params(row: &DatabaseRow) -> Value {
     })
 }
 
-async fn revert_sizing(conn: &mut PgConnection, id: Uuid, params: &Value) -> AppResult<()> {
+pub(crate) async fn revert_sizing(conn: &mut PgConnection, id: Uuid, params: &Value) -> AppResult<()> {
     let Some(r) = params.get("revert") else { return Ok(()) };
     let Some(tier) = r["tier"].as_str().and_then(DatabaseTier::parse) else { return Ok(()) };
     let num = |k: &str| r[k].as_i64().unwrap_or_default();
@@ -941,7 +943,8 @@ async fn move_step(
     }
 
     // Never stop the source of a move that has nowhere to go (G1): with no node that
-    // fits, the move ends at once and the database keeps serving where it is.
+    // fits, or no backup storage to restore from there, the move ends at once and the
+    // database keeps serving where it is.
     if phase == "stopping"
         && target.is_none()
         && !force
@@ -949,12 +952,17 @@ async fn move_step(
     {
         let mut exclude = vec![s.node_id];
         exclude.extend(cap.other_arch(Some(s.node_id)));
-        if !cap.fits(row, preferred, &exclude) {
-            tracing::warn!(database_id = %row.id, %reason, tier = row.tier.as_str(), from = %s.node_id,
-                "move cancelled before the source stopped: no other node has room for this database");
+        let refused = if state.config.databases.backup.is_none() {
+            Some("no_backup_storage")
+        } else {
+            (!cap.fits(row, preferred, &exclude)).then_some("no_target")
+        };
+        if let Some(detail) = refused {
+            tracing::warn!(database_id = %row.id, %reason, tier = row.tier.as_str(), from = %s.node_id, detail,
+                "move cancelled before the source stopped: this database has nowhere to go");
             revert_sizing(conn, row.id, &params).await?;
             finish_op(conn, row.id, "ready", None).await?;
-            audit(conn, row, "database.move_failed", json!({ "reason": reason, "detail": "no_target" })).await?;
+            audit(conn, row, "database.move_failed", json!({ "reason": reason, "detail": detail })).await?;
             *routes = true;
             return Ok(());
         }

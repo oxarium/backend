@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::db::s3::S3Client;
-use crate::error::{AppError, AppResult, ErrorCode, FieldError};
+use crate::error::{AppError, AppResult, FieldError};
 use crate::repo;
 use crate::repo::logs::{ChunkRow, Filter, NewChunk, Owner};
 use crate::state::AppState;
@@ -47,12 +47,9 @@ pub struct Logs {
     pub tails: Tails,
 }
 
+/// `501`: an agent lets its chunks go instead of keeping them for later.
 fn unavailable() -> AppError {
-    AppError::new(
-        hyper::StatusCode::SERVICE_UNAVAILABLE,
-        ErrorCode::for_status(hyper::StatusCode::SERVICE_UNAVAILABLE),
-        "Log storage is not configured (BACKUP_S3_*).",
-    )
+    AppError::not_supported(crate::compute::Part::Logs.name())
 }
 
 /// The instance's bucket (`None`: no storage configured).

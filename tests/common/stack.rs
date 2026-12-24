@@ -47,7 +47,7 @@ pub struct Stack {
     pub db_ref: String,
 }
 
-async fn schedule(app: &TestApp) {
+pub async fn schedule(app: &TestApp) {
     for _ in 0..200 {
         if !scheduler::run_pass(&app.state, true).await.unwrap().skipped {
             return;

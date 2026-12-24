@@ -13,9 +13,11 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::pin::Pin;
+use std::task::{Context, Waker};
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::db::scram::{ClientSecret, ScramClient};
 
@@ -522,6 +524,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             _ => {}
         }
         false
+    }
+
+    /// Nothing came since the last answer. An idle connection hears nothing until its other side
+    /// ends it (its router was replaced, the server restarted), and then it must not get another
+    /// request. Looks without waiting.
+    pub fn quiet(&mut self) -> bool {
+        let mut byte = [0; 1];
+        let mut look = Context::from_waker(Waker::noop());
+        self.input.is_empty()
+            && Pin::new(&mut self.stream).poll_read(&mut look, &mut ReadBuf::new(&mut byte)).is_pending()
     }
 
     /// Takes one whole message out of the input, if one is there.
@@ -1178,6 +1190,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn an_idle_connection_is_quiet_until_its_other_side_ends_it() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let mut conn = PgConn::new(ours);
+        assert!(conn.quiet() && conn.quiet(), "looking takes nothing away");
+        assert!(theirs.write_all(b"E").await.is_ok());
+        assert!(!conn.quiet(), "a last word");
+
+        let (ours, theirs) = tokio::io::duplex(64);
+        let mut conn = PgConn::new(ours);
+        drop(theirs);
+        assert!(!conn.quiet(), "closed without one");
+    }
 
     #[test]
     fn a_statement_is_named_at_its_second_use() {

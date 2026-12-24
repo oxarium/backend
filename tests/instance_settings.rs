@@ -201,6 +201,13 @@ async fn nothing_is_stored_when_the_check_or_the_parsing_refuses() {
     *bot.username.lock().unwrap() = "someone_else_bot".to_owned();
     let r = app.call(Method::PUT, PATH, &owner.auth, Some(json!({ "bot_token": TOKEN, "bot_username": BOT }))).await;
     assert_eq!((r.status, r.code()), (StatusCode::UNPROCESSABLE_ENTITY, "connection_check_failed"), "{}", r.text);
+    // What the apps print would cross the internet as it is.
+    let bucket = json!({
+        "endpoint": "http://1.1.1.1:9000", "bucket": "logs", "access_key_id": "id", "secret_access_key": "secret",
+    });
+    let r = app.call(Method::PUT, "/v1/instance/settings/storage", &owner.auth, Some(bucket)).await;
+    assert_eq!((r.status, r.code()), (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"), "{}", r.text);
+    assert!(r.text.contains(r#"{"field":"endpoint","code":"https_required"}"#), "{}", r.text);
 
     let stored: i64 =
         sqlx::query_scalar("SELECT count(*) FROM instance_settings").fetch_one(&app.owner_db).await.unwrap();

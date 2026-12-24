@@ -180,7 +180,8 @@ SELECT e.workspace_id, w.id::text AS key, 'webhook' AS target_type, w.id::text A
 /// not reached the backup storage for 15 minutes while archiving fails (one
 /// failed upload is tried again within a minute and alerts nobody). The last
 /// one for paid databases and for every database of a one-server install,
-/// whose `system` node nobody else watches.
+/// whose `system` node nobody else watches. Without backup storage there is no
+/// backup to miss, and a storage that came later has 26 hours for its first one.
 const DATABASE_FAILED: &str = "\
 SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text AS target_id,
        d.ref AS target_name, d.project_id, d.environment_id,
@@ -199,13 +200,14 @@ SELECT d.workspace_id, d.id::text AS key, 'database' AS target_type, d.id::text 
   LEFT JOIN LATERAL (SELECT max(finished_at) AS last FROM database_backups WHERE database_id = d.id) b ON true
   CROSS JOIN LATERAL (
        SELECT w.last, i.postgres->>'archive_failing' = 'true' AND (d.tier::text = 'paid' OR n.pool::text = 'system')
-                      AND coalesce(w.last, d.created_at) < now() - interval '15 minutes' AS failing
+                      AND coalesce(w.last, d.backup_since, d.created_at) < now() - interval '15 minutes' AS failing
          FROM (SELECT (i.postgres->>'last_archived_wal_at')::timestamptz AS last) w) a
  WHERE d.deleted_at IS NULL AND d.status::text NOT IN ('archived', 'deleting')
    AND (e.id IS NULL OR e.kind = 'production')
    AND (d.status::text = 'failed'
-        OR (d.status::text = 'ready' AND i.state = 'running' AND d.created_at < now() - interval '26 hours'
-            AND coalesce(b.last, d.created_at) < now() - interval '26 hours')
+        OR (d.status::text = 'ready' AND i.state = 'running' AND jsonb_typeof(i.spec->'backup') = 'object'
+            AND d.created_at < now() - interval '26 hours'
+            AND coalesce(b.last, d.backup_since, d.created_at) < now() - interval '26 hours')
         OR (d.status::text = 'ready' AND i.state = 'running' AND a.failing))";
 
 const PAYMENT_CONNECTION_ERROR: &str = "\

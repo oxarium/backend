@@ -28,6 +28,7 @@ pub struct EnvRow {
     pub kind: EnvironmentKind,
     pub project_ref: String,
     pub project_name: String,
+    pub workspace_slug: String,
     pub variables_version: i64,
     pub active_deployment_id: Option<Uuid>,
 }
@@ -35,8 +36,9 @@ pub struct EnvRow {
 macro_rules! env_select {
     () => {
         "SELECT e.id, e.project_id, e.workspace_id, e.name, e.kind, p.ref AS project_ref, p.name AS project_name, \
-                v.variables AS variables_version, e.active_deployment_id \
+                w.slug AS workspace_slug, v.variables AS variables_version, e.active_deployment_id \
          FROM environments e JOIN projects p ON p.id = e.project_id \
+         JOIN workspaces w ON w.id = e.workspace_id \
          JOIN environment_versions v ON v.environment_id = e.id "
     };
 }
@@ -661,6 +663,18 @@ pub async fn router_overlays(db: impl PgExecutor<'_>, identity: &str) -> Result<
     .await
 }
 
+/// The address that a node with the system workload `identity` advertises (a self-hosted server has one).
+pub async fn router_address(db: impl PgExecutor<'_>, identity: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT n.advertise_address FROM instances i \
+         JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
+         WHERE w.spec->>'identity' = $1 AND n.status <> 'removed' ORDER BY n.id LIMIT 1",
+    )
+    .bind(identity)
+    .fetch_optional(db)
+    .await
+}
+
 pub async fn stored_routers(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT app_routers FROM fleet_state").fetch_one(db).await
 }
@@ -1172,6 +1186,29 @@ pub async fn deployment_envs(
         .bind(deployment_ids)
         .fetch_all(db)
         .await
+}
+
+/// The sealed variable snapshots of the releases an environment runs.
+pub async fn running_envs(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<(Uuid, String, Vec<u8>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT deployment_id, key_id, sealed FROM deployment_env WHERE deployment_id IN \
+           (SELECT deployment_id FROM service_runtimes WHERE environment_id = $1)",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// One variable changed and so did [`running_envs`]: what runs is as far behind as before.
+pub async fn variable_followed(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET variables_version = variables_version + 1 WHERE environment_id = $1")
+        .bind(environment_id)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Every variable of an environment, sealed (managed ones included).

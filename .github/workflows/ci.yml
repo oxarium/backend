@@ -81,19 +81,50 @@ jobs:
           --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+      # tests/platform_backup.rs dumps with the PostgreSQL 18 client, as a server does.
+      PG_DUMP: /usr/lib/postgresql/18/bin/pg_dump
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The PGDG key is checked against its fingerprint, as the self-host installer does.
+      - name: PostgreSQL 18 client
+        run: |
+          # The image may list PGDG already, with another key file: one list only.
+          sudo rm -f /etc/apt/sources.list.d/pgdg*.list
+          key=/usr/share/keyrings/pgdg.asc
+          sudo curl -fsSL -o "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          fpr=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" { print $10; exit }')
+          [ "$fpr" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8 ] || { echo "PGDG key fingerprint $fpr"; exit 1; }
+          echo "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
+            sudo tee /etc/apt/sources.list.d/pgdg-18.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client-18
+          "$PG_DUMP" --version
       # tests/supabase_js.rs drives the real supabase-js client (pinned in its package-lock.json).
       - name: supabase-js for its compatibility test
         run: npm ci --ignore-scripts --prefix tests/supabase-js
+      # tests/acme.rs asks Let's Encrypt's test server, which takes every name as proven here (compose.test.yaml).
+      - name: Pebble for the ACME client's tests
+        run: |
+          image=$(sed -n 's/^ *image: *\(ghcr.io\/letsencrypt\/pebble@.*\)/\1/p' compose.test.yaml)
+          docker run -d --name pebble -e PEBBLE_VA_ALWAYS_VALID=1 -e PEBBLE_VA_NOSLEEP=1 \
+            -p 127.0.0.1:14000:14000 -p 127.0.0.1:15000:15000 "$image" -config /test/config/pebble-config.json
+          docker cp pebble:/test/certs/pebble.minica.pem "$RUNNER_TEMP/pebble.pem"
+          {
+            echo "TEST_ACME_DIRECTORY_URL=https://localhost:14000/dir"
+            echo "TEST_ACME_MANAGEMENT_URL=https://localhost:15000"
+            echo "TEST_ACME_CA_FILE=$RUNNER_TEMP/pebble.pem"
+          } >> "$GITHUB_ENV"
       - name: Build
         run: cargo test --locked --all-targets --no-run
-      # The cloud journey has its own workflow (journey.yml); tests/acme.rs skips without Pebble.
+      # The cloud journey has its own workflow (journey.yml).
       - name: Tests
         run: cargo test --locked --all-targets --no-fail-fast -- --skip cloud_journey
+      - name: What Pebble said
+        if: failure()
+        run: docker logs --tail 60 pebble
 
   # Auth conformance (tests/conformance.rs): one supabase-js script against a throwaway GoTrue
   # v2.200.0 and against the sign-in host; status, error code and JSON shape per call.

@@ -1118,6 +1118,28 @@ async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
     );
 }
 
+/// On a self-hosted server the server side of an app calls its project's API and its own public
+/// services at the server's own address: by DNS these names lead to the public address, which a
+/// server behind address translation does not have.
+#[tokio::test]
+async fn a_self_hosted_servers_own_names_lead_to_itself() {
+    let c = Cluster::start_with(|env| {
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let project = app.get(&format!("/v1/projects/{project}"), owner).await.body;
+    let project_ref = project["ref"].as_str().unwrap();
+    let desired = c.desired(&c.node).await;
+    let hosts = &of_service(&desired, "web")[0]["spec"]["hosts"];
+    // What the edge node advertises (`common/agent.rs`).
+    assert_eq!(hosts[format!("{project_ref}.{APPS_DOMAIN}")], "192.0.2.10", "{hosts}");
+    assert_eq!(hosts[format!("web-{project_ref}.{APPS_DOMAIN}")], "192.0.2.10", "{hosts}");
+    assert_eq!(hosts["web.internal"], c.router_overlay, "{hosts}");
+}
+
 /// What a tier allows, what an operator may change, and how resource
 /// changes reach the running instances.
 #[tokio::test]
@@ -2994,6 +3016,8 @@ async fn deploy_settings_and_image_retention() {
 struct FakeIssuer {
     asked: Mutex<HashMap<String, u32>>,
     revoked: Mutex<Vec<String>>,
+    /// The CA still knows every name from an order before: an order has no challenge.
+    known: std::sync::atomic::AtomicBool,
 }
 
 impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
@@ -3011,6 +3035,9 @@ impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
             let n = asked.entry(hostname.to_owned()).or_default();
             *n += 1;
             if *n % 2 == 1 {
+                if self.known.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Issued::Pending(Vec::new());
+                }
                 return Issued::Pending(vec![Challenge {
                     token: format!("tok-{hostname}-{n}"),
                     key_authorization: format!("tok-{hostname}-{n}.thumbprint"),
@@ -3031,6 +3058,42 @@ impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
         chain_pem: &'a str,
     ) -> oxarium_backend::compute::domains::BoxFut<'a, ()> {
         Box::pin(async move { self.revoked.lock().unwrap().push(chain_pem.to_owned()) })
+    }
+}
+
+/// A server that knows only a private address (192.0.2.10 stands for one): an apex domain points
+/// where the console's name leads, or at the console's address.
+#[tokio::test]
+async fn behind_address_translation_an_apex_points_where_the_console_does() {
+    use oxarium_backend::compute::domains::{BoxFut, Resolver, edge_addresses};
+
+    struct Dns;
+    impl Resolver for Dns {
+        fn lookup<'a>(
+            &'a self,
+            _: &'a oxarium_backend::state::AppState,
+            name: &'a str,
+            kind: &'static str,
+        ) -> BoxFut<'a, Result<Vec<String>, String>> {
+            let known = (name, kind) == ("console.example.test", "A");
+            Box::pin(
+                async move { if known { Ok(vec!["198.51.100.7".to_owned()]) } else { Err("SERVFAIL".to_owned()) } },
+            )
+        }
+    }
+
+    for (console, leads_to) in [
+        ("console.example.test", "198.51.100.7"),
+        ("203.0.113.5", "203.0.113.5"),
+        ("console.unknown.test", "192.0.2.10"),
+    ] {
+        let c = Cluster::start_with(|env| {
+            env.insert("PUBLIC_DASHBOARD_URL".to_owned(), format!("https://{console}"));
+            env.insert("CONSOLE_UPSTREAMS".to_owned(), "10.90.0.1:8080".to_owned());
+        })
+        .await;
+        c.app.state.compute.domains.set_resolver(Arc::new(Dns));
+        assert_eq!(edge_addresses(&c.app.state).await.unwrap(), [leads_to], "{console}");
     }
 }
 
@@ -4873,7 +4936,8 @@ async fn platform_hosts_get_their_own_certificates() {
 }
 
 /// The sweep takes a step the CA is waiting on again within the same minute: one sweep takes a
-/// platform host from new to active (challenge, then the certificate 5 s later).
+/// platform host from new to active (challenge, then the certificate 5 s later), and another one
+/// renews it, also when the CA still knows the name and there is no challenge to publish.
 #[tokio::test]
 async fn one_sweep_takes_a_certificate_through_its_steps() {
     let _ = logs();
@@ -4898,6 +4962,15 @@ async fn one_sweep_takes_a_certificate_through_its_steps() {
     assert_eq!(status, "active", "one sweep, two steps");
     assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(2));
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+
+    issuer.known.store(true, std::sync::atomic::Ordering::Relaxed);
+    sqlx::query("UPDATE platform_hosts SET next_check_at = now() WHERE hostname = $1")
+        .bind(&host)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::compute::domains::maintenance(&app.state).await;
+    assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(4), "one sweep renews");
 }
 
 /// A name that the CA could not reach is asked for again after a quarter of an hour, then after as

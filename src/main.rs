@@ -27,17 +27,352 @@ fn main() -> ExitCode {
         Some("healthcheck") => healthcheck(),
         Some("join-token") => join_token(),
         Some("cloud-switch") => cloud_switch(),
+        Some("platform-backup") => platform_backup(),
+        Some("recover") => recover(),
+        Some("platform-open") => platform_open(),
+        Some("recovery-key") => recovery_key(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some(other) => {
             eprintln!(
-                "unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|cloud-switch|version]"
+                "unknown command {other:?}; usage: oxarium-backend \
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|version]"
             );
             ExitCode::from(2)
         }
     }
+}
+
+/// `oxarium-backend platform-backup [--now | --to <file>] [--key <file>] [--env <file>]`
+/// (self-host.md "The platform's own backup, and a lost server"): one run of the timer. The
+/// recovery key and the environment file come from systemd's credentials (`LoadCredential=
+/// recovery.key`, `backend.env`) unless named. Exit 0: written, unchanged or another run under
+/// way; 1: failed or stopped (recorded in `platform_backups`); 2: the command couldn't run.
+fn platform_backup() -> ExitCode {
+    use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
+    const USAGE: &str =
+        "usage: oxarium-backend platform-backup [--now [--drop-older] | --to <file>] [--key <file>] [--env <file>]";
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+    let mut trigger = Trigger::Timer;
+    let mut drop_older = false;
+    let mut key_path = credentials.as_ref().map(|d| d.join("recovery.key"));
+    let mut env_path = credentials.as_ref().map(|d| d.join("backend.env"));
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--now" if trigger == Trigger::Timer => trigger = Trigger::Now,
+            "--drop-older" => drop_older = true,
+            "--to" if trigger == Trigger::Timer => match args.next() {
+                Some(file) => trigger = Trigger::File(file.into()),
+                None => return usage(USAGE),
+            },
+            "--key" => match args.next() {
+                Some(file) => key_path = Some(file.into()),
+                None => return usage(USAGE),
+            },
+            "--env" => match args.next() {
+                Some(file) => env_path = Some(file.into()),
+                None => return usage(USAGE),
+            },
+            _ => return usage(USAGE),
+        }
+    }
+    let (Some(key_path), Some(env_path)) = (key_path, env_path) else {
+        eprintln!("platform-backup: no credentials directory: name --key and --env");
+        return ExitCode::from(2);
+    };
+    let key = match run::read_key(&key_path) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("platform-backup: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    // The lock's connection and one for the queries: the server keeps the rest.
+    config.db_max_connections = 2;
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    // On disk (systemd's CacheDirectory=), never tmpfs: a dump there would be memory of the unit.
+    let work_dir = std::env::var_os("CACHE_DIRECTORY").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let pg_dump = std::env::var_os("PG_DUMP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/postgresql/18/bin/pg_dump".into());
+    runtime.block_on(async {
+        let db = match connect(&config, Duration::from_secs(10)).await {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("platform-backup: database: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        // The bucket may be set with `oxa settings storage`: read it the way the server does.
+        let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
+        let release = std::env::var("OXARIUM_RELEASE")
+            .ok()
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        if drop_older && trigger != Trigger::Now {
+            return usage(USAGE);
+        }
+        let opts =
+            Options { trigger, key, backend_env: env_path, work_dir, pg_dump, release, drop_older, disk_reserve: None };
+        match run::run(&config, &db, &opts).await {
+            Ok(Outcome::Busy) => {
+                println!("another platform backup is under way");
+                ExitCode::SUCCESS
+            }
+            Ok(Outcome::Unchanged) => {
+                println!("nothing changed since the last backup");
+                ExitCode::SUCCESS
+            }
+            Ok(Outcome::NoBucket) => {
+                println!("no bucket is set: nothing to do (oxarium-install backup --to <file> writes one to a file)");
+                ExitCode::SUCCESS
+            }
+            Ok(Outcome::Written { object, bytes, deleted }) => {
+                println!("platform backup written: {object} ({bytes} bytes); {deleted} older deleted");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("platform-backup: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// `oxarium-backend recover --backup-time <RFC 3339> [--registry-was <host>]` (self-host.md
+/// "Getting a server back"): after `pg_restore` of a platform backup, before the first start.
+/// Prints what it did as JSON.
+/// Exit 0: done (or done before for this backup); 1: failed, nothing changed; 2: usage.
+fn recover() -> ExitCode {
+    use time::format_description::well_known::Rfc3339;
+    const USAGE: &str = "usage: oxarium-backend recover --backup-time <RFC 3339> [--registry-was <host>]";
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (at, registry_was) = match args.as_slice() {
+        ["--backup-time", at] => (*at, None),
+        ["--backup-time", at, "--registry-was", host] => (*at, Some(*host)),
+        _ => return usage(USAGE),
+    };
+    let Ok(backup_time) = time::OffsetDateTime::parse(at, &Rfc3339) else { return usage(USAGE) };
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    runtime.block_on(async {
+        let db = match connect(&config, Duration::from_secs(30)).await {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("recover: database: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        // The restored dump is at the backup's last migration: this release's migrations and the
+        // runtime role's grants (the installer restores without owners and grants) first.
+        if let Err(err) = prepare_database(&config, &db, Duration::from_secs(30)).await {
+            eprintln!("recover: {err}");
+            return ExitCode::FAILURE;
+        }
+        let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
+        match oxarium_backend::platform_backup::recover::recover(&config, &db, backup_time, registry_was).await {
+            Ok(done) => {
+                if let Some(err) = &done.owner_error {
+                    eprintln!("recover: platform/owner.json not written ({err}); the first backup run writes it");
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "epoch": done.epoch,
+                        "again": done.again,
+                        "nodes_removed": done.nodes,
+                        "databases_restoring": done.databases,
+                        "no_backup": done.no_backup,
+                        "operations_ended": done.ended,
+                        "image_lost": done.image_lost,
+                    })
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("recover: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// `oxarium-backend platform-open --key <file> (--file <object> | --download <file> [--at <RFC 3339>])
+/// [--extract <dir>]` (self-host.md "Getting a server back", step 1): reads a platform backup
+/// whole, every chunk checked, and prints its meta.json and entries as JSON; `--download` takes
+/// the newest object (at or before `--at`) from the bucket of `BACKUP_S3_*` first. With
+/// `--extract`, then a second read writes the entries into that new directory. Exit 0: whole and
+/// opened; 1: refused or unreadable (nothing extracted); 2: usage.
+fn platform_open() -> ExitCode {
+    use oxarium_backend::platform_backup::{open, run};
+    use time::format_description::well_known::Rfc3339;
+    const USAGE: &str = "usage: oxarium-backend platform-open --key <file> (--file <object> | --download <file> \
+                         [--at <RFC 3339>]) [--extract <dir>]";
+    let (mut key, mut file, mut download, mut at, mut extract) = (None, None, None, None, None);
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        let Some(value) = args.next() else { return usage(USAGE) };
+        match flag.as_str() {
+            "--key" => key = Some(std::path::PathBuf::from(value)),
+            "--file" => file = Some(std::path::PathBuf::from(value)),
+            "--download" => download = Some(std::path::PathBuf::from(value)),
+            "--extract" => extract = Some(std::path::PathBuf::from(value)),
+            "--at" => match time::OffsetDateTime::parse(&value, &Rfc3339) {
+                Ok(t) => at = Some(t),
+                Err(_) => return usage(USAGE),
+            },
+            _ => return usage(USAGE),
+        }
+    }
+    let Some(key) = key else { return usage(USAGE) };
+    if file.is_some() == download.is_some() || (at.is_some() && download.is_none()) {
+        return usage(USAGE);
+    }
+    let key = match run::read_key(&key) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("platform-open: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let (path, object) = match (file, download) {
+        (Some(file), _) => (file, None),
+        (None, Some(target)) => {
+            let mut errors = Vec::new();
+            let storage = oxarium_backend::config::backup_storage(&|name| std::env::var(name).ok(), &mut errors);
+            let Some(storage) = storage.filter(|_| errors.is_empty()) else {
+                eprintln!("platform-open: the bucket (BACKUP_S3_*): {}", errors.join("; "));
+                return ExitCode::from(2);
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("cannot start the async runtime: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let fetched = runtime.block_on(async {
+                let s3 = oxarium_backend::db::s3::S3Client::new(&storage, fleet::tls::provider())
+                    .map_err(|e| format!("bucket: {e}"))?;
+                let object = open::pick(&s3, at).await?;
+                open::fetch(&s3, &object, &target).await?;
+                Ok::<_, String>(object)
+            });
+            match fetched {
+                Ok(object) => (target, Some(object)),
+                Err(err) => {
+                    eprintln!("platform-open: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (None, None) => return usage(USAGE),
+    };
+    let checked = match open::check(&path, &key, object.as_deref()) {
+        Ok(checked) => checked,
+        Err(err) => {
+            eprintln!("platform-open: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(dir) = &extract
+        && let Err(err) = open::extract(&path, &key, dir)
+    {
+        eprintln!("platform-open: {err}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "object": object,
+            "file": path.display().to_string(),
+            "meta": checked.meta,
+            "entries": checked.entries.iter().map(|(n, l)| serde_json::json!({ "name": n, "bytes": l })).collect::<Vec<_>>(),
+            "extracted": extract.map(|d| d.display().to_string()),
+        })
+    );
+    ExitCode::SUCCESS
+}
+
+/// `oxarium-backend recovery-key (--new <file> | --show <file>)` (self-host.md "The recovery key"):
+/// `--new` makes a key and writes its text form to a new file (0600, never over one) and prints
+/// its id; `--show` prints the text form of a key file (also of one with the 32 raw bytes).
+fn recovery_key() -> ExitCode {
+    use oxarium_backend::platform_backup::{RecoveryKey, run};
+    const USAGE: &str = "usage: oxarium-backend recovery-key (--new <file> | --show <file>)";
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    match args.as_slice() {
+        [flag, file] if flag == "--new" => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let key = match RecoveryKey::generate() {
+                Ok(key) => key,
+                Err(err) => {
+                    eprintln!("recovery-key: no random bytes: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let written =
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file).and_then(|mut f| {
+                    f.write_all(format!("{}\n", key.to_text()).as_bytes())?;
+                    f.sync_all()
+                });
+            match written {
+                Ok(()) => {
+                    println!("{}", key.id_hex());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("recovery-key: {file}: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [flag, file] if flag == "--show" => match run::read_key(std::path::Path::new(file)) {
+            Ok(key) => {
+                println!("{}", key.to_text());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("recovery-key: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => usage(USAGE),
+    }
+}
+
+fn usage(text: &str) -> ExitCode {
+    eprintln!("{text}");
+    ExitCode::from(2)
 }
 
 /// `oxarium-backend cloud-switch [--dry-run]` (cloud-operations.md section 6): checks the
@@ -275,8 +610,11 @@ async fn run(config: Config) -> Result<(), String> {
             Err(err) => tracing::warn!(error = %err, "self-hosted restore window not applied (next start)"),
         }
         tracing::info!("managed databases enabled");
+        if state.config.databases.backup.is_none() {
+            tracing::warn!("no backup storage: databases have no backups (`oxa settings storage`, or BACKUP_S3_*)");
+        }
     } else {
-        tracing::info!("managed databases disabled (set POSTGRES_IMAGE, ROUTER_IMAGE and BACKUP_S3_*)");
+        tracing::info!("managed databases disabled (set POSTGRES_IMAGE and ROUTER_IMAGE)");
     }
     if state.config.compute.enabled() {
         oxarium_backend::compute::startup(&state).await?;

@@ -105,10 +105,12 @@ pub async fn resync(state: &AppState) {
 const NODES: u8 = 1;
 const DATABASE_ROUTES: u8 = 2;
 const HTTP_ROUTES: u8 = 4;
+/// Whether the DB routers our own connections go through are still there.
+const ROUTERS: u8 = 8;
 /// Which projects have the Data API on: only on a NOTIFY and after a lost connection, never on the
 /// timer (no query while nothing changes).
-const DATA_PROJECTS: u8 = 8;
-const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES;
+const DATA_PROJECTS: u8 = 16;
+const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES | ROUTERS;
 
 /// Re-reads asked for by the LISTEN loop. They wait for a background turn
 /// (`turns.rs`), so they run in a task of their own, one at a time: the loop
@@ -135,6 +137,10 @@ impl Rereads {
                 continue;
             }
             let _turn = state.turns.take("LISTEN re-reads").await;
+            // First: a replaced router ends within seconds.
+            if what & ROUTERS != 0 {
+                state.wsdb.follow_routers(state).await;
+            }
             if what & NODES != 0 {
                 resync(state).await;
             }
@@ -189,6 +195,7 @@ pub async fn run_listener(state: AppState) {
         let channels = [
             repo::fleet::GENERATION_CHANNEL,
             repo::fleet::SCHEDULER_CHANNEL,
+            repo::fleet::ROUTERS_CHANNEL,
             repo::databases::ROUTES_CHANNEL,
             repo::compute::HTTP_ROUTES_CHANNEL,
             repo::webhooks::WEBHOOKS_CHANNEL,
@@ -208,6 +215,8 @@ pub async fn run_listener(state: AppState) {
                     Ok(Some(notification)) => {
                         if notification.channel() == repo::fleet::SCHEDULER_CHANNEL {
                             state.fleet.kick_scheduler();
+                        } else if notification.channel() == repo::fleet::ROUTERS_CHANNEL {
+                            rereads.ask(ROUTERS);
                         } else if notification.channel() == repo::webhooks::WEBHOOKS_CHANNEL {
                             state.webhooks.kick();
                         } else if notification.channel() == crate::service::data_revocations::PROJECTS_CHANNEL {
@@ -223,9 +232,10 @@ pub async fn run_listener(state: AppState) {
                                 Err(_) => rereads.ask(HTTP_ROUTES),
                             }
                         } else if notification.payload() == "*" {
-                            rereads.ask(NODES);
+                            rereads.ask(NODES | ROUTERS);
                         } else {
                             state.fleet.hub.publish_all(&parse_payload(notification.payload()));
+                            rereads.ask(ROUTERS);
                         }
                     }
                     Ok(None) => {

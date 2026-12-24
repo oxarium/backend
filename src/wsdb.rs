@@ -17,10 +17,14 @@
 //!   Workspace DB and `total` overall; idle ones are reused, and closed
 //!   after [`IDLE_FOR`] by [`WsDb::prune`] or to make room for another
 //!   workspace.
+//!
+//! A DB router that was replaced ends its sessions after seconds, in the
+//! middle of whatever they do. [`WsDb::follow_routers`] hears of it before,
+//! and its connections serve no new request.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -70,6 +74,10 @@ const PREVIEW_VIEW: &str = "SELECT set_config('oxarium.accounts', 'preview', tru
 pub const IDLE_FOR: Duration = Duration::from_secs(30);
 /// How long a caller waits for a connection before `503`.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the connections through a router that was replaced still serve. Its agent tells it to
+/// stop within a good second. Until then it and the new one both take new connections, and nobody
+/// knows which one did; from then on it goes on for 6 s.
+pub const REPLACED_FOR: Duration = Duration::from_secs(2);
 /// Rows one statement may answer (lists page with `LIMIT`, far below this).
 const MAX_ROWS: usize = 10_000;
 const DATABASE_NAME: &str = "postgres";
@@ -178,8 +186,35 @@ macro_rules! params {
 
 type Wire = PgConn<TlsStream<TcpStream>>;
 
+/// A DB router that connections go through: one generation of its instance.
+struct Via {
+    generation: i64,
+    /// When it was found to be replaced.
+    replaced: OnceLock<Instant>,
+}
+
+impl Via {
+    fn new(generation: i64) -> Arc<Self> {
+        Arc::new(Self { generation, replaced: OnceLock::new() })
+    }
+
+    fn mark_replaced(&self) {
+        self.replaced.get_or_init(Instant::now);
+    }
+
+    fn replaced_within(&self, time: Duration) -> bool {
+        self.replaced.get().is_some_and(|at| at.elapsed() < time)
+    }
+
+    /// Whether its connections serve no new request any more.
+    fn ends(&self) -> bool {
+        self.replaced.get().is_some() && !self.replaced_within(REPLACED_FOR)
+    }
+}
+
 struct Idle {
     wire: Wire,
+    via: Arc<Via>,
     since: Instant,
     /// Its share of the instance-wide bound.
     slot: OwnedSemaphorePermit,
@@ -190,6 +225,20 @@ struct Pool {
     idle: Mutex<Vec<Idle>>,
     permits: Arc<Semaphore>,
     counts: Arc<Counts>,
+}
+
+impl Pool {
+    /// An idle connection for the next caller. One that its other side ended meanwhile (the
+    /// database restarted) or is about to end (its router was replaced) would fail that caller: it
+    /// is dropped, like one idle for too long.
+    fn reuse(&self) -> Option<Idle> {
+        loop {
+            let mut idle = lock(&self.idle).pop()?;
+            if idle.since.elapsed() < IDLE_FOR && !idle.via.ends() && idle.wire.quiet() {
+                return Some(idle);
+            }
+        }
+    }
 }
 
 /// Round trips sent and transactions that wrote, since start: the cost of
@@ -218,6 +267,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Every pool of this replica.
 pub struct WsDb {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
+    /// The routers in use, by instance.
+    routers: Mutex<HashMap<Uuid, Arc<Via>>>,
     per_workspace: usize,
     total: Arc<Semaphore>,
     counts: Arc<Counts>,
@@ -227,6 +278,7 @@ impl WsDb {
     pub fn new(per_workspace: usize, total: usize) -> Self {
         Self {
             pools: Mutex::new(HashMap::new()),
+            routers: Mutex::default(),
             per_workspace: per_workspace.max(1),
             total: Arc::new(Semaphore::new(total.max(1))),
             counts: Arc::default(),
@@ -260,15 +312,63 @@ impl WsDb {
         (!idle.is_empty()).then(|| idle.remove(0))
     }
 
-    /// Closes connections idle for longer than [`IDLE_FOR`] and forgets
-    /// pools nobody uses (the maintenance job, once a minute).
+    /// Closes connections idle for longer than [`IDLE_FOR`] or through a
+    /// replaced router, and forgets pools nobody uses (the maintenance job,
+    /// once a minute).
     pub fn prune(&self) {
         let mut pools = lock(&self.pools);
         pools.retain(|_, pool| {
             let mut idle = lock(&pool.idle);
-            idle.retain(|conn| conn.since.elapsed() < IDLE_FOR);
+            idle.retain(|conn| conn.since.elapsed() < IDLE_FOR && !conn.via.ends());
             !idle.is_empty() || Arc::strong_count(pool) > 1
         });
+    }
+
+    /// What a connection just opened goes through. Until a replaced router has stopped to listen
+    /// that may still be the old one: such a connection ends with those opened before.
+    fn via(&self, router: Uuid, generation: i64) -> Arc<Via> {
+        let mut routers = lock(&self.routers);
+        let known = routers.entry(router).or_insert_with(|| Via::new(generation));
+        if generation < known.generation {
+            // It took long to open, and the router was replaced meanwhile.
+            let old = Via::new(generation);
+            old.mark_replaced();
+            return old;
+        }
+        if generation > known.generation {
+            known.mark_replaced();
+            if known.ends() {
+                *known = Via::new(generation);
+            }
+        }
+        known.clone()
+    }
+
+    /// Looks which of the routers in use were replaced meanwhile, by a new instance or by a new
+    /// generation of theirs: after every change of a node's desired state and when a router began
+    /// to run, whichever replica heard of it (`fleet/hub.rs`). Without connections it asks nothing.
+    pub async fn follow_routers(&self, state: &AppState) {
+        let used: Vec<Uuid> = {
+            let mut routers = lock(&self.routers);
+            // A replaced one stays known for a while: a connection through it may just be opening.
+            routers.retain(|_, via| Arc::strong_count(via) > 1 || via.replaced_within(IDLE_FOR));
+            routers.iter().filter(|(_, via)| via.replaced.get().is_none()).map(|(id, _)| *id).collect()
+        };
+        if used.is_empty() {
+            return;
+        }
+        match crate::repo::databases::serving_generations(&state.db, &used).await {
+            Ok(placed) => {
+                let placed: HashMap<Uuid, i64> = placed.into_iter().collect();
+                let routers = lock(&self.routers);
+                for (id, via) in used.iter().filter_map(|id| routers.get_key_value(id)) {
+                    if placed.get(id).is_none_or(|serving| *serving > via.generation) {
+                        via.mark_replaced();
+                    }
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "looking for replaced database routers failed"),
+        }
     }
 
     /// Pipelines sent and transactions that wrote and ended, over every
@@ -302,15 +402,9 @@ impl WsDb {
             .await
             .map_err(|_| waited("connection of this workspace"))?
             .map_err(|_| DbError::Unavailable("pool closed".into()))?;
-        loop {
-            let reused = lock(&pool.idle).pop();
-            match reused {
-                Some(idle) if idle.since.elapsed() < IDLE_FOR => {
-                    return Ok(Conn { wire: Some(idle.wire), slot: Some(idle.slot), pool, permit: Some(permit) });
-                }
-                Some(_) => continue,
-                None => break,
-            }
+        if let Some(idle) = pool.reuse() {
+            let Idle { wire, via, slot, .. } = idle;
+            return Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) });
         }
         let slot = match self.total.clone().try_acquire_owned() {
             Ok(slot) => slot,
@@ -323,32 +417,33 @@ impl WsDb {
                     .map_err(|_| DbError::Unavailable("pool closed".into()))?
             }
         };
-        let wire = tokio::time::timeout(ACQUIRE_TIMEOUT, open(state, db_ref))
+        let (wire, via) = tokio::time::timeout(ACQUIRE_TIMEOUT, self.open(state, db_ref))
             .await
             .map_err(|_| waited("answer from the database router"))??;
-        Ok(Conn { wire: Some(wire), slot: Some(slot), pool, permit: Some(permit) })
+        Ok(Conn { wire: Some(wire), via, slot: Some(slot), pool, permit: Some(permit) })
+    }
+
+    async fn open(&self, state: &AppState, db_ref: &str) -> DbResult<(Wire, Arc<Via>)> {
+        let role = crate::db::spec::PLATFORM_ROLE;
+        let routed = control::connect_any(state, &control::trusted_preamble(db_ref, role))
+            .await
+            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+        let via = self.via(routed.router, routed.generation);
+        let mut wire = PgConn::new(routed.stream);
+        let user = format!("{role}.{db_ref}");
+        wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
+            .await
+            .map_err(|e| DbError::Unavailable(e.to_string()))?;
+        // The DB router gives a platform session a server connection of its own for as long as it lives, so a
+        // statement named on it stays there: each is parsed and planned once, not at every call.
+        wire.name_statements();
+        Ok((wire, via))
     }
 }
 
-async fn open(state: &AppState, db_ref: &str) -> DbResult<Wire> {
-    let role = crate::db::spec::PLATFORM_ROLE;
-    let stream = control::connect_any(state, &control::trusted_preamble(db_ref, role))
-        .await
-        .map_err(|e| DbError::Unavailable(e.to_string()))?;
-    let mut wire = PgConn::new(stream);
-    let user = format!("{role}.{db_ref}");
-    wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
-        .await
-        .map_err(|e| DbError::Unavailable(e.to_string()))?;
-    // The DB router gives a platform session a server connection of its own for as long as it lives, so a
-    // statement named on it stays there: each is parsed and planned once, not at every call.
-    wire.name_statements();
-    Ok(wire)
-}
-
 /// A checked-out connection; it returns to its pool when dropped, unless it
-/// broke or was left inside a transaction (then it is closed, which rolls
-/// the transaction back).
+/// broke, was left inside a transaction (then it is closed, which rolls
+/// the transaction back) or goes through a router that was replaced.
 ///
 /// A request whose client goes away is dropped in the middle of its query,
 /// and what that query answers must not reach the next request
@@ -358,6 +453,7 @@ async fn open(state: &AppState, db_ref: &str) -> DbResult<Wire> {
 /// its slot and its workspace's permit, so the bounds hold.
 pub struct Conn {
     wire: Option<Wire>,
+    via: Arc<Via>,
     slot: Option<OwnedSemaphorePermit>,
     pool: Arc<Pool>,
     permit: Option<OwnedSemaphorePermit>,
@@ -369,8 +465,12 @@ const SETTLE_FOR: Duration = Duration::from_secs(5);
 impl Drop for Conn {
     fn drop(&mut self) {
         let (Some(mut wire), Some(slot)) = (self.wire.take(), self.slot.take()) else { return };
+        if self.via.ends() {
+            return;
+        }
+        let via = self.via.clone();
         if wire.tx_status == TxStatus::Idle {
-            lock(&self.pool.idle).push(Idle { wire, since: Instant::now(), slot });
+            lock(&self.pool.idle).push(Idle { wire, via, since: Instant::now(), slot });
             return;
         }
         if !wire.settles() {
@@ -382,7 +482,7 @@ impl Drop for Conn {
             let settled = tokio::time::timeout(SETTLE_FOR, wire.settle()).await;
             if matches!(settled, Ok(Ok(()))) && wire.tx_status == TxStatus::Idle {
                 pool.counts.settled.fetch_add(1, Ordering::Relaxed);
-                lock(&pool.idle).push(Idle { wire, since: Instant::now(), slot });
+                lock(&pool.idle).push(Idle { wire, via, since: Instant::now(), slot });
             }
             drop(permit);
         });
@@ -521,6 +621,27 @@ mod tests {
         );
         let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).ok();
         assert_eq!(params![at], vec![Some("2027-01-15T08:00:00Z".to_owned())]);
+    }
+
+    /// Until a replaced router has stopped to listen, nobody knows which one took a connection.
+    #[test]
+    fn a_connection_opened_while_a_router_is_replaced_ends_with_the_old_ones() {
+        let (db, router) = (WsDb::new(1, 1), Uuid::nil());
+        let first = db.via(router, 1);
+        assert!(Arc::ptr_eq(&first, &db.via(router, 1)));
+        assert!(first.replaced.get().is_none());
+
+        assert!(Arc::ptr_eq(&first, &db.via(router, 2)), "the second one runs, the first may still listen");
+        assert!(first.replaced.get().is_some() && !first.ends());
+
+        let ended = Via { generation: 1, replaced: OnceLock::from(Instant::now() - REPLACED_FOR) };
+        lock(&db.routers).insert(router, Arc::new(ended));
+        let second = db.via(router, 2);
+        assert!(second.generation == 2 && Arc::ptr_eq(&second, &db.via(router, 2)));
+
+        let late = db.via(router, 1);
+        assert!(late.replaced.get().is_some(), "dialled before the second one ran");
+        assert!(second.replaced.get().is_none());
     }
 
     #[test]

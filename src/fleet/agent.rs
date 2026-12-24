@@ -875,6 +875,9 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     if schedule {
         repo::fleet::notify_scheduler(&mut tx).await?;
     }
+    if changed.router_runs {
+        repo::fleet::notify_routers(&mut tx).await?;
+    }
     let effects = Effects {
         bumped,
         kick: schedule,

@@ -997,7 +997,11 @@ async fn settings_and_health_follow_the_projects_settings() {
 
     let (app, owner) = (&site.stack.app, &site.stack.owner);
     let set = json!({ "api_auth": { "signup": "closed", "confirm_email": false, "anonymous": true } });
-    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let view = app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await;
+    view.assert(StatusCode::OK, "");
+    // The console shows what an app gives supabase-js.
+    let client = json!({ "url": format!("https://{host}"), "publishable_key": site.a });
+    assert_eq!(view.body["api"], client, "{}", view.text);
     let r = site.call(&host, Method::GET, "/auth/v1/settings", &[("apikey", site.a.as_str())], None).await;
     assert_eq!(r.body["disable_signup"], true, "{}", r.text);
     assert_eq!(r.body["mailer_autoconfirm"], true);

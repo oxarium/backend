@@ -2,14 +2,17 @@
 //! workspace's sign-in settings, each project's OIDC client settings, and
 //! the secret keys of project backends.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::config::{is_domain_name, is_mail_from};
-use crate::crypto::{Aad, new_secret_key, sha256};
+use crate::compute::spec;
+use crate::config::{Config, is_domain_name, is_mail_from};
+use crate::crypto::{Aad, Keyring, new_secret_key, sha256};
 use crate::effects::Effects;
 use crate::enduser::{self, Method};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
@@ -100,8 +103,7 @@ pub struct WorkspaceAuth {
     /// auth.md "Sign-in providers": Google first, then the others by key.
     pub providers: Vec<Value>,
     pub sender: SenderView,
-    /// Not in `openapi.yaml`'s `WorkspaceAuth` yet (auth.md "Email" names
-    /// the setting): mail users who sign in from a new browser.
+    /// Mail users who sign in from a new browser.
     pub notify_new_device: bool,
     pub users: UserCounts,
     /// auth.md "Readiness": `preparing`, `ready` or `failed`; `None` while off.
@@ -131,8 +133,8 @@ pub struct SenderUpdate {
     pub smtp_password: Option<String>,
 }
 
-/// The whole document: a field left out returns to its default; only the
-/// write-only secrets are kept when left out.
+/// The whole document: a field left out returns to its default, except those
+/// that say otherwise and the write-only secrets, which are kept.
 #[derive(Debug, Default, Deserialize)]
 pub struct WorkspaceAuthUpdate {
     pub enabled: Option<bool>,
@@ -142,6 +144,8 @@ pub struct WorkspaceAuthUpdate {
     pub methods: Option<MethodsUpdate>,
     pub google: Option<GoogleUpdate>,
     pub sender: Option<SenderUpdate>,
+    /// Left out, it stays: a client that does not know it must not turn a
+    /// security mail off.
     pub notify_new_device: Option<bool>,
     /// The list replaces the stored one; left out, the stored one stays
     /// (older clients do not send it).
@@ -414,7 +418,7 @@ fn apply_update(
     row.google_secret_sealed.clone_from(&current.google_secret_sealed);
 
     row.enabled = req.enabled.unwrap_or(false);
-    row.notify_new_device = req.notify_new_device.unwrap_or(false);
+    row.notify_new_device = req.notify_new_device.unwrap_or(current.notify_new_device);
     if req.custom_domain.is_some() {
         // The domain flow of a sign-in host is not built yet.
         err("custom_domain", "not_supported");
@@ -518,12 +522,12 @@ fn has_users(row: &WorkspaceAuthRow) -> bool {
 
 async fn write_managed(
     conn: &mut PgConnection,
-    state: &AppState,
+    keyring: &Keyring,
     environment_id: Uuid,
     key: &str,
     value: &str,
 ) -> AppResult<()> {
-    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
+    let sealed = keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
     repo::variables::upsert_managed(conn, environment_id, key, &sealed).await?;
     Ok(())
 }
@@ -540,7 +544,7 @@ async fn issue_secret_key(
     let key = new_secret_key()?;
     repo::enduser::insert_secret_key(&mut *conn, workspace_id, project_id, environment_id, &sha256(key.as_bytes()))
         .await?;
-    write_managed(conn, state, environment_id, VAR_SECRET_KEY, &key).await?;
+    write_managed(conn, &state.keyring, environment_id, VAR_SECRET_KEY, &key).await?;
     Ok(key)
 }
 
@@ -555,12 +559,40 @@ async fn provision_environment(
     environment_id: Uuid,
     issuer: &str,
 ) -> AppResult<()> {
-    write_managed(conn, state, environment_id, VAR_ISSUER, issuer).await?;
-    write_managed(conn, state, environment_id, VAR_CLIENT_ID, project_ref).await?;
+    write_managed(conn, &state.keyring, environment_id, VAR_ISSUER, issuer).await?;
+    write_managed(conn, &state.keyring, environment_id, VAR_CLIENT_ID, project_ref).await?;
     if !repo::enduser::has_secret_key(&mut *conn, environment_id).await? {
         issue_secret_key(conn, state, workspace_id, project_id, environment_id).await?;
     }
     Ok(())
+}
+
+/// The server's names changed (a restore under other ones): `OXARIUM_AUTH_ISSUER` names the
+/// sign-in pages' new address in every environment and in what its running releases took, which
+/// have it from their next start on. Returns how many environments changed.
+pub async fn rename_issuers(conn: &mut PgConnection, config: &Config, keyring: &Keyring) -> AppResult<usize> {
+    let mut renamed = 0;
+    for (environment_id, key_id, blob, slug) in repo::variables::managed_everywhere(&mut *conn, VAR_ISSUER).await? {
+        let Some(issuer) = enduser::issuer(config, &slug) else { continue };
+        if keyring.open(&key_id, &blob, Aad::Variable { environment_id, key: VAR_ISSUER })? == issuer.as_bytes() {
+            continue;
+        }
+        write_managed(conn, keyring, environment_id, VAR_ISSUER, &issuer).await?;
+        for (deployment_id, key_id, blob) in repo::compute::running_envs(&mut *conn, environment_id).await? {
+            let mut plain = keyring.open(&key_id, &blob, Aad::DeploymentEnv { deployment_id })?;
+            let taken = serde_json::from_slice::<BTreeMap<String, String>>(&plain);
+            plain.fill(0);
+            let mut env = taken.map_err(AppError::internal)?;
+            if let Some(value) = env.get_mut(VAR_ISSUER) {
+                value.clone_from(&issuer);
+                let sealed = spec::seal_env(keyring, deployment_id, &env)?;
+                repo::compute::put_deployment_env(&mut *conn, deployment_id, &sealed).await?;
+            }
+        }
+        repo::compute::variable_followed(&mut *conn, environment_id).await?;
+        renamed += 1;
+    }
+    Ok(renamed)
 }
 
 /// A provider (a method, the Google client), the sender (address and mail server) or the sign-in
@@ -810,6 +842,7 @@ pub struct ProjectAuth {
     pub project_id: Uuid,
     pub enabled: bool,
     pub login_url: Option<String>,
+    pub api: ProjectApi,
     pub methods: Methods,
     pub disabled_methods: Vec<String>,
     pub branding: Branding,
@@ -820,6 +853,14 @@ pub struct ProjectAuth {
     pub state: Option<&'static str>,
     pub state_reason: Option<&'static str>,
     pub api_auth: ProjectApiAuth,
+}
+
+/// What an app gives supabase-js: `createClient(url, publishable_key)`.
+#[derive(Debug, Serialize)]
+pub struct ProjectApi {
+    /// Production's API host; null while it is not served.
+    pub url: Option<String>,
+    pub publishable_key: String,
 }
 
 /// What the project's API host allows (auth.md "Phase A client calls (A4)").
@@ -929,10 +970,15 @@ async fn project_view(state: &AppState, row: &ProjectAuthRow) -> AppResult<Proje
     let issuer = settings.enabled.then(|| enduser::issuer(&state.config, &workspace.slug)).flatten();
     let automatic = enduser::clients::automatic_uris(state, row).await?;
     let (ready, reason) = readiness(state, row.workspace_id, settings.enabled).await?;
+    let api_label = repo::data_api::api_label(&state.db, row.project_id).await?;
     Ok(ProjectAuth {
         project_id: row.project_id,
         enabled: settings.enabled,
         login_url: issuer.as_deref().map(|issuer| enduser::project_login_url(issuer, &row.project_ref)),
+        api: ProjectApi {
+            url: api_label.and_then(|label| enduser::api_url(&state.config, &label)),
+            publishable_key: row.project_ref.clone(),
+        },
         methods: Methods::of(&settings).without(&row.disabled_methods),
         disabled_methods: row.disabled_methods.clone(),
         branding: Branding::of(row),

@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::compute::config::ServiceConfig;
-use crate::crypto::Aad;
+use crate::crypto::{Aad, Keyring};
 use crate::domain::{EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -27,6 +27,9 @@ const HEALTH_FAILURE_THRESHOLD: u32 = 3;
 pub struct Routers {
     pub http: Vec<String>,
     pub db: Vec<String>,
+    /// Self-hosted: the server's own address, where its HTTP router answers everybody. The public
+    /// names an app calls from its server side lead there at once ([`SpecInput::own_names`]).
+    pub edge: Option<String>,
 }
 
 impl Routers {
@@ -34,6 +37,7 @@ impl Routers {
     pub fn stored(&self) -> Vec<String> {
         let mut out: Vec<String> = self.http.iter().map(|a| format!("http:{a}")).collect();
         out.extend(self.db.iter().map(|a| format!("db:{a}")));
+        out.extend(self.edge.iter().map(|a| format!("edge:{a}")));
         out
     }
 
@@ -72,6 +76,11 @@ pub struct SpecInput<'a> {
     pub sandbox: &'a str,
     /// Names of the environment's routed services (`<name>.internal`).
     pub internal_services: &'a [String],
+    /// Public names that lead to this server (its project's API, its workspace's sign-in host, the
+    /// environment's public services, the console). By DNS they lead to the server's public address,
+    /// which on a server behind address translation is not its own: whether the provider sends such
+    /// a packet back is the provider's choice.
+    pub own_names: &'a [String],
     pub routers: &'a Routers,
 }
 
@@ -119,6 +128,9 @@ pub fn build(i: &SpecInput<'_>) -> Value {
     }
     if let Some(router) = Routers::pick(&i.routers.db, i.instance_id) {
         hosts.insert(DB_HOST.to_owned(), json!(router));
+    }
+    if let Some(edge) = &i.routers.edge {
+        hosts.extend(i.own_names.iter().map(|name| (name.clone(), json!(edge))));
     }
     let mut egress: Vec<&String> = i.routers.http.iter().chain(i.routers.db.iter()).collect();
     egress.sort();
@@ -174,12 +186,12 @@ pub fn env_source(spec: &Value) -> Option<Uuid> {
 
 /// Seals the variables a release takes (a JSON object of key → value).
 pub fn seal_env(
-    state: &AppState,
+    keyring: &Keyring,
     deployment_id: Uuid,
     env: &BTreeMap<String, String>,
 ) -> AppResult<crate::crypto::Sealed> {
     let mut plain = serde_json::to_vec(env).map_err(AppError::internal)?;
-    let sealed = state.keyring.seal(&plain, Aad::DeploymentEnv { deployment_id });
+    let sealed = keyring.seal(&plain, Aad::DeploymentEnv { deployment_id });
     plain.fill(0);
     sealed
 }
@@ -284,6 +296,7 @@ mod tests {
             sleep_after_s: Some(300),
             sandbox: "gvisor",
             internal_services: names,
+            own_names: names,
             routers,
         }
     }
@@ -291,7 +304,7 @@ mod tests {
     #[test]
     fn api_spec_has_every_contract_field() {
         let config = ServiceConfig::default();
-        let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()] };
+        let routers = Routers { http: vec!["10.90.0.3".into()], db: vec!["10.90.0.4".into()], edge: None };
         let names = vec!["api".to_owned(), "web".to_owned()];
         let spec = build(&input(&config, &routers, &names, ServiceKind::Api));
         assert_eq!(spec["sandbox"], "gvisor");
@@ -319,6 +332,26 @@ mod tests {
         assert!(spec.get("image_pull").is_none());
         assert!(spec.get("command").is_none());
         assert_eq!(env_source(&spec), Some(Uuid::from_u128(5)));
+    }
+
+    /// Only a self-hosted server has an `edge`: its public names lead to its own address.
+    #[test]
+    fn the_servers_own_names_lead_to_itself() {
+        let config = ServiceConfig::default();
+        let names = vec!["p4k9x2m7qa.apps.example.com".to_owned(), "console.example.com".to_owned()];
+        let routers = |edge| Routers { http: vec!["10.90.0.3".into()], db: Vec::new(), edge };
+        let (cloud, own) = (routers(None), routers(Some("172.31.4.7".to_owned())));
+        let hosts = |routers| {
+            let input = input(&config, routers, &names, ServiceKind::Api);
+            build(&SpecInput { internal_services: &[], ..input })["hosts"].clone()
+        };
+        assert_eq!(hosts(&cloud), json!({}));
+        assert_eq!(
+            hosts(&own),
+            json!({ "p4k9x2m7qa.apps.example.com": "172.31.4.7", "console.example.com": "172.31.4.7" })
+        );
+        // A changed address reaches every environment (`fleet_state.app_routers`).
+        assert_ne!(own.stored(), cloud.stored());
     }
 
     #[test]

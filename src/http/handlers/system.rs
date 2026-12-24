@@ -5,6 +5,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 
+use crate::config::Edition;
 use crate::models::Meta;
 use crate::state::AppState;
 
@@ -12,8 +13,8 @@ pub const FEATURES: &[&str] =
     &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet", "alerts"];
 
 /// `FEATURES`, plus `databases` with managed databases configured
-/// (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`) and `compute` with
-/// compute configured (`APPS_DOMAIN`, `HTTP_ROUTER_IMAGE`).
+/// (`POSTGRES_IMAGE`, `ROUTER_IMAGE`; their backups need `BACKUP_S3_*`) and
+/// `compute` with compute configured (`APPS_DOMAIN`, `HTTP_ROUTER_IMAGE`).
 pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     let mut features = FEATURES.to_vec();
     if config.databases.enabled() {
@@ -43,6 +44,10 @@ pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     }
     if config.platform.enabled {
         features.push("platform_billing");
+    }
+    // The platform's own backup: for whoever runs the server (self-host.md).
+    if config.console.edition == Edition::SelfHost {
+        features.push("instance_backups");
     }
     features
 }

@@ -146,8 +146,8 @@ fn row_count(result: &StatementResult) -> i64 {
 pub(crate) type Conn = PgConn<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
 
 pub(crate) async fn open(state: &AppState, db_ref: &str, role: &str) -> AppResult<Conn> {
-    let stream = control::connect_any(state, &control::trusted_preamble(db_ref, role)).await?;
-    let mut conn = PgConn::new(stream);
+    let routed = control::connect_any(state, &control::trusted_preamble(db_ref, role)).await?;
+    let mut conn = PgConn::new(routed.stream);
     let user = format!("{role}.{db_ref}");
     conn.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-console")], None)
         .await

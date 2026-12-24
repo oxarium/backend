@@ -648,10 +648,15 @@ pub async fn set_backup_storage(
     .map(|_| ())
 }
 
-pub async fn due_for_purge(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+/// Deleted databases past their retention. Without the storage (`storage: false`) only those that
+/// never had a backup: the others wait until theirs can be deleted.
+pub async fn due_for_purge(db: impl PgExecutor<'_>, storage: bool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM databases WHERE status = 'deleting' AND purge_after <= now() ORDER BY purge_after LIMIT $1",
+        "SELECT id FROM databases d WHERE status = 'deleting' AND purge_after <= now() \
+            AND ($1 OR NOT EXISTS (SELECT 1 FROM database_backups b WHERE b.database_id = d.id)) \
+          ORDER BY purge_after LIMIT $2",
     )
+    .bind(storage)
     .bind(limit)
     .fetch_all(db)
     .await
@@ -1158,23 +1163,51 @@ pub async fn route_sessions(conn: &mut PgConnection) -> Result<Vec<RouteSessionR
 
 // ------------------------------------------------------------------ routers
 
-/// A running DB router's `control` listener.
+/// The generation of an instance (`i`) that serves: the reported one when it runs. Until then the
+/// one before it does, which its agent stops only after the new one has run for a moment.
+macro_rules! serving_generation {
+    () => {
+        "coalesce(i.state_generation, 0) - (i.state <> 'running')::int"
+    };
+}
+
+/// The `control` listener of a node with a DB router that serves.
 #[derive(Clone, Debug, FromRow)]
 pub struct RouterEndpoint {
-    pub instance_id: Uuid,
+    /// Newest first. While a router is replaced there are two: both listen on the port
+    /// (`SO_REUSEPORT`), and either may answer.
+    pub instance_ids: Vec<Uuid>,
+    /// Of each instance, the generation that serves.
+    pub generations: Vec<i64>,
     pub advertise_address: String,
 }
 
-pub async fn running_routers(db: impl PgExecutor<'_>) -> Result<Vec<RouterEndpoint>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT i.id AS instance_id, n.advertise_address FROM instances i \
+impl RouterEndpoint {
+    pub fn generation(&self, instance: Uuid) -> Option<i64> {
+        self.instance_ids.iter().zip(&self.generations).find(|(id, _)| **id == instance).map(|(_, g)| *g)
+    }
+}
+
+/// An instance with an earlier generation serves also while the new one is on its way.
+pub async fn serving_routers(db: impl PgExecutor<'_>) -> Result<Vec<RouterEndpoint>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT array_agg(i.id ORDER BY i.id DESC) AS instance_ids, array_agg((",
+        serving_generation!(),
+        ")::bigint ORDER BY i.id DESC) AS generations, n.advertise_address FROM instances i \
          JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
-         WHERE w.spec->>'identity' = 'db-router' AND i.state = 'running' AND n.status <> 'removed' \
-           AND n.health IN ('healthy', 'suspect') \
-         ORDER BY i.id",
-    )
+         WHERE w.spec->>'identity' = 'db-router' AND n.status <> 'removed' AND n.health IN ('healthy', 'suspect') \
+         GROUP BY n.id HAVING bool_or(i.state = 'running' OR i.created_at < i.generation_since) ORDER BY n.id",
+    ))
     .fetch_all(db)
     .await
+}
+
+/// Those of these instances that are still placed, each with the generation that serves.
+pub async fn serving_generations(db: impl PgExecutor<'_>, instances: &[Uuid]) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
+    sqlx::query_as(concat!("SELECT i.id, (", serving_generation!(), ")::bigint FROM instances i WHERE i.id = ANY($1)"))
+        .bind(instances)
+        .fetch_all(db)
+        .await
 }
 
 /// Overlay addresses (`/32`) of nodes with a placed DB router (`ingress_from`).
@@ -1368,6 +1401,33 @@ pub async fn on_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Uuid>
     .bind(node_id)
     .fetch_all(db)
     .await
+}
+
+/// Databases with an instance whose spec backs up somewhere else than `place` (`db::spec::place`;
+/// `None`: nowhere) under `databases_prefix`.
+pub async fn backed_up_elsewhere(
+    db: impl PgExecutor<'_>,
+    place: Option<&Value>,
+    databases_prefix: &str,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT d.id FROM databases d WHERE d.status <> 'deleting' AND EXISTS (\
+           SELECT 1 FROM instances i WHERE i.database_id = d.id AND i.spec #> '{backup,storage}' IS DISTINCT FROM \
+             $1::jsonb || jsonb_build_object('prefix', $2 || d.id::text || '/')) \
+         ORDER BY d.id LIMIT $3",
+    )
+    .bind(place)
+    .bind(databases_prefix)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Its backups go to another place from now on.
+pub async fn backup_place_changed(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET backup_since = now() WHERE id = $1").bind(id).execute(db).await?;
+    Ok(())
 }
 
 pub async fn instances_of(conn: &mut PgConnection, database_id: Uuid) -> Result<Vec<DbInstanceRow>, sqlx::Error> {
@@ -2198,14 +2258,15 @@ pub async fn purge_database_events(db: impl PgExecutor<'_>) -> Result<u64, sqlx:
         .map(|r| r.rows_affected())
 }
 
-/// The next database a node-loss restore takes (#43): paid first, then
-/// free, each oldest first.
+/// The next database a node-loss restore takes (#43): paid first, then free;
+/// in each the workspace databases first, which every app's sign-ins wait for;
+/// then the oldest.
 pub async fn node_lost_next(db: impl PgExecutor<'_>) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM databases \
           WHERE maintenance->>'reason' = 'node_lost' AND NOT coalesce((maintenance->>'started')::boolean, false) \
             AND status <> 'deleting' \
-          ORDER BY (tier = 'paid') DESC, created_at, id LIMIT 1",
+          ORDER BY (tier = 'paid') DESC, (kind = 'workspace') DESC, created_at, id LIMIT 1",
     )
     .fetch_optional(db)
     .await
@@ -2239,7 +2300,7 @@ pub async fn on_node_for_restore(
     sqlx::query_as(
         "SELECT d.id, d.ref, d.tier FROM databases d JOIN instances i ON i.id = d.instance_id \
           WHERE i.node_id = $1 AND d.status NOT IN ('deleting', 'archived') AND d.op IS NULL \
-          ORDER BY (d.tier = 'paid') DESC, d.created_at, d.id",
+          ORDER BY (d.tier = 'paid') DESC, (d.kind = 'workspace') DESC, d.created_at, d.id",
     )
     .bind(node_id)
     .fetch_all(db)
