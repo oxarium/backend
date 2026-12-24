@@ -1069,35 +1069,53 @@ async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
 
     // More than a free plan, within what the server has: no plan says no.
     app.patch(&path, owner, json!({ "replicas": 3, "sleep_after_s": null })).await.assert(StatusCode::OK, "");
-    // Ten of 8 GiB on a server of 8 GiB: the field that grew, what is short, how much more, how much is free.
-    let r = app
-        .patch(&path, owner, json!({ "replicas": 10, "resources": { "cpu_millis": cpu, "memory_bytes": 8_i64 << 30 } }))
-        .await;
-    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
-    let e = &r.body["errors"][0];
-    assert_eq!(
-        (e["field"].as_str(), e["code"].as_str(), e["resource"].as_str()),
-        (Some("replicas"), Some("does_not_fit"), Some("memory")),
-        "{}",
-        r.text
-    );
-    // How many of this size fit now: fewer than 3 do, and the answer is never below today's 3.
-    assert_eq!(e["limit"].as_i64(), Some(3), "{}", r.text);
-    assert!(e.get("needed").is_none() && e.get("free").is_none(), "{}", r.text);
-    // Three of 8 GiB: the largest size per instance that fits, in whole MiB, below 8 GiB.
-    let r = app.patch(&path, owner, json!({ "resources": { "cpu_millis": cpu, "memory_bytes": 8_i64 << 30 } })).await;
-    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
-    let e = &r.body["errors"][0];
-    assert_eq!(
-        (e["field"].as_str(), e["resource"].as_str()),
-        (Some("resources.memory_bytes"), Some("memory")),
-        "{}",
-        r.text
-    );
-    let limit = e["limit"].as_i64().unwrap();
-    assert!(limit > memory && limit < 8 << 30 && limit % (1 << 20) == 0, "{}", r.text);
+    // What the server answers when it has no room: the field to change, what is short, and the
+    // largest value of that field that fits now (`limit`). The server holds about 16.5 GiB for
+    // services (8 GiB with the compute pool's overcommit).
+    const GIB: i64 = 1 << 30;
+    let no_room = |replicas: i64, memory_bytes: i64| {
+        let body = json!({ "replicas": replicas, "resources": { "cpu_millis": cpu, "memory_bytes": memory_bytes } });
+        let path = &path;
+        async move {
+            let r = app.patch(&path, owner, body).await;
+            r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+            let e = r.body["errors"][0].clone();
+            assert_eq!(e["code"], "does_not_fit", "{}", r.text);
+            assert!(e.get("needed").is_none() && e.get("free").is_none(), "{}", r.text);
+            let field = e["field"].as_str().unwrap().to_owned();
+            (field, e["resource"].as_str().unwrap().to_owned(), e["limit"].as_i64().unwrap())
+        }
+    };
+
+    // 1. Ten of today's 256 MiB fit, ten of 8 GiB do not: the size is too big; the largest size
+    //    for ten, in whole MiB, at least today's.
+    let (field, resource, limit) = no_room(10, 8 * GIB).await;
+    assert_eq!((field.as_str(), resource.as_str()), ("resources.memory_bytes", "memory"));
+    assert!(limit >= memory && limit < 2 * GIB && limit % (1 << 20) == 0, "{limit}");
+
+    // 2. From one of 2 GiB: one of 4 GiB fits, ten of 2 GiB do not: the number is too big; how
+    //    many of 4 GiB fit.
+    app.patch(&path, owner, json!({ "replicas": 1, "resources": { "cpu_millis": cpu, "memory_bytes": 2 * GIB } }))
+        .await
+        .assert(StatusCode::OK, "");
+    let (field, resource, limit) = no_room(10, 4 * GIB).await;
+    assert_eq!((field.as_str(), resource.as_str()), ("replicas", "memory"));
+    assert!((1..10).contains(&limit), "{limit}");
+
+    // 3. From three of 2 GiB: neither ten of 2 GiB nor three of 8 GiB fit: the size, for today's
+    //    three; whoever takes it then hears about the number.
+    app.patch(&path, owner, json!({ "replicas": 3 })).await.assert(StatusCode::OK, "");
+    let (field, resource, limit) = no_room(10, 8 * GIB).await;
+    assert_eq!((field.as_str(), resource.as_str()), ("resources.memory_bytes", "memory"));
+    assert!(limit >= 2 * GIB && limit < 8 * GIB && limit % (1 << 20) == 0, "{limit}");
+
+    // Nothing changed by the refusals.
     let web = c.runtime(prod, "web").await;
-    assert_eq!((web["replicas"].as_i64(), web["resources"]["memory_bytes"].as_i64()), (Some(3), Some(memory)), "{web}");
+    assert_eq!(
+        (web["replicas"].as_i64(), web["resources"]["memory_bytes"].as_i64()),
+        (Some(3), Some(2 * GIB)),
+        "{web}"
+    );
 }
 
 /// What a tier allows, what an operator may change, and how resource
