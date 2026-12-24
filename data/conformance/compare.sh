@@ -16,9 +16,9 @@ mkdir -p "$OUT"
 mapfile -t known < <(jq -r '.differences[] | [.request, (.field // "*")] | @tsv' "$KNOWN")
 declare -A used=()
 
-encode() { # what curl would send raw and a server may refuse: spaces, quotes, brackets
-  sed -e 's/ /%20/g' -e 's/"/%22/g' -e 's/\\/%5C/g' -e 's/{/%7B/g' -e 's/}/%7D/g' \
-      -e 's/\[/%5B/g' -e 's/\]/%5D/g' -e 's/\^/%5E/g' -e 's/|/%7C/g' <<< "$1"
+encode() { # what a client library encodes (URLSearchParams): spaces, quotes, brackets, < and >
+  sed -e 's/ /%20/g' -e 's/"/%22/g' -e 's/\\/%5C/g' -e 's/{/%7B/g' -e 's/}/%7D/g' -e 's/</%3C/g' \
+      -e 's/>/%3E/g' -e 's/\[/%5B/g' -e 's/\]/%5D/g' -e 's/\^/%5E/g' -e 's/|/%7C/g' <<< "$1"
 }
 
 ask() { # server base method target headers… → "status<TAB>content-range<TAB>media type" and the body in $tmp/body
@@ -68,7 +68,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   o_body=$(body "$tmp/body")
   IFS=$'\t' read -r p_status p_range p_type <<< "$(ask "$PGRST" "$method" "$target" "${headers[@]}")"
   p_body=$(body "$tmp/body")
-  printf '%s\n  oxa-data:  %s %s %s %.300s\n  postgrest: %s %s %s %.300s\n' "$request" \
+  printf '%s\n  oxa-data:  %s %s %s %.2000s\n  postgrest: %s %s %s %.2000s\n' "$request" \
     "$o_status" "${o_range:--}" "${o_type:--}" "$o_body" "$p_status" "${p_range:--}" "${p_type:--}" "$p_body" >> "$OUT/answers.txt"
 
   differs=()
@@ -80,7 +80,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   unlisted=()
   for f in "${differs[@]}"; do is_known "$request" "$f" || unlisted+=("$f"); done
   if [ ${#unlisted[@]} = 0 ]; then listed=$((listed + 1)); tag=known; else new=$((new + 1)); tag="NEW (${unlisted[*]})"; fi
-  printf '%s: %s\n  oxa-data:  %s %s %s %.600s\n  postgrest: %s %s %s %.600s\n' "$tag" "$request" \
+  printf '%s: %s\n  oxa-data:  %s %s %s %.2000s\n  postgrest: %s %s %s %.2000s\n' "$tag" "$request" \
     "$o_status" "${o_range:--}" "${o_type:--}" "$o_body" "$p_status" "${p_range:--}" "${p_type:--}" "$p_body" \
     >> "$OUT/differences.txt"
 done < "$REQUESTS"

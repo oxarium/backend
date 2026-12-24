@@ -112,6 +112,13 @@ GET /authors?select=id&limit=5
 GET /authors?select=id&order=id&offset=3&limit=2
 GET /authors?select=id&order=id&limit=0
 GET /authors?select=id&order=id&offset=30
+GET /authors?select=id&order=id&offset=30 ## Prefer: count=exact
+GET /authors?select=id&order=id&offset=-1
+GET /authors?select=id&order=id&offset=x
+GET /authors?select=id&order=id&limit=3 ## Range: 1-10
+GET /authors?select=id&order=id&offset=2&limit=10 ## Range: 0-4
+GET /authors?select=id&order=id ## Range: 4-2
+GET /authors?select=id&order=id ## Range: items=1-2
 GET /authors?select=id&order=id ## Range: 0-4
 GET /authors?select=id&order=id ## Range: 5-
 GET /authors?select=id&order=id ## Range-Unit: items ## Range: 2-3
@@ -129,6 +136,8 @@ GET /authors?select=id,books(id,publishers(name,books(id)))&id=eq.1
 GET /reviews?select=id,reviewer:authors!reviewer_id(name),editor:authors!editor_id(name)&order=id&limit=6
 GET /reviews?select=id,authors!reviews_reviewer_id_fkey(name)&order=id&limit=3
 GET /reviews?select=id,authors(name)&order=id&limit=3
+GET /books?select=id,authors(name),reviews(id)&id=eq.1
+GET /authors?select=id,reviews(id)&id=eq.1
 GET /authors?select=id,reviews!reviewer_id(id)&order=id&limit=3
 GET /authors?select=id,books!inner(id)&books.published=gt.2015&order=id
 GET /authors?select=id,books!inner(id,published)&books.published=gt.2015&books.order=id&order=id&limit=4
@@ -166,6 +175,12 @@ GET /authors?select=id,name&order=id&limit=2 ## Accept: text/csv
 GET /authors?select=id&id=eq.1 ## Accept: application/json
 GET /authors?select=id&id=eq.1 ## Accept: */*
 GET /authors?select=id&id=eq.1 ## Accept: text/html
+GET /authors?select=id&id=eq.1 ## Accept: text/html, application/json;q=0.9
+GET /authors?select=id&id=eq.1 ## Accept: application/vnd.pgrst.object+json;nulls=stripped
+GET /authors?select=id,nick&id=eq.4 ## Accept: application/vnd.pgrst.object+json
+GET /authors?select=id&id=eq.99 ## Accept: application/vnd.pgrst.object+json
+GET /authors?select=id&id=eq.1 ## Accept: application/vnd.pgrst.object
+GET /authors?select=id&id=eq.1 ## Accept: application/geo+json
 
 # --- Errors
 GET /nothing
