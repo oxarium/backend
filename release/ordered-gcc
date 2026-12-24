@@ -48,18 +48,26 @@ fi
 
 # Every function symbol the objects and archives define, as "path<TAB>symbol"; then those whose
 # path is in the list, by the list's order (and by name within one path, for the same result).
+# Each step writes a file of its own, so that a failing step fails the link instead of leaving
+# an empty order behind.
 order="$out.symbol-order"
-args "$@" | while IFS= read -r a; do
-	case $a in
-	*.o | *.a | *.rlib) [ -f "$a" ] && nm -P --defined-only "$a" 2>/dev/null ;;
-	esac
-done |
-	awk '$2 ~ /^[TtWw]$/ && $1 !~ /\.cold/ { print $1 }' |
-	sort -u |
-	"$here/symbol-paths" pair |
-	awk -F '\t' 'NR == FNR { if (!($0 in rank)) rank[$0] = NR; next } ($1 in rank) { print rank[$1] "\t" $2 }' "$list" - |
+objects=0
+for a in $(args "$@" | grep -E '\.(o|a|rlib)$' || true); do
+	[ -f "$a" ] || continue
+	objects=$((objects + 1))
+	nm -P --defined-only "$a" 2>/dev/null || true
+done >"$out.nm"
+awk '$2 ~ /^[TtWw]$/ && $1 !~ /\.cold/ { print $1 }' "$out.nm" | sort -u >"$out.names"
+"$here/symbol-paths" pair <"$out.names" >"$out.pairs"
+awk -F '\t' 'NR == FNR { if (!($0 in rank)) rank[$0] = NR; next } ($1 in rank) { print rank[$1] "\t" $2 }' "$list" "$out.pairs" |
 	sort -t "$(printf '\t')" -k1,1n -k2,2 |
 	cut -f2 >"$order"
-echo "ordered-gcc: $(wc -l <"$order") symbols of $(wc -l <"$list") paths in order for $out" >&2
+echo "ordered-gcc: $(wc -l <"$order") symbols of $(wc -l <"$list") paths in order for $out ($objects objects, $(wc -l <"$out.names") function symbols)" >&2
+rm -f "$out.nm" "$out.names" "$out.pairs"
+# A list that matches nothing means the objects were not read: never link unordered silently.
+if [ ! -s "$order" ]; then
+	echo "ordered-gcc: no function of $list was found in the objects of this link" >&2
+	exit 1
+fi
 
 exec cc -fuse-ld=lld -B"$lld" -Wl,--strip-debug -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering "$@"
