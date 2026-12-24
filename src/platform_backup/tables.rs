@@ -76,6 +76,8 @@ pub const SAVED: &[&str] = &[
     "compute_attention",
     "credit_draws",
     "cron_runs",
+    // Tokens that are refused until they end: refused on the restored server as well.
+    "data_revocations",
     "database_backups",
     "database_credentials",
     "database_events",
