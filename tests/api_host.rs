@@ -4407,7 +4407,7 @@ async fn tables_holding(site: &Site, needle: &str) -> Vec<String> {
         .unwrap();
         for (schema, table) in tables {
             let sql = format!("SELECT count(*) FROM \"{schema}\".\"{table}\" x WHERE x::text LIKE '%' || $1 || '%'");
-            let n: i64 = sqlx::query_scalar(&sql)
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(needle)
                 .fetch_one(&mut *conn)
                 .await

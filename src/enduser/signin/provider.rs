@@ -806,18 +806,6 @@ fn identity(p: &Person) -> Vec<Option<String>> {
     params![p.key, p.issuer, p.subject]
 }
 
-/// Who the provider's person is, in this order (auth.md "Phase A provider
-/// calls (A6)", who signs in): in an app's place first the identity of an
-/// account of its project; then a person's identity, whose address and last
-/// sign-in are kept current in the same statement; then by the address.
-///
-/// - On the pages a new person is made (email verified as the provider
-///   says) when the provider owns the address, it is unknown and sign-up is
-///   open; any other address needs proof first.
-/// - In an app's place an owned address is a sign-in with proof (the
-///   person is found or made, and the identity becomes theirs); a verified
-///   one that no account of the project has makes a new account at once,
-///   confirmed outside, which joins nobody; any other needs proof first.
 /// Who signs in at an app where no page of ours is on the way
 /// (`signInWithIdToken`): the callback's rules ([`known`]), and where the
 /// callback shows the code page, `provider_email_needs_verification`, with
@@ -851,6 +839,18 @@ pub(crate) async fn app_without_page(
     Ok(Ok(user))
 }
 
+/// Who the provider's person is, in this order (auth.md "Phase A provider
+/// calls (A6)", who signs in): in an app's place first the identity of an
+/// account of its project; then a person's identity, whose address and last
+/// sign-in are kept current in the same statement; then by the address.
+///
+/// - On the pages a new person is made (email verified as the provider
+///   says) when the provider owns the address, it is unknown and sign-up is
+///   open; any other address needs proof first.
+/// - In an app's place an owned address is a sign-in with proof (the
+///   person is found or made, and the identity becomes theirs); a verified
+///   one that no account of the project has makes a new account at once,
+///   confirmed outside, which joins nobody; any other needs proof first.
 async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, place: Place) -> AppResult<Known> {
     let project = match place {
         Place::App { project, .. } => Some(project),

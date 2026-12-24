@@ -18,7 +18,8 @@ use time::OffsetDateTime;
 use super::{Error, Proof, env_of, signed_in, signup_open};
 use crate::crypto::sha256;
 use crate::enduser::provider::{self, Configured, oidc};
-use crate::enduser::{Ctx, connect, store};
+use crate::enduser::web::Ctx;
+use crate::enduser::{connect, store};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
