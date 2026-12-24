@@ -11,6 +11,9 @@ description = "Data API (/rest/v1): PostgREST's dialect, planned into SQL with e
 [workspace]
 
 [dependencies]
+# A message is taken out of the read buffer whole; rows go on as slices of it.
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

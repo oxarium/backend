@@ -1,0 +1,182 @@
+//! A connection to the database through a DB router's `data` listener: startup, then exchanges
+//! ([`crate::pipeline`]), one at a time.
+//!
+//! The router logs it in upstream; `oxa-data` holds no password, so any authentication request
+//! but "ok" ends the connection.
+
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::pipeline::{Broken, Exchange, Settings, Statement, Step};
+use crate::wire::{self, Message, ServerError, WireError, frontend};
+
+#[derive(Debug)]
+pub enum ConnError {
+    Io(std::io::Error),
+    Wire(WireError),
+    /// The server refused or ended the connection.
+    Server(Box<ServerError>),
+    /// The other side asked for a password: never ours to give.
+    AuthAsked,
+}
+
+impl std::fmt::Display for ConnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "i/o: {e}"),
+            Self::Wire(e) => write!(f, "protocol: {e}"),
+            Self::Server(e) => write!(f, "{} ({})", e.message, e.code),
+            Self::AuthAsked => f.write_str("the server asked for a password"),
+        }
+    }
+}
+
+impl std::error::Error for ConnError {}
+
+impl From<std::io::Error> for ConnError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<WireError> for ConnError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+impl From<Broken> for ConnError {
+    fn from(b: Broken) -> Self {
+        match b {
+            Broken::Ended(e) => Self::Server(e),
+            Broken::Protocol(e) => Self::Wire(e),
+        }
+    }
+}
+
+/// What one exchange gave, all of it in memory (tests and small answers; the server streams).
+#[derive(Debug)]
+pub struct Outcome {
+    /// The planned statement's rows (`DataRow` bodies).
+    pub rows: Vec<Bytes>,
+    pub tag: Option<String>,
+    pub answered: Result<(), Box<ServerError>>,
+    /// Segment B ended cleanly: the connection may serve again.
+    pub clean: bool,
+    pub schema_changed: bool,
+}
+
+pub struct Conn<S> {
+    stream: S,
+    rbuf: BytesMut,
+    wbuf: BytesMut,
+    /// The settings statement is prepared on this connection.
+    pub settings_prepared: bool,
+    /// The cancel key the router gave (`BackendKeyData`).
+    pub cancel_key: Option<Bytes>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    /// Sends the startup message and reads up to the first `ReadyForQuery`.
+    pub async fn start(stream: S, params: &[(&str, &str)]) -> Result<Self, ConnError> {
+        let mut conn = Self {
+            stream,
+            rbuf: BytesMut::with_capacity(8192),
+            wbuf: BytesMut::with_capacity(1024),
+            settings_prepared: false,
+            cancel_key: None,
+        };
+        frontend::startup(&mut conn.wbuf, params)?;
+        conn.flush().await?;
+        loop {
+            let m = conn.recv().await?;
+            match m.tag {
+                b'R' => {
+                    if wire::auth_code(&m.body)? != 0 {
+                        return Err(ConnError::AuthAsked);
+                    }
+                }
+                b'K' => conn.cancel_key = Some(m.body.clone()),
+                b'S' | b'N' => {}
+                b'E' => return Err(ConnError::Server(Box::new(wire::server_error(&m.body)?))),
+                b'Z' => return Ok(conn),
+                _ => return Err(ConnError::Wire(WireError("an unexpected message at startup"))),
+            }
+        }
+    }
+
+    /// The next whole message.
+    pub async fn recv(&mut self) -> Result<Message, ConnError> {
+        loop {
+            if let Some(m) = wire::take(&mut self.rbuf)? {
+                return Ok(m);
+            }
+            if self.stream.read_buf(&mut self.rbuf).await? == 0 {
+                return Err(ConnError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), ConnError> {
+        self.stream.write_all(&self.wbuf).await?;
+        self.wbuf.clear();
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// One whole exchange, read into memory.
+    pub async fn exchange<'p>(
+        &mut self,
+        settings: &Settings<'_>,
+        statement: &Statement<'_>,
+        params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
+    ) -> Result<Outcome, ConnError> {
+        crate::pipeline::write(&mut self.wbuf, self.settings_prepared, settings, statement, params)?;
+        self.flush().await?;
+        let mut x = Exchange::new();
+        let mut out = Outcome { rows: Vec::new(), tag: None, answered: Ok(()), clean: false, schema_changed: false };
+        while !x.done() {
+            let m = self.recv().await?;
+            match x.on(&m)? {
+                Step::Nothing => {}
+                Step::Row(body) => out.rows.push(body),
+                Step::Completed(tag) => out.tag = Some(tag),
+                Step::Answered(r) => out.answered = r,
+                Step::Cleared(clean) => out.clean = clean,
+                Step::SchemaChanged => out.schema_changed = true,
+            }
+        }
+        // The settings statement is the first Parse when it was sent.
+        if !self.settings_prepared && x.parsed > 0 {
+            self.settings_prepared = true;
+        }
+        Ok(out)
+    }
+
+    /// A simple query, its errors ignored, read to its `ReadyForQuery` (setting up tests).
+    pub async fn simple(&mut self, sql: &str) -> Result<Option<Box<ServerError>>, ConnError> {
+        frontend::query(&mut self.wbuf, sql)?;
+        self.flush().await?;
+        let mut error = None;
+        loop {
+            let m = self.recv().await?;
+            match m.tag {
+                b'E' => {
+                    let e = Box::new(wire::server_error(&m.body)?);
+                    if e.is_fatal() {
+                        return Err(ConnError::Server(e));
+                    }
+                    error = Some(e);
+                }
+                b'Z' => return Ok(error),
+                _ => {}
+            }
+        }
+    }
+
+    /// Says goodbye.
+    pub async fn close(mut self) -> Result<(), ConnError> {
+        frontend::terminate(&mut self.wbuf);
+        self.flush().await
+    }
+}

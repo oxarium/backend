@@ -146,6 +146,17 @@ jobs:
   data:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The pipeline's proof (data/tests/pg18.rs) runs against it.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      OXA_DATA_TEST_PG: 127.0.0.1:5432
     defaults:
       run:
         working-directory: data

@@ -1,10 +1,16 @@
 //! The Data API: PostgREST's dialect as `postgrest-js` uses it.
 //!
-//! This crate turns a request into a plan and the plan into SQL text and parameters. It is pure
-//! code: no I/O, no async, no database. `parse` reads the query string, `schema` is the cache of
-//! what a caller may reach, and `plan` writes the statement. Nothing of the request reaches SQL
-//! except through the schema cache (names) and parameters (values).
+//! A request becomes a plan and the plan SQL text and parameters: `parse` reads the query string,
+//! `schema` is the cache of what a caller may reach, and `plan` writes the statement. Nothing of
+//! the request reaches SQL except through the schema cache (names) and parameters (values). These
+//! three are pure code.
+//!
+//! The statement then goes to the database: `wire` is the protocol's framing, `pipeline` one
+//! request's exchange (pure as well), `conn` a connection through a DB router.
 
+pub mod conn;
 pub mod parse;
+pub mod pipeline;
 pub mod plan;
 pub mod schema;
+pub mod wire;
