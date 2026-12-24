@@ -1,0 +1,32 @@
+name: attack-measure
+on:
+  push:
+    branches: ["measure/attack-*"]
+permissions:
+  contents: read
+jobs:
+  attack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OXA_DATA_TEST_PG: 127.0.0.1:5432
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
+      - working-directory: data
+        run: |
+          ulimit -n 4096
+          cargo clippy -q --locked --all-targets -- -D warnings || true
+          cargo test --locked --lib budget || true
+          cargo test --locked --test attack --no-run
+          for i in 1 2; do cargo test -q --locked --test attack -- --nocapture || true; done
+          cp tests/attack_glibc.txt tests/attack.rs
+          for i in 1 2; do echo GLIBC; cargo test -q --locked --test attack -- --nocapture || true; done
