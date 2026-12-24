@@ -118,6 +118,8 @@ struct Kept {
     project: Option<Arc<tokio::sync::Semaphore>>,
     /// What its rows hold in the budget.
     held: Charge,
+    /// It refuses a secret key that a browser sent: the one answer without a CORS header.
+    secret_from_browser: bool,
 }
 
 /// An answer as it is built.
@@ -288,6 +290,10 @@ impl<C: Connect> Service<C> {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = req.into_parts();
+        let cors = below_rest(parts.uri.path());
+        if cors && parts.method == Method::OPTIONS && parts.headers.contains_key("access-control-request-method") {
+            return Ok(preflight());
+        }
         let started = Instant::now();
         let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
         let mut kept = Kept::default();
@@ -295,7 +301,10 @@ impl<C: Connect> Service<C> {
         let body = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body);
         let answer =
             self.answer(&parts.method, &parts.uri, &parts.headers, body, &mut kept).await.unwrap_or_else(|a| a);
-        let sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
+        let mut sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
+        if cors && !kept.secret_from_browser {
+            allow_any_origin(sent.headers_mut());
+        }
         if let Some(db_ref) = kept.db_ref {
             let status = sent.status().as_u16();
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
@@ -383,7 +392,7 @@ impl<C: Connect> Service<C> {
         let media = media(headers).map_err(|asked| {
             error(StatusCode::NOT_ACCEPTABLE, "PGRST107", format!("None of these media types are available: {asked}"))
         })?;
-        let caller = self.caller(&served, headers)?;
+        let caller = self.caller(&served, headers, &mut kept.secret_from_browser)?;
         let role = match caller {
             Caller::Anon => Role::Anon,
             Caller::User { .. } => Role::Authenticated,
@@ -758,7 +767,9 @@ impl<C: Connect> Service<C> {
         Ok(answer)
     }
 
-    fn caller(&self, served: &Served, headers: &HeaderMap) -> Result<Caller, Answer> {
+    /// Who calls. `secret_from_browser` is set when it is refused for that: no page may read the
+    /// answer.
+    fn caller(&self, served: &Served, headers: &HeaderMap, secret_from_browser: &mut bool) -> Result<Caller, Answer> {
         let revocations = read(&self.revocations);
         if revocations.seq.is_none() {
             // A restarted service serves no token before it has read the whole window.
@@ -778,6 +789,7 @@ impl<C: Connect> Service<C> {
         resolve(served, &presented, now, &now_text, |claims| revocations.revoked(project, preview, claims)).map_err(
             |r| {
                 if let Refused::SecretFromBrowser { sha256 } = &r {
+                    *secret_from_browser = true;
                     // The data report tells the project's admins (by the key's hash, never the key).
                     self.report.exposed(&served.db.db_ref, sha256, &now_text);
                 }
@@ -785,6 +797,43 @@ impl<C: Connect> Service<C> {
             },
         )
     }
+}
+
+/// `/rest/v1…` or `/preview/<name>/rest/v1…`, served here or not.
+fn below_rest(path: &str) -> bool {
+    let rest = |p: &str| p.strip_prefix("/rest/v1").is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    rest(path) || path.strip_prefix("/preview/").and_then(|p| p.find('/').map(|i| &p[i..])).is_some_and(rest)
+}
+
+/// Any origin may call: no cookie is read or set here, so credentials are never allowed. The
+/// answer is the same for every origin (`*`), so it needs no `Vary`.
+fn allow_any_origin(headers: &mut HeaderMap) {
+    headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static("content-range, content-profile, preference-applied, location, retry-after"),
+    );
+}
+
+/// The answer to a browser's preflight, the same for every address and key: it is asked without
+/// the key, costs no database and is not counted. `authorization` is named because `*` never
+/// covers it; `*` covers an app's own headers. Good for two hours, so a page pays for one and not
+/// for one per call.
+fn preflight() -> Sent {
+    let mut answer = Response::new(Charged::plain(Bytes::new()));
+    *answer.status_mut() = StatusCode::NO_CONTENT;
+    let headers = answer.headers_mut();
+    allow_any_origin(headers);
+    headers.insert("access-control-allow-methods", HeaderValue::from_static("GET, HEAD, POST, PATCH, PUT, DELETE"));
+    headers.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static(
+            "authorization, apikey, content-type, prefer, range, range-unit, accept-profile, content-profile, \
+             x-client-info, *",
+        ),
+    );
+    headers.insert("access-control-max-age", HeaderValue::from_static("7200"));
+    answer
 }
 
 fn unix_now() -> i64 {

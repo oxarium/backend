@@ -11,6 +11,7 @@ use bytes::{Bytes, BytesMut};
 use data_encoding::HEXLOWER;
 use http_body_util::BodyExt;
 use hyper::Request;
+use hyper::header::HeaderMap;
 use oxa_data::conn::{Conn, ConnError};
 use oxa_data::pool::Dial;
 use oxa_data::revocations::{Answer, Revocations};
@@ -197,4 +198,108 @@ async fn a_request_goes_from_its_address_to_its_rows() {
 
     admin.simple("DROP SCHEMA srv CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
     admin.close().await.unwrap();
+}
+
+async fn ask(service: &Service<Straight>, method: &str, uri: &str, headers: &[(&str, &str)]) -> (u16, HeaderMap) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if !headers.iter().any(|h| h.0 == "host") {
+        req = req.header("host", "p1.apps.test");
+    }
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let answer = service.handle(req.body(http_body_util::Full::new(Bytes::new())).unwrap()).await.unwrap();
+    (answer.status().as_u16(), answer.headers().clone())
+}
+
+/// What a browser must see on every answer, and on none that refuses a secret key it sent. No
+/// Postgres: nothing here gets as far.
+#[tokio::test]
+async fn a_page_may_call_from_any_origin() {
+    let addr = "127.0.0.1:1".to_owned();
+    let revocations = Arc::new(RwLock::new(Revocations::new()));
+    let connect = Straight { addr: addr.clone(), cancel: Arc::new(DirectCancel { addr }) };
+    let service = Service::new(connect, revocations.clone());
+    let origin = ("origin", "https://app.example.com");
+    let open = |h: &HeaderMap| {
+        assert!(!h.contains_key("access-control-allow-credentials"));
+        let exposed = h.get("access-control-expose-headers").map(|v| v.to_str().unwrap().to_owned());
+        let named = |e: &str| {
+            ["content-range", "content-profile", "preference-applied", "location", "retry-after"]
+                .iter()
+                .all(|n| e.split(", ").any(|x| x == *n))
+        };
+        h.get("access-control-allow-origin").is_some_and(|v| v == "*") && exposed.as_deref().is_some_and(named)
+    };
+
+    // A preflight is answered before anything is known: no snapshot, no key, any address.
+    let asks = [origin, ("access-control-request-method", "PATCH")];
+    for uri in ["/rest/v1/notes", "/rest/v1/rpc/f", "/preview/x/rest/v1/notes"] {
+        let (status, h) = ask(&service, "OPTIONS", uri, &asks).await;
+        assert_eq!(status, 204, "{uri}");
+        assert!(open(&h), "{uri}: {h:?}");
+        assert_eq!(h["access-control-allow-methods"], "GET, HEAD, POST, PATCH, PUT, DELETE");
+        assert_eq!(h["access-control-max-age"], "7200");
+        let allowed = h["access-control-allow-headers"].to_str().unwrap();
+        for name in ["authorization", "apikey", "content-type", "prefer", "range", "range-unit", "accept-profile"] {
+            assert!(allowed.split(", ").any(|a| a == name), "{name}: {allowed}");
+        }
+        for name in ["content-profile", "x-client-info", "*"] {
+            assert!(allowed.split(", ").any(|a| a == name), "{name}: {allowed}");
+        }
+    }
+
+    // 503 before the snapshot, then before the revocations.
+    let anon = [origin, ("apikey", "pk1")];
+    let (status, h) = ask(&service, "GET", "/rest/v1/notes", &anon).await;
+    assert!(status == 503 && open(&h), "{status} {h:?}");
+    service.set_routes(Routes::new(snapshot()));
+    let (status, h) = ask(&service, "GET", "/rest/v1/notes", &anon).await;
+    assert!(status == 503 && open(&h), "{status} {h:?}");
+    revocations
+        .write()
+        .unwrap()
+        .apply(serde_json::from_value::<Answer>(json!({ "seq": 0, "entries": [] })).unwrap(), 0);
+
+    let elsewhere = [origin, ("host", "p9.apps.test"), ("apikey", "pk1")];
+    let wrong = [origin, ("apikey", "pk2")];
+    for (what, method, uri, headers, expected) in [
+        ("another address", "GET", "/rest/v1/notes", &elsewhere[..], 404),
+        ("a preview that is not there", "GET", "/preview/x/rest/v1/notes", &anon[..], 404),
+        ("a wrong key", "GET", "/rest/v1/notes", &wrong[..], 401),
+        ("no key", "GET", "/rest/v1/notes", &[origin][..], 401),
+        ("a method", "PUT", "/rest/v1/notes", &anon[..], 405),
+        ("OPTIONS that is no preflight", "OPTIONS", "/rest/v1/notes", &anon[..], 405),
+        ("no database", "GET", "/rest/v1/notes", &anon[..], 503),
+    ] {
+        let (status, h) = ask(&service, method, uri, headers).await;
+        assert_eq!(status, expected, "{what}");
+        assert!(open(&h), "{what}: {h:?}");
+    }
+
+    // The secret key from a browser: 401, and no page may read even that.
+    for sent in [origin, ("sec-fetch-site", "cross-site")] {
+        let (status, h) = ask(&service, "GET", "/rest/v1/notes", &[sent, ("apikey", SECRET)]).await;
+        assert_eq!(status, 401);
+        assert!(!h.keys().any(|k| k.as_str().starts_with("access-control-")), "{h:?}");
+    }
+    let (_, h) = ask(&service, "GET", "/healthz", &[origin]).await;
+    assert!(!h.contains_key("access-control-allow-origin"), "only the API");
+    let (status, h) = ask(&service, "OPTIONS", "/rest/v1x", &asks).await;
+    assert!(status == 404 && !h.contains_key("access-control-allow-origin"), "{status} {h:?}");
+}
+
+/// A preflight is no request of the project: the report does not count it.
+#[tokio::test]
+async fn a_preflight_is_not_counted() {
+    let addr = "127.0.0.1:1".to_owned();
+    let connect = Straight { addr: addr.clone(), cancel: Arc::new(DirectCancel { addr }) };
+    let service = Service::new(connect, Arc::new(RwLock::new(Revocations::new())));
+    service.set_routes(Routes::new(snapshot()));
+    let asks = [("origin", "https://app.example.com"), ("access-control-request-method", "GET")];
+    assert_eq!(ask(&service, "OPTIONS", "/rest/v1/notes", &asks).await.0, 204);
+    let counted = |r: Value| r["databases"].as_array().map_or(0, Vec::len);
+    assert_eq!(counted(service.report().take("t", |_| (0, 0))), 0);
+    assert_eq!(ask(&service, "GET", "/rest/v1/notes", &[("apikey", "pk1")]).await.0, 503);
+    assert_eq!(counted(service.report().take("t", |_| (0, 0))), 1, "a request is");
 }
