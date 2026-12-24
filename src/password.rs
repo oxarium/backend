@@ -251,10 +251,15 @@ impl PasswordService {
         let waiting = Waiting(self.waiting.clone(), self.wake.clone());
         let permit = self.permits.clone().acquire_many_owned(slots).await.map_err(AppError::internal)?;
         drop(waiting);
-        Ok(self.admitted(permit, slot, None))
+        Ok(self.admitted(permit, Some(slot), None))
     }
 
-    fn admitted(&self, permit: OwnedSemaphorePermit, slot: Slot, project: Option<OwnedSemaphorePermit>) -> Admitted {
+    fn admitted(
+        &self,
+        permit: OwnedSemaphorePermit,
+        slot: Option<Slot>,
+        project: Option<OwnedSemaphorePermit>,
+    ) -> Admitted {
         Admitted {
             permit: Some(permit),
             _slot: slot,
@@ -323,7 +328,7 @@ impl PasswordService {
             return Err(AppError::overloaded());
         }
         let permit = self.free_slots(1, ALONE_QUIET, until).await?;
-        Ok((self.admitted(permit, slot, None), AlonePlaces { _project: place, _process: costly }, turn))
+        Ok((self.admitted(permit, Some(slot), None), AlonePlaces { _project: place, _process: costly }, turn))
     }
 
     /// A slot for a hash of an admin call of `project`: only while no
@@ -343,7 +348,7 @@ impl PasswordService {
         let permit = self.free_slots(1, Duration::ZERO, until).await?;
         self.queued.fetch_add(1, Ordering::AcqRel);
         let slot = Slot(self.queued.clone());
-        Ok(self.admitted(permit, slot, Some(project_permit)))
+        Ok(self.admitted(permit, Some(slot), Some(project_permit)))
     }
 
     /// Takes one hashing slot until the returned value is dropped, so a
@@ -351,9 +356,7 @@ impl PasswordService {
     #[doc(hidden)]
     pub async fn hold_slot(&self) -> AppResult<impl Drop> {
         let permit = self.permits.clone().acquire_owned().await.map_err(AppError::internal)?;
-        self.queued.fetch_add(1, Ordering::AcqRel);
-        let slot = Slot(self.queued.clone());
-        Ok(self.admitted(permit, slot, None))
+        Ok(self.admitted(permit, None, None))
     }
 
     /// Requests waiting for or holding a hashing slot through the queue
@@ -473,7 +476,8 @@ impl Drop for Waiting {
 /// A permit and its queue place, held until the blocking hash finishes.
 struct Admitted {
     permit: Option<OwnedSemaphorePermit>,
-    _slot: Slot,
+    /// `None`: held by a test, which is nobody in the queue.
+    _slot: Option<Slot>,
     /// The project's place of a hash behind the sign-ins.
     _project: Option<OwnedSemaphorePermit>,
     wake: Arc<Notify>,
