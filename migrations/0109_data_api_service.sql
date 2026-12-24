@@ -168,11 +168,26 @@ CREATE CONSTRAINT TRIGGER data_generation_databases_update AFTER UPDATE ON datab
           OR OLD.memory_bytes IS DISTINCT FROM NEW.memory_bytes)
     EXECUTE FUNCTION data_generation_and_http_routes_bump();
 
--- the Data API state an agent reports
+-- a database's tier: pool_data follows it
+DROP TRIGGER IF EXISTS data_generation_databases_tier ON databases;
+CREATE CONSTRAINT TRIGGER data_generation_databases_tier AFTER UPDATE ON databases
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (OLD.tier IS DISTINCT FROM NEW.tier)
+    EXECUTE FUNCTION data_generation_bump();
+
+-- the Data API state an agent reports, and the running max_connections (pool_data follows it)
 DROP TRIGGER IF EXISTS data_generation_data_api_state ON instances;
 CREATE CONSTRAINT TRIGGER data_generation_data_api_state AFTER UPDATE ON instances
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-    WHEN (OLD.postgres -> 'data_api' IS DISTINCT FROM NEW.postgres -> 'data_api')
+    WHEN (OLD.postgres -> 'data_api' IS DISTINCT FROM NEW.postgres -> 'data_api'
+          OR OLD.postgres -> 'max_connections' IS DISTINCT FROM NEW.postgres -> 'max_connections')
+    EXECUTE FUNCTION data_generation_bump();
+
+-- a node's CPUs: pool_data of a self-hosted database follows them
+DROP TRIGGER IF EXISTS data_generation_node_cpus ON nodes;
+CREATE CONSTRAINT TRIGGER data_generation_node_cpus AFTER UPDATE ON nodes
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (OLD.cpu_millis IS DISTINCT FROM NEW.cpu_millis)
     EXECUTE FUNCTION data_generation_bump();
 
 -- DB routers and `data` instances: placed, gone, or (for `data`) their state and address

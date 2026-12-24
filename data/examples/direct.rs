@@ -100,7 +100,7 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
         .unwrap()
         .apply(serde_json::from_value::<Answer>(json!({ "seq": 0, "entries": [] })).unwrap(), 0);
     let connect = Straight { addr: pg.clone(), login, cancel: DirectCancel { addr: pg } };
-    let service = Arc::new(Service::new(connect, revocations).with_pools(pool, 1));
+    let service = Arc::new(Service::new(connect, revocations).with_pool_data(pool));
     service.set_routes(Routes::new(snapshot));
     let listener = tokio::net::TcpListener::bind(listen).await.unwrap();
     eprintln!("direct: serving on {listen}");

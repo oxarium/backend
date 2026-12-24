@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use crate::cache::{self, Cache};
 use crate::parse::{Limits, parse_query};
 use crate::plan::{Count, PlanLimits, Read, Role, plan_read};
-use crate::pool::{Dial, Pool};
+use crate::pool::{Dial, Pool, Room};
 use crate::report::Report;
 use crate::revocations::Revocations;
 use crate::run::{Cancel, Failure, Request as RunRequest, run};
@@ -43,9 +43,8 @@ const CANCEL_AFTER: Duration = Duration::from_millis(250);
 pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// How long loading a schema cache may take.
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
-/// Connections per database and login until the snapshot carries `pool.data`.
-pub const POOL_USER: usize = 4;
-pub const POOL_SERVICE: usize = 2;
+/// Connections per database, both logins together, when the snapshot carries no `pool_data`.
+pub const POOL_DATA: usize = 6;
 
 /// Which of the two logins a pool uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +73,10 @@ pub trait Connect: Send + Sync + 'static {
 }
 
 struct Db<D: Dial> {
-    user: Pool<D>,
-    service: Pool<D>,
+    /// `pool_data`: the cap of both pools together.
+    size: usize,
+    user: Arc<Pool<D>>,
+    service: Arc<Pool<D>>,
     cache: RwLock<Option<(Arc<Cache>, Vec<String>)>>,
     loading: tokio::sync::Mutex<()>,
     /// A new connection read another version, or `NOTIFY pgrst` came.
@@ -88,8 +89,8 @@ pub struct Service<C: Connect> {
     revocations: Arc<RwLock<Revocations>>,
     dbs: Mutex<HashMap<String, Arc<Db<C::D>>>>,
     parse_limits: Limits,
-    /// Connections per database: `(authenticator, oxa_service)`.
-    pools: (usize, usize),
+    /// Connections per database when the snapshot names none.
+    pool_data: usize,
     report: Report,
 }
 
@@ -107,23 +108,27 @@ impl<C: Connect> Service<C> {
             revocations,
             dbs: Mutex::new(HashMap::new()),
             parse_limits: Limits::default(),
-            pools: (POOL_USER, POOL_SERVICE),
+            pool_data: POOL_DATA,
             report: Report::new(),
         }
     }
 
-    /// Other pool sizes (a measurement that compares with another server's pool).
-    pub fn with_pools(mut self, user: usize, service: usize) -> Self {
-        self.pools = (user, service);
+    /// Another cap where the snapshot names none (a measurement beside another server's pool).
+    #[must_use]
+    pub fn with_pool_data(mut self, size: usize) -> Self {
+        self.pool_data = size;
         self
     }
 
-    /// A new snapshot; databases no longer in it lose their pools.
+    /// A new snapshot; databases no longer in it lose their pools, and so do those whose
+    /// `pool_data` changed (new pools take the new cap; what the old ones hold finishes there).
     pub fn set_routes(&self, routes: Routes) {
         let routes = Arc::new(routes);
         {
             let mut dbs = self.dbs.lock().unwrap_or_else(PoisonError::into_inner);
-            dbs.retain(|db_ref, _| routes.serves(db_ref));
+            dbs.retain(|db_ref, db| {
+                routes.pool_data(db_ref).is_some_and(|n| n.map_or(self.pool_data, |n| n as usize) == db.size)
+            });
         }
         *self.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(routes);
     }
@@ -158,13 +163,26 @@ impl<C: Connect> Service<C> {
         }
     }
 
-    fn db(&self, db_ref: &str) -> Arc<Db<C::D>> {
+    fn db(&self, db_ref: &str, pool_data: Option<u32>) -> Arc<Db<C::D>> {
         let mut dbs = self.dbs.lock().unwrap_or_else(PoisonError::into_inner);
         dbs.entry(db_ref.to_owned())
             .or_insert_with(|| {
+                // One cap for both logins; `oxa_service` leaves the last place to visitors.
+                let size = pool_data.map_or(self.pool_data, |n| n as usize).max(1);
+                let cap = Arc::new(tokio::sync::Semaphore::new(size));
+                let service = Arc::new(Pool::sharing(
+                    self.connect.dialer(db_ref, Login::Service),
+                    cap.clone(),
+                    size.saturating_sub(1).max(1),
+                ));
+                let user = Arc::new(Pool::sharing(self.connect.dialer(db_ref, Login::Authenticator), cap, size));
+                let (u, s): (Arc<dyn Room>, Arc<dyn Room>) = (user.clone(), service.clone());
+                user.give_room(Arc::downgrade(&s));
+                service.give_room(Arc::downgrade(&u));
                 Arc::new(Db {
-                    user: Pool::new(self.connect.dialer(db_ref, Login::Authenticator), self.pools.0),
-                    service: Pool::new(self.connect.dialer(db_ref, Login::Service), self.pools.1),
+                    size,
+                    user,
+                    service,
                     cache: RwLock::new(None),
                     loading: tokio::sync::Mutex::new(()),
                     stale: AtomicBool::new(false),
@@ -264,7 +282,7 @@ impl<C: Connect> Service<C> {
             }
             None => exposed.first().cloned().ok_or_else(not_found)?,
         };
-        let db = self.db(&served.db.db_ref);
+        let db = self.db(&served.db.db_ref, served.db.pool_data);
         let cache = self.cache(&db, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
             Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),

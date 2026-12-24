@@ -37,6 +37,9 @@ pub struct Database {
     pub jwks: Vec<Jwk>,
     pub settings: Settings,
     pub memory_bytes: u64,
+    /// The DB routers' `pool.data` of the database: the connections of both logins together.
+    #[serde(default)]
+    pub pool_data: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +128,11 @@ impl Routes {
     /// Whether a database is still in the snapshot.
     pub fn serves(&self, db_ref: &str) -> bool {
         self.by_host.values().flatten().any(|s| s.db.db_ref == db_ref)
+    }
+
+    /// `Some(pool_data)` of a database in the snapshot (`Some(None)`: it names none).
+    pub fn pool_data(&self, db_ref: &str) -> Option<Option<u32>> {
+        self.by_host.values().flatten().find(|s| s.db.db_ref == db_ref).map(|s| s.db.pool_data)
     }
 
     pub fn databases(&self) -> usize {

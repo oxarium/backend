@@ -7,7 +7,9 @@
 use std::time::{Duration, Instant};
 
 use oxa_data::conn::{Conn, ConnError};
-use oxa_data::pool::{Dial, IDLE, Pool};
+use std::sync::Arc;
+
+use oxa_data::pool::{Dial, IDLE, Pool, Room};
 use tokio::net::TcpStream;
 
 const APP: &str = "oxa-pool-test";
@@ -102,4 +104,60 @@ async fn the_pool_reuses_looks_and_closes_idle_ones() {
 
     a.simple("DROP SCHEMA _platform CASCADE").await.unwrap();
     a.close().await.unwrap();
+}
+
+/// Two logins under one cap of 3: `oxa_service` takes at most 2 and leaves the last place to
+/// visitors; a request that finds the cap full takes the place of the other login's idle
+/// connection; with none idle it waits.
+#[tokio::test]
+async fn two_logins_share_one_cap_and_visitors_keep_the_last_place() {
+    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
+        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
+        return;
+    };
+    let mut a = admin(&addr).await;
+    let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
+        CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:7'$$";
+    assert!(a.simple(setup).await.unwrap().is_none(), "setup");
+    let cap = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let service = Arc::new(Pool::sharing(Direct { addr: addr.clone() }, cap.clone(), 2));
+    let user = Arc::new(Pool::sharing(Direct { addr: addr.clone() }, cap.clone(), 3));
+    let (u, s): (Arc<dyn Room>, Arc<dyn Room>) = (user.clone(), service.clone());
+    user.give_room(Arc::downgrade(&s));
+    service.give_room(Arc::downgrade(&u));
+
+    let s1 = service.get().await.unwrap();
+    let s2 = service.get().await.unwrap();
+    let more = tokio::time::timeout(Duration::from_millis(150), service.get()).await;
+    assert!(more.is_err(), "oxa_service never takes the last place");
+    let u1 = user.get().await.unwrap();
+    assert_eq!(cap.available_permits(), 0);
+    let full = tokio::time::timeout(Duration::from_millis(150), user.get()).await;
+    assert!(full.is_err(), "the cap is full and nothing of the other login is idle");
+
+    // One of the service's connections goes idle: the waiting visitor takes its place.
+    let (u2, ()) = tokio::join!(user.get(), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        service.put(s1);
+    });
+    let u2 = u2.unwrap();
+    assert_eq!((service.idle(), service.out(), user.out()), (0, 1, 2), "the idle one was closed for it");
+    assert_eq!(cap.available_permits(), 0);
+    drop(s2);
+    drop(u1);
+    drop(u2);
+    assert_eq!(cap.available_permits(), 3, "dropped connections give their places back");
+
+    // The other way: visitors' idle connections fill the cap; the service takes the place of one.
+    let all = [user.get().await.unwrap(), user.get().await.unwrap(), user.get().await.unwrap()];
+    for lease in all {
+        user.put(lease);
+    }
+    assert_eq!((user.idle(), cap.available_permits()), (3, 0));
+    let s3 = tokio::time::timeout(Duration::from_secs(1), service.get()).await.expect("not kept waiting").unwrap();
+    assert_eq!(user.idle(), 2, "an idle visitor connection made room");
+    drop(s3);
+    while user.close_one_idle() {}
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(&mut a).await, 0, "the closed connections are gone");
 }

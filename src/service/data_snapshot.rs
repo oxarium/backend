@@ -123,6 +123,10 @@ struct DatabaseRow {
     max_rows: i32,
     anon_exact_count: bool,
     memory_bytes: i64,
+    /// What the DB routers' `pool.data` follows (`crate::db::routes`).
+    tier: String,
+    node_cpu_millis: Option<i64>,
+    running_max_connections: Option<i64>,
 }
 
 /// The snapshot of `generation`: the databases whose agent reports the Data API on, of projects
@@ -139,9 +143,12 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
     let rows: Vec<DatabaseRow> = sqlx::query_as(
         "SELECT d.ref AS db_ref, d.project_id, d.environment_id, \
                 CASE WHEN e.kind = 'preview' THEN e.name END AS preview, p.ref AS project_ref, p.api_label, \
-                s.schemas, s.max_rows, s.anon_exact_count, d.memory_bytes \
+                s.schemas, s.max_rows, s.anon_exact_count, d.memory_bytes, \
+                d.tier, n.cpu_millis AS node_cpu_millis, \
+                (i.postgres->>'max_connections')::bigint AS running_max_connections \
            FROM databases d \
            JOIN instances i ON i.id = d.instance_id \
+           LEFT JOIN nodes n ON n.id = i.node_id \
            JOIN environments e ON e.id = d.environment_id \
            JOIN projects p ON p.id = d.project_id \
            JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
@@ -171,8 +178,13 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
     }
 
     let apps_domain = state.config.compute.apps_domain.as_deref().unwrap_or_default();
+    let edition = state.config.console.edition;
     let mut databases = Vec::new();
     for row in &rows {
+        // The same `pool.data` as the DB routers' route of the database.
+        let tier = crate::domain::DatabaseTier::parse(&row.tier).unwrap_or(crate::domain::DatabaseTier::Free);
+        let (_, _, pool_data) =
+            crate::limits::database_pool_with_data(edition, tier, row.node_cpu_millis, row.running_max_connections);
         let label = row.api_label.as_deref().unwrap_or(&row.project_ref);
         let path = row.preview.as_deref().map(|name| format!("/preview/{name}")).unwrap_or_default();
         let Some(base) = crate::enduser::api_url(&state.config, label) else { continue };
@@ -206,6 +218,7 @@ async fn build(state: &AppState, generation: i64) -> AppResult<Vec<u8>> {
                     "anon_exact_count": row.anon_exact_count,
                 },
                 "memory_bytes": row.memory_bytes,
+                "pool_data": pool_data,
             }));
         }
     }

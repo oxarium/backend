@@ -2,6 +2,9 @@
 //!
 //! - At most `size` are out or idle at once; a request waits for a place (the caller bounds the
 //!   wait).
+//! - The two logins of a database share one cap ([`Pool::sharing`]): `oxa_service` may take what is
+//!   free but not the last place, which stays for `authenticator` (visitors go first). A request
+//!   that finds the cap full closes an idle connection of the other login to take its place.
 //! - An idle connection is looked at before it serves again ([`Conn::look`]): a farewell or EOF
 //!   drops it, and so does `NOTIFY pgrst` after it marked the schema cache stale.
 //! - Idle for [`IDLE`] it is closed, so the database can sleep.
@@ -12,7 +15,7 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -24,6 +27,10 @@ use crate::statements::Prepared;
 
 /// Closed after this long idle.
 pub const IDLE: Duration = Duration::from_secs(30);
+
+/// How often a request that waits under a full shared cap looks again for an idle connection of
+/// the other login.
+const ROOM_AGAIN: Duration = Duration::from_millis(20);
 
 /// What a new connection runs before its first request.
 pub const SETUP_SQL: &str = "LISTEN pgrst; SELECT _platform.data_api_version()";
@@ -43,11 +50,22 @@ pub struct Pooled<S> {
     idle_since: Instant,
 }
 
+/// What can close one of its idle connections to make room under a shared cap.
+pub trait Room: Send + Sync {
+    /// Closes the oldest idle connection; whether there was one.
+    fn close_one_idle(&self) -> bool;
+}
+
 pub struct Pool<D: Dial> {
     dial: D,
     size: usize,
     /// One per connection, idle or out.
     places: Arc<Semaphore>,
+    /// The database's cap that this pool shares with the other login's.
+    shared: Option<Arc<Semaphore>>,
+    /// The other login's pool, whose idle connections may make room under the shared cap (weak:
+    /// the two pools point at each other).
+    room: OnceLock<Weak<dyn Room>>,
     idle: Mutex<Vec<Idle<D::Stream>>>,
     /// A connection came back.
     returned: Notify,
@@ -59,7 +77,13 @@ pub struct Pool<D: Dial> {
 
 struct Idle<S> {
     pooled: Pooled<S>,
-    place: OwnedSemaphorePermit,
+    place: Place,
+}
+
+/// A connection's place: in its pool, and under the database's shared cap.
+pub struct Place {
+    _own: OwnedSemaphorePermit,
+    _shared: Option<OwnedSemaphorePermit>,
 }
 
 /// A connection out of the pool, with its place. [`Pool::put`] gives it back; dropped, it is closed
@@ -68,7 +92,7 @@ pub struct Lease<S> {
     pub pooled: Pooled<S>,
     /// What `_platform.data_api_version()` said, for a new connection.
     pub version: Option<Bytes>,
-    place: OwnedSemaphorePermit,
+    place: Place,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,11 +107,65 @@ impl<D: Dial> Pool<D> {
             dial,
             size,
             places: Arc::new(Semaphore::new(size)),
+            shared: None,
+            room: OnceLock::new(),
             idle: Mutex::new(Vec::new()),
             returned: Notify::new(),
             stale: AtomicBool::new(false),
             waited: AtomicU64::new(0),
         }
+    }
+
+    /// A pool of at most `size` under the database's `cap`, which the other login's pool shares.
+    pub fn sharing(dial: D, cap: Arc<Semaphore>, size: usize) -> Self {
+        Self { shared: Some(cap), ..Self::new(dial, size) }
+    }
+
+    /// Lets a request that finds the shared cap full close an idle connection of `other` (set once).
+    pub fn give_room(&self, other: Weak<dyn Room>) {
+        let _ = self.room.set(other);
+    }
+
+    fn room(&self) -> Option<Arc<dyn Room>> {
+        self.room.get().and_then(Weak::upgrade)
+    }
+
+    /// A place now, if there is one in the pool and under the cap.
+    fn try_place(&self) -> Result<Option<Place>, ConnError> {
+        let own = match self.places.clone().try_acquire_owned() {
+            Ok(own) => own,
+            Err(TryAcquireError::NoPermits) => return Ok(None),
+            Err(TryAcquireError::Closed) => return Err(ConnError::Timeout),
+        };
+        let shared = match &self.shared {
+            None => None,
+            Some(cap) => match cap.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(TryAcquireError::NoPermits) => {
+                    // The cap is full: an idle connection of the other login gives its place.
+                    if !self.room().is_some_and(|r| r.close_one_idle()) {
+                        return Ok(None);
+                    }
+                    match cap.clone().try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(TryAcquireError::NoPermits) => return Ok(None),
+                        Err(TryAcquireError::Closed) => return Err(ConnError::Timeout),
+                    }
+                }
+                Err(TryAcquireError::Closed) => return Err(ConnError::Timeout),
+            },
+        };
+        Ok(Some(Place { _own: own, _shared: shared }))
+    }
+
+    /// Waits for a place in the pool, then under the cap.
+    async fn place(&self) -> Result<Place, ConnError> {
+        let own = self.places.clone().acquire_owned().await.map_err(|_| ConnError::Timeout)?;
+        let shared = match &self.shared {
+            None => None,
+            Some(cap) => Some(cap.clone().acquire_owned().await.map_err(|_| ConnError::Timeout)?),
+        };
+        Ok(Place { _own: own, _shared: shared })
     }
 
     /// Whether `NOTIFY pgrst` was heard since the last call (then the cache reloads).
@@ -125,20 +203,18 @@ impl<D: Dial> Pool<D> {
                     Err(_) => drop(place),
                 }
             }
-            let place = match self.places.clone().try_acquire_owned() {
-                Ok(place) => place,
-                Err(TryAcquireError::Closed) => return Err(ConnError::Timeout),
-                Err(TryAcquireError::NoPermits) => {
+            let place = match self.try_place()? {
+                Some(place) => place,
+                None => {
                     if !waited {
                         waited = true;
                         self.waited.fetch_add(1, Ordering::Relaxed);
                     }
                     tokio::select! {
                         () = returned => continue,
-                        place = self.places.clone().acquire_owned() => match place {
-                            Ok(place) => place,
-                            Err(_) => return Err(ConnError::Timeout),
-                        },
+                        place = self.place() => place?,
+                        // The other login's connections may go idle meanwhile: look again.
+                        () = tokio::time::sleep(ROOM_AGAIN), if self.room.get().is_some() => continue,
                     }
                 }
             };
@@ -146,7 +222,7 @@ impl<D: Dial> Pool<D> {
         }
     }
 
-    async fn open(&self, place: OwnedSemaphorePermit) -> Result<Lease<D::Stream>, ConnError> {
+    async fn open(&self, place: Place) -> Result<Lease<D::Stream>, ConnError> {
         let mut conn = self.dial.dial().await?;
         let version = conn.query_value(SETUP_SQL).await?.map_err(ConnError::Server)?;
         let pooled = Pooled { conn, prepared: Prepared::default(), idle_since: Instant::now() };
@@ -191,6 +267,24 @@ impl<D: Dial> Pool<D> {
     /// Idle connections now.
     pub fn idle(&self) -> usize {
         lock(&self.idle).len()
+    }
+}
+
+impl<D: Dial> Room for Pool<D> {
+    fn close_one_idle(&self) -> bool {
+        let oldest = {
+            let mut idle = lock(&self.idle);
+            // The vector is LIFO: the oldest is first.
+            (!idle.is_empty()).then(|| idle.remove(0))
+        };
+        match oldest {
+            Some(Idle { pooled, place }) => {
+                drop(place);
+                spawn_close(pooled);
+                true
+            }
+            None => false,
+        }
     }
 }
 
