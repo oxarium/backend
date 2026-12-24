@@ -11,6 +11,9 @@ use oxarium_backend::fleet::scheduler::Share;
 use serde_json::json;
 use uuid::Uuid;
 
+/// An instance as the macro reads it: id, node, system workload, kind, spec, CPU, memory.
+type Row = (Uuid, Uuid, Option<Uuid>, &'static str, String, i64, i64);
+
 #[tokio::test]
 async fn placed_instances_counts_what_share_says_for_every_kind() {
     let app = TestApp::spawn().await;
@@ -40,7 +43,7 @@ async fn placed_instances_counts_what_share_says_for_every_kind() {
             workload_names.push((*name).to_owned());
         }
     }
-    let mut rows: Vec<(Uuid, Uuid, Option<Uuid>, &str, String, i64, i64)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     let mut want: Vec<(Uuid, Share, i64, i64)> = Vec::new();
     let mut n = 0u128;
     for (p, pool) in pools.iter().enumerate() {
