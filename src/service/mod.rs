@@ -93,6 +93,22 @@ pub fn agent_note() -> Option<Arc<AgentNote>> {
     AGENT_NOTE.try_with(Clone::clone).ok().flatten()
 }
 
+/// `work` with the change reason and agent note of the current request,
+/// wherever it runs (a task of its own does not see the request's
+/// task-locals).
+pub fn carried<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let reason = CHANGE_REASON.try_with(Clone::clone).ok();
+    let note = AGENT_NOTE.try_with(Clone::clone).ok();
+    async move {
+        match (reason, note) {
+            (Some(reason), Some(note)) => CHANGE_REASON.scope(reason, AGENT_NOTE.scope(note, work)).await,
+            (Some(reason), None) => CHANGE_REASON.scope(reason, work).await,
+            (None, Some(note)) => AGENT_NOTE.scope(note, work).await,
+            (None, None) => work.await,
+        }
+    }
+}
+
 /// Runs `future` with `reason` as the change reason of everything it audits.
 pub async fn with_change_reason<F: Future>(reason: Option<Arc<str>>, future: F) -> F::Output {
     CHANGE_REASON.scope(reason, future).await

@@ -2611,6 +2611,37 @@ async fn a_request_cut_off_leaves_its_answer_to_nobody() {
     site.stack.teardown().await;
 }
 
+/// A refresh cut off at every poll runs to its end or not at all: the session goes on with the
+/// old token, which answers the new one when the refresh happened (its grace period).
+#[tokio::test]
+async fn a_refresh_cut_off_anywhere_leaves_the_session_going() {
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+    let limits = &site.stack.app.state.enduser.limits;
+    let mut cut = 0;
+    loop {
+        cut += 1;
+        assert!(cut < 2_000, "the request never ended");
+        let whole = cut_off(site.refresh(&site.a, "", &refresh), cut).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while limits.in_flight() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the cut refresh never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let r = site.refresh(&site.a, "", &refresh).await;
+        assert_eq!(r.status, StatusCode::OK, "after cut {cut}: {}", r.text);
+        if let Some(whole) = whole {
+            assert_eq!(r.body["refresh_token"], whole.body["refresh_token"], "the grace period's answer");
+            break;
+        }
+        refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+    }
+    assert!(cut > 2, "the request waited for its database");
+    site.stack.teardown().await;
+}
+
 /// Cut requests make no request after them open a connection: the rest of each answer is read away
 /// and the connection goes back to its pool, so 200 of them open at most as many as a pool holds.
 #[tokio::test]

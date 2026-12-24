@@ -8,6 +8,7 @@ pub mod hold;
 pub mod inflight;
 pub mod middleware;
 pub mod spa;
+pub mod to_end;
 
 use std::time::Duration;
 
@@ -17,10 +18,9 @@ use axum::middleware::from_fn_with_state;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use http::{HeaderValue, Method, StatusCode};
+use http::{HeaderValue, Method};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::timeout::TimeoutLayer;
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -490,9 +490,10 @@ pub fn router(state: AppState) -> Router {
         // the other cloud routes, not 405.
         api_routes().route("/v1/admin/nodes/{node_id}", delete(|| async { AppError::not_found() }))
     };
-    let routes = api_routes
-        .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, state.config.request_timeout))
-        .merge(long_routes().layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, LONG_TIMEOUT)));
+    // A write that times out, or whose client goes away, still runs to its end ([`to_end`]).
+    let deadline = |limit: std::time::Duration| from_fn_with_state(to_end::Deadline(limit), to_end::deadline);
+    let routes =
+        api_routes.layer(deadline(state.config.request_timeout)).merge(long_routes().layer(deadline(LONG_TIMEOUT)));
     let routes = match state.config.dashboard_dir.as_deref() {
         Some(dir) => {
             let spa = spa::Spa::new(dir);

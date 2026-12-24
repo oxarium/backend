@@ -404,3 +404,99 @@ async fn a_write_is_500_only_once_its_audit_event_reached_the_database() {
     assert!(r.headers().get("retry-after").is_none());
     assert_eq!(written().await, 1);
 }
+
+// ------------------------------------------------------------ a write runs to its end
+
+/// `work`, dropped once it was polled `polls` times: as the server drops a request whose client
+/// goes away.
+async fn cut_off<F: Future>(work: F, mut polls: usize) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if polls == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        polls -= 1;
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Waits (5 s at most) until `done`.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+/// Creating a project cut off at every poll: afterwards all of its writes are there (the project,
+/// its environments, its audit event) or none.
+#[tokio::test]
+async fn a_project_cut_off_anywhere_is_made_whole_or_not_at_all() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let path = format!("/v1/workspaces/{}/projects", owner.workspace_id);
+    let mut polls = 0;
+    loop {
+        polls += 1;
+        assert!(polls < 2_000, "the request never ended");
+        let name = format!("Cut {polls}");
+        let whole = cut_off(app.post(&path, &owner.auth, json!({ "name": name })), polls).await.is_some();
+        until("the cut write ended", || app.state.api_in_flight.in_flight() == 0).await;
+        let (projects, environments, events): (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(DISTINCT p.id), count(DISTINCT e.id), \
+                    (SELECT count(*) FROM audit_events a WHERE a.action = 'project.created' AND a.resource_name = $1) \
+               FROM projects p LEFT JOIN environments e ON e.project_id = p.id WHERE p.name = $1",
+        )
+        .bind(&name)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        match projects {
+            0 => assert_eq!((environments, events), (0, 0), "after {polls} polls"),
+            1 => assert!(environments >= 1 && events == 1, "after {polls} polls: {environments} {events}"),
+            n => panic!("{n} projects after {polls} polls"),
+        }
+        sqlx::query("DELETE FROM projects WHERE name = $1").bind(&name).execute(&app.db).await.unwrap();
+        if whole {
+            break;
+        }
+    }
+    assert!(polls > 2, "the request waited for the database");
+}
+
+/// With one place in flight, a slow write whose client left keeps the place until its work ends,
+/// and the work ends: other requests are turned away meanwhile.
+#[tokio::test]
+async fn a_slow_write_whose_client_left_keeps_its_place_until_it_ends() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("API_MAX_IN_FLIGHT".into(), "1".into());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "Slow").await;
+    // The project's row is locked: its rename waits for it.
+    let mut lock = app.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE").bind(project).execute(&mut *lock).await.unwrap();
+    let path = format!("/v1/projects/{project}");
+    {
+        let rename = app.call(Method::PATCH, &path, &owner.auth, Some(json!({ "name": "Renamed" })));
+        let mut rename = std::pin::pin!(rename);
+        let started = std::time::Instant::now();
+        while app.state.api_in_flight.in_flight() == 0 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "the rename never started");
+            let ended = tokio::time::timeout(std::time::Duration::from_millis(5), rename.as_mut()).await;
+            assert!(ended.is_err(), "the rename waits for the lock");
+        }
+        // Let it reach the lock, then its client goes away.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), rename.as_mut()).await;
+    }
+    assert_eq!(app.state.api_in_flight.in_flight(), 1, "the work goes on with its place");
+    app.get(&path, &owner.auth).await.assert(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+    lock.rollback().await.unwrap();
+    until("the rename ended", || app.state.api_in_flight.in_flight() == 0).await;
+    let r = app.get(&path, &owner.auth).await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["name"], "Renamed", "the write ran to its end");
+}

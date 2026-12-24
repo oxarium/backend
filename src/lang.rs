@@ -50,6 +50,24 @@ pub fn parse(header: Option<&str>) -> Lang {
     best.map_or(Lang::En, |(_, l)| l)
 }
 
+/// Runs `work` in `lang` (tests of code that reads the request's language).
+#[cfg(test)]
+pub async fn scoped<F: std::future::Future>(lang: Lang, work: F) -> F::Output {
+    LANG.scope(lang, work).await
+}
+
+/// `work` in the language of the current request, wherever it runs (a task
+/// of its own does not see the request's task-locals).
+pub fn carried<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    let lang = LANG.try_with(|l| *l).ok();
+    async move {
+        match lang {
+            Some(lang) => LANG.scope(lang, work).await,
+            None => work.await,
+        }
+    }
+}
+
 /// Middleware: serves the request in the language it asks for.
 pub async fn layer(req: Request, next: Next) -> Response {
     let lang = parse(req.headers().get(http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));

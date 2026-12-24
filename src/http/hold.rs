@@ -101,26 +101,37 @@ impl Hold {
 
     fn enter(&self) -> Running {
         self.0.running.fetch_add(1, Ordering::AcqRel);
-        Running(self.clone())
+        Running { _counted: Arc::new(Counted(self.clone())) }
     }
 }
 
-struct Running(Hold);
+/// A request counted as running until the last copy is dropped: a write
+/// that runs to its end after its client left keeps one
+/// ([`crate::http::to_end`]), so a hold waits for the work, not the client.
+#[derive(Clone)]
+pub struct Running {
+    _counted: Arc<Counted>,
+}
 
-impl Drop for Running {
+struct Counted(Hold);
+
+impl Drop for Counted {
     fn drop(&mut self) {
         self.0.0.running.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// The gate in front of `/v1/`.
-pub async fn gate(State(hold): State<Hold>, req: Request, next: Next) -> Response {
+pub async fn gate(State(hold): State<Hold>, mut req: Request, next: Next) -> Response {
     if !req.uri().path().starts_with("/v1/") {
         return next.run(req).await;
     }
     hold.wait().await;
-    let _running = hold.enter();
-    next.run(req).await
+    let running = hold.enter();
+    req.extensions_mut().insert(running.clone());
+    let response = next.run(req).await;
+    drop(running);
+    response
 }
 
 /// `$RUNTIME_DIRECTORY/db-hold-ready` (systemd), else in the temp directory.

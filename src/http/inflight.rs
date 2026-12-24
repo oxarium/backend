@@ -143,6 +143,18 @@ pub fn note_change_recorded() {
     let _ = CHANGE_RECORDED.try_with(|recorded| recorded.store(true, Ordering::Relaxed));
 }
 
+/// `work` marking the current request's change, wherever it runs (a task of
+/// its own does not see the request's task-locals).
+pub fn carried<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    let recorded = CHANGE_RECORDED.try_with(Clone::clone).ok();
+    async move {
+        match recorded {
+            Some(recorded) => CHANGE_RECORDED.scope(recorded, work).await,
+            None => work.await,
+        }
+    }
+}
+
 /// Runs a request and reports whether it recorded a change.
 async fn run_tracked(req: Request, next: Next) -> (Response, bool) {
     let recorded = Arc::new(AtomicBool::new(false));
@@ -173,10 +185,12 @@ pub async fn limit(State(limiter): State<InFlight>, mut req: Request, next: Next
         return AppError::overloaded().into_response();
     };
     let retryable = req.method().is_safe() || limiter.retryable_writes || is_keyed(req.headers());
+    // The place is given back when the last copy of the slot is dropped:
+    // a write that runs to its end keeps one ([`crate::http::to_end`]).
     let slot = Slot { permit: Arc::new(Mutex::new(Some(permit))), limiter };
     req.extensions_mut().insert(slot.clone());
     let (response, recorded) = run_tracked(req, next).await;
-    slot.release();
+    drop(slot);
     if (retryable || !recorded) && response.extensions().get::<PoolExhausted>().is_some() {
         return AppError::overloaded().into_response();
     }

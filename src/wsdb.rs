@@ -53,6 +53,13 @@ pub async fn preview_accounts_only<F: std::future::Future>(work: F) -> F::Output
     PREVIEW_ACCOUNTS.scope((), work).await
 }
 
+/// `work` with the preview view of the current request, wherever it runs
+/// (a task of its own does not see the request's task-locals).
+pub fn carried<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    let previews = previews_only();
+    async move { if previews { PREVIEW_ACCOUNTS.scope((), work).await } else { work.await } }
+}
+
 fn previews_only() -> bool {
     PREVIEW_ACCOUNTS.try_with(|_| ()).is_ok()
 }

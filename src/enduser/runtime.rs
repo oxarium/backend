@@ -318,7 +318,12 @@ impl Unread {
 /// "Limits"): from then on only our own speed decides how long it holds it,
 /// and no client holds one by sending slowly. A body that is still arriving
 /// is counted apart ([`crate::http::bodies`]).
+///
+/// A request that may write then runs to its end in a task of its own,
+/// with its place in flight and its body's bytes, even when its client goes
+/// away ([`crate::http::to_end`]).
 async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let writes = crate::http::to_end::writes(req.method());
     let (mut parts, body) = req.into_parts();
     let (workspace_id, project_id) = match parts.extensions.get::<ApiHost>() {
         Some(api) => (api.project.tenant.workspace_id, Some(api.project.project_id)),
@@ -331,13 +336,15 @@ async fn whole_then_fly(State(state): State<AppState>, req: Request, next: Next)
     let unread = Unread { ip, workspace_id, project_id };
     if parts.extensions.get::<axum::extract::MatchedPath>().is_some_and(|m| reads_later(m.as_str())) {
         parts.extensions.insert(unread);
-        return next.run(Request::from_parts(parts, body)).await;
+        let rest = next.run(Request::from_parts(parts, body));
+        return if writes { crate::http::to_end::to_its_end(rest, ()).await } else { rest.await };
     }
-    let (bytes, _landed) = match unread.read(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
+    let (bytes, landed) = match unread.read(&state, body, BODY_MAX, crate::http::bodies::DEADLINE).await {
         Ok(read) => read,
         Err(response) => return response,
     };
-    next.run(Request::from_parts(parts, axum::body::Body::from(bytes))).await
+    let rest = next.run(Request::from_parts(parts, axum::body::Body::from(bytes)));
+    if writes { crate::http::to_end::to_its_end(rest, landed).await } else { rest.await }
 }
 
 /// `Access-Control-Allow-Origin: *` and the preflight of the endpoints
