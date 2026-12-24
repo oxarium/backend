@@ -1618,21 +1618,29 @@ pub struct Account {
 
 /// Uses an authorization code up and returns it, unless it was used before
 /// (then every token issued from it is revoked: RFC 6749 4.1.2) or does
-/// not exist. With `env`, a code of another environment does not exist:
-/// it is neither used up nor are its tokens revoked.
+/// not exist. With `env` a code of another environment does not exist, and
+/// with `client` one of another client: it is neither used up nor are its
+/// tokens revoked.
 pub async fn redeem_grant(
     conn: &mut Conn,
     code_hash: &str,
     env: Option<&str>,
+    client: Option<&str>,
 ) -> DbResult<Result<Granted, super::ended::Ended>> {
+    let known = |g: &str| {
+        format!(
+            "{g}.code_hash = decode($1, 'hex') AND ($2::text IS NULL OR {g}.env = $2::text) \
+             AND ($3::text IS NULL OR {g}.client_id = $3::text)"
+        )
+    };
     // The provider's tokens kept with the code go with any use of it,
     // whatever follows ([`keep_provider_tokens`]).
     let sql = format!(
-        "WITH pt AS (DELETE FROM auth_private.challenges WHERE kind = 'oauth_state' AND code_hash = decode($1, 'hex') \
-                     RETURNING key_id, encode(sealed, 'base64') AS sealed) \
+        "WITH pt AS (DELETE FROM auth_private.challenges c USING auth_private.grants g \
+                      WHERE {known} AND c.kind = 'oauth_state' AND c.code_hash = g.code_hash \
+                     RETURNING c.key_id, encode(c.sealed, 'base64') AS sealed) \
          UPDATE auth_private.grants g SET consumed_at = now() FROM auth.users u, auth_private.sessions s \
-          WHERE g.code_hash = decode($1, 'hex') AND ($2::text IS NULL OR g.env = $2::text) \
-            AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
+          WHERE {known} AND g.consumed_at IS NULL AND u.id = g.user_id AND s.id = g.session_id \
          RETURNING jsonb_build_object('family_id', g.family_id, 'client_id', g.client_id, 'project_id', g.project_id, \
                      'redirect_uri', g.redirect_uri, 'code_challenge', g.code_challenge, 'session_id', g.session_id, \
                      'scope', g.scope, 'nonce', g.nonce, 'env', g.env, 'expired', g.expires_at <= now(), \
@@ -1640,24 +1648,25 @@ pub async fn redeem_grant(
                      'project_banned', {banned}, {account}, 'profile', {profile}, \
                      'provider_tokens', \
                        (SELECT jsonb_build_object('key_id', key_id, 'sealed', sealed) FROM pt LIMIT 1))",
+        known = known("g"),
         user = token_user_json("g.project_id"),
         attrs = visible_attributes("u.id", "g.project_id", true),
         banned = project_banned("g.project_id"),
         account = token_account("g.project_id", "g.env = 'preview'"),
         profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
     );
-    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env]).await? {
+    if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env, client]).await? {
         return Ok(Ok(granted));
     }
     let revoke = format!(
-        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-                         (SELECT family_id FROM auth_private.grants \
-                           WHERE code_hash = decode($1, 'hex') AND ($2::text IS NULL OR env = $2::text)) \
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens \
+                        WHERE family_id = (SELECT g.family_id FROM auth_private.grants g WHERE {}) \
                        RETURNING session_id, project_id) \
          SELECT DISTINCT {} FROM gone",
+        known("g"),
         super::ended::ended_row("session_id", "project_id")
     );
-    let results = conn.run(&[statement(&revoke, params![code_hash, env])]).await?;
+    let results = conn.run(&[statement(&revoke, params![code_hash, env, client])]).await?;
     Ok(Err(super::ended::Ended::of(results.first())?))
 }
 

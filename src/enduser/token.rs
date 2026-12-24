@@ -452,7 +452,8 @@ pub(crate) async fn redeem(
         return Err(guess());
     }
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-    let granted = match store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env()).await? {
+    let known = store::redeem_grant(&mut conn, &ctx.bound_hash(code), ctx.grant_env(), ctx.grant_client()).await?;
+    let granted = match known {
         Ok(granted) => granted,
         Err(ended) => {
             // A code used again: the tokens issued from it are revoked.

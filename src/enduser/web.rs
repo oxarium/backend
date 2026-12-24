@@ -194,15 +194,18 @@ impl Ctx {
         self.api_env().map(EnvironmentKind::as_str)
     }
 
+    /// The client a code must have been made for to be known here: an API
+    /// host's project; any of the workspace's on the sign-in host.
+    pub fn grant_client(&self) -> Option<&str> {
+        self.api.as_ref().map(|api| api.project.project_ref.as_str())
+    }
+
     /// The stored hash of a refresh token or an authorization code made
     /// here: a preview's are bound to that preview, so they are unknown at
     /// production and at every other preview, and production's to no
     /// preview.
     pub fn bound_hash(&self, token: &str) -> String {
-        match self.preview() {
-            Some(environment) => flow::token_hash(&format!("preview:{environment}:{token}")),
-            None => flow::token_hash(token),
-        }
+        flow::bound_hash(self.preview(), token)
     }
 
     /// A page of this host: on an API host its stylesheets are below the

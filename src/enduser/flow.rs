@@ -244,6 +244,16 @@ pub fn token_hash(value: &str) -> String {
     data_encoding::HEXLOWER.encode(&sha256(value.as_bytes()))
 }
 
+/// [`token_hash`] of a refresh token or an authorization code, bound to the
+/// preview environment it is made for: it is known at that one's address
+/// only. Production's are bound to none.
+pub fn bound_hash(preview: Option<Uuid>, value: &str) -> String {
+    match preview {
+        Some(environment) => token_hash(&format!("preview:{environment}:{value}")),
+        None => token_hash(value),
+    }
+}
+
 fn cookie(name: &str, value: &str, max_age: i64) -> Option<HeaderValue> {
     // Host-only, every path, never to scripts; the runtime is always behind
     // the HTTP router's TLS, so `Secure` (and the `__Host-` prefix) hold.
