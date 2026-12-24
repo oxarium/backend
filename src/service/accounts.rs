@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::enduser::accounts::{self, Filter};
+use crate::enduser::attributes::Writer;
 use crate::enduser::gotrue::admin::write::{Invite, InviteFailure, Who, invite_account};
 use crate::enduser::store::{self, KeyAccount, NewAccount};
 use crate::enduser::web::{self, Ctx};
@@ -528,22 +529,9 @@ pub async fn write_attributes(
     let Some(person) = writable.person.filter(|_| writable.visible) else {
         return Err(AppError::not_found());
     };
-    if access.is_token() {
-        let refused: Vec<crate::error::FieldError> = writable
-            .definitions
-            .iter()
-            .filter(|d| requested.contains_key(&d.name) && !d.project_writes)
-            .map(|d| crate::error::FieldError::new(&d.name, "not_writable"))
-            .collect();
-        if !refused.is_empty() {
-            return Err(AppError::validation(refused));
-        }
-    }
-    let writes = crate::enduser::attributes::check_all(
-        requested,
-        &writable.definitions,
-        crate::enduser::attributes::Writer::Admin,
-    )?;
+    // A token writes what the project's key may (rule 8); a person every one.
+    let writer = if access.is_token() { Writer::Token } else { Writer::Admin };
+    let writes = crate::enduser::attributes::check_all(requested, &writable.definitions, writer)?;
     let page = accounts::write_attributes(&mut conn, project.id, (id, person), &writes)
         .await?
         .ok_or_else(AppError::not_found)?;

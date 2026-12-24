@@ -31,9 +31,13 @@ const OPTIONS_MAX: usize = 100;
 const OPTION_MAX: usize = 100;
 const PATTERN_MAX: usize = 200;
 const TYPES: [&str; 6] = ["string", "number", "boolean", "enum", "date", "json"];
+/// Projects a shared attribute names as writers (more than a workspace has).
+pub const WRITERS_MAX: usize = 500;
 
 const ATTRIBUTE_JSON: &str = "jsonb_build_object('id', a.id, 'name', a.name, 'type', a.type, 'scope', a.scope, \
-     'project_id', a.project_id, 'writable_by', a.writable_by, 'include_in_session', a.include_in_session, \
+     'project_id', a.project_id, 'writable_by', a.writable_by, \
+     'writers', CASE WHEN a.scope = 'workspace' THEN to_jsonb(a.writers) END, \
+     'include_in_session', a.include_in_session, \
      'default', a.default_value, 'validation', a.validation, 'created_at', a.created_at)";
 
 /// Sign-in configured and enabled for the workspace; then its Workspace DB.
@@ -101,6 +105,8 @@ pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid) -
 /// What a definition holds after checking.
 struct Checked {
     writable_by: String,
+    /// Workspace scope: the projects that may write it (rule 8).
+    writers: Vec<Uuid>,
     include_in_session: bool,
     default: Option<Value>,
     validation: Value,
@@ -240,6 +246,7 @@ async fn check_session_size(
 /// values are checked with).
 async fn check_fields(
     conn: &mut Conn,
+    scope: Scope,
     name: &str,
     kind: &str,
     body: &Map<String, Value>,
@@ -253,6 +260,14 @@ async fn check_fields(
             errors.push(err("writable_by", "invalid_value"));
             String::new()
         }
+    };
+    let writers = match (body.get("writers"), scope) {
+        (None, _) => current.map(|c| c.writers.clone()).unwrap_or_default(),
+        (Some(_), Scope::Project(_)) => {
+            errors.push(err("writers", "not_allowed"));
+            Vec::new()
+        }
+        (Some(raw), Scope::Workspace) => check_writers(raw, &mut errors),
     };
     let include_in_session = match body.get("include_in_session") {
         None => current.is_some_and(|c| c.include_in_session),
@@ -304,7 +319,51 @@ async fn check_fields(
             return Err(AppError::field("default", code));
         }
     }
-    Ok(Checked { writable_by, include_in_session, default, validation })
+    Ok(Checked { writable_by, writers, include_in_session, default, validation })
+}
+
+/// The writers a request names are projects of the workspace (`422`: one
+/// is not). A list kept as it was is not asked again.
+async fn check_projects(
+    state: &AppState,
+    workspace_id: Uuid,
+    body: &Map<String, Value>,
+    writers: &[Uuid],
+) -> AppResult<()> {
+    if !body.contains_key("writers") || writers.is_empty() {
+        return Ok(());
+    }
+    let known = repo::projects::ids_in_workspace(&state.db, workspace_id, writers).await?;
+    if known.len() != writers.len() {
+        return Err(AppError::field("writers", "unknown_project"));
+    }
+    Ok(())
+}
+
+/// `writers`: distinct project ids, at most [`WRITERS_MAX`], sorted.
+fn check_writers(raw: &Value, errors: &mut Vec<FieldError>) -> Vec<Uuid> {
+    let Some(list) = raw.as_array() else {
+        errors.push(err("writers", "invalid_type"));
+        return Vec::new();
+    };
+    if list.len() > WRITERS_MAX {
+        errors.push(err("writers", "too_many"));
+        return Vec::new();
+    }
+    let mut ids = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        match item.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+            Some(id) => ids.push(id),
+            None => errors.push(err(format!("writers[{i}]"), "invalid_format")),
+        }
+    }
+    ids.sort_unstable();
+    let before = ids.len();
+    ids.dedup();
+    if ids.len() != before {
+        errors.push(err("writers", "duplicate"));
+    }
+    ids
 }
 
 fn json_text(value: Option<&Value>) -> Option<String> {
@@ -333,7 +392,8 @@ async fn define(state: &AppState, caller: &Caller, workspace_id: Uuid, scope: Sc
         return Err(AppError::validation(errors));
     }
     let mut conn = open(state, workspace_id).await?;
-    let checked = check_fields(&mut conn, name, kind, &body, None).await?;
+    let checked = check_fields(&mut conn, scope, name, kind, &body, None).await?;
+    check_projects(state, workspace_id, &body, &checked.writers).await?;
     let id = Uuid::now_v7();
     if checked.include_in_session {
         check_session_size(&mut conn, id, name, kind, scope, &checked.validation).await?;
@@ -343,8 +403,10 @@ async fn define(state: &AppState, caller: &Caller, workspace_id: Uuid, scope: Sc
     repo::enduser::index_attribute(&state.db, id, workspace_id, scope.project()).await?;
     let sql = format!(
         "WITH a AS (INSERT INTO auth.attributes (id, name, type, scope, project_id, writable_by, include_in_session, \
-                                                default_value, validation) \
-                    SELECT $1::uuid, $2::text, $3::text, $4::text, $5::uuid, $6::text, $7::boolean, $8::jsonb, $9::jsonb \
+                                                default_value, validation, writers) \
+                    SELECT $1::uuid, $2::text, $3::text, $4::text, $5::uuid, $6::text, $7::boolean, $8::jsonb, \
+                           $9::jsonb, \
+                           ARRAY(SELECT jsonb_array_elements_text($10::jsonb)::uuid) \
                      WHERE (SELECT count(*) FROM auth.attributes \
                              WHERE scope = $4::text AND project_id IS NOT DISTINCT FROM $5::uuid) < {DEFINITIONS_MAX} \
                        AND NOT EXISTS (SELECT 1 FROM auth.attributes \
@@ -365,7 +427,8 @@ async fn define(state: &AppState, caller: &Caller, workspace_id: Uuid, scope: Sc
                 checked.writable_by,
                 checked.include_in_session,
                 json_text(checked.default.as_ref()),
-                checked.validation.to_string()
+                checked.validation.to_string(),
+                json!(checked.writers)
             ],
         )
         .await;
@@ -470,17 +533,21 @@ pub async fn update(state: &AppState, caller: &Caller, id: Uuid, body: Value) ->
     let kind = row["type"].as_str().unwrap_or_default().to_owned();
     let current = Checked {
         writable_by: row["writable_by"].as_str().unwrap_or("backend").to_owned(),
+        writers: serde_json::from_value(row["writers"].clone()).unwrap_or_default(),
         include_in_session: row["include_in_session"].as_bool().unwrap_or(false),
         default: Some(row["default"].clone()).filter(|v| !v.is_null()),
         validation: row["validation"].clone(),
     };
-    let checked = check_fields(&mut conn, &name, &kind, &body, Some(&current)).await?;
+    let checked = check_fields(&mut conn, scope, &name, &kind, &body, Some(&current)).await?;
+    check_projects(state, workspace_id, &body, &checked.writers).await?;
     if checked.include_in_session {
         check_session_size(&mut conn, id, &name, &kind, scope, &checked.validation).await?;
     }
     let sql = format!(
         "WITH a AS (UPDATE auth.attributes SET writable_by = $2::text, include_in_session = $3::boolean, \
-                           default_value = $4::jsonb, validation = $5::jsonb, updated_at = now() \
+                           default_value = $4::jsonb, validation = $5::jsonb, \
+                           writers = ARRAY(SELECT jsonb_array_elements_text($6::jsonb)::uuid), \
+                           updated_at = now() \
                      WHERE id = $1::uuid RETURNING *) \
          SELECT {ATTRIBUTE_JSON} FROM a"
     );
@@ -492,7 +559,8 @@ pub async fn update(state: &AppState, caller: &Caller, id: Uuid, body: Value) ->
                 checked.writable_by,
                 checked.include_in_session,
                 json_text(checked.default.as_ref()),
-                checked.validation.to_string()
+                checked.validation.to_string(),
+                json!(checked.writers)
             ],
         )
         .await?

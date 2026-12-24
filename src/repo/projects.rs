@@ -106,3 +106,16 @@ pub async fn rename(
 pub async fn delete(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM projects WHERE id = $1").bind(id).execute(db).await.map(|_| ())
 }
+
+/// Which of `ids` are projects of the workspace.
+pub async fn ids_in_workspace(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM projects WHERE workspace_id = $1 AND id = ANY($2)")
+        .bind(workspace_id)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}

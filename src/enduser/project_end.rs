@@ -37,8 +37,9 @@ pub async fn record(conn: &mut PgConnection, workspace_id: Uuid, project_id: Uui
 /// One batch: up to `limit` accounts end, each with a key of its own, in one
 /// transaction. When none is left, what belongs to no account goes by
 /// `project_id` (old rows of earlier accounts, kept bans, codes without a
-/// user, the project's attributes), `limit` rows per table. `true` when
-/// nothing of the project is left.
+/// user, the project's attributes), `limit` rows per table, and the project
+/// leaves every shared attribute's `writers`. `true` when nothing of the
+/// project is left.
 pub async fn end_batch(conn: &mut Conn, project: Uuid, limit: i64) -> DbResult<bool> {
     #[derive(serde::Deserialize)]
     struct Users {
@@ -77,6 +78,10 @@ pub async fn end_batch(conn: &mut Conn, project: Uuid, limit: i64) -> DbResult<b
         tables.iter().map(|t| format!(" OR EXISTS (SELECT 1 FROM {t} WHERE project_id = $1)")).collect::<String>()
     );
     let mut pipeline: Vec<_> = deletes.iter().map(|sql| statement(sql, params![project, limit])).collect();
+    pipeline.push(statement(
+        "UPDATE auth.attributes SET writers = array_remove(writers, $1::uuid) WHERE $1::uuid = ANY(writers)",
+        params![project],
+    ));
     pipeline.push(statement(&left, params![project]));
     #[derive(serde::Deserialize)]
     struct Left {

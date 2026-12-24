@@ -1454,9 +1454,10 @@ mod tests {
         assert_eq!(batch_names(&sql), all[3..].iter().map(|m| m.name).collect::<Vec<_>>());
         assert!(sql.len() < 512 * 1024);
         assert_eq!(migration_batch(&all[3..4], None, None), None, "nothing renderable");
-        // Without the production environments the batch stops before the views that need them.
+        // Without the production environments the batch stops before the first that needs them (the
+        // writers of the shared attributes are every project).
         let Some((last, _)) = migration_batch(&all[3..], Some(verifier), None) else { panic!("no batch") };
-        assert_eq!(last, migrations::VIEWS_PROJECTS);
+        assert_eq!(last, crate::enduser::schema::ADMIN);
         // An operation of an older control plane carries no markers.
         assert!(batch_names("CREATE SCHEMA x;\n-- oxarium:system_migration nope\n").is_empty());
     }
