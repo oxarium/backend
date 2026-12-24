@@ -100,8 +100,7 @@ pub struct WorkspaceAuth {
     /// auth.md "Sign-in providers": Google first, then the others by key.
     pub providers: Vec<Value>,
     pub sender: SenderView,
-    /// Not in `openapi.yaml`'s `WorkspaceAuth` yet (auth.md "Email" names
-    /// the setting): mail users who sign in from a new browser.
+    /// Mail users who sign in from a new browser.
     pub notify_new_device: bool,
     pub users: UserCounts,
     /// auth.md "Readiness": `preparing`, `ready` or `failed`; `None` while off.
@@ -131,8 +130,8 @@ pub struct SenderUpdate {
     pub smtp_password: Option<String>,
 }
 
-/// The whole document: a field left out returns to its default; only the
-/// write-only secrets are kept when left out.
+/// The whole document: a field left out returns to its default, except those
+/// that say otherwise and the write-only secrets, which are kept.
 #[derive(Debug, Default, Deserialize)]
 pub struct WorkspaceAuthUpdate {
     pub enabled: Option<bool>,
@@ -142,6 +141,8 @@ pub struct WorkspaceAuthUpdate {
     pub methods: Option<MethodsUpdate>,
     pub google: Option<GoogleUpdate>,
     pub sender: Option<SenderUpdate>,
+    /// Left out, it stays: a client that does not know it must not turn a
+    /// security mail off.
     pub notify_new_device: Option<bool>,
     /// The list replaces the stored one; left out, the stored one stays
     /// (older clients do not send it).
@@ -414,7 +415,7 @@ fn apply_update(
     row.google_secret_sealed.clone_from(&current.google_secret_sealed);
 
     row.enabled = req.enabled.unwrap_or(false);
-    row.notify_new_device = req.notify_new_device.unwrap_or(false);
+    row.notify_new_device = req.notify_new_device.unwrap_or(current.notify_new_device);
     if req.custom_domain.is_some() {
         // The domain flow of a sign-in host is not built yet.
         err("custom_domain", "not_supported");

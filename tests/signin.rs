@@ -1650,6 +1650,18 @@ async fn new_browsers_and_password_changes_are_mailed() {
         .await;
     r.assert(StatusCode::OK, "");
     assert_eq!(r.body["notify_new_device"], true);
+    // A change by a client that does not know the setting leaves it on.
+    let r = site
+        .stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({ "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true } }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+    assert_eq!(r.body["notify_new_device"], true);
 
     // The first sign-in of a user never mails; a new browser does, once.
     let (_, _) = site.signed_up("198.51.100.72:5000", "nina@example.test").await;
