@@ -10,6 +10,7 @@ use super::domains::Issued;
 use super::{hostnames, routes};
 use crate::crypto::Aad;
 use crate::error::AppResult;
+use crate::names::Names;
 use crate::repo;
 use crate::state::AppState;
 
@@ -32,8 +33,15 @@ fn renew_in(lifetime: time::Duration) -> f64 {
 }
 
 /// The platform's names in the routes snapshot: under `APPS_DOMAIN` or the sign-in domain, or the
-/// console host (custom domains are never under the first two).
-pub fn names_in(snapshot: &[u8], apps_domain: &str, auth_domain: Option<&str>, console: Option<&str>) -> Vec<String> {
+/// console host, and the same of the names the server had before (custom domains are never under
+/// one of these).
+pub fn names_in(
+    snapshot: &[u8],
+    apps_domain: &str,
+    auth_domain: Option<&str>,
+    console: Option<&str>,
+    former: &[&Names],
+) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Hosts {
         #[serde(default)]
@@ -51,7 +59,12 @@ pub fn names_in(snapshot: &[u8], apps_domain: &str, auth_domain: Option<&str>, c
         .unwrap_or_default()
         .into_iter()
         .map(|h| h.hostname)
-        .filter(|n| under(n, apps_domain) || auth_domain.is_some_and(|d| under(n, d)) || Some(n.as_str()) == console)
+        .filter(|n| {
+            under(n, apps_domain)
+                || auth_domain.is_some_and(|d| under(n, d))
+                || Some(n.as_str()) == console
+                || former.iter().any(|names| names.has(n))
+        })
         .collect();
     names.sort();
     names.dedup();
@@ -72,7 +85,8 @@ async fn step_all(state: &AppState, deadline: tokio::time::Instant) -> AppResult
     let snapshot = routes::snapshot(state).await?;
     let apps_domain = state.config.compute.apps_domain.as_deref().unwrap_or_default();
     let console = state.config.console_host();
-    let names = names_in(&snapshot.body, apps_domain, state.config.auth.domain.as_deref(), console.as_deref());
+    let former: Vec<&Names> = state.config.former().collect();
+    let names = names_in(&snapshot.body, apps_domain, state.config.auth.domain.as_deref(), console.as_deref(), &former);
     let mut tx = state.db.begin().await?;
     let (added, gone) = repo::platform_hosts::sync(&mut tx, &names).await?;
     tx.commit().await?;
@@ -171,20 +185,30 @@ mod tests {
             {"hostname":"evilapps.oxa.example","service_id":"x"},
             {"hostname":"web-abc.apps.oxa.example","service_id":"x"}],"certificates":[]}"#;
         assert_eq!(
-            names_in(body, "apps.oxa.example", Some("auth.oxa.example"), Some("console.oxa.example")),
+            names_in(body, "apps.oxa.example", Some("auth.oxa.example"), Some("console.oxa.example"), &[]),
             // A project's API host is a name under the apps' domain too.
             ["abcdefghij.apps.oxa.example", "acme.auth.oxa.example", "console.oxa.example", "web-abc.apps.oxa.example"]
         );
-        assert!(names_in(b"not json", "apps.oxa.example", None, None).is_empty());
+        assert!(names_in(b"not json", "apps.oxa.example", None, None, &[]).is_empty());
     }
 
     #[test]
     fn a_console_at_the_servers_address_is_one_of_them() {
         let body = br#"{"hosts":[{"hostname":"203.0.113.5"},{"hostname":"web-abc.apps.203-0-113-5.nip.io"}]}"#;
         assert_eq!(
-            names_in(body, "apps.203-0-113-5.nip.io", None, Some("203.0.113.5")),
+            names_in(body, "apps.203-0-113-5.nip.io", None, Some("203.0.113.5"), &[]),
             ["203.0.113.5", "web-abc.apps.203-0-113-5.nip.io"]
         );
+        // After the move to a domain they keep their certificates as long as they lead here.
+        let was = Names {
+            console: "203.0.113.5".to_owned(),
+            apps: "apps.203-0-113-5.nip.io".to_owned(),
+            auth: None,
+            registry: None,
+            port: 443,
+        };
+        assert_eq!(names_in(body, "apps.example.com", None, Some("console.example.com"), &[&was]).len(), 2);
+        assert!(names_in(body, "apps.example.com", None, Some("console.example.com"), &[]).is_empty());
     }
 
     #[test]

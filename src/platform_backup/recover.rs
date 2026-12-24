@@ -300,9 +300,9 @@ pub async fn recover(
     .rows_affected();
 
     let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
-    let sign_in_renamed = crate::service::enduser_auth::rename_issuers(&mut tx, config, &keyring)
+    let sign_in_renamed = crate::names::recovered(&mut tx, config, &keyring)
         .await
-        .map_err(|e| format!("the apps' sign-in address: {e:?} (nothing changed)"))?;
+        .map_err(|e| format!("the names of this server in the backup's data: {e:?} (nothing changed)"))?;
 
     // Above the bucket's too: another restore of this backup that already wrote its record loses.
     let next = epoch.max(theirs.map_or(0, |t| t.epoch)) + 1;

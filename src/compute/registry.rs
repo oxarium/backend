@@ -401,9 +401,12 @@ impl PullCache {
 /// the image is pulled anonymously.
 pub async fn pull_secret(state: &AppState, image: &str, credentials: &[Credential]) -> AppResult<Option<Value>> {
     let Some((host, repository)) = split_image(image) else { return Ok(None) };
-    if state.config.compute.registry_host.as_deref() == Some(host) {
+    if let Some(own) = state.config.compute.registry_host.as_deref()
+        // An instance made before the server's names changed says the former one.
+        && (own == host || state.config.former().any(|was| was.registry.as_deref() == Some(host)))
+    {
         let access = [Access { repository: repository.to_owned(), actions: vec!["pull"] }];
-        let (token, _) = signer(state).await?.token(host, "node", &access, NODE_TOKEN_TTL_S)?;
+        let (token, _) = signer(state).await?.token(own, "node", &access, NODE_TOKEN_TTL_S)?;
         return Ok(Some(json!({ "registry": host, "token": token })));
     }
     let Some(credential) = credentials.iter().find(|c| c.host == host) else { return Ok(None) };

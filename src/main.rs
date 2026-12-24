@@ -581,6 +581,7 @@ async fn run(config: Config) -> Result<(), String> {
     prepare_database(&config, &db, Duration::from_secs(60)).await?;
     tracing::info!("database migrations applied");
     let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
+    let config = oxarium_backend::names::settle(config, &db).await;
     if !config.require_mfa {
         tracing::warn!("REQUIRE_MFA=false: operators and workspace owners/admins may act without TOTP");
     }
@@ -624,6 +625,7 @@ async fn run(config: Config) -> Result<(), String> {
     }
     let oxarium_backend::background::Background { tasks: background, analytics } =
         oxarium_backend::background::spawn(&state);
+    oxarium_backend::names::spawn_restarts(&state);
     // One signal stops both listeners; each drains its own connections
     // (held agent long-polls answer 204 at once).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);

@@ -183,7 +183,8 @@ pub async fn create(
         // Names of the instance itself are never a tenant's.
         Some(h)
             if under(h, apps_domain)
-                || state.config.compute.registry_host.as_deref().is_some_and(|r| r.split(':').next() == Some(h)) =>
+                || state.config.compute.registry_host.as_deref().is_some_and(|r| r.split(':').next() == Some(h))
+                || state.config.former().any(|was| was.has(h) || h == was.apps) =>
         {
             errors.push(FieldError::new("hostname", "invalid_value"));
             None

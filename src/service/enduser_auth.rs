@@ -567,10 +567,24 @@ async fn provision_environment(
     Ok(())
 }
 
-/// The server's names changed (a restore under other ones): `OXARIUM_AUTH_ISSUER` names the
-/// sign-in pages' new address in every environment and in what its running releases took, which
-/// have it from their next start on. Returns how many environments changed.
-pub async fn rename_issuers(conn: &mut PgConnection, config: &Config, keyring: &Keyring) -> AppResult<usize> {
+/// What the apps do when the server's names change ([`rename_issuers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Running {
+    /// No app runs (a restore): what the releases took is rewritten, and they start with it.
+    Nothing,
+    /// The apps run, and take the variable when they start again. What they took stays: the agent
+    /// would make their containers anew at once for a changed copy.
+    StartsAgain,
+}
+
+/// The server's names changed: `OXARIUM_AUTH_ISSUER` names the sign-in pages' new address in every
+/// environment. Returns how many environments changed.
+pub async fn rename_issuers(
+    conn: &mut PgConnection,
+    config: &Config,
+    keyring: &Keyring,
+    running: Running,
+) -> AppResult<usize> {
     let mut renamed = 0;
     for (environment_id, key_id, blob, slug) in repo::variables::managed_everywhere(&mut *conn, VAR_ISSUER).await? {
         let Some(issuer) = enduser::issuer(config, &slug) else { continue };
@@ -578,6 +592,10 @@ pub async fn rename_issuers(conn: &mut PgConnection, config: &Config, keyring: &
             continue;
         }
         write_managed(conn, keyring, environment_id, VAR_ISSUER, &issuer).await?;
+        renamed += 1;
+        if running == Running::StartsAgain {
+            continue;
+        }
         for (deployment_id, key_id, blob) in repo::compute::running_envs(&mut *conn, environment_id).await? {
             let mut plain = keyring.open(&key_id, &blob, Aad::DeploymentEnv { deployment_id })?;
             let taken = serde_json::from_slice::<BTreeMap<String, String>>(&plain);
@@ -590,7 +608,6 @@ pub async fn rename_issuers(conn: &mut PgConnection, config: &Config, keyring: &
             }
         }
         repo::compute::variable_followed(&mut *conn, environment_id).await?;
-        renamed += 1;
     }
     Ok(renamed)
 }

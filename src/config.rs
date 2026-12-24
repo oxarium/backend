@@ -374,6 +374,8 @@ pub struct Config {
     pub settings_env: BTreeMap<String, String>,
     /// The stored instance settings groups applied at start, with their `updated_at`.
     pub settings_applied: Vec<(String, time::OffsetDateTime)>,
+    /// The names this server had before (main.rs puts them here, [`crate::names::settle`]).
+    pub former: Vec<crate::names::Former>,
 }
 
 impl fmt::Debug for Config {
@@ -417,6 +419,7 @@ impl fmt::Debug for Config {
             .field("analytics_embedded", &self.analytics_embedded)
             .field("settings_env", &"<redacted>")
             .field("settings_applied", &self.settings_applied)
+            .field("former", &self.former)
             .finish()
     }
 }
@@ -443,6 +446,12 @@ impl Config {
     /// then. A self-hosted install has none of them.
     pub fn cloud(&self) -> bool {
         self.console.cloud()
+    }
+
+    /// The names this server had before, as long as they lead here.
+    pub fn former(&self) -> impl Iterator<Item = &crate::names::Names> {
+        let now = time::OffsetDateTime::now_utc();
+        self.former.iter().filter(move |f| f.until > now).map(|f| &f.names)
     }
 
     /// End-user sign-in is usable: `AUTH_DOMAIN` is set and databases and
@@ -738,6 +747,7 @@ impl Config {
             analytics_embedded,
             settings_env: read.into_inner(),
             settings_applied: Vec::new(),
+            former: Vec::new(),
         })
     }
 

@@ -368,7 +368,7 @@ fn own_names(config: &Config, env: &EnvRow, runtimes: &[RuntimeRow], primary: &[
     if config.cloud() {
         return Vec::new();
     }
-    let mut names: Vec<String> = config.console_host().filter(|h| !hostnames::is_address(h)).into_iter().collect();
+    let mut names: Vec<String> = config.console_host().into_iter().collect();
     names.extend(crate::enduser::sign_in_host(config, &env.workspace_slug));
     if let Some(apps_domain) = config.compute.apps_domain.as_deref() {
         names.push(format!("{}.{apps_domain}", env.project_ref));
@@ -379,6 +379,13 @@ fn own_names(config: &Config, env: &EnvRow, runtimes: &[RuntimeRow], primary: &[
                 .map(|r| hostnames::hostname(&r.service_name, &env.name, env.kind, &env.project_ref, apps_domain)),
         );
     }
+    // What the same were called before: an app may have it written down.
+    if let Some(now) = &crate::names::Names::of(config) {
+        let former: Vec<String> =
+            config.former().flat_map(|was| names.iter().filter_map(move |n| now.host_among(was, n))).collect();
+        names.extend(former);
+    }
+    names.retain(|name| !hostnames::is_address(name));
     names.extend(primary.iter().map(|(_, hostname)| hostname.clone()));
     names
 }

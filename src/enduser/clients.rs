@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::compute::hostnames;
 use crate::domain::EnvironmentKind;
 use crate::error::AppResult;
+use crate::names::Names;
 use crate::repo;
 use crate::repo::enduser::ProjectAuthRow;
 use crate::service::enduser_auth::{Branding, Methods};
@@ -113,6 +114,8 @@ pub struct Client {
     pub row: ProjectAuthRow,
     pub automatic: Automatic,
     pub branding: Branding,
+    /// Of a server whose names changed: each former set with the present one.
+    renamed: Vec<(Names, Names)>,
 }
 
 impl Client {
@@ -120,13 +123,21 @@ impl Client {
         &self.row.project_ref
     }
 
+    /// Whether a URI of the client's is `uri`. An app that has not started again since the
+    /// server's names changed, or that has its address in its code, still says a former one.
+    fn is(&self, uri: &str) -> impl Fn(&str) -> bool {
+        let now = self.renamed.iter().find_map(|(was, now)| was.url_among(now, uri));
+        move |ours| ours == uri || now.as_deref() == Some(ours)
+    }
+
     /// The environment kind a redirect URI belongs to, when it is one of the
     /// client's: registered by hand (production) or automatic.
     pub fn redirect_env(&self, uri: &str) -> Option<EnvironmentKind> {
-        if let Some(auto) = self.automatic.redirect.iter().find(|a| a.uri == uri) {
+        let is = self.is(uri);
+        if let Some(auto) = self.automatic.redirect.iter().find(|a| is(&a.uri)) {
             return Some(auto.env);
         }
-        self.row.redirect_uris.iter().any(|r| r == uri).then_some(EnvironmentKind::Production)
+        self.row.redirect_uris.iter().any(|r| is(r)).then_some(EnvironmentKind::Production)
     }
 
     /// Whether a redirect URI belongs to the environment an API host's path
@@ -134,21 +145,22 @@ impl Client {
     /// hand, a preview only its own hostnames. `http` on loopback, registered
     /// by hand, is a developer's machine and works everywhere.
     pub fn redirect_in(&self, uri: &str, preview: Option<Uuid>) -> bool {
-        let by_hand = self.row.redirect_uris.iter().any(|r| r == uri);
+        let is = self.is(uri);
+        let by_hand = self.row.redirect_uris.iter().any(|r| is(r));
         match preview {
             None => {
-                by_hand || self.automatic.redirect.iter().any(|a| a.uri == uri && a.env == EnvironmentKind::Production)
+                by_hand || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.env == EnvironmentKind::Production)
             }
             Some(environment) => {
                 (by_hand && is_loopback(uri))
-                    || self.automatic.redirect.iter().any(|a| a.uri == uri && a.environment_id == environment)
+                    || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.environment_id == environment)
             }
         }
     }
 
     pub fn logout_allowed(&self, uri: &str) -> bool {
-        self.automatic.logout.iter().any(|a| a.uri == uri)
-            || self.row.post_logout_redirect_uris.iter().any(|r| r == uri)
+        let is = self.is(uri);
+        self.automatic.logout.iter().any(|a| is(&a.uri)) || self.row.post_logout_redirect_uris.iter().any(|r| is(r))
     }
 
     /// The methods this project shows.
@@ -172,7 +184,10 @@ pub async fn find(state: &AppState, workspace_id: Uuid, client_id: &str) -> AppR
         Some(row) => {
             let automatic = automatic_uris(state, &row).await?;
             let branding = Branding::of(&row);
-            Some(Arc::new(Client { row, automatic, branding }))
+            let renamed = Names::of(&state.config)
+                .map(|now| state.config.former().map(|was| (was.clone(), now.clone())).collect())
+                .unwrap_or_default();
+            Some(Arc::new(Client { row, automatic, branding, renamed }))
         }
         None => None,
     };

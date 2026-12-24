@@ -437,7 +437,8 @@ async fn logout_target(
 async fn hint_audience(state: &AppState, ctx: &Ctx, hint: Option<&String>) -> Option<String> {
     let keys = key_set(state, ctx.tenant.workspace_id).await.ok()?;
     let claims = keys.verify(hint?)?;
-    if !crate::enduser::keys::claims_valid(&claims, &ctx.tenant.issuer, None, OffsetDateTime::now_utc(), false) {
+    let ours = |iss: &str| crate::names::is_issuer(&state.config, iss, &ctx.tenant.issuer);
+    if !crate::enduser::keys::claims_valid(&claims, ours, None, OffsetDateTime::now_utc(), false) {
         return None;
     }
     claims.get("aud").and_then(serde_json::Value::as_str).map(str::to_owned)
