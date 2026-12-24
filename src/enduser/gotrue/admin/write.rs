@@ -320,6 +320,21 @@ fn merged(read: &Value, patch: Option<&Value>, ours: &[&str]) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// A metadata object of `updateUserById` as its merge in SQL takes it: the
+/// keys it sets (without `null` and `ours`), and those `null` removes, as a
+/// Postgres array literal. Checked to be an object by [`merged`] before.
+fn patch(value: Option<&Value>, ours: &[&str]) -> (String, String) {
+    let Some(Value::Object(map)) = value else { return ("{}".to_owned(), "{}".to_owned()) };
+    let kept = map.iter().filter(|(k, _)| !ours.contains(&k.as_str()));
+    let set: Map<String, Value> =
+        kept.clone().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let gone: Vec<String> = kept
+        .filter(|(_, v)| v.is_null())
+        .map(|(k, _)| format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    (Value::Object(set).to_string(), format!("{{{}}}", gone.join(",")))
+}
+
 /// The account `updateUserById` changes, read first.
 #[derive(Deserialize)]
 struct Current {
@@ -452,9 +467,14 @@ async fn update(
                         VALUES ($1, $2, $3, 'key') \
                         ON CONFLICT (project_id, user_id) DO UPDATE SET hash = EXCLUDED.hash, set_by = 'key', \
                                                                         updated_at = now()";
-    let metadata = "UPDATE auth.consents SET user_metadata = $3::jsonb, app_metadata = $4::jsonb, updated_at = now() \
+    // Merged in the UPDATE itself, as GoTrue merges in the transaction it
+    // read the row in: two updates at once both keep their keys.
+    let metadata = "UPDATE auth.consents \
+                       SET user_metadata = (user_metadata || $3::jsonb) - $4::text[], \
+                           app_metadata = (app_metadata || $5::jsonb) - $6::text[], updated_at = now() \
                      WHERE project_id = $1 AND user_id = $2 \
-                       AND (user_metadata IS DISTINCT FROM $3::jsonb OR app_metadata IS DISTINCT FROM $4::jsonb)";
+                       AND (user_metadata IS DISTINCT FROM (user_metadata || $3::jsonb) - $4::text[] \
+                            OR app_metadata IS DISTINCT FROM (app_metadata || $5::jsonb) - $6::text[])";
     let set_ban = "UPDATE auth.consents SET banned_until = $3::timestamptz, updated_at = now() \
                     WHERE project_id = $1 AND user_id = $2";
     let sign_out = sign_out_sql();
@@ -482,8 +502,9 @@ async fn update(
         statements.push(statement(END_CODES, params![project, holder, address, client_id]));
     }
     if b.user_metadata.is_some() || b.app_metadata.is_some() {
-        let (user, app) = (user_metadata.to_string(), app_metadata.to_string());
-        statements.push(statement(metadata, params![project, holder, user, app]));
+        let (user, user_gone) = patch(b.user_metadata.as_ref(), &[]);
+        let (app, app_gone) = patch(b.app_metadata.as_ref(), &["provider", "providers"]);
+        statements.push(statement(metadata, params![project, holder, user, user_gone, app, app_gone]));
     }
     if let Some(until) = ban {
         statements.push(statement(set_ban, params![project, holder, until]));
@@ -626,6 +647,15 @@ mod tests {
         for wrong in ["", "h", "1", "1d", "1h30", "1..5h", "876601h", "none", ".h"] {
             assert_eq!(go_duration(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_patch_names_what_it_sets_and_what_null_removes() {
+        let patch_of = serde_json::json!({ "a": 1, "b": null, "say \"hi\"": null, "provider": "x" });
+        let (set, gone) = patch(Some(&patch_of), &["provider"]);
+        assert_eq!(set, r#"{"a":1}"#);
+        assert_eq!(gone, r#"{"b","say \"hi\""}"#);
+        assert_eq!(patch(None, &[]), ("{}".to_owned(), "{}".to_owned()));
     }
 
     #[test]

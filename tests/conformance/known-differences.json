@@ -92,10 +92,6 @@
    "reason": "Not served yet: admin.createUser (auth.md \"Phase A admin calls (A5)\"). Remove this entry with the commit that serves it."
   },
   {
-   "step": "admin.createUser: existing email",
-   "reason": "Not served yet: admin.createUser (A5). Remove this entry with the commit that serves it."
-  },
-  {
    "step": "admin.getUserById",
    "reason": "Asks for the account that admin.createUser made, which is not served yet (A5): ours answers 404 user_not_found. Remove with admin.createUser."
   },
