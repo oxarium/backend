@@ -834,21 +834,36 @@ pub struct NewCode<'a> {
 
 /// The mail limits of an address (auth.md "Mails and their limits"): one
 /// call per address and purpose per 60 s, five per hour and address in
-/// all, for SQL expressions `email` and `purpose` (`signin`, `password`).
-/// They count calls, not mails: a call that sends nothing writes a used row
+/// all, for SQL expressions `email` and `kind` ([`mail_kind`]). They count
+/// calls, not mails: a call that sends nothing writes a used row
 /// ([`create_code`]).
-fn mail_allowed(email: &str, purpose: &str) -> String {
+fn mail_allowed(email: &str, kind: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM auth_private.codes \
-                      WHERE email = {email} AND purpose = {purpose} AND created_at > now() - interval '60 seconds') \
+                      WHERE email = {email} AND {row} = {kind} AND created_at > now() - interval '60 seconds') \
          AND (SELECT count(*) FROM auth_private.codes \
-               WHERE email = {email} AND created_at > now() - interval '1 hour') < 5"
+               WHERE email = {email} AND created_at > now() - interval '1 hour') < 5",
+        row = mail_kind("purpose", "flow"),
     )
 }
 
 /// How long a typed code lives, whatever its link's lifetime (auth.md
 /// "Mails and their limits").
 pub const CODE_MINUTES: i32 = 10;
+
+/// The purpose a code counts for in the 60 s limit, for SQL expressions of
+/// its `purpose` and `flow`: a reauthentication (`gotrue-nonce|`) and an
+/// address change (a `gotrue|` link flow of type `email_change`) are
+/// purposes of their own, though their rows are `signin` ones. A person
+/// who signs in with a code and goes straight on to the settings page is
+/// not told to wait.
+fn mail_kind(purpose: &str, flow: &str) -> String {
+    format!(
+        "(CASE WHEN {flow} LIKE 'gotrue-nonce|%' THEN 'reauthenticate' \
+               WHEN {flow} LIKE 'gotrue|{{%' AND substr({flow}, 8)::jsonb ->> 't' = 'email_change' THEN 'email_change' \
+               ELSE {purpose} END)"
+    )
+}
 
 /// What [`create_code`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -888,7 +903,7 @@ pub async fn create_code(conn: &mut Conn, c: &NewCode<'_>) -> DbResult<CodeWritt
                      THEN NULL ELSE now() END \
           WHERE {allowed} \
          RETURNING jsonb_build_object('live', consumed_at IS NULL)",
-        allowed = mail_allowed("$2", "$3"),
+        allowed = mail_allowed("$2", &mail_kind("$3::text", "$7::text")),
     );
     let written: Option<Written> = conn
         .query_opt(
@@ -1027,13 +1042,14 @@ pub async fn signup_look(conn: &mut Conn, project: Uuid, email: &str) -> DbResul
 /// Whether a call for a mail of `purpose` (`signin`, `password`) to
 /// `email` is over its limits ([`mail_allowed`]), read before anything is
 /// looked up.
-pub async fn mail_too_soon(conn: &mut Conn, email: &str, purpose: &str) -> DbResult<bool> {
+/// `kind`: `signin`, `password`, `reauthenticate` or `email_change`.
+pub async fn mail_too_soon(conn: &mut Conn, email: &str, kind: &str) -> DbResult<bool> {
     #[derive(Deserialize)]
     struct Soon {
         soon: bool,
     }
     let sql = format!("SELECT jsonb_build_object('soon', NOT ({}))", mail_allowed("$1::text", "$2::text"));
-    let soon: Soon = conn.query_one(&sql, params![email, purpose]).await?;
+    let soon: Soon = conn.query_one(&sql, params![email, kind]).await?;
     Ok(soon.soon)
 }
 

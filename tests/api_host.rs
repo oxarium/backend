@@ -1863,6 +1863,34 @@ async fn update_user_changes_the_accounts_password() {
     site.stack.teardown().await;
 }
 
+/// auth.md "Mails and their limits": one call per address and purpose per 60 s. A sign-in by code, then at once
+/// a reauthentication and an address change: each is a purpose of its own; each a second time waits.
+#[tokio::test]
+async fn reauthentication_and_an_address_change_do_not_wait_for_a_mailed_sign_in() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (code, _) = site.mail(EMAIL);
+    let verify = json!({ "email": EMAIL, "token": code, "type": "email" });
+    let r = site.call(&host, Method::POST, "/auth/v1/verify", &key, Some(verify)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let bearer = format!("Bearer {}", r.body["access_token"].as_str().unwrap());
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let change = json!({ "email": "ana.new@example.test" });
+    for (round, status) in [(1, StatusCode::OK), (2, StatusCode::TOO_MANY_REQUESTS)] {
+        let r = site.call(&host, Method::GET, "/auth/v1/reauthenticate", &headers, None).await;
+        assert_eq!(r.status, status, "reauthenticate {round}: {}", r.text);
+        let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(change.clone())).await;
+        assert_eq!(r.status, status, "address change {round}: {}", r.text);
+    }
+    // And a sign-in code still waits for the first one.
+    let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    site.stack.teardown().await;
+}
+
 /// auth.md "The user" and "Identities": the user object lists the account's `email` identity; `unlinkIdentity` needs
 /// manual linking, refuses the last way in and an unknown id.
 #[tokio::test]
