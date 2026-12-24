@@ -16,6 +16,15 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      profile_generate:
+        description: "An instrumented binary that writes which functions ran (for release/hot-functions.txt; not on main)"
+        type: boolean
+        default: false
+      without_hot_functions:
+        description: "Link without release/hot-functions.txt (lld alone), to measure what the order gives"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,6 +48,14 @@ jobs:
       packages: write   # GHCR on a tag
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # An instrumented binary is never released, and never the newest dry run on main (which
+      # the one-server test takes by default).
+      - name: An instrumented build only on a branch of its own
+        if: ${{ inputs.profile_generate }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* || "$GITHUB_REF" == refs/heads/main ]]; then
+            echo "::error::profile_generate runs on a branch other than main"; exit 1
+          fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       # Licence notices of what the binary links, regenerated from Cargo.lock (cargo on the
@@ -52,9 +69,13 @@ jobs:
 
       - name: Version from the tag (or the commit)
         id: v
+        env:
+          PROFILE_GENERATE: ${{ inputs.profile_generate }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             version="${GITHUB_REF_NAME#v}"
+          elif [[ "$PROFILE_GENERATE" == true ]]; then
+            version="0.0.0-profile.${GITHUB_SHA::7}"
           else
             version="0.0.0-edge.${GITHUB_SHA::7}"
           fi
@@ -68,8 +89,11 @@ jobs:
           context: .
           platforms: linux/amd64
           outputs: type=local,dest=out
-          cache-from: type=gha,scope=${{ env.BIN }}
-          cache-to: type=gha,scope=${{ env.BIN }},mode=max
+          build-args: |
+            PROFILE_GENERATE=${{ inputs.profile_generate && '1' || '' }}
+            HOT_FUNCTIONS=${{ inputs.without_hot_functions && '/dev/null' || '' }}
+          cache-from: type=gha,scope=${{ env.BIN }}${{ inputs.profile_generate && '-profile' || '' }}
+          cache-to: type=gha,scope=${{ env.BIN }}${{ inputs.profile_generate && '-profile' || '' }},mode=max
 
       - name: Check the binary
         run: |
