@@ -167,6 +167,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         scopes: SCOPE,
         preview,
         outside: None,
+        key: None,
     };
 
     if !confirm {
@@ -381,6 +382,7 @@ async fn anonymous(state: &AppState, ctx: &Ctx, client: &Client, metadata: &Valu
         scopes: SCOPE,
         preview: env_of(ctx) == EnvironmentKind::Preview,
         outside: None,
+        key: None,
     };
     let made = store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or(Error::unavailable())?;
     let holder = holder_user(made.holder, "");

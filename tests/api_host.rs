@@ -3315,6 +3315,132 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
+/// A5 `createUser`: an account of this project only, the same whoever has the address elsewhere;
+/// what the key may give, and what it may not.
+#[tokio::test]
+async fn create_user_makes_an_account_of_this_project_only() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let create = |body: Value| {
+        let (host, good, site) = (host.clone(), good.clone(), &site);
+        async move {
+            let auth = [("authorization", good.as_str())];
+            site.call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(body)).await
+        }
+    };
+    let pass = "another long unusual pass";
+    let body = |email: &str| {
+        json!({ "email": email, "password": pass, "email_confirm": true,
+                "user_metadata": { "plan": "pro", "gone": null }, "app_metadata": { "tier": "gold", "provider": "x" } })
+    };
+    // An address whose person has an account in B, and one that nobody has: the same answer.
+    let bo = site.stack.user("bo@example.test").await;
+    site.stack.join(site.b_id, &[bo]).await;
+    let made = create(body("bo@example.test")).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text);
+    let fresh = create(body("cy@example.test")).await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text);
+    assert_eq!(signup_shape(&made.body, "bo@example.test"), signup_shape(&fresh.body, "cy@example.test"));
+    assert_ne!(made.body["id"], json!(bo.to_string()), "a new account, not the person's");
+    assert_eq!(made.body["user_metadata"], json!({ "plan": "pro" }), "null removes a key");
+    assert_eq!(made.body["app_metadata"]["tier"], "gold");
+    assert_ne!(made.body["app_metadata"]["provider"], "x", "ours");
+    assert!(made.body["email_confirmed_at"].is_string(), "{}", made.text);
+    assert_eq!(site.confirmed_by("bo@example.test").await.as_deref(), Some("key"));
+    let mut admin = site.stack.admin().await;
+    let (b_holder, a_holder): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT (SELECT user_id FROM auth.consents WHERE project_id = $1 AND email = $3), \
+                (SELECT user_id FROM auth.consents WHERE project_id = $2 AND email = $3)",
+    )
+    .bind(site.b_id)
+    .bind(site.a_id)
+    .bind("bo@example.test")
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(b_holder, bo, "B's account unchanged");
+    assert_ne!(a_holder, bo, "the key's account has not joined the person");
+    let r = site.password_at_a("bo@example.test", pass).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["id"], made.body["id"]);
+
+    // The address is taken now; so is a named id, and nil is none.
+    let r = create(body("bo@example.test")).await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("email_exists")),
+        "{}",
+        r.text
+    );
+    let id = Uuid::now_v7().to_string();
+    let r = create(json!({ "email": "di@example.test", "id": id })).await;
+    assert_eq!((r.status, r.body["id"].as_str()), (StatusCode::OK, Some(id.as_str())), "{}", r.text);
+    assert!(r.body["email_confirmed_at"].is_null(), "no email_confirm: nobody vouches");
+    assert_eq!(site.confirmed_by("di@example.test").await, None);
+    for taken in [id.clone(), Uuid::nil().to_string(), made.body["id"].as_str().unwrap().to_owned()] {
+        let r = create(json!({ "email": "ed@example.test", "id": taken })).await;
+        assert_eq!(
+            (r.status, r.body["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("validation_failed")),
+            "{taken}: {}",
+            r.text
+        );
+    }
+
+    // What the key may not give.
+    let refused = [
+        (json!({ "email": "ed@example.test", "role": "service_role" }), StatusCode::BAD_REQUEST, "validation_failed"),
+        (json!({ "email": "ed@example.test", "aud": "admin" }), StatusCode::BAD_REQUEST, "validation_failed"),
+        (
+            json!({ "email": "ed@example.test", "password": "password" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "weak_password",
+        ),
+        (
+            json!({ "email": "ed@example.test", "phone": "15550100" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "phone_provider_disabled",
+        ),
+        (json!({ "email": "not an address" }), StatusCode::BAD_REQUEST, "validation_failed"),
+        (json!({ "email": "ed@example.test", "ban_duration": "1d" }), StatusCode::BAD_REQUEST, "validation_failed"),
+        (
+            json!({ "email": "ed@example.test", "app_metadata": { "x": "y".repeat(1100) } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        ),
+        (
+            json!({ "email": "ed@example.test",
+                 "password_hash": concat!("$argon2id$v=19$m=4194304,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$",
+                                          "RdescudvJCsgt3ub+b+dWRWJTmaaJObG9XS9wMjOF1Q") }),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            json!({ "email": "ed@example.test", "password_hash": format!("$2b$31${}", "a".repeat(53)) }),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+    ];
+    for (body, status, code) in refused {
+        let r = create(body.clone()).await;
+        assert_eq!((r.status, r.body["code"].as_str()), (status, Some(code)), "{body}: {}", r.text);
+    }
+    let nothing = "SELECT count(*) FROM auth.consents WHERE email = 'ed@example.test'";
+    assert_eq!(site.stack.scalar(nothing).await, 0, "a refusal writes nothing");
+
+    // A hash from elsewhere signs in with its password; a ban is the project's.
+    let hash = bcrypt::hash(pass, 4).unwrap();
+    let r = create(json!({ "email": "ed@example.test", "password_hash": hash, "email_confirm": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.password_at_a("ed@example.test", pass).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = create(json!({ "email": "fa@example.test", "ban_duration": "24h" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["banned_until"].is_string(), "{}", r.text);
+    site.stack.teardown().await;
+}
+
 /// `signInWithOAuth`'s door (auth.md "Phase A provider calls (A6)"): `/authorize` checks what the
 /// app asks for and sends the browser to the sign-in host with a sealed flow, without a cookie
 /// of its own; the start there binds the flow to the browser and sends it on to the provider.

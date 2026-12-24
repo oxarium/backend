@@ -1085,6 +1085,20 @@ pub struct NewAccount<'a> {
     /// provider calls (A6)", who signs in 4): confirmed outside, with this
     /// identity of the account's own.
     pub outside: Option<Outside<'a>>,
+    /// Made by the project's key (`createUser`).
+    pub key: Option<KeyAccount<'a>>,
+}
+
+/// What the project's key gives a new account (auth.md "Phase A admin
+/// calls (A5)").
+#[derive(Clone, Copy)]
+pub struct KeyAccount<'a> {
+    /// Its id (`sub`), when the key names one; refused when taken.
+    pub id: Option<Uuid>,
+    /// `email_confirm`: the project vouches (`confirmed_by: key`).
+    pub confirm: bool,
+    pub app_metadata: &'a Value,
+    pub banned_until: Option<time::OffsetDateTime>,
 }
 
 /// The identity a provider's account is made with: key, issuer (`None`
@@ -1109,7 +1123,8 @@ pub struct CreatedAccount {
 
 /// Makes an account in one transaction, announced with `user.created`; a
 /// ban kept for its address comes back. `None`: the project has an account
-/// for the address already (nothing is left behind).
+/// for the address already, or the id the key named is taken (nothing is
+/// left behind).
 pub async fn create_account(
     conn: &mut Conn,
     macs: &super::flow::Macs,
@@ -1122,10 +1137,14 @@ pub async fn create_account(
     let holder = Uuid::now_v7();
     let account = format!(
         "WITH c AS (INSERT INTO auth.consents (user_id, project_id, scopes, email, user_metadata, subject, \
-                                               preview_seen_at, is_anonymous) \
+                                               preview_seen_at, is_anonymous, email_confirmed_at, confirmed_by, \
+                                               app_metadata, banned_until) \
                     SELECT $1::uuid, $2::uuid, string_to_array($3, ' '), $4::text, $5::jsonb, \
-                           CASE WHEN {taken} THEN gen_random_uuid() END, CASE WHEN $7::boolean THEN now() END, \
-                           $4::text IS NULL \
+                           CASE WHEN $8::uuid IS NOT NULL THEN $8::uuid WHEN {taken} THEN gen_random_uuid() END, \
+                           CASE WHEN $7::boolean THEN now() END, $4::text IS NULL, \
+                           CASE WHEN $9::boolean THEN now() END, CASE WHEN $9::boolean THEN 'key' END, \
+                           $10::jsonb, $11::timestamptz \
+                     WHERE $8::uuid IS NULL OR NOT {named_taken} \
                     ON CONFLICT DO NOTHING RETURNING *) \
          INSERT INTO auth_private.outbox (id, type, project_id, user_id, payload) \
          SELECT $6::uuid, 'user.created', $2::uuid, u.id, \
@@ -1133,12 +1152,13 @@ pub async fn create_account(
                                    'data', jsonb_build_object('user', {user})) \
            FROM c JOIN auth.users u ON u.id = c.user_id",
         taken = super::users::id_taken("$2::uuid", "$1::uuid"),
+        named_taken = super::users::id_taken("$2::uuid", "$8::uuid"),
         user = super::users::user_object_from("c acc", "$2::uuid"),
     );
     let mine = "EXISTS (SELECT 1 FROM auth.consents WHERE user_id = $1 AND project_id = $2)";
     let password = format!(
-        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
-         SELECT $2::uuid, $1::uuid, $3::text WHERE $3::text IS NOT NULL AND {mine}"
+        "INSERT INTO auth_private.project_passwords (project_id, user_id, hash, set_by) \
+         SELECT $2::uuid, $1::uuid, $3::text, $4::text WHERE $3::text IS NOT NULL AND {mine}"
     );
     // A provider's word: confirmed outside, so it joins no person, and the
     // identity is the account's, in the same transaction.
@@ -1149,6 +1169,8 @@ pub async fn create_account(
          SELECT acc.user_id, $4::text, $5::text, $6::text, acc.email, acc.project_id, now() FROM acc \
          ON CONFLICT DO NOTHING";
     let (provider, issuer, subject) = outside.unwrap_or_default();
+    let none = serde_json::json!({});
+    let key = a.key.unwrap_or(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None });
     // A ban is kept for an address: an anonymous account has none to get back.
     let (give_back, give_params) = match a.email {
         Some(email) => give_back_bans(macs, email, Some(a.project)),
@@ -1159,9 +1181,21 @@ pub async fn create_account(
             statement("INSERT INTO auth.users (id, email, email_verified) VALUES ($1, NULL, false)", params![holder]),
             statement(
                 &account,
-                params![holder, a.project, a.scopes, a.email, a.metadata.to_string(), Uuid::now_v7(), a.preview],
+                params![
+                    holder,
+                    a.project,
+                    a.scopes,
+                    a.email,
+                    a.metadata.to_string(),
+                    Uuid::now_v7(),
+                    a.preview,
+                    key.id,
+                    key.confirm,
+                    key.app_metadata.to_string(),
+                    key.banned_until
+                ],
             ),
-            statement(&password, params![holder, a.project, a.password_hash]),
+            statement(&password, params![holder, a.project, a.password_hash, a.key.map(|_| "key")]),
             statement(&give_back, give_params),
             statement(confirm, params![holder, a.project, outside.is_some(), provider, issuer, subject]),
             statement(

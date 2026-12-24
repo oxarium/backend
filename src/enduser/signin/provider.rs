@@ -926,6 +926,7 @@ async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, place: Place) -> 
         scopes: crate::enduser::gotrue::SCOPE,
         preview,
         outside: Some(store::Outside { provider: &p.key, issuer: p.issuer.as_deref(), subject: &p.subject }),
+        key: None,
     };
     Ok(match store::create_account(conn, macs, &account).await? {
         Some(made) if made.banned => Known::Banned,
