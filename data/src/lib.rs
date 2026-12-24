@@ -6,10 +6,12 @@
 //! three are pure code.
 //!
 //! The statement then goes to the database: `wire` is the protocol's framing, `pipeline` one
-//! request's exchange (pure as well), `statements` what a connection has prepared, `conn` a
-//! connection through a DB router. Who calls: `snapshot` (the addresses served and their keys),
-//! `jws` (the token check, shared with the backend by path) and `token` (the role).
+//! request's exchange (pure as well), `catalog` the schema cache's loader, `statements` what a
+//! connection has prepared, `conn` a connection through a DB router. Who calls: `snapshot` (the
+//! addresses served and their keys), `jws` (the token check, shared with the backend by path) and
+//! `token` (the role); `tls` the fleet's certificates.
 
+pub mod catalog;
 pub mod conn;
 pub mod jws;
 pub mod parse;

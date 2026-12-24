@@ -191,3 +191,57 @@ async fn the_pipeline_on_postgres() {
     c.close().await.unwrap();
     admin.close().await.unwrap();
 }
+
+/// The schema cache as `anon` sees it: open objects only, readable columns only.
+#[tokio::test]
+async fn the_schema_cache_holds_open_objects_only() {
+    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
+        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
+        return;
+    };
+    let mut admin = connect(&addr).await;
+    let setup = "CREATE SCHEMA IF NOT EXISTS cache; SET search_path = cache; \
+        DROP VIEW IF EXISTS inv, definer; DROP TABLE IF EXISTS child, open_t, norls CASCADE; DROP MATERIALIZED VIEW IF EXISTS mv; \
+        DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        DO $$BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        GRANT USAGE ON SCHEMA cache TO anon, service_role; \
+        CREATE TABLE open_t (id int8 PRIMARY KEY, secret text, name text); \
+        ALTER TABLE open_t ENABLE ROW LEVEL SECURITY; GRANT SELECT (id, name) ON open_t TO anon; \
+        CREATE TABLE child (id int8 PRIMARY KEY, open_id int8 REFERENCES open_t (id), note text); \
+        ALTER TABLE child ENABLE ROW LEVEL SECURITY; GRANT SELECT ON child TO anon; \
+        CREATE TABLE norls (id int8); GRANT SELECT ON norls TO anon; \
+        CREATE VIEW inv WITH (security_invoker = true) AS SELECT id, name FROM open_t; GRANT SELECT ON inv TO anon; \
+        CREATE VIEW definer AS SELECT 1 AS x; GRANT SELECT ON definer TO anon; \
+        CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x; GRANT SELECT ON mv TO anon; \
+        GRANT SELECT ON ALL TABLES IN SCHEMA cache TO service_role; RESET search_path";
+    assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
+    let mut c = connect(&addr).await;
+    let loader = Settings { role: "none", search_path: "pg_catalog", ..settings("none", "{}", true, 3000) };
+    let load = async |c: &mut Conn<TcpStream>, role: &str, name: &str| {
+        let st = Statement { name, sql: oxa_data::catalog::LOAD_SQL, types: &[25, 1009], prepare: true, close: None };
+        let params = [Some(role.as_bytes()), Some(&b"{cache}"[..])];
+        let o = c.exchange(&loader, &st, params.into_iter()).await.unwrap();
+        assert_eq!(code(&o), "ok", "{:?}", o.answered);
+        let json = data_row(&o.rows[0]).unwrap()[0].clone().unwrap();
+        oxa_data::catalog::build(&json).unwrap()
+    };
+    let anon = load(&mut c, "anon", "load_anon").await;
+    let names = |s: &oxa_data::schema::Schema| {
+        let mut v: Vec<&str> = ["child", "definer", "inv", "mv", "norls", "open_t"]
+            .into_iter()
+            .filter(|n| s.find("cache", n).is_some())
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(names(&anon), ["child", "inv", "open_t"], "RLS tables and invoker views only");
+    let open = anon.relation(anon.find("cache", "open_t").unwrap());
+    let cols: Vec<&str> = open.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(cols, ["id", "name"], "the column anon may not read is not in it");
+    assert!(open.is_unique(&["id".to_owned()]));
+    assert_eq!(anon.foreign_keys().len(), 1);
+    let service = load(&mut c, "service_role", "load_service").await;
+    assert_eq!(names(&service), ["child", "definer", "inv", "norls", "open_t"], "never a materialized view");
+    c.close().await.unwrap();
+    admin.close().await.unwrap();
+}
