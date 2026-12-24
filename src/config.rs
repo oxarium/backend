@@ -328,8 +328,9 @@ pub struct Config {
     /// Vercel's REST API for imports (`VERCEL_API_URL`, migration.md).
     pub vercel_api_url: String,
     pub request_timeout: Duration,
-    /// API requests in flight (`API_MAX_IN_FLIGHT`); more are answered
-    /// `503 overloaded`.
+    /// API requests in flight (`API_MAX_IN_FLIGHT`, default 1 024); more are answered
+    /// `503 overloaded`. Without CPU caps a refused client comes back faster than the server
+    /// answers the others, so the default leaves room for a full server's load.
     pub max_in_flight: usize,
     pub password_hash_concurrency: usize,
     pub totp_issuer: String,
@@ -611,7 +612,7 @@ impl Config {
             "PASSWORD_HASH_CONCURRENCY",
             &mut errors,
         );
-        let max_in_flight = parse_num(get("API_MAX_IN_FLIGHT"), 256, 1..=100_000, "API_MAX_IN_FLIGHT", &mut errors);
+        let max_in_flight = parse_num(get("API_MAX_IN_FLIGHT"), 1024, 1..=100_000, "API_MAX_IN_FLIGHT", &mut errors);
 
         let dashboard_dir = get("DASHBOARD_DIR").map(PathBuf::from);
         if let Some(dir) = &dashboard_dir {
