@@ -26,6 +26,10 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = run(state).await {
         tracing::warn!(error = ?err, "image retention failed");
     }
+    // The same hour: whether the platform's own backups are late (self-host.md "When").
+    if !state.config.cloud() {
+        crate::platform_backup::console::sweep(state).await;
+    }
 }
 
 /// One retention pass; returns (deployments marked, manifests deleted).

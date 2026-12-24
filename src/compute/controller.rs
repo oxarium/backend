@@ -1314,6 +1314,11 @@ async fn steady(
         let (lost, alive): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =
             current.into_iter().partition(|i| cap.is_down(i.node_id));
         remove.extend(lost);
+        // Its image went with a lost server's own registry (`recover`): nothing starts until a
+        // deployment brings an image again (the release clears the message).
+        if rt.status_message.as_deref() == Some(crate::platform_backup::recover::IMAGE_LOST) {
+            continue;
+        }
         // Instances on a draining node, and instances built with resources
         // or a sandbox the runtime no longer has, are replaced
         // make-before-break: they leave once their replacements serve.

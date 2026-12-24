@@ -24,6 +24,8 @@ pub struct FakeS3 {
     pub bodies: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub requests: Arc<Mutex<Vec<String>>>,
     pub endpoint: String,
+    /// Keeps one byte less of every backup object (`.oxp`) than it got (a bucket that lost the end).
+    pub cut_uploads: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeS3 {
@@ -89,7 +91,11 @@ impl FakeS3 {
         let key = uri.path().trim_start_matches(&format!("/{BUCKET}")).trim_start_matches('/').to_owned();
         if !key.is_empty() && method == hyper::Method::PUT {
             self.objects.lock().unwrap().insert(key.clone());
-            self.bodies.lock().unwrap().insert(key, body.to_vec());
+            let mut body = body.to_vec();
+            if key.ends_with(".oxp") && self.cut_uploads.load(std::sync::atomic::Ordering::Relaxed) {
+                body.pop();
+            }
+            self.bodies.lock().unwrap().insert(key, body);
             return respond(200, String::new());
         }
         if !key.is_empty() && (method == hyper::Method::GET || method == hyper::Method::HEAD) {

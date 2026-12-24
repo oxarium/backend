@@ -118,6 +118,7 @@ async fn every_marked_operation_needs_a_recent_sign_in() {
                 "enabled": true, "slug": "kopi", "methods": { "email_code": true, "password": true }
             })),
             ("PUT", "/v1/instance/settings/{group}") => Some(json!({ "host": "smtp.example.test" })),
+            ("POST", "/v1/instance/backups/recovery-key/confirm") => Some(json!({ "key_id": "0123456789abcdef" })),
             ("PATCH", "/v1/projects/{project_id}/data-api") => Some(json!({ "enabled": true })),
             (_, t) if t.contains("/users/{user_id}") => Some(json!({ "confirm_email": "nobody@example.com" })),
             _ => Some(json!({ "role": "app" })),

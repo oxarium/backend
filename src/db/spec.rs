@@ -159,6 +159,9 @@ pub struct SpecInput<'a> {
     pub volume_id: Uuid,
     pub ingress_from: &'a [String],
     pub storage: Option<&'a BackupStorage>,
+    /// `false`: no `backup` at all, so the agent archives nothing and makes no base backups (an
+    /// installation recovered on another server, platform_backup/epoch.rs).
+    pub archive: bool,
     pub init: Value,
     /// Full backups the agent keeps: [`RETAIN_FULL`], or the plan's
     /// `download_days` with platform billing on (database.md "Retention by plan").
@@ -272,11 +275,15 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         "extensions": db.extensions,
         "workspace": workspace,
         "ingress_from": if verifying(&input.init) { &[][..] } else { input.ingress_from },
-        "backup": {
-            "mode": backup_mode(db.tier),
-            "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,
-            "retain_full": input.retain_full,
-            "storage": storage,
+        "backup": if input.archive {
+            json!({
+                "mode": backup_mode(db.tier),
+                "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,
+                "retain_full": input.retain_full,
+                "storage": storage,
+            })
+        } else {
+            Value::Null
         },
         "init": input.init,
     });
