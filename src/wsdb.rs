@@ -273,6 +273,10 @@ impl WsDb {
 
     /// Pipelines sent and transactions that wrote and ended, over every
     /// Workspace DB since start (tests count an operation's cost with them).
+    /// "Wrote" is read from the command tags: a write inside the CTEs of a
+    /// `WITH … SELECT` is not counted, since its tag is `SELECT n` and the
+    /// protocol says nothing more; finding out would cost a query per
+    /// pipeline. Tests check such a write in the rows themselves.
     pub fn counts(&self) -> (u64, u64) {
         (self.counts.pipelines.load(Ordering::Relaxed), self.counts.commits.load(Ordering::Relaxed))
     }
