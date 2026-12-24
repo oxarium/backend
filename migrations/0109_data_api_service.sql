@@ -34,6 +34,15 @@ CREATE TABLE IF NOT EXISTS data_revocations (
 );
 CREATE INDEX IF NOT EXISTS data_revocations_created_at ON data_revocations (created_at);
 
+-- A database that oxa-data cannot serve as it is set up (`error` of POST /agent/v1/data/report): the
+-- environment shows `failed` while a report of the last 60 s named it. One row a database; only
+-- the codes the control plane knows.
+CREATE TABLE IF NOT EXISTS data_api_errors (
+    database_id uuid PRIMARY KEY REFERENCES databases (id) ON DELETE CASCADE,
+    error text NOT NULL CHECK (error IN ('embed_function_missing', 'embed_function_denied')),
+    seen_at timestamptz NOT NULL
+);
+
 -- What GET /agent/v1/data/projects is made of moves data_generation, whoever wrote it: secret keys,
 -- signing keys, a project's labels or suspension, sign-in of the workspace, preview environments,
 -- databases, the Data API state an agent reports, the DB routers' places, and the setting (every

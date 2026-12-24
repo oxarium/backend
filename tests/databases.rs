@@ -5821,6 +5821,33 @@ async fn the_data_api_switch_reaches_the_spec() {
     }
     assert_eq!(told().await, 1, "once a day");
 
+    // A database oxa-data cannot serve as it is set up: the environment says so while reports name it.
+    let unset = |code: &str| {
+        serde_json::from_value::<oxarium_backend::service::data_report::DataReport>(json!({
+            "version": "0.1.0",
+            "databases": [{ "ref": db_ref, "requests": 0, "status_2xx": 0, "status_4xx": 0, "status_5xx": 0,
+                            "latency_p50_ms": 0.0, "latency_p95_ms": 0.0, "queued": 0, "shed": 0, "connections": 0,
+                            "error": code }],
+        }))
+        .unwrap()
+    };
+    let prod_state = || async {
+        let r = app.get(&path, auth).await;
+        let env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
+        env.map(|e| (e["state"].clone(), e["state_reason"].clone())).unwrap()
+    };
+    oxarium_backend::service::data_report::record(&app.state, unset("a_code_from_later")).await.unwrap();
+    assert_eq!(prod_state().await.0, "on", "an unknown code is ignored");
+    oxarium_backend::service::data_report::record(&app.state, unset("embed_function_denied")).await.unwrap();
+    let (state, reason) = prod_state().await;
+    assert_eq!(state, "failed");
+    assert!(reason.as_str().unwrap().contains("can no longer run"), "{reason}");
+    sqlx::query("UPDATE data_api_errors SET seen_at = now() - interval '61 seconds'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(prod_state().await.0, "on", "no report for 60 s: served again");
+
     let listed = app.get(&objects, auth).await;
     listed.assert(StatusCode::OK, "");
     let object = |name: &str| {

@@ -91,7 +91,8 @@ pub fn exposable_schema(name: &str) -> bool {
 ///   sleeps;
 /// - `on`, with the agent's sentence when its last change is not applied yet (the API serves as
 ///   before);
-/// - `failed`, with the agent's sentence.
+/// - `failed`, with the agent's sentence; also while `on` and oxa-data reports that it cannot serve
+///   the database as it is set up.
 fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Option<String>) {
     if env.database_id.is_none() {
         return ("no_database", None);
@@ -101,6 +102,7 @@ fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Op
     }
     let error = env.error.as_deref().filter(|e| !e.is_empty()).map(|e| e.chars().take(ERROR_MAX_CHARS).collect());
     match env.state.as_deref() {
+        Some("on") if env.serve_error.is_some() => ("failed", Some(serve_error_sentence(env.serve_error.as_deref()))),
         Some("on") => ("on", error),
         Some("failed") => {
             ("failed", error.or_else(|| Some("The Data API could not be set up in this database.".to_owned())))
@@ -108,6 +110,20 @@ fn environment_state(enabled: bool, env: &EnvironmentState) -> (&'static str, Op
         _ if env.asleep => ("preparing", Some("The database sleeps; it is set up when it wakes.".to_owned())),
         _ => ("preparing", None),
     }
+}
+
+/// What an environment says while oxa-data cannot serve its database (`data_report::ERRORS`).
+fn serve_error_sentence(code: Option<&str>) -> String {
+    let what = match code {
+        Some("embed_function_denied") => {
+            "The API's roles can no longer run the function auth.data_api_embed_too_large()"
+        }
+        _ => "The function auth.data_api_embed_too_large() is missing",
+    };
+    format!(
+        "{what} in this database, so the Data API answers 503. The platform sets it up again when the database \
+         restarts or its agent is updated; do not drop it or revoke its grants."
+    )
 }
 
 /// Where an environment's `createClient` points: the project's API host, a preview's below its
@@ -767,6 +783,7 @@ mod tests {
             state: state.map(str::to_owned),
             error: None,
             asleep: false,
+            serve_error: None,
         };
         assert_eq!(environment_state(true, &env(false, None)).0, "no_database");
         assert_eq!(environment_state(false, &env(true, Some("on"))).0, "off");
@@ -783,5 +800,11 @@ mod tests {
         assert_eq!(environment_state(true, &asleep).0, "preparing");
         assert!(environment_state(true, &asleep).1.unwrap().contains("sleeps"));
         assert_eq!(environment_state(false, &asleep), ("off", None));
+        // On, and oxa-data cannot serve it: failed, with what to do.
+        let unset = EnvironmentState { serve_error: Some("embed_function_missing".into()), ..env(true, Some("on")) };
+        let (state, reason) = environment_state(true, &unset);
+        assert_eq!(state, "failed");
+        assert!(reason.unwrap().contains("is missing"));
+        assert_eq!(environment_state(false, &unset), ("off", None));
     }
 }

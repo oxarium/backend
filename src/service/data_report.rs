@@ -1,6 +1,8 @@
 //! `POST /agent/v1/data/report` (fleet-protocol.md): what an `oxa-data` instance counted in the last
-//! 10 s, and the secret keys that came from a browser. The counters have no reader yet (insights.md
-//! names no Data API series), so they are checked and not kept. An exposed key tells the workspace's
+//! 10 s, the databases it cannot serve as they are set up, and the secret keys that came from a
+//! browser. The counters have no reader yet (insights.md names no Data API series), so they are
+//! checked and not kept. A database's `error` is kept (`data_api_errors`): its environment shows
+//! `failed` while a report of the last 60 s named it. An exposed key tells the workspace's
 //! admins, at most once a day per workspace (like the auth API's notice, auth.md), and only when the
 //! hash is a current secret key of the project whose database `ref` names: a made-up or another
 //! project's hash raises nothing. Nothing of the key is written.
@@ -20,6 +22,8 @@ use crate::state::AppState;
 const DATABASES_MAX: usize = 4096;
 /// Exposed keys in one report at most; more wait for the next one.
 const EXPOSED_MAX: usize = 32;
+/// The `error` codes that are kept (`data_api_errors`); another is ignored.
+pub const ERRORS: [&str; 2] = ["embed_function_missing", "embed_function_denied"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +50,9 @@ pub struct DatabaseCounts {
     pub queued: u64,
     pub shed: u64,
     pub connections: u64,
+    /// Why oxa-data cannot serve the database as it is set up (one of [`ERRORS`]).
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +71,26 @@ static TOLD: LazyLock<Mutex<HashMap<Uuid, i64>>> = LazyLock::new(Mutex::default)
 pub async fn record(state: &AppState, report: DataReport) -> AppResult<()> {
     if report.version.len() > 64 || report.databases.len() > DATABASES_MAX || report.exposed_keys.len() > EXPOSED_MAX {
         return Err(AppError::payload_too_large());
+    }
+    let (refs, errors): (Vec<String>, Vec<String>) = report
+        .databases
+        .iter()
+        .filter_map(|d| {
+            let error = d.error.as_deref()?;
+            (ERRORS.contains(&error) && d.db_ref.len() <= 32).then(|| (d.db_ref.clone(), error.to_owned()))
+        })
+        .unzip();
+    if !refs.is_empty() {
+        sqlx::query(
+            "INSERT INTO data_api_errors (database_id, error, seen_at) \
+             SELECT DISTINCT ON (d.id) d.id, x.error, now() FROM unnest($1::text[], $2::text[]) AS x(ref, error) \
+               JOIN databases d ON d.ref = x.ref AND d.deleted_at IS NULL \
+             ON CONFLICT (database_id) DO UPDATE SET error = EXCLUDED.error, seen_at = EXCLUDED.seen_at",
+        )
+        .bind(&refs)
+        .bind(&errors)
+        .execute(&state.db)
+        .await?;
     }
     for key in &report.exposed_keys {
         let Some(hash) = parse_sha256(&key.sha256) else { continue };

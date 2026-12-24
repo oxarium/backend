@@ -148,16 +148,19 @@ pub struct EnvironmentState {
     pub error: Option<String>,
     /// The database is ready and its instance sleeps.
     pub asleep: bool,
+    /// What oxa-data reported in the last 60 s about a database it cannot serve as it is set up.
+    pub serve_error: Option<String>,
 }
 
 pub async fn environments(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<EnvironmentState>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id AS environment_id, e.name, e.kind::text AS kind, d.id AS database_id, d.ref AS db_ref, \
                 i.postgres -> 'data_api' ->> 'state' AS state, i.postgres -> 'data_api' ->> 'error' AS error, \
-                coalesce(d.status = 'ready' AND i.state = 'sleeping', false) AS asleep \
+                coalesce(d.status = 'ready' AND i.state = 'sleeping', false) AS asleep, x.error AS serve_error \
            FROM environments e \
            LEFT JOIN databases d ON d.environment_id = e.id AND d.kind = 'project' AND d.deleted_at IS NULL \
            LEFT JOIN instances i ON i.id = d.instance_id \
+           LEFT JOIN data_api_errors x ON x.database_id = d.id AND x.seen_at > now() - interval '60 seconds' \
           WHERE e.project_id = $1 \
           ORDER BY e.kind <> 'production', e.name, e.id",
     )
