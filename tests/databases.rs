@@ -4009,6 +4009,41 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
     c.drop_test_databases().await;
 }
 
+/// A change of a database locks the database's row and then its node's; a report has its node's row
+/// from the start. The report waits for no database, or the two would wait for each other and Postgres
+/// would end one of them after a second: the change that a person asked for, or the report.
+#[tokio::test]
+async fn a_report_passes_over_a_database_that_is_being_changed() {
+    let c = Cluster::start().await;
+    let (_, prod) = c.app.create_project(&c.owner.auth, c.owner.workspace_id, "changing").await;
+    let id = uuid_at(&c.ready_db(&c.owner.auth, prod).await, "/id");
+    let last_client = || {
+        sqlx::query_scalar::<_, bool>("SELECT last_client_at IS NOT NULL FROM databases WHERE id = $1")
+            .bind(id)
+            .fetch_one(&c.app.db)
+    };
+    sqlx::query("UPDATE databases SET last_client_at = NULL WHERE id = $1").bind(id).execute(&c.app.db).await.unwrap();
+
+    let mut change = c.app.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM databases WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    // Reported with one connection open: answered while the change is under way, everything else in it kept.
+    tokio::time::timeout(Duration::from_secs(10), c.converge(&c.db_node))
+        .await
+        .expect("the report waited for the change");
+    assert!(!last_client().await.unwrap(), "the time waits for the next report");
+    // The change goes on to the node's row, which the report has given back.
+    sqlx::query("SELECT 1 FROM nodes ORDER BY id FOR NO KEY UPDATE").execute(&mut *change).await.unwrap();
+    change.commit().await.unwrap();
+
+    c.converge(&c.db_node).await;
+    assert!(last_client().await.unwrap(), "the next report brings it");
+    c.drop_test_databases().await;
+}
+
 /// YouTube #44: a free database nobody uses is warned, then archived (final
 /// backup, clean stop, instance removed), and comes back on request.
 #[tokio::test]
