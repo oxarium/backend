@@ -55,12 +55,13 @@ pub fn consented(c: &str) -> String {
 }
 
 /// The account `c` may act for itself in its project: the person has not
-/// withdrawn the consent, the project does not ban it, and its id is `id`
+/// withdrawn the consent, the project does not ban it, it is not deleted
+/// (`deleted_at`, a soft `deleteUser`: no way in), and its id is `id`
 /// (SQL; `None`: any). The one fragment for every call made with a user's
 /// token or session; a project's own lists do not ask it.
 pub fn may_act(id: Option<&str>) -> String {
     let id = id.map_or(String::new(), |id| format!(" AND {ACCOUNT_ID} = {id}"));
-    format!("{} AND (c.banned_until IS NULL OR c.banned_until <= now()){id}", consented("c"))
+    format!("{} AND (c.banned_until IS NULL OR c.banned_until <= now()) AND c.deleted_at IS NULL{id}", consented("c"))
 }
 
 /// The user object of `u` (an `auth.users` row) for `project`: the

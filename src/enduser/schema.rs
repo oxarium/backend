@@ -366,8 +366,9 @@ pub const SIGN_IN: &str = "auth_0003_sign_in";
 /// `views_0002`'s `preview_seen_at`; since withdrawn consents it reads
 /// `auth_0007`'s. On a new database `auth_0007` comes before `views_0002`;
 /// both are in the same batch, recorded together. Since a preview's own
-/// metadata every account read asks `auth_0008`'s column.
-pub const LATEST: &str = PREVIEW_METADATA;
+/// metadata every account read asks `auth_0008`'s column; since the admin
+/// calls every way in asks `auth_0009`'s `deleted_at`.
+pub const LATEST: &str = ADMIN;
 
 /// What the user API, the account page and the new-device notice add (only
 /// additions): indexes for the user lists (email and name prefix, the
@@ -722,6 +723,23 @@ RESET ROLE;
 
 /// Name of [`PREVIEW_METADATA_SQL`].
 pub const PREVIEW_METADATA: &str = "auth_0008_preview_metadata";
+
+/// What the admin calls (auth.md "Phase A admin calls (A5)") record on an
+/// account: when our invite was last sent (`invited_at`), and a soft delete
+/// (`deleted_at`: the id stays, the account has no way in). Only an
+/// addition: metadata, no rewrite, no index.
+pub const ADMIN_SQL: &str = r#"
+SET LOCAL ROLE oxarium_system;
+
+ALTER TABLE auth.consents
+    ADD COLUMN IF NOT EXISTS invited_at timestamptz,
+    ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+
+RESET ROLE;
+"#;
+
+/// Name of [`ADMIN_SQL`].
+pub const ADMIN: &str = "auth_0009_admin";
 
 /// What a project's login reads in the Workspace DB: the accounts of its own
 /// project and nothing of another (auth-parity 8.2).

@@ -42,7 +42,7 @@ mod write;
 /// router from this list, and the tests walk it.
 pub const ROUTES: &[(&str, &[Method])] = &[
     ("/auth/v1/admin/users", &[Method::GET, Method::POST]),
-    ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT]),
+    ("/auth/v1/admin/users/{id}", &[Method::GET, Method::PUT, Method::DELETE]),
     // The providers are the workspace's (docs/auth-parity.md section 5).
     ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
     // Factors, passkeys, OAuth clients, SSO and the audit come later.
@@ -69,7 +69,7 @@ pub struct AdminKey {
 fn handlers(path: &str) -> MethodRouter<AppState> {
     match path {
         "/auth/v1/admin/users" => get(list_users).post(write::create_user),
-        "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user),
+        "/auth/v1/admin/users/{id}" => get(get_user_by_id).put(write::update_user).delete(write::delete_user),
         "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),
         _ => any(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found").into_response() }),
     }
@@ -270,22 +270,21 @@ async fn tell_key_in_browser(state: &AppState, owner: &SecretKeyOwner) {
 const NO_SESSION: &str =
     "LEFT JOIN (SELECT NULL::uuid AS id, NULL::text[] AS amr, NULL::timestamptz AS auth_time) s ON true";
 
-/// The user object of an admin answer: `getUser`'s, with the project's ban
-/// when there is one (never the person's).
+/// What an admin answer adds to `getUser`'s user, when set: the project's
+/// ban (never the person's), our last invite and a soft delete.
+const ADMIN_FIELDS: &str = "jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until, \
+                                                               'invited_at', c.invited_at, \
+                                                               'deleted_at', c.deleted_at))";
+
+/// The user object of an admin answer: `getUser`'s with [`ADMIN_FIELDS`].
 fn admin_user_json() -> String {
-    format!(
-        "({} || jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until)))",
-        store::gotrue_user_json("$1::uuid", "false")
-    )
+    format!("({} || {ADMIN_FIELDS})", store::gotrue_user_json("$1::uuid", "false"))
 }
 
 /// [`admin_user_json`] of a `listUsers` page: `identities` is `null`, as
 /// GoTrue's.
 fn listed_user_json() -> String {
-    format!(
-        "({} || jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until)))",
-        store::gotrue_listed_user_json("$1::uuid", "false")
-    )
+    format!("({} || {ADMIN_FIELDS})", store::gotrue_listed_user_json("$1::uuid", "false"))
 }
 
 static USER_BY_ID: LazyLock<String> = LazyLock::new(|| {

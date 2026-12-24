@@ -430,7 +430,11 @@ pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult
         conn.rollback().await?;
         return Ok(Ended::NoAccount);
     }
-    run(conn, &end_statements(project, &[user], &[Uuid::now_v7()])).await?;
+    // Told with the id only, while the account is still there to name it.
+    let told = crate::enduser::users::events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
+    let mut statements = vec![(told, params![project, user])];
+    statements.extend(end_statements(project, &[user], &[Uuid::now_v7()]));
+    run(conn, &statements).await?;
     conn.commit().await?;
     Ok(Ended::Ended)
 }

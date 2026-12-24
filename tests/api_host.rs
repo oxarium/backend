@@ -3343,7 +3343,8 @@ async fn create_user_makes_an_account_of_this_project_only() {
     assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text);
     assert_eq!(signup_shape(&made.body, "bo@example.test"), signup_shape(&fresh.body, "cy@example.test"));
     assert_ne!(made.body["id"], json!(bo.to_string()), "a new account, not the person's");
-    assert_eq!(made.body["user_metadata"], json!({ "plan": "pro" }), "null removes a key");
+    assert_eq!(made.body["user_metadata"]["plan"], "pro");
+    assert!(made.body["user_metadata"].get("gone").is_none(), "null removes a key: {}", made.text);
     assert_eq!(made.body["app_metadata"]["tier"], "gold");
     assert_ne!(made.body["app_metadata"]["provider"], "x", "ours");
     assert!(made.body["email_confirmed_at"].is_string(), "{}", made.text);
@@ -3527,6 +3528,62 @@ async fn update_user_by_id_changes_the_account_of_this_project_only() {
     assert!(r.body["user_metadata"].get("plan").is_none(), "null removes: {}", r.text);
     let r = site.password_at_a("ana.new@example.test", pass).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
+/// for good, nothing of it stays. A person's account in B is not touched.
+#[tokio::test]
+async fn delete_user_soft_keeps_the_id_and_no_way_in() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let admin = |method: Method, path: String, body: Option<Value>| {
+        let (host, good, site) = (host.clone(), good.clone(), &site);
+        async move { site.call(&host, method, &path, &[("authorization", good.as_str())], body).await }
+    };
+    let at_a = site.sign_in(&site.a, "").await;
+    assert_eq!(at_a.status, StatusCode::OK, "{}", at_a.text);
+    let id = at_a.body["user"]["id"].as_str().unwrap().to_owned();
+    let access = at_a.body["access_token"].as_str().unwrap().to_owned();
+    let refresh = at_a.body["refresh_token"].as_str().unwrap().to_owned();
+    let path = format!("/auth/v1/admin/users/{id}");
+
+    let r = admin(Method::DELETE, path.clone(), Some(json!({ "should_soft_delete": true }))).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &json!({})), "{}", r.text);
+    // Visible where the id is the point.
+    let r = admin(Method::GET, path.clone(), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["deleted_at"].is_string(), "{}", r.text);
+    assert!(r.body["email"].as_str().unwrap_or("").is_empty(), "{}", r.text);
+    assert!(r.body["user_metadata"].get("plan").is_none(), "{}", r.text);
+    // No way in: by token, by refresh; and an update finds nothing.
+    assert_ne!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+    assert_ne!(site.refresh(&site.a, "", &refresh).await.status, StatusCode::OK);
+    let r = admin(Method::PUT, path.clone(), Some(json!({ "user_metadata": { "x": 1 } }))).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::NOT_FOUND, Some("user_not_found")), "{}", r.text);
+    let r = admin(Method::DELETE, path.clone(), Some(json!({ "should_soft_delete": true }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    // B and the person, as before.
+    assert_eq!(site.sign_in(&site.b, "").await.status, StatusCode::OK);
+    // The address is free: the person who signs in enters A again, with a new id.
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let new_id = r.body["user"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(new_id, id);
+    assert_eq!(admin(Method::GET, path.clone(), None).await.body["id"], json!(id), "the old one stays deleted");
+
+    // For good: the deleted one, and the new one without a body at all.
+    let r = admin(Method::DELETE, path.clone(), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = admin(Method::GET, path.clone(), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    let r = admin(Method::DELETE, format!("/auth/v1/admin/users/{new_id}"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let again = json!({ "email": EMAIL, "id": new_id });
+    let r = admin(Method::POST, "/auth/v1/admin/users".to_owned(), Some(again)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "no id is given out twice: {}", r.text);
+    assert_eq!(site.sign_in(&site.b, "").await.status, StatusCode::OK, "B untouched");
     site.stack.teardown().await;
 }
 

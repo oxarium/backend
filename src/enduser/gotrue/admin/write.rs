@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -17,7 +17,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
-use super::super::{Error, answer_raw, body, sign_out_sql};
+use super::super::{Error, answer, answer_raw, body, sign_out_sql};
 use super::{USER_BY_ID, admin_user_json, project_of};
 use crate::crypto::sha256;
 use crate::db::pgwire::Statement;
@@ -381,7 +381,7 @@ async fn update(
                                                      WHERE o.project_id = $1 AND o.email = $3::text \
                                                        AND o.user_id <> c.user_id)) \
            FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented}",
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented} AND c.deleted_at IS NULL",
         consented = consented("c"),
     );
     let current: Current =
@@ -513,6 +513,100 @@ async fn update(
         notices::password_changed(state, &ctx.tenant, ctx.lang(None), to);
     }
     Ok(user)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeleteBody {
+    should_soft_delete: Option<bool>,
+}
+
+/// The account `deleteUser` ends, read first.
+#[derive(Deserialize)]
+struct ToEnd {
+    holder: Uuid,
+    email: Option<String>,
+    person: bool,
+    deleted: bool,
+}
+
+/// `DELETE /admin/users/{id}` `{ should_soft_delete? }`: `deleteUser`
+/// (docs/auth-parity.md, table). `200 {}`.
+pub(super) async fn delete_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    raw_body: Bytes,
+) -> Response {
+    match delete(&state, &ctx, &id, &raw_body).await {
+        Ok(()) => answer(StatusCode::OK, &serde_json::json!({})),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn delete(state: &AppState, ctx: &Ctx, id: &str, raw_body: &[u8]) -> Result<(), Error> {
+    let project = project_of(ctx)?;
+    let id = Uuid::try_parse(id)
+        .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
+    let b: DeleteBody =
+        if raw_body.iter().all(u8::is_ascii_whitespace) { DeleteBody::default() } else { body(raw_body)? };
+    let not_found = || Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found");
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let read = format!(
+        "SELECT jsonb_build_object('holder', c.user_id, 'email', c.email, 'person', u.email IS NOT NULL, \
+                                   'deleted', c.deleted_at IS NOT NULL) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented}",
+        consented = consented("c"),
+    );
+    let found: ToEnd = conn.query_opt(&read, params![project, id]).await?.ok_or_else(not_found)?;
+    if b.should_soft_delete != Some(true) {
+        // For good: the function the console's deletion calls, with what the
+        // books keep under a key of its own.
+        if member::end_account(&mut conn, project, found.holder).await? == member::Ended::NoAccount {
+            return Err(not_found());
+        }
+        crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
+        return Ok(());
+    }
+    if found.deleted {
+        return Err(not_found());
+    }
+    // The id stays, so that rows of the app which point at it stay too. The
+    // account leaves its person first (whose other accounts and ways in stay
+    // theirs), then loses its address, ways in, sessions, what waits and both
+    // metadata objects: nobody can sign in to it, and its address is free.
+    let holder = if found.person {
+        match member::leave(&mut conn, project, found.holder).await? {
+            member::Left::Holder(holder) => holder,
+            member::Left::Kept => found.holder,
+            member::Left::NoAccount => return Err(not_found()),
+        }
+    } else {
+        found.holder
+    };
+    let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
+    let told = events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
+    let mut statements: Vec<Statement<'_>> = vec![statement(&told, params![project, holder])];
+    let tables = ["auth.identities", "auth_private.project_passwords", "auth_private.refresh_tokens"];
+    let deletes: Vec<String> = tables
+        .iter()
+        .chain(["auth_private.grants", "auth_private.challenges", "auth_private.sessions"].iter())
+        .map(|table| format!("DELETE FROM {table} WHERE project_id = $1 AND user_id = $2"))
+        .collect();
+    statements.extend(deletes.iter().map(|sql| statement(sql, params![project, holder])));
+    let (old, client_id) = (found.email.as_deref(), api.project.project_ref.as_str());
+    statements.push(statement(END_CODES, params![project, holder, old, client_id]));
+    statements.push(statement(
+        "UPDATE auth.consents SET email = NULL, email_confirmed_at = NULL, confirmed_by = NULL, phone = NULL, \
+                                  phone_confirmed_at = NULL, user_metadata = '{}'::jsonb, app_metadata = '{}'::jsonb, \
+                                  preview_user_metadata = NULL, deleted_at = now(), updated_at = now() \
+          WHERE project_id = $1 AND user_id = $2",
+        params![project, holder],
+    ));
+    conn.run(&statements).await?;
+    crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
+    Ok(())
 }
 
 #[cfg(test)]
