@@ -38,8 +38,10 @@ args() {
 }
 out=$(args "$@" | awk 'prev == "-o" { print; exit } { prev = $0 }')
 
-case $out in
-*/deps/"${ORDER_FOR:-oxarium_backend}"-*) ;;
+# By the file's name, not its folder: Cargo moves its intermediate files between versions (1.100
+# writes the program to build/<package>/<hash>/out/, no longer to deps/).
+case ${out##*/} in
+"${ORDER_FOR:-oxarium_backend}"-*) ;;
 *) exec cc "$@" ;;
 esac
 if [ ! -s "$list" ]; then

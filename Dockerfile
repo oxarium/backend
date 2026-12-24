@@ -43,9 +43,18 @@ COPY . .
 # Read by release/ordered-gcc (empty: release/hot-functions.txt). Declared here, so that another
 # value does not rebuild the dependencies.
 ARG HOT_FUNCTIONS=
+# With release/ordered-gcc the program must have been linked by lld (its .comment says
+# "Linker: LLD", and lld adds a section .relro_padding). A program that cc linked means that the
+# wrapper did not recognise it: that fails the build instead of passing for an ordered one.
 RUN cargo build --release --locked --bin oxarium-backend \
  && mkdir -p /out \
- && cp target/release/oxarium-backend /out/oxarium-backend
+ && cp target/release/oxarium-backend /out/oxarium-backend \
+ && if [ "$LINKER" = /build/release/ordered-gcc ]; then \
+      case "$(readelf -W -S -p .comment /out/oxarium-backend 2>&1)" in \
+      *"Linker: LLD"* | *.relro_padding*) ;; \
+      *) echo "oxarium-backend was not linked by release/ordered-gcc's lld" >&2; exit 1 ;; \
+      esac; \
+    fi
 
 FROM scratch
 COPY --from=builder /out/oxarium-backend /oxarium-backend
