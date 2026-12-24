@@ -306,6 +306,60 @@ async fn no_cookie_and_no_page_on_the_api_host() {
     site.stack.teardown().await;
 }
 
+/// A page of another origin may make every call of supabase-js. Before most of them its browser asks
+/// (a preflight), and calls nothing whose method or header the answer leaves out: `updateUser` is a
+/// `PUT`, `unlinkIdentity` a `DELETE`, and an app may add headers of its own (`global.headers`).
+#[tokio::test]
+async fn a_page_of_any_origin_may_make_every_call() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let names = |r: &Answer, header: &str| -> Vec<String> {
+        let list = r.headers.get(header).and_then(|v| v.to_str().ok()).unwrap_or("");
+        list.split(',').map(|name| name.trim().to_ascii_lowercase()).collect()
+    };
+    for (method, path) in [
+        ("POST", "/token?grant_type=password"),
+        ("POST", "/signup"),
+        ("POST", "/otp"),
+        ("POST", "/verify"),
+        ("POST", "/resend"),
+        ("POST", "/recover"),
+        ("POST", "/logout?scope=global"),
+        ("GET", "/user"),
+        ("PUT", "/user"),
+        ("GET", "/reauthenticate"),
+        ("GET", "/user/identities/authorize?provider=github"),
+        ("DELETE", "/user/identities/0198c0de-0000-7000-8000-000000000000"),
+        ("GET", "/settings"),
+    ] {
+        for prefix in ["", "/preview/pr-7"] {
+            let path = format!("{prefix}/auth/v1{path}");
+            let asked = [
+                ("origin", "https://shop.example"),
+                ("access-control-request-method", method),
+                ("access-control-request-headers", "apikey,authorization,x-client-info,x-my-app"),
+            ];
+            let r = site.call(&host, Method::OPTIONS, &path, &asked, None).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{method} {path}: {}", r.text);
+            assert_eq!(names(&r, "access-control-allow-origin"), ["*"], "{method} {path}");
+            let methods = names(&r, "access-control-allow-methods");
+            assert!(methods.contains(&method.to_ascii_lowercase()), "{method} {path}: {methods:?}");
+            // `*` is every header but `authorization`, which has to be named.
+            let headers = names(&r, "access-control-allow-headers");
+            for needed in ["authorization", "apikey", "*"] {
+                assert!(headers.iter().any(|h| h == needed), "{method} {path}: {needed} in {headers:?}");
+            }
+            assert!(r.headers.get("access-control-allow-credentials").is_none(), "{method} {path}: no cookies");
+        }
+    }
+    // The page may read the answer as well, a refusal too.
+    let headers = [("origin", "https://shop.example"), ("apikey", site.a.as_str())];
+    let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "data": {} }))).await;
+    assert!(r.status.is_client_error(), "nobody is signed in: {} {}", r.status, r.text);
+    assert_eq!(names(&r, "access-control-allow-origin"), ["*"]);
+    site.stack.teardown().await;
+}
+
 /// Test 4: `X-Forwarded-Host` and an absolute URL in the request line do not change the project.
 #[tokio::test]
 async fn only_the_host_decides_the_project() {
