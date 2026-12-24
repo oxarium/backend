@@ -25,7 +25,8 @@ use crate::enduser::clients::Client;
 use crate::enduser::flow::Macs;
 use crate::enduser::provider::Configured;
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{ApiHost, Tenant};
+use crate::enduser::{ApiHost, Tenant, store};
+use crate::error::AppError;
 use crate::state::AppState;
 
 const APP_FLOW: &[u8] = b"app-flow/v1/";
@@ -89,6 +90,23 @@ pub struct AppFlow {
     pub extra: Vec<(String, String)>,
     #[serde(rename = "t")]
     pub issued_at: i64,
+    /// `linkIdentity`: the account and the session that asked.
+    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkOf>,
+}
+
+/// The account a `linkIdentity` flow adds a way in to, and the session
+/// that asked; its address (or none: an anonymous account) for the page.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkOf {
+    #[serde(rename = "u")]
+    pub user: Uuid,
+    #[serde(rename = "s")]
+    pub session: Uuid,
+    #[serde(rename = "m", default)]
+    pub email: String,
+    #[serde(rename = "a", default)]
+    pub anonymous: bool,
 }
 
 impl AppFlow {
@@ -233,50 +251,105 @@ pub async fn authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): R
             .await?
             .filter(|c| c.row.project_id == api.project.project_id)
             .ok_or_else(unsupported)?;
-        let pairs: Vec<(String, String)> =
-            url::form_urlencoded::parse(raw.as_deref().unwrap_or("").as_bytes()).into_owned().collect();
-        let one = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-        let key = one("provider").and_then(crate::enduser::providers::from_gotrue).ok_or_else(unsupported)?;
-        let configured = provider_on(&ctx.tenant, &client, &key).ok_or_else(unsupported)?;
-        let (asked, sb_flow_id) = match one("redirect_to").filter(|r| !r.is_empty()) {
-            Some(r) => {
-                let (clean, id) = without_flow_id(r)?;
-                (Some(clean), id)
-            }
-            None => (None, None),
-        };
-        let redirect = redirect_of(&ctx, &client, asked.as_deref())?;
-        // `plain` is refused: whoever sees the address would have the verifier.
-        let challenge = super::pkce_of(one("code_challenge"), one("code_challenge_method"))?;
-        let flow = AppFlow {
-            key: key.clone(),
-            project: api.project.project_id,
-            label: api.project.label.clone(),
-            preview: api.preview.clone(),
-            redirect,
-            sb_flow_id,
-            challenge,
-            scopes: scopes_of(&ctx.tenant, &configured, one("scopes"))?,
-            extra: extra_of(&pairs)?,
-            issued_at: OffsetDateTime::now_utc().unix_timestamp(),
-        };
-        Ok::<_, Error>(start_url(&ctx.tenant, &key, &flow.seal(&ctx.macs)))
+        flow_of(&ctx, &client, &pairs_of(raw.as_deref()), None)
     };
     match result.await {
-        Ok(location) => {
-            let mut response = StatusCode::FOUND.into_response();
-            let headers = response.headers_mut();
-            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            match HeaderValue::from_str(&location) {
-                Ok(value) => {
-                    headers.insert(LOCATION, value);
-                    response
-                }
-                Err(_) => Error::validation("redirect_to is not valid").into_response(),
-            }
-        }
+        Ok(location) => found(&location),
         Err(err) => err.into_response(),
     }
+}
+
+/// `GET /auth/v1/user/identities/authorize?provider=&…&skip_http_redirect=`
+/// (`linkIdentity`), with the user's token: the address of the start for a
+/// flow that adds a way in to this account, for this session. `200 { url }`
+/// with `skip_http_redirect=true`, else `302`. `404
+/// manual_linking_disabled` unless the project allows it; never at a
+/// preview.
+pub async fn link_authorize(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
+    if ctx.page_limit(&state).is_err() {
+        return Error::rate_limited().into_response();
+    }
+    let pairs = pairs_of(raw.as_deref());
+    let skip = pairs.iter().any(|(k, v)| k == "skip_http_redirect" && v == "true");
+    let result = async {
+        let (client, token) = super::bearer(&state, &ctx).await?;
+        if ctx.preview().is_some() {
+            return Err(Error::new(StatusCode::FORBIDDEN, "not_in_preview", "Not available at a preview"));
+        }
+        if !client.row.manual_linking {
+            return Err(Error::new(StatusCode::NOT_FOUND, "manual_linking_disabled", "Manual linking is disabled"));
+        }
+        let project = client.row.project_id;
+        let mut conn = crate::enduser::connect(&state, ctx.tenant.workspace_id).await?;
+        let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
+            Some(found) if found.banned => return Err(Error::banned_bearer()),
+            Some(found) => serde_json::from_str::<serde_json::Value>(found.user.get()).map_err(AppError::internal)?,
+            None => return Err(Error::session_not_found()),
+        };
+        drop(conn);
+        let link = LinkOf {
+            user: token.user_id,
+            session: token.session_id,
+            email: user["email"].as_str().unwrap_or("").to_owned(),
+            anonymous: user["is_anonymous"].as_bool().unwrap_or(false),
+        };
+        flow_of(&ctx, &client, &pairs, Some(link))
+    };
+    match result.await {
+        Ok(url) if skip => super::answer(StatusCode::OK, &serde_json::json!({ "url": url })),
+        Ok(url) => found(&url),
+        Err(err) => err.into_response(),
+    }
+}
+
+fn pairs_of(raw: Option<&str>) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().collect()
+}
+
+/// `302` to `location`, not kept by any cache.
+fn found(location: &str) -> Response {
+    let mut response = StatusCode::FOUND.into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    match HeaderValue::from_str(location) {
+        Ok(value) => {
+            headers.insert(LOCATION, value);
+            response
+        }
+        Err(_) => Error::validation("redirect_to is not valid").into_response(),
+    }
+}
+
+/// What the app asks for, checked, as the sealed flow's start address.
+fn flow_of(ctx: &Ctx, client: &Client, pairs: &[(String, String)], link: Option<LinkOf>) -> Result<String, Error> {
+    let api = ctx.api.as_ref().ok_or_else(unsupported)?;
+    let one = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let key = one("provider").and_then(crate::enduser::providers::from_gotrue).ok_or_else(unsupported)?;
+    let configured = provider_on(&ctx.tenant, client, &key).ok_or_else(unsupported)?;
+    let (asked, sb_flow_id) = match one("redirect_to").filter(|r| !r.is_empty()) {
+        Some(r) => {
+            let (clean, id) = without_flow_id(r)?;
+            (Some(clean), id)
+        }
+        None => (None, None),
+    };
+    let redirect = redirect_of(ctx, client, asked.as_deref())?;
+    // `plain` is refused: whoever sees the address would have the verifier.
+    let challenge = super::pkce_of(one("code_challenge"), one("code_challenge_method"))?;
+    let flow = AppFlow {
+        key: key.clone(),
+        project: api.project.project_id,
+        label: api.project.label.clone(),
+        preview: api.preview.clone(),
+        redirect,
+        sb_flow_id,
+        challenge,
+        scopes: scopes_of(&ctx.tenant, &configured, one("scopes"))?,
+        extra: extra_of(pairs)?,
+        issued_at: OffsetDateTime::now_utc().unix_timestamp(),
+        link,
+    };
+    Ok(start_url(&ctx.tenant, &key, &flow.seal(&ctx.macs)))
 }
 
 /// Where the browser starts at the sign-in host.
@@ -369,6 +442,7 @@ fn denied_text(code: &str) -> &'static str {
         "provider_email_needs_verification" => "The provider gave no verified email address",
         "identity_already_exists" => "Identity is already linked to another user",
         "email_exists" => "Email address already exists in the system",
+        "session_not_found" => "The session that asked for the link has ended",
         _ => "The sign-in was not allowed",
     }
 }
@@ -402,6 +476,7 @@ mod tests {
             scopes: vec![],
             extra: vec![],
             issued_at: 0,
+            link: None,
         };
         assert_eq!(flow.redirect(), "https://app.example/cb?a=1&sb_flow_id=abcd1234");
         let to = failed_location(&flow, "GitHub", &Failed::Denied("user_banned")).unwrap();

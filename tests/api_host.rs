@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/google.rs"]
+mod google_stub;
 
 use std::net::SocketAddr;
 
@@ -3547,7 +3549,13 @@ async fn an_apps_provider_flow_ends_at_the_app_with_a_code_tokens_or_an_error() 
     // A new GitHub login with PKCE: a code, no page and no code by mail; the session is the app's alone.
     let left = leave(true).await;
     let answer = github.approve(&left.authorize, 501, "new@example.test", true);
+    let counts = || site.stack.app.state.wsdb.counts();
+    let before = counts();
     let r = back(&left, answer).await;
+    let after = counts();
+    // The callback's cost (round trips, commits): who signs in, the new account, then the session and
+    // its code (auth.md "Limits and cost").
+    assert_eq!((after.0 - before.0, after.1 - before.1), (5, 5), "a new account with PKCE");
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     let set: Vec<&str> = r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
     assert!(set.iter().all(|c| c.starts_with("__Host-oxa_g=;")), "no session of the pages: {set:?}");
@@ -3582,7 +3590,10 @@ async fn an_apps_provider_flow_ends_at_the_app_with_a_code_tokens_or_an_error() 
     // The identity again, without PKCE: the same account, the tokens in the fragment, no `type`.
     let left = leave(false).await;
     let answer = github.approve(&left.authorize, 501, "renamed@example.test", true);
+    let before = counts();
     let r = back(&left, answer).await;
+    let after = counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2), "a known identity, tokens in the fragment");
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
     let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
     let fragment: std::collections::HashMap<String, String> =
@@ -3654,6 +3665,12 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
     assert!(!page.text.contains("name=\"password\""), "an app's flow offers no password: {}", page.text);
     assert!(page.headers.get("location").is_none());
     assert_eq!(site.stack.scalar(grants).await, before);
+    // Nothing is written for the login, and the account's password still opens it.
+    let written = "SELECT count(*) FROM auth.identities WHERE provider = 'github' AND subject = '777'";
+    assert_eq!(site.stack.scalar(written).await, 0);
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let before = site.stack.scalar(grants).await;
     let field = |html: &str, name: &str| {
         let marker = format!("name=\"{name}\" value=\"");
         let from = html.find(&marker).unwrap_or_else(|| panic!("no {name} in {html}")) + marker.len();
@@ -3722,4 +3739,306 @@ async fn an_address_with_an_account_here_proves_itself_with_a_code_before_an_app
           WHERE i.provider = 'github' AND i.subject = '777' AND i.project_id IS NULL AND u.email = '{EMAIL}'"
     );
     assert_eq!(site.stack.scalar(&person).await, 1, "the identity is the person's");
+}
+
+/// A site whose workspace has GitHub on (the stub, client `gh-client`), and the stub.
+async fn github_site() -> (Site, common::github::GitHub) {
+    let github = common::github::GitHub::start().await;
+    let (origin, host) = (github.base.clone(), github.host().to_owned());
+    let site = site_with(move |vars| {
+        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
+        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
+                                       "client_secret": "gh-secret" }] });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    (site, github)
+}
+
+/// A hidden field of a page.
+fn field(html: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let from = html.find(&marker).unwrap_or_else(|| panic!("no {name} in {html}")) + marker.len();
+    html[from..from + html[from..].find('"').unwrap()].replace("&amp;", "&")
+}
+
+/// A fresh browser opens the sign-in host's start at `start` (absolute): GitHub's authorization URL,
+/// and that browser's cookies as a `Cookie` header.
+async fn through_start(site: &Site, start: &str) -> (String, String) {
+    let path = start.replace(&format!("https://{HOST}"), "");
+    let r = site.call(HOST, Method::GET, &path, &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let cookies: Vec<String> = r
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    (r.headers["location"].to_str().unwrap().to_owned(), cookies.join("; "))
+}
+
+impl Site {
+    /// GitHub's answer at the callback, in the browser of `cookies`.
+    async fn github_back(&self, cookies: &str, answer: &str) -> Answer {
+        let path = format!("/signin/github/callback?{answer}");
+        self.call(HOST, Method::GET, &path, &[("cookie", cookies)], None).await
+    }
+
+    /// A form post on the sign-in host in the browser of `cookies`.
+    async fn form_post(&self, cookies: &str, path: &str, form: &[(&str, &str)]) -> Answer {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let headers = [("cookie", cookies), ("content-type", "application/x-www-form-urlencoded")];
+        self.call_from("203.0.113.7:40000", HOST, Method::POST, path, &headers, Some(body)).await
+    }
+
+    /// `linkIdentity` of the account of `access` at A: the start's address (`skip_http_redirect`).
+    async fn link_url(&self, access: &str, extra: &str) -> Answer {
+        let bearer = format!("Bearer {access}");
+        let path = format!(
+            "/auth/v1/user/identities/authorize?provider=github&redirect_to={}&skip_http_redirect=true{extra}",
+            url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect::<String>()
+        );
+        let headers = [("apikey", self.a.as_str()), ("authorization", bearer.as_str())];
+        self.call(&api_host(&self.a), Method::GET, &path, &headers, None).await
+    }
+
+    /// The identities of A's account of `email`, as `provider:subject`.
+    async fn account_identities(&self, email: &str) -> Vec<String> {
+        let mut admin = self.stack.admin().await;
+        sqlx::query_scalar(
+            "SELECT i.provider || ':' || i.subject FROM auth.identities i \
+               JOIN auth.consents c ON c.user_id = i.user_id AND c.project_id = i.project_id \
+              WHERE c.project_id = $1 AND c.email = $2 ORDER BY 1",
+        )
+        .bind(self.a_id)
+        .bind(email)
+        .fetch_all(&mut admin)
+        .await
+        .unwrap()
+    }
+}
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/// `linkIdentity` (auth.md "Phase A provider calls (A6)"): a way in for the account whose token asked,
+/// never for its person, and nobody can be made to give their login to another account. With PKCE the
+/// link is made at the exchange, which only the browser that asked can do; without PKCE a page asks
+/// first and names the account.
+#[tokio::test]
+async fn link_identity_adds_a_way_in_to_the_asking_account_and_cannot_be_forced() {
+    let (site, github) = github_site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let api = api_host(&site.a);
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=s256");
+
+    // Off unless the project allows it; at a preview never; without a token nothing.
+    let r = site.link_url(&access, &pkce).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::NOT_FOUND, &json!("manual_linking_disabled")), "{}", r.text);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let preview = site.sign_in(&site.a, "/preview/pr-7").await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+    let bearer = format!("Bearer {}", preview.body["access_token"].as_str().unwrap());
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let path = "/preview/pr-7/auth/v1/user/identities/authorize?provider=github&skip_http_redirect=true";
+    let r = site.call(&api, Method::GET, path, &headers, None).await;
+    assert_eq!((r.status, &r.body["code"]), (StatusCode::FORBIDDEN, &json!("not_in_preview")), "{}", r.text);
+    let r = site.link_url("not-a-token", "").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+
+    // `{ url }` with `skip_http_redirect`, else the same address as a redirect.
+    let r = site.link_url(&access, &pkce).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let start = r.body["url"].as_str().unwrap().to_owned();
+    assert!(start.starts_with(&format!("https://{HOST}/signin/github/start?flow=")), "{start}");
+    let bearer = format!("Bearer {access}");
+    let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+    let r = site.call(&api, Method::GET, "/auth/v1/user/identities/authorize?provider=github", &headers, None).await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+
+    // The forced link with PKCE: B opens A's address and approves at GitHub. B's browser gets a code,
+    // which without A's verifier links nothing.
+    let (authorize, b) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 900, "octo@example.test", true);
+    let r = site.github_back(&b, &answer).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+    assert!(site.account_identities(EMAIL).await.iter().all(|i| !i.starts_with("github:")), "nothing before");
+    let key = [("apikey", site.a.as_str())];
+    for verifier in ["", "wrong-verifier-wrong-verifier-wrong-verifier-x"] {
+        let exchange = json!({ "auth_code": code, "code_verifier": verifier });
+        let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+        assert!(r.status.is_client_error(), "{verifier}: {}", r.text);
+    }
+    assert!(site.account_identities(EMAIL).await.iter().all(|i| !i.starts_with("github:")), "nothing after");
+
+    // A's own browser, with the verifier: the account has the login, the person does not.
+    let start = site.link_url(&access, &pkce).await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, mine) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 901, "octo@example.test", true);
+    let r = site.github_back(&mine, &answer).await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+    let exchange = json!({ "auth_code": code, "code_verifier": VERIFIER });
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["email"], EMAIL);
+    assert!(site.account_identities(EMAIL).await.contains(&"github:901".to_owned()));
+    let person = "SELECT count(*) FROM auth.identities WHERE provider = 'github' AND project_id IS NULL";
+    assert_eq!(site.stack.scalar(person).await, 0, "never the person's");
+    let providers = &r.body["user"]["app_metadata"]["providers"];
+    assert!(providers.as_array().unwrap().contains(&json!("github")), "{}", r.text);
+
+    // The same login again, for this account: `identity_already_exists`, at the app, before any page.
+    let start = site.link_url(&access, "").await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, mine) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 901, "octo@example.test", true);
+    let r = site.github_back(&mine, &answer).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = r.headers["location"].to_str().unwrap();
+    assert!(to.contains("error=access_denied&error_code=identity_already_exists"), "{to}");
+
+    // Without PKCE: B opens A's address; nothing is written until the page's button, and the page names
+    // A's address. No gives the app `access_denied`.
+    let start = site.link_url(&access, "").await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, b) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 902, "b@example.test", true);
+    let page = site.github_back(&b, &answer).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.text.contains(EMAIL) && page.text.contains("GitHub"), "{}", page.text);
+    assert!(!site.account_identities(EMAIL).await.contains(&"github:902".to_owned()));
+    let form = [("csrf", field(&page.text, "csrf")), ("link", field(&page.text, "link"))];
+    let no = [("csrf", form[0].1.as_str()), ("link", form[1].1.as_str()), ("answer", "no")];
+    let r = site.form_post(&b, "/signin/provider/link/app", &no).await;
+    let to = r.headers["location"].to_str().unwrap();
+    assert!(to.contains("error=access_denied") && !to.contains("error_code"), "{to}");
+    assert!(!site.account_identities(EMAIL).await.contains(&"github:902".to_owned()));
+    // The page's own answer once more is spent.
+    let yes = [("csrf", form[0].1.as_str()), ("link", form[1].1.as_str()), ("answer", "yes")];
+    let r = site.form_post(&b, "/signin/provider/link/app", &yes).await;
+    assert!(r.headers.get("location").is_none_or(|l| !l.to_str().unwrap().contains("access_token")), "{}", r.text);
+    assert!(!site.account_identities(EMAIL).await.contains(&"github:902".to_owned()));
+
+    // Yes on a fresh page: the account has the login, and the app the account's tokens in the fragment.
+    let start = site.link_url(&access, "").await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, mine) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 903, "c@example.test", true);
+    let page = site.github_back(&mine, &answer).await;
+    let yes = [("csrf", field(&page.text, "csrf")), ("link", field(&page.text, "link"))];
+    let r = site
+        .form_post(&mine, "/signin/provider/link/app", &[("csrf", &yes[0].1), ("link", &yes[1].1), ("answer", "yes")])
+        .await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    assert!(to.fragment().unwrap().contains("access_token="), "{to}");
+    assert!(site.account_identities(EMAIL).await.contains(&"github:903".to_owned()));
+}
+
+/// A link whose session ends, or whose account is banned, between the callback and the exchange links
+/// nothing.
+#[tokio::test]
+async fn a_link_whose_session_ended_before_the_exchange_links_nothing() {
+    let (site, github) = github_site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "manual_linking": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let api = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=s256");
+    for (subject, end) in [(910, "signed out"), (911, "banned")] {
+        let r = site.sign_in(&site.a, "").await;
+        let access = r.body["access_token"].as_str().unwrap().to_owned();
+        let start = site.link_url(&access, &pkce).await.body["url"].as_str().unwrap().to_owned();
+        let (authorize, mine) = through_start(&site, &start).await;
+        let answer = github.approve(&authorize, subject, "octo@example.test", true);
+        let r = site.github_back(&mine, &answer).await;
+        let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+        let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+        if end == "signed out" {
+            let bearer = format!("Bearer {access}");
+            let headers = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+            let r = site.call(&api, Method::POST, "/auth/v1/logout?scope=local", &headers, None).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+        } else {
+            let mut admin = site.stack.admin().await;
+            sqlx::query("UPDATE auth.consents SET banned_until = 'infinity' WHERE project_id = $1 AND email = $2")
+                .bind(site.a_id)
+                .bind(EMAIL)
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        }
+        let exchange = json!({ "auth_code": code, "code_verifier": VERIFIER });
+        let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+        assert!(r.status.is_client_error(), "{end}: {}", r.text);
+        let linked = site.account_identities(EMAIL).await;
+        assert!(!linked.contains(&format!("github:{subject}")), "{end}: {linked:?}");
+    }
+}
+
+/// An address Google owns signs in with proof at an app (auth.md "Phase A provider calls (A6)", who signs
+/// in 3): an account that somebody else set up here for it and never proved goes to the person, and what
+/// that somebody set (password, sessions) ends.
+#[tokio::test]
+async fn googles_word_at_an_app_takes_over_an_account_somebody_set_up_without_proof() {
+    let google = google_stub::Google::start("cid.apps.googleusercontent.com", "google-secret-value").await;
+    let (issuer, host) = (google.issuer().to_owned(), google.host().to_owned());
+    let site = site_with(move |vars| {
+        vars.insert("AUTH_GOOGLE_ISSUER".into(), issuer);
+        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi",
+                       "methods": { "google": true, "email_code": true, "password": true },
+                       "google": { "client_id": "cid.apps.googleusercontent.com",
+                                   "client_secret": "google-secret-value" } });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    // Somebody signs up here with the address, without confirmation: a session, a password, no proof.
+    let set = json!({ "api_auth": { "confirm_email": false } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let victim = "sari@gmail.com";
+    let squatter = site.signup(victim, "the squatter's long password").await;
+    assert_eq!(squatter.status, StatusCode::OK, "{}", squatter.text);
+    let squatter_refresh = squatter.body["refresh_token"].as_str().unwrap().to_owned();
+    assert_eq!(site.password_at_a(victim, "the squatter's long password").await.status, StatusCode::OK);
+
+    // The owner of the address signs in at the app with Google.
+    let api = api_host(&site.a);
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let query =
+        format!("provider=google&redirect_to={}&code_challenge={CHALLENGE}&code_challenge_method=s256", enc(CALLBACK));
+    let r = site.call(&api, Method::GET, &format!("/auth/v1/authorize?{query}"), &[], None).await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+    let (authorize, cookies) = through_start(&site, r.headers["location"].to_str().unwrap()).await;
+    let answer = google.approve(&authorize, "g-sari", victim, true);
+    let path = format!("/signin/google/callback?{answer}");
+    let r = site.call(HOST, Method::GET, &path, &[("cookie", cookies.as_str())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+    let exchange = json!({ "auth_code": code, "code_verifier": VERIFIER });
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["email"], victim);
+
+    // The account is the person's now; the squatter's password and session are gone.
+    let person = format!(
+        "SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = '{}' AND c.email = '{victim}' AND u.email = '{victim}' AND u.email_verified",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&person).await, 1);
+    let r = site.password_at_a(victim, "the squatter's long password").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = site.refresh(&site.a, "", &squatter_refresh).await;
+    assert!(r.status.is_client_error(), "{}", r.text);
 }

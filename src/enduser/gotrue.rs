@@ -54,6 +54,10 @@ mod signup;
 mod user;
 
 /// Every token of the adapter carries these scopes.
+/// The start of a `linkIdentity` code, which waits in `challenges` and
+/// not among the grants (no base64url token has a dot).
+pub(crate) const LINK_CODE: &str = "ln.";
+
 pub(crate) const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
@@ -76,6 +80,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/user", get(user).put(user::update_user))
         .route("/auth/v1/reauthenticate", get(user::reauthenticate))
         .route("/auth/v1/authorize", get(oauth::authorize))
+        .route("/auth/v1/user/identities/authorize", get(oauth::link_authorize))
         .route("/auth/v1/user/identities/{id}", axum::routing::delete(user::unlink_identity))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
@@ -632,6 +637,9 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
             }
             "pkce" => {
                 let (code, verifier) = (b.auth_code.unwrap_or_default(), b.code_verifier.unwrap_or_default());
+                if code.starts_with(LINK_CODE) {
+                    return link_exchange(&state, &ctx, &client, &code, &verifier).await;
+                }
                 let redeemed = token::redeem(&state, &ctx, &caller(Arc::clone(&client)), &code, None, &verifier).await;
                 let (tokens, granted) = redeemed.map_err(|err| match Error::from(err) {
                     // Counted by `redeem` when it was a guess.
@@ -649,8 +657,53 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
     reply(result.await)
 }
 
+/// The exchange of a `linkIdentity` code (auth.md "Phase A provider calls
+/// (A6)"): only the browser that asked has the verifier. The code is spent
+/// whatever follows; the identity is written for the account while the
+/// session that asked lives and the account is not banned, and the answer
+/// is a new session of the account.
+async fn link_exchange(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    code: &str,
+    verifier: &str,
+) -> Result<Value, Error> {
+    let unknown = || Error::new(StatusCode::BAD_REQUEST, "flow_state_not_found", "Invalid flow state");
+    let project = client.row.project_id;
+    let mut conn = connect(state, ctx.tenant.workspace_id).await?;
+    let waiting = store::take_link(&mut conn, project, Some(&ctx.bound_hash(code)), None).await?.ok_or_else(unknown)?;
+    let expected = data_encoding::BASE64URL_NOPAD.encode(&sha256(verifier.as_bytes()));
+    let challenge = waiting.pkce_challenge.as_deref().unwrap_or("");
+    if verifier.is_empty()
+        || expected.len() != challenge.len()
+        || !bool::from(expected.as_bytes().ct_eq(challenge.as_bytes()))
+    {
+        return Err(unknown());
+    }
+    let user = match store::link_identity(&mut conn, &waiting.identity(project), true).await? {
+        store::Linking::Linked { user, tell } => {
+            if tell && !user.email.is_empty() {
+                let name = crate::enduser::provider::Configured::of(&ctx.tenant, &waiting.provider)
+                    .map_or_else(|| waiting.provider.clone(), |c| c.record.name.to_string());
+                let (lang, app) = (ctx.lang(None), &client.branding.app_name);
+                crate::enduser::notices::way_added(state, &ctx.tenant, lang, &user.email, app, &name);
+            }
+            user
+        }
+        store::Linking::Taken => {
+            let msg = "Identity is already linked to another user";
+            return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "identity_already_exists", msg));
+        }
+        _ => return Err(Error::session_not_found()),
+    };
+    let proof = Proof { user: &user, amr: "oauth", limits: None, rehash: None };
+    signed_in(state, ctx, &mut conn, client, proof, env_of(ctx)).await
+}
+
 /// After a PKCE exchange: the grants of this host come from its mailed
-/// links only, so the browser that asked has the mail. A sign-up's account
+/// links and its providers' flows, so the browser that asked has the mail
+/// or came back from the provider. A sign-up's account
 /// confirmed by it is confirmed inside and joins the address's person
 /// (made when there is none), with its password (docs/auth-parity.md rule 2).
 async fn joined_inside(

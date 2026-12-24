@@ -72,6 +72,26 @@ pub fn address_changed(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, 
     queue(state, tenant, to, subject, &[&body, &help], "address_changed");
 }
 
+/// A new way in to an account (`linkIdentity`), to its address: at most
+/// one a day (the account's events say when it was told last).
+pub fn way_added(state: &AppState, tenant: &Tenant, lang: Lang, to: &str, app: &str, provider: &str) {
+    let (subject, body, help) = match lang {
+        Lang::En => (
+            format!("{provider} can now sign in to your {app} account"),
+            format!("A {provider} login was connected to your account at {app}; it signs in to it from now on."),
+            "If you did not do this, remove it in the app and contact its support.".to_owned(),
+        ),
+        Lang::Id => (
+            format!("{provider} kini bisa masuk ke akun {app} Anda"),
+            format!(
+                "Login {provider} telah dihubungkan ke akun Anda di {app}; mulai sekarang login itu bisa masuk ke sana."
+            ),
+            "Jika bukan Anda, hapus di aplikasi tersebut dan hubungi dukungannya.".to_owned(),
+        ),
+    };
+    queue(state, tenant, to, subject, &[&body, &help], "way_added");
+}
+
 /// An address change to an address that already has an account here (or a
 /// person of the workspace) was confirmed by both halves: nothing changed;
 /// the address hears why (docs/auth-parity.md: nothing merges).

@@ -120,8 +120,17 @@ pub enum T {
     /// `{name}`: the provider's.
     ProviderLinkTitle,
     ProviderLinkAsk,
+    /// [`T::ProviderLinkAsk`] of an app's flow: the code only.
+    ProviderLinkAskCode,
     /// `{name}`: the provider's.
     ProviderFailed,
+    /// `{name}`: the provider's.
+    LinkAppTitle,
+    /// `{name}`, `{login}`, `{account}`, `{app}`.
+    LinkAppAsk,
+    GuestAccount,
+    Connect,
+    Cancel,
 }
 
 pub fn t(lang: Lang, key: T) -> &'static str {
@@ -257,6 +266,22 @@ pub fn t(lang: Lang, key: T) -> &'static str {
         }
         (Lang::En, ProviderFailed) => "Signing in with {name} did not work. Try again or use another method.",
         (Lang::Id, ProviderFailed) => "Masuk dengan {name} tidak berhasil. Coba lagi atau gunakan cara lain.",
+        (Lang::En, ProviderLinkAskCode) => {
+            "An account with this email may exist already. Confirm the address once, with a code we email to it."
+        }
+        (Lang::Id, ProviderLinkAskCode) => {
+            "Mungkin sudah ada akun dengan email ini. Konfirmasi alamatnya sekali, dengan kode yang kami kirim ke sana."
+        }
+        (Lang::En, LinkAppTitle) => "Connect {name}?",
+        (Lang::Id, LinkAppTitle) => "Hubungkan {name}?",
+        (Lang::En, LinkAppAsk) => "Connect {name} ({login}) to {account} at {app}?",
+        (Lang::Id, LinkAppAsk) => "Hubungkan {name} ({login}) ke {account} di {app}?",
+        (Lang::En, GuestAccount) => "a guest account",
+        (Lang::Id, GuestAccount) => "akun tamu",
+        (Lang::En, Connect) => "Connect",
+        (Lang::Id, Connect) => "Hubungkan",
+        (Lang::En, Cancel) => "Cancel",
+        (Lang::Id, Cancel) => "Batal",
     }
 }
 

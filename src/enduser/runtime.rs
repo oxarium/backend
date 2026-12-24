@@ -63,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/provider/link", post(signin::provider::link_password))
         .route("/signin/provider/link/code", post(signin::provider::link_code))
         .route("/signin/provider/link/verify", post(signin::provider::link_verify))
+        .route("/signin/provider/link/app", post(signin::provider::link_app))
         .route("/account", get(account::account_page))
         .route("/account/profile", post(account::profile))
         .route("/account/email", post(account::email_start))

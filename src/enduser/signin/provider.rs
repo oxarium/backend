@@ -28,7 +28,7 @@ use super::{Context, PasswordOutcome, Post, Recheck, check_password, context, po
 use crate::crypto::{random_array, sha256};
 use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, token_hash};
-use crate::enduser::gotrue::oauth::{self, AppFlow, Failed};
+use crate::enduser::gotrue::oauth::{self, AppFlow, Failed, LinkOf};
 use crate::enduser::gotrue::{AppEnd, app_end};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::{self, Callback, Configured, Pending, Person, STATE_TTL_S};
@@ -45,6 +45,8 @@ const PENDING: &[u8] = b"provider-state/v1/";
 const LINK: &[u8] = b"provider-link/v1/";
 /// The link proof must happen within this long of the provider's answer.
 const LINK_TTL_S: i64 = 900;
+/// The page's question of a `linkIdentity` without PKCE.
+const LINK_APP: &[u8] = b"provider-link-app/v1/";
 /// Longest `code` and `state` taken from a callback.
 const CODE_MAX: usize = 2048;
 /// Longest `user` (Apple's name at the first sign-in) taken from a callback.
@@ -331,7 +333,18 @@ async fn app_callback(
     };
     let name = configured.record.name.to_string();
     let fail = |failed: Failed| to_app(oauth::failed_location(app, &name, &failed));
-    let Some(code) = q.get("code") else { return fail(Failed::Declined) };
+    let Some(code) = q.get("code") else {
+        // Only the person's own no is `access_denied`; any other error, or
+        // no answer at all, is the provider's failure. Its `error` (never
+        // the description) goes into our log, cut short.
+        let error = q.get("error").map(String::as_str).unwrap_or("");
+        if declined(error, q.get("error_reason").map(String::as_str)) {
+            return fail(Failed::Declined);
+        }
+        let error: String = error.chars().take(64).filter(|c| !c.is_control()).collect();
+        tracing::info!(workspace = %ctx.tenant.workspace_id, provider = %pending.key, error, "app provider error");
+        return fail(Failed::Provider);
+    };
     if code.is_empty() || code.len() > CODE_MAX {
         return fail(Failed::Provider);
     }
@@ -357,6 +370,17 @@ async fn app_callback(
     app_signed_in(state, (ctx, &app_ctx), &client, (pre, app), &person, &name).await
 }
 
+/// The provider's words for the person's own no: `access_denied` (with
+/// Facebook's `error_reason=user_denied`), Apple's and LinkedIn's
+/// cancellations.
+fn declined(error: &str, reason: Option<&str>) -> bool {
+    match error {
+        "access_denied" => reason.is_none_or(|r| r == "user_denied"),
+        "user_cancelled_authorize" | "user_cancelled_login" => true,
+        _ => false,
+    }
+}
+
 /// Who the person of an app's flow is ([`known`] in the app's place), and
 /// the end at the app: its session, why there is none, or A3's code page
 /// for the address, in this browser.
@@ -368,6 +392,9 @@ async fn app_signed_in(
     person: &Person,
     name: &str,
 ) -> Response {
+    if let Some(link) = &app.link {
+        return app_link(state, (ctx, app_ctx), client, (pre, app, link), person, name).await;
+    }
     let to_app = |location: Option<String>| match location {
         Some(location) => see_other(&location, &[]),
         None => message_page(ctx, Some(client), ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
@@ -381,22 +408,35 @@ async fn app_signed_in(
         open: crate::enduser::gotrue::signup_open(app_ctx, client),
         preview: app.preview.is_some(),
     };
-    let user = match known(&mut conn, &app_ctx.macs, person, place).await {
-        Ok(Known::Account(user) | Known::Linked(user)) if user.active() => Ok(user),
+    let found = known(&mut conn, &app_ctx.macs, person, place).await;
+    // The address is proven by a code first: an address that has an account
+    // here or a provider whose word does not count, and a person whose
+    // address is not proven, as on the pages. The page names the app, the
+    // provider and the address, and its form ends at the app.
+    let needs_code = match &found {
+        Ok(Known::Exists | Known::Unproven) => true,
+        Ok(Known::Linked(user)) => user.active() && !user.email_verified && person.email.is_some(),
+        _ => false,
+    };
+    if needs_code {
+        let mut person = person.clone();
+        person.app = Some(app.clone());
+        let c = match context(state, ctx, None, Some(&client.id().to_owned())).await {
+            Ok(c) => c,
+            Err(page) => return page,
+        };
+        return link_page(ctx, &c, pre, &person, name, &mut conn, None, StatusCode::OK).await;
+    }
+    let user = match found {
+        Ok(Known::Account(user)) if user.active() => Ok(user),
+        Ok(Known::Linked(user)) if user.active() && user.email_verified => Ok(user),
         Ok(Known::Created(user)) => Ok(user),
+        // Unproven and without an address to prove: as no address.
+        Ok(Known::Linked(user)) if user.active() => Err(Failed::Denied("provider_email_needs_verification")),
         Ok(Known::Account(_) | Known::Linked(_) | Known::Banned) => Err(Failed::Denied("user_banned")),
         Ok(Known::Closed) => Err(Failed::Denied("signup_disabled")),
-        Ok(Known::NoAddress) => Err(Failed::Denied("provider_email_needs_verification")),
-        // The address is proven by a code first: the page names the app,
-        // the provider and the address, and its form ends at the app.
-        Ok(Known::Exists | Known::Unproven) => {
-            let mut person = person.clone();
-            person.app = Some(app.clone());
-            let c = match context(state, ctx, None, Some(&client.id().to_owned())).await {
-                Ok(c) => c,
-                Err(page) => return page,
-            };
-            return link_page(ctx, &c, pre, &person, name, &mut conn, None, StatusCode::OK).await;
+        Ok(Known::NoAddress | Known::Exists | Known::Unproven) => {
+            Err(Failed::Denied("provider_email_needs_verification"))
         }
         Err(err) => {
             tracing::warn!(workspace = %app_ctx.tenant.workspace_id, error = %err, "app provider sign-in");
@@ -410,6 +450,182 @@ async fn app_signed_in(
     to_app(location.or_else(|failed| oauth::failed_location(app, name, &failed).ok_or(())).ok())
 }
 
+/// `linkIdentity`'s answer from the provider (auth.md "Phase A provider
+/// calls (A6)"): a way in for the account and the session that asked,
+/// never for its person, and never written here. With PKCE it waits with a
+/// code for the exchange, which only the browser that asked can make;
+/// without, our page asks first and names the account. An identity that
+/// somebody here has is refused at once.
+async fn app_link(
+    state: &AppState,
+    (ctx, app_ctx): (&Ctx, &Ctx),
+    client: &Client,
+    (pre, app, link): (&str, &AppFlow, &LinkOf),
+    person: &Person,
+    name: &str,
+) -> Response {
+    let to_app = |failed: Failed| match oauth::failed_location(app, name, &failed) {
+        Some(location) => see_other(&location, &[]),
+        None => message_page(ctx, Some(client), ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
+    };
+    if link.anonymous {
+        // An anonymous account that takes the provider's address: not yet.
+        return to_app(Failed::Denied("provider_email_needs_verification"));
+    }
+    let l = store::LinkIdentity {
+        project: client.row.project_id,
+        user: link.user,
+        session: link.session,
+        provider: &person.key,
+        issuer: person.issuer.as_deref(),
+        subject: &person.subject,
+        email: person.email.as_deref(),
+    };
+    let mut conn = match connect(state, app_ctx.tenant.workspace_id).await {
+        Ok(conn) => conn,
+        Err(_) => return to_app(Failed::Unavailable),
+    };
+    match store::link_identity(&mut conn, &l, false).await {
+        Ok(store::Linking::Free) => {}
+        Ok(store::Linking::Taken) => return to_app(Failed::Denied("identity_already_exists")),
+        Ok(store::Linking::Gone | store::Linking::Linked { .. }) => {
+            return to_app(Failed::Denied("session_not_found"));
+        }
+        Err(_) => return to_app(Failed::Unavailable),
+    }
+    let id = Uuid::now_v7();
+    let Some(challenge) = &app.challenge else {
+        if store::wait_link(&mut conn, id, &l, None, None).await.is_err() {
+            return to_app(Failed::Unavailable);
+        }
+        return link_ask_page(ctx, client, (pre, app, link), person, name, id);
+    };
+    let Ok(token) = flow::new_token() else { return to_app(Failed::Unavailable) };
+    let code = format!("{}{token}", crate::enduser::gotrue::LINK_CODE);
+    if store::wait_link(&mut conn, id, &l, Some(&app_ctx.bound_hash(&code)), Some(challenge)).await.is_err() {
+        return to_app(Failed::Unavailable);
+    }
+    match web::redirect_with(&app.redirect(), &[("code", &code)]) {
+        Some(location) => see_other(&location, &[]),
+        None => to_app(Failed::Unavailable),
+    }
+}
+
+/// What the page of a `linkIdentity` without PKCE carries: the waiting
+/// link and its flow, bound to this browser.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LinkAsk {
+    #[serde(rename = "i")]
+    id: Uuid,
+    #[serde(rename = "a")]
+    app: AppFlow,
+    #[serde(rename = "t")]
+    issued_at: i64,
+}
+
+/// "Connect GitHub (octo@…) to sari@… at Shop?": both accounts named, with
+/// yes and no.
+fn link_ask_page(
+    ctx: &Ctx,
+    client: &Client,
+    (pre, app, link): (&str, &AppFlow, &LinkOf),
+    person: &Person,
+    name: &str,
+    id: Uuid,
+) -> Response {
+    let lang = ctx.lang(None);
+    let ask = LinkAsk { id, app: app.clone(), issued_at: OffsetDateTime::now_utc().unix_timestamp() };
+    let sealed = ctx.macs.seal_json(LINK_APP, pre, &ask);
+    let mut page = Page::new(lang);
+    let title = page.t(T::LinkAppTitle).replace("{name}", name);
+    let account = if link.email.is_empty() { page.t(T::GuestAccount).to_owned() } else { link.email.clone() };
+    let login = person.email.clone().or_else(|| person.name.clone()).unwrap_or_else(|| person.subject.clone());
+    // The provider's word last: nothing it says is read as a placeholder.
+    let question = page
+        .t(T::LinkAppAsk)
+        .replace("{name}", name)
+        .replace("{account}", &account)
+        .replace("{app}", &client.branding.app_name)
+        .replace("{login}", &login);
+    let (yes, no) = (page.t(T::Connect), page.t(T::Cancel));
+    page.h1(&title);
+    page.p(&question);
+    page.form("/signin/provider/link/app", &ctx.macs.csrf(pre), &[("flow", ""), ("link", sealed.as_str())]);
+    page.button(yes, Some(("answer", "yes")), false);
+    page.button(no, Some(("answer", "no")), true);
+    page.end_form();
+    let targets: Vec<String> = crate::enduser::pages::form_target(&app.redirect).into_iter().collect();
+    html_to(StatusCode::OK, page.render(&title, &ctx.brand(Some(client))), &targets)
+}
+
+/// `POST /signin/provider/link/app` (`link`, `answer`): the page's answer.
+/// Either answer spends the waiting link; yes writes the identity while the
+/// session that asked lives, and the app gets the account's tokens in the
+/// fragment; no gives it `access_denied`.
+pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Response {
+    let Post { form, c, pre } = match post(&state, &ctx, &body).await {
+        Ok(post) => post,
+        Err(page) => return page,
+    };
+    let expired = || message_page(&ctx, None, c.lang, StatusCode::BAD_REQUEST, T::Expired);
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let ask = form
+        .get("link")
+        .and_then(|v| ctx.macs.open_json::<LinkAsk>(LINK_APP, &pre, v))
+        .filter(|a| now - a.issued_at < LINK_TTL_S);
+    let Some(ask) = ask else { return expired() };
+    let app = &ask.app;
+    let Some(link) = &app.link else { return expired() };
+    let (app_ctx, client) = match oauth::app_of(&state, &ctx, app).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return expired(),
+        Err(err) => return failure_page(&ctx, c.lang, err),
+    };
+    let name = oauth::provider_on(&ctx.tenant, &client, &app.key)
+        .map_or_else(|| app.key.clone(), |configured| configured.record.name.to_string());
+    let end = |failed: Failed| match oauth::failed_location(app, &name, &failed) {
+        Some(location) => web::to_app(&ctx, c.lang, &location, &[]),
+        None => expired(),
+    };
+    let mut conn = match connect(&state, ctx.tenant.workspace_id).await {
+        Ok(conn) => conn,
+        Err(err) => return failure_page(&ctx, c.lang, err),
+    };
+    let project = client.row.project_id;
+    let waiting = match store::take_link(&mut conn, project, None, Some(ask.id)).await {
+        Ok(Some(waiting)) if waiting.user_id == link.user && waiting.session == link.session => waiting,
+        Ok(_) => return expired(),
+        Err(err) => return failure_page(&ctx, c.lang, err.into()),
+    };
+    if form.get("answer").map(String::as_str) != Some("yes") {
+        return end(Failed::Declined);
+    }
+    let user = match store::link_identity(&mut conn, &waiting.identity(project), true).await {
+        Ok(store::Linking::Linked { user, tell }) => {
+            if tell && !user.email.is_empty() {
+                crate::enduser::notices::way_added(
+                    &state,
+                    &ctx.tenant,
+                    c.lang,
+                    &user.email,
+                    &client.branding.app_name,
+                    &name,
+                );
+            }
+            user
+        }
+        Ok(store::Linking::Taken) => return end(Failed::Denied("identity_already_exists")),
+        Ok(_) => return end(Failed::Denied("session_not_found")),
+        Err(_) => return end(Failed::Unavailable),
+    };
+    let back_to = app.redirect();
+    let finish = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: None, amr: "oauth" };
+    match app_end(&state, &app_ctx, &mut conn, &client, &user, &finish, None).await {
+        Ok(location) => web::to_app(&ctx, c.lang, &location, &[]),
+        Err(_) => end(Failed::Unavailable),
+    }
+}
+
 /// The session of `user` for the app of the flow, and where its end is.
 async fn app_finish(
     state: &AppState,
@@ -419,6 +635,17 @@ async fn app_finish(
     app: &AppFlow,
     user: &User,
 ) -> Result<String, Failed> {
+    // A proven person takes over the account that waits here for the
+    // address (docs/auth-parity.md rules 2 and 3), as a mailed link does:
+    // what somebody set up there without proof ends.
+    if user.email_verified {
+        use crate::enduser::member::{Waiting, join_waiting};
+        match join_waiting(conn, client.row.project_id, user.id, &user.email).await {
+            Ok(Waiting::Banned | Waiting::Joined { banned: true }) => return Err(Failed::Denied("user_banned")),
+            Ok(_) => {}
+            Err(_) => return Err(Failed::Unavailable),
+        }
+    }
     let back_to = app.redirect();
     let end = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: app.challenge.as_deref(), amr: "oauth" };
     match app_end(state, app_ctx, conn, client, user, &end, None).await {
@@ -753,7 +980,7 @@ async fn link_page(
     let title = page.t(T::ProviderLinkTitle).replace("{name}", name);
     page.h1(&title);
     page.error(error.map(|e| page.t(e)));
-    page.p(page.t(T::ProviderLinkAsk));
+    page.p(page.t(if p.app.is_some() { T::ProviderLinkAskCode } else { T::ProviderLinkAsk }));
     page.p(email);
     let hidden = [("flow", c.sealed.as_str()), ("link", sealed.as_str())];
     if has_password {
