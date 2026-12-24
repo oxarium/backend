@@ -17,12 +17,16 @@ declare -A QUERIES=(
 )
 
 cpu_of() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+# "pid ticks" of every postgres process. A run's Postgres CPU is the sum of the deltas of the
+# processes alive at both ends: one that ends during a run (the other server closing an idle
+# connection) would otherwise take its whole past CPU out of the sum.
 pg_cpu() {
-  local total=0
   for p in $(pgrep -x postgres || true); do
-    total=$((total + $(awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null || echo 0)))
+    awk -v p="$p" '{print p, $14 + $15}' "/proc/$p/stat" 2>/dev/null || true
   done
-  echo "$total"
+}
+pg_delta() { # before after
+  awk 'NR == FNR { a[$1] = $2; next } ($1 in a) { d += $2 - a[$1] } END { print d + 0 }' <(echo "$1") <(echo "$2")
 }
 
 run() { # server url pid query-name query connections
@@ -44,7 +48,7 @@ run() { # server url pid query-name query connections
   # CPU per answer in microseconds.
   local us pgus
   us=$(awk -v d=$((cpu1 - cpu0)) -v t="$TICK" -v n="$n" 'BEGIN { printf "%.1f", n ? d / t * 1e6 / n : 0 }')
-  pgus=$(awk -v d=$((pg1 - pg0)) -v t="$TICK" -v n="$n" 'BEGIN { printf "%.1f", n ? d / t * 1e6 / n : 0 }')
+  pgus=$(awk -v d="$(pg_delta "$pg0" "$pg1")" -v t="$TICK" -v n="$n" 'BEGIN { printf "%.1f", n ? d / t * 1e6 / n : 0 }')
   echo "bench $name $q_name $c $rps $p50 $p99 $bad $errs $us $pgus"
 }
 
