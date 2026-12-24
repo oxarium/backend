@@ -430,12 +430,19 @@ async fn mail(
 /// alone.
 fn user_answer(id: Uuid, email: &str, data: &Value) -> Value {
     let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
-    let identity_data = json!({ "sub": id, "email": email, "email_verified": false, "phone_verified": false });
+    let address = json!({ "sub": id, "email": email, "email_verified": false, "phone_verified": false });
     let mut metadata = data.clone();
-    if let (Some(m), Some(i)) = (metadata.as_object_mut(), identity_data.as_object()) {
+    if let (Some(m), Some(i)) = (metadata.as_object_mut(), address.as_object()) {
         for (k, v) in i {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+    }
+    // The identity has what the sign-up got as `data` too, as GoTrue's,
+    // under the address's own keys.
+    let mut identity_data = data.clone();
+    match (identity_data.as_object_mut(), address.as_object()) {
+        (Some(m), Some(i)) => m.extend(i.clone()),
+        _ => identity_data = address,
     }
     json!({
         "id": id, "aud": "authenticated", "role": "authenticated", "email": email, "phone": "",

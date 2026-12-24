@@ -46,6 +46,31 @@
    "reason": "By design: our access token also carries sid, scope, env, client_id and jti (auth.md \"Tokens\"), which GoTrue's has not."
   },
   {
+   "step": "password: sign-in",
+   "field": "*user_metadata.*",
+   "reason": "The script's two users are made by admin.createUser at GoTrue, which copies only email_verified into user_metadata; ours are members of the workspace, whose accounts show the address (email, email_verified, phone_verified, sub) as GoTrue shows it for accounts made by sign-up, and the person's name. Narrow this entry when admin.createUser is served."
+  },
+  {
+   "step": "getUser",
+   "field": "*user_metadata.*",
+   "reason": "The same users as at 'password: sign-in': made by admin.createUser at GoTrue, members of the workspace here."
+  },
+  {
+   "step": "refresh*",
+   "field": "*user_metadata.*",
+   "reason": "The same users as at 'password: sign-in': made by admin.createUser at GoTrue, members of the workspace here."
+  },
+  {
+   "step": "verifyOtp email",
+   "field": "*user_metadata.*",
+   "reason": "The same users as at 'password: sign-in': made by admin.createUser at GoTrue, members of the workspace here."
+  },
+  {
+   "step": "verifyOtp recovery",
+   "field": "*user_metadata.*",
+   "reason": "The same users as at 'password: sign-in': made by admin.createUser at GoTrue, members of the workspace here."
+  },
+  {
    "field": "*.body:*confirmation_sent_at",
    "reason": "Not kept per account: a sign-up's code belongs to the address, not to the account, and reading it would cost every answer a further query."
   },
