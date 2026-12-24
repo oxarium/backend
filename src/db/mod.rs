@@ -25,14 +25,17 @@ pub mod window;
 pub mod windows;
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
 use tokio::task::JoinHandle;
 
+use crate::config::DatabaseConfig;
 use crate::crypto::{Aad, Keyring, random_array};
 use crate::domain::Pool;
 use crate::error::{AppError, AppResult};
+use crate::fleet::ipam::Ipam;
 use crate::fleet::model::{ContainerSpec, HealthSpec, HostPort, Resources};
 use crate::fleet::pki::FleetCa;
 use crate::repo;
@@ -86,20 +89,58 @@ async fn load_or_create_scram_mock(db: &crate::pool::Db, keyring: &Keyring) -> A
 
 /// The built-in DB router workload's name.
 pub const ROUTER_WORKLOAD: &str = "db-router";
+/// Where the router listens for `control`; the control plane dials `ROUTER_CONTROL_PORT`, the same
+/// unless a port mapping sits between them.
 const ROUTER_CONTROL_PORT: u16 = 7432;
 const ROUTER_HEALTH_PORT: u16 = 9432;
 
+/// Where the routers' `control` listener is (mTLS, the control plane only): the one answer for the
+/// router's spec and for the control plane's connections, so the two cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlListener {
+    /// `None`: each router's advertise address. An address (`ROUTER_CONTROL_ADDR`, 127.0.0.1 on a
+    /// one-server install, written by its installer): that address on every router's host. The Data
+    /// API's `data` listener (7433) will follow the same setting when it comes.
+    pub ip: Option<IpAddr>,
+    /// The port the control plane dials (`ROUTER_CONTROL_PORT`).
+    pub port: u16,
+}
+
+impl ControlListener {
+    pub fn of(config: &DatabaseConfig) -> Self {
+        Self { ip: config.router_control_addr, port: config.router_control_port }
+    }
+
+    /// The address to connect to for a router that advertises `advertise`.
+    pub fn addr(&self, advertise: IpAddr) -> SocketAddr {
+        SocketAddr::new(self.ip.unwrap_or(advertise), self.port)
+    }
+
+    /// The agent's interface for the host port: loopback stays on the machine.
+    fn interface(&self) -> &'static str {
+        if self.ip.is_some_and(|ip| ip.is_loopback()) { "loopback" } else { "advertise" }
+    }
+}
+
 /// The `db-router` system workload as configured (`ROUTER_IMAGE`): host
 /// network, `db-router` identity; `pg` on the overlay (fleet ranges only),
-/// `control` on the advertise address (mTLS), health on loopback.
+/// `control` on the advertise address or `ROUTER_CONTROL_ADDR` (mTLS), health on loopback.
 pub fn router_spec(state: &AppState, image: &str) -> ContainerSpec {
-    let ipam = state.fleet.ipam;
+    let databases = &state.config.databases;
+    router_spec_with(state.fleet.ipam, ControlListener::of(databases), databases.router_memory_mb, image)
+}
+
+fn router_spec_with(ipam: Ipam, control: ControlListener, memory_mb: u32, image: &str) -> ContainerSpec {
     let fleet_ranges = vec![ipam.instances.to_string(), ipam.overlay.to_string()];
     let mut env = BTreeMap::new();
     env.insert("OXARIUM_ROUTER_PG_ALLOW".to_owned(), fleet_ranges.join(","));
+    // Without it the router listens on its advertise address, port 7432.
+    if let Some(ip) = control.ip {
+        env.insert("OXARIUM_ROUTER_CONTROL_LISTEN".to_owned(), SocketAddr::new(ip, ROUTER_CONTROL_PORT).to_string());
+    }
     // The limit it must stay under: its caps follow from it (fleet-protocol.md "The routers
     // bound themselves").
-    let memory_bytes = i64::from(state.config.databases.router_memory_mb) << 20;
+    let memory_bytes = i64::from(memory_mb) << 20;
     env.insert("OXARIUM_ROUTER_MEMORY_BYTES".to_owned(), memory_bytes.to_string());
     ContainerSpec {
         image: image.to_owned(),
@@ -120,7 +161,7 @@ pub fn router_spec(state: &AppState, image: &str) -> ContainerSpec {
         network: "host".to_owned(),
         host_ports: vec![
             HostPort { port: spec::PORT, interface: "overlay".to_owned(), allow_from: fleet_ranges },
-            HostPort { port: ROUTER_CONTROL_PORT, interface: "advertise".to_owned(), allow_from: Vec::new() },
+            HostPort { port: ROUTER_CONTROL_PORT, interface: control.interface().to_owned(), allow_from: Vec::new() },
             HostPort { port: ROUTER_HEALTH_PORT, interface: "loopback".to_owned(), allow_from: Vec::new() },
         ],
     }
@@ -338,5 +379,30 @@ mod tests {
         assert!(!backup_storage_high(448 * mib, 0));
         assert!(backup_storage_high(449 * mib, -1));
         assert!(!backup_storage_high(i64::MAX, i64::MAX), "no overflow");
+    }
+
+    #[test]
+    fn the_routers_control_listener_on_the_advertise_address_or_loopback() {
+        let Some(overlay) = crate::fleet::ipam::Ipv4Cidr::parse("10.90.0.0/16") else { panic!("cidr") };
+        let Some(instances) = crate::fleet::ipam::Ipv4Cidr::parse("10.96.0.0/12") else { panic!("cidr") };
+        let ipam = Ipam { overlay, instances };
+        let advertise: IpAddr = [203, 0, 113, 7].into();
+        let control = |spec: &ContainerSpec| {
+            spec.host_ports.iter().find(|p| p.port == 7432).map(|p| p.interface.clone()).unwrap_or_default()
+        };
+
+        // As today: the advertise address, where the router listens by itself.
+        let wide = ControlListener { ip: None, port: 7432 };
+        let spec = router_spec_with(ipam, wide, 256, "r");
+        assert_eq!(control(&spec), "advertise");
+        assert!(!spec.env.contains_key("OXARIUM_ROUTER_CONTROL_LISTEN"));
+        assert_eq!(wide.addr(advertise), SocketAddr::new(advertise, 7432));
+
+        // One server: the router listens on loopback and the control plane connects there.
+        let local = ControlListener { ip: Some([127, 0, 0, 1].into()), port: 7432 };
+        let spec = router_spec_with(ipam, local, 256, "r");
+        assert_eq!(control(&spec), "loopback");
+        assert_eq!(spec.env.get("OXARIUM_ROUTER_CONTROL_LISTEN").map(String::as_str), Some("127.0.0.1:7432"));
+        assert_eq!(local.addr(advertise), SocketAddr::from(([127, 0, 0, 1], 7432)));
     }
 }

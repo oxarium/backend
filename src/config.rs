@@ -109,6 +109,9 @@ pub struct DatabaseConfig {
     pub router_memory_mb: u32,
     /// Port of the routers' `control` listener on their advertise address.
     pub router_control_port: u16,
+    /// `ROUTER_CONTROL_ADDR`: the address of the routers' `control` listener instead of their
+    /// advertise address (127.0.0.1 on a one-server install; an IP address, nothing else).
+    pub router_control_addr: Option<IpAddr>,
     pub backup: Option<BackupStorage>,
     pub free: TierDefaults,
     pub paid: TierDefaults,
@@ -917,6 +920,17 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
     let router_memory_mb = parse_num(get("ROUTER_MEMORY_MB"), 256, 64..=16384, "ROUTER_MEMORY_MB", errors);
     let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
+    let router_control_addr = match get("ROUTER_CONTROL_ADDR").map(|v| v.trim().to_owned()) {
+        None => None,
+        Some(v) if v.is_empty() => None,
+        Some(v) => match v.parse::<IpAddr>() {
+            Ok(ip) if !ip.is_unspecified() => Some(ip),
+            _ => {
+                errors.push("ROUTER_CONTROL_ADDR must be an IP address (e.g. 127.0.0.1)".into());
+                None
+            }
+        },
+    };
 
     let s3 = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let endpoint = s3("BACKUP_S3_ENDPOINT");
@@ -1041,6 +1055,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
         router_replicas,
         router_memory_mb,
         router_control_port,
+        router_control_addr,
         backup,
         free,
         paid,
@@ -2039,6 +2054,7 @@ mod tests {
         assert_eq!(cfg.databases.free.sleep_after_s, Some(3600));
         assert_eq!(cfg.databases.paid.sleep_after_s, None);
         assert_eq!(cfg.databases.router_control_port, 7432);
+        assert_eq!(cfg.databases.router_control_addr, None, "the advertise address unless the installer says");
         assert_eq!(
             cfg.databases.migration_lock,
             MigrationLock { timeout_ms: 2000, retries: 5, backoff_ms: 1000 },
@@ -2076,6 +2092,17 @@ mod tests {
         let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
         // image, endpoint, bucket, keys missing, memory, port
         assert_eq!(err.len(), 6, "{err:?}");
+
+        let mut local = base.to_vec();
+        local.push(("ROUTER_CONTROL_ADDR", "127.0.0.1"));
+        let cfg = config(&local).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.databases.router_control_addr, Some(IpAddr::from([127, 0, 0, 1])));
+        for wrong in ["localhost", "127.0.0.1:7432", "0.0.0.0", "10.0.0.0/8"] {
+            let mut bad = base.to_vec();
+            bad.push(("ROUTER_CONTROL_ADDR", wrong));
+            let err = config(&bad).err().map(|e| e.0).unwrap_or_default();
+            assert!(err.len() == 1 && err[0].contains("ROUTER_CONTROL_ADDR"), "{wrong}: {err:?}");
+        }
     }
 
     #[test]
