@@ -185,7 +185,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             over_budget: false,
         };
         let mut uncharged = 0usize;
-        let mut room = rows.map(|r| crate::budget::Patience::new(r.budget, r.project, r.wait));
+        let mut room = rows.map(crate::budget::Patience::of);
         let settings_parse = u8::from(!self.settings_prepared);
         while !x.done() {
             let m = self.recv().await?;

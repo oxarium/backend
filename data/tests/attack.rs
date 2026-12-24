@@ -30,6 +30,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::Instant;
 
+/// The service's allocator (`main.rs`): what it keeps for itself counts too.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const LIMIT_MIB: u64 = 48;
 const ATTACKERS: usize = 1000;
 

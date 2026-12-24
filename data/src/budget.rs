@@ -38,6 +38,9 @@ pub const PART: usize = 16 << 10;
 pub const READER: usize = 16 << 10;
 /// The most that one read takes from a connection: a byte less than hyper's first buffer.
 const READ: u64 = 8191;
+/// How many may wait for room at a time. A request that waits holds what its connection has read
+/// already (hyper reads one part ahead), so past that it is refused at once.
+const WAITING: usize = 128;
 /// How many refused bodies are read to their end at a time ([`drain`]).
 const DRAINS: usize = 128;
 /// The part of an answer that the connection takes at a time.
@@ -48,13 +51,19 @@ pub const UNREAD: Duration = Duration::from_secs(30);
 pub struct Budget {
     total: Arc<Semaphore>,
     per_project: usize,
+    waiting: Semaphore,
     drains: Semaphore,
 }
 
 impl Budget {
     pub fn new(bytes: usize) -> Self {
         let bytes = bytes.clamp(2 * PART, u32::MAX as usize);
-        Self { total: Arc::new(Semaphore::new(bytes)), per_project: bytes / 2, drains: Semaphore::new(DRAINS) }
+        Self {
+            total: Arc::new(Semaphore::new(bytes)),
+            per_project: bytes / 2,
+            waiting: Semaphore::new(WAITING),
+            drains: Semaphore::new(DRAINS),
+        }
     }
 
     /// A project's share: at most half of the budget.
@@ -68,12 +77,24 @@ impl Budget {
     }
 
     /// `n` bytes for a project (or for no project), waiting until `until` for room; `None` when
-    /// there is none by then, or when `n` can never fit.
+    /// there is none by then, when `n` can never fit, or when [`WAITING`] others wait already.
     pub async fn charge(&self, project: Option<&Arc<Semaphore>>, n: usize, until: Instant) -> Option<Charge> {
         if n > self.per_project {
             return None;
         }
         let n32 = u32::try_from(n).ok()?;
+        let now = || {
+            let own = match project {
+                Some(p) => Some(p.clone().try_acquire_many_owned(n32).ok()?),
+                None => None,
+            };
+            let total = self.total.clone().try_acquire_many_owned(n32).ok()?;
+            Some(Charge { total: Some(total), own })
+        };
+        if let Some(charge) = now() {
+            return Some(charge);
+        }
+        let _place = self.waiting.try_acquire().ok()?;
         let wait = async {
             // The project's share first: one project's waiters never hold the whole budget.
             let own = match project {
@@ -132,6 +153,8 @@ pub struct Rows<'a> {
     pub project: &'a Arc<Semaphore>,
     /// How long it waits for room, in all, before the answer is given up (`503`).
     pub wait: Duration,
+    /// It is given up by then in any case: before the statement's own time is over.
+    pub by: Instant,
 }
 
 /// One request's waits for room: as long as `wait` in all, not each time.
@@ -139,16 +162,23 @@ pub struct Patience<'a> {
     budget: &'a Budget,
     project: &'a Arc<Semaphore>,
     left: Duration,
+    by: Option<Instant>,
 }
 
 impl<'a> Patience<'a> {
     pub fn new(budget: &'a Budget, project: &'a Arc<Semaphore>, wait: Duration) -> Self {
-        Self { budget, project, left: wait }
+        Self { budget, project, left: wait, by: None }
+    }
+
+    pub fn of(rows: Rows<'a>) -> Self {
+        Self { budget: rows.budget, project: rows.project, left: rows.wait, by: Some(rows.by) }
     }
 
     pub async fn charge(&mut self, n: usize) -> Option<Charge> {
         let started = Instant::now();
-        let charge = self.budget.charge(Some(self.project), n, started + self.left).await;
+        let until = started + self.left;
+        let until = self.by.map_or(until, |by| by.min(until));
+        let charge = self.budget.charge(Some(self.project), n, until).await;
         self.left = self.left.saturating_sub(started.elapsed());
         charge
     }
@@ -452,6 +482,27 @@ mod tests {
         let err = read_body(&budget, &a, big, 100 << 10, until, Duration::from_millis(50)).await.err();
         assert_eq!(err, Some(BodyError::TooLarge));
         assert_eq!(budget.free(), 1 << 20, "nothing held after a refusal");
+    }
+
+    #[tokio::test]
+    async fn only_so_many_wait_for_room() {
+        let budget = Arc::new(Budget::new(64 << 10));
+        let a = budget.project();
+        let all = budget.charge(Some(&a), 32 << 10, Instant::now()).await.unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..WAITING {
+            let (budget, a) = (budget.clone(), a.clone());
+            waiters.spawn(async move { budget.charge(Some(&a), 1, until).await.is_some() });
+        }
+        while budget.waiting.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(budget.charge(Some(&a), 1, until).await.is_none(), "refused at once");
+        let b = budget.project();
+        assert!(budget.charge(Some(&b), 1 << 10, until).await.is_some(), "another project has room and need not wait");
+        drop(all);
+        assert!(waiters.join_all().await.into_iter().all(|got| got), "the others get theirs");
     }
 
     /// Bodies whose parts are a few bytes each, every one a piece of a large buffer.

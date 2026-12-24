@@ -19,6 +19,9 @@ use oxa_data::server::Service;
 use oxa_data::snapshot::Routes;
 use oxa_data::tls::Identity;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// How often the identity files are read again (the certificate renews at 2/3 of 24 h).
 const IDENTITY_EVERY: Duration = Duration::from_secs(600);
 /// How often the counts go to the control plane.

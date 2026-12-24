@@ -48,6 +48,9 @@ pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
 /// How long a write's body may take to arrive.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
+/// Rows that find no room are given up this long before the statement's time is over: the rest of
+/// them is still read, and the answer is `503` and not a timeout.
+const ROOM_BEFORE_DEADLINE: Duration = Duration::from_millis(300);
 /// How long the rest of a refused body is read and dropped, so that the answer arrives.
 const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 /// A database found not set up for the API is looked at again after this long.
@@ -680,7 +683,12 @@ impl<C: Connect> Service<C> {
                 write,
                 queue,
                 deadline,
-                rows: Some(crate::budget::Rows { budget: &budget, project: &bytes, wait: QUEUE_WAIT }),
+                rows: Some(crate::budget::Rows {
+                    budget: &budget,
+                    project: &bytes,
+                    wait: QUEUE_WAIT,
+                    by: deadline - ROOM_BEFORE_DEADLINE,
+                }),
             };
             let ran = run(&pool, &*cancel, &request).await;
             if let Ok(ran) = &ran
