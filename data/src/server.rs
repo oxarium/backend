@@ -491,7 +491,16 @@ impl<C: Connect> Service<C> {
             } else {
                 WriteKind::Delete
             };
-            let spec = Write { schema: &schema, relation: &relation, query: &query, role, kind, representation };
+            let missing_default = prefer(headers, "missing=default");
+            let spec = Write {
+                schema: &schema,
+                relation: &relation,
+                query: &query,
+                role,
+                kind,
+                representation,
+                missing_default,
+            };
             plan_write(schema_cache, &spec, &limits).map_err(refused)?
         } else {
             let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };

@@ -10,6 +10,9 @@
 //!   caller lacks). Without it nothing is returned: no `RETURNING`, so a table that a visitor may
 //!   insert into but not read takes the insert (Postgres applies the `SELECT` policies to rows
 //!   that `RETURNING` reads).
+//! - `missing=default`: the objects are grouped by the keys they have, an `INSERT` a group, each
+//!   writing only its keys, so that Postgres gives the others their defaults. The rows come back
+//!   group by group.
 //! - An `update` or a `delete` without a filter is refused for visitors (`21000`, as the
 //!   `safeupdate` extension answers); `limit` and `order` on them are refused, not ignored.
 
@@ -49,6 +52,9 @@ pub struct Write<'a> {
     pub kind: WriteKind<'a>,
     /// `Prefer: return=representation`.
     pub representation: bool,
+    /// `Prefer: missing=default`: with `columns`, a key an object lacks takes the column's default,
+    /// not null.
+    pub missing_default: bool,
 }
 
 /// Bytes of a body at most (the HTTP route's own limit).
@@ -154,23 +160,32 @@ impl<'q> Writer<'_, 'q> {
         let t = self.alias("t");
         let table = self.table(node.rel);
         let filtered = !node.conditions.is_empty() || node.items.iter().any(|i| matches!(i, Item::Embed(e) if e.inner));
-        let action = match &write.kind {
+        let actions = match &write.kind {
             WriteKind::Insert { body, conflict } => {
-                let columns: Vec<String> =
-                    body.keys.iter().map(|k| self.written(node.rel, k)).collect::<Result<_, _>>()?;
-                let p = self.param(body.json.clone(), oid::JSON);
-                let x = self.alias("x");
-                let read = if body.array { "json_populate_recordset" } else { "json_populate_record" };
-                let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
-                let values: Vec<String> = columns.iter().map(|c| format!("{x}.{c}")).collect();
-                let mut sql = format!(
-                    "INSERT INTO {table} AS {t}{list} SELECT {} FROM pg_catalog.{read}(NULL::{table}, {p}) {x}",
-                    values.join(", ")
-                );
-                if let Some(conflict) = conflict {
-                    sql.push_str(&self.on_conflict(node.rel, write.query, *conflict, &columns)?);
+                let groups = if write.missing_default && write.query.columns.is_some() {
+                    by_keys(body)?
+                } else {
+                    vec![(body.keys.clone(), body.json.clone(), body.array)]
+                };
+                let mut actions = Vec::with_capacity(groups.len());
+                for (keys, json, array) in groups {
+                    let columns: Vec<String> =
+                        keys.iter().map(|k| self.written(node.rel, k)).collect::<Result<_, _>>()?;
+                    let p = self.param(json, oid::JSON);
+                    let x = self.alias("x");
+                    let read = if array { "json_populate_recordset" } else { "json_populate_record" };
+                    let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
+                    let values: Vec<String> = columns.iter().map(|c| format!("{x}.{c}")).collect();
+                    let mut sql = format!(
+                        "INSERT INTO {table} AS {t}{list} SELECT {} FROM pg_catalog.{read}(NULL::{table}, {p}) {x}",
+                        values.join(", ")
+                    );
+                    if let Some(conflict) = conflict {
+                        sql.push_str(&self.on_conflict(node.rel, write.query, *conflict, &columns)?);
+                    }
+                    actions.push(sql);
                 }
-                sql
+                actions
             }
             WriteKind::Update { body } => {
                 if write.role != Role::Service && !filtered {
@@ -183,17 +198,17 @@ impl<'q> Writer<'_, 'q> {
                     let Some(first) = self.schema.relation(node.rel).columns.first().map(|c| ident(&c.name)) else {
                         return Err(invalid_body(None));
                     };
-                    format!("UPDATE {table} AS {t} SET {first} = {t}.{first} WHERE false")
+                    vec![format!("UPDATE {table} AS {t} SET {first} = {t}.{first} WHERE false")]
                 } else {
                     let p = self.param(body.json.clone(), oid::JSON);
                     let x = self.alias("x");
                     let w = self.conditions(node, &t, None)?;
                     let sets: Vec<String> = columns.iter().map(|c| format!("{c} = {x}.{c}")).collect();
-                    format!(
+                    vec![format!(
                         "UPDATE {table} AS {t} SET {} FROM pg_catalog.json_populate_record(NULL::{table}, {p}) {x} \
                          WHERE {w}",
                         sets.join(", ")
-                    )
+                    )]
                 }
             }
             WriteKind::Delete => {
@@ -201,7 +216,7 @@ impl<'q> Writer<'_, 'q> {
                     return Err(refuse(400, "21000", "DELETE requires a WHERE clause".to_owned()));
                 }
                 let w = self.conditions(node, &t, None)?;
-                format!("DELETE FROM {table} AS {t} WHERE {w}")
+                vec![format!("DELETE FROM {table} AS {t} WHERE {w}")]
             }
         };
         // An upsert that merges tells how many rows it inserted (`total`): `201` when any, else `200`.
@@ -217,13 +232,14 @@ impl<'q> Writer<'_, 'q> {
         if !write.representation {
             // Run to completion though nothing reads it; no RETURNING but an upsert's.
             if merges {
+                let head = with_w(&actions, Some(&inserted));
                 return Ok(format!(
-                    "WITH w AS ({action} RETURNING {inserted}) SELECT {total} AS total, NULL::pg_catalog.int8 AS n, \
-                     NULL::pg_catalog.json AS j"
+                    "{head} SELECT {total} AS total, NULL::pg_catalog.int8 AS n, NULL::pg_catalog.json AS j"
                 ));
             }
+            let head = with_w(&actions, None);
             return Ok(format!(
-                "WITH w AS ({action}) SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.int8 AS n, \
+                "{head} SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.int8 AS n, \
                  NULL::pg_catalog.json AS j WHERE false"
             ));
         }
@@ -241,15 +257,65 @@ impl<'q> Writer<'_, 'q> {
         let returning = if returning.is_empty() { "1 AS one".to_owned() } else { returning.join(", ") };
         let r = self.alias("t");
         let order = self.order(node, &r)?;
+        let head = with_w(&actions, Some(&returning));
         Ok(format!(
-            "WITH w AS ({action} RETURNING {returning}) \
+            "{head} \
              SELECT {total} AS total, q.n, q.j FROM (\
              SELECT {a}.n, {json} AS j FROM (SELECT p.*, pg_catalog.count(*) OVER () AS n FROM (SELECT {} FROM w {r}{order}) p) {a}{joins}\
              ) q",
             row.projection(&r)
         ))
     }
+}
 
+/// `WITH w AS (…)` over the statements: one, or a `UNION ALL` of the rows they return.
+fn with_w(actions: &[String], returning: Option<&str>) -> String {
+    let back = returning.map(|r| format!(" RETURNING {r}")).unwrap_or_default();
+    match actions {
+        [one] => format!("WITH w AS ({one}{back})"),
+        many => {
+            let ctes: Vec<String> = many.iter().enumerate().map(|(i, a)| format!("w{i} AS ({a}{back})")).collect();
+            if returning.is_none() {
+                return format!("WITH {}", ctes.join(", "));
+            }
+            let all: Vec<String> = (0..many.len()).map(|i| format!("SELECT * FROM w{i}")).collect();
+            format!("WITH {}, w AS ({})", ctes.join(", "), all.join(" UNION ALL "))
+        }
+    }
+}
+
+/// `missing=default`: the objects grouped by the keys (of `columns`) they have, in the order of
+/// their first object; each group a `json` array (or the one object) of its own.
+fn by_keys(body: &Body) -> Result<Vec<(Vec<String>, String, bool)>, PlanError> {
+    let value: serde_json::Value = serde_json::from_str(&body.json).map_err(|_| invalid_body(None))?;
+    let present = |o: &serde_json::Map<String, serde_json::Value>| -> Vec<String> {
+        body.keys.iter().filter(|k| o.contains_key(k.as_str())).cloned().collect()
+    };
+    match value {
+        serde_json::Value::Object(o) => Ok(vec![(present(&o), body.json.clone(), false)]),
+        serde_json::Value::Array(items) => {
+            let mut groups: Vec<(Vec<String>, Vec<serde_json::Value>)> = Vec::new();
+            for item in items {
+                let serde_json::Value::Object(o) = &item else { return Err(invalid_body(None)) };
+                let keys = present(o);
+                match groups.iter_mut().find(|(k, _)| *k == keys) {
+                    Some((_, rows)) => rows.push(item),
+                    None => groups.push((keys, vec![item])),
+                }
+            }
+            if groups.is_empty() {
+                return Ok(vec![(body.keys.clone(), body.json.clone(), true)]);
+            }
+            Ok(groups
+                .into_iter()
+                .map(|(keys, rows)| (keys, serde_json::Value::Array(rows).to_string(), true))
+                .collect())
+        }
+        _ => Err(invalid_body(None)),
+    }
+}
+
+impl Writer<'_, '_> {
     fn on_conflict(
         &mut self,
         rel: RelationId,

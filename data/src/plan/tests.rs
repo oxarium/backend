@@ -424,7 +424,7 @@ fn write_plan(
     representation: bool,
 ) -> Result<Plan, PlanError> {
     let query = parse_query(q, &Limits::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
-    let write = Write { schema: "public", relation, query: &query, role, kind, representation };
+    let write = Write { schema: "public", relation, query: &query, role, kind, representation, missing_default: false };
     plan_write(&fixture(), &write, &PlanLimits::default())
 }
 
@@ -553,4 +553,44 @@ fn updates_and_deletes_need_a_filter_from_visitors() {
     )
     .unwrap();
     assert!(nothing.sql.contains("WHERE false"), "{}", nothing.sql);
+}
+
+#[test]
+fn missing_default_writes_each_group_of_objects_with_its_own_keys() {
+    let body = read_body(
+        br#"[{"id":1,"name":"Ann"},{"id":2},{"id":3,"name":"Cy"}]"#,
+        Some(&["id".into(), "name".into()]),
+        true,
+    )
+    .unwrap();
+    let query = parse_query("columns=id,name", &Limits::default()).unwrap();
+    let write = |missing_default| Write {
+        schema: "public",
+        relation: "users",
+        query: &query,
+        role: Role::Service,
+        kind: WriteKind::Insert { body: &body, conflict: None },
+        representation: true,
+        missing_default,
+    };
+    let p = plan_write(&fixture(), &write(true), &PlanLimits::default()).unwrap();
+    assert!(
+        p.sql.starts_with("WITH w0 AS (INSERT INTO \"public\".\"users\" AS t1 (\"id\", \"name\") SELECT"),
+        "{}",
+        p.sql
+    );
+    assert!(
+        p.sql.contains("w1 AS (INSERT INTO \"public\".\"users\" AS t1 (\"id\") SELECT x3.\"id\" FROM"),
+        "{}",
+        p.sql
+    );
+    assert!(p.sql.contains("w AS (SELECT * FROM w0 UNION ALL SELECT * FROM w1)"), "{}", p.sql);
+    let values: Vec<&str> = p.params.iter().map(|p| p.value.as_str()).collect();
+    // The two bodies, then the keys of the answer's objects.
+    assert_eq!(values[..2], [r#"[{"id":1,"name":"Ann"},{"id":3,"name":"Cy"}]"#, r#"[{"id":2}]"#]);
+    // Without it, one statement, the missing name null.
+    let p = plan_write(&fixture(), &write(false), &PlanLimits::default()).unwrap();
+    assert!(p.sql.starts_with("WITH w AS (INSERT"), "{}", p.sql);
+    assert_eq!(p.params[0].value, body.json);
+    assert!(p.params[1..].iter().all(|p| !p.value.starts_with('[')));
 }
