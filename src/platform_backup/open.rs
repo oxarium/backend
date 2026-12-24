@@ -84,6 +84,17 @@ pub fn check(path: &Path, key: &RecoveryKey, name: Option<&str>) -> Result<Check
     if meta["format"] != super::format::FORMAT {
         return Err(format!("meta.json of format {}", meta["format"]));
     }
+    // An older program than the dump's cannot run on it, whatever release it calls itself.
+    let ours = crate::MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
+    match meta["last_migration"].as_i64() {
+        Some(theirs) if theirs <= ours => {}
+        Some(theirs) => {
+            return Err(format!(
+                "the backup needs a newer release (its last migration is {theirs}, this release knows {ours})"
+            ));
+        }
+        None => return Err("meta.json has no last_migration".to_owned()),
+    }
     if let Some(name) = name {
         let created = meta["created_at"]
             .as_str()

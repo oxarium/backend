@@ -54,6 +54,7 @@ impl Scratch {
             work_dir: self.0.clone(),
             pg_dump: pg_dump.to_owned(),
             release: "0.1.0-test".to_owned(),
+            drop_older: false,
             disk_reserve: None,
         }
     }
@@ -278,7 +279,10 @@ async fn without_a_bucket_only_a_file_is_written_and_never_over_another() {
     let app = TestApp::spawn().await;
     let scratch = Scratch::new();
     let key = RecoveryKey::generate().unwrap();
-    let err = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap_err();
+    // The timer without a bucket: nothing to do, no failure (the bucket may come later).
+    let quiet = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap();
+    assert_eq!(quiet, Outcome::NoBucket);
+    let err = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap_err();
     assert!(err.contains("--to"), "{err}");
     let target = scratch.0.join("platform.oxp");
     let done = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::File(target.clone())))
@@ -384,7 +388,7 @@ async fn attempts_older_than_90_days_go_but_the_last_good_one_stays() {
     .await
     .unwrap();
     // A run that fails at once (no bucket) still tidies up.
-    let opts = scratch.options(Path::new("/nonexistent/pg_dump"), &key, Trigger::Timer);
+    let opts = scratch.options(Path::new("/nonexistent/pg_dump"), &key, Trigger::Now);
     assert!(run::run(&app.state.config, &app.db, &opts).await.is_err());
     let left: Vec<(Uuid, Option<String>)> =
         sqlx::query_as("SELECT id, error FROM platform_backups ORDER BY started_at")
@@ -732,4 +736,23 @@ async fn restore_takes_the_newest_backup_or_the_one_at_a_time_and_checks_its_nam
     // An object under another time's name (moved by somebody who can write to the bucket).
     assert!(open::check(&target, &key, Some(&written[1])).unwrap_err().contains("does not fit"));
     assert!(open::fetch(&client, &written[0], &target).await.is_err(), "never over a file");
+}
+
+#[tokio::test]
+async fn a_new_key_drops_every_older_object_after_its_backup() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let (old, new) = (RecoveryKey::generate().unwrap(), RecoveryKey::generate().unwrap());
+    let recent = retention::object_key(time::OffsetDateTime::now_utc() - time::Duration::minutes(30));
+    s3.put(&recent);
+    run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &old, Trigger::Now)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let opts = Options { drop_older: true, ..scratch.options(&pg_dump, &new, Trigger::Now) };
+    let done = run::run(&app.state.config, &app.db, &opts).await.unwrap();
+    let Outcome::Written { object, deleted, .. } = done else { panic!("{done:?}") };
+    assert_eq!(deleted, 2);
+    let left: Vec<String> = s3.keys().into_iter().filter(|k| retention::time_of(k).is_some()).collect();
+    assert_eq!(left, [object]);
 }

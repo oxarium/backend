@@ -61,6 +61,9 @@ pub struct Options {
     pub pg_dump: PathBuf,
     /// The release (`OXARIUM_RELEASE` of `release.env`; the package's version without it).
     pub release: String,
+    /// After a good backup, every other object goes (`recovery-key --new`: older objects are
+    /// sealed with a key somebody else may have seen).
+    pub drop_older: bool,
     /// Bytes kept free on the disk of `work_dir` besides the dump; `None`: the disk guard's
     /// reserve (5 % of the disk, at least 1 GiB, at most 10 GiB).
     pub disk_reserve: Option<u64>,
@@ -72,6 +75,8 @@ pub enum Outcome {
     Busy,
     /// Nothing changed since the last good backup, which is younger than 24 hours.
     Unchanged,
+    /// The timer, and no bucket is set (yet: it may come with `oxa settings storage`).
+    NoBucket,
     /// A backup was written (`object`: the bucket key, or the file).
     Written { object: String, bytes: u64, deleted: usize },
 }
@@ -178,7 +183,7 @@ async fn locked_run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome,
             }
         };
     }
-    if !matches!(outcome, Ok(Outcome::Busy | Outcome::Unchanged)) {
+    if !matches!(outcome, Ok(Outcome::Busy | Outcome::Unchanged | Outcome::NoBucket)) {
         let _ = sqlx::query(
             "DELETE FROM platform_backups WHERE started_at < now() - interval '90 days' AND id IS DISTINCT FROM \
              (SELECT id FROM platform_backups WHERE object_key IS NOT NULL ORDER BY started_at DESC LIMIT 1)",
@@ -195,6 +200,7 @@ async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid
         (_, Some(storage)) => {
             Some(S3Client::new(storage, crate::fleet::tls::provider()).map_err(|e| format!("bucket: {e}"))?)
         }
+        (Trigger::Timer, None) => return Ok(Outcome::NoBucket),
         (_, None) => return Err("no bucket is set (BACKUP_S3_*): use --to <file>".into()),
     };
     let (installation, epoch): (Uuid, i64) = sqlx::query_as("SELECT id, epoch FROM platform_installation")
@@ -215,6 +221,15 @@ async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid
             }
         }
     }
+    // The key in use; a new one wants the admins' confirmation again (the console asks).
+    sqlx::query(
+        "UPDATE platform_installation SET key_id = $1, key_confirmed_at = NULL, key_confirmed_by = NULL \
+         WHERE key_id IS DISTINCT FROM $1",
+    )
+    .bind(opts.key.id_hex())
+    .execute(db)
+    .await
+    .map_err(|e| format!("database: {e}"))?;
     let fingerprint = fingerprint(db, &opts.key, epoch).await?;
     if opts.trigger == Trigger::Timer {
         let last: Option<(Option<String>, bool)> = sqlx::query_as(
@@ -251,7 +266,7 @@ async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid
     .await
     .map_err(|e| format!("database: {e}"))?;
     let deleted = match &s3 {
-        Some(s3) => prune(s3, started, &object).await.unwrap_or_else(|e| {
+        Some(s3) => prune(s3, started, &object, opts.drop_older).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, "platform backup: old objects were not deleted");
             0
         }),
@@ -527,12 +542,16 @@ async fn meta(config: &Config, db: &Db, owner: &Owner, opts: &Options, at: Offse
 }
 
 /// Deletes what the retention does not keep, the object just written never.
-async fn prune(s3: &S3Client, now: OffsetDateTime, written: &str) -> Result<usize, String> {
+async fn prune(s3: &S3Client, now: OffsetDateTime, written: &str, all: bool) -> Result<usize, String> {
     let keys = s3.list_keys(retention::DIR, LIST_PAGES).await.map_err(|e| format!("bucket: {e}"))?;
     if !keys.iter().any(|k| k == written) {
         return Err(format!("{written} is not listed: nothing deleted"));
     }
-    let gone = retention::to_delete(now, &keys, written);
+    let gone = if all {
+        keys.into_iter().filter(|k| k != written && retention::time_of(k).is_some()).collect()
+    } else {
+        retention::to_delete(now, &keys, written)
+    };
     s3.delete_keys(&gone).await.map_err(|e| format!("bucket: {e}"))?;
     Ok(gone.len())
 }

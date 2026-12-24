@@ -30,6 +30,7 @@ fn main() -> ExitCode {
         Some("platform-backup") => platform_backup(),
         Some("recover") => recover(),
         Some("platform-open") => platform_open(),
+        Some("recovery-key") => recovery_key(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -37,7 +38,7 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}; usage: oxarium-backend \
-                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|version]"
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|platform-open|recover|recovery-key|version]"
             );
             ExitCode::from(2)
         }
@@ -51,15 +52,18 @@ fn main() -> ExitCode {
 /// way; 1: failed or stopped (recorded in `platform_backups`); 2: the command couldn't run.
 fn platform_backup() -> ExitCode {
     use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
-    const USAGE: &str = "usage: oxarium-backend platform-backup [--now | --to <file>] [--key <file>] [--env <file>]";
+    const USAGE: &str =
+        "usage: oxarium-backend platform-backup [--now [--drop-older] | --to <file>] [--key <file>] [--env <file>]";
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
     let mut trigger = Trigger::Timer;
+    let mut drop_older = false;
     let mut key_path = credentials.as_ref().map(|d| d.join("recovery.key"));
     let mut env_path = credentials.as_ref().map(|d| d.join("backend.env"));
     let mut args = std::env::args().skip(2);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--now" if trigger == Trigger::Timer => trigger = Trigger::Now,
+            "--drop-older" => drop_older = true,
             "--to" if trigger == Trigger::Timer => match args.next() {
                 Some(file) => trigger = Trigger::File(file.into()),
                 None => return usage(USAGE),
@@ -121,7 +125,11 @@ fn platform_backup() -> ExitCode {
             .ok()
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-        let opts = Options { trigger, key, backend_env: env_path, work_dir, pg_dump, release, disk_reserve: None };
+        if drop_older && trigger != Trigger::Now {
+            return usage(USAGE);
+        }
+        let opts =
+            Options { trigger, key, backend_env: env_path, work_dir, pg_dump, release, drop_older, disk_reserve: None };
         match run::run(&config, &db, &opts).await {
             Ok(Outcome::Busy) => {
                 println!("another platform backup is under way");
@@ -129,6 +137,10 @@ fn platform_backup() -> ExitCode {
             }
             Ok(Outcome::Unchanged) => {
                 println!("nothing changed since the last backup");
+                ExitCode::SUCCESS
+            }
+            Ok(Outcome::NoBucket) => {
+                println!("no bucket is set: nothing to do (oxarium-install backup --to <file> writes one to a file)");
                 ExitCode::SUCCESS
             }
             Ok(Outcome::Written { object, bytes, deleted }) => {
@@ -300,6 +312,53 @@ fn platform_open() -> ExitCode {
         })
     );
     ExitCode::SUCCESS
+}
+
+/// `oxarium-backend recovery-key (--new <file> | --show <file>)` (self-host.md "The recovery key"):
+/// `--new` makes a key and writes its text form to a new file (0600, never over one) and prints
+/// its id; `--show` prints the text form of a key file (also of one with the 32 raw bytes).
+fn recovery_key() -> ExitCode {
+    use oxarium_backend::platform_backup::{RecoveryKey, run};
+    const USAGE: &str = "usage: oxarium-backend recovery-key (--new <file> | --show <file>)";
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    match args.as_slice() {
+        [flag, file] if flag == "--new" => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let key = match RecoveryKey::generate() {
+                Ok(key) => key,
+                Err(err) => {
+                    eprintln!("recovery-key: no random bytes: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let written =
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file).and_then(|mut f| {
+                    f.write_all(format!("{}\n", key.to_text()).as_bytes())?;
+                    f.sync_all()
+                });
+            match written {
+                Ok(()) => {
+                    println!("{}", key.id_hex());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("recovery-key: {file}: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [flag, file] if flag == "--show" => match run::read_key(std::path::Path::new(file)) {
+            Ok(key) => {
+                println!("{}", key.to_text());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("recovery-key: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => usage(USAGE),
+    }
 }
 
 fn usage(text: &str) -> ExitCode {
