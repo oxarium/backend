@@ -329,7 +329,7 @@ async fn new_hash(
         let msg = "Password update requires reauthentication";
         return Err(Error::new(StatusCode::BAD_REQUEST, "reauthentication_needed", msg).into());
     }
-    if state.passwords.verify(wanted.password.clone(), look.hash.clone()).await?.valid {
+    if state.passwords.verify_in(Some(project), wanted.password.clone(), look.hash.clone()).await?.valid {
         let msg = "New password should be different from the old password.";
         return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "same_password", msg).into());
     }

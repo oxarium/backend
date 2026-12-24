@@ -526,14 +526,14 @@ pub(crate) async fn check_password(
     // Unknown users and users without a password cost the same hashing work.
     let stored = check.user.as_ref().and(check.hash.clone());
     let source = check.source();
-    let verified = state.passwords.verify(password.clone(), stored).await?;
+    let verified = state.passwords.verify_in(project, password.clone(), stored).await?;
     // At a project's API a failed attempt costs a second hash: the newest
     // waiting sign-up's password, else a dummy, so its time tells nothing
     // (rule 6). One that gets in costs one hash (auth.md "Cost per
     // operation"). The person's password went first: a stranger's sign-up
     // does not lock them out (rule 5).
     if !verified.valid && way != store::PasswordWay::Pages {
-        let waiting = state.passwords.verify(password.clone(), check.waiting_hash.clone()).await?.valid;
+        let waiting = state.passwords.verify_in(project, password.clone(), check.waiting_hash.clone()).await?.valid;
         if waiting {
             return Ok(PasswordOutcome::NotConfirmed);
         }

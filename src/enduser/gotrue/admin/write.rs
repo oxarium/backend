@@ -46,6 +46,9 @@ const BAN_MAX: Duration = Duration::days(36_525);
 const ARGON2_M_MAX: u32 = 65_536;
 const ARGON2_T_MAX: u32 = 10;
 const ARGON2_P_MAX: u32 = 4;
+/// Argon2id's memory times passes (KiB): the work of one verification,
+/// at most that of m=64 MiB, t=4.
+const ARGON2_MT_MAX: u32 = 262_144;
 
 /// The body of `createUser` and `updateUserById`, GoTrue's
 /// `AdminUserParams`. Unknown fields are ignored, as there.
@@ -187,14 +190,16 @@ fn ban_of(b: &UserBody) -> Result<Option<Option<OffsetDateTime>>, Error> {
 }
 
 /// An imported `password_hash`: bcrypt of cost 4–14, or Argon2id within
-/// [`ARGON2_M_MAX`], [`ARGON2_T_MAX`] and [`ARGON2_P_MAX`]. Its cost is
-/// read here, before it is stored.
+/// [`ARGON2_M_MAX`], [`ARGON2_T_MAX`], [`ARGON2_P_MAX`] and
+/// [`ARGON2_MT_MAX`]. Its cost is read here, before it is stored.
 fn imported_hash(hash: &str) -> Result<(), Error> {
     if password::is_bcrypt(hash) {
         return Ok(());
     }
-    let refused =
-        || bad("password_hash must be bcrypt (cost 4 to 14) or Argon2id (m up to 65536, t up to 10, p up to 4)");
+    let refused = || {
+        bad("password_hash must be bcrypt (cost 4 to 14) or Argon2id (m up to 65536, t up to 10, p up to 4, m*t up to \
+             262144)")
+    };
     let parsed = PasswordHash::new(hash).map_err(|_| refused())?;
     let get = |name: &str| parsed.params.get_decimal(name);
     let fits = parsed.algorithm.as_str() == "argon2id"
@@ -203,7 +208,8 @@ fn imported_hash(hash: &str) -> Result<(), Error> {
         && parsed.hash.as_ref().is_some_and(|h| (16..=64).contains(&h.len()))
         && get("m").is_some_and(|m| (8..=ARGON2_M_MAX).contains(&m))
         && get("t").is_some_and(|t| (1..=ARGON2_T_MAX).contains(&t))
-        && get("p").is_some_and(|p| (1..=ARGON2_P_MAX).contains(&p));
+        && get("p").is_some_and(|p| (1..=ARGON2_P_MAX).contains(&p))
+        && get("m").zip(get("t")).is_some_and(|(m, t)| m.saturating_mul(t) <= ARGON2_MT_MAX);
     if fits { Ok(()) } else { Err(refused()) }
 }
 
@@ -1188,6 +1194,10 @@ mod tests {
         assert!(imported_hash(argon).is_ok());
         assert!(imported_hash(&argon.replace("m=65536", "m=4194304")).is_err(), "4 GiB");
         assert!(imported_hash(&argon.replace("t=3", "t=11")).is_err());
+        assert!(imported_hash(&argon.replace("t=3", "t=4")).is_ok(), "64 MiB four times");
+        assert!(imported_hash(&argon.replace("t=3", "t=5")).is_err(), "64 MiB five times");
+        assert!(imported_hash(&argon.replace("m=65536,t=3", "m=26214,t=10")).is_ok());
+        assert!(imported_hash(&argon.replace("m=65536,t=3", "m=26215,t=10")).is_err());
         assert!(imported_hash(&argon.replace("argon2id", "argon2i")).is_err());
         assert!(imported_hash("plain").is_err());
     }

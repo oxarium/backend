@@ -4054,6 +4054,80 @@ async fn a_failed_address_change_keeps_the_account_with_its_person() {
     site.stack.teardown().await;
 }
 
+/// A5, imported hashes that cost much: fifty wrong passwords at once against fifty accounts of A whose imported
+/// Argon2id asks for the most (m=64 MiB, t=4, p=4), while B signs in with ordinary hashes (production's cost): B's
+/// p95 stays under twice its value without them and B gets no 503. A's are refused at once or wait their turn. The
+/// first good sign-in rehashes to ours.
+#[tokio::test]
+async fn costly_imported_hashes_cost_the_other_projects_nothing() {
+    use argon2::PasswordHasher;
+
+    let site = site_with(|vars| {
+        vars.insert("TEST_ARGON2".into(), "7168,5,4".into());
+    })
+    .await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let params = argon2::Params::new(65_536, 4, 4, None).unwrap();
+    let hasher = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let imported = hasher.hash_password_with_salt(b"the right one", &[5; 16]).unwrap().to_string();
+    let email = |i: usize| format!("old{i}@example.test");
+    for i in 0..50 {
+        let body = json!({ "email": email(i), "password_hash": imported, "email_confirm": true });
+        let r = site.call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let at_b = || async {
+        let started = std::time::Instant::now();
+        let r = site.sign_in(&site.b, "").await;
+        assert_eq!(r.status, StatusCode::OK, "B is never refused: {}", r.text);
+        started.elapsed()
+    };
+    let p95 = |mut took: Vec<std::time::Duration>| {
+        took.sort();
+        took[took.len() * 95 / 100 - 1]
+    };
+    const ROUNDS: usize = 40;
+    let mut alone = Vec::new();
+    for _ in 0..ROUNDS {
+        alone.push(at_b().await);
+    }
+    let wrong = (0..50).map(|i| {
+        let (peer, body) = (format!("198.51.100.{}:40000", i + 1), json!({ "email": email(i), "password": "wrong" }));
+        let path = "/auth/v1/token?grant_type=password";
+        async move {
+            let key = [("apikey", site.a.as_str())];
+            site.call_from(&peer, &host, Method::POST, path, &key, Some(body.to_string())).await.status
+        }
+    });
+    let b = async {
+        let mut took = Vec::new();
+        for _ in 0..ROUNDS {
+            took.push(at_b().await);
+        }
+        took
+    };
+    let (statuses, with) = tokio::join!(futures_util::future::join_all(wrong), b);
+    let (base, loaded) = (p95(alone), p95(with));
+    let busy = statuses.iter().filter(|s| **s == StatusCode::SERVICE_UNAVAILABLE).count();
+    let answered = statuses.iter().filter(|s| **s == StatusCode::BAD_REQUEST).count();
+    eprintln!("B p95 alone {base:?}, with A's fifty {loaded:?}; A: {answered} wrong, {busy} busy");
+    assert_eq!(answered + busy, 50, "{statuses:?}");
+    assert!(loaded < base * 2, "B's p95 {loaded:?} against {base:?} without A's");
+
+    // The first good sign-in rehashes to ours.
+    let r = site.password_at_a(&email(0), "the right one").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let ours = format!(
+        "SELECT count(*) FROM auth_private.project_passwords p JOIN auth.consents c ON c.user_id = p.user_id \
+          WHERE c.email = '{}' AND p.hash LIKE '$argon2id$v=19$m=7168,t=5,p=1$%'",
+        email(0)
+    );
+    assert_eq!(site.stack.scalar(&ours).await, 1, "rehashed to ours");
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

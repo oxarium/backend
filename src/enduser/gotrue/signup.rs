@@ -153,7 +153,7 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
         Some(waiting) => waiting.hash.clone(),
         None => look.newest_hash.clone(),
     };
-    let same = state.passwords.verify(password, waiting_hash).await?.valid;
+    let same = state.passwords.verify_in(Some(project), password, waiting_hash).await?.valid;
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let preview = env_of(ctx) == EnvironmentKind::Preview;
     // A sign-up that waits keeps its `data` in its challenge: the account
