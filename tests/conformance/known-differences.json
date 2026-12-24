@@ -83,10 +83,6 @@
    "reason": "The same: a reauthentication's code belongs to the address and its session, not to the account."
   },
   {
-   "step": "linkIdentity github",
-   "reason": "Not served yet: linkIdentity (auth.md \"Phase A provider calls (A6)\"). Remove this entry with the commit that serves it."
-  },
-  {
    "step": "signInWithOAuth github",
    "reason": "Not served yet: signInWithOAuth (A6). Remove this entry with the commit that serves it."
   },
