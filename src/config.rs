@@ -2169,7 +2169,11 @@ mod tests {
     /// a loopback address over plain HTTP, and only beside `REGISTRY_HOST`.
     #[test]
     fn the_registry_on_the_server_is_reached_over_loopback() {
-        let base = [("DATABASE_URL", "postgres://u:p@localhost/db"), ("ENCRYPTION_KEY", KEY)];
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("PUBLIC_DASHBOARD_URL", "https://console.example.com"),
+        ];
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut vars = base.to_vec();
             vars.extend_from_slice(extra);
@@ -2192,9 +2196,11 @@ mod tests {
             "127.0.0.1:5050",
         ] {
             let err = with(&[("REGISTRY_HOST", "console.example.com"), ("REGISTRY_INTERNAL_URL", bad)]);
-            assert!(err.is_err(), "{bad}");
+            let err = err.err().map(|e| e.0).unwrap_or_default();
+            assert!(err.len() == 1 && err[0].contains("REGISTRY_INTERNAL_URL"), "{bad}: {err:?}");
         }
-        assert!(with(&[("REGISTRY_INTERNAL_URL", "http://127.0.0.1:5050")]).is_err(), "without REGISTRY_HOST");
+        let err = with(&[("REGISTRY_INTERNAL_URL", "http://127.0.0.1:5050")]).err().map(|e| e.0).unwrap_or_default();
+        assert!(err.len() == 1 && err[0].contains("REGISTRY_INTERNAL_URL"), "without REGISTRY_HOST: {err:?}");
     }
 
     #[test]
