@@ -5,7 +5,7 @@
 //! exact SAN URI `urn:oxarium:service:db-router:<instance_id>` of the router
 //! we dial (no hostname verification), then a one-line JSON preamble.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -170,12 +170,12 @@ impl ControlClient {
     pub async fn connect(
         &self,
         router: &RouterEndpoint,
-        port: u16,
+        listener: super::ControlListener,
         preamble: &serde_json::Value,
     ) -> std::io::Result<TlsStream<TcpStream>> {
         let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
         let ip: IpAddr = router.advertise_address.parse().map_err(|_| invalid("bad router address".into()))?;
-        let addr = SocketAddr::new(ip, port);
+        let addr = listener.addr(ip);
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "router connect timed out"))??;
@@ -211,11 +211,11 @@ pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppR
         return Err(AppError::database_not_ready("No database router is running."));
     }
     let start = usize::from(crate::crypto::random_array::<2>().map(u16::from_le_bytes).unwrap_or(0)) % routers.len();
-    let port = state.config.databases.router_control_port;
+    let listener = super::ControlListener::of(&state.config.databases);
     let mut last = None;
     for i in 0..routers.len().min(3) {
         let router = &routers[(start + i) % routers.len()];
-        match state.databases.control.connect(router, port, preamble).await {
+        match state.databases.control.connect(router, listener, preamble).await {
             Ok(stream) => return Ok(stream),
             Err(err) => {
                 tracing::warn!(router = %router.instance_id, error = %err, "router control connection failed");
