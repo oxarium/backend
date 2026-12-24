@@ -4,6 +4,8 @@
 //! `auth_0002_schema`. Secrets are looked up by their SHA-256 (hex here,
 //! `bytea` there) and never stored in clear.
 
+use std::sync::LazyLock;
+
 use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -526,13 +528,26 @@ pub struct NewSession<'a> {
 /// is one: a statement whose key is mostly NULL would never get a generic
 /// plan), the user's `last_seen_at`. Each later statement does nothing when
 /// the session did not open.
-fn session_statements(s: &NewSession<'_>) -> Vec<(String, Vec<Option<String>>)> {
+fn session_statements(s: &NewSession<'_>) -> Vec<(&'static str, Vec<Option<String>>)> {
+    let (user_key, address_key) = s.under_limits.unzip();
+    let mut statements = vec![(
+        SESSION_INSERT.as_str(),
+        params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
+    )];
+    if let Some(replaces) = s.replaces {
+        statements.push((SESSION_REPLACED.as_str(), params![replaces, s.id]));
+    }
+    statements.push((SESSION_USER_SEEN.as_str(), params![s.user_id, s.id]));
+    statements
+}
+
+/// The session of [`session_statements`]. `key = NULL` counts nothing:
+/// without keys the session always opens.
+static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     let days = super::flow::SSO_MAX_AGE / 86_400;
     let window = super::limits::FAILURE_WINDOW_MIN;
     let (user_failures, address_failures) = (super::limits::USER_FAILURES, super::limits::ADDRESS_FAILURES);
-    let (user_key, address_key) = s.under_limits.unzip();
-    // `key = NULL` counts nothing: without keys the session always opens.
-    let insert = format!(
+    format!(
         "INSERT INTO auth_private.sessions (id, user_id, token_hash, amr, ip, user_agent, expires_at, project_id) \
          SELECT $1::uuid, $2::uuid, decode($3, 'hex'), string_to_array($4, ','), $5::text, left($6, 300), \
                 now() + interval '{days} days', $9::uuid \
@@ -542,23 +557,14 @@ fn session_statements(s: &NewSession<'_>) -> Vec<(String, Vec<Option<String>>)> 
             AND (SELECT count(*) FROM auth_private.attempts \
                   WHERE kind = 'password_address' AND key = decode($8, 'hex') \
                     AND at > now() - interval '{window} minutes') < {address_failures}"
-    );
-    let mut statements = vec![(
-        insert,
-        params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
-    )];
-    if let Some(replaces) = s.replaces {
-        statements.push((
-            format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"),
-            params![replaces, s.id],
-        ));
-    }
-    statements.push((
-        format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"),
-        params![s.user_id, s.id],
-    ));
-    statements
-}
+    )
+});
+
+static SESSION_REPLACED: LazyLock<String> =
+    LazyLock::new(|| format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"));
+
+static SESSION_USER_SEEN: LazyLock<String> =
+    LazyLock::new(|| format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"));
 
 /// The assignment that marks an account seen on a preview environment the
 /// first time a session opens there (`env`: SQL of the environment kind);
@@ -603,9 +609,35 @@ pub struct Opening<'a> {
 pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<Granted>> {
     let (s, r) = (&o.session, &o.refresh);
     let parts = session_statements(s);
-    let consent = consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)", o.open);
+    let consent: &str = if o.open { &OPENING_CONSENT_OPEN } else { &OPENING_CONSENT };
     let (refresh, refresh_params) = insert_refresh(r);
-    let answer = format!(
+    let (answer, seen) = (OPENING_ANSWER.as_str(), OPENING_SEEN.as_str());
+    let rehash = o.rehash.map(|rehash| rehash.statement(s.user_id, Some(s.id)));
+    let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
+    statements.extend([
+        statement(consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
+        statement(&o.give_back.0, o.give_back.1.clone()),
+        statement(seen, params![s.user_id, s.id, r.project_id, r.env]),
+        statement(refresh, refresh_params),
+    ]);
+    if let Some((sql, params)) = &rehash {
+        statements.push(statement(sql, params.clone()));
+    }
+    statements.push(statement(answer, params![r.id]));
+    let results = conn.run(&statements).await?;
+    Ok(results.last().map(rows::<Granted>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// The consent of [`open_session`], for a project that takes new accounts
+/// and for one that does not.
+static OPENING_CONSENT_OPEN: LazyLock<String> =
+    LazyLock::new(|| consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)", true));
+static OPENING_CONSENT: LazyLock<String> =
+    LazyLock::new(|| consent_sql("EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)", false));
+
+/// The answer of [`open_session`].
+static OPENING_ANSWER: LazyLock<String> = LazyLock::new(|| {
+    format!(
         "SELECT jsonb_build_object({granted}, 'profile', {profile}) \
            FROM auth_private.refresh_tokens t JOIN auth.users u ON u.id = t.user_id \
            JOIN auth_private.sessions s ON s.id = t.session_id \
@@ -613,27 +645,17 @@ pub async fn open_session(conn: &mut Conn, o: &Opening<'_>) -> DbResult<Option<G
             AND EXISTS (SELECT 1 FROM auth.consents ac WHERE ac.user_id = t.user_id AND ac.project_id = t.project_id)",
         granted = token_granted(),
         profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
-    );
-    let seen = format!(
+    )
+});
+
+/// The consent seen at [`open_session`].
+static OPENING_SEEN: LazyLock<String> = LazyLock::new(|| {
+    format!(
         "UPDATE auth.consents SET last_seen_at = now(), {preview} \
           WHERE user_id = $1 AND project_id = $3 AND {OPENED}",
         preview = preview_seen("$4"),
-    );
-    let rehash = o.rehash.map(|rehash| rehash.statement(s.user_id, Some(s.id)));
-    let mut statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
-    statements.extend([
-        statement(&consent, params![s.user_id, r.project_id, r.scope, Uuid::now_v7(), s.id]),
-        statement(&o.give_back.0, o.give_back.1.clone()),
-        statement(&seen, params![s.user_id, s.id, r.project_id, r.env]),
-        statement(&refresh, refresh_params),
-    ]);
-    if let Some((sql, params)) = &rehash {
-        statements.push(statement(sql, params.clone()));
-    }
-    statements.push(statement(&answer, params![r.id]));
-    let results = conn.run(&statements).await?;
-    Ok(results.last().map(rows::<Granted>).transpose()?.and_then(|r| r.into_iter().next()))
-}
+    )
+});
 
 /// A live SSO session with its user.
 #[derive(Clone, Debug, Deserialize)]
@@ -1442,15 +1464,9 @@ pub const REFRESH_DAYS: i64 = 30;
 
 /// Inserts a refresh token while its session exists (a sign-in whose
 /// session was not opened writes nothing: [`open_session`]).
-fn insert_refresh(r: &NewRefresh<'_>) -> (String, Vec<Option<String>>) {
+fn insert_refresh(r: &NewRefresh<'_>) -> (&'static str, Vec<Option<String>>) {
     (
-        format!(
-            "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, project_id, \
-                                                      scope, env, confidential, expires_at) \
-             SELECT $1::uuid, $2::uuid, decode($3, 'hex'), $4::uuid, $5::uuid, $6::text, $7::uuid, $8::text, $9::text, \
-                    $10::boolean, now() + interval '{REFRESH_DAYS} days' \
-              WHERE EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)"
-        ),
+        &REFRESH_INSERT,
         params![
             r.id,
             r.family_id,
@@ -1466,9 +1482,20 @@ fn insert_refresh(r: &NewRefresh<'_>) -> (String, Vec<Option<String>>) {
     )
 }
 
+static REFRESH_INSERT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
+                                                  project_id, \
+                                                  scope, env, confidential, expires_at) \
+         SELECT $1::uuid, $2::uuid, decode($3, 'hex'), $4::uuid, $5::uuid, $6::text, $7::uuid, $8::text, $9::text, \
+                $10::boolean, now() + interval '{REFRESH_DAYS} days' \
+          WHERE EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $5::uuid)"
+    )
+});
+
 pub async fn create_refresh(conn: &mut Conn, r: &NewRefresh<'_>) -> DbResult<()> {
     let (sql, params) = insert_refresh(r);
-    conn.execute(&sql, params).await.map(|_| ())
+    conn.execute(sql, params).await.map(|_| ())
 }
 
 /// The [`Granted`] fields of refresh token `t`, its user `u` and session `s`,
@@ -1511,7 +1538,15 @@ pub async fn lock_refresh(
     env: Option<&str>,
     profile: bool,
 ) -> DbResult<Option<Presented>> {
-    let sql = format!(
+    let results = conn
+        .run(&[statement("BEGIN", Vec::new()), statement(&REFRESH_LOCK, params![token_hash, profile, env])])
+        .await?;
+    Ok(results.last().map(rows::<Presented>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// The query of [`lock_refresh`].
+static REFRESH_LOCK: LazyLock<String> = LazyLock::new(|| {
+    format!(
         "SELECT jsonb_build_object('id', t.id, 'confidential', t.confidential, \
                   'rotated_for', EXTRACT(EPOCH FROM now() - t.rotated_at), 'reply_key_id', t.reply_key_id, \
                   'reply', encode(t.reply_sealed, 'base64'), {granted}, \
@@ -1521,11 +1556,8 @@ pub async fn lock_refresh(
           WHERE t.token_hash = decode($1, 'hex') AND ($3::text IS NULL OR t.env = $3::text) FOR UPDATE OF t",
         granted = token_granted(),
         profile = gotrue_user_json("t.project_id", "t.env = 'preview'"),
-    );
-    let results =
-        conn.run(&[statement("BEGIN", Vec::new()), statement(&sql, params![token_hash, profile, env])]).await?;
-    Ok(results.last().map(rows::<Presented>).transpose()?.and_then(|r| r.into_iter().next()))
-}
+    )
+});
 
 /// Rotates the locked token: the new one is stored, the old one remembers
 /// the sealed answer for the grace period, the session slides, and older
@@ -1538,12 +1570,8 @@ pub async fn rotate(
     reply_sealed: &[u8],
 ) -> DbResult<()> {
     let (insert, insert_params) = insert_refresh(new);
-    let days = super::flow::SSO_MAX_AGE / 86_400;
-    let slide = format!(
-        "UPDATE auth_private.sessions SET last_seen_at = now(), expires_at = now() + interval '{days} days' WHERE id = $1"
-    );
     conn.run(&[
-        statement(&insert, insert_params),
+        statement(insert, insert_params),
         statement(
             "UPDATE auth_private.refresh_tokens SET rotated_at = now(), reply_key_id = $2, reply_sealed = decode($3, 'base64') \
               WHERE id = $1",
@@ -1554,12 +1582,21 @@ pub async fn rotate(
               WHERE family_id = $1 AND id <> $2 AND reply_sealed IS NOT NULL AND rotated_at < now() - interval '1 minute'",
             params![new.family_id, old],
         ),
-        statement(&slide, params![new.session_id]),
+        statement(&SESSION_SLIDE, params![new.session_id]),
         statement("COMMIT", Vec::new()),
     ])
     .await
     .map(|_| ())
 }
+
+/// A refreshed session slides its 30 days forward.
+static SESSION_SLIDE: LazyLock<String> = LazyLock::new(|| {
+    let days = super::flow::SSO_MAX_AGE / 86_400;
+    format!(
+        "UPDATE auth_private.sessions SET last_seen_at = now(), expires_at = now() + interval '{days} days' \
+          WHERE id = $1"
+    )
+});
 
 /// Theft (an old token used after the grace period), or a token of a
 /// banned user: the family and the SSO session end. Commits.
@@ -2124,12 +2161,16 @@ pub async fn gotrue_user(
     project_id: Uuid,
     preview: bool,
 ) -> DbResult<Option<BearerUser>> {
-    conn.query_opt(&gotrue_user_sql(), params![sub, session_id, project_id, preview]).await
+    conn.query_opt(gotrue_user_sql(), params![sub, session_id, project_id, preview]).await
 }
 
 /// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project,
-/// `$4` at a preview.
-pub fn gotrue_user_sql() -> String {
+/// `$4` at a preview. Built once.
+pub fn gotrue_user_sql() -> &'static str {
+    &GOTRUE_USER
+}
+
+static GOTRUE_USER: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
@@ -2139,7 +2180,7 @@ pub fn gotrue_user_sql() -> String {
         act = super::users::may_act(Some("$1")),
         consented = super::users::consented("c"),
     )
-}
+});
 
 /// Makes `auth.project_roles` the control plane's list of the projects'
 /// roles: what the views filter by. A role not in it sees no account. With
