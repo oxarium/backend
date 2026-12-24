@@ -362,13 +362,13 @@ async fn audit(
 }
 
 /// The public names that an environment's apps call on a self-hosted server and that lead to the
-/// server itself: the project's API, the workspace's sign-in host, the console, and the
-/// environment's public services with their primary domains.
+/// server itself: the project's API, the workspace's sign-in host, the console (unless it is an
+/// address), and the environment's public services with their primary domains.
 fn own_names(config: &Config, env: &EnvRow, runtimes: &[RuntimeRow], primary: &[(Uuid, String)]) -> Vec<String> {
     if config.cloud() {
         return Vec::new();
     }
-    let mut names: Vec<String> = config.console_host().into_iter().collect();
+    let mut names: Vec<String> = config.console_host().filter(|h| !hostnames::is_address(h)).into_iter().collect();
     names.extend(crate::enduser::sign_in_host(config, &env.workspace_slug));
     if let Some(apps_domain) = config.compute.apps_domain.as_deref() {
         names.push(format!("{}.{apps_domain}", env.project_ref));

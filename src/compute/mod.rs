@@ -236,8 +236,13 @@ fn parse_certificate_files(
     let mut names = Vec::new();
     if let Ok(Some(san)) = parsed.subject_alternative_name() {
         for name in &san.value.general_names {
-            if let x509_parser::extensions::GeneralName::DNSName(dns) = name {
-                names.push(dns.to_ascii_lowercase());
+            match name {
+                x509_parser::extensions::GeneralName::DNSName(dns) => names.push(dns.to_ascii_lowercase()),
+                // A server without a domain: its console is at its address.
+                x509_parser::extensions::GeneralName::IPAddress(bytes) => {
+                    names.extend(<[u8; 4]>::try_from(*bytes).ok().map(|v4| std::net::Ipv4Addr::from(v4).to_string()));
+                }
+                _ => {}
             }
         }
     }

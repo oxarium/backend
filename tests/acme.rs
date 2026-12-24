@@ -46,6 +46,7 @@ fn describe(issued: &Issued) -> String {
         Issued::Pending(c) => format!("pending({})", c.len()),
         Issued::Ready { not_after, .. } => format!("ready(until {not_after})"),
         Issued::Failed(reason, detail) => format!("failed({reason}: {detail})"),
+        Issued::Limited(detail) => format!("limited({detail})"),
     }
 }
 
@@ -83,6 +84,22 @@ async fn status_at_ca(app: &TestApp, management: &str, ca_file: &str, chain_pem:
     let answer = outbound::fetch(&app.state, request).await.unwrap();
     let body = answer.json().unwrap_or_default();
     body["Status"].as_str().unwrap_or_else(|| panic!("{} {:?}", answer.status, answer.body)).to_owned()
+}
+
+/// The console of a server without a domain: a certificate for its address, of six days, as
+/// Let's Encrypt gives them (its profile `shortlived`, which Pebble has too).
+#[tokio::test]
+async fn an_address_gets_a_certificate_of_a_few_days() {
+    let Some((directory, ca_file, management)) = pebble() else { return };
+    let app = app_for(&directory, &ca_file, &management).await;
+    let issuer = AcmeIssuer::from_config(&app.state.config.compute).unwrap().expect("ACME_DIRECTORY_URL is set");
+    let issued = finish(&app, &issuer, "203.0.113.5").await;
+    let Issued::Ready { chain_pem, key_pem, not_after } = issued else { panic!("{}", describe(&issued)) };
+    let provider = oxarium_backend::fleet::tls::provider();
+    let parsed = oxarium_backend::compute::parse_operator_certificate(&chain_pem, &key_pem, &provider).unwrap();
+    assert_eq!(parsed.names, ["203.0.113.5"]);
+    let days = (not_after - time::OffsetDateTime::now_utc()).whole_days();
+    assert!((1..10).contains(&days), "{days} days");
 }
 
 #[tokio::test]

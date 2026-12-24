@@ -55,6 +55,11 @@ pub fn covered_by(names: &[String], hostname: &str) -> bool {
     })
 }
 
+/// Whether a host is an IPv4 address: the console's on a server without a domain.
+pub fn is_address(host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

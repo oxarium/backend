@@ -61,11 +61,14 @@ pub enum Issued {
     },
     /// `acme_failed` or `caa_forbids`, and what the CA said.
     Failed(&'static str, String),
+    /// The CA takes no order for this name for now (a limit of its registered domain or of its own
+    /// tries), and what it said.
+    Limited(String),
 }
 
 pub trait Issuer: Send + Sync {
     /// One step of getting a certificate for `hostname`; called again until
-    /// it answers `Ready` or `Failed`.
+    /// it answers `Ready`, `Failed` or `Limited`.
     fn issue<'a>(&'a self, state: &'a AppState, hostname: &'a str) -> BoxFut<'a, Issued>;
     /// Best effort.
     fn revoke<'a>(&'a self, state: &'a AppState, chain_pem: &'a str) -> BoxFut<'a, ()>;
@@ -341,6 +344,10 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
             routes_changed = true;
             // Looked at again when the renewal is due.
             next = Some(((not_after - RENEW_BEFORE - now).as_seconds_f64()).max(3600.0));
+        }
+        Some(Issued::Limited(detail)) => {
+            tracing::warn!(domain = %row.hostname, reason = "rate_limited", %detail, "the CA takes no order now");
+            next = Some(3600.0);
         }
         Some(Issued::Failed(reason, detail)) => {
             tracing::warn!(domain = %row.hostname, reason, %detail, "certificate issuance failed");
