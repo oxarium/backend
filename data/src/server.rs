@@ -315,7 +315,7 @@ impl<C: Connect> Service<C> {
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
         }
         if !kept.body_done && !body.is_end_stream() {
-            crate::budget::drain(body, crate::plan::BODY_MAX, DRAIN_WITHIN).await;
+            crate::budget::drain(&self.budget, body, crate::plan::BODY_MAX, DRAIN_WITHIN).await;
         }
         Ok(sent)
     }
@@ -720,7 +720,7 @@ impl<C: Connect> Service<C> {
         } else {
             query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value)
         };
-        let page = rows_body(&ran.outcome.rows, offset).ok_or_else(|| {
+        let page = rows_body(std::mem::take(&mut ran.outcome.rows), offset).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "PGRST000",
@@ -1097,15 +1097,16 @@ struct Page {
     total: Option<u64>,
 }
 
-/// The page of the rows `(total, n, j)` and its `Content-Range`.
-fn rows_body(rows: &[Bytes], offset: u64) -> Option<Page> {
+/// The page of the rows `(total, n, j)` and its `Content-Range`. Each row is let go once it is copied,
+/// so the page and its rows are not held side by side.
+fn rows_body(rows: Vec<Bytes>, offset: u64) -> Option<Page> {
     let mut body = BytesMut::with_capacity(rows.iter().map(Bytes::len).sum::<usize>() + 2);
     body.put_u8(b'[');
     let mut total: Option<String> = None;
     let mut n: Option<u64> = None;
     let mut first = true;
     for row in rows {
-        let values = data_row(row).ok()?;
+        let values = data_row(&row).ok()?;
         let [t, count, j]: [Option<Bytes>; 3] = values.try_into().ok()?;
         if total.is_none() {
             total = t.map(|t| String::from_utf8_lossy(&t).into_owned());
@@ -1229,13 +1230,13 @@ mod tests {
     #[test]
     fn rows_become_the_array_and_the_range() {
         let rows = [row(&[None, Some("2"), Some(r#"{"id":1}"#)]), row(&[None, Some("2"), Some(r#"{"id":2}"#)])];
-        let page = rows_body(&rows, 10).unwrap();
+        let page = rows_body(rows.to_vec(), 10).unwrap();
         assert_eq!(&page.body[..], br#"[{"id":1},{"id":2}]"#);
         assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
-        let page = rows_body(&[row(&[Some("0"), None, None])], 0).unwrap();
+        let page = rows_body(vec![row(&[Some("0"), None, None])], 0).unwrap();
         assert_eq!(&page.body[..], b"[]");
         assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
-        assert!(rows_body(&[row(&[Some("1")])], 0).is_none(), "not the plan's three columns");
+        assert!(rows_body(vec![row(&[Some("1")])], 0).is_none(), "not the plan's three columns");
     }
 
     #[test]

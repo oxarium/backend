@@ -185,6 +185,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             over_budget: false,
         };
         let mut uncharged = 0usize;
+        let mut room = rows.map(|r| crate::budget::Patience::new(r.budget, r.project, r.wait));
         let settings_parse = u8::from(!self.settings_prepared);
         while !x.done() {
             let m = self.recv().await?;
@@ -196,11 +197,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     }
                     uncharged += body.len() + size_of::<Bytes>();
                     out.rows.push(body);
-                    if let Some(r) = rows
+                    if let Some(room) = &mut room
                         && uncharged >= crate::budget::PART
                     {
-                        let until = tokio::time::Instant::now() + r.wait;
-                        match r.budget.charge(Some(r.project), uncharged, until).await {
+                        match room.charge(uncharged).await {
                             Some(c) => out.charge.merge(c),
                             None => {
                                 out.over_budget = true;

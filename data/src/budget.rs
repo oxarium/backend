@@ -4,12 +4,14 @@
 //! project's flood leaves the others room.
 //!
 //! - What is charged is what has arrived or been built, never what a header announces.
-//! - A body is charged frame by frame: room for the next part is taken before it is read, so a
-//!   request that waits for room holds nothing of its body yet (it stays in the socket).
-//! - The rows of an answer are charged as they arrive from the database, the answer built from them
-//!   goes on with that charge ([`Charged`]), and what the HTTP connection has taken but not yet
-//!   written stays charged until the socket has it ([`Ledger`], [`Timed`]). An answer that nobody
-//!   takes is ended by [`Timed`]: the connection closes and the charge goes back.
+//! - A request that has no room yet reads nothing of its body (it stays in the socket). One that
+//!   reads is charged for its connection's buffers ([`READER`]) and for the buffer its body is in.
+//! - The rows of an answer are charged as they arrive from the database, and the answer built from
+//!   them goes on with that charge ([`Charged`]). It is one piece of memory, free only when its last
+//!   byte is written, so the charge goes back then and not before ([`Ledger`], [`Timed`]). An
+//!   answer that nobody takes is ended by [`Timed`]: the connection closes, the charge goes back.
+//! - What a connection holds besides is bounded by [`Timed`]: hyper doubles its read buffer after
+//!   every read that fills it, up to the largest head, and a read of [`READ`] never does.
 //! - Small answers (under [`SMALL`]) are not charged: errors and single rows; the connection bound
 //!   caps them.
 
@@ -21,7 +23,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -29,9 +31,16 @@ use tokio::time::Instant;
 pub const BYTES: usize = 24 << 20;
 /// Answers under this are not charged.
 pub const SMALL: usize = 16 << 10;
-/// Room asked for before each part of a body is read.
+/// Rows are charged each time this much of them has arrived.
 pub const PART: usize = 16 << 10;
-/// What an answer gives back each time the client takes a part.
+/// What a connection takes while a body is read from it: hyper's read buffer (8 KiB) and the part
+/// before, still in hand.
+pub const READER: usize = 16 << 10;
+/// The most that one read takes from a connection: a byte less than hyper's first buffer.
+const READ: u64 = 8191;
+/// How many refused bodies are read to their end at a time ([`drain`]).
+const DRAINS: usize = 128;
+/// The part of an answer that the connection takes at a time.
 const CHUNK: usize = 64 << 10;
 /// An answer that the client does not take for this long ends its connection.
 pub const UNREAD: Duration = Duration::from_secs(30);
@@ -39,12 +48,13 @@ pub const UNREAD: Duration = Duration::from_secs(30);
 pub struct Budget {
     total: Arc<Semaphore>,
     per_project: usize,
+    drains: Semaphore,
 }
 
 impl Budget {
     pub fn new(bytes: usize) -> Self {
         let bytes = bytes.clamp(2 * PART, u32::MAX as usize);
-        Self { total: Arc::new(Semaphore::new(bytes)), per_project: bytes / 2 }
+        Self { total: Arc::new(Semaphore::new(bytes)), per_project: bytes / 2, drains: Semaphore::new(DRAINS) }
     }
 
     /// A project's share: at most half of the budget.
@@ -102,17 +112,6 @@ impl Charge {
         join(&mut self.own, other.own);
     }
 
-    /// Takes `n` bytes of this charge out as a charge of its own (fewer if it holds fewer).
-    pub fn split(&mut self, n: usize) -> Charge {
-        let n = n.min(self.bytes());
-        let total = self.total.as_mut().and_then(|t| t.split(n));
-        let own = self.own.as_mut().and_then(|o| {
-            let n = n.min(o.num_permits());
-            o.split(n)
-        });
-        Charge { total, own }
-    }
-
     /// Gives `n` bytes back now (fewer if it holds fewer).
     pub fn give_back(&mut self, n: usize) {
         let n = n.min(self.bytes());
@@ -131,8 +130,28 @@ impl Charge {
 pub struct Rows<'a> {
     pub budget: &'a Budget,
     pub project: &'a Arc<Semaphore>,
-    /// How long it waits for room before the answer is given up (`503`).
+    /// How long it waits for room, in all, before the answer is given up (`503`).
     pub wait: Duration,
+}
+
+/// One request's waits for room: as long as `wait` in all, not each time.
+pub struct Patience<'a> {
+    budget: &'a Budget,
+    project: &'a Arc<Semaphore>,
+    left: Duration,
+}
+
+impl<'a> Patience<'a> {
+    pub fn new(budget: &'a Budget, project: &'a Arc<Semaphore>, wait: Duration) -> Self {
+        Self { budget, project, left: wait }
+    }
+
+    pub async fn charge(&mut self, n: usize) -> Option<Charge> {
+        let started = Instant::now();
+        let charge = self.budget.charge(Some(self.project), n, started + self.left).await;
+        self.left = self.left.saturating_sub(started.elapsed());
+        charge
+    }
 }
 
 /// Why a body was not read.
@@ -148,75 +167,59 @@ pub enum BodyError {
     Broken,
 }
 
-/// Reads a body of at most `max` bytes by `until`, charging what it takes; room is waited for at
-/// most `room_until` each time.
+/// Reads a body of at most `max` bytes by `until`, charged for what it takes. It waits for room at
+/// most `wait` in all.
 pub async fn read_body<B>(
     budget: &Budget,
     project: &Arc<Semaphore>,
     body: B,
     max: usize,
     until: Instant,
-    room_until: Duration,
+    wait: Duration,
 ) -> Result<(Bytes, Charge), BodyError>
 where
     B: hyper::body::Body<Data = Bytes>,
 {
+    let mut room = Patience::new(budget, project, wait);
+    // Before the first read, and until the last.
+    let _reader = room.charge(READER).await.ok_or(BodyError::NoRoom)?;
     let mut body = std::pin::pin!(body);
     let mut held = Charge::default();
     let mut all: Vec<u8> = Vec::new();
     loop {
-        // Room for the next part before it is read: one that waits leaves it in the socket. A byte
-        // more than `max` never fits, so a buffer of `max` needs none to see the end.
-        if all.len() == all.capacity() && all.len() < max {
-            grow(budget, project, &mut all, &mut held, 1, max, room_until).await?;
-        }
         let frame = match tokio::time::timeout_at(until, body.as_mut().frame()).await {
             Err(_) => return Err(BodyError::Late),
-            Ok(None) => break,
+            Ok(None) => return Ok((Bytes::from(all), held)),
             Ok(Some(Err(_))) => return Err(BodyError::Broken),
             Ok(Some(Ok(frame))) => frame,
         };
         let Ok(data) = frame.into_data() else { continue };
-        if data.len() > max - all.len() {
+        let len = all.len() + data.len();
+        if len > max {
             return Err(BodyError::TooLarge);
         }
-        if data.len() > all.capacity() - all.len() {
-            grow(budget, project, &mut all, &mut held, data.len(), max, room_until).await?;
+        if len > all.capacity() {
+            // A quarter more than there is, so that small parts do not copy it each time. The
+            // charge is for what the buffer takes, not for what is in it.
+            let size = len.max((all.capacity() + all.capacity() / 4).min(max));
+            held.merge(room.charge(size - held.bytes()).await.ok_or(BodyError::NoRoom)?);
+            all.reserve_exact(size - all.len());
         }
         // Copied, never kept: a part is a piece of the connection's read buffer, and a few bytes
         // of it would hold all of that buffer.
         all.extend_from_slice(&data);
     }
-    Ok((Bytes::from(all), held))
-}
-
-/// Makes room for `more` bytes in a body's buffer (at most `max` in all). The charge is what the
-/// buffer takes, not what is in it: at most a quarter more, or a [`PART`].
-async fn grow(
-    budget: &Budget,
-    project: &Arc<Semaphore>,
-    all: &mut Vec<u8>,
-    held: &mut Charge,
-    more: usize,
-    max: usize,
-    wait: Duration,
-) -> Result<(), BodyError> {
-    let step = more.max(PART).max(all.capacity() / 4);
-    let size = (all.len() + step).min(max).max(all.len() + more);
-    let charge =
-        budget.charge(Some(project), size - held.bytes(), Instant::now() + wait).await.ok_or(BodyError::NoRoom)?;
-    held.merge(charge);
-    all.reserve_exact(size - all.len());
-    Ok(())
 }
 
 /// Reads the rest of a body that is refused, at most `max` bytes and for at most `within`, and keeps
 /// nothing of it. A connection closed with unread bytes is reset, and the reset can overtake the
-/// answer: the client would see a broken connection in place of its `401`.
-pub async fn drain<B>(body: B, max: usize, within: Duration)
+/// answer: the client would see a broken connection in place of its `401`. Only [`DRAINS`] at a time;
+/// past that the connection is closed as it is.
+pub async fn drain<B>(budget: &Budget, body: B, max: usize, within: Duration)
 where
     B: hyper::body::Body<Data = Bytes>,
 {
+    let Ok(_place) = budget.drains.try_acquire() else { return };
     let mut body = std::pin::pin!(body);
     let mut left = max;
     let rest = async {
@@ -231,31 +234,45 @@ where
     let _ = tokio::time::timeout(within, rest).await;
 }
 
-/// What a connection has taken of its answers but not yet written to its socket: charged until
-/// [`Timed`] has written it. One per connection, shared by its stream and its requests.
+/// The answers a connection has taken whole but not yet written to its socket: charged until
+/// [`Timed`] has written them. One per connection, shared by its stream and its requests.
 #[derive(Default)]
 pub struct Ledger {
-    held: Mutex<Charge>,
+    taken: Mutex<Taken>,
+}
+
+#[derive(Default)]
+struct Taken {
+    /// Bytes taken and not yet written.
+    unwritten: usize,
+    /// The charge of the answers whose last part was taken.
+    held: Charge,
 }
 
 impl Ledger {
-    fn hold(&self, part: Charge) {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner).merge(part);
+    /// The connection took a part of an answer; with the last part goes the answer's charge.
+    fn take(&self, part: usize, last: Charge) {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.unwritten += part;
+        taken.held.merge(last);
     }
 
+    /// The socket took `n` bytes (heads too: they only bring the end a few hundred bytes nearer).
     fn written(&self, n: usize) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.bytes() > 0 {
-            held.give_back(n);
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.unwritten = taken.unwritten.saturating_sub(n);
+        if taken.unwritten == 0 {
+            taken.held = Charge::default();
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner).bytes()
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner).held.bytes()
     }
 }
 
-/// An answer's body that holds its charge until the client has taken it, part by part.
+/// An answer's body, given to the connection part by part. It holds its charge until the last part
+/// is taken, then the connection's [`Ledger`] does until that is written.
 pub struct Charged {
     rest: Bytes,
     charge: Charge,
@@ -286,10 +303,9 @@ impl hyper::body::Body for Charged {
         }
         let n = self.rest.len().min(CHUNK);
         let part = self.rest.split_to(n);
-        // What the connection takes now stays charged until it is written to the socket.
-        let taken = self.charge.split(n);
+        let last = if self.rest.is_empty() { std::mem::take(&mut self.charge) } else { Charge::default() };
         if let Some(ledger) = &self.ledger {
-            ledger.hold(taken);
+            ledger.take(n, last);
         }
         Poll::Ready(Some(Ok(hyper::body::Frame::data(part))))
     }
@@ -305,17 +321,17 @@ impl hyper::body::Body for Charged {
 
 /// A connection's stream that fails a write which could not go on for [`UNREAD`] (or the time
 /// given): a client that does not take its answer loses the connection, and the answer's charge
-/// goes back.
+/// goes back. One read takes at most [`READ`].
 pub struct Timed<S> {
-    inner: S,
+    inner: Take<S>,
     after: Duration,
     stuck: Option<Pin<Box<tokio::time::Sleep>>>,
     ledger: Arc<Ledger>,
 }
 
-impl<S> Timed<S> {
+impl<S: AsyncRead> Timed<S> {
     pub fn new(inner: S, after: Duration) -> Self {
-        Self { inner, after, stuck: None, ledger: Arc::new(Ledger::default()) }
+        Self { inner: inner.take(READ), after, stuck: None, ledger: Arc::new(Ledger::default()) }
     }
 
     /// The connection's ledger: put it in each request's extensions ([`Service::handle`] takes it
@@ -344,13 +360,14 @@ impl<S> Timed<S> {
 
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        self.inner.set_limit(READ);
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Timed<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+        match Pin::new(self.inner.get_mut()).poll_write(cx, buf) {
             Poll::Pending => self.pending(cx).map(|r| r.map(|()| 0)),
             done => {
                 self.stuck = None;
@@ -365,7 +382,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+        match Pin::new(self.inner.get_mut()).poll_write_vectored(cx, bufs) {
             Poll::Pending => self.pending(cx).map(|r| r.map(|()| 0)),
             done => {
                 self.stuck = None;
@@ -376,11 +393,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        self.inner.get_ref().is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match Pin::new(&mut self.inner).poll_flush(cx) {
+        match Pin::new(self.inner.get_mut()).poll_flush(cx) {
             Poll::Pending => self.pending(cx),
             done => {
                 self.stuck = None;
@@ -390,7 +407,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        Pin::new(self.inner.get_mut()).poll_shutdown(cx)
     }
 }
 
@@ -425,7 +442,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(1);
         let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
         assert_eq!(bytes.len(), 100 << 10);
-        assert!((100 << 10..=125 << 10).contains(&charge.bytes()), "a quarter more at most: {}", charge.bytes());
+        assert_eq!(charge.bytes(), 100 << 10, "one part: exactly its size");
         assert_eq!(budget.free(), (1 << 20) - charge.bytes());
         drop(charge);
         // Exactly `max` is taken, a byte more is not.
@@ -448,7 +465,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(5);
         let (bytes, charge) = read_body(&budget, &a, body, 1 << 20, until, Duration::from_millis(50)).await.unwrap();
         assert_eq!(bytes.len(), 30_000);
-        assert!(charge.bytes() >= 30_000 && charge.bytes() <= 30_000 + PART, "{}", charge.bytes());
+        assert!((30_000..=37_500).contains(&charge.bytes()), "a quarter more at most: {}", charge.bytes());
         assert!(buffers.iter().all(Bytes::is_unique), "nothing holds the buffers");
     }
 
@@ -467,20 +484,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_gives_its_charge_back_as_it_is_taken() {
+    async fn an_answer_gives_its_charge_back_when_it_is_written() {
         let budget = Budget::new(1 << 20);
         let charge = budget.charge(None, 200 << 10, Instant::now() + Duration::from_millis(50)).await.unwrap();
         let ledger = Arc::new(Ledger::default());
         let mut body = Charged::new(Bytes::from(vec![1u8; 200 << 10]), charge, Some(ledger.clone()));
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(first.len(), CHUNK);
-        assert_eq!(budget.free(), (1 << 20) - (200 << 10), "taken but not written: still charged");
-        assert_eq!(ledger.bytes(), CHUNK);
         ledger.written(CHUNK);
-        assert_eq!(budget.free(), (1 << 20) - (200 << 10) + CHUNK);
+        assert_eq!(budget.free(), (1 << 20) - (200 << 10), "one piece of memory: charged whole to its end");
         let rest = body.collect().await.unwrap().to_bytes();
         assert_eq!(rest.len(), (200 << 10) - CHUNK);
-        ledger.written(200 << 10);
+        assert_eq!((budget.free(), ledger.bytes()), ((1 << 20) - (200 << 10), 200 << 10), "taken, not written");
+        ledger.written(rest.len() - 1);
+        assert_eq!(ledger.bytes(), 200 << 10);
+        ledger.written(1);
         assert_eq!(budget.free(), 1 << 20);
     }
 }
