@@ -142,10 +142,20 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # oxa-data (data/): the Data API's parser and planner, pure code with its own Cargo.lock.
+  # oxa-data (data/): the Data API with its own Cargo.lock; the tests that need Postgres get one.
   data:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      OXA_DATA_TEST_PG: 127.0.0.1:5432
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
     defaults:
       run:
         working-directory: data
@@ -161,7 +171,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked --all-targets --no-fail-fast
+        run: |
+          ulimit -n 4096
+          cargo test --locked --all-targets --no-fail-fast -- --nocapture 2>&1 | tee "$RUNNER_TEMP/data-tests.txt"
+          exit "${PIPESTATUS[0]}"
 
   # The Data API's answers beside PostgREST's: the same requests to both on one Postgres, status,
   # Content-Range, media type and body compared (data/conformance).

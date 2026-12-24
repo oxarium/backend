@@ -174,6 +174,11 @@ impl<C: Connect> Service<C> {
         read(&self.routes).clone()
     }
 
+    /// Bytes free in the budget now (tests, the report).
+    pub fn bytes_free(&self) -> usize {
+        self.budget.free()
+    }
+
     /// What was counted for the report.
     pub fn report(&self) -> &Report {
         &self.report
