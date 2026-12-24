@@ -1,0 +1,80 @@
+# getUser's, a refresh's and a sign-in's CPU before and after a change, on one runner (never merged; branch bench/get-user only).
+# tests/api_host.rs get_user_cpu is built at BEFORE and at this commit and run alternately, three
+# times each; the numbers go into the job summary.
+name: bench-get-user
+
+on:
+  push:
+    branches: ["bench/get-user"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-get-user
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "1"
+  CARGO_PROFILE_RELEASE_STRIP: none
+  # Frame pointers, so that perf's call graphs reach through our frames.
+  RUSTFLAGS: "-C force-frame-pointers=yes"
+  GET_USER_CALLS: "20000"
+  BEFORE: 11daab1
+  # The measurements of the newer test file, laid over BEFORE (they use nothing BEFORE lacks).
+  OVERLAY: tests/api_host.rs
+  REFRESH_CALLS: "1000"
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: oxarium
+          POSTGRES_PASSWORD: ci
+        ports: ["5480:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build both
+        run: |
+          build() {
+            cargo test --release --locked --test api_host --no-run --message-format=json \
+              | jq -r 'select(.profile.test == true and .target.name == "api_host") | .executable'
+          }
+          cp "$(build)" ../after-bin
+          git worktree add ../before "$BEFORE"
+          git show "HEAD^:$OVERLAY" > "../before/$OVERLAY"
+          (cd ../before && cp "$(build)" ../before-bin)
+      - name: Alternate
+        run: |
+          for i in 1 2 3; do
+            for side in before after; do
+              echo "== $side $i" | tee -a runs.txt
+              for test in get_user_cpu sign_in_and_refresh_cpu; do
+                "../$side-bin" --ignored --nocapture --exact "$test" 2>&1 | grep -E '^(getUser|refresh):' | tee -a runs.txt
+              done
+            done
+          done
+      - name: Report
+        run: |
+          {
+            echo "## get_user_cpu, before = $BEFORE, after = $(git rev-parse --short HEAD^)"
+            echo '```'; cat runs.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
