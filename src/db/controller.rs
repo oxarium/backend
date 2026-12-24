@@ -170,6 +170,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
         repo::fleet::agent_versions(&mut *conn, &instances.iter().map(|i| i.node_id).collect::<Vec<_>>()).await?;
     let (cpu, memory) = accounted(row.tier, row.cpu_millis, row.memory_bytes);
     let retain_full = retain_full_of(windows);
+    let archive = !crate::platform_backup::epoch::superseded(&mut *conn).await?;
     let mut changed = BTreeSet::new();
     for inst in &instances {
         let spec = spec::build(&spec::SpecInput {
@@ -178,6 +179,7 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
             volume_id: inst.volume_id,
             ingress_from: &ingress,
             storage: state.config.databases.backup.as_ref(),
+            archive,
             init: spec::stored_init(&inst.spec),
             retain_full,
             preview_logins: crate::fleet::agent_knows(
@@ -249,12 +251,14 @@ pub(super) async fn create_instance(
     let windows = plan_windows(state, row).await?;
     repo::databases::set_windows(&mut *conn, row.id, windows).await?;
     let versions = repo::fleet::agent_versions(&mut *conn, &[node_id]).await?;
+    let archive = !crate::platform_backup::epoch::superseded(&mut *conn).await?;
     let spec = spec::build(&spec::SpecInput {
         db: row,
         credentials: &credentials,
         volume_id,
         ingress_from: &ingress,
         storage: state.config.databases.backup.as_ref(),
+        archive,
         init,
         retain_full: retain_full_of(windows),
         preview_logins: crate::fleet::agent_knows(

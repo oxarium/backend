@@ -17,13 +17,16 @@ CREATE TABLE platform_backups (
 CREATE INDEX platform_backups_started_idx ON platform_backups (started_at DESC);
 
 -- The installation itself, one row: its id and epoch (`recover` raises the epoch; a server with a
--- lower one stops backing itself up), and whether an admin said the recovery key is kept safe.
+-- lower one stops backing itself up, and its databases' WAL archiving and base backups, from
+-- `superseded_at`), and whether an admin said the recovery key is kept safe.
 CREATE TABLE platform_installation (
     singleton        boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     id               uuid NOT NULL DEFAULT uuidv7(),
     epoch            bigint NOT NULL DEFAULT 1 CHECK (epoch >= 1),
     recovered_at     timestamptz,
     recovered_from   timestamptz,
+    superseded_at    timestamptz,
+    superseded_epoch bigint,
     key_id           text CHECK (key_id ~ '^[0-9a-f]{16}$'),
     key_confirmed_at timestamptz,
     key_confirmed_by uuid REFERENCES accounts (id) ON DELETE SET NULL

@@ -227,6 +227,17 @@ async fn a_later_epoch_or_another_installation_in_the_bucket_stops_backups() {
                 .await
                 .unwrap();
         assert!(error.is_some_and(|e| e.contains(says)));
+        // A later epoch marks this installation superseded, once; another installation does not.
+        let (superseded, events): (Option<i64>, i64) = sqlx::query_as(
+            "SELECT superseded_epoch, (SELECT count(*) FROM audit_events WHERE action = 'platform.superseded') \
+             FROM platform_installation",
+        )
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        assert_eq!((superseded, events), (Some(epoch + 1), 1));
+        let mut conn = app.db.acquire().await.unwrap();
+        assert!(oxarium_backend::platform_backup::epoch::superseded(&mut conn).await.unwrap());
     }
 }
 
@@ -535,4 +546,111 @@ async fn visitor_hashes_of_the_day_are_left_out() {
         "6838726495713094234",
     )
     .await;
+}
+
+async fn insert_node(app: &TestApp, hostname: &str, index: i32) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO nodes (id, hostname, pool, status, health, cpu_millis, memory_bytes, disk_bytes, \
+         advertise_address, wg_public_key, wg_listen_port, ipam_index, overlay_address, instance_subnet) \
+         VALUES ($1, $2, 'system', 'ready', 'healthy', 2000, 2147483648, 42949672960, '192.0.2.' || $3::int, \
+         'key' || $3::int, 51820, $3, '10.90.0.' || $3::int, '10.91.' || $3::int || '.0/24')",
+    )
+    .bind(id)
+    .bind(hostname)
+    .bind(index)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
+    let s3 = FakeS3::start().await;
+    let endpoint = s3.endpoint.clone();
+    let app = TestApp::spawn_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+            ("REGISTRY_HOST", "registry.example.com".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await;
+    let old = insert_node(&app, "old-server", 1).await;
+    let gone = insert_node(&app, "gone-before", 2).await;
+    sqlx::query("UPDATE nodes SET status = 'removed' WHERE id = $1").bind(gone).execute(&app.owner_db).await.unwrap();
+    // As a backup taken while somebody was signed in could not hold, but recover makes sure.
+    let mut tx = app.owner_db.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (id, account_id, token_hash, expires_at) \
+         VALUES (uuidv7(), uuidv7(), '\\x01', now() + interval '1 day')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for image in ["registry.example.com/p/web@sha256:aa", "ghcr.io/someone/web:1"] {
+        sqlx::query(
+            "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, image) \
+             VALUES (uuidv7(), uuidv7(), uuidv7(), uuidv7(), 250, 268435456, $1)",
+        )
+        .bind(image)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE platform_installation SET superseded_at = now(), superseded_epoch = 9")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let backup_time =
+        time::OffsetDateTime::parse("2026-12-24T06:00:00Z", &time::format_description::well_known::Rfc3339).unwrap();
+    let (installation, epoch): (Uuid, i64) =
+        sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
+
+    let done =
+        oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time).await.unwrap();
+    assert_eq!((done.epoch, done.again, done.image_lost, done.owner_error.as_deref()), (epoch + 1, false, 1, None));
+    assert_eq!(done.nodes, ["old-server"]);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM nodes WHERE id = $1").bind(old).fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(status, "removed");
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(sessions, 0);
+    let messages: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT image, status_message FROM service_runtimes ORDER BY image")
+            .fetch_all(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(messages[0].1, None, "{messages:?}");
+    assert_eq!(messages[1].1.as_deref(), Some("image_lost"), "{messages:?}");
+    let (recovered_from, superseded): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT recovered_from, superseded_at FROM platform_installation")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!((recovered_from, superseded), (Some(backup_time), None));
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'platform.recovered'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
+    let owner: run::Owner = serde_json::from_slice(&s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
+    assert_eq!(owner, run::Owner { installation, epoch: epoch + 1 });
+
+    // Again for the same backup (a restore that was started twice): nothing changes.
+    let again =
+        oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time).await.unwrap();
+    assert!(again.again && again.epoch == epoch + 1, "{again:?}");
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'platform.recovered'")
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
 }

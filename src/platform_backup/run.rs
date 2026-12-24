@@ -83,22 +83,50 @@ pub struct Owner {
     pub epoch: i64,
 }
 
-/// What a run checks the bucket's owner record against.
-pub fn owner_verdict(ours: &Owner, found: Option<&[u8]>) -> Result<bool, String> {
+/// Why a run stops at the owner record; `later_epoch`: this installation was recovered on
+/// another server, which names that epoch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stopped {
+    pub message: String,
+    pub later_epoch: Option<i64>,
+}
+
+impl Owner {
+    /// `platform/owner.json`: the id, the epoch and when it was written.
+    pub fn record(&self) -> Vec<u8> {
+        let at = OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+        serde_json::to_vec(
+            &serde_json::json!({ "installation": self.installation, "epoch": self.epoch, "written_at": at }),
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// What a run checks the bucket's owner record against: `true` when ours is to be written.
+pub fn owner_verdict(ours: &Owner, found: Option<&[u8]>) -> Result<bool, Stopped> {
+    let stop = |message: String, later_epoch| Stopped { message, later_epoch };
     let Some(bytes) = found else { return Ok(true) };
-    let theirs: Owner = serde_json::from_slice(bytes)
-        .map_err(|_| "platform/owner.json cannot be read: backups stay stopped until it is fixed".to_owned())?;
+    let theirs: Owner = serde_json::from_slice(bytes).map_err(|_| {
+        stop("platform/owner.json cannot be read: backups stay stopped until it is fixed".to_owned(), None)
+    })?;
     if theirs.installation != ours.installation {
-        return Err(format!(
-            "the bucket holds backups of another installation ({}): backups stopped. Restore that installation \
+        return Err(stop(
+            format!(
+                "the bucket holds backups of another installation ({}): backups stopped. Restore that installation \
              (oxarium-install restore), or give this one a prefix of its own (BACKUP_S3_PREFIX)",
-            theirs.installation
+                theirs.installation
+            ),
+            None,
         ));
     }
     if theirs.epoch > ours.epoch {
-        return Err(format!(
-            "this installation was recovered on another server (epoch {} here, {} there): backups stopped",
-            ours.epoch, theirs.epoch
+        return Err(stop(
+            format!(
+                "this installation was recovered on another server (epoch {} here, {} there): backups, WAL \
+                 archiving and base backups stopped",
+                ours.epoch, theirs.epoch
+            ),
+            Some(theirs.epoch),
         ));
     }
     // Ours, or older (this server is the recovered one): written again when it differs.
@@ -176,9 +204,15 @@ async fn attempt(config: &Config, db: &Db, opts: &Options, row: &mut Option<Uuid
     let ours = Owner { installation, epoch };
     if let Some(s3) = &s3 {
         let found = s3.get(OWNER).await.map_err(|e| format!("bucket: {e}"))?;
-        if owner_verdict(&ours, found.as_deref())? {
-            let body = serde_json::to_vec(&ours).map_err(|e| e.to_string())?;
-            s3.put(OWNER, Bytes::from(body)).await.map_err(|e| format!("bucket: {e}"))?;
+        match owner_verdict(&ours, found.as_deref()) {
+            Ok(false) => {}
+            Ok(true) => s3.put(OWNER, Bytes::from(ours.record())).await.map_err(|e| format!("bucket: {e}"))?,
+            Err(stopped) => {
+                if let Some(later) = stopped.later_epoch {
+                    super::epoch::mark_superseded(db, later).await.map_err(|e| format!("database: {e}"))?;
+                }
+                return Err(stopped.message);
+            }
         }
     }
     let fingerprint = fingerprint(db, &opts.key, epoch).await?;
@@ -661,8 +695,11 @@ mod tests {
         assert_eq!(owner_verdict(&ours, None), Ok(true), "none yet: written");
         assert_eq!(owner_verdict(&ours, Some(&record(id, 2))), Ok(false), "ours: as it is");
         assert_eq!(owner_verdict(&ours, Some(&record(id, 1))), Ok(true), "older: written again");
-        assert!(owner_verdict(&ours, Some(&record(id, 3))).unwrap_err().contains("recovered on another server"));
-        assert!(owner_verdict(&ours, Some(&record(Uuid::now_v7(), 2))).unwrap_err().contains("another installation"));
+        let later = owner_verdict(&ours, Some(&record(id, 3))).unwrap_err();
+        assert!(later.message.contains("recovered on another server") && later.later_epoch == Some(3));
+        let other = owner_verdict(&ours, Some(&record(Uuid::now_v7(), 2))).unwrap_err();
+        assert!(other.message.contains("another installation") && other.later_epoch.is_none());
+        assert_eq!(owner_verdict(&ours, Some(&ours.record())), Ok(false), "the written form reads back");
         assert!(owner_verdict(&ours, Some(b"{")).is_err(), "unreadable: stopped");
     }
 

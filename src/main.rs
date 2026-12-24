@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         Some("join-token") => join_token(),
         Some("cloud-switch") => cloud_switch(),
         Some("platform-backup") => platform_backup(),
+        Some("recover") => recover(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -35,7 +36,7 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}; usage: oxarium-backend \
-                 [serve|healthcheck|join-token|cloud-switch|platform-backup|version]"
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|recover|version]"
             );
             ExitCode::from(2)
         }
@@ -135,6 +136,68 @@ fn platform_backup() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("platform-backup: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// `oxarium-backend recover --backup-time <RFC 3339>` (self-host.md "Getting a server back"):
+/// after `pg_restore` of a platform backup, before the first start. Prints what it did as JSON.
+/// Exit 0: done (or done before for this backup); 1: failed, nothing changed; 2: usage.
+fn recover() -> ExitCode {
+    use time::format_description::well_known::Rfc3339;
+    const USAGE: &str = "usage: oxarium-backend recover --backup-time <RFC 3339>";
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let backup_time = match args.as_slice() {
+        [flag, value] if flag == "--backup-time" => match time::OffsetDateTime::parse(value, &Rfc3339) {
+            Ok(at) => at,
+            Err(_) => return usage(USAGE),
+        },
+        _ => return usage(USAGE),
+    };
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    runtime.block_on(async {
+        let db = match connect(&config, Duration::from_secs(30)).await {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("recover: database: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
+        match oxarium_backend::platform_backup::recover::recover(&config, &db, backup_time).await {
+            Ok(done) => {
+                if let Some(err) = &done.owner_error {
+                    eprintln!("recover: platform/owner.json not written ({err}); the first backup run writes it");
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "epoch": done.epoch,
+                        "again": done.again,
+                        "nodes_removed": done.nodes,
+                        "databases_restoring": done.databases,
+                        "image_lost": done.image_lost,
+                    })
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("recover: {err}");
                 ExitCode::FAILURE
             }
         }
