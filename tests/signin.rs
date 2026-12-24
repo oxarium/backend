@@ -2635,10 +2635,16 @@ mod github_stub {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
 
+    /// What a code was given for: the PKCE challenge, the redirect URI, and the person.
+    struct Grant {
+        challenge: String,
+        redirect: String,
+        person: (u64, String, bool),
+    }
+
     #[derive(Default)]
     pub struct Inner {
-        /// code → (challenge, redirect URI, user id, address, verified).
-        codes: Mutex<HashMap<String, (String, String, u64, String, bool)>>,
+        codes: Mutex<HashMap<String, Grant>>,
         /// access token → (user id, address, verified).
         tokens: Mutex<HashMap<String, (u64, String, bool)>>,
     }
@@ -2672,7 +2678,11 @@ mod github_stub {
             let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
             assert_eq!((q["client_id"].as_str(), q["code_challenge_method"].as_str()), ("gh-client", "S256"));
             let code = format!("ghcode-{}", uuid::Uuid::now_v7());
-            let grant = (q["code_challenge"].clone(), q["redirect_uri"].clone(), id, email.to_owned(), verified);
+            let grant = Grant {
+                challenge: q["code_challenge"].clone(),
+                redirect: q["redirect_uri"].clone(),
+                person: (id, email.to_owned(), verified),
+            };
             self.inner.codes.lock().unwrap().insert(code.clone(), grant);
             format!("state={}&code={code}", q["state"])
         }
@@ -2681,7 +2691,7 @@ mod github_stub {
     async fn token(State(g): State<Arc<Inner>>, body: Bytes) -> (StatusCode, Json<Value>) {
         let f: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
         let bad = || (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_verification_code" })));
-        let Some((challenge, redirect, id, email, verified)) =
+        let Some(Grant { challenge, redirect, person }) =
             g.codes.lock().unwrap().remove(f.get("code").map_or("", String::as_str))
         else {
             return bad();
@@ -2696,7 +2706,7 @@ mod github_stub {
             return bad();
         }
         let access = format!("gho_{}", uuid::Uuid::now_v7().simple());
-        g.tokens.lock().unwrap().insert(access.clone(), (id, email, verified));
+        g.tokens.lock().unwrap().insert(access.clone(), person);
         (StatusCode::OK, Json(json!({ "access_token": access, "token_type": "bearer", "scope": "read:user" })))
     }
 
