@@ -18,5 +18,6 @@ pub mod plan;
 pub mod schema;
 pub mod snapshot;
 pub mod statements;
+pub mod tls;
 pub mod token;
 pub mod wire;

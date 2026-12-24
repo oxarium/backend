@@ -140,6 +140,15 @@ pub mod frontend {
         })
     }
 
+    /// `CancelRequest` with the key a `BackendKeyData` gave (its body: process id and secret).
+    pub fn cancel_request(buf: &mut BytesMut, key: &[u8]) -> Result<(), WireError> {
+        message(buf, None, |b| {
+            b.put_i32(80_877_102);
+            b.put_slice(key);
+            Ok(())
+        })
+    }
+
     /// `Terminate`.
     pub fn terminate(buf: &mut BytesMut) {
         buf.put_slice(&[b'X', 0, 0, 0, 4]);

@@ -4,8 +4,16 @@
 //! The router logs it in upstream; `oxa-data` holds no password, so any authentication request
 //! but "ok" ends the connection.
 
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
 use bytes::{Bytes, BytesMut};
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use crate::pipeline::{Broken, Exchange, Settings, Statement, Step};
 use crate::wire::{self, Message, ServerError, WireError, frontend};
@@ -18,6 +26,9 @@ pub enum ConnError {
     Server(Box<ServerError>),
     /// The other side asked for a password: never ours to give.
     AuthAsked,
+    /// The handshake failed (also: not a DB router's certificate).
+    Tls(std::io::Error),
+    Timeout,
 }
 
 impl std::fmt::Display for ConnError {
@@ -27,6 +38,8 @@ impl std::fmt::Display for ConnError {
             Self::Wire(e) => write!(f, "protocol: {e}"),
             Self::Server(e) => write!(f, "{} ({})", e.message, e.code),
             Self::AuthAsked => f.write_str("the server asked for a password"),
+            Self::Tls(e) => write!(f, "tls: {e}"),
+            Self::Timeout => f.write_str("timed out"),
         }
     }
 }
@@ -179,4 +192,73 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         frontend::terminate(&mut self.wbuf);
         self.flush().await
     }
+}
+
+/// A connection to a database through a DB router's `data` listener.
+pub struct Dialed {
+    pub conn: Conn<TlsStream<TcpStream>>,
+    /// The router instance that answered (from its certificate).
+    pub router: String,
+}
+
+/// TCP, TLS with the router's certificate, the preamble line, then the startup: within `within`.
+pub async fn dial(
+    tls: Arc<rustls::ClientConfig>,
+    addr: SocketAddr,
+    db_ref: &str,
+    login: &str,
+    within: Duration,
+) -> Result<Dialed, ConnError> {
+    tokio::time::timeout(within, dial_inner(tls, addr, db_ref, login)).await.map_err(|_| ConnError::Timeout)?
+}
+
+async fn dial_inner(
+    tls: Arc<rustls::ClientConfig>,
+    addr: SocketAddr,
+    db_ref: &str,
+    login: &str,
+) -> Result<Dialed, ConnError> {
+    let tcp = TcpStream::connect(addr).await?;
+    tcp.set_nodelay(true)?;
+    let name = ServerName::try_from(crate::tls::ROUTER_NAME).map_err(|_| ConnError::Wire(WireError("server name")))?;
+    let mut stream = TlsConnector::from(tls).connect(name, tcp).await.map_err(ConnError::Tls)?;
+    let router = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .and_then(|c| crate::tls::router_instance(c))
+        .ok_or(ConnError::Wire(WireError("no router certificate")))?;
+    // serde_json escapes the values: nothing of them can end the line or add a field.
+    let mut line = serde_json::json!({ "mode": "data", "ref": db_ref, "login": login }).to_string();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await?;
+    let conn = Conn::start(stream, &[("user", login), ("database", "main"), ("application_name", "oxa-data")]).await?;
+    Ok(Dialed { conn, router })
+}
+
+/// Asks the router to cancel what runs on the connection that `key` belongs to: a short connection
+/// of its own (`{"mode":"cancel"}`, then a `CancelRequest`).
+pub async fn cancel(
+    tls: Arc<rustls::ClientConfig>,
+    addr: SocketAddr,
+    key: &[u8],
+    within: Duration,
+) -> Result<(), ConnError> {
+    let run = async {
+        let tcp = TcpStream::connect(addr).await?;
+        let name =
+            ServerName::try_from(crate::tls::ROUTER_NAME).map_err(|_| ConnError::Wire(WireError("server name")))?;
+        let mut stream = TlsConnector::from(tls).connect(name, tcp).await.map_err(ConnError::Tls)?;
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"{\"mode\":\"cancel\"}\n");
+        frontend::cancel_request(&mut buf, key)?;
+        stream.write_all(&buf).await?;
+        stream.flush().await?;
+        // The router closes it when done.
+        let mut rest = [0u8; 64];
+        let _ = stream.read(&mut rest).await;
+        Ok(())
+    };
+    tokio::time::timeout(within, run).await.map_err(|_| ConnError::Timeout)?
 }
