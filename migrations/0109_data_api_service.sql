@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS data_revocations (
     project_id uuid NOT NULL,
     session_ids uuid[],
     sub uuid,
+    -- Whose tokens it refuses: those of production's address or of a preview's; NULL: both.
+    env text CHECK (env IN ('production', 'preview')),
     before timestamptz NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT data_revocations_one_kind CHECK (

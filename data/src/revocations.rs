@@ -24,15 +24,42 @@ pub struct Entry {
     pub session_ids: Vec<String>,
     #[serde(default)]
     pub sub: Option<String>,
+    /// `"production"` or `"preview"`: only tokens that came in by that kind of address. Absent, or
+    /// anything else: both (more is refused, never less), so any JSON value is taken.
+    #[serde(default)]
+    pub env: Option<Value>,
     /// RFC 3339, UTC.
     pub before: String,
 }
 
+/// The latest `before` (Unix seconds) for each kind of address; `None`: nothing refused there.
+#[derive(Debug, Default)]
+struct Ended {
+    production: Option<i64>,
+    preview: Option<i64>,
+}
+
+impl Ended {
+    fn until(&mut self, env: Option<&str>, before: i64) {
+        if env != Some("preview") {
+            self.production = self.production.max(Some(before));
+        }
+        if env != Some("production") {
+            self.preview = self.preview.max(Some(before));
+        }
+    }
+
+    /// Whether a live token can still need it.
+    fn keep(&self, now: i64) -> bool {
+        self.production.max(self.preview).is_some_and(|b| b + KEEP_S >= now)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Project {
-    /// Session or account → the latest `before`, Unix seconds.
-    sessions: HashMap<String, i64>,
-    subs: HashMap<String, i64>,
+    /// By session and by account.
+    sessions: HashMap<String, Ended>,
+    subs: HashMap<String, Ended>,
 }
 
 #[derive(Debug, Default)]
@@ -53,37 +80,39 @@ impl Revocations {
     pub fn apply(&mut self, answer: Answer, now: i64) {
         for e in answer.entries {
             let before = unix_seconds(&e.before).unwrap_or(now);
+            let env = e.env.as_ref().and_then(Value::as_str);
             let p = self.projects.entry(e.project_id).or_default();
             for s in e.session_ids {
-                let at = p.sessions.entry(s).or_insert(before);
-                *at = (*at).max(before);
+                p.sessions.entry(s).or_default().until(env, before);
             }
             if let Some(sub) = e.sub {
-                let at = p.subs.entry(sub).or_insert(before);
-                *at = (*at).max(before);
+                p.subs.entry(sub).or_default().until(env, before);
             }
         }
         self.seq = Some(self.seq.map_or(answer.seq, |s| s.max(answer.seq)));
     }
 
-    /// Whether a token of `project_id` with these claims is refused. A token without `iat` is
-    /// refused when its session or account has any entry.
-    pub fn revoked(&self, project_id: &str, claims: &Value) -> bool {
+    /// Whether a token of `project_id` with these claims is refused at a preview's address or at
+    /// production's (`preview`: the address it came in by, never a claim). A token without `iat`
+    /// is refused when its session or account has any entry for that kind.
+    pub fn revoked(&self, project_id: &str, preview: bool, claims: &Value) -> bool {
         let Some(p) = self.projects.get(project_id) else { return false };
         let iat = claims.get("iat").and_then(Value::as_i64).unwrap_or(i64::MIN);
         // `iat` counts whole seconds; the second of `before` is included.
-        let hit =
-            |map: &HashMap<String, i64>, key: Option<&str>| key.and_then(|k| map.get(k)).is_some_and(|&b| iat <= b);
+        let hit = |map: &HashMap<String, Ended>, key: Option<&str>| {
+            key.and_then(|k| map.get(k))
+                .and_then(|e| if preview { e.preview } else { e.production })
+                .is_some_and(|b| iat <= b)
+        };
         hit(&p.sessions, claims.get("session_id").and_then(Value::as_str))
             || hit(&p.subs, claims.get("sub").and_then(Value::as_str))
     }
 
     /// Forgets what no live token can need any more.
     pub fn prune(&mut self, now: i64) {
-        let keep = |b: &mut i64| *b + KEEP_S >= now;
         self.projects.retain(|_, p| {
-            p.sessions.retain(|_, b| keep(b));
-            p.subs.retain(|_, b| keep(b));
+            p.sessions.retain(|_, e| e.keep(now));
+            p.subs.retain(|_, e| e.keep(now));
             !p.sessions.is_empty() || !p.subs.is_empty()
         });
     }
@@ -153,16 +182,16 @@ pub fn rfc3339(unix: i64) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{Answer, KEEP_S, Revocations, unix_seconds};
+    use super::{Answer, KEEP_S, Revocations, rfc3339, unix_seconds};
 
     #[test]
     fn times_are_written_as_utc() {
         for unix in [0, 951_825_600, 1_798_044_000, 4_102_444_799] {
             assert_eq!(unix_seconds(&super::rfc3339(unix)), Some(unix));
         }
-        assert_eq!(super::rfc3339(1_798_044_000), "2026-12-23T16:40:00Z");
+        assert_eq!(rfc3339(1_798_044_000), "2026-12-23T16:40:00Z");
     }
 
     #[test]
@@ -187,15 +216,56 @@ mod tests {
         r.apply(answer, before);
         assert_eq!(r.seq, Some(7));
         let token = |session: &str, sub: &str, iat: i64| json!({ "session_id": session, "sub": sub, "iat": iat });
-        assert!(r.revoked("p1", &token("s1", "u1", before)), "the second of before is included");
-        assert!(!r.revoked("p1", &token("s1", "u1", before + 1)), "a new token of the session goes on");
-        assert!(r.revoked("p1", &token("s9", "u2", before - 100)), "every token of the account");
-        assert!(!r.revoked("p2", &token("s1", "u2", before)), "another project");
-        assert!(r.revoked("p1", &json!({ "session_id": "s1" })), "no iat: refused");
+        assert!(r.revoked("p1", false, &token("s1", "u1", before)), "the second of before is included");
+        assert!(!r.revoked("p1", false, &token("s1", "u1", before + 1)), "a new token of the session goes on");
+        assert!(r.revoked("p1", false, &token("s9", "u2", before - 100)), "every token of the account");
+        assert!(!r.revoked("p2", false, &token("s1", "u2", before)), "another project");
+        assert!(r.revoked("p1", false, &json!({ "session_id": "s1" })), "no iat: refused");
         assert_eq!(r.len(), 2);
         r.prune(before + KEEP_S);
         assert_eq!(r.len(), 2);
         r.prune(before + KEEP_S + 1);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn an_entry_refuses_only_the_kind_of_address_it_names() {
+        let before = 1_798_044_000;
+        let at = "2026-12-23T16:40:00Z";
+        let answer: Answer = serde_json::from_value(json!({ "seq": 1, "entries": [
+            { "project_id": "p", "session_ids": ["prod"], "env": "production", "before": at },
+            { "project_id": "p", "session_ids": ["prev"], "env": "preview", "before": at },
+            { "project_id": "p", "session_ids": ["both"], "before": at },
+            { "project_id": "p", "session_ids": ["null"], "env": null, "before": at },
+            { "project_id": "p", "session_ids": ["later"], "env": "staging", "before": at },
+            { "project_id": "p", "session_ids": ["odd"], "env": 7, "before": at },
+            { "project_id": "p", "sub": "u", "env": "preview", "before": at } ] }))
+        .unwrap();
+        let mut r = Revocations::new();
+        r.apply(answer, before);
+        // (production, preview)
+        let refused = |claims: Value| (r.revoked("p", false, &claims), r.revoked("p", true, &claims));
+        let session = |s: &str| json!({ "session_id": s, "iat": before });
+        assert_eq!(refused(session("prod")), (true, false));
+        assert_eq!(refused(session("prev")), (false, true));
+        for s in ["both", "null", "later", "odd"] {
+            assert_eq!(refused(session(s)), (true, true), "{s}");
+        }
+        assert_eq!(refused(json!({ "sub": "u", "iat": before })), (false, true));
+        assert_eq!(refused(json!({ "session_id": "prev" })), (false, true), "no iat: only where there is an entry");
+    }
+
+    #[test]
+    fn a_later_entry_for_one_kind_leaves_the_other_as_it_was() {
+        let (first, second) = (1_798_044_000, 1_798_044_060);
+        let mut r = Revocations::new();
+        for (seq, env, before) in [(1, "production", first), (2, "preview", second)] {
+            let entry = json!({ "project_id": "p", "session_ids": ["s"], "env": env, "before": rfc3339(before) });
+            r.apply(serde_json::from_value(json!({ "seq": seq, "entries": [entry] })).unwrap(), before);
+        }
+        let token = json!({ "session_id": "s", "iat": second });
+        assert!(!r.revoked("p", false, &token) && r.revoked("p", true, &token));
+        r.prune(first + KEEP_S + 1);
+        assert!(r.revoked("p", true, &token), "kept for the later one");
     }
 }

@@ -299,6 +299,9 @@ struct AnswerEntry {
     session_ids: Option<Vec<Uuid>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sub: Option<Uuid>,
+    /// `production` or `preview`: only tokens of that kind of address; absent: both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<String>,
     /// Whole seconds: a token's `iat` up to and including this second is refused.
     #[serde(with = "time::serde::rfc3339")]
     before: OffsetDateTime,
@@ -347,9 +350,9 @@ pub async fn long_poll(
             }
         }
     }
-    type Row = (i64, Uuid, Option<Vec<Uuid>>, Option<Uuid>, OffsetDateTime);
+    type Row = (i64, Uuid, Option<Vec<Uuid>>, Option<Uuid>, Option<String>, OffsetDateTime);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT seq, project_id, session_ids, sub, before FROM data_revocations \
+        "SELECT seq, project_id, session_ids, sub, env, before FROM data_revocations \
          WHERE created_at > now() - make_interval(secs => $1) \
            AND ($2::bigint IS NULL OR seq > $2) \
          ORDER BY seq LIMIT $3",
@@ -362,10 +365,11 @@ pub async fn long_poll(
     let seq = rows.iter().map(|r| r.0).max().unwrap_or(0).max(since.unwrap_or(0));
     let entries = rows
         .into_iter()
-        .map(|(_, project_id, session_ids, sub, before)| AnswerEntry {
+        .map(|(_, project_id, session_ids, sub, env, before)| AnswerEntry {
             project_id,
             session_ids,
             sub,
+            env,
             before: before.replace_nanosecond(0).unwrap_or(before),
         })
         .collect();

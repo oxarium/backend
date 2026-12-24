@@ -773,13 +773,17 @@ impl<C: Connect> Service<C> {
         let now = unix_now();
         let now_text = crate::revocations::rfc3339(now);
         let project = served.db.project_id.as_str();
-        resolve(served, &presented, now, &now_text, |claims| revocations.revoked(project, claims)).map_err(|r| {
-            if let Refused::SecretFromBrowser { sha256 } = &r {
-                // The data report tells the project's admins (by the key's hash, never the key).
-                self.report.exposed(&served.db.db_ref, sha256, &now_text);
-            }
-            error(StatusCode::UNAUTHORIZED, "PGRST301", "Invalid API key or token".to_owned())
-        })
+        // The address it came in by says which kind of token it may be, not a claim.
+        let preview = !served.db.path.is_empty();
+        resolve(served, &presented, now, &now_text, |claims| revocations.revoked(project, preview, claims)).map_err(
+            |r| {
+                if let Refused::SecretFromBrowser { sha256 } = &r {
+                    // The data report tells the project's admins (by the key's hash, never the key).
+                    self.report.exposed(&served.db.db_ref, sha256, &now_text);
+                }
+                error(StatusCode::UNAUTHORIZED, "PGRST301", "Invalid API key or token".to_owned())
+            },
+        )
     }
 }
 

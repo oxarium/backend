@@ -114,6 +114,32 @@ async fn an_entry_needs_a_kind_and_a_before() {
         .execute(&app.owner_db)
         .await;
     assert!(refused.is_err(), "before is always there");
+    let refused = sqlx::query("INSERT INTO data_revocations (project_id, sub, env, before) VALUES ($1, $2, $3, now())")
+        .bind(project)
+        .bind(Uuid::now_v7())
+        .bind("staging")
+        .execute(&app.owner_db)
+        .await;
+    assert!(refused.is_err(), "production, preview or none");
+}
+
+#[tokio::test]
+async fn an_entry_says_which_kind_of_address_it_is_for() {
+    let app = TestApp::spawn().await;
+    let project = Uuid::now_v7();
+    for env in [None, Some("production"), Some("preview")] {
+        sqlx::query("INSERT INTO data_revocations (project_id, sub, env, before) VALUES ($1, $2, $3, now())")
+            .bind(project)
+            .bind(Uuid::now_v7())
+            .bind(env)
+            .execute(&app.owner_db)
+            .await
+            .unwrap();
+    }
+    let answer = revocations::long_poll(&app.state, None, std::time::Duration::ZERO, None).await.unwrap().unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    let envs: Vec<_> = answer["entries"].as_array().unwrap().iter().map(|e| e.get("env").cloned()).collect();
+    assert_eq!(envs, [None, Some(json!("production")), Some(json!("preview"))], "absent: both");
 }
 
 #[tokio::test]
