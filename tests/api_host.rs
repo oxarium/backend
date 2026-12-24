@@ -4086,11 +4086,23 @@ async fn a_failed_address_change_keeps_the_account_with_its_person() {
 }
 
 /// A5, imported hashes that cost much: fifty wrong passwords at once against fifty accounts of A whose imported
-/// Argon2id asks for the most (m=64 MiB, t=4, p=4), while B signs in with ordinary hashes (production's cost): B's
-/// p95 stays under twice its value without them and B gets no 503. A's are refused at once or wait their turn. The
-/// first good sign-in rehashes to ours.
+/// Argon2id asks for the most (m=64 MiB, t=4, p=4), while B signs in with ordinary hashes (production's cost): B
+/// gets no 503, A's are refused at once or wait their turn, and the first good sign-in rehashes to ours. The rule
+/// that keeps B fast is checked without a clock in `password.rs`; [`costly_imported_hashes_measured`] times it.
 #[tokio::test]
 async fn costly_imported_hashes_cost_the_other_projects_nothing() {
+    costly_imported_hashes(false).await;
+}
+
+/// [`costly_imported_hashes_cost_the_other_projects_nothing`] as a measurement: B's p95 with A's fifty under twice
+/// its value without them. Alone on a machine (`--ignored`), never beside the other tests.
+#[tokio::test]
+#[ignore = "a measurement: run alone"]
+async fn costly_imported_hashes_measured() {
+    costly_imported_hashes(true).await;
+}
+
+async fn costly_imported_hashes(measure: bool) {
     use argon2::PasswordHasher;
 
     let site = site_with(|vars| {
@@ -4146,7 +4158,9 @@ async fn costly_imported_hashes_cost_the_other_projects_nothing() {
     let answered = statuses.iter().filter(|s| **s == StatusCode::BAD_REQUEST).count();
     eprintln!("B p95 alone {base:?}, with A's fifty {loaded:?}; A: {answered} wrong, {busy} busy");
     assert_eq!(answered + busy, 50, "{statuses:?}");
-    assert!(loaded < base * 2, "B's p95 {loaded:?} against {base:?} without A's");
+    if measure {
+        assert!(loaded < base * 2, "B's p95 {loaded:?} against {base:?} without A's");
+    }
 
     // The first good sign-in rehashes to ours.
     let r = site.password_at_a(&email(0), "the right one").await;
