@@ -161,3 +161,46 @@ async fn two_logins_share_one_cap_and_visitors_keep_the_last_place() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(count(&mut a).await, 0, "the closed connections are gone");
 }
+
+#[tokio::test]
+async fn a_connection_that_comes_back_goes_to_the_request_that_waited_longest() {
+    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
+        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
+        return;
+    };
+    let mut a = admin(&addr).await;
+    let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
+        CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:7'$$";
+    assert!(a.simple(setup).await.unwrap().is_none(), "setup");
+
+    let pool = Arc::new(Pool::new(Direct { addr: addr.clone() }, 1));
+    let only = pool.get().await.unwrap();
+    // Two wait, the first before the second.
+    let first = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.get().await.map(|lease| (Instant::now(), lease)) }
+    });
+    while pool.take_waited() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.get().await.map(|lease| (Instant::now(), lease)) }
+    });
+    while pool.take_waited() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // It comes back: to the first, and a request that arrives now does not take it either.
+    pool.put(only);
+    let newcomer = tokio::time::timeout(Duration::from_millis(100), pool.get()).await;
+    assert!(newcomer.is_err(), "a newcomer queues behind those that wait");
+    let (first_at, lease) = first.await.unwrap().unwrap();
+    assert!(!second.is_finished(), "the second still waits");
+    pool.put(lease);
+    let (second_at, lease) = second.await.unwrap().unwrap();
+    assert!(first_at < second_at);
+    pool.put(lease);
+    // Waiters that gave up are skipped: the connection is idle again and served at once.
+    let again = tokio::time::timeout(Duration::from_millis(100), pool.get()).await;
+    assert!(again.is_ok_and(|l| l.is_ok()), "the newcomer that gave up does not hold it");
+}

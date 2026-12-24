@@ -2,6 +2,9 @@
 //!
 //! - At most `size` are out or idle at once; a request waits for a place (the caller bounds the
 //!   wait).
+//! - Waiting is first come, first served: a connection that comes back goes to the request that has
+//!   waited longest, and a request that arrives while others wait queues behind them (it does not
+//!   take an idle connection from under them).
 //! - The two logins of a database share one cap ([`Pool::sharing`]): `oxa_service` may take what is
 //!   free but not the last place, which stays for `authenticator` (visitors go first). A request
 //!   that finds the cap full closes an idle connection of the other login to take its place.
@@ -13,6 +16,7 @@
 //! - A new connection is set up with `LISTEN pgrst` and reads `_platform.data_api_version()`, which
 //!   the caller compares with its cache: a change that committed while no connection listened.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -20,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 
 use crate::conn::{Conn, ConnError};
 use crate::statements::Prepared;
@@ -66,9 +70,9 @@ pub struct Pool<D: Dial> {
     /// The other login's pool, whose idle connections may make room under the shared cap (weak:
     /// the two pools point at each other).
     room: OnceLock<Weak<dyn Room>>,
-    idle: Mutex<Vec<Idle<D::Stream>>>,
-    /// A connection came back.
-    returned: Notify,
+    /// The idle connections and the requests that wait for one, under one lock: a connection that
+    /// comes back finds a waiter or the idle list, never neither.
+    shelf: Mutex<Shelf<D::Stream>>,
     /// `NOTIFY pgrst` was heard on one of its connections.
     stale: AtomicBool,
     /// Requests that found no idle connection and no place, since the last [`Pool::take_waited`].
@@ -78,6 +82,31 @@ pub struct Pool<D: Dial> {
 struct Idle<S> {
     pooled: Pooled<S>,
     place: Place,
+}
+
+struct Shelf<S> {
+    /// LIFO: the oldest first.
+    idle: Vec<Idle<S>>,
+    /// The oldest first; a dropped receiver (its request gave up) is skipped.
+    waiting: VecDeque<oneshot::Sender<Idle<S>>>,
+}
+
+impl<S> Shelf<S> {
+    /// Whether a request still waits.
+    fn waits(&self) -> bool {
+        self.waiting.iter().any(|w| !w.is_closed())
+    }
+
+    /// Hands a connection to the request that has waited longest and still waits; back when none.
+    fn hand(&mut self, mut idle: Idle<S>) -> Option<Idle<S>> {
+        while let Some(waiter) = self.waiting.pop_front() {
+            match waiter.send(idle) {
+                Ok(()) => return None,
+                Err(back) => idle = back,
+            }
+        }
+        Some(idle)
+    }
 }
 
 /// A connection's place: in its pool, and under the database's shared cap.
@@ -109,8 +138,7 @@ impl<D: Dial> Pool<D> {
             places: Arc::new(Semaphore::new(size)),
             shared: None,
             room: OnceLock::new(),
-            idle: Mutex::new(Vec::new()),
-            returned: Notify::new(),
+            shelf: Mutex::new(Shelf { idle: Vec::new(), waiting: VecDeque::new() }),
             stale: AtomicBool::new(false),
             waited: AtomicU64::new(0),
         }
@@ -181,44 +209,93 @@ impl<D: Dial> Pool<D> {
     /// it waits for one to come back or a place to free up.
     pub async fn get(&self) -> Result<Lease<D::Stream>, ConnError> {
         let mut waited = false;
-        loop {
-            let returned = self.returned.notified();
-            let now = Instant::now();
+        'look: loop {
+            // An idle connection, if nobody waits ahead.
             loop {
-                // Not in the `while let`: its guard would be held through the body.
-                let next = lock(&self.idle).pop();
-                let Some(Idle { mut pooled, place }) = next else { break };
-                if !self.usable(&pooled, now) {
-                    spawn_close(pooled);
-                    continue;
-                }
-                match pooled.conn.look() {
-                    Ok(heard) => {
-                        if heard {
-                            self.stale.store(true, Ordering::Release);
-                        }
-                        return Ok(Lease { pooled, version: None, place });
-                    }
-                    // A farewell, EOF: nothing was sent; it is dropped with its place.
-                    Err(_) => drop(place),
+                let next = {
+                    let mut shelf = lock(&self.shelf);
+                    if shelf.waits() { None } else { shelf.idle.pop() }
+                };
+                let Some(idle) = next else { break };
+                if let Some(lease) = self.take(idle, Instant::now()) {
+                    return Ok(lease);
                 }
             }
-            let place = match self.try_place()? {
-                Some(place) => place,
-                None => {
-                    if !waited {
-                        waited = true;
-                        self.waited.fetch_add(1, Ordering::Relaxed);
+            if let Some(place) = self.try_place()? {
+                return self.open(place).await;
+            }
+            if !waited {
+                waited = true;
+                self.waited.fetch_add(1, Ordering::Relaxed);
+            }
+            // In the queue, under the lock: a connection put back since the look above is on the
+            // idle list (and goes to whoever waits longest) or was handed to a waiter.
+            let mut rx = {
+                let mut shelf = lock(&self.shelf);
+                if let Some(idle) = shelf.idle.pop() {
+                    match shelf.hand(idle) {
+                        None => continue 'look,
+                        Some(idle) => {
+                            drop(shelf);
+                            match self.take(idle, Instant::now()) {
+                                Some(lease) => return Ok(lease),
+                                None => continue 'look,
+                            }
+                        }
                     }
-                    tokio::select! {
-                        () = returned => continue,
-                        place = self.place() => place?,
-                        // The other login's connections may go idle meanwhile: look again.
-                        () = tokio::time::sleep(ROOM_AGAIN), if self.room.get().is_some() => continue,
+                }
+                let (tx, rx) = oneshot::channel();
+                shelf.waiting.push_back(tx);
+                rx
+            };
+            let place = loop {
+                tokio::select! {
+                    got = &mut rx => {
+                        if let Ok(idle) = got
+                            && let Some(lease) = self.take(idle, Instant::now())
+                        {
+                            return Ok(lease);
+                        }
+                        continue 'look;
+                    }
+                    place = self.place() => break place,
+                    // The other login's connections may go idle meanwhile: look again, still queued.
+                    () = tokio::time::sleep(ROOM_AGAIN), if self.room.get().is_some() => {
+                        if let Some(place) = self.try_place()? {
+                            break Ok(place);
+                        }
                     }
                 }
             };
-            return self.open(place).await;
+            // A place came first: a connection handed over meanwhile is used, not dropped with the
+            // receiver (its place is then freed with this one).
+            rx.close();
+            if let Ok(idle) = rx.try_recv()
+                && let Some(lease) = self.take(idle, Instant::now())
+            {
+                return Ok(lease);
+            }
+            return self.open(place?).await;
+        }
+    }
+
+    /// An idle connection, if it passes the look: idle too long, a farewell or EOF, it is closed
+    /// and its place freed.
+    fn take(&self, idle: Idle<D::Stream>, now: Instant) -> Option<Lease<D::Stream>> {
+        let Idle { mut pooled, place } = idle;
+        if !self.usable(&pooled, now) {
+            spawn_close(pooled);
+            return None;
+        }
+        match pooled.conn.look() {
+            Ok(heard) => {
+                if heard {
+                    self.stale.store(true, Ordering::Release);
+                }
+                Some(Lease { pooled, version: None, place })
+            }
+            // Nothing was sent; it is dropped with its place.
+            Err(_) => None,
         }
     }
 
@@ -233,24 +310,27 @@ impl<D: Dial> Pool<D> {
     pub fn put(&self, lease: Lease<D::Stream>) {
         let Lease { mut pooled, place, .. } = lease;
         pooled.idle_since = Instant::now();
-        lock(&self.idle).push(Idle { pooled, place });
-        self.returned.notify_one();
+        let mut shelf = lock(&self.shelf);
+        if let Some(idle) = shelf.hand(Idle { pooled, place }) {
+            shelf.idle.push(idle);
+        }
     }
 
     /// Closes what was idle too long; how many are left idle.
     pub fn sweep(&self, now: Instant) -> usize {
-        let mut idle = lock(&self.idle);
-        let (keep, close): (Vec<_>, Vec<_>) = idle.drain(..).partition(|i| self.usable(&i.pooled, now));
-        *idle = keep;
+        let mut shelf = lock(&self.shelf);
+        shelf.waiting.retain(|w| !w.is_closed());
+        let (keep, close): (Vec<_>, Vec<_>) = shelf.idle.drain(..).partition(|i| self.usable(&i.pooled, now));
+        shelf.idle = keep;
         for i in close {
             spawn_close(i.pooled);
         }
-        idle.len()
+        shelf.idle.len()
     }
 
     /// Connections out now.
     pub fn out(&self) -> usize {
-        let idle = lock(&self.idle).len();
+        let idle = lock(&self.shelf).idle.len();
         (self.size - self.places.available_permits()).saturating_sub(idle)
     }
 
@@ -266,16 +346,16 @@ impl<D: Dial> Pool<D> {
 
     /// Idle connections now.
     pub fn idle(&self) -> usize {
-        lock(&self.idle).len()
+        lock(&self.shelf).idle.len()
     }
 }
 
 impl<D: Dial> Room for Pool<D> {
     fn close_one_idle(&self) -> bool {
         let oldest = {
-            let mut idle = lock(&self.idle);
+            let mut shelf = lock(&self.shelf);
             // The vector is LIFO: the oldest is first.
-            (!idle.is_empty()).then(|| idle.remove(0))
+            (!shelf.idle.is_empty()).then(|| shelf.idle.remove(0))
         };
         match oldest {
             Some(Idle { pooled, place }) => {
