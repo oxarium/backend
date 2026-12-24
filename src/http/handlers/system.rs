@@ -13,8 +13,8 @@ pub const FEATURES: &[&str] =
     &["projects", "environments", "variables", "members", "tokens", "approvals", "audit", "mfa", "fleet", "alerts"];
 
 /// `FEATURES`, plus `databases` with managed databases configured
-/// (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`) and `compute` with
-/// compute configured (`APPS_DOMAIN`, `HTTP_ROUTER_IMAGE`).
+/// (`POSTGRES_IMAGE`, `ROUTER_IMAGE`; their backups need `BACKUP_S3_*`) and
+/// `compute` with compute configured (`APPS_DOMAIN`, `HTTP_ROUTER_IMAGE`).
 pub fn features(config: &crate::config::Config) -> Vec<&'static str> {
     let mut features = FEATURES.to_vec();
     if config.databases.enabled() {

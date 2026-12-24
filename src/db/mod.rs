@@ -17,6 +17,7 @@ pub mod s3;
 pub mod scram;
 pub mod spec;
 pub mod sqlscan;
+pub mod storage;
 pub mod traffic;
 pub mod tunnel;
 pub mod user_migrations;
@@ -330,15 +331,21 @@ async fn expire_sessions(state: &AppState) -> AppResult<()> {
 }
 
 async fn purge_deleted(state: &AppState) -> AppResult<()> {
-    let due = repo::databases::due_for_purge(&state.db, 20).await?;
+    let storage = state.config.databases.backup.as_ref();
+    let due = repo::databases::due_for_purge(&state.db, storage.is_some(), 20).await?;
     if due.is_empty() {
         return Ok(());
     }
-    let Some(storage) = state.config.databases.backup.as_ref() else { return Ok(()) };
-    let client = s3::S3Client::new(storage, state.fleet.provider.clone()).map_err(AppError::internal)?;
+    let client =
+        storage.map(|s| s3::S3Client::new(s, state.fleet.provider.clone())).transpose().map_err(AppError::internal)?;
     for id in due {
         let prefix = spec::backup_prefix(id);
-        match client.delete_prefix(&prefix).await {
+        let pruned = match &client {
+            Some(client) => client.delete_prefix(&prefix).await,
+            // It never had a backup.
+            None => Ok(0),
+        };
+        match pruned {
             Ok(objects) => {
                 let mut tx = state.db.begin().await?;
                 repo::databases::purge(&mut tx, id).await?;

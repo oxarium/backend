@@ -426,9 +426,7 @@ pub async fn request_download(
     use crate::db::downloads;
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Admin)?;
-    if state.config.databases.backup.is_none() {
-        return Err(AppError::not_supported("backup downloads (no backup storage)"));
-    }
+    crate::db::storage::require(state)?;
     ensure_serving(&row)?;
     let out_of_range = |detail: &str| AppError::unprocessable(ErrorCode::RestoreTargetOutOfRange, detail);
     let backups = repo::databases::backups(&state.db, row.id).await?;
@@ -493,11 +491,11 @@ pub async fn backups(state: &AppState, caller: &Caller, database_id: Uuid) -> Ap
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Read)?;
     let items = repo::databases::backups(&state.db, row.id).await?;
-    let (earliest, latest) = restore_window(&row);
+    let (mode, (earliest, latest)) = crate::db::model::shown_backups(&row, &state.config);
     let verification = repo::databases::latest_verification(&state.db, row.id).await?.map(|v| verification_view(&v));
     Ok(BackupList {
         data: items.into_iter().map(Into::into).collect(),
-        mode: spec::backup_mode(row.tier),
+        mode,
         earliest_restore_at: earliest,
         latest_restore_at: latest,
         verification,
@@ -523,6 +521,7 @@ fn verification_view(v: &repo::databases::VerificationRow) -> Value {
 /// Starts a restore verification now (operators, any tier; database.md
 /// "Restore verification").
 pub async fn admin_verify(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Value> {
+    crate::db::storage::require(state)?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let row = repo::databases::lock_one(&mut tx, database_id).await?.ok_or_else(AppError::not_found)?;
@@ -1280,6 +1279,7 @@ async fn delete_locked(conn: &mut PgConnection, state: &AppState, row: &Database
 pub async fn backup_now(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Outcome<()>> {
     let (row, access) = database_access(state, caller, database_id).await?;
     let gate = authorize(&access, caller, &row, Need::Write)?;
+    crate::db::storage::require(state)?;
     ensure_serving(&row)?;
     let audit = AuditCtx::from_caller(caller);
     if gate == Gate::Approval {
@@ -1420,6 +1420,7 @@ pub async fn restore(
     if req.confirm_name.as_deref() != Some(row.db_ref.as_str()) {
         return Err(AppError::unprocessable(ErrorCode::ConfirmationMismatch, "Type the database ref to confirm."));
     }
+    crate::db::storage::require(state)?;
     ensure_idle(&row)?;
     let backups = repo::databases::backups(&state.db, row.id).await?;
     let target = restore_target(&row, &backups, req.target.as_ref())?;
@@ -1441,6 +1442,7 @@ pub async fn restore(
 pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Database> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Write)?;
+    crate::db::storage::require(state)?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
@@ -1466,9 +1468,7 @@ pub async fn unarchive(state: &AppState, caller: &Caller, database_id: Uuid) -> 
 pub async fn archive(state: &AppState, caller: &Caller, database_id: Uuid) -> AppResult<Database> {
     let (row, access) = database_access(state, caller, database_id).await?;
     authorize(&access, caller, &row, Need::Write)?;
-    if state.config.databases.backup.is_none() {
-        return Err(AppError::not_supported("archiving (no backup storage)"));
-    }
+    crate::db::storage::require(state)?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
@@ -1512,6 +1512,7 @@ pub async fn restore_new(
     };
     access.require_in_project(Action::EnvironmentWrite, project_id)?;
     ensure_enabled(state)?;
+    crate::db::storage::require(state)?;
     let backups = repo::databases::backups(&state.db, row.id).await?;
     let target = restore_target(&row, &backups, req.target.as_ref())?;
     let tier = match req.tier.as_deref() {

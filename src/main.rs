@@ -610,8 +610,11 @@ async fn run(config: Config) -> Result<(), String> {
             Err(err) => tracing::warn!(error = %err, "self-hosted restore window not applied (next start)"),
         }
         tracing::info!("managed databases enabled");
+        if state.config.databases.backup.is_none() {
+            tracing::warn!("no backup storage: databases have no backups (`oxa settings storage`, or BACKUP_S3_*)");
+        }
     } else {
-        tracing::info!("managed databases disabled (set POSTGRES_IMAGE, ROUTER_IMAGE and BACKUP_S3_*)");
+        tracing::info!("managed databases disabled (set POSTGRES_IMAGE and ROUTER_IMAGE)");
     }
     if state.config.compute.enabled() {
         oxarium_backend::compute::startup(&state).await?;

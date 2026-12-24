@@ -96,7 +96,23 @@ pub fn settings(tier: DatabaseTier, memory_bytes: i64) -> Value {
 /// A database's backups, as the control plane's S3 client names them
 /// (it adds `BACKUP_S3_PREFIX`).
 pub fn backup_prefix(database_id: Uuid) -> String {
-    format!("databases/{database_id}/")
+    format!("{}{database_id}/", databases_prefix(""))
+}
+
+/// What every database's prefix in the bucket begins with; its id and a slash follow.
+pub fn databases_prefix(key_prefix: &str) -> String {
+    format!("{key_prefix}databases/")
+}
+
+/// The storage as agents are told, without its secret key and a database's own `prefix`.
+pub fn place(storage: &BackupStorage) -> Value {
+    json!({
+        "endpoint": storage.endpoint,
+        "region": storage.region,
+        "bucket": storage.bucket,
+        "access_key_id": storage.access_key_id,
+        "force_path_style": storage.force_path_style,
+    })
 }
 
 /// `BACKUP_S3_PREFIX` of the installation ("" without storage).
@@ -158,10 +174,9 @@ pub struct SpecInput<'a> {
     pub credentials: &'a [CredentialRow],
     pub volume_id: Uuid,
     pub ingress_from: &'a [String],
+    /// Where its backups go ([`crate::db::storage::of`]). `None`: no `backup` at all, so the agent
+    /// archives nothing and makes no base backups.
     pub storage: Option<&'a BackupStorage>,
-    /// `false`: no `backup` at all, so the agent archives nothing and makes no base backups (an
-    /// installation recovered on another server, platform_backup/epoch.rs).
-    pub archive: bool,
     pub init: Value,
     /// Full backups the agent keeps: [`RETAIN_FULL`], or the plan's
     /// `download_days` with platform billing on (database.md "Retention by plan").
@@ -243,14 +258,14 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         DatabaseKind::Workspace => json!({ "projects": projects }),
         DatabaseKind::Project => Value::Null,
     };
-    let storage = input.storage.map(|s| {
+    let backup = input.storage.map(|s| {
+        let mut storage = place(s);
+        storage["prefix"] = json!(node_prefix(&s.prefix, db.id));
         json!({
-            "endpoint": s.endpoint,
-            "region": s.region,
-            "bucket": s.bucket,
-            "prefix": node_prefix(&s.prefix, db.id),
-            "access_key_id": s.access_key_id,
-            "force_path_style": s.force_path_style,
+            "mode": backup_mode(db.tier),
+            "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,
+            "retain_full": input.retain_full,
+            "storage": storage,
         })
     });
     let quota_bytes = if input.server_disk { NO_QUOTA_BYTES } else { db.quota_bytes };
@@ -275,16 +290,7 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         "extensions": db.extensions,
         "workspace": workspace,
         "ingress_from": if verifying(&input.init) { &[][..] } else { input.ingress_from },
-        "backup": if input.archive {
-            json!({
-                "mode": backup_mode(db.tier),
-                "base_backup_interval_h": BASE_BACKUP_INTERVAL_H,
-                "retain_full": input.retain_full,
-                "storage": storage,
-            })
-        } else {
-            Value::Null
-        },
+        "backup": backup,
         "init": input.init,
     });
     if let Some(data_api) = data_api {

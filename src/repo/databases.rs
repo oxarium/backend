@@ -648,10 +648,15 @@ pub async fn set_backup_storage(
     .map(|_| ())
 }
 
-pub async fn due_for_purge(db: impl PgExecutor<'_>, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+/// Deleted databases past their retention. Without the storage (`storage: false`) only those that
+/// never had a backup: the others wait until theirs can be deleted.
+pub async fn due_for_purge(db: impl PgExecutor<'_>, storage: bool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM databases WHERE status = 'deleting' AND purge_after <= now() ORDER BY purge_after LIMIT $1",
+        "SELECT id FROM databases d WHERE status = 'deleting' AND purge_after <= now() \
+            AND ($1 OR NOT EXISTS (SELECT 1 FROM database_backups b WHERE b.database_id = d.id)) \
+          ORDER BY purge_after LIMIT $2",
     )
+    .bind(storage)
     .bind(limit)
     .fetch_all(db)
     .await

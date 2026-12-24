@@ -96,7 +96,7 @@ pub struct TierDefaults {
     pub sleep_after_s: Option<i32>,
 }
 
-/// Managed databases (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `BACKUP_S3_*`, `DB_*`).
+/// Managed databases (`POSTGRES_IMAGE`, `ROUTER_IMAGE`, `DB_*`) and their backups (`BACKUP_S3_*`).
 #[derive(Clone, Debug)]
 pub struct DatabaseConfig {
     pub postgres_image: Option<String>,
@@ -143,9 +143,10 @@ pub struct MigrationLock {
 }
 
 impl DatabaseConfig {
-    /// Databases need backup storage and both images (`Meta.features`).
+    /// Databases need both images (`Meta.features`). Without backup storage they run as well, and
+    /// have no backups until it comes (database.md "Backup storage").
     pub fn enabled(&self) -> bool {
-        self.postgres_image.is_some() && self.router_image.is_some() && self.backup.is_some()
+        self.postgres_image.is_some() && self.router_image.is_some()
     }
 }
 
@@ -2076,6 +2077,10 @@ mod tests {
         full.extend([
             ("POSTGRES_IMAGE", "registry.example/oxarium-postgres:18.1-1"),
             ("ROUTER_IMAGE", "registry.example/oxarium-router:0.3.0"),
+        ]);
+        let cfg = config(&full).unwrap_or_else(|e| panic!("{e}"));
+        assert!(cfg.databases.enabled() && cfg.databases.backup.is_none(), "without a bucket: no backups, that is all");
+        full.extend([
             ("BACKUP_S3_ENDPOINT", "http://oxarium-s3:8333"),
             ("BACKUP_S3_BUCKET", "oxarium-backups"),
             ("BACKUP_S3_ACCESS_KEY_ID", "AKIA"),
@@ -2083,7 +2088,7 @@ mod tests {
             ("DB_FREE_SLEEP_AFTER_S", "never"),
         ]);
         let cfg = config(&full).unwrap_or_else(|e| panic!("{e}"));
-        assert!(cfg.databases.enabled());
+        assert!(cfg.databases.enabled() && cfg.databases.backup.is_some());
         assert_eq!(cfg.databases.free.sleep_after_s, None);
         assert!(!format!("{cfg:?}").contains("secret\""), "the S3 secret must not be printed");
 
