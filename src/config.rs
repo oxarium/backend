@@ -1376,6 +1376,10 @@ pub struct AuthConfig {
     /// `AUTH_GOOGLE_ISSUER`: where Google sign-in finds its provider
     /// (discovery under it); `None` is Google. Dev and tests only.
     pub google_issuer: Option<String>,
+    /// `AUTH_PROVIDER_ORIGIN`: the sign-in presets' URLs move under it
+    /// (`https://host/path` → `<origin>/host/path`), for a stub of all of
+    /// them. Dev and tests only; custom records are not moved.
+    pub provider_origin: Option<String>,
     /// `AUTH_REQUESTS_PER_SECOND`, `AUTH_MAILS_PER_MINUTE`,
     /// `AUTH_MAILS_PER_DAY` as set; `None`: the edition's default
     /// ([`AuthConfig::requests_per_second`] and the others). `0`: no number.
@@ -1510,6 +1514,18 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
         },
         None => None,
     };
+    let provider_origin = match get("AUTH_PROVIDER_ORIGIN") {
+        Some(raw) => match url::Url::parse(&raw) {
+            Ok(u) if matches!(u.scheme(), "https" | "http") && u.host_str().is_some() && u.path() == "/" => {
+                Some(raw.trim_end_matches('/').to_owned())
+            }
+            _ => {
+                errors.push("AUTH_PROVIDER_ORIGIN must be an origin such as http://127.0.0.1:8090".into());
+                None
+            }
+        },
+        None => None,
+    };
     let mut set = |name: &str| get(name).map(|raw| parse_num(Some(raw), 0u32, 0..=1_000_000, name, errors));
     let requests_per_second_set = set("AUTH_REQUESTS_PER_SECOND");
     let mails_per_minute_set = set("AUTH_MAILS_PER_MINUTE");
@@ -1528,6 +1544,7 @@ fn parse_auth(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>) -
         tls_cert_file,
         tls_key_file,
         google_issuer,
+        provider_origin,
     }
 }
 

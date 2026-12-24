@@ -35,6 +35,7 @@ pub mod member;
 pub mod notices;
 pub mod pages;
 pub mod project_end;
+pub mod provider;
 pub mod providers;
 pub mod relay;
 pub mod runtime;
@@ -282,6 +283,8 @@ pub struct Tenant {
     pub slug: String,
     pub issuer: String,
     pub settings: crate::repo::enduser::WorkspaceAuthRow,
+    /// The sign-in providers besides Google (`auth_providers`), by key.
+    pub providers: Vec<crate::repo::enduser::ProviderRow>,
 }
 
 /// Whose signing keys a cached key set holds.
@@ -490,6 +493,7 @@ async fn load_tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenan
                     workspace_name: host.workspace_name,
                     slug: host.slug,
                     issuer,
+                    providers: crate::repo::enduser::providers(&state.db, host.workspace_id).await?,
                     settings,
                 })),
                 _ => None,
