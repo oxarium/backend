@@ -118,8 +118,27 @@ pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: Out
 
 /// Queues the events of outbox rows in one control-plane transaction.
 async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
+    use crate::enduser::gotrue::admin::audit;
     let projects: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
     let mut cp = state.db.begin().await?;
+    // The admin calls' audit events go into the audit log, under the
+    // workspace the control plane knows for their project.
+    if rows.iter().any(|r| audit::is_audit(&r.event_type)) {
+        let owners: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT id, workspace_id FROM projects WHERE id = ANY($1)")
+            .bind(&projects)
+            .fetch_all(&mut *cp)
+            .await?;
+        let audited: Vec<_> = rows
+            .iter()
+            .filter(|r| audit::is_audit(&r.event_type))
+            .filter_map(|r| {
+                let project_id = r.project_id?;
+                let workspace = owners.iter().find(|(p, _)| *p == project_id)?.1;
+                Some((audit::Row { project_id, event_type: &r.event_type, payload: &r.payload }, workspace))
+            })
+            .collect();
+        audit::record_rows(&mut cp, &audited).await?;
+    }
     // Every environment of the projects concerned, in one query.
     let environments: Vec<(Uuid, Uuid)> =
         sqlx::query_as("SELECT id, project_id FROM environments WHERE project_id = ANY($1)")
@@ -132,6 +151,9 @@ async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
             tracing::warn!(outbox_id = %row.id, "outbox row without a project dropped");
             continue;
         };
+        if audit::is_audit(&row.event_type) {
+            continue;
+        }
         if !is_event_type(&row.event_type) {
             tracing::warn!(outbox_id = %row.id, "outbox row with an invalid type dropped");
             continue;

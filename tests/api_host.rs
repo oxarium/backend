@@ -3723,6 +3723,112 @@ async fn generate_link_signs_in_without_proof_and_leaves_the_mailed_code() {
     let r = generate(json!({ "type": "invite", "email": "gi@example.test" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(r.body["invited_at"].is_string(), "{}", r.text);
+    // A signup link of an account that is there takes only the metadata.
+    let r = generate(
+        json!({ "type": "signup", "email": "gi@example.test", "password": "a long new pass 7", "data": { "x": 1 } }),
+    )
+    .await;
+    assert_eq!((r.status, &r.body["user_metadata"]["x"]), (StatusCode::OK, &json!(1)), "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A5 `admin.signOut(jwt, scope)`: the user's token in `Authorization` next to the secret key in `apikey` is that
+/// user, so `/logout` ends that user's sessions by the scope, as `signOut`; a token that is no user's is `403`.
+#[tokio::test]
+async fn admin_sign_out_ends_the_users_sessions_by_scope() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let logout = |access: String, scope: &'static str| {
+        let (host, site) = (host.clone(), &site);
+        async move {
+            let bearer = format!("Bearer {access}");
+            let headers = [("apikey", site.a_secret.as_str()), ("authorization", bearer.as_str())];
+            site.call(&host, Method::POST, &format!("/auth/v1/logout{scope}"), &headers, None).await
+        }
+    };
+    let first = site.sign_in(&site.a, "").await;
+    let second = site.sign_in(&site.a, "").await;
+    assert_eq!((first.status, second.status), (StatusCode::OK, StatusCode::OK), "{}", second.text);
+    let access = |a: &Answer| a.body["access_token"].as_str().unwrap().to_owned();
+    let r = logout(access(&first), "?scope=others").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(site.get_user(&site.a, "", &access(&first)).await.status, StatusCode::OK);
+    assert_ne!(site.get_user(&site.a, "", &access(&second)).await.status, StatusCode::OK);
+    let r = site.refresh(&site.a, "", second.body["refresh_token"].as_str().unwrap()).await;
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    // No scope: global.
+    let third = site.sign_in(&site.a, "").await;
+    let r = logout(access(&first), "").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    for gone in [&first, &third] {
+        assert_ne!(site.get_user(&site.a, "", &access(gone)).await.status, StatusCode::OK);
+    }
+    // A token that is no user's: GoTrue's `403 bad_jwt`, and the secret key beside it is not taken instead.
+    let r = logout("not-a-token".to_owned(), "").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    site.stack.teardown().await;
+}
+
+/// A5 audit: each admin change is in the workspace's audit log with the key's id, the account and the names of the
+/// fields, never a value; reads are not written one by one.
+#[tokio::test]
+async fn admin_changes_are_in_the_audit_log_without_values() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let state = &site.stack.app.state;
+    let made =
+        json!({ "email": "au@example.test", "password": "secret value 12345", "user_metadata": { "plan": "gold" } });
+    let r = site.call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(made)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id = r.body["id"].as_str().unwrap().to_owned();
+    let path = format!("/auth/v1/admin/users/{id}");
+    let r = site.call(&host, Method::PUT, &path, &auth, Some(json!({ "app_metadata": { "tier": "x" } }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.call(&host, Method::GET, &path, &auth, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.call(&host, Method::POST, "/auth/v1/invite", &auth, Some(json!({ "email": "ai@example.test" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let body = json!({ "type": "magiclink", "email": "au@example.test" });
+    let r = site.call(&host, Method::POST, "/auth/v1/admin/generate_link", &auth, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = site.call(&host, Method::DELETE, &path, &auth, Some(json!({ "should_soft_delete": true }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    oxarium_backend::enduser::relay::relay_workspace(state, site.stack.owner.workspace_id).await.unwrap();
+
+    let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
+        "SELECT action, actor_type, resource_id, metadata FROM audit_events \
+          WHERE action LIKE 'auth.%' AND resource_type = 'end_user' ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "auth.user_created",
+            "auth.user_updated",
+            "auth.user_created",
+            "auth.user_invited",
+            "auth.link_generated",
+            "auth.user_deleted"
+        ],
+        "{rows:?}"
+    );
+    let ours: Vec<_> = rows.iter().filter(|r| r.2.as_deref() == Some(id.as_str())).collect();
+    assert_eq!(ours.len(), 4, "{rows:?}");
+    assert!(rows.iter().all(|r| r.1 == "token"), "{rows:?}");
+    assert_eq!(rows[0].3["fields"], json!(["email", "password", "user_metadata"]), "{rows:?}");
+    assert_eq!(rows[5].3["soft"], json!(true), "{rows:?}");
+    assert_eq!(rows[4].3["type"], json!("magiclink"), "{rows:?}");
+    let text = format!("{rows:?}");
+    for value in ["secret value", "gold", "au@example.test", "tier"] {
+        assert!(!text.contains(value), "no value in the log: {value}");
+    }
+    // The read is not an event of its own.
+    assert!(!actions.contains(&"auth.users_read"));
     site.stack.teardown().await;
 }
 

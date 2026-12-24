@@ -83,6 +83,9 @@ async fn sweep(
     purge: bool,
     stop: &watch::Receiver<bool>,
 ) -> usize {
+    // The admin keys' reads of an hour that is over, also of a key that
+    // stopped reading.
+    crate::enduser::gotrue::admin::audit::flush_reads(state);
     let mut moved = 0;
     let mut after = None;
     loop {

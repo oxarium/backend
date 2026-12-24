@@ -1117,6 +1117,9 @@ pub struct KeyAccount<'a> {
     pub confirm: bool,
     pub app_metadata: &'a Value,
     pub banned_until: Option<time::OffsetDateTime>,
+    /// The audit event of the key's call (its action and payload), in the
+    /// account's transaction.
+    pub audit: Option<(&'static str, &'a Value)>,
 }
 
 /// The identity a provider's account is made with: key, issuer (`None`
@@ -1188,7 +1191,9 @@ pub async fn create_account(
          ON CONFLICT DO NOTHING";
     let (provider, issuer, subject) = outside.unwrap_or_default();
     let none = serde_json::json!({});
-    let key = a.key.unwrap_or(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None });
+    let key =
+        a.key.unwrap_or(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None, audit: None });
+    let (action, audit) = key.audit.map_or((None, None), |(action, payload)| (Some(action), Some(payload)));
     // A ban is kept for an address: an anonymous account has none to get back.
     let (give_back, give_params) = match a.email {
         Some(email) => give_back_bans(macs, email, Some(a.project)),
@@ -1221,6 +1226,7 @@ pub async fn create_account(
                    AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)",
                 params![holder],
             ),
+            statement(super::gotrue::admin::audit::BY_HOLDER, params![a.project, holder, action, audit]),
             statement(
                 "SELECT jsonb_build_object('id', (SELECT coalesce(subject, user_id) FROM auth.consents \
                                                    WHERE user_id = $1 AND project_id = $2))",

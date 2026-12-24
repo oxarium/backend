@@ -7,6 +7,7 @@ use argon2::password_hash::phc::PasswordHash;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
@@ -18,6 +19,8 @@ use uuid::Uuid;
 
 use super::super::signup::{Refused, refused_answer};
 use super::super::{Error, LinkFlow, answer, answer_raw, body, env_of, query, redirect_of, sign_out_sql};
+use super::AdminKey;
+use super::audit;
 use super::{USER_BY_ID, admin_user_json, project_of};
 use crate::crypto::{random_array, sha256};
 use crate::db::pgwire::Statement;
@@ -206,14 +209,24 @@ fn imported_hash(hash: &str) -> Result<(), Error> {
 
 /// `POST /admin/users`: `createUser`. One transaction, announced with
 /// `user.created`; no mail.
-pub(super) async fn create_user(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
-    match create(&state, &ctx, &raw_body).await {
+pub(super) async fn create_user(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
+    raw_body: Bytes,
+) -> Response {
+    match create(&state, &ctx, &key, &raw_body).await {
         Ok(user) => answer_raw(StatusCode::OK, user),
         Err(refused) => refused_answer(refused),
     }
 }
 
-async fn create(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Box<serde_json::value::RawValue>, Refused> {
+async fn create(
+    state: &AppState,
+    ctx: &Ctx,
+    key: &AdminKey,
+    raw_body: &[u8],
+) -> Result<Box<serde_json::value::RawValue>, Refused> {
     let project = project_of(ctx)?;
     let b: UserBody = body(raw_body)?;
     refused_fields(&b)?;
@@ -230,6 +243,7 @@ async fn create(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Box<serd
     };
     let (user_metadata, app_metadata) = metadata(&b)?;
     let banned_until = ban_of(&b)?.flatten();
+    let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
     if let Some(hash) = b.password_hash.as_deref() {
         imported_hash(hash)?;
     }
@@ -255,7 +269,13 @@ async fn create(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Box<serd
         scopes: super::super::SCOPE,
         preview: false,
         outside: None,
-        key: Some(KeyAccount { id, confirm: b.email_confirm == Some(true), app_metadata: &app_metadata, banned_until }),
+        key: Some(KeyAccount {
+            id,
+            confirm: b.email_confirm == Some(true),
+            app_metadata: &app_metadata,
+            banned_until,
+            audit: Some(("auth.user_created", &told)),
+        }),
     };
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let Some(made) = store::create_account(&mut conn, &ctx.macs, &account).await? else {
@@ -363,10 +383,11 @@ struct Current {
 pub(super) async fn update_user(
     State(state): State<AppState>,
     ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
     Path(id): Path<String>,
     raw_body: Bytes,
 ) -> Response {
-    match update(&state, &ctx, &id, &raw_body).await {
+    match update(&state, &ctx, &key, &id, &raw_body).await {
         Ok(user) => answer_raw(StatusCode::OK, user),
         Err(refused) => refused_answer(refused),
     }
@@ -375,6 +396,7 @@ pub(super) async fn update_user(
 async fn update(
     state: &AppState,
     ctx: &Ctx,
+    key: &AdminKey,
     id: &str,
     raw_body: &[u8],
 ) -> Result<Box<serde_json::value::RawValue>, Refused> {
@@ -491,6 +513,7 @@ async fn update(
         no_session = super::NO_SESSION,
     );
     let nil = Uuid::nil();
+    let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
     // The writes go by the holder read before. When the account got another
     // holder meanwhile they match nothing and the answer is empty: the
     // account is read again and the writes go once more.
@@ -536,6 +559,7 @@ async fn update(
             }
         }
         statements.push(statement(&event, params![project, holder]));
+        statements.push(audit::event(project, holder, "auth.user_updated", &told));
         statements.push(statement(&answer, params![project, holder]));
         let results = match conn.run(&statements).await {
             Ok(results) => results,
@@ -590,16 +614,17 @@ struct ToEnd {
 pub(super) async fn delete_user(
     State(state): State<AppState>,
     ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
     Path(id): Path<String>,
     raw_body: Bytes,
 ) -> Response {
-    match delete(&state, &ctx, &id, &raw_body).await {
+    match delete(&state, &ctx, &key, &id, &raw_body).await {
         Ok(()) => answer(StatusCode::OK, &serde_json::json!({})),
         Err(err) => err.into_response(),
     }
 }
 
-async fn delete(state: &AppState, ctx: &Ctx, id: &str, raw_body: &[u8]) -> Result<(), Error> {
+async fn delete(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body: &[u8]) -> Result<(), Error> {
     let project = project_of(ctx)?;
     let id = Uuid::try_parse(id)
         .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
@@ -615,10 +640,13 @@ async fn delete(state: &AppState, ctx: &Ctx, id: &str, raw_body: &[u8]) -> Resul
         consented = consented("c"),
     );
     let found: ToEnd = conn.query_opt(&read, params![project, id]).await?.ok_or_else(not_found)?;
-    if b.should_soft_delete != Some(true) {
+    let soft = b.should_soft_delete == Some(true);
+    let told = audit::payload(key, &audit::fields_of(raw_body), &[("soft", Value::Bool(soft))]);
+    if !soft {
         // For good: the function the console's deletion calls, with what the
         // books keep under a key of its own.
-        if member::end_account(&mut conn, project, found.holder).await? == member::Ended::NoAccount {
+        let event = audit::event_parts(project, found.holder, "auth.user_deleted", &told);
+        if member::end_account_told(&mut conn, project, found.holder, Some(event)).await? == member::Ended::NoAccount {
             return Err(not_found());
         }
         crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
@@ -641,8 +669,9 @@ async fn delete(state: &AppState, ctx: &Ctx, id: &str, raw_body: &[u8]) -> Resul
         found.holder
     };
     let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
-    let told = events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
-    let mut statements: Vec<Statement<'_>> = vec![statement(&told, params![project, holder])];
+    let gone = events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
+    let mut statements: Vec<Statement<'_>> =
+        vec![statement(&gone, params![project, holder]), audit::event(project, holder, "auth.user_deleted", &told)];
     let tables = ["auth.identities", "auth_private.project_passwords", "auth_private.refresh_tokens"];
     let deletes: Vec<String> = tables
         .iter()
@@ -711,10 +740,11 @@ struct Invited {
 pub(super) async fn invite_user(
     State(state): State<AppState>,
     ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
     RawQuery(raw): RawQuery,
     raw_body: Bytes,
 ) -> Response {
-    match invite(&state, &ctx, raw.as_deref(), &raw_body).await {
+    match invite(&state, &ctx, &key, raw.as_deref(), &raw_body).await {
         Ok(user) => answer_raw(StatusCode::OK, user),
         Err(refused) => refused_answer(refused),
     }
@@ -723,6 +753,7 @@ pub(super) async fn invite_user(
 async fn invite(
     state: &AppState,
     ctx: &Ctx,
+    key: &AdminKey,
     raw: Option<&str>,
     raw_body: &[u8],
 ) -> Result<Box<serde_json::value::RawValue>, Refused> {
@@ -759,6 +790,7 @@ async fn invite(
         consented = consented("c"),
     );
     let found: Option<Invited> = conn.query_opt(&find, params![project, email.as_str()]).await?;
+    let told = audit::payload(key, &audit::fields_of(raw_body), &[]);
     let id = match found {
         Some(found) if found.confirmed => return Err(email_exists().into()),
         Some(found) => found.id,
@@ -772,7 +804,13 @@ async fn invite(
                 scopes: super::super::SCOPE,
                 preview: false,
                 outside: None,
-                key: Some(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None }),
+                key: Some(KeyAccount {
+                    id: None,
+                    confirm: false,
+                    app_metadata: &none,
+                    banned_until: None,
+                    audit: Some(("auth.user_created", &told)),
+                }),
             };
             store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id
         }
@@ -823,8 +861,13 @@ async fn invite(
         "UPDATE auth.consents c SET invited_at = now(), updated_at = now() \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2"
     );
-    let results =
-        conn.run(&[statement(&mark, params![project, id]), statement(&USER_BY_ID, params![project, id])]).await?;
+    let results = conn
+        .run(&[
+            statement(&mark, params![project, id]),
+            audit::event_of_account(project, id, "auth.user_invited", &told),
+            statement(&USER_BY_ID, params![project, id]),
+        ])
+        .await?;
     let user =
         results.last().map(rows::<Box<serde_json::value::RawValue>>).transpose()?.and_then(|r| r.into_iter().next());
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
@@ -846,14 +889,19 @@ struct LinkBody {
 /// holder gets the secrets and passes them on, so the link and the code
 /// are never proof (`LinkFlow::a`). Its code is a challenge of its own: it
 /// neither ends nor hides a mailed one, and counts in no mail limit.
-pub(super) async fn generate_link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Response {
-    match generate(&state, &ctx, &raw_body).await {
+pub(super) async fn generate_link(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
+    raw_body: Bytes,
+) -> Response {
+    match generate(&state, &ctx, &key, &raw_body).await {
         Ok(answer_of) => answer(StatusCode::OK, &answer_of),
         Err(refused) => refused_answer(refused),
     }
 }
 
-async fn generate(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value, Refused> {
+async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) -> Result<Value, Refused> {
     let project = project_of(ctx)?;
     let b: LinkBody = body(raw_body)?;
     let kind = b.kind.as_deref().unwrap_or("");
@@ -899,6 +947,7 @@ async fn generate(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value,
     );
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let found: Option<Invited> = conn.query_opt(&find, params![project, email.as_str()]).await?;
+    let told = audit::payload(key, &audit::fields_of(raw_body), &[("type", Value::String(kind.to_owned()))]);
     let (existing, verification) = match (kind, found) {
         ("signup" | "invite", Some(found)) if found.confirmed => return Err(email_exists().into()),
         ("recovery", None) => return Err(not_found().into()),
@@ -932,7 +981,13 @@ async fn generate(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value,
                 scopes: super::super::SCOPE,
                 preview: false,
                 outside: None,
-                key: Some(KeyAccount { id: None, confirm: false, app_metadata: &none, banned_until: None }),
+                key: Some(KeyAccount {
+                    id: None,
+                    confirm: false,
+                    app_metadata: &none,
+                    banned_until: None,
+                    audit: Some(("auth.user_created", &told)),
+                }),
             };
             store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or_else(email_exists)?.id
         }
@@ -972,10 +1027,17 @@ async fn generate(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Value,
     };
     let invited = "UPDATE auth.consents c SET invited_at = now(), updated_at = now() \
                     WHERE c.project_id = $1 AND coalesce(c.subject, c.user_id) = $2 AND $3::boolean";
+    // A signup link of an account that is there keeps its password, as
+    // GoTrue; only its metadata takes the call's `data`.
+    let merged = "UPDATE auth.consents c SET user_metadata = c.user_metadata || $3::jsonb, updated_at = now() \
+                   WHERE c.project_id = $1 AND coalesce(c.subject, c.user_id) = $2 AND $4::boolean";
+    let merge = kind == "signup" && existing.is_some() && metadata.as_object().is_some_and(|m| !m.is_empty());
     store::create_generated_code(&mut conn, &new_code).await?;
     let results = conn
         .run(&[
             statement(invited, params![project, id, kind == "invite"]),
+            statement(merged, params![project, id, metadata, merge]),
+            audit::event_of_account(project, id, "auth.link_generated", &told),
             statement(&USER_BY_ID, params![project, id]),
         ])
         .await?;

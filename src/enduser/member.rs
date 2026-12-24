@@ -410,6 +410,17 @@ pub fn end_statements(project: Uuid, users: &[Uuid], keys: &[Uuid]) -> Vec<(Stri
 /// [`end_statements`]. One transaction: the lock, then the question, then
 /// the ending with billing's.
 pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult<Ended> {
+    end_account_told(conn, project, user, None).await
+}
+
+/// [`end_account`] with one more statement in its transaction, run while the
+/// account is still there (an admin call's audit event).
+pub async fn end_account_told(
+    conn: &mut Conn,
+    project: Uuid,
+    user: Uuid,
+    also: Option<(String, Vec<Option<String>>)>,
+) -> DbResult<Ended> {
     #[derive(serde::Deserialize)]
     struct Found {
         account: bool,
@@ -433,6 +444,7 @@ pub async fn end_account(conn: &mut Conn, project: Uuid, user: Uuid) -> DbResult
     // Told with the id only, while the account is still there to name it.
     let told = crate::enduser::users::events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
     let mut statements = vec![(told, params![project, user])];
+    statements.extend(also);
     statements.extend(end_statements(project, &[user], &[Uuid::now_v7()]));
     run(conn, &statements).await?;
     conn.commit().await?;

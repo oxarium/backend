@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get};
+use axum::{Extension, Router};
 use http::header::{AUTHORIZATION, ORIGIN};
 use http::{HeaderValue, Method, StatusCode};
 use serde_json::json;
@@ -36,6 +36,7 @@ use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
 use crate::wsdb::statement;
 
+pub mod audit;
 mod write;
 
 /// Every admin route and the methods it serves: [`routes`] builds the
@@ -307,14 +308,21 @@ fn project_of(ctx: &Ctx) -> Result<Uuid, Error> {
 /// `GET /admin/users/{id}`: the account `id` of this project. Another
 /// project's account, a person's id and an unknown one are the same
 /// `404`, from the same one query.
-async fn get_user_by_id(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>) -> Response {
+async fn get_user_by_id(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
+    Path(id): Path<String>,
+) -> Response {
     let result = async {
         let project = project_of(&ctx)?;
         let id = Uuid::try_parse(&id)
             .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let found: Option<Box<serde_json::value::RawValue>> = conn.query_opt(&USER_BY_ID, params![project, id]).await?;
-        found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))
+        let found = found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))?;
+        audit::read(&state, &key, 1);
+        Ok::<_, Error>(found)
     };
     match result.await {
         Ok(user) => super::answer_raw(StatusCode::OK, user),
@@ -524,7 +532,12 @@ fn link_header(base: &str, q: &ListQuery, total: u64) -> String {
 
 /// `GET /admin/users?page=&per_page=&filter=&sort=`: one page and the
 /// count in one round trip, at most 5 s of the database.
-async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
+async fn list_users(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Extension(key): Extension<AdminKey>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let result = async {
         let project = project_of(&ctx)?;
         let q = list_query(raw.as_deref())?;
@@ -564,6 +577,9 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
         Err(err) => return err.into_response(),
     };
     let total = listed.total;
+    // The accounts of this page: counted in the key's reads of the hour.
+    let offset = (q.page - 1).saturating_mul(q.per_page);
+    audit::read(&state, &key, total.saturating_sub(offset).min(q.per_page));
     // The text the database wrote (jsonb's own output), passed on as it is.
     let mut response = super::answer_body(StatusCode::OK, axum::body::Body::new(Page::new(listed.body, places)));
     let base = ctx.api.as_ref().map_or("", |api| api.base.as_str());
