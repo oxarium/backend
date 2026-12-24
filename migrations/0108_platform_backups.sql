@@ -31,6 +31,8 @@ CREATE TABLE platform_installation (
     superseded_epoch bigint,
     key_id           text CHECK (key_id ~ '^[0-9a-f]{16}$'),
     key_confirmed_at timestamptz,
-    key_confirmed_by uuid REFERENCES accounts (id) ON DELETE SET NULL
+    key_confirmed_by uuid REFERENCES accounts (id) ON DELETE SET NULL,
+    -- Since when backups to the bucket are late (platform.backup_late was sent); NULL: on time.
+    backup_late_at   timestamptz
 );
 INSERT INTO platform_installation DEFAULT VALUES;

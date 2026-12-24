@@ -17,6 +17,7 @@ use common::TestApp;
 use common::s3::{BUCKET, FakeS3};
 use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
 use oxarium_backend::platform_backup::{Reader, RecoveryKey, Refused, bundle, retention, tables};
+use serde_json::json;
 use uuid::Uuid;
 
 const ENV_FILE: &[u8] = b"DATABASE_URL=postgres://example\nENCRYPTION_KEY=not-a-real-key\n";
@@ -756,4 +757,110 @@ async fn a_new_key_drops_every_older_object_after_its_backup() {
     assert_eq!(deleted, 2);
     let left: Vec<String> = s3.keys().into_iter().filter(|k| retention::time_of(k).is_some()).collect();
     assert_eq!(left, [object]);
+}
+
+#[tokio::test]
+async fn the_console_shows_the_backups_and_takes_the_word_for_the_key_in_use_only() {
+    use common::Auth;
+    use http::StatusCode;
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let owner = app.setup_owner().await;
+    let member = app.add_member(&owner.auth, owner.workspace_id, "admin@example.com", "admin").await;
+    const PATH: &str = "/v1/instance/backups";
+    const CONFIRM: &str = "/v1/instance/backups/recovery-key/confirm";
+    for auth in [&Auth::None, &member.auth] {
+        let r = app.get(PATH, auth).await;
+        assert!(matches!(r.status, StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND), "{}", r.text);
+    }
+    let r = app.get(PATH, &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        (r.body["state"].as_str(), &r.body["last_good"], &r.body["recovery_key"]["id"]),
+        (Some("none"), &json!(null), &json!(null))
+    );
+
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let done = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap();
+    let Outcome::Written { object, .. } = done else { panic!("{done:?}") };
+    let r = app.get(PATH, &owner.auth).await;
+    assert_eq!(r.body["state"], "ok", "{}", r.text);
+    assert_eq!(r.body["last_good"]["object"], object.as_str());
+    assert_eq!(r.body["recovery_key"]["id"], key.id_hex().as_str());
+    assert_eq!(r.body["data"].as_array().unwrap().len(), 1);
+    assert!(!r.text.contains(&key.to_text()), "never the key");
+
+    // Another key's id: 409; the key in use: noted, audited.
+    let other = RecoveryKey::generate().unwrap();
+    let r = app.post(CONFIRM, &owner.auth, json!({ "key_id": other.id_hex() })).await;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "conflict"), "{}", r.text);
+    let r = app.post(CONFIRM, &owner.auth, json!({ "key_id": "not-hex" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    let r = app.post(CONFIRM, &member.auth, json!({ "key_id": key.id_hex() })).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    let r = app.post(CONFIRM, &owner.auth, json!({ "key_id": key.id_hex() })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    let r = app.get(PATH, &owner.auth).await;
+    assert_eq!(r.body["recovery_key"]["confirmed_by"], "owner@example.com");
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'platform.recovery_key_confirmed'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
+    // A new key asks again.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &other, Trigger::Now)).await.unwrap();
+    let r = app.get(PATH, &owner.auth).await;
+    assert_eq!(
+        (&r.body["recovery_key"]["id"], &r.body["recovery_key"]["confirmed_at"]),
+        (&json!(other.id_hex()), &json!(null))
+    );
+}
+
+#[tokio::test]
+async fn late_backups_are_told_once_and_the_next_good_one_too() {
+    use oxarium_backend::platform_backup::console;
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let events = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT action FROM audit_events WHERE action LIKE 'platform.backup_%' ORDER BY id",
+        )
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    let fail = || async {
+        sqlx::query(
+            "INSERT INTO platform_backups (trigger, finished_at, error) VALUES ('timer', now(), 'bucket: down')",
+        )
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    };
+    fail().await;
+    fail().await;
+    console::alert(&app.db).await.unwrap();
+    assert!(events().await.is_empty(), "two failures are not late yet");
+    fail().await;
+    console::alert(&app.db).await.unwrap();
+    console::alert(&app.db).await.unwrap();
+    assert_eq!(events().await, ["platform.backup_late"], "once per lapse");
+    let r = {
+        let owner = app.setup_owner().await;
+        app.get("/v1/instance/backups", &owner.auth).await
+    };
+    assert_eq!(r.body["state"], "late", "{}", r.text);
+    sqlx::query(
+        "INSERT INTO platform_backups (trigger, finished_at, object_key, bytes) \
+         VALUES ('timer', now(), 'platform/20261224T070000Z.oxp', 1)",
+    )
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    console::alert(&app.db).await.unwrap();
+    assert_eq!(events().await, ["platform.backup_late", "platform.backup_ok"]);
 }

@@ -4,6 +4,7 @@
 //! `Write` and read from any `Read`.
 
 pub mod bundle;
+pub mod console;
 pub mod epoch;
 pub mod format;
 pub mod key;

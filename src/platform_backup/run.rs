@@ -206,6 +206,14 @@ async fn locked_run(config: &Config, db: &Db, opts: &Options) -> Result<Outcome,
             }
         };
     }
+    // Late or on time again: the operators hear once (not for a file, not without a bucket).
+    if !matches!(opts.trigger, Trigger::File(_))
+        && config.databases.backup.is_some()
+        && !matches!(outcome, Ok(Outcome::Busy | Outcome::NoBucket))
+        && let Err(e) = super::console::alert(db).await
+    {
+        tracing::warn!(error = %e, "platform backup: the late alert could not be checked");
+    }
     if !matches!(outcome, Ok(Outcome::Busy | Outcome::Unchanged | Outcome::NoBucket)) {
         let _ = sqlx::query(
             "DELETE FROM platform_backups WHERE started_at < now() - interval '90 days' AND id IS DISTINCT FROM \
