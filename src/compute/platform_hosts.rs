@@ -13,8 +13,10 @@ use crate::error::AppResult;
 use crate::repo;
 use crate::state::AppState;
 
-/// A failed name is tried again after a day.
-const RETRY_FAILED_S: f64 = 86_400.0;
+/// A failed name is asked for again after as long as it has been known, within these bounds: soon
+/// while its DNS record may be on its way, rarely later. The CA takes five failures an hour.
+const RETRY_FAILED_AT_LEAST_S: f64 = 900.0;
+const RETRY_FAILED_AT_MOST_S: f64 = 86_400.0;
 const RENEW_BEFORE: time::Duration = time::Duration::days(30);
 
 /// The platform's names in the routes snapshot: under `APPS_DOMAIN` or the sign-in domain, or the
@@ -120,7 +122,8 @@ async fn record(state: &AppState, hostname: &str, issued: Issued) -> AppResult<b
         }
         Issued::Failed(reason, detail) => {
             tracing::warn!(hostname, reason, %detail, "platform host certificate failed; the fallback serves it");
-            repo::platform_hosts::failed(&state.db, hostname, reason, RETRY_FAILED_S).await?;
+            repo::platform_hosts::failed(&state.db, hostname, reason, RETRY_FAILED_AT_LEAST_S, RETRY_FAILED_AT_MOST_S)
+                .await?;
             Ok(repo::platform_hosts::clear_challenges(&state.db, hostname).await?)
         }
     }
