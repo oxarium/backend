@@ -2710,3 +2710,50 @@ async fn names_survive_an_error_and_a_lost_name() {
     assert_eq!(n, json!(101));
     site.stack.teardown().await;
 }
+
+/// Measures (not a check): after a mixed run on the API host, which named statements turned to a
+/// generic plan, and what the cached plans take in the connection's server process.
+#[tokio::test]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn named_statements_plans_and_memory() {
+    let site = site().await;
+    for _ in 0..8 {
+        let r = site.sign_in(&site.a, "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let access = r.body["access_token"].as_str().unwrap().to_owned();
+        assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+        let refreshed = site.refresh(&site.a, "", r.body["refresh_token"].as_str().unwrap()).await;
+        assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.text);
+    }
+    // The connection the run returned last.
+    let mut conn =
+        oxarium_backend::enduser::connect(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
+    let me: Value = conn.query_one("SELECT to_jsonb(current_user)", vec![]).await.unwrap();
+    let mut admin = site.stack.admin().await;
+    let grant = format!("GRANT pg_read_all_stats TO \"{}\"", me.as_str().unwrap());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grant)).execute(&mut admin).await.unwrap();
+    let plans: Value = conn
+        .query_one(
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('generic', generic_plans, 'custom', custom_plans, \
+                    'bytes', length(statement), 'sql', left(regexp_replace(statement, '\\s+', ' ', 'g'), 100)) \
+                    ORDER BY generic_plans + custom_plans DESC), '[]') FROM pg_prepared_statements",
+            vec![],
+        )
+        .await
+        .unwrap();
+    for plan in plans.as_array().unwrap() {
+        println!("generic {:>3} custom {:>3} {:>6} B  {}", plan["generic"], plan["custom"], plan["bytes"], plan["sql"]);
+    }
+    let memory: Value = conn
+        .query_one(
+            "SELECT jsonb_build_object('cached_plans', sum(total_bytes) FILTER (WHERE name LIKE 'CachedPlan%'), \
+                    'sources', count(*) FILTER (WHERE name = 'CachedPlanSource'), 'all', sum(total_bytes)) \
+               FROM pg_backend_memory_contexts",
+            vec![],
+        )
+        .await
+        .unwrap();
+    println!("memory of the connection's server process: {memory}");
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
