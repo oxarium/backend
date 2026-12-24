@@ -605,7 +605,7 @@ async fn router_report_snapshot_and_back_pressure() {
     assert_eq!(stats.lost.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// `POST /v1/events` on the sign-in host: a secret key, a custom event. No rate on a self-hosted server.
+/// `POST /v1/events`: a secret key, a custom event. No rate on a self-hosted server.
 #[tokio::test]
 async fn server_side_events() {
     server_side_events_in(false).await;
@@ -644,11 +644,13 @@ async fn server_side_events_in(cloud: bool) {
     };
     let key = key_of(project, prod).await;
     let quiet_key = key_of(quiet, quiet_env).await;
-    // The answer's status: `None` is `202`.
-    let track = |workspace: Uuid, key: Option<&str>, body: Value| {
-        let (state, key) = (app.state.clone(), key.map(str::to_owned));
+    // The answer's status: `None` is `202`. Whose key a host takes is asked before this
+    // (`enduser::api::ServerKey`; tests/api_host.rs).
+    let track = |key: &str, body: Value| {
+        let (state, key) = (app.state.clone(), key.to_owned());
         async move {
-            analytics::track::track(&state, workspace, key.as_deref(), body.to_string().as_bytes())
+            let owner = oxarium_backend::enduser::api::key_owner(&state, &key).await.unwrap().expect("a known key");
+            analytics::track::track(&state, owner.environment_id, body.to_string().as_bytes())
                 .await
                 .err()
                 .map(|e| e.status().as_u16())
@@ -656,23 +658,17 @@ async fn server_side_events_in(cloud: bool) {
     };
 
     let event = json!({ "name": "purchase" });
-    assert_eq!(track(ws, None, event.clone()).await, Some(401));
-    let unknown = oxarium_backend::crypto::new_secret_key().unwrap();
-    assert_eq!(track(ws, Some(&unknown), event.clone()).await, Some(401));
-    assert_eq!(track(ws, Some("oxt_not-a-secret-key"), event.clone()).await, Some(401));
-    // Another workspace's host does not take this key.
-    assert_eq!(track(Uuid::now_v7(), Some(&key), event.clone()).await, Some(401));
-    assert_eq!(track(ws, Some(&key), json!({ "name": "Purchase" })).await, Some(422));
-    assert_eq!(track(ws, Some(&key), json!({ "name": "pageview" })).await, Some(422));
-    assert_eq!(track(ws, Some(&key), json!({ "name": "purchase", "user_id": "u".repeat(256) })).await, Some(422));
+    assert_eq!(track(&key, json!({ "name": "Purchase" })).await, Some(422));
+    assert_eq!(track(&key, json!({ "name": "pageview" })).await, Some(422));
+    assert_eq!(track(&key, json!({ "name": "purchase", "user_id": "u".repeat(256) })).await, Some(422));
     assert_eq!(app.state.analytics.queued(), 0);
 
     for user in ["u1", "u1", "u2"] {
-        assert_eq!(track(ws, Some(&key), json!({ "name": "purchase", "user_id": user })).await, None);
+        assert_eq!(track(&key, json!({ "name": "purchase", "user_id": user })).await, None);
     }
-    assert_eq!(track(ws, Some(&key), event.clone()).await, None);
+    assert_eq!(track(&key, event.clone()).await, None);
     // A project with analytics off: accepted, nothing queued.
-    assert_eq!(track(ws, Some(&quiet_key), event.clone()).await, None);
+    assert_eq!(track(&quiet_key, event.clone()).await, None);
     assert_eq!(app.state.analytics.queued(), 4);
 
     let worker = analytics::spawn_worker(&app.state);
@@ -691,7 +687,7 @@ async fn server_side_events_in(cloud: bool) {
         // The budget refills with 100 a second while the loop runs: bounded by the time that passed.
         let started = std::time::Instant::now();
         let refused = loop {
-            match track(ws, Some(&quiet_key), event.clone()).await {
+            match track(&quiet_key, event.clone()).await {
                 None => accepted += 1,
                 other => break other,
             }
@@ -702,15 +698,14 @@ async fn server_side_events_in(cloud: bool) {
         assert!(accepted >= 1_000, "the burst of 1 000 is allowed, refused after {accepted}");
     } else {
         for _ in 0..1_200 {
-            assert_eq!(track(ws, Some(&quiet_key), event.clone()).await, None, "no rate, after {accepted}");
+            assert_eq!(track(&quiet_key, event.clone()).await, None, "no rate, after {accepted}");
             accepted += 1;
         }
     }
-    // Another environment's key has its own budget; an unknown key is still 401 and costs nothing.
-    assert_eq!(track(ws, Some(&key), event.clone()).await, None);
-    assert_eq!(track(ws, Some(&unknown), event.clone()).await, Some(401));
+    // Another environment's key has its own budget.
+    assert_eq!(track(&key, event.clone()).await, None);
 
-    // The route exists on the sign-in host only (unknown hosts: 404).
+    // The route exists on the hosts of a workspace only (unknown hosts: 404).
     use tower::ServiceExt;
     let request = http::Request::builder()
         .method("POST")

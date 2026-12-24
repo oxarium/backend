@@ -117,12 +117,10 @@ pub fn router(state: AppState) -> Router {
 /// project's backend, with the environment's secret key. `202`, no body.
 async fn track_event(
     State(state): State<AppState>,
-    axum::Extension(tenant): axum::Extension<Arc<Tenant>>,
-    headers: http::HeaderMap,
+    crate::enduser::api::ServerKey(key): crate::enduser::api::ServerKey,
     crate::http::extract::JsonBytes(body): crate::http::extract::JsonBytes,
 ) -> Result<StatusCode, AppError> {
-    let key = crate::http::extract::bearer(&headers).and_then(Result::ok);
-    crate::analytics::track::track(&state, tenant.workspace_id, key, &body).await?;
+    crate::analytics::track::track(&state, key.environment_id, &body).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

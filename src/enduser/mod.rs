@@ -24,6 +24,7 @@ pub mod accounts;
 pub mod api;
 pub mod attributes;
 pub mod authorize;
+pub mod browser_key;
 pub mod clients;
 pub mod device;
 pub mod ended;
@@ -220,6 +221,16 @@ pub struct ApiHost {
 impl ApiHost {
     pub fn kind(&self) -> keys::KeyKind {
         if self.preview.is_some() { keys::KeyKind::Preview } else { keys::KeyKind::Production }
+    }
+
+    /// Whether a secret key is this address's own: of its project, and of
+    /// the environment its path named.
+    pub fn owns(&self, key: &crate::repo::enduser::SecretKeyOwner) -> bool {
+        key.project_id == self.project.project_id
+            && match &self.preview {
+                Some((environment, _)) => key.environment_id == *environment,
+                None => key.environment_kind == "production",
+            }
     }
 }
 

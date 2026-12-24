@@ -20,7 +20,7 @@ use crate::enduser::flow::{self, Flow, Macs};
 use crate::enduser::keys::KeySet;
 use crate::enduser::limits::address_key;
 use crate::enduser::pages::{Brand, Lang, Page, T, html};
-use crate::enduser::{ApiHost, Tenant, clients};
+use crate::enduser::{ApiHost, Tenant, browser_key, clients};
 use crate::error::{AppError, AppResult};
 use crate::repo::enduser::SecretKeyOwner;
 use crate::state::AppState;
@@ -113,7 +113,8 @@ async fn server_key(
     let Some(key) = headers.get("apikey").and_then(|v| v.to_str().ok()).filter(|k| looks_like_secret_key(k)) else {
         return Ok(None);
     };
-    if headers.contains_key(http::header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+    if browser_key::from_browser(headers) {
+        browser_key::tell(state, api, key, ip);
         return Ok(None);
     }
     let owner = if state.enduser.limits.token_blocked(ip) {
@@ -125,13 +126,7 @@ async fn server_key(
         }
         found
     };
-    Ok(owner.filter(|o| {
-        o.project_id == api.project.project_id
-            && match &api.preview {
-                Some((environment, _)) => o.environment_id == *environment,
-                None => o.environment_kind == "production",
-            }
-    }))
+    Ok(owner.filter(|owner| api.owns(owner)))
 }
 
 impl Ctx {

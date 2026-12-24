@@ -1,4 +1,4 @@
-//! `POST /v1/events` on the sign-in host (insights.md "API", server-side
+//! `POST /v1/events` on a project's API host (insights.md "API", server-side
 //! `ox.analytics.track`): a project's backend reports a custom event with
 //! its environment's secret key. Counted like a script event; the visitor
 //! is a hash of the user id, so one user counts once per day and event.
@@ -8,9 +8,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::event::{Chunk, Trusted, WireEvent, is_event_name};
-use crate::crypto::{looks_like_secret_key, sha256};
+use crate::crypto::sha256;
 use crate::error::{AppError, AppResult};
-use crate::repo;
 use crate::state::AppState;
 
 /// Largest body of one event.
@@ -32,25 +31,6 @@ fn currency_ok(code: &str) -> bool {
     code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
 }
 
-/// The environment a secret key belongs to, if the key is valid and of
-/// this workspace. Cached for 30 seconds per replica: an event costs no
-/// query, and a rotated key stops within that time.
-async fn environment_of(state: &AppState, workspace_id: Uuid, key: &str) -> AppResult<Option<Uuid>> {
-    if !looks_like_secret_key(key) {
-        return Ok(None);
-    }
-    let hash = sha256(key.as_bytes());
-    let owner = state
-        .analytics
-        .keys
-        .get_or_load(hash, || async {
-            let owner = repo::enduser::secret_key_owner(&state.db, &hash).await?;
-            Ok::<_, crate::error::AppError>(owner.map(|owner| (owner.workspace_id, owner.environment_id)))
-        })
-        .await?;
-    Ok(owner.filter(|(workspace, _)| *workspace == workspace_id).map(|(_, environment)| environment))
-}
-
 /// The 64 bits a user counts under: stable per project, not reversible to
 /// the id without knowing the project.
 fn visitor_of(project_id: Uuid, user_id: &str) -> u64 {
@@ -62,15 +42,12 @@ fn visitor_of(project_id: Uuid, user_id: &str) -> u64 {
     u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]])
 }
 
-/// Queues one event (`body`: `{ name, user_id? }`, read only after the key
-/// was accepted). `401` for a key that is not this workspace's, `429` past
-/// the key's rate (1 000 at once, then 100 a second, per environment and
+/// Queues one event (`body`: `{ name, user_id? }`) of the environment whose
+/// secret key sent it ([`crate::enduser::api::ServerKey`]). `429` past the
+/// key's rate (1 000 at once, then 100 a second, per environment and
 /// replica), `422` for a bad name, `503` with `Retry-After` when the queue is full. A
 /// project with analytics off is answered like any other and counts nothing.
-pub async fn track(state: &AppState, workspace_id: Uuid, key: Option<&str>, body: &[u8]) -> AppResult<()> {
-    let Some(environment_id) = environment_of(state, workspace_id, key.unwrap_or("")).await? else {
-        return Err(AppError::unauthenticated());
-    };
+pub async fn track(state: &AppState, environment_id: Uuid, body: &[u8]) -> AppResult<()> {
     if let Some(events) = &state.limits.events_key {
         events.check(&environment_id)?;
     }
