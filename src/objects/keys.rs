@@ -12,8 +12,9 @@ use super::sigv4::hmac_sha256;
 
 /// The longest key S3 takes, in bytes.
 pub const KEY_MAX: usize = 1024;
-/// The longest part between two slashes (a file name on disk).
-pub const SEGMENT_MAX: usize = 255;
+/// The longest part between two slashes: a file name on disk, and with the folder's mark (`~`)
+/// still within the 255 bytes a name may have.
+pub const SEGMENT_MAX: usize = 254;
 /// The control plane's key id.
 pub const CONTROL_ID: &str = "oxarium-control";
 const DATABASE_PREFIX: &str = "db-";
@@ -91,7 +92,7 @@ impl Root {
 }
 
 /// Checks an object key: at most 1 024 bytes, only `A-Z a-z 0-9 . _ -` and `/`, no empty, `.` or
-/// `..` part, no part over 255 bytes. Every key our clients write fits (uuids, WAL file names,
+/// `..` part, no part over 254 bytes. Every key our clients write fits (uuids, WAL file names,
 /// `base_…/tar_partitions/part_1.tar.lz4`, `….ndjson.zst`); the rule keeps a key a plain path.
 pub fn check_key(key: &str) -> Result<(), S3Error> {
     if key.is_empty() || key.len() > KEY_MAX {
@@ -108,7 +109,7 @@ fn check_segment(segment: &str) -> Result<(), S3Error> {
         return Err(S3Error::new(Code::InvalidObjectName, "a key has no empty, . or .. part"));
     }
     if segment.len() > SEGMENT_MAX {
-        return Err(S3Error::new(Code::InvalidObjectName, "a part of a key has at most 255 bytes"));
+        return Err(S3Error::new(Code::InvalidObjectName, "a part of a key has at most 254 bytes"));
     }
     if !segment.bytes().all(key_byte) {
         return Err(S3Error::new(Code::InvalidObjectName, "a key has only letters, digits, . _ - and /"));
@@ -210,7 +211,7 @@ mod tests {
         ] {
             assert_eq!(check_key(ok), Ok(()), "{ok}");
         }
-        let long_segment = "a".repeat(256);
+        let long_segment = "a".repeat(255);
         let long_key = "a/".repeat(512) + "a";
         for bad in [
             "",
