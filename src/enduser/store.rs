@@ -522,10 +522,11 @@ pub struct NewSession<'a> {
 }
 
 /// The statements that open session `s`, in this order: the session (only
-/// while under the failure limits), the replaced one ended, the user's
-/// `last_seen_at`. Each later statement does nothing when the session did
-/// not open.
-fn session_statements(s: &NewSession<'_>) -> [(String, Vec<Option<String>>); 3] {
+/// while under the failure limits), the replaced one ended (only when there
+/// is one: a statement whose key is mostly NULL would never get a generic
+/// plan), the user's `last_seen_at`. Each later statement does nothing when
+/// the session did not open.
+fn session_statements(s: &NewSession<'_>) -> Vec<(String, Vec<Option<String>>)> {
     let days = super::flow::SSO_MAX_AGE / 86_400;
     let window = super::limits::FAILURE_WINDOW_MIN;
     let (user_failures, address_failures) = (super::limits::USER_FAILURES, super::limits::ADDRESS_FAILURES);
@@ -542,17 +543,21 @@ fn session_statements(s: &NewSession<'_>) -> [(String, Vec<Option<String>>); 3] 
                   WHERE kind = 'password_address' AND key = decode($8, 'hex') \
                     AND at > now() - interval '{window} minutes') < {address_failures}"
     );
-    [
-        (
-            insert,
-            params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
-        ),
-        (
+    let mut statements = vec![(
+        insert,
+        params![s.id, s.user_id, s.token_hash, s.amr, s.ip, s.user_agent, user_key, address_key, s.project_id],
+    )];
+    if let Some(replaces) = s.replaces {
+        statements.push((
             format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"),
-            params![s.replaces, s.id],
-        ),
-        (format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"), params![s.user_id, s.id]),
-    ]
+            params![replaces, s.id],
+        ));
+    }
+    statements.push((
+        format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"),
+        params![s.user_id, s.id],
+    ));
+    statements
 }
 
 /// The assignment that marks an account seen on a preview environment the

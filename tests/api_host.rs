@@ -2754,6 +2754,19 @@ async fn named_statements_plans_and_memory() {
         .await
         .unwrap();
     println!("memory of the connection's server process: {memory}");
+    let each: Value = conn
+        .query_one(
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('bytes', bytes, 'sql', sql) ORDER BY bytes DESC), '[]') \
+               FROM (SELECT left(regexp_replace(coalesce(ident, name), '\\s+', ' ', 'g'), 70) AS sql, \
+                            sum(total_bytes) AS bytes \
+                       FROM pg_backend_memory_contexts WHERE name LIKE 'CachedPlan%' GROUP BY 1) per",
+            vec![],
+        )
+        .await
+        .unwrap();
+    for plan in each.as_array().unwrap() {
+        println!("{:>8} B  {}", plan["bytes"], plan["sql"]);
+    }
     admin.close().await.ok();
     site.stack.teardown().await;
 }
