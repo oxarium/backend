@@ -3056,6 +3056,42 @@ impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
     }
 }
 
+/// A server that knows only a private address (192.0.2.10 stands for one): an apex domain points
+/// where the console's name leads, or at the console's address.
+#[tokio::test]
+async fn behind_address_translation_an_apex_points_where_the_console_does() {
+    use oxarium_backend::compute::domains::{BoxFut, Resolver, edge_addresses};
+
+    struct Dns;
+    impl Resolver for Dns {
+        fn lookup<'a>(
+            &'a self,
+            _: &'a oxarium_backend::state::AppState,
+            name: &'a str,
+            kind: &'static str,
+        ) -> BoxFut<'a, Result<Vec<String>, String>> {
+            let known = (name, kind) == ("console.example.test", "A");
+            Box::pin(
+                async move { if known { Ok(vec!["198.51.100.7".to_owned()]) } else { Err("SERVFAIL".to_owned()) } },
+            )
+        }
+    }
+
+    for (console, leads_to) in [
+        ("console.example.test", "198.51.100.7"),
+        ("203.0.113.5", "203.0.113.5"),
+        ("console.unknown.test", "192.0.2.10"),
+    ] {
+        let c = Cluster::start_with(|env| {
+            env.insert("PUBLIC_DASHBOARD_URL".to_owned(), format!("https://{console}"));
+            env.insert("CONSOLE_UPSTREAMS".to_owned(), "10.90.0.1:8080".to_owned());
+        })
+        .await;
+        c.app.state.compute.domains.set_resolver(Arc::new(Dns));
+        assert_eq!(edge_addresses(&c.app.state).await.unwrap(), [leads_to], "{console}");
+    }
+}
+
 /// (name, type) → record values.
 type DnsRecords = HashMap<(String, String), Vec<String>>;
 

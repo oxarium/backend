@@ -10,7 +10,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -32,6 +33,9 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const VERIFY_FOR: time::Duration = time::Duration::hours(72);
 /// A certificate is renewed this long before it expires.
 const RENEW_BEFORE: time::Duration = time::Duration::days(30);
+/// How often the console's name is looked up (see [`edge_addresses`]), and for how long at most.
+const CONSOLE_LOOKUP_EVERY: Duration = Duration::from_secs(60);
+const CONSOLE_LOOKUP_MAX: Duration = Duration::from_secs(3);
 pub const TXT_PREFIX: &str = "_oxarium.";
 pub const TXT_VALUE_PREFIX: &str = "oxarium-verify=";
 
@@ -150,6 +154,8 @@ pub struct Hooks {
     issuing: std::sync::atomic::AtomicBool,
     /// A sweep is running (one at a time per replica; it may take most of a minute).
     sweeping: std::sync::atomic::AtomicBool,
+    /// Where the console's name led, and when that was looked up.
+    console: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
 impl Default for Hooks {
@@ -159,6 +165,7 @@ impl Default for Hooks {
             issuer: RwLock::new(Arc::new(NoIssuer)),
             issuing: std::sync::atomic::AtomicBool::new(false),
             sweeping: std::sync::atomic::AtomicBool::new(false),
+            console: Mutex::default(),
         }
     }
 }
@@ -215,6 +222,34 @@ pub fn default_hostname(state: &AppState, row: &DomainRow) -> String {
     hostnames::hostname(&row.service_name, &row.environment_name, kind, &row.project_ref, apps_domain)
 }
 
+/// The addresses that lead to the HTTP routers from the internet: what an apex domain points at.
+/// Behind address translation a server knows only its private one; the internet comes in where the
+/// console's name leads.
+pub async fn edge_addresses(state: &AppState) -> AppResult<Vec<String>> {
+    let own = repo::domains::edge_addresses(&state.db).await?;
+    let Some(console) = state.config.console_host() else { return Ok(own) };
+    if own.iter().any(|address| address.parse().is_ok_and(outbound::is_public)) {
+        return Ok(own);
+    }
+    if hostnames::is_address(&console) {
+        return Ok(vec![console]);
+    }
+    let known =
+        || state.compute.domains.console.lock().map_err(|_| AppError::internal("console address lock poisoned"));
+    let fresh = known()?.clone().filter(|(at, _)| at.elapsed() < CONSOLE_LOOKUP_EVERY);
+    let found = match fresh {
+        Some((_, found)) => found,
+        None => {
+            let resolver = state.compute.domains.resolver()?;
+            let lookup = tokio::time::timeout(CONSOLE_LOOKUP_MAX, resolver.lookup(state, &console, "A"));
+            let found = lookup.await.ok().and_then(Result::ok).unwrap_or_default();
+            *known()? = Some((Instant::now(), found.clone()));
+            found
+        }
+    };
+    Ok(if found.is_empty() { own } else { found })
+}
+
 /// How long until the next automatic check of a domain of this age.
 fn backoff_s(age: time::Duration) -> f64 {
     if age < time::Duration::minutes(10) {
@@ -231,7 +266,7 @@ async fn routing_found(state: &AppState, resolver: &dyn Resolver, row: &DomainRo
     if resolver.lookup(state, &row.hostname, "CNAME").await?.contains(&target) {
         return Ok(true);
     }
-    let edge = repo::domains::edge_addresses(&state.db).await.map_err(|e| e.to_string())?;
+    let edge = edge_addresses(state).await.map_err(|e| e.to_string())?;
     let mut addresses = resolver.lookup(state, &row.hostname, "A").await?;
     addresses.extend(resolver.lookup(state, &row.hostname, "AAAA").await?);
     // Every address: a record left pointing elsewhere would fail HTTP-01
