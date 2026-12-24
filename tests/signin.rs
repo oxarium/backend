@@ -2616,3 +2616,226 @@ async fn google_without_proof_tells_nothing_and_its_code_ends_what_was_set() {
     );
     site.stack.teardown().await;
 }
+
+/// A stand-in for GitHub under `AUTH_PROVIDER_ORIGIN` (the presets' URLs move under it): the token
+/// endpoint checks the client, the redirect URI and the PKCE verifier; the user and the address
+/// list answer only to the access token it gave.
+mod github_stub {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use data_encoding::BASE64URL_NOPAD;
+    use http::{HeaderMap, StatusCode};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    #[derive(Default)]
+    pub struct Inner {
+        /// code → (challenge, redirect URI, user id, address, verified).
+        codes: Mutex<HashMap<String, (String, String, u64, String, bool)>>,
+        /// access token → (user id, address, verified).
+        tokens: Mutex<HashMap<String, (u64, String, bool)>>,
+    }
+
+    pub struct GitHub {
+        pub base: String,
+        inner: Arc<Inner>,
+    }
+
+    impl GitHub {
+        pub async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let inner = Arc::new(Inner::default());
+            let app = axum::Router::new()
+                .route("/github.com/login/oauth/access_token", post(token))
+                .route("/api.github.com/user", get(user))
+                .route("/api.github.com/user/emails", get(emails))
+                .with_state(inner.clone());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { base, inner }
+        }
+
+        pub fn host(&self) -> &str {
+            self.base.trim_start_matches("http://")
+        }
+
+        /// The person approves at GitHub: the callback query for the authorization URL.
+        pub fn approve(&self, authorize_url: &str, id: u64, email: &str, verified: bool) -> String {
+            let url = url::Url::parse(authorize_url).unwrap();
+            let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            assert_eq!((q["client_id"].as_str(), q["code_challenge_method"].as_str()), ("gh-client", "S256"));
+            let code = format!("ghcode-{}", uuid::Uuid::now_v7());
+            let grant = (q["code_challenge"].clone(), q["redirect_uri"].clone(), id, email.to_owned(), verified);
+            self.inner.codes.lock().unwrap().insert(code.clone(), grant);
+            format!("state={}&code={code}", q["state"])
+        }
+    }
+
+    async fn token(State(g): State<Arc<Inner>>, body: Bytes) -> (StatusCode, Json<Value>) {
+        let f: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+        let bad = || (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_verification_code" })));
+        let Some((challenge, redirect, id, email, verified)) =
+            g.codes.lock().unwrap().remove(f.get("code").map_or("", String::as_str))
+        else {
+            return bad();
+        };
+        let s256 = BASE64URL_NOPAD.encode(&Sha256::digest(f.get("code_verifier").map_or("", String::as_str)));
+        let field = |name: &str| f.get(name).map_or("", String::as_str);
+        if field("client_id") != "gh-client"
+            || field("client_secret") != "gh-secret"
+            || field("redirect_uri") != redirect
+            || s256 != challenge
+        {
+            return bad();
+        }
+        let access = format!("gho_{}", uuid::Uuid::now_v7().simple());
+        g.tokens.lock().unwrap().insert(access.clone(), (id, email, verified));
+        (StatusCode::OK, Json(json!({ "access_token": access, "token_type": "bearer", "scope": "read:user" })))
+    }
+
+    fn holder(g: &Inner, headers: &HeaderMap) -> Option<(u64, String, bool)> {
+        let bearer = headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
+        g.tokens.lock().unwrap().get(bearer).cloned()
+    }
+
+    async fn user(State(g): State<Arc<Inner>>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        match holder(&g, &headers) {
+            Some((id, _, _)) => (StatusCode::OK, Json(json!({ "id": id, "login": "octo", "name": "Octo Cat" }))),
+            None => (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))),
+        }
+    }
+
+    async fn emails(State(g): State<Arc<Inner>>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        match holder(&g, &headers) {
+            Some((_, email, verified)) => (
+                StatusCode::OK,
+                Json(json!([
+                    { "email": "other@example.test", "primary": false, "verified": true },
+                    { "email": email, "primary": true, "verified": verified },
+                ])),
+            ),
+            None => (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))),
+        }
+    }
+}
+
+/// A provider other than Google, end to end: its button and form-action, its state bound to it,
+/// a code before the first sign-in (GitHub is no proof of an address), then the identity alone.
+#[tokio::test]
+async fn github_signs_in_after_a_code_proves_the_address() {
+    let github = github_stub::GitHub::start().await;
+    let site =
+        Site::open_with(&[("AUTH_PROVIDER_ORIGIN", &github.base), ("OUTBOUND_ALLOW_HOSTS", github.host())]).await;
+    let ws = site.stack.owner.workspace_id;
+    let r = site
+        .stack
+        .app
+        .put(
+            &format!("/v1/workspaces/{ws}/auth"),
+            &site.stack.owner.auth,
+            json!({
+                "enabled": true, "slug": "kopi", "signup": "open",
+                "methods": { "email_code": true, "password": true },
+                "providers": [
+                    { "key": "github", "enabled": true, "client_id": "gh-client", "client_secret": "gh-secret" },
+                ],
+            }),
+        )
+        .await;
+    r.assert(StatusCode::OK, "");
+
+    async fn go(site: &Site, github: &github_stub::GitHub, b: &mut Browser, id: u64, email: &str) -> Page {
+        let page = site.start(b).await;
+        assert!(page.text.contains("Continue with GitHub"), "{}", page.text);
+        let csp = page.headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains(&format!("form-action 'self' {} https://app.example.test;", github.base)), "{csp}");
+        let r = site
+            .post_form(Some(b), "/signin/github", &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))], None)
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+        let authorize = format!("{}/github.com/login/oauth/authorize?", github.base);
+        assert!(r.location().starts_with(&authorize), "{}", r.location());
+        let back = github.approve(&r.location(), id, email, true);
+        site.get(b, &format!("/signin/github/callback?{back}")).await
+    }
+
+    // The state is GitHub's: the same answer at another provider's callback is no answer.
+    let mut x = Browser::new("198.51.100.60:5000");
+    let page = site.start(&mut x).await;
+    let r = site
+        .post_form(
+            Some(&mut x),
+            "/signin/github",
+            &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))],
+            None,
+        )
+        .await;
+    let back = github.approve(&r.location(), 7, "x@example.test", true);
+    let other = site.get(&mut x, &format!("/signin/google/callback?{back}")).await;
+    assert_eq!(other.status, StatusCode::BAD_REQUEST, "{}", other.text);
+
+    // First time: GitHub's word on the address is not proof; a code is, and then the person is made.
+    let mut b = Browser::new("198.51.100.61:5000");
+    let r = go(&site, &github, &mut b, 4242, "octo@example.test").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("Connect your GitHub account") && b.sso().is_none(), "{}", r.text);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users WHERE email = 'octo@example.test'").await, 0);
+    let sent = site
+        .post_form(
+            Some(&mut b),
+            "/signin/provider/link/code",
+            &[("csrf", &r.field("csrf")), ("flow", &r.field("flow")), ("link", &r.field("link"))],
+            None,
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text);
+    let code = site.code_to("octo@example.test").expect("a code");
+    let verified = site
+        .post_form(
+            Some(&mut b),
+            "/signin/provider/link/verify",
+            &[
+                ("csrf", &sent.field("csrf")),
+                ("flow", &sent.field("flow")),
+                ("link", &sent.field("link")),
+                ("code_id", &sent.field("code_id")),
+                ("code", &code),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(verified.status, StatusCode::SEE_OTHER, "{}", verified.text);
+    assert!(b.sso().is_some(), "signed in after the code");
+    assert_eq!(
+        site.stack
+            .scalar(
+                "SELECT count(*) FROM auth.identities i JOIN auth.users u ON u.id = i.user_id \
+                  WHERE u.email = 'octo@example.test' AND u.email_verified AND i.provider = 'github' \
+                    AND i.subject = '4242' AND i.issuer IS NULL AND i.project_id IS NULL"
+            )
+            .await,
+        1
+    );
+
+    // Then the identity alone signs in, and keeps its address and last sign-in current.
+    let mut again = Browser::new("198.51.100.62:5000");
+    let r = go(&site, &github, &mut again, 4242, "octo@example.test").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    assert!(again.sso().is_some(), "{}", r.text);
+    assert_eq!(
+        site.stack
+            .scalar(
+                "SELECT count(*) FROM auth.identities WHERE provider = 'github' AND subject = '4242' \
+                   AND email = 'octo@example.test' AND last_sign_in_at > now() - interval '1 minute'"
+            )
+            .await,
+        1
+    );
+}

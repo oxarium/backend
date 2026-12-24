@@ -588,6 +588,8 @@ async fn project_settings_and_secret_keys() {
         (json!({ "branding": { "app_name": "x".repeat(61) } }), "branding.app_name"),
         (json!({ "branding": { "logo_url": "http://cdn.example/logo.png" } }), "branding.logo_url"),
         (json!({ "disabled_methods": ["sms"] }), "disabled_methods[0]"),
+        (json!({ "disabled_methods": ["github", "custom-"] }), "disabled_methods[1]"),
+        (json!({ "disabled_methods": ["custom-Acme"] }), "disabled_methods[0]"),
         // The only method of the workspace cannot be turned off.
         (json!({ "disabled_methods": ["email_code"] }), "disabled_methods"),
         (json!({ "api_auth": { "signup": "maybe" } }), "api_auth.signup"),
