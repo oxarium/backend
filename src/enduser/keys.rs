@@ -137,6 +137,23 @@ impl KeySet {
     }
 }
 
+/// The claims of a compact JWS that nobody has checked yet: good for
+/// choosing whose keys check it, and for nothing else.
+pub fn unverified(token: &str) -> Option<Value> {
+    if token.len() > MAX_JWT_LEN {
+        return None;
+    }
+    let payload = token.split('.').nth(1)?;
+    serde_json::from_slice(&BASE64URL_NOPAD.decode(payload.as_bytes()).ok()?).ok()
+}
+
+/// The preview that an issuer has the shape of: `<name>` in
+/// `https://<API host>/preview/<name>/auth/v1`.
+pub fn preview_named(issuer: &str) -> Option<&str> {
+    let (_, name) = issuer.strip_suffix("/auth/v1")?.rsplit_once("/preview/")?;
+    (!name.contains('/')).then_some(name)
+}
+
 /// `iss`, `aud` and `exp` checks on verified claims.
 pub fn claims_valid(
     claims: &Value,
