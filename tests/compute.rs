@@ -1049,6 +1049,45 @@ async fn recreate_when_the_new_set_does_not_fit() {
     assert_eq!(instances(&roomy.desired(&roomy.node).await).len(), 1);
 }
 
+/// A self-hosted server has no plan limits, only its own room: what does not fit is `422
+/// does_not_fit` with the numbers a console writes its own sentence from, and nothing changes.
+#[tokio::test]
+async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
+    let c = Cluster::start_with(|env| {
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    assert!(!c.app.state.config.cloud());
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let web = c.runtime(prod, "web").await;
+    let service_id = uuid_at(&web, "/service_id");
+    let path = format!("/v1/environments/{prod}/services/{service_id}");
+    let cpu = web["resources"]["cpu_millis"].as_i64().unwrap();
+    let memory = web["resources"]["memory_bytes"].as_i64().unwrap();
+
+    // More than a free plan, within what the server has: no plan says no.
+    app.patch(&path, owner, json!({ "replicas": 3, "sleep_after_s": null })).await.assert(StatusCode::OK, "");
+    // Ten of 8 GiB on a server of 8 GiB: the field that grew, what is short, how much more, how much is free.
+    let r = app
+        .patch(&path, owner, json!({ "replicas": 10, "resources": { "cpu_millis": cpu, "memory_bytes": 8_i64 << 30 } }))
+        .await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let e = &r.body["errors"][0];
+    assert_eq!(
+        (e["field"].as_str(), e["code"].as_str(), e["resource"].as_str()),
+        (Some("replicas"), Some("does_not_fit"), Some("memory")),
+        "{}",
+        r.text
+    );
+    assert_eq!(e["needed"].as_i64(), Some(10 * (8_i64 << 30) - 3 * memory), "{}", r.text);
+    let free = e["free"].as_i64().unwrap();
+    assert!((0..8_i64 << 30).contains(&free), "{}", r.text);
+    let web = c.runtime(prod, "web").await;
+    assert_eq!((web["replicas"].as_i64(), web["resources"]["memory_bytes"].as_i64()), (Some(3), Some(memory)), "{web}");
+}
+
 /// What a tier allows, what an operator may change, and how resource
 /// changes reach the running instances.
 #[tokio::test]
