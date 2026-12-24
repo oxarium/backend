@@ -115,7 +115,7 @@ fn local(name: &str) -> &str {
     name.rsplit_once(':').map_or(name, |(_, l)| l)
 }
 
-fn finish(stack: &mut Vec<Element>, root: &mut Option<Element>, element: Element) -> Result<(), S3Error> {
+fn finish(stack: &mut [Element], root: &mut Option<Element>, element: Element) -> Result<(), S3Error> {
     match stack.last_mut() {
         Some(parent) => parent.children.push(element),
         None if root.is_none() => *root = Some(element),
