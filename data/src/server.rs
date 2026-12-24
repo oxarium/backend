@@ -48,6 +48,8 @@ pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
 /// How long a write's body may take to arrive.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
+/// How long the rest of a refused body is read and dropped, so that the answer arrives.
+const DRAIN_WITHIN: Duration = Duration::from_secs(2);
 /// A database found not set up for the API is looked at again after this long.
 const SETUP_AGAIN: Duration = Duration::from_secs(5);
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
@@ -120,6 +122,8 @@ struct Kept {
     held: Charge,
     /// It refuses a secret key that a browser sent: the one answer without a CORS header.
     secret_from_browser: bool,
+    /// Its body was read to the end, or cannot be read further.
+    body_done: bool,
 }
 
 /// An answer as it is built.
@@ -298,9 +302,10 @@ impl<C: Connect> Service<C> {
         let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
         let mut kept = Kept::default();
         // Only a write has a body; it is read once the request is known to be planned (`answer`).
-        let body = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body);
+        let mut body = std::pin::pin!(body);
+        let written = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body.as_mut());
         let answer =
-            self.answer(&parts.method, &parts.uri, &parts.headers, body, &mut kept).await.unwrap_or_else(|a| a);
+            self.answer(&parts.method, &parts.uri, &parts.headers, written, &mut kept).await.unwrap_or_else(|a| a);
         let mut sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
         if cors && !kept.secret_from_browser {
             allow_any_origin(sent.headers_mut());
@@ -308,6 +313,9 @@ impl<C: Connect> Service<C> {
         if let Some(db_ref) = kept.db_ref {
             let status = sent.status().as_u16();
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
+        }
+        if !kept.body_done && !body.is_end_stream() {
+            crate::budget::drain(body, crate::plan::BODY_MAX, DRAIN_WITHIN).await;
         }
         Ok(sent)
     }
@@ -441,7 +449,10 @@ impl<C: Connect> Service<C> {
                 match crate::budget::read_body(&self.budget, &db.bytes, body, crate::plan::BODY_MAX, until, QUEUE_WAIT)
                     .await
                 {
-                    Ok((bytes, charge)) => (Some(bytes), charge),
+                    Ok((bytes, charge)) => {
+                        kept.body_done = true;
+                        (Some(bytes), charge)
+                    }
                     Err(BodyError::NoRoom) => return Err(busy()),
                     Err(BodyError::TooLarge) => {
                         return Err(error(
@@ -451,6 +462,7 @@ impl<C: Connect> Service<C> {
                         ));
                     }
                     Err(BodyError::Late) => {
+                        kept.body_done = true;
                         return Err(error(
                             StatusCode::REQUEST_TIMEOUT,
                             "PGRST000",
@@ -458,6 +470,7 @@ impl<C: Connect> Service<C> {
                         ));
                     }
                     Err(BodyError::Broken) => {
+                        kept.body_done = true;
                         return Err(error(
                             StatusCode::BAD_REQUEST,
                             "PGRST102",

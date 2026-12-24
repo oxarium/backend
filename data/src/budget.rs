@@ -210,6 +210,27 @@ async fn grow(
     Ok(())
 }
 
+/// Reads the rest of a body that is refused, at most `max` bytes and for at most `within`, and keeps
+/// nothing of it. A connection closed with unread bytes is reset, and the reset can overtake the
+/// answer: the client would see a broken connection in place of its `401`.
+pub async fn drain<B>(body: B, max: usize, within: Duration)
+where
+    B: hyper::body::Body<Data = Bytes>,
+{
+    let mut body = std::pin::pin!(body);
+    let mut left = max;
+    let rest = async {
+        while let Some(Ok(frame)) = body.as_mut().frame().await {
+            let n = frame.data_ref().map_or(0, Bytes::len);
+            if n > left {
+                break;
+            }
+            left -= n;
+        }
+    };
+    let _ = tokio::time::timeout(within, rest).await;
+}
+
 /// What a connection has taken of its answers but not yet written to its socket: charged until
 /// [`Timed`] has written it. One per connection, shared by its stream and its requests.
 #[derive(Default)]

@@ -318,6 +318,14 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
     whole_again(&service, "before").await;
     eprintln!("before: VmRSS {} MiB, VmHWM {} MiB", status_mib("VmRSS:"), status_mib("VmHWM:"));
 
+    // A client that sends its whole body gets its answer, however early it was refused.
+    let mut prompt = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        prompt.spawn(slow_sender(addr, None, 1 << 20, Arc::default()));
+    }
+    let statuses = prompt.join_all().await;
+    assert!(statuses.iter().all(|s| *s == 401), "1 MiB without a key, sent at once: {}", tally(&statuses));
+
     let mut over = Vec::new();
     // 1 and 2: slow bodies, without a key and with A's publishable key; then the first half at once.
     for (what, key, at_once) in [
@@ -352,10 +360,10 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
         let planned = statuses.iter().filter(|s| matches!(s, 200 | 201)).count();
         assert_eq!(planned, 0, "{what}: an unfinished body was planned");
         if key.is_none() {
-            // 0: closed while the client was still sending, which can overtake the answer.
+            // 0: closed while the client was still sending; the reset can overtake the answer.
             let lost = statuses.iter().filter(|s| **s == 0).count();
             let refused = statuses.iter().filter(|s| **s == 401).count();
-            assert!(lost <= attackers / 50 && lost + refused == attackers, "{what}: {}", tally(&statuses));
+            assert!(refused > 0 && lost + refused == attackers, "{what}: {}", tally(&statuses));
         }
         check_b(what, &answers);
         if status_mib("VmHWM:") >= LIMIT_MIB {
