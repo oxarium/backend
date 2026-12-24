@@ -30,7 +30,11 @@ CREATE TABLE bench.kv (id int8 PRIMARY KEY, v text NOT NULL, n int8 NOT NULL);
 INSERT INTO bench.kv SELECT g, 'value ' || g, g FROM generate_series(1, 100000) g;
 -- Keys a delete run takes, a range of DELETE_RANGE per run (compare.sh).
 CREATE TABLE bench.doomed (id int8 PRIMARY KEY);
-INSERT INTO bench.doomed SELECT generate_series(1, 8000000);
+\if :{?doomed}
+\else
+\set doomed 8000000
+\endif
+INSERT INTO bench.doomed SELECT generate_series(1, :doomed);
 ALTER TABLE bench.notes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bench.kv ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bench.doomed ENABLE ROW LEVEL SECURITY;
