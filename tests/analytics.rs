@@ -22,9 +22,17 @@ use uuid::Uuid;
 const ROUTER_IMAGE: &str = "registry.example/oxarium-http-router:0.4.0";
 
 async fn spawn() -> (TestApp, User) {
+    spawn_in(false).await
+}
+
+/// [`spawn`], in the cloud edition when `cloud`.
+async fn spawn_in(cloud: bool) -> (TestApp, User) {
     let app = TestApp::spawn_with(|env| {
         env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
         env.insert("HTTP_ROUTER_IMAGE".to_owned(), ROUTER_IMAGE.to_owned());
+        if cloud {
+            common::cloud(env);
+        }
     })
     .await;
     let owner = app.setup_owner().await;
@@ -597,10 +605,20 @@ async fn router_report_snapshot_and_back_pressure() {
     assert_eq!(stats.lost.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// `POST /v1/events` on the sign-in host: a secret key, a custom event.
+/// `POST /v1/events` on the sign-in host: a secret key, a custom event. No rate on a self-hosted server.
 #[tokio::test]
 async fn server_side_events() {
-    let (app, owner) = spawn().await;
+    server_side_events_in(false).await;
+}
+
+/// The same in the cloud: 1 000 at once, then 100 a second per key.
+#[tokio::test]
+async fn server_side_events_in_the_cloud() {
+    server_side_events_in(true).await;
+}
+
+async fn server_side_events_in(cloud: bool) {
+    let (app, owner) = spawn_in(cloud).await;
     let ws = owner.workspace_id;
     let (project, prod) = app.create_project(&owner.auth, ws, "Shop").await;
     let (quiet, quiet_env) = app.create_project(&owner.auth, ws, "Quiet").await;
@@ -665,18 +683,26 @@ async fn server_side_events() {
     assert_eq!(n["receiving"], true);
     analytics::shutdown(&app.state, worker).await;
 
-    // The rate per key (insights.md "API"): 1 000 at once, then 100 a second. The quiet project
+    // The rate per key (insights.md "API"): in the cloud 1 000 at once, then 100 a second; a
+    // self-hosted server has none (self-host.md "No plans, no plan limits"). The quiet project
     // counts nothing, so its key can be spent here without filling the queue.
     let mut accepted = 1; // its one event above
-    let refused = loop {
-        match track(ws, Some(&quiet_key), event.clone()).await {
-            None => accepted += 1,
-            other => break other,
+    if cloud {
+        let refused = loop {
+            match track(ws, Some(&quiet_key), event.clone()).await {
+                None => accepted += 1,
+                other => break other,
+            }
+            assert!(accepted <= 1_100, "no limit after {accepted} events");
+        };
+        assert_eq!(refused, Some(429), "past the burst: rate_limited");
+        assert!(accepted >= 1_000, "the burst of 1 000 is allowed, refused after {accepted}");
+    } else {
+        for _ in 0..1_200 {
+            assert_eq!(track(ws, Some(&quiet_key), event.clone()).await, None, "no rate, after {accepted}");
+            accepted += 1;
         }
-        assert!(accepted <= 1_100, "no limit after {accepted} events");
-    };
-    assert_eq!(refused, Some(429), "past the burst: rate_limited");
-    assert!(accepted >= 1_000, "the burst of 1 000 is allowed, refused after {accepted}");
+    }
     // Another environment's key has its own budget; an unknown key is still 401 and costs nothing.
     assert_eq!(track(ws, Some(&key), event.clone()).await, None);
     assert_eq!(track(ws, Some(&unknown), event.clone()).await, Some(401));

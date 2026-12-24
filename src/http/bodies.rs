@@ -190,33 +190,47 @@ impl Bodies {
         let mut stream = body.into_data_stream();
         // What came with the head: a small whole body ends here, uncounted.
         // The context is not `Send`: it ends before the first await.
-        let first = {
+        let mut ready: Vec<Bytes> = Vec::new();
+        {
             let mut cx = Context::from_waker(Waker::noop());
-            match Pin::new(&mut stream).poll_next(&mut cx) {
-                Poll::Ready(None) => return Ok((Bytes::new(), None)),
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if chunk.len() > limit {
-                        return Err(Refused::TooLarge);
+            let mut size = 0;
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut cx) {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        size += chunk.len();
+                        if size > limit {
+                            return Err(Refused::TooLarge);
+                        }
+                        ready.push(chunk);
+                        // Ready chunks are taken while they fit in what a
+                        // body may hold uncounted; the rest is counted.
+                        if size <= UNCOUNTED_MAX {
+                            continue;
+                        }
+                        break;
                     }
-                    if let Poll::Ready(None) = Pin::new(&mut stream).poll_next(&mut cx) {
-                        if chunk.len() <= UNCOUNTED_MAX {
-                            return Ok((chunk, None));
+                    Poll::Ready(None) => {
+                        let whole = match ready.len() {
+                            0 => Bytes::new(),
+                            1 => ready.pop().unwrap_or_default(),
+                            _ => Bytes::from(ready.concat()),
+                        };
+                        if whole.len() <= UNCOUNTED_MAX {
+                            return Ok((whole, None));
                         }
                         let mut held = self.hold(ip, large, false)?;
-                        held.add(chunk.len())?;
-                        return Ok((chunk, Some(held)));
+                        held.add(whole.len())?;
+                        return Ok((whole, Some(held)));
                     }
-                    chunk
+                    Poll::Ready(Some(Err(_))) => return Err(Refused::Broken),
+                    Poll::Pending => break,
                 }
-                Poll::Ready(Some(Err(_))) => return Err(Refused::Broken),
-                Poll::Pending => Bytes::new(),
             }
-        };
+        }
         let mut held = self.hold(ip, large, true)?;
-        held.add(first.len())?;
+        held.add(ready.iter().map(Bytes::len).sum())?;
         let rest = async {
-            let mut whole = Vec::with_capacity(first.len());
-            whole.extend_from_slice(&first);
+            let mut whole = ready.concat();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|_| Refused::Broken)?;
                 if whole.len() + chunk.len() > limit {
@@ -263,6 +277,28 @@ mod tests {
         assert_eq!(bodies.arriving().0, 1, "an arriving body is counted");
         assert_eq!(reading.await.ok().and_then(Result::err), Some(Refused::Timeout));
         assert_eq!(bodies.arriving(), (0, 0), "and given back");
+    }
+
+    #[tokio::test]
+    async fn chunks_that_are_ready_together_are_all_kept() {
+        for size in [10, 20 * 1024] {
+            let bodies = Bodies::default();
+            let chunks: Vec<Result<Bytes, std::io::Error>> =
+                (b'a'..=b'c').map(|c| Ok(Bytes::from(vec![c; size]))).collect();
+            let sent: Vec<u8> = (b'a'..=b'c').flat_map(|c| vec![c; size]).collect();
+            let body = Body::from_stream(futures_util::stream::iter(chunks));
+            let read = bodies.read(body, 3 * size, ip(80), DEADLINE).await;
+            assert_eq!(read.as_ref().ok().map(|(bytes, _)| bytes.to_vec()), Some(sent), "{size}");
+            let broken =
+                futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part")), Err(std::io::Error::other("cut"))]);
+            let read = bodies.read(Body::from_stream(broken), 64, ip(81), DEADLINE).await;
+            assert_eq!(read.err(), Some(Refused::Broken), "a cut body is not whole");
+            let chunks: Vec<Result<Bytes, std::io::Error>> =
+                (0..3).map(|_| Ok(Bytes::from(vec![b'x'; size]))).collect();
+            let over =
+                bodies.read(Body::from_stream(futures_util::stream::iter(chunks)), 3 * size - 1, ip(82), DEADLINE);
+            assert_eq!(over.await.err(), Some(Refused::TooLarge), "the limit is on the sum");
+        }
     }
 
     #[tokio::test]
