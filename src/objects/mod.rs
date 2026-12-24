@@ -12,6 +12,8 @@ pub mod checksum;
 pub mod chunked;
 pub mod error;
 pub mod keys;
+pub mod request;
 pub mod sigv4;
+pub mod xml;
 
 pub use error::{Code, S3Error};
