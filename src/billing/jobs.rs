@@ -285,7 +285,8 @@ pub async fn send_mail(state: &AppState, workspace_id: Uuid) -> AppResult<usize>
     let rows: Vec<MailRow> = conn
         .query(
             "UPDATE billing.mail_queue m SET sent_at = now() \
-              WHERE m.id IN (SELECT id FROM billing.mail_queue WHERE sent_at IS NULL \
+              WHERE m.id IN (SELECT id FROM billing.mail_queue \
+                              WHERE sent_at IS NULL AND created_at >= now() - interval '3 days' \
                               ORDER BY created_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) \
              RETURNING jsonb_build_object('id', m.id, 'recipient', m.recipient, \
                                           'subject', m.subject, 'body_text', m.body_text)",
