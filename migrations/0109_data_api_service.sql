@@ -30,3 +30,64 @@ CREATE TABLE IF NOT EXISTS data_revocations (
     )
 );
 CREATE INDEX IF NOT EXISTS data_revocations_created_at ON data_revocations (created_at);
+
+-- What GET /agent/v1/data/projects is made of moves data_generation in the transaction that changed
+-- it, whoever wrote it: secret keys, signing keys, a project's labels or suspension, sign-in of the
+-- workspace, preview environments, databases, the Data API state an agent reports, and the DB
+-- routers' places. The setting itself moves it from the code, after the commit (the switch-on order,
+-- fleet-protocol.md). Statement triggers where a statement may touch many rows; row triggers only
+-- with a condition. Nothing runs while nothing changes.
+CREATE OR REPLACE FUNCTION data_generation_bump() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    g bigint;
+BEGIN
+    UPDATE fleet_state SET data_generation = data_generation + 1 RETURNING data_generation INTO g;
+    PERFORM pg_notify('oxarium_data_generation', g::text);
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION data_generation_bump_router() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM system_workloads w
+                WHERE w.id = COALESCE(NEW.workload_id, OLD.workload_id) AND w.spec->>'identity' = 'db-router') THEN
+        PERFORM data_generation_bump_now();
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION data_generation_bump_now() RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    g bigint;
+BEGIN
+    UPDATE fleet_state SET data_generation = data_generation + 1 RETURNING data_generation INTO g;
+    PERFORM pg_notify('oxarium_data_generation', g::text);
+END $$;
+
+DROP TRIGGER IF EXISTS data_generation_secret_keys ON auth_secret_keys;
+CREATE TRIGGER data_generation_secret_keys AFTER INSERT OR UPDATE OR DELETE ON auth_secret_keys
+    FOR EACH STATEMENT EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_signing_keys ON auth_project_signing_keys;
+CREATE TRIGGER data_generation_signing_keys AFTER INSERT OR DELETE ON auth_project_signing_keys
+    FOR EACH STATEMENT EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_projects ON projects;
+CREATE TRIGGER data_generation_projects AFTER UPDATE OF api_label, suspended_at OR DELETE ON projects
+    FOR EACH STATEMENT EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_workspace_auth ON workspace_auth;
+CREATE TRIGGER data_generation_workspace_auth AFTER INSERT OR UPDATE OF enabled OR DELETE ON workspace_auth
+    FOR EACH STATEMENT EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_environments ON environments;
+CREATE TRIGGER data_generation_environments AFTER UPDATE OF name, suspended_at OR DELETE ON environments
+    FOR EACH STATEMENT EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_databases ON databases;
+CREATE TRIGGER data_generation_databases AFTER UPDATE OF instance_id, deleted_at, memory_bytes OR DELETE ON databases
+    FOR EACH STATEMENT EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_data_api_state ON instances;
+CREATE TRIGGER data_generation_data_api_state AFTER UPDATE OF postgres ON instances
+    FOR EACH ROW WHEN (OLD.postgres -> 'data_api' IS DISTINCT FROM NEW.postgres -> 'data_api')
+    EXECUTE FUNCTION data_generation_bump();
+DROP TRIGGER IF EXISTS data_generation_routers ON instances;
+CREATE TRIGGER data_generation_routers AFTER INSERT OR DELETE ON instances
+    FOR EACH ROW EXECUTE FUNCTION data_generation_bump_router();

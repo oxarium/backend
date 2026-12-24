@@ -262,6 +262,33 @@ async fn http_router_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn data_projects(
+    State(state): State<AppState>,
+    slot: Option<Extension<inflight::Slot>>,
+    DataCaller(_, _): DataCaller,
+    Query(query): Query<DesiredQuery>,
+) -> AppResult<Response> {
+    let (since, wait) = query.parse()?;
+    let slot = slot.as_ref().map(|Extension(slot)| slot);
+    match crate::service::data_snapshot::long_poll(&state, since, Duration::from_secs(wait), slot).await? {
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+        Some(body) => {
+            let mut response = Response::new(axum::body::Body::from(axum::body::Bytes::from_owner(SharedSlice(body))));
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok(response)
+        }
+    }
+}
+
+/// A snapshot body shared by every `oxa-data` without a copy.
+struct SharedSlice(Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 async fn data_revocations(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
@@ -363,6 +390,7 @@ pub fn router(state: AppState) -> Router {
 /// certificates only. The agent listener does not serve these paths.
 pub fn data_router(state: AppState) -> Router {
     Router::new()
+        .route("/agent/v1/data/projects", get(data_projects))
         .route("/agent/v1/data/revocations", get(data_revocations))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))

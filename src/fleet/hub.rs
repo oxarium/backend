@@ -194,6 +194,7 @@ pub async fn run_listener(state: AppState) {
             repo::webhooks::WEBHOOKS_CHANNEL,
             crate::service::data_revocations::PROJECTS_CHANNEL,
             crate::service::data_revocations::REVOCATIONS_CHANNEL,
+            crate::repo::data_api::GENERATION_CHANNEL,
         ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
@@ -213,6 +214,10 @@ pub async fn run_listener(state: AppState) {
                             state.webhooks.kick();
                         } else if notification.channel() == crate::service::data_revocations::PROJECTS_CHANNEL {
                             rereads.ask(DATA_PROJECTS);
+                        } else if notification.channel() == crate::repo::data_api::GENERATION_CHANNEL {
+                            if let Ok(generation) = notification.payload().parse::<i64>() {
+                                state.data_snapshots.heard(generation);
+                            }
                         } else if notification.channel() == crate::service::data_revocations::REVOCATIONS_CHANNEL {
                             // Held revocation long-polls answer (a bad payload wakes nobody: they
                             // still answer at their deadline).

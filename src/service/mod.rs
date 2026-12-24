@@ -20,6 +20,7 @@ pub mod compute;
 pub mod console_signin;
 pub mod data_api;
 pub mod data_revocations;
+pub mod data_snapshot;
 pub mod databases;
 pub mod deployments;
 pub mod domains;
