@@ -2936,6 +2936,12 @@ async fn apple_answers_with_a_form_post_and_its_secret_is_a_signed_jwt() {
     let fields: HashMap<String, String> = url::form_urlencoded::parse(back.as_bytes()).into_owned().collect();
     let user = r#"{"name":{"firstName":"Ana","lastName":"Apple"},"email":"ana@privaterelay.example"}"#;
 
+    // A path that names no provider is no callback; its text never reaches an address.
+    for bad in ["/signin/Apple%0d%0aX/callback", "/signin/custom-/callback", "/signin/nobody/callback"] {
+        let r = site.post_form(None, bad, &[("code", "c"), ("state", "s")], None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{bad}: {}", r.text);
+        assert!(r.headers.get("location").is_none(), "{bad}");
+    }
     // Cross-site: no cookie of ours comes with the post, which decides nothing and only moves on.
     let posted = site
         .post_form(

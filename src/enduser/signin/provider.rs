@@ -17,7 +17,7 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::Value;
 use subtle::ConstantTimeEq;
@@ -110,7 +110,14 @@ pub async fn start(State(state): State<AppState>, Path(key): Path<String>, ctx: 
 /// `POST /signin/{key}/callback`: Apple's `form_post`. Cross-site, so the
 /// pre-session cookie is not here: the same fields go on to the `GET`
 /// callback, a top-level navigation that carries it.
-pub async fn callback_post(Path(key): Path<String>, ctx: Ctx, body: Bytes) -> Response {
+pub async fn callback_post(State(state): State<AppState>, Path(key): Path<String>, ctx: Ctx, body: Bytes) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    // Only a provider's key goes into the address, nothing else of the path.
+    if !crate::enduser::providers::is_key(&key) {
+        return crate::error::AppError::not_found().into_response();
+    }
     let form = pairs(&body).unwrap_or_default();
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for (name, max) in [("code", CODE_MAX), ("state", CODE_MAX), ("error", 100), ("user", APPLE_USER_MAX)] {
