@@ -1881,6 +1881,71 @@ async fn crash_loops_show_and_are_audited_once() {
         .assert(422, "validation_failed");
 }
 
+/// A self-hosted server's databases (database.md "Self-hosted servers", *Connections and
+/// settings*): an agent from 0.4.0 on gets the server's settings, and the route's pool grows only
+/// once the running Postgres has the connections for it; an older agent keeps the tier's.
+#[tokio::test]
+async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them() {
+    let c = Cluster::start_with(|env| {
+        env.insert("OXARIUM_EDITION".to_owned(), "self_host".to_owned());
+    })
+    .await;
+    assert!(!c.app.state.config.cloud());
+    let auth = &c.owner.auth;
+    let (_, prod) = c.app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let db_ref = db["ref"].as_str().unwrap().to_owned();
+    let postgres = |desired: &Value| -> Value {
+        desired["instances"].as_array().unwrap().iter().find(|i| i["kind"] == "postgres").unwrap().clone()
+    };
+    let pool = |snapshot: &Value| {
+        let r = route(snapshot, &db_ref);
+        (r["pool"]["size"].as_i64(), r["pool"]["platform"].as_i64())
+    };
+    // Reports what the node was asked to run, as an agent of `version`.
+    let report_as = |version: &'static str| {
+        let c = &c;
+        async move {
+            let desired = c.db_node.desired(0, 0).await.body;
+            let mut reports = Vec::new();
+            for inst in desired["instances"].as_array().unwrap() {
+                reports.push(c.instance_report(inst, None).await);
+            }
+            let mut body =
+                SimAgent::report_body(desired["generation"].as_i64().unwrap(), Value::Array(reports), json!([]));
+            body["agent_version"] = json!(version);
+            c.db_node.call("POST", "/agent/v1/report", Some(&body)).await.assert(200, "");
+        }
+    };
+
+    // An agent below 0.4.0: the tier's settings, the tier's pool.
+    c.pg_block.lock().unwrap()["max_connections"] = json!(17);
+    report_as("0.3.0-sim").await;
+    let spec = postgres(&c.db_node.desired(0, 0).await.body)["spec"].clone();
+    assert_eq!(spec["settings"]["max_connections"], 17, "{spec}");
+    assert!(spec["resources"].get("memory_max_bytes").is_none(), "{spec}");
+    assert_eq!(pool(&c.sync_routes().await), (Some(5), Some(4)));
+
+    // 0.4.0: the server's settings are sent, but the running Postgres still has 17.
+    report_as("0.4.0").await;
+    let spec = postgres(&c.db_node.desired(0, 0).await.body)["spec"].clone();
+    let settings = &spec["settings"];
+    assert_eq!(
+        (&settings["max_connections"], &settings["work_mem"], &settings["max_wal_size"]),
+        (&json!(75), &json!("4MB"), &json!("1GB")),
+        "{spec}"
+    );
+    assert_eq!(settings["autovacuum_max_workers"], 3);
+    assert!(settings.get("autovacuum_naptime").is_none() && settings.get("effective_cache_size").is_none());
+    assert_eq!(spec["resources"]["cpu_max_millis"], 0, "the restart that brings them");
+    assert_eq!(pool(&c.sync_routes().await), (Some(5), Some(4)), "not restarted yet");
+
+    // Restarted with them: 10 and 5 for each of the node's 4 CPUs, the platform 6.
+    c.pg_block.lock().unwrap()["max_connections"] = json!(75);
+    report_as("0.4.0").await;
+    assert_eq!(pool(&c.sync_routes().await), (Some(30), Some(6)));
+}
+
 /// 75 % of the disk quota (YouTube P0 #45): `disk_high` while ready, one
 /// audit event per crossing.
 #[tokio::test]
