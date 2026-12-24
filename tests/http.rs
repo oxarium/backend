@@ -582,6 +582,39 @@ async fn a_server_that_stops_answers_what_is_on_its_way() {
     assert!(tokio::time::timeout(std::time::Duration::from_secs(5), server).await.is_ok(), "and the server ends");
 }
 
+/// Somebody who connected a moment before the end has their request on the way: it is answered,
+/// although the server takes no new connection any more.
+#[tokio::test]
+async fn a_connection_without_a_request_yet_may_bring_it_while_the_server_stops() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let app = TestApp::spawn().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(oxarium_backend::server::serve(listener, app.router.clone(), async {
+        let _ = stopped.await;
+    }));
+    let mut early = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert!(stop.send(()).is_ok());
+    let closed = async {
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(5), closed).await.is_ok(), "the listener closes");
+    early.write_all(format!("GET /healthz HTTP/1.1\r\nhost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    early.read_to_string(&mut answer).await.unwrap();
+    let answer = answer.to_ascii_lowercase();
+    assert!(answer.starts_with("http/1.1 200") && answer.contains("connection: close"), "{answer}");
+    // Whoever says nothing holds nobody up for long.
+    let mut rest = String::new();
+    silent.read_to_string(&mut rest).await.unwrap();
+    assert_eq!(rest, "");
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(5), server).await.is_ok(), "and the server ends");
+}
+
 /// The graceful end waits for a write whose client left: it is in no connection any more.
 #[tokio::test]
 async fn the_end_waits_for_a_write_whose_client_left() {
