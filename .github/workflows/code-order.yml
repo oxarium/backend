@@ -1,0 +1,147 @@
+# What release/link.sh changes, and that it changes nothing else. Builds the control plane three
+# times from the repo's Dockerfile, with its symbols (STRIP=false): the toolchain's default
+# linker, lld without the list, lld with release/hot-functions.txt. Then compares:
+#   - hardening (readelf): static-pie, full RELRO (GNU_RELRO, BIND_NOW), no executable stack,
+#     no text relocations, no interpreter;
+#   - the functions: the same symbols with the same sizes (nm -S, sorted by name), only their
+#     addresses may differ;
+#   - the size of the stripped file;
+#   - where the listed functions lie: the span of the code they take, against their own size.
+# Publishes nothing. Runs by hand, or on a push to a branch ci/code-order… (until the workflow is on
+# main, GitHub offers no button for it).
+name: code-order
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ci/code-order**"]
+
+permissions:
+  contents: read
+
+env:
+  BIN: oxarium-backend
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build with the default linker
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out/default
+          build-args: |
+            LINKER=cc
+            STRIP=false
+          cache-from: type=gha,scope=code-order-default
+          cache-to: type=gha,scope=code-order-default,mode=max
+
+      - name: Build with lld, without the list
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out/lld
+          build-args: |
+            HOT_FUNCTIONS=/dev/null
+            STRIP=false
+          cache-from: type=gha,scope=code-order-lld
+          cache-to: type=gha,scope=code-order-lld,mode=max
+
+      - name: Build with lld and the list
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out/ordered
+          build-args: |
+            STRIP=false
+          cache-from: type=gha,scope=code-order-lld
+          cache-to: type=gha,scope=code-order-lld,mode=max
+
+      - name: Compare
+        run: |
+          set -euo pipefail
+          report=out/code-order.md
+          {
+            echo "### What the order changes ($(wc -l < release/hot-functions.txt 2>/dev/null || echo 0) paths in release/hot-functions.txt)"
+            echo
+            echo "| | default linker | lld | lld, ordered |"
+            echo "|---|---|---|---|"
+          } > "$report"
+          row() { printf '| %s | %s | %s | %s |\n' "$1" "$2" "$3" "$4" >> "$report"; }
+          for v in default lld ordered; do
+            f="out/$v/$BIN"
+            readelf -h -l -d -W "$f" > "out/$v.readelf"
+            # Functions: name, type, size (not the address), sorted by name.
+            nm -S --defined-only "$f" | awk 'NF == 4 && $3 ~ /^[TtWw]$/ { print $4, $3, $2 }' | LC_ALL=C sort > "out/$v.functions"
+            cp "$f" "out/$v.stripped" && strip "out/$v.stripped"
+          done
+          # Each property of a readelf output ($1): succeeds when it holds.
+          static_pie() { grep -q "Type:.*DYN" "$1" && ! grep -q INTERP "$1"; }
+          full_relro() { grep -q GNU_RELRO "$1" && grep -Eq "BIND_NOW|FLAGS_1.*NOW" "$1"; }
+          nx_stack() { grep GNU_STACK "$1" | grep -qv "RWE"; }
+          no_textrel() { ! grep -q TEXTREL "$1"; }
+          no_wx() { ! grep -E "^ +LOAD" "$1" | grep -q "RWE"; }
+          check() { # name, property
+            local out=()
+            for v in default lld ordered; do
+              if "$2" "out/$v.readelf"; then out+=(yes); else out+=(NO); fi
+            done
+            row "$1" "${out[@]}"
+          }
+          check "static-pie (DYN, no interpreter)" static_pie
+          check "full RELRO (GNU_RELRO, BIND_NOW)" full_relro
+          check "no executable stack" nx_stack
+          check "no text relocations" no_textrel
+          check "no writable and executable segment" no_wx
+          row "functions" "$(wc -l < out/default.functions)" "$(wc -l < out/lld.functions)" "$(wc -l < out/ordered.functions)"
+          same() { cmp -s "out/$1.functions" "out/$2.functions" && echo "same" || echo "**differ**"; }
+          row "the same functions and sizes as with lld" "$(same default lld)" "—" "$(same ordered lld)"
+          row "stripped file (bytes)" "$(stat -c %s out/default.stripped)" "$(stat -c %s out/lld.stripped)" "$(stat -c %s out/ordered.stripped)"
+          # Where the listed functions lie: their symbols as the link ordered them, the span from
+          # the first to the last end, against the sum of their sizes.
+          for v in lld ordered; do
+            nm -S --defined-only "out/$v/$BIN" | awk 'NF == 4 && $3 ~ /^[TtWw]$/ { print $4 "\t" $1 "\t" $2 }' \
+              | LC_ALL=C sort > "out/$v.addresses"
+          done
+          if [ -s release/hot-functions.txt ]; then
+            cut -f1 out/ordered.addresses | awk -v mode=pair -f release/symbol-paths.awk \
+              | awk -F '\t' 'NR == FNR { hot[$0] = 1; next } ($1 in hot) { print $2 }' release/hot-functions.txt - \
+              | LC_ALL=C sort -u > out/hot.symbols
+            span() {
+              LC_ALL=C join -t "$(printf '\t')" out/hot.symbols "out/$1.addresses" | python3 -I -c '
+          import sys
+          rows = [line.rstrip("\n").split("\t") for line in sys.stdin]
+          starts = [int(r[1], 16) for r in rows]
+          ends = [int(r[1], 16) + int(r[2], 16) for r in rows]
+          size = sum(e - a for a, e in zip(starts, ends))
+          span = max(ends) - min(starts) if rows else 0
+          print(f"{span / 2**20:.1f} MiB for {size / 2**20:.1f} MiB of {len(rows)} functions")'
+            }
+            row "where the listed functions lie" "—" "$(span lld)" "$(span ordered)"
+          fi
+          {
+            echo
+            echo "Differences in the functions (lld against ordered), first 20 lines:"
+            echo '```'
+            diff out/lld.functions out/ordered.functions | head -20 || true
+            echo '```'
+          } >> "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: code-order-${{ github.sha }}
+          path: |
+            out/code-order.md
+            out/*.readelf
+            out/*.functions
+          retention-days: 14
