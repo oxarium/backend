@@ -268,3 +268,103 @@ pub fn holder_sql() -> String {
         live()
     )
 }
+
+/// The SQL of what a ban or an unban reads first (`$1` the project, `$2`
+/// the account's id): its holder, whether the project bans it now, and
+/// whether the workspace bans its person.
+pub fn ban_state_sql() -> String {
+    format!(
+        "SELECT jsonb_build_object('holder', c.user_id, 'project', {PROJECT_BAN}, \
+                                   'person', ({PERSON_STATUS}) = 'banned') \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {}",
+        live()
+    )
+}
+
+/// What [`ban_state_sql`] reads.
+#[derive(Debug, serde::Deserialize)]
+pub struct BanState {
+    pub holder: Uuid,
+    /// The project bans the account now.
+    pub project: bool,
+    /// The workspace bans its person now.
+    pub person: bool,
+}
+
+/// A ban of this project: `until` (`None`: until it is lifted) and why.
+pub struct Ban<'a> {
+    pub reason: &'a str,
+    pub until: Option<OffsetDateTime>,
+}
+
+/// Bans the account `id` (holder `holder`) of `project` (`Some`) or lifts
+/// the project's ban (`None`), in one run: the ban, at a ban its sessions
+/// and refresh tokens of this project (a workspace session stays), the
+/// account's event with `by`, the project's webhook event, and the
+/// account's `EndUserAccount` as the answer.
+pub async fn set_ban(
+    conn: &mut Conn,
+    project: Uuid,
+    (id, holder): (Uuid, Uuid),
+    ban: Option<&Ban<'_>>,
+    by: &str,
+) -> DbResult<Option<Value>> {
+    let set = "UPDATE auth.consents \
+                  SET banned_until = CASE WHEN $3::boolean THEN coalesce($4::timestamptz, 'infinity') END, \
+                                        banned_reason = $5::text, updated_at = now() \
+                WHERE project_id = $1 AND user_id = $2";
+    let event = "INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
+                 VALUES (uuidv7(), $1, $2, $3::text, jsonb_build_object('by', $4::text))";
+    let (kind, hook) = if ban.is_some() { ("banned", "user.banned") } else { ("unbanned", "user.unbanned") };
+    let hook = crate::enduser::users::events_sql(hook, "c.project_id = $1 AND c.user_id = $2", false);
+    let sign_out = crate::enduser::gotrue::key_sign_out_sql();
+    let answer = account_sql();
+    let mut statements: Vec<Statement<'_>> =
+        vec![statement(set, params![project, holder, ban.is_some(), ban.and_then(|b| b.until), ban.map(|b| b.reason)])];
+    if ban.is_some() {
+        statements.push(statement(&sign_out, params![id, project, Uuid::nil(), "global", None::<&str>]));
+    }
+    statements.push(statement(event, params![project, holder, kind, by]));
+    statements.push(statement(&hook, params![project, holder]));
+    statements.push(statement(&answer, params![project, id]));
+    let results = conn.run(&statements).await?;
+    Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next()))
+}
+
+/// Ends the sessions of the account `id` of `project` in this project: all
+/// of them (`session` `None`) or one. Its refresh tokens of this project
+/// go, and the sessions of this project; a workspace session stays, without
+/// this project's tokens. `false` when the account, or that session of it
+/// in this project, is not there. One round trip.
+pub async fn end_sessions(conn: &mut Conn, project: Uuid, id: Uuid, session: Option<Uuid>) -> DbResult<bool> {
+    let found = format!(
+        "SELECT jsonb_build_object('n', count(*)) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {} \
+            AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM auth_private.sessions s \
+                                              WHERE s.id = $3::uuid AND s.user_id = c.user_id \
+                                                AND (s.project_id = $1 \
+                                                     OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                                                 WHERE t.session_id = s.id AND t.project_id = $1))))",
+        live()
+    );
+    #[derive(serde::Deserialize)]
+    struct Found {
+        n: i64,
+    }
+    let sign_out = crate::enduser::gotrue::key_sign_out_sql();
+    let (scope, which) = match session {
+        Some(session) => ("local", session),
+        None => ("global", Uuid::nil()),
+    };
+    // Found first in the same run: the sign-out matches nothing when it
+    // is not there.
+    let results = conn
+        .run(&[
+            statement(&found, params![project, id, session]),
+            statement(&sign_out, params![id, project, which, scope, None::<&str>]),
+        ])
+        .await?;
+    let found = results.first().map(rows::<Found>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(found.is_some_and(|f| f.n > 0))
+}

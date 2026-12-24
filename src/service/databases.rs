@@ -325,6 +325,7 @@ async fn hold(state: &AppState, audit: &AuditCtx, h: Hold<'_>) -> AppResult<Appr
             }),
             compute: None,
             billing: None,
+            end_user: None,
         },
     )
     .await?;

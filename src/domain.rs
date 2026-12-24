@@ -305,6 +305,8 @@ text_enum!(
         ServiceUpdate => "service.update",
         ServiceRemove => "service.remove",
         ServiceRun => "service.run",
+        UserBan => "user.ban",
+        UserUnban => "user.unban",
         BillingConnection => "billing.connection",
         BillingProduct => "billing.product",
         BillingEntitlement => "billing.entitlement",

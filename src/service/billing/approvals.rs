@@ -141,6 +141,7 @@ pub async fn hold(
             database: None,
             compute: None,
             billing: Some(repo::approvals::BillingTarget { detail: clip(&detail), params }),
+            end_user: None,
         },
     )
     .await?;

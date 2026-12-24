@@ -124,3 +124,41 @@ pub async fn write_attributes(
 ) -> AppResult<impl IntoResponse> {
     Ok(Json(service::write_attributes(&state, &caller, path_id(&workspace_id)?, path_id(&user_id)?, q, body).await?))
 }
+
+pub async fn ban_account(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+    ApiJson(req): ApiJson<accounts::BanRequest>,
+) -> AppResult<impl IntoResponse> {
+    let (status, body) = accounts::ban(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, req).await?;
+    Ok((status, Json(body)))
+}
+
+pub async fn unban_account(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    let (status, body) = accounts::unban(&state, &caller, path_id(&project_id)?, path_id(&user_id)?).await?;
+    Ok((status, Json(body)))
+}
+
+pub async fn revoke_account_sessions(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    accounts::revoke_sessions(&state, &caller, path_id(&project_id)?, path_id(&user_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn end_account_session(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id, session_id)): Path<(String, String, String)>,
+) -> AppResult<impl IntoResponse> {
+    let (project, user, session) = (path_id(&project_id)?, path_id(&user_id)?, path_id(&session_id)?);
+    accounts::end_session(&state, &caller, project, user, session).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

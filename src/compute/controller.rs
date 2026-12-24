@@ -780,6 +780,7 @@ async fn request_approval(conn: &mut PgConnection, world: &World, d: &Deployment
                 params: json!({ "deployment_id": d.id }),
             }),
             billing: None,
+            end_user: None,
         },
     )
     .await?;

@@ -101,6 +101,17 @@ pub struct NewApproval<'a> {
     pub compute: Option<ComputeTarget>,
     /// `billing.*` and `ledger.adjust` only.
     pub billing: Option<BillingTarget>,
+    /// `user.ban`, `user.unban` only.
+    pub end_user: Option<EndUserTarget>,
+}
+
+/// What a `user.ban` or `user.unban` approval is about: an account of the
+/// project, by its id (never its address).
+pub struct EndUserTarget {
+    /// Shown to approvers (≤ 300 characters).
+    pub detail: String,
+    /// The account and the ban to apply on approval.
+    pub params: Value,
 }
 
 /// What a money write held for approval is about (billing.md "Approvals of a
@@ -164,14 +175,16 @@ pub async fn insert(conn: &mut PgConnection, a: &NewApproval<'_>) -> Result<Appr
             .as_ref()
             .map(|d| d.detail.as_str())
             .or(a.compute.as_ref().map(|c| c.detail.as_str()))
-            .or(a.billing.as_ref().map(|b| b.detail.as_str())),
+            .or(a.billing.as_ref().map(|b| b.detail.as_str()))
+            .or(a.end_user.as_ref().map(|e| e.detail.as_str())),
     )
     .bind(
         a.database
             .as_ref()
             .map(|d| &d.params)
             .or(a.compute.as_ref().map(|c| &c.params))
-            .or(a.billing.as_ref().map(|b| &b.params)),
+            .or(a.billing.as_ref().map(|b| &b.params))
+            .or(a.end_user.as_ref().map(|e| &e.params)),
     )
     .bind(a.database.as_ref().and_then(|d| d.fingerprint.map(|f| f.to_vec())))
     .bind(a.compute.as_ref().and_then(|c| c.deployment_id))

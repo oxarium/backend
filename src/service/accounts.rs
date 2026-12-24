@@ -241,3 +241,230 @@ pub async fn delete(
     audit(state, caller, &project, "auth.user_deleted", id, json!({ "soft": false })).await;
     Ok(())
 }
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BanRequest {
+    pub reason: Option<String>,
+    pub until: Option<String>,
+}
+
+const REASON_MAX: usize = 200;
+
+/// The account `id` of `project` before a ban or an unban (`404`).
+async fn ban_state(conn: &mut crate::wsdb::Conn, project: Uuid, id: Uuid) -> AppResult<accounts::BanState> {
+    conn.query_opt(&accounts::ban_state_sql(), crate::params![project, id]).await?.ok_or_else(AppError::not_found)
+}
+
+/// A token's ban or unban waits for a person's approval (`user.ban`,
+/// `user.unban`) and names the account by its id only.
+async fn hold_for_approval(
+    state: &AppState,
+    caller: &Caller,
+    project: &ProjectRow,
+    action: crate::domain::ApprovalAction,
+    params: Value,
+) -> AppResult<(http::StatusCode, Value)> {
+    let audit = AuditCtx::from_caller(caller);
+    let mut tx = state.db.begin().await?;
+    let environment = repo::imports::production_environment(&mut *tx, project.id)
+        .await?
+        .ok_or_else(|| AppError::internal("project without a production environment"))?;
+    let account = params["account"].as_str().unwrap_or_default().to_owned();
+    let detail = format!("{} the account {account} of {}", action.as_str(), project.name);
+    let approval = repo::approvals::insert(
+        &mut tx,
+        &repo::approvals::NewApproval {
+            id: Uuid::now_v7(),
+            workspace_id: project.workspace_id,
+            project_id: Some(project.id),
+            environment_id: Some(environment),
+            action,
+            key: None,
+            replaces_existing: false,
+            value: None,
+            requested_by: &audit.actor,
+            reason: audit.reason.as_deref(),
+            database: None,
+            compute: None,
+            billing: None,
+            end_user: Some(repo::approvals::EndUserTarget { detail: detail.chars().take(300).collect(), params }),
+        },
+    )
+    .await?;
+    repo::audit::insert(
+        &mut *tx,
+        &audit
+            .event(Some(project.workspace_id), "approval.requested")
+            .resource(Resource::new("approval", approval.id, action.as_str()))
+            .project(project.id)
+            .meta(json!({ "approval_action": action, "environment_id": environment })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((http::StatusCode::ACCEPTED, serde_json::to_value(&approval).map_err(AppError::internal)?))
+}
+
+/// Bans (`Some`) or unbans the account and writes the person's audit event;
+/// the answer is the account.
+async fn apply_ban(
+    state: &AppState,
+    project: &ProjectRow,
+    id: Uuid,
+    ban: Option<&accounts::Ban<'_>>,
+) -> AppResult<(Value, accounts::BanState)> {
+    let mut conn = open(state, project.workspace_id).await?;
+    let found = ban_state(&mut conn, project.id, id).await?;
+    if ban.is_none() && !found.project && found.person {
+        return Err(AppError::conflict(
+            ErrorCode::Conflict,
+            "The person is banned in the workspace: only the workspace lifts that ban.",
+        ));
+    }
+    let account = accounts::set_ban(&mut conn, project.id, (id, found.holder), ban, "admin")
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    drop(conn);
+    relay::relay_soon(state, project.workspace_id);
+    Ok((account, found))
+}
+
+fn ban_of(req: &BanRequest) -> AppResult<(String, Option<time::OffsetDateTime>)> {
+    let reason = req.reason.as_deref().map(str::trim).unwrap_or("");
+    if reason.is_empty() {
+        return Err(AppError::field("reason", "required"));
+    }
+    if reason.chars().count() > REASON_MAX || reason.chars().any(char::is_control) {
+        return Err(AppError::field("reason", "invalid_format"));
+    }
+    let until = match req.until.as_deref().filter(|u| !u.is_empty()) {
+        None => None,
+        Some(text) => {
+            let at = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| AppError::field("until", "invalid_format"))?;
+            if at <= time::OffsetDateTime::now_utc() {
+                return Err(AppError::field("until", "in_the_past"));
+            }
+            Some(at)
+        }
+    };
+    Ok((reason.to_owned(), until))
+}
+
+/// `POST /v1/projects/{id}/users/{user_id}/ban` `{ reason, until? }`: bans
+/// the account in this project only and ends its sessions here at once;
+/// banning again replaces the reason and the end. A token's request waits
+/// for approval `user.ban` (`202`).
+pub async fn ban(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+    req: BanRequest,
+) -> AppResult<(http::StatusCode, Value)> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require(Action::EndUserModerate)?;
+    let (reason, until) = ban_of(&req)?;
+    if access.is_token() {
+        // Known first: an approval is never asked for an account that is not there.
+        ban_state(&mut open(state, project.workspace_id).await?, project.id, id).await?;
+        let params = json!({ "account": id, "reason": reason, "until": req.until.filter(|u| !u.is_empty()) });
+        return hold_for_approval(state, caller, &project, crate::domain::ApprovalAction::UserBan, params).await;
+    }
+    let ban = accounts::Ban { reason: &reason, until };
+    let (account, _) = apply_ban(state, &project, id, Some(&ban)).await?;
+    audit(state, caller, &project, "user.banned", id, json!({ "reason": reason, "until": until.is_some() })).await;
+    Ok((http::StatusCode::OK, account))
+}
+
+/// `POST /v1/projects/{id}/users/{user_id}/unban`: lifts this project's
+/// ban; a ban of the person is the workspace's to lift (`409`). A token's
+/// request waits for approval `user.unban` (`202`).
+pub async fn unban(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+) -> AppResult<(http::StatusCode, Value)> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require(Action::EndUserModerate)?;
+    if access.is_token() {
+        ban_state(&mut open(state, project.workspace_id).await?, project.id, id).await?;
+        let params = json!({ "account": id });
+        return hold_for_approval(state, caller, &project, crate::domain::ApprovalAction::UserUnban, params).await;
+    }
+    let (account, _) = apply_ban(state, &project, id, None).await?;
+    audit(state, caller, &project, "user.unbanned", id, json!({})).await;
+    Ok((http::StatusCode::OK, account))
+}
+
+/// Applies an approved `user.ban` or `user.unban` (the approver's
+/// transaction holds the approval; the account changes in the Workspace
+/// DB first, so an error leaves the approval pending).
+pub async fn apply_approved(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    locked: &repo::approvals::Locked,
+    requester: &crate::domain::Actor,
+) -> AppResult<Value> {
+    let project = repo::projects::get(&state.db, locked.project()?).await?.ok_or_else(AppError::not_found)?;
+    let params = locked.params.clone().unwrap_or_default();
+    let id = params["account"].as_str().and_then(|s| Uuid::try_parse(s).ok());
+    let id = id.ok_or_else(|| AppError::internal("ban approval without an account"))?;
+    let (action, account) = if locked.action == crate::domain::ApprovalAction::UserBan {
+        let req = BanRequest {
+            reason: params["reason"].as_str().map(str::to_owned),
+            until: params["until"].as_str().map(str::to_owned),
+        };
+        // An end that passed while the approval waited: until lifted is
+        // not what was asked, so it is refused.
+        let (reason, until) = ban_of(&req)?;
+        let ban = accounts::Ban { reason: &reason, until };
+        ("user.banned", apply_ban(state, &project, id, Some(&ban)).await?.0)
+    } else {
+        ("user.unbanned", apply_ban(state, &project, id, None).await?.0)
+    };
+    let mut event = audit
+        .event(Some(project.workspace_id), action)
+        .resource(Resource::new("end_user", id, ""))
+        .meta(json!({ "approval_id": locked.id, "requested_by": requester }));
+    event.project_id = Some(project.id);
+    repo::audit::insert(&mut *tx, &event).await?;
+    Ok(json!({ "status": account["status"] }))
+}
+
+/// `POST /v1/projects/{id}/users/{user_id}/sessions/revoke`: signs the
+/// account out of this project on every device.
+pub async fn revoke_sessions(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<()> {
+    end_sessions(state, caller, project_id, id, None).await
+}
+
+/// `DELETE /v1/projects/{id}/users/{user_id}/sessions/{session_id}`: ends
+/// one session of the account in this project.
+pub async fn end_session(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+    session: Uuid,
+) -> AppResult<()> {
+    end_sessions(state, caller, project_id, id, Some(session)).await
+}
+
+async fn end_sessions(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+    one: Option<Uuid>,
+) -> AppResult<()> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require(Action::EndUserModerate)?;
+    let mut conn = open(state, project.workspace_id).await?;
+    if !accounts::end_sessions(&mut conn, project.id, id, one).await? {
+        return Err(AppError::not_found());
+    }
+    drop(conn);
+    audit(state, caller, &project, "user.sessions_revoked", id, json!({ "session": one.is_some() })).await;
+    Ok(())
+}

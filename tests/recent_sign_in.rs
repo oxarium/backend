@@ -75,6 +75,7 @@ async fn every_marked_operation_needs_a_recent_sign_in() {
             }),
             compute: None,
             billing: None,
+            end_user: None,
         },
     )
     .await

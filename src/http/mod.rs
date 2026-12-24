@@ -253,6 +253,13 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/environments/{environment_id}/auth/secret-key/rotate", post(enduser::rotate_secret_key))
         .route("/v1/projects/{project_id}/users", get(users::list_project).post(users::create_account))
         .route("/v1/projects/{project_id}/users/{user_id}", get(users::account).delete(users::delete_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/ban", post(users::ban_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/unban", post(users::unban_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/sessions/revoke", post(users::revoke_account_sessions))
+        .route(
+            "/v1/projects/{project_id}/users/{user_id}/sessions/{session_id}",
+            axum::routing::delete(users::end_account_session),
+        )
         .route("/v1/workspaces/{workspace_id}/users", get(users::list_workspace))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}", get(users::detail).delete(users::erase))
         .route("/v1/workspaces/{workspace_id}/users/{user_id}/ban", post(users::ban))

@@ -1657,7 +1657,7 @@ fn sign_out_sql_if(guard: &str) -> String {
 /// project's refresh tokens and the sessions of this project only; a
 /// workspace session (`project_id` null, the person's single sign-on)
 /// stays, whatever hung on it. A leaked key reaches no other project.
-fn key_sign_out_sql() -> String {
+pub(crate) fn key_sign_out_sql() -> String {
     sign_out_sql_of("true", "s.project_id = $2::uuid")
 }
 

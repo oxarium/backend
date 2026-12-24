@@ -4301,6 +4301,90 @@ async fn the_console_adds_invites_and_deletes_accounts() {
     site.stack.teardown().await;
 }
 
+/// The console bans an account in this project only (its sessions here end at once, B is untouched), unbans it,
+/// refuses to lift a ban of the person (409), ends one session and all of them; a token's ban waits for approval
+/// `user.ban` and an owner's approval applies it.
+#[tokio::test]
+async fn the_console_bans_unbans_and_signs_out_accounts() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let a = site.sign_in(&site.a, "").await;
+    let b = site.sign_in(&site.b, "").await;
+    let (a_refresh, b_refresh) =
+        (a.body["refresh_token"].as_str().unwrap().to_owned(), b.body["refresh_token"].as_str().unwrap().to_owned());
+    let mut admin = site.stack.admin().await;
+    let person: Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE email = $1")
+        .bind(EMAIL)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let account = format!("/v1/projects/{}/users/{person}", site.a_id);
+
+    let r = app.post(&format!("{account}/ban"), &owner.auth, json!({ "reason": "" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    let r = app.post(&format!("{account}/ban"), &owner.auth, json!({ "reason": "spam", "until": null })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["status"], "banned", "{}", r.text);
+    assert_eq!((r.body["ban"]["reason"].as_str(), r.body["ban"]["everywhere"].as_bool()), (Some("spam"), Some(false)));
+    assert_eq!(r.body["ban"]["until"], Value::Null, "{}", r.text);
+    assert_ne!(site.refresh(&site.a, "", &a_refresh).await.status, StatusCode::OK, "A's tokens end at once");
+    assert_eq!(site.refresh(&site.b, "", &b_refresh).await.status, StatusCode::OK, "B's stay");
+    let r = app.post_empty(&format!("{account}/unban"), &owner.auth).await;
+    assert_eq!((r.status, r.body["status"].as_str()), (StatusCode::OK, Some("active")), "{}", r.text);
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM auth_private.account_events WHERE user_id = $1 AND project_id = $2 ORDER BY at, id",
+    )
+    .bind(person)
+    .bind(site.a_id)
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(kinds, ["banned", "unbanned"]);
+
+    // A ban of the person is the workspace's to lift.
+    sqlx::query("UPDATE auth.users SET status = 'banned', banned_until = now() + interval '1 day' WHERE id = $1")
+        .bind(person)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let r = app.post_empty(&format!("{account}/unban"), &owner.auth).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::CONFLICT, Some("conflict")), "{}", r.text);
+    sqlx::query("UPDATE auth.users SET status = 'active', banned_until = NULL WHERE id = $1")
+        .bind(person)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    // One session, then all of them; an unknown session is 404.
+    let r = site.sign_in(&site.a, "").await;
+    let refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
+    let page = app.get(&account, &owner.auth).await;
+    let session = page.body["sessions"][0]["id"].as_str().unwrap().to_owned();
+    let unknown = Uuid::now_v7();
+    let r = app.delete(&format!("{account}/sessions/{unknown}"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    let r = app.delete(&format!("{account}/sessions/{session}"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_ne!(site.refresh(&site.a, "", &refresh).await.status, StatusCode::OK);
+    site.sign_in(&site.a, "").await;
+    let r = app.post_empty(&format!("{account}/sessions/revoke"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(app.get(&account, &owner.auth).await.body["sessions"], json!([]));
+
+    // A token's ban waits for approval; the owner approves and it applies.
+    let (_, token) = app.create_token(&owner.auth, owner.workspace_id, &["auth:read", "auth:write"], None).await;
+    let r = app.post(&format!("{account}/ban"), &token, json!({ "reason": "abuse" })).await;
+    assert_eq!((r.status, r.body["action"].as_str()), (StatusCode::ACCEPTED, Some("user.ban")), "{}", r.text);
+    assert_eq!(app.get(&account, &owner.auth).await.body["status"], "active", "nothing before the approval");
+    let approval = r.body["id"].as_str().unwrap().to_owned();
+    let r = app.post_empty(&format!("/v1/approvals/{approval}/approve"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let page = app.get(&account, &owner.auth).await;
+    assert_eq!((page.body["status"].as_str(), page.body["ban"]["reason"].as_str()), (Some("banned"), Some("abuse")));
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]
