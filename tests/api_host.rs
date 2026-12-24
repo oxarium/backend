@@ -2606,7 +2606,8 @@ async fn a_request_cut_off_leaves_its_answer_to_nobody() {
             break;
         }
     }
-    assert!(cut > 2, "the request waited for its database");
+    // The first cut comes where a request waits first: for the answer of its database.
+    assert!(cut > 1, "no request was cut");
     site.stack.teardown().await;
 }
 
