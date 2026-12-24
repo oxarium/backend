@@ -1253,14 +1253,25 @@ async fn changed_address(
     } else if store::address_taken(conn, project, &half.new_email).await? {
         return Err(taken());
     }
-    let holder = match crate::enduser::member::leave(conn, project, half.holder).await? {
+    // The leave commits with the address it is for: a change that fails
+    // (another account took the address meanwhile) leaves the account with
+    // its person.
+    let holder = match crate::enduser::member::leave_open(conn, project, half.holder).await? {
         crate::enduser::member::Left::Holder(holder) => holder,
         crate::enduser::member::Left::Kept => half.holder,
         crate::enduser::member::Left::NoAccount => return Err(Error::otp_expired()),
     };
     let confirmed_by = if half.new_by_key { "key" } else { "outside" };
-    if !store::take_address(conn, project, holder, (&half.new_email, confirmed_by), client.id()).await? {
-        return Err(if flow.a { waits() } else { taken() });
+    match store::take_address(conn, project, holder, (&half.new_email, confirmed_by), client.id()).await {
+        Ok(true) => conn.commit().await?,
+        Ok(false) => {
+            conn.rollback().await?;
+            return Err(if flow.a { waits() } else { taken() });
+        }
+        Err(err) => {
+            conn.rollback().await.ok();
+            return Err(err.into());
+        }
     }
     tracing::info!(%project, "an account took a new address");
     if let Some(old) = half.old_email.as_deref().filter(|old| *old != half.new_email) {

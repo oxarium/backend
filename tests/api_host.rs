@@ -2352,6 +2352,37 @@ async fn an_address_change_with_a_new_password_keeps_its_own_mails() {
     site.stack.teardown().await;
 }
 
+/// The user's own address change: when taking the address fails after the account left its person (a unique
+/// violation, as two changes to one address at once), the leave is rolled back too and the account stays the person's.
+#[tokio::test]
+async fn a_failed_own_address_change_keeps_the_account_with_its_person() {
+    let site = site().await;
+    const NEW: &str = "ana.boom@example.test";
+    ask_change(&site, NEW, json!({})).await;
+    let (to_new, _) = site.mail(NEW);
+    let (to_current, _) = site.mail(EMAIL);
+    assert_eq!(confirm_change(&site, NEW, &to_new).await.body["code"], "200");
+    let mut admin = site.stack.admin().await;
+    for sql in [
+        "CREATE FUNCTION public.boom() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.email = 'ana.boom@example.test' THEN RAISE unique_violation; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER boom BEFORE UPDATE ON auth.consents FOR EACH ROW EXECUTE FUNCTION public.boom()",
+    ] {
+        sqlx::query(sql).execute(&mut admin).await.unwrap();
+    }
+    let r = confirm_change(&site, EMAIL, &to_current).await;
+    assert!(r.body["access_token"].is_null(), "{}", r.text);
+    let kept = format!(
+        "SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = '{}' AND u.email = '{EMAIL}'",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&kept).await, 1, "the account is still the person's");
+    sqlx::query("DROP TRIGGER boom ON auth.consents").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
 /// A banned account (the project's ban, then the person's) whose halves are both confirmed: `user_banned`, no
 /// session, no change.
 #[tokio::test]
