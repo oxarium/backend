@@ -6,19 +6,23 @@
 //! migration.md) are verified too and always flagged for rehash, so the
 //! first successful sign-in replaces them with Argon2id.
 //!
-//! Each hash needs ~7 MiB, so hashing runs on the blocking pool behind a
+//! Each hash needs ~7 MiB (`password/memory.rs`), so hashing runs on the blocking pool behind a
 //! small semaphore (`PASSWORD_HASH_CONCURRENCY`, default one per core up to 4) with a short
 //! queue of `QUEUE_PER_PERMIT` waiters per permit. When the queue is full
 //! the request fails at once with `503 overloaded` and `Retry-After`, so a
 //! login burst can neither grow memory nor pile up unbounded waiters.
 
+mod memory;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use argon2::password_hash::phc::PasswordHash;
-use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
+use argon2::password_hash::phc::{Output, ParamsString, PasswordHash, Salt};
+use argon2::{Algorithm, Argon2, Block, Params, PasswordVerifier, Version};
+use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use self::memory::Memory;
 use crate::crypto::random_array;
 use crate::error::{AppError, AppResult};
 
@@ -40,6 +44,7 @@ pub struct PasswordService {
     dummy_hash: Arc<str>,
     /// Hashes made or verified since start (tests, metrics).
     done: Arc<AtomicUsize>,
+    memory: Arc<Memory>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,11 +57,33 @@ fn hasher(params: Params) -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
-fn hash_blocking(params: Params, password: &[u8], salt: &[u8; 16]) -> AppResult<String> {
-    hasher(params)
-        .hash_password_with_salt(password, salt)
-        .map(|hash| hash.to_string())
-        .map_err(|e| AppError::internal(format_args!("argon2 hash: {e}")))
+/// The hash itself, in `memory` when there is some (its content does not matter), else in memory of its own.
+fn derive(
+    params: &Params,
+    password: &[u8],
+    salt: &[u8],
+    memory: Option<&mut [Block]>,
+) -> argon2::Result<[u8; Params::DEFAULT_OUTPUT_LEN]> {
+    let mut out = [0; Params::DEFAULT_OUTPUT_LEN];
+    let hasher = hasher(params.clone());
+    match memory {
+        Some(memory) => hasher.hash_password_into_with_memory(password, salt, &mut out, memory)?,
+        None => hasher.hash_password_into(password, salt, &mut out)?,
+    }
+    Ok(out)
+}
+
+fn hash_blocking(params: &Params, password: &[u8], salt: &[u8; 16], memory: Option<&mut [Block]>) -> AppResult<String> {
+    let failed = |e: &dyn std::fmt::Display| AppError::internal(format_args!("argon2 hash: {e}"));
+    let out = derive(params, password, salt, memory).map_err(|e| failed(&e))?;
+    let hash = PasswordHash {
+        algorithm: Algorithm::Argon2id.ident(),
+        version: Some(Version::V0x13.into()),
+        params: ParamsString::try_from(params).map_err(|e| failed(&e))?,
+        salt: Some(Salt::new(salt).map_err(|e| failed(&e))?),
+        hash: Some(Output::new(&out).map_err(|e| failed(&e))?),
+    };
+    Ok(hash.to_string())
 }
 
 /// Bcrypt costs accepted from imports: 2^4–2^14 rounds. A higher cost
@@ -76,7 +103,12 @@ pub fn is_bcrypt(hash: &str) -> bool {
         && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'/')
 }
 
-fn verify_blocking(params: Params, password: &[u8], stored: &str) -> AppResult<Verification> {
+fn verify_blocking(
+    params: &Params,
+    password: &[u8],
+    stored: &str,
+    memory: Option<&mut [Block]>,
+) -> AppResult<Verification> {
     if stored.starts_with("$2") {
         if !is_bcrypt(stored) {
             return Err(AppError::internal("stored bcrypt hash out of range"));
@@ -86,9 +118,13 @@ fn verify_blocking(params: Params, password: &[u8], stored: &str) -> AppResult<V
         return Ok(Verification { valid, needs_rehash: valid });
     }
     let parsed = PasswordHash::new(stored).map_err(|e| AppError::internal(format_args!("stored hash: {e}")))?;
-    let valid = hasher(params.clone()).verify_password(password, &parsed).is_ok();
-    let needs_rehash = valid && !matches_params(&parsed, &params);
-    Ok(Verification { valid, needs_rehash })
+    let current = matches_params(&parsed, params);
+    let valid = match (&parsed.salt, &parsed.hash) {
+        (Some(salt), Some(expected)) if current && is_ours(&parsed) => derive(params, password, salt, memory)
+            .is_ok_and(|out| bool::from(out.as_slice().ct_eq(expected.as_bytes()))),
+        _ => hasher(params.clone()).verify_password(password, &parsed).is_ok(),
+    };
+    Ok(Verification { valid, needs_rehash: valid && !current })
 }
 
 fn matches_params(hash: &PasswordHash, params: &Params) -> bool {
@@ -97,6 +133,14 @@ fn matches_params(hash: &PasswordHash, params: &Params) -> bool {
         && get("m") == Some(params.m_cost())
         && get("t") == Some(params.t_cost())
         && get("p") == Some(params.p_cost())
+}
+
+/// Whether nothing but m, t and p went into `hash`, in the version and length [`hash_blocking`] writes: an
+/// imported hash may name a key or more data, and then the library verifies it.
+fn is_ours(hash: &PasswordHash) -> bool {
+    hash.version == Some(Version::V0x13.into())
+        && hash.params.iter().count() == 3
+        && hash.hash.as_ref().is_some_and(|hash| hash.len() == Params::DEFAULT_OUTPUT_LEN)
 }
 
 /// The `password_hash` of an account that has no password (a console
@@ -116,7 +160,7 @@ impl PasswordService {
         let random_password = random_array::<32>()?;
         let salt = random_array::<16>()?;
         let p = params.clone();
-        let dummy = tokio::task::spawn_blocking(move || hash_blocking(p, &random_password, &salt))
+        let dummy = tokio::task::spawn_blocking(move || hash_blocking(&p, &random_password, &salt, None))
             .await
             .map_err(|e| AppError::internal(format_args!("argon2 task: {e}")))??;
         Ok(Self {
@@ -126,6 +170,7 @@ impl PasswordService {
             params,
             dummy_hash: dummy.into(),
             done: Arc::default(),
+            memory: Arc::default(),
         })
     }
 
@@ -166,10 +211,22 @@ impl PasswordService {
         let permit = self.admit().await?;
         self.done.fetch_add(1, Ordering::Relaxed);
         let salt = random_array::<16>()?;
-        let params = self.params.clone();
+        self.blocking(permit, move |params, memory| hash_blocking(params, password.as_bytes(), &salt, memory)).await
+    }
+
+    /// Runs `work`, one hash, on the blocking pool with memory for it.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        permit: Admitted,
+        work: impl FnOnce(&Params, Option<&mut [Block]>) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
+        let (params, memory) = (self.params.clone(), self.memory.clone());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            hash_blocking(params, password.as_bytes(), &salt)
+            let mut blocks = memory.take(params.block_count());
+            let done = work(&params, blocks.as_deref_mut());
+            memory.give_back(blocks);
+            done
         })
         .await
         .map_err(|e| AppError::internal(format_args!("argon2 task: {e}")))?
@@ -182,20 +239,15 @@ impl PasswordService {
         crate::turns::outside();
         let permit = self.admit().await?;
         self.done.fetch_add(1, Ordering::Relaxed);
-        let params = self.params.clone();
         let dummy = self.dummy_hash.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            match stored {
-                Some(hash) => verify_blocking(params, password.as_bytes(), &hash),
-                None => {
-                    verify_blocking(params, password.as_bytes(), &dummy)?;
-                    Ok(Verification { valid: false, needs_rehash: false })
-                }
+        self.blocking(permit, move |params, memory| match stored {
+            Some(hash) => verify_blocking(params, password.as_bytes(), &hash, memory),
+            None => {
+                verify_blocking(params, password.as_bytes(), &dummy, memory)?;
+                Ok(Verification { valid: false, needs_rehash: false })
             }
         })
         .await
-        .map_err(|e| AppError::internal(format_args!("argon2 task: {e}")))?
     }
 }
 
@@ -254,6 +306,80 @@ mod tests {
         assert!(service.verify("x".into(), Some(slow)).await.is_err());
         assert!(!is_bcrypt("$2a$10$short"));
         assert!(!is_bcrypt(&format!("$2x${}", &hash[4..])));
+    }
+
+    /// Memory that another hash left gives the library's own hash, for every password and salt.
+    #[test]
+    fn kept_memory_changes_no_hash() {
+        use argon2::PasswordHasher;
+
+        for (m, t, p) in [(64, 1, 1), (64, 3, 2), (M_COST_KIB, T_COST, P_COST)] {
+            let Ok(params) = Params::new(m, t, p, None) else { panic!("params") };
+            let mut memory = vec![Block::new(); params.block_count()];
+            for (password, salt) in [("", [0; 16]), ("correct horse", [7; 16]), ("p\u{e4}ssword \u{1f511}", [255; 16])]
+            {
+                let Ok(theirs) = hasher(params.clone()).hash_password_with_salt(password.as_bytes(), &salt) else {
+                    panic!("hash")
+                };
+                let ours = hash_blocking(&params, password.as_bytes(), &salt, Some(&mut memory)).ok();
+                assert_eq!(ours, Some(theirs.to_string()));
+                let ours = hash_blocking(&params, password.as_bytes(), &salt, None).ok();
+                assert_eq!(ours, Some(theirs.to_string()));
+                let stored = theirs.to_string();
+                for (given, valid) in [(password, true), ("wrong", false)] {
+                    let found = verify_blocking(&params, given.as_bytes(), &stored, Some(&mut memory)).ok();
+                    assert_eq!(found, Some(Verification { valid, needs_rehash: false }));
+                }
+            }
+        }
+    }
+
+    /// A hash that names more than m, t and p, or another length, is the library's to verify.
+    #[tokio::test]
+    async fn hashes_of_another_form_verify() {
+        use argon2::password_hash::CustomizedPasswordHasher;
+
+        let Ok(service) = PasswordService::with_params(1, 64, 1, 1).await else { panic!("init") };
+        let small = || {
+            let mut params = argon2::ParamsBuilder::new();
+            params.m_cost(64).t_cost(1).p_cost(1);
+            params
+        };
+        let (mut with_data, mut longer, earlier) = (small(), small(), small());
+        with_data.data(argon2::AssociatedData::new(b"their data").unwrap_or_default());
+        longer.output_len(48);
+        for (builder, version) in [(with_data, 0x13), (longer, 0x13), (earlier, 0x10)] {
+            let Ok(params) = builder.build() else { panic!("params") };
+            let hash =
+                Argon2::default().hash_password_customized(b"pw", &[3; 16], Some("argon2id"), Some(version), params);
+            let Ok(hash) = hash.map(|h| h.to_string()) else { panic!("hash") };
+            let ok = service.verify("pw".into(), Some(hash.clone())).await.ok();
+            assert_eq!(ok.map(|v| v.valid), Some(true), "{hash}");
+            let bad = service.verify("wrong".into(), Some(hash)).await.ok();
+            assert_eq!(bad.map(|v| v.valid), Some(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_waits_only_while_hashes_follow_each_other() {
+        let Ok(service) = PasswordService::with_params(2, 64, 1, 1).await else { panic!("init") };
+        let hash = async || assert!(service.hash("pw".into()).await.is_ok());
+        hash().await;
+        assert_eq!(service.memory.waiting(), 0, "a hash that comes alone leaves nothing");
+        hash().await;
+        assert_eq!(service.memory.waiting(), 1);
+        hash().await;
+        assert_eq!(service.memory.waiting(), 1, "the next one took what was there");
+        tokio::join!(hash(), hash());
+        assert!((1..=2).contains(&service.memory.waiting()), "one for each that ran at once");
+        let since = std::time::Instant::now();
+        while service.memory.waiting() > 0 {
+            assert!(since.elapsed() < memory::KEPT * 10, "it goes back to the system");
+            tokio::time::sleep(memory::KEPT / 10).await;
+        }
+        assert!(since.elapsed() > memory::KEPT / 2, "but it waits first");
+        hash().await;
+        assert_eq!(service.memory.waiting(), 0);
     }
 
     #[tokio::test]
