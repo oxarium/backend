@@ -3312,3 +3312,141 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     let r = site.call(&host, Method::GET, "/auth/v1/admin/audit", &[("authorization", &good)], None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+/// `signInWithOAuth`'s door (auth.md "Phase A provider calls (A6)"): `/authorize` checks what the
+/// app asks for and sends the browser to the sign-in host with a sealed flow, without a cookie
+/// of its own; the start there binds the flow to the browser and sends it on to the provider.
+#[tokio::test]
+async fn authorize_seals_the_apps_flow_and_the_start_sends_it_to_the_provider() {
+    // A provider origin of the tests: GitHub's authorization URL needs no round trip.
+    let site = site_with(|vars| {
+        vars.insert("AUTH_PROVIDER_ORIGIN".into(), "http://127.0.0.1:9".into());
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let providers = json!([
+        { "key": "github", "enabled": true, "client_id": "gh-client", "client_secret": "github-secret-value-1",
+          "app_scopes": ["repo"] },
+        { "key": "microsoft", "enabled": true, "client_id": "ms-app", "client_secret": "ms-secret-value-1" },
+    ]);
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": providers });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    let host = api_host(&site.a);
+    let (site, host) = (&site, host.as_str());
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let challenge = BASE64URL_NOPAD.encode(&[7u8; 32]);
+    let authorize = |query: String| {
+        let path = format!("/auth/v1/authorize?{query}");
+        async move { site.call(host, Method::GET, &path, &[], None).await }
+    };
+
+    // What an app may not ask: a 400 as JSON, and no redirect anywhere.
+    let ok = format!("provider=github&redirect_to={}", enc(CALLBACK));
+    for (query, code, message) in [
+        ("provider=gitlab".to_owned(), "validation_failed", "Unsupported provider: provider is not enabled"),
+        ("provider=microsoft".to_owned(), "validation_failed", "Unsupported provider: provider is not enabled"),
+        ("provider=".to_owned(), "validation_failed", "Unsupported provider: provider is not enabled"),
+        (
+            format!("provider=github&redirect_to={}", enc("https://evil.example/cb")),
+            "validation_failed",
+            "redirect_to is not one of the environment's redirect URIs",
+        ),
+        (
+            format!("{ok}&code_challenge={challenge}&code_challenge_method=plain"),
+            "validation_failed",
+            "code_challenge_method must be s256",
+        ),
+        (
+            format!("{ok}&code_challenge=short&code_challenge_method=s256"),
+            "validation_failed",
+            "code_challenge is not valid",
+        ),
+        (
+            format!("{ok}&scopes=admin:org"),
+            "validation_failed",
+            "Scope admin:org is not allowed for this provider: a workspace admin adds it to the provider's app_scopes",
+        ),
+        (format!("{ok}&state=mine"), "validation_failed", "A parameter of the provider's that is ours was sent"),
+        (
+            format!("{ok}&Redirect_URI=https://evil.example"),
+            "validation_failed",
+            "A parameter of the provider's that is ours was sent",
+        ),
+        (format!("{ok}&login_hint={}", "a".repeat(1100)), "validation_failed", "Too many parameters for the provider"),
+        (
+            format!("{}&{}", ok, (0..11).map(|i| format!("p{i}=v")).collect::<Vec<_>>().join("&")),
+            "validation_failed",
+            "Too many parameters for the provider",
+        ),
+        (
+            format!("provider=github&redirect_to={}", enc(&format!("{CALLBACK}?sb_flow_id=x"))),
+            "validation_failed",
+            "sb_flow_id is not valid",
+        ),
+    ] {
+        let r = authorize(query.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.text);
+        assert_eq!((r.body["error_code"].as_str(), r.body["msg"].as_str()), (None, None), "{query}: {}", r.text);
+        assert_eq!((r.body["code"].as_str(), r.body["message"].as_str()), (Some(code), Some(message)), "{query}");
+        assert!(r.headers.get("location").is_none() && r.headers.get("set-cookie").is_none(), "{query}");
+    }
+
+    // GoTrue's names: `azure` is our microsoft (not configured with a tenant here, but on).
+    let r = authorize(format!("provider=azure&redirect_to={}", enc(CALLBACK))).await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+    let to = r.headers["location"].to_str().unwrap();
+    assert!(to.starts_with(&format!("https://{HOST}/signin/microsoft/start?flow=")), "{to}");
+
+    // The flow: no cookie on the API host, not cached, to the sign-in host's start of this provider.
+    let query = format!(
+        "provider=github&redirect_to={}&scopes=repo+read:user&code_challenge={challenge}&code_challenge_method=s256\
+         &prompt=select_account&allow_signup=false",
+        enc(&format!("{CALLBACK}?sb_flow_id=flow-0123456789"))
+    );
+    let r = authorize(query).await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+    assert!(r.headers.get("set-cookie").is_none());
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let location = r.headers["location"].to_str().unwrap().to_owned();
+    let start = location.strip_prefix(&format!("https://{HOST}")).expect("the sign-in host").to_owned();
+    assert!(start.starts_with("/signin/github/start?flow="), "{start}");
+
+    // The start: 303 to GitHub with the app's scope and parameters, and the state in a cookie.
+    let r = site.call(HOST, Method::GET, &start, &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    assert_eq!(to.origin().ascii_serialization(), "http://127.0.0.1:9");
+    assert_eq!(to.path(), "/github.com/login/oauth/authorize");
+    let q: std::collections::HashMap<String, String> = to.query_pairs().into_owned().collect();
+    assert_eq!(q["scope"], "read:user user:email repo", "the record's scopes, then the app's: {to}");
+    assert_eq!((q["prompt"].as_str(), q["allow_signup"].as_str()), ("select_account", "false"));
+    assert_eq!(q["redirect_uri"], format!("https://{HOST}/signin/github/callback"));
+    assert_ne!(q["code_challenge"], challenge, "the app's challenge stays ours; GitHub gets its own");
+    assert_eq!(q.keys().filter(|k| *k == "state").count(), 1);
+    let cookies: Vec<&str> = r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert!(cookies.iter().any(|c| c.starts_with("__Host-oxa_pre=")), "{cookies:?}");
+    let pending = cookies.iter().find(|c| c.starts_with("__Host-oxa_g=")).expect("the state's cookie");
+    assert!(pending.contains("HttpOnly") && pending.contains("Secure"), "{pending}");
+    assert!(!pending.contains("select_account"), "the provider's parameters stay out of the cookie: {pending}");
+
+    // The flow is this provider's, unchanged, and fresh.
+    let flow = start.split_once("flow=").unwrap().1.to_owned();
+    let r = site.call(HOST, Method::GET, &format!("/signin/microsoft/start?flow={flow}"), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "another provider's start: {}", r.text);
+    let mut changed = flow.clone();
+    let last = changed.pop().unwrap();
+    changed.push(if last == 'A' { 'B' } else { 'A' });
+    let r = site.call(HOST, Method::GET, &format!("/signin/github/start?flow={changed}"), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a changed flow: {}", r.text);
+    assert!(r.headers.get("location").is_none());
+
+    // The project turns GitHub off: neither the door nor a flow begun before it gets through.
+    let set = json!({ "disabled_methods": ["github"] });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = authorize(format!("provider=github&redirect_to={}", enc(CALLBACK))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r = site.call(HOST, Method::GET, &start, &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.headers.get("location").is_none());
+}

@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::{Context, PasswordOutcome, Post, Recheck, check_password, context, post, signed_in, six_digits};
 use crate::crypto::{random_array, sha256};
 use crate::enduser::flow::{self, token_hash};
+use crate::enduser::gotrue::oauth::{self, AppFlow};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::{self, Callback, Configured, Pending, Person, STATE_TTL_S};
 use crate::enduser::store::{self, USER_JSON, User};
@@ -82,9 +83,11 @@ pub async fn start(State(state): State<AppState>, Path(key): Path<String>, ctx: 
         verifier,
         flow: c.sealed.clone(),
         issued_at: OffsetDateTime::now_utc().unix_timestamp(),
+        app: None,
     };
     let hint = c.flow.as_ref().and_then(|f| f.login_hint.as_deref());
-    let target = match configured.authorization(&state, &redirect_uri(&ctx, &key), &pending, hint).await {
+    let more = provider::More::default();
+    let target = match configured.authorization(&state, &redirect_uri(&ctx, &key), &pending, hint, &more).await {
         Ok(target) => target,
         Err(err) => {
             tracing::warn!(workspace = %ctx.tenant.workspace_id, provider = %key, error = %err, "provider start");
@@ -105,6 +108,70 @@ pub async fn start(State(state): State<AppState>, Path(key): Path<String>, ctx: 
     page.link(&target, &label);
     let document = page.render(&label, &ctx.brand(c.client.as_deref()));
     web::with_cookies(html_to(StatusCode::OK, document, &c.form_targets()), &[cookie])
+}
+
+/// `GET /signin/{key}/start?flow=…`: an app's flow from `/authorize`
+/// (auth.md "Phase A provider calls (A6)"). The cookie of [`start`], bound
+/// to this browser, then `303` to the provider: no form was submitted, so
+/// `form-action` does not hold the redirect.
+pub async fn app_start(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    ctx: Ctx,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if let Err(limited) = ctx.page_limit(&state) {
+        return limited;
+    }
+    let lang = ctx.lang(None);
+    let expired = || message_page(&ctx, None, lang, StatusCode::BAD_REQUEST, T::Expired);
+    if !crate::enduser::providers::is_key(&key) {
+        return AppError::not_found().into_response();
+    }
+    let q = pairs(query.as_deref().unwrap_or("").as_bytes()).unwrap_or_default();
+    let Some(mut app) = q.get("flow").and_then(|f| AppFlow::open(&ctx.macs, &key, f)) else {
+        return expired();
+    };
+    let found = async {
+        let Some(api) = oauth::app_host(&state, &ctx, &app).await? else { return Ok(None) };
+        let client = web::client_of(&state, &ctx, &api.project.project_ref).await?;
+        Ok::<_, AppError>(client.filter(|c| c.row.project_id == app.project))
+    };
+    let client = match found.await {
+        Ok(Some(client)) => client,
+        Ok(None) => return expired(),
+        Err(err) => return failure_page(&ctx, lang, err),
+    };
+    let Some(configured) = oauth::provider_on(&ctx.tenant, &client, &key) else {
+        return message_page(&ctx, Some(&*client), lang, StatusCode::BAD_REQUEST, T::BadRequest);
+    };
+    let made = (|| AppResult::Ok((ctx.pre_session()?, flow::new_token()?, flow::new_token()?, flow::new_token()?)))();
+    let Ok(((pre, pre_cookie), state_value, nonce, verifier)) = made else {
+        return failure_page(&ctx, lang, AppError::internal("random"));
+    };
+    // The provider's parameters go into its address, not into the cookie.
+    let extra = std::mem::take(&mut app.extra);
+    let pending = Pending {
+        key: key.clone(),
+        state: state_value,
+        nonce,
+        verifier,
+        flow: String::new(),
+        issued_at: OffsetDateTime::now_utc().unix_timestamp(),
+        app: Some(app),
+    };
+    let scopes = pending.app.as_ref().map(|a| a.scopes.clone()).unwrap_or_default();
+    let more = provider::More { scopes: &scopes, extra: &extra };
+    let target = match configured.authorization(&state, &redirect_uri(&ctx, &key), &pending, None, &more).await {
+        Ok(target) => target,
+        Err(err) => {
+            tracing::warn!(workspace = %ctx.tenant.workspace_id, provider = %key, error = %err, "provider start");
+            let text = crate::enduser::pages::t(lang, T::ProviderFailed).replace("{name}", &configured.record.name);
+            return web::message_text_page(&ctx, Some(&*client), lang, StatusCode::BAD_GATEWAY, &text);
+        }
+    };
+    let cookie = flow::google_cookie(&ctx.macs.seal_json(PENDING, &pre, &pending), STATE_TTL_S);
+    see_other(&target, &[pre_cookie, cookie])
 }
 
 /// `POST /signin/{key}/callback`: Apple's `form_post`. Cross-site, so the
@@ -160,6 +227,11 @@ pub async fn callback(
     let (Some(pre), Some(pending)) = (pre, pending.filter(fresh)) else {
         return expired();
     };
+    // An app's flow ends at the app, not on these pages; until that end is
+    // served, it ends here.
+    if pending.app.is_some() {
+        return expired();
+    }
     let given = q.get("state").map(String::as_str).unwrap_or("");
     if given.len() != pending.state.len() || !bool::from(given.as_bytes().ct_eq(pending.state.as_bytes())) {
         return expired();

@@ -59,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         // paths above and below win over `{key}`.
         .route("/signin/{key}", post(signin::provider::start))
         .route("/signin/{key}/callback", get(signin::provider::callback).post(signin::provider::callback_post))
+        .route("/signin/{key}/start", get(signin::provider::app_start))
         .route("/signin/provider/link", post(signin::provider::link_password))
         .route("/signin/provider/link/code", post(signin::provider::link_code))
         .route("/signin/provider/link/verify", post(signin::provider::link_verify))
@@ -214,7 +215,7 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
 
 /// The project and environment of an API host request, and its URI below
 /// the environment's prefix; `None` when nothing is served there.
-async fn api_lookup(
+pub(crate) async fn api_lookup(
     state: &AppState,
     label: &str,
     path: &str,

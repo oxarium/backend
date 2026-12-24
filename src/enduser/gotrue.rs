@@ -49,6 +49,7 @@ use crate::state::AppState;
 use crate::wsdb::{Conn, statement};
 
 pub mod admin;
+pub mod oauth;
 mod signup;
 mod user;
 
@@ -74,6 +75,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/v1/verify/link", post(link))
         .route("/auth/v1/user", get(user).put(user::update_user))
         .route("/auth/v1/reauthenticate", get(user::reauthenticate))
+        .route("/auth/v1/authorize", get(oauth::authorize))
         .route("/auth/v1/user/identities/{id}", axum::routing::delete(user::unlink_identity))
         .route("/auth/v1/logout", post(logout))
         .route("/auth/v1/.well-known/jwks.json", get(jwks))
@@ -95,12 +97,18 @@ pub fn routes() -> Router<AppState> {
 struct Error {
     status: StatusCode,
     code: &'static str,
-    msg: &'static str,
+    msg: std::borrow::Cow<'static, str>,
 }
 
 impl Error {
     const fn new(status: StatusCode, code: &'static str, msg: &'static str) -> Self {
-        Self { status, code, msg }
+        Self { status, code, msg: std::borrow::Cow::Borrowed(msg) }
+    }
+
+    /// `400 validation_failed` with a message made for the call (one that
+    /// names what was refused).
+    fn validation_owned(msg: String) -> Self {
+        Self { status: StatusCode::BAD_REQUEST, code: "validation_failed", msg: std::borrow::Cow::Owned(msg) }
     }
 
     const fn invalid_credentials() -> Self {
@@ -180,7 +188,7 @@ impl From<token::OAuthError> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut response = error_answer(self.status, self.code, self.msg.to_string(), None);
+        let mut response = error_answer(self.status, self.code, self.msg.into_owned(), None);
         match self.status {
             StatusCode::TOO_MANY_REQUESTS => {
                 response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("60"));

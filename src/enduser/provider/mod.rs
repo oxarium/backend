@@ -30,6 +30,14 @@ use crate::repo::enduser::ProviderRow;
 use crate::service::enduser_providers::{Field, secret_name};
 use crate::state::AppState;
 
+/// What an app's flow adds to the authorization request: scopes the
+/// workspace allows, and parameters of the provider's.
+#[derive(Default)]
+pub struct More<'a> {
+    pub scopes: &'a [String],
+    pub extra: &'a [(String, String)],
+}
+
 /// Every call to a provider ends after this long.
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// A provider's answer may be this large.
@@ -119,6 +127,9 @@ pub struct Pending {
     pub flow: String,
     #[serde(rename = "t")]
     pub issued_at: i64,
+    /// An app's flow (`signInWithOAuth`): the callback ends at the app.
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<crate::enduser::gotrue::oauth::AppFlow>,
 }
 
 /// The person a provider vouches for: the identity and what its word about
@@ -387,6 +398,7 @@ impl Configured {
         redirect_uri: &str,
         pending: &Pending,
         login_hint: Option<&str>,
+        more: &More<'_>,
     ) -> Result<String, Error> {
         let endpoint = match self.record.kind {
             Kind::Oidc => {
@@ -401,7 +413,13 @@ impl Configured {
         if target.scheme() != "https" && !self.stub(state, &target) {
             return Err(Error::unavailable("the authorization endpoint is not https"));
         }
-        let scope = self.record.scopes.iter().map(Cow::as_ref).collect::<Vec<&str>>().join(" ");
+        let mut scopes: Vec<&str> = self.record.scopes.iter().map(Cow::as_ref).collect();
+        for scope in more.scopes {
+            if !scopes.contains(&scope.as_str()) {
+                scopes.push(scope);
+            }
+        }
+        let scope = scopes.join(" ");
         {
             let mut query = target.query_pairs_mut();
             query
@@ -420,6 +438,11 @@ impl Configured {
             }
             if self.form_post() {
                 query.append_pair("response_mode", "form_post");
+            }
+            // An app's own parameters (`prompt`, `hd`, …), never one of ours:
+            // `/authorize` refused those.
+            for (name, value) in more.extra {
+                query.append_pair(name, value);
             }
         }
         Ok(target.into())
