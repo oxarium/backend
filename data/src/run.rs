@@ -45,7 +45,7 @@ pub struct Request<'a> {
     pub queue: Instant,
     pub deadline: Instant,
     /// Where the rows are charged as they arrive (the server's requests; not the loader's).
-    pub rows: Option<crate::budget::Rows<'a>>,
+    pub rows: Option<crate::budget::Room<'a>>,
 }
 
 /// What came back, and what the caller does with the schema cache.
