@@ -1,0 +1,10 @@
+//! The platform's own backup (self-host.md "The platform's own backup, and a lost server").
+//!
+//! [`format`] and [`key`] know nothing of S3 or the database: an object is written to any
+//! `Write` and read from any `Read`.
+
+pub mod format;
+pub mod key;
+
+pub use format::{Reader, Refused, Writer};
+pub use key::{KeyTextError, RecoveryKey};

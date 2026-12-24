@@ -31,6 +31,7 @@ pub mod netutil;
 pub mod outbound;
 pub mod password;
 pub mod platform;
+pub mod platform_backup;
 pub mod policy;
 pub mod pool;
 pub mod principal;
