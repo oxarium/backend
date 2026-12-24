@@ -165,6 +165,7 @@ mod tests {
             }],
             settings: Settings { schemas: vec!["public".to_owned()], max_rows: 1000, anon_exact_count: true },
             memory_bytes: 1 << 28,
+            pool_data: None,
         };
         Served { keys: vec![("k1".to_owned(), public.to_vec())], db }
     }
