@@ -64,6 +64,8 @@ pub struct Snapshot {
     pub build_time: Duration,
     /// Carries `roles.platform` entries.
     pub platform: bool,
+    /// Carries the Data API's two roles and `pool.data`.
+    pub data: bool,
 }
 
 pub struct RoutesHub {
@@ -73,6 +75,9 @@ pub struct RoutesHub {
     /// not reported a version that understands it (a new or rolled-back
     /// instance); built only when one asks.
     fallback: Mutex<Option<Arc<Snapshot>>>,
+    /// The same generation without the Data API's roles and `pool.data` (`roles.platform` as in
+    /// the shared one), for a router that understands `platform` but not these.
+    before_data: Mutex<Option<Arc<Snapshot>>>,
     /// Serializes rebuilds so a generation is built once.
     pub(crate) building: tokio::sync::Mutex<()>,
 }
@@ -83,6 +88,7 @@ impl Default for RoutesHub {
             generation: watch::channel(0).0,
             cache: Mutex::new(None),
             fallback: Mutex::new(None),
+            before_data: Mutex::new(None),
             building: tokio::sync::Mutex::new(()),
         }
     }
@@ -151,11 +157,24 @@ fn store_in(slot: &Mutex<Option<Arc<Snapshot>>>, snapshot: Arc<Snapshot>) {
 /// the whole database entry when it meets the unknown role.
 pub const PLATFORM_ROUTER_VERSION: (u64, u64, u64) = (0, 4, 0);
 
+/// The first DB router version with the `data` listener: it understands `roles.authenticator`,
+/// `roles.oxa_service` and `pool.data` (fleet-protocol.md "Data API service").
+pub const DATA_ROUTER_VERSION: (u64, u64, u64) = (0, 5, 0);
+
 /// Whether a reported `router_version` is at or above
-/// [`PLATFORM_ROUTER_VERSION`]. Anything that does not parse as
-/// `MAJOR.MINOR.PATCH` is not; a pre-release (`0.4.0-rc.1`) ranks below its
-/// release, as in SemVer, so it is not either.
+/// [`PLATFORM_ROUTER_VERSION`].
 pub fn understands_platform(version: &str) -> bool {
+    at_least(version, PLATFORM_ROUTER_VERSION)
+}
+
+/// Whether a reported `router_version` is at or above [`DATA_ROUTER_VERSION`].
+pub fn understands_data(version: &str) -> bool {
+    at_least(version, DATA_ROUTER_VERSION)
+}
+
+/// Anything that does not parse as `MAJOR.MINOR.PATCH` is not; a pre-release (`0.4.0-rc.1`) ranks
+/// below its release, as in SemVer, so it is not either.
+fn at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
     let (core, pre) = match version.split_once(['-', '+']) {
         Some((core, rest)) => (core, version.as_bytes().get(core.len()) == Some(&b'-') && !rest.is_empty()),
         None => (version, false),
@@ -175,7 +194,7 @@ pub fn understands_platform(version: &str) -> bool {
         return false;
     }
     let parsed = (major, minor, patch);
-    parsed > PLATFORM_ROUTER_VERSION || (parsed == PLATFORM_ROUTER_VERSION && !pre)
+    parsed > minimum || (parsed == minimum && !pre)
 }
 
 /// `roles.platform` may be sent only when there is at least one DB router
@@ -185,18 +204,30 @@ pub fn platform_ready(versions: &[Option<String>]) -> bool {
     !versions.is_empty() && versions.iter().all(|v| v.as_deref().is_some_and(understands_platform))
 }
 
+/// The same for the Data API's roles and `pool.data`.
+pub fn data_ready(versions: &[Option<String>]) -> bool {
+    !versions.is_empty() && versions.iter().all(|v| v.as_deref().is_some_and(understands_data))
+}
+
 /// Re-evaluates the `platform` gate from the routers' latest reports and,
 /// when it changed, bumps the generation (one statement) and wakes the
 /// waiting routers. Runs after each router report has committed, so the last
 /// router to upgrade sees every other report.
+/// The Data API's gate the same way.
 pub async fn refresh_platform_gate(state: &AppState) -> AppResult<()> {
     let versions = repo::databases::db_router_versions(&state.db, crate::db::ROUTER_WORKLOAD).await?;
     let ready = platform_ready(&versions);
+    let data = data_ready(&versions);
     let mut conn = state.db.acquire().await?;
     let changed = repo::databases::set_routes_platform(&mut conn, ready).await?;
+    let data_changed = repo::databases::set_routes_data(&mut conn, data).await?;
     conn.done();
     if let Some(generation) = changed {
         tracing::info!(platform = ready, generation, "DB routes: platform role gate changed");
+        state.databases.routes.publish(generation);
+    }
+    if let Some(generation) = data_changed {
+        tracing::info!(data, generation, "DB routes: Data API gate changed");
         state.databases.routes.publish(generation);
     }
     Ok(())
@@ -216,6 +247,9 @@ struct Pool {
     size: u32,
     max_clients: u32,
     platform: u32,
+    /// With the Data API on (and its gate open).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -278,6 +312,29 @@ struct Route {
     /// Traffic-control rules (#37); absent without.
     #[serde(skip_serializing_if = "Option::is_none")]
     traffic: Option<serde_json::Value>,
+    /// What the pool follows (tier, the node's CPUs, the running `max_connections`), for
+    /// `pool.data` once the credentials are in.
+    #[serde(skip)]
+    sizing: (DatabaseTier, Option<i64>, Option<i64>),
+}
+
+impl Route {
+    /// Both Data API roles in: `pool.data`, and the pool that leaves room for it. Only one (the
+    /// other being minted or removed): neither, so a router never serves half of it.
+    fn settle_data(&mut self, edition: crate::config::Edition) {
+        let present = spec::DATA_API_LOGINS.iter().filter(|r| self.roles.contains_key(**r)).count();
+        if present == spec::DATA_API_LOGINS.len() {
+            let (tier, cpu, running) = self.sizing;
+            let (size, platform, data) = crate::limits::database_pool_with_data(edition, tier, cpu, running);
+            self.pool.size = size;
+            self.pool.platform = platform;
+            self.pool.data = Some(data);
+        } else if present > 0 {
+            for role in spec::DATA_API_LOGINS {
+                self.roles.remove(role);
+            }
+        }
+    }
 }
 
 /// The response body, written one database at a time.
@@ -350,11 +407,12 @@ fn route_of(row: &repo::databases::RouteRow, edition: crate::config::Edition) ->
             // Never more than the running Postgres has room for (database.md "Self-hosted servers").
             let (size, platform) =
                 crate::limits::database_pool(edition, tier, row.node_cpu_millis, row.running_max_connections);
-            Pool { size, max_clients: spec::max_clients(edition, tier), platform }
+            Pool { size, max_clients: spec::max_clients(edition, tier), platform, data: None }
         },
         roles: BTreeMap::new(),
         logins: Vec::with_capacity(4),
         traffic: row.traffic.clone(),
+        sizing: (tier, row.node_cpu_millis, row.running_max_connections),
     }
 }
 
@@ -365,6 +423,7 @@ fn add_credential(
     route: &mut Route,
     row: repo::databases::RouteRow,
     with_platform: bool,
+    with_data: bool,
 ) -> AppResult<()> {
     let (Some(role), Some(key_id), Some(sealed), Some(iterations), Some(salt), Some(stored_key), Some(server_key)) = (
         row.role,
@@ -380,8 +439,10 @@ fn add_credential(
     if role == spec::PLATFORM_ROLE && !with_platform {
         return Ok(());
     }
-    // The Data API's logins: only for the Data API's own listener, which is not built yet.
-    if spec::DATA_API_LOGINS.contains(&role.as_str()) {
+    // The Data API's two roles: upstream keys for the routers' `data` listener only, once every
+    // router knows them.
+    let data_role = spec::DATA_API_LOGINS.contains(&role.as_str());
+    if data_role && !with_data {
         return Ok(());
     }
     let client_key = state.keyring.open(&key_id, &sealed, Aad::DbClientKey { database_id: row.id, role: &role })?;
@@ -413,8 +474,9 @@ fn add_credential(
         },
     );
     // `platform` has an upstream key (trusted mode on the `control`
-    // listener) and no login: nothing on the `pg` listener may use it.
-    if role == spec::PLATFORM_ROLE {
+    // listener) and no login: nothing on the `pg` listener may use it. The
+    // Data API's roles neither: only the `data` listener logs in with them.
+    if role == spec::PLATFORM_ROLE || data_role {
         return Ok(());
     }
     let mut login_scram = scram(iterations, &salt, &stored_key, &server_key);
@@ -431,14 +493,16 @@ fn add_credential(
 /// are streamed and each database is serialized as soon as it is complete,
 /// so memory is about one copy of the body (not rows + structs + body).
 /// `roles.platform` is included when the gate of this generation is open and
-/// `allow_platform`.
-async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
+/// `allow_platform`; the Data API's roles and `pool.data` likewise with `allow_data`.
+async fn build(state: &AppState, allow_platform: bool, allow_data: bool) -> AppResult<Snapshot> {
     let started = Instant::now();
     let hint = state.databases.routes.cached_len() + 64 * 1024;
     let mut conn = state.db.acquire().await?;
     let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let generation = repo::databases::routes_generation(&mut *tx).await?;
     let platform = allow_platform && repo::databases::routes_platform(&mut *tx).await?;
+    let data = allow_data && repo::databases::routes_data(&mut *tx).await?;
+    let edition = state.config.console.edition;
     let mut sessions: HashMap<Uuid, Vec<repo::databases::RouteSessionRow>> = HashMap::new();
     for session in repo::databases::route_sessions(&mut tx).await? {
         sessions.entry(session.database_id).or_default().push(session);
@@ -446,6 +510,7 @@ async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
     let mock = BASE64.encode(&state.databases.scram_mock);
     let mut out = Writer::new(generation, &mock, hint)?;
     let mut flush = |out: &mut Writer, mut route: Route| -> AppResult<()> {
+        route.settle_data(edition);
         for session in sessions.remove(&route.database_id).unwrap_or_default() {
             route.logins.push(Login {
                 user: session.login,
@@ -465,10 +530,10 @@ async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
                 if let Some(done) = current.take() {
                     flush(&mut out, done)?;
                 }
-                current = Some(route_of(&row, state.config.console.edition));
+                current = Some(route_of(&row, edition));
             }
             if let Some(route) = current.as_mut() {
-                add_credential(state, route, row, platform)?;
+                add_credential(state, route, row, platform, data)?;
             }
         }
         if let Some(done) = current.take() {
@@ -478,7 +543,7 @@ async fn build(state: &AppState, allow_platform: bool) -> AppResult<Snapshot> {
     tx.commit().await?;
     conn.done();
     let (body, databases) = out.finish();
-    Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed(), platform })
+    Ok(Snapshot { generation, body: Arc::new(body), databases, build_time: started.elapsed(), platform, data })
 }
 
 /// The snapshot for the current generation (built at most once per
@@ -493,7 +558,7 @@ pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
     if let Some(cached) = hub.cached(generation) {
         return Ok(cached);
     }
-    let built = Arc::new(build(state, true).await?);
+    let built = Arc::new(build(state, true, true).await?);
     tracing::debug!(
         generation = built.generation,
         databases = built.databases,
@@ -508,26 +573,30 @@ pub async fn snapshot(state: &AppState) -> AppResult<Arc<Snapshot>> {
 
 /// The snapshot for one router: without `roles.platform` when the shared one
 /// carries it and this router has not reported a version that understands
-/// it (it fetches routes before its first report).
+/// it (it fetches routes before its first report), and without the Data
+/// API's roles and `pool.data` in the same way.
 async fn snapshot_for(state: &AppState, router: Uuid) -> AppResult<Arc<Snapshot>> {
     let shared = snapshot(state).await?;
-    if !shared.platform {
+    if !shared.platform && !shared.data {
         return Ok(shared);
     }
     let version = repo::databases::router_version(&state.db, router).await?;
-    if version.as_deref().is_some_and(understands_platform) {
+    let platform_ok = !shared.platform || version.as_deref().is_some_and(understands_platform);
+    let data_ok = !shared.data || version.as_deref().is_some_and(understands_data);
+    if platform_ok && data_ok {
         return Ok(shared);
     }
     let hub = &state.databases.routes;
-    if let Some(cached) = cached_in(&hub.fallback, shared.generation) {
+    let slot = if platform_ok { &hub.before_data } else { &hub.fallback };
+    if let Some(cached) = cached_in(slot, shared.generation) {
         return Ok(cached);
     }
     let _guard = hub.building.lock().await;
-    if let Some(cached) = cached_in(&hub.fallback, shared.generation) {
+    if let Some(cached) = cached_in(slot, shared.generation) {
         return Ok(cached);
     }
-    let built = Arc::new(build(state, false).await?);
-    store_in(&hub.fallback, built.clone());
+    let built = Arc::new(build(state, platform_ok, false).await?);
+    store_in(slot, built.clone());
     Ok(built)
 }
 
@@ -680,6 +749,22 @@ mod tests {
         for old in ["0.3.0", "0.3.99", "0.4.0-rc.1", "0.4", "0.4.0.1", "v0.4.0", "", "x", "0.4.x", "-1.4.0"] {
             assert!(!understands_platform(old), "{old}");
         }
+    }
+
+    #[test]
+    fn data_router_versions_and_gate() {
+        for ok in ["0.5.0", "0.5.1", "1.0.0", "0.5.0+build"] {
+            assert!(understands_data(ok), "{ok}");
+        }
+        for old in ["0.4.0", "0.4.9", "0.5.0-rc.1", "", "x", "0.5"] {
+            assert!(!understands_data(old), "{old}");
+        }
+        let v = |s: &str| Some(s.to_owned());
+        assert!(!data_ready(&[]));
+        assert!(data_ready(&[v("0.5.0"), v("0.6.0")]));
+        assert!(!data_ready(&[v("0.5.0"), v("0.4.0")]), "one router without the data listener");
+        assert!(!data_ready(&[v("0.5.0"), None]));
+        assert!(platform_ready(&[v("0.4.0")]) && !data_ready(&[v("0.4.0")]));
     }
 
     #[test]

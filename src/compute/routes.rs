@@ -642,6 +642,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         databases: out.services,
         build_time: started.elapsed(),
         platform: false,
+        data: false,
     })
 }
 

@@ -5691,10 +5691,29 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_eq!(spec_role(&spec, "readonly")["bypass_rls"], true, "the console reads every row");
     assert!(spec_role(&spec, "app").get("bypass_rls").is_none());
     let first = spec["data_api"]["authenticator_verifier"].clone();
-    // The logins are not routed before the Data API's own listener.
+    // The two roles reach the routers only once every router has the `data` listener (an older
+    // one refuses the whole entry when it meets an unknown role), and never as a login.
     let routes = c.sync_routes().await;
     let text = route(&routes, &db_ref).to_string();
     assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "{text}");
+    let report = |version: &str| json!({ "router_version": version, "databases": [] });
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let text = route(&c.sync_routes().await, &db_ref).to_string();
+    assert!(!text.contains("authenticator") && !text.contains("oxa_service"), "no data listener yet: {text}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.5.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    let data_route = route(&routes, &db_ref);
+    for name in ["authenticator", "oxa_service"] {
+        let key = &data_route["roles"][name];
+        assert!(key["client_key"].is_string() && key["server_key"].is_string(), "{data_route}");
+        assert!(!data_route["logins"].as_array().unwrap().iter().any(|l| l["user"] == name), "{data_route}");
+    }
+    assert!(data_route["pool"]["data"].as_u64().is_some_and(|n| (4..=32).contains(&n)), "{data_route}");
+    c.sim.call("POST", "/agent/v1/router/report", Some(&report("0.4.0"))).await.assert(204, "");
+    let routes = c.sync_routes().await;
+    let rolled_back = route(&routes, &db_ref);
+    assert!(rolled_back["roles"].get("authenticator").is_none(), "rolled back: {rolled_back}");
+    assert!(rolled_back["pool"].get("data").is_none(), "{rolled_back}");
 
     // While the API serves here, what the roles hold decides: a grant made by hand (no event
     // trigger in this database) on a table without RLS is open, and a view whose
