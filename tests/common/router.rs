@@ -27,6 +27,7 @@ use serde_json::Value;
 use sqlx::{Connection, PgConnection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 
 use super::agent::cert_der;
@@ -73,6 +74,7 @@ pub struct FakeRouter {
     pub routes: Arc<Mutex<Value>>,
     pub seen: Arc<Mutex<Seen>>,
     pub connections: Arc<AtomicUsize>,
+    ended: Arc<Notify>,
     pub pg: PgTarget,
 }
 
@@ -87,6 +89,7 @@ impl FakeRouter {
             routes: Arc::new(Mutex::new(Value::Null)),
             seen: Arc::new(Mutex::new(Seen::default())),
             connections: Arc::new(AtomicUsize::new(0)),
+            ended: Arc::default(),
             pg: PgTarget::from_env(),
         }
     }
@@ -111,12 +114,14 @@ impl FakeRouter {
         let routes = self.routes.clone();
         let seen = self.seen.clone();
         let connections = self.connections.clone();
+        let ended = self.ended.clone();
         let pg = self.pg.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { continue };
                 let acceptor = acceptor.clone();
                 let (routes, seen, connections, pg) = (routes.clone(), seen.clone(), connections.clone(), pg.clone());
+                let ended = ended.clone();
                 tokio::spawn(async move {
                     connections.fetch_add(1, Ordering::SeqCst);
                     let Ok(tls) = acceptor.accept(tcp).await else { return };
@@ -127,10 +132,18 @@ impl FakeRouter {
                     if !control_plane {
                         return;
                     }
-                    let _ = serve(tls, routes, seen, pg).await;
+                    tokio::select! {
+                        _ = serve(tls, routes, seen, pg) => {}
+                        () = ended.notified() => {}
+                    }
                 });
             }
         });
+    }
+
+    /// Closes every open session, as a router does that is replaced.
+    pub fn end_sessions(&self) {
+        self.ended.notify_waiters();
     }
 
     /// Stores the routes snapshot the router agent fetched.

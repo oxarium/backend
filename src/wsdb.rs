@@ -192,6 +192,20 @@ struct Pool {
     counts: Arc<Counts>,
 }
 
+impl Pool {
+    /// An idle connection for the next caller. One that its other side ended meanwhile (the router
+    /// was replaced, the database restarted) would fail that caller: it is dropped, like one idle
+    /// for too long.
+    fn reuse(&self) -> Option<Idle> {
+        loop {
+            let mut idle = lock(&self.idle).pop()?;
+            if idle.since.elapsed() < IDLE_FOR && idle.wire.quiet() {
+                return Some(idle);
+            }
+        }
+    }
+}
+
 /// Round trips sent and transactions that wrote, since start: the cost of
 /// an operation (auth.md "Cost per operation") is the difference.
 #[derive(Default)]
@@ -302,15 +316,8 @@ impl WsDb {
             .await
             .map_err(|_| waited("connection of this workspace"))?
             .map_err(|_| DbError::Unavailable("pool closed".into()))?;
-        loop {
-            let reused = lock(&pool.idle).pop();
-            match reused {
-                Some(idle) if idle.since.elapsed() < IDLE_FOR => {
-                    return Ok(Conn { wire: Some(idle.wire), slot: Some(idle.slot), pool, permit: Some(permit) });
-                }
-                Some(_) => continue,
-                None => break,
-            }
+        if let Some(idle) = pool.reuse() {
+            return Ok(Conn { wire: Some(idle.wire), slot: Some(idle.slot), pool, permit: Some(permit) });
         }
         let slot = match self.total.clone().try_acquire_owned() {
             Ok(slot) => slot,
