@@ -41,7 +41,7 @@ pub async fn relay_workspace(state: &AppState, workspace_id: Uuid) -> AppResult<
     let mut conn = connect(state, workspace_id).await?;
     let mut moved = 0;
     loop {
-        let n = relay_wsdb(state, &mut conn, OutboxTable::Auth).await?;
+        let n = relay_wsdb(state, workspace_id, &mut conn, OutboxTable::Auth).await?;
         moved += n;
         if n < BATCH as usize {
             return Ok(moved);

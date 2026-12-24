@@ -50,8 +50,9 @@ pub const BATCH: i64 = 200;
 /// commits before the rows are deleted; after a crash in between the rows
 /// are moved again, and because an event's id is derived from the outbox
 /// row and the environment ([`event_id_for`]) the second copy is dropped.
-/// Returns how many rows were moved.
-pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) -> AppResult<usize> {
+/// Returns how many rows were moved. `workspace` is the one whose database
+/// `ws` is: a row that names a project of another workspace is dropped.
+pub async fn relay(state: &AppState, workspace: Uuid, ws: &mut PgConnection, table: OutboxTable) -> AppResult<usize> {
     let mut ws_tx = ws.begin().await?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, created_at, type, project_id, payload FROM {} \
@@ -64,7 +65,7 @@ pub async fn relay(state: &AppState, ws: &mut PgConnection, table: OutboxTable) 
     if rows.is_empty() {
         return Ok(0);
     }
-    enqueue_rows(state, &rows).await?;
+    enqueue_rows(state, workspace, &rows).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE id = ANY($1)", table.name())))
         .bind(&ids)
@@ -89,7 +90,12 @@ struct JsonRow {
 /// control plane reaches a Workspace DB in production: as `platform`
 /// through a DB router). Same rules: the control-plane commit comes first,
 /// then the rows are deleted.
-pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: OutboxTable) -> AppResult<usize> {
+pub async fn relay_wsdb(
+    state: &AppState,
+    workspace: Uuid,
+    ws: &mut crate::wsdb::Conn,
+    table: OutboxTable,
+) -> AppResult<usize> {
     ws.begin().await?;
     let rows: Vec<JsonRow> = ws
         .query(
@@ -116,7 +122,7 @@ pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: Out
             payload: r.payload,
         })
         .collect();
-    enqueue_rows(state, &rows).await?;
+    enqueue_rows(state, workspace, &rows).await?;
     let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
     ws.execute(
         &format!("DELETE FROM {} WHERE id = ANY(string_to_array($1, ',')::uuid[])", table.name()),
@@ -128,17 +134,22 @@ pub async fn relay_wsdb(state: &AppState, ws: &mut crate::wsdb::Conn, table: Out
 }
 
 /// Queues the events of outbox rows in one control-plane transaction.
-async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
+/// Only projects of `workspace` count, whose database the rows came from:
+/// a row naming another workspace's project is dropped, for audit and
+/// webhooks alike.
+async fn enqueue_rows(state: &AppState, workspace: Uuid, rows: &[Row]) -> AppResult<()> {
     use crate::enduser::gotrue::admin::audit;
     let projects: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
     let mut cp = state.db.begin().await?;
     // The admin calls' audit events go into the audit log, under the
     // workspace the control plane knows for their project.
     if rows.iter().any(|r| audit::is_audit(&r.event_type)) {
-        let owners: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT id, workspace_id FROM projects WHERE id = ANY($1)")
-            .bind(&projects)
-            .fetch_all(&mut *cp)
-            .await?;
+        let owners: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("SELECT id, workspace_id FROM projects WHERE id = ANY($1) AND workspace_id = $2")
+                .bind(&projects)
+                .bind(workspace)
+                .fetch_all(&mut *cp)
+                .await?;
         let audited: Vec<_> = rows
             .iter()
             .filter(|r| audit::is_audit(&r.event_type))
@@ -158,11 +169,14 @@ async fn enqueue_rows(state: &AppState, rows: &[Row]) -> AppResult<()> {
         audit::record_rows(&mut cp, &audited).await?;
     }
     // Every environment of the projects concerned, in one query.
-    let environments: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT id, project_id FROM environments WHERE project_id = ANY($1)")
-            .bind(&projects)
-            .fetch_all(&mut *cp)
-            .await?;
+    let environments: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT e.id, e.project_id FROM environments e JOIN projects p ON p.id = e.project_id \
+              WHERE e.project_id = ANY($1) AND p.workspace_id = $2",
+    )
+    .bind(&projects)
+    .bind(workspace)
+    .fetch_all(&mut *cp)
+    .await?;
     let empty = Value::Object(serde_json::Map::new());
     for row in rows {
         let Some(project_id) = row.project_id else {
