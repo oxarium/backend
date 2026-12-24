@@ -1,0 +1,153 @@
+//! A request with its retries against a real Postgres (`OXA_DATA_TEST_PG`, as `pg18.rs`; nothing
+//! tested without it): a broken connection (a read once more, a write not), statements that went
+//! bad, and the deadline's cancel.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use oxa_data::conn::{Conn, ConnError};
+use oxa_data::pipeline::Settings;
+use oxa_data::pool::{Dial, Pool};
+use oxa_data::run::{Cancel, Failure, Request, run};
+use oxa_data::wire::{data_row, frontend};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+
+const APP: &str = "oxa-run-test";
+
+struct Direct {
+    addr: String,
+    dials: AtomicUsize,
+}
+
+impl Dial for Direct {
+    type Stream = TcpStream;
+
+    async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
+        self.dials.fetch_add(1, Ordering::Relaxed);
+        let stream = TcpStream::connect(&self.addr).await?;
+        Conn::start(stream, &[("user", "postgres"), ("database", "postgres"), ("application_name", APP)]).await
+    }
+}
+
+/// A `CancelRequest` straight to Postgres (the service sends it through the router).
+struct DirectCancel {
+    addr: String,
+    sent: AtomicUsize,
+}
+
+impl Cancel for DirectCancel {
+    async fn cancel(&self, key: Bytes) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        let mut buf = BytesMut::new();
+        frontend::cancel_request(&mut buf, &key).unwrap();
+        let mut s = TcpStream::connect(&self.addr).await.unwrap();
+        s.write_all(&buf).await.unwrap();
+        s.flush().await.unwrap();
+    }
+}
+
+fn settings(read_only: bool) -> Settings<'static> {
+    Settings {
+        role: "none",
+        claims: "{}",
+        sub: "",
+        method: if read_only { "GET" } else { "POST" },
+        path: "/t",
+        headers: "{}",
+        cookies: "{}",
+        statement_timeout_ms: 10_000,
+        search_path: "run_test",
+        work_mem: "4MB",
+        read_only,
+    }
+}
+
+fn request(sql: &'static str, write: bool, within: Duration) -> Request<'static> {
+    Request { settings: settings(!write), sql, types: &[], params: &[], write, deadline: Instant::now() + within }
+}
+
+fn columns(ran: &oxa_data::run::Ran) -> usize {
+    data_row(&ran.outcome.rows[0]).unwrap().len()
+}
+
+#[tokio::test]
+async fn a_request_is_tried_again_only_where_that_is_safe() {
+    let Ok(addr) = std::env::var("OXA_DATA_TEST_PG") else {
+        eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
+        return;
+    };
+    let stream = TcpStream::connect(&addr).await.unwrap();
+    let mut admin = Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap();
+    let setup = "DROP SCHEMA IF EXISTS run_test CASCADE; CREATE SCHEMA run_test; \
+        CREATE TABLE run_test.t (a int); INSERT INTO run_test.t VALUES (1); \
+        CREATE FUNCTION run_test.dealloc() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$; \
+        CREATE SCHEMA IF NOT EXISTS _platform; \
+        CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:1'$$";
+    assert!(admin.simple(setup).await.unwrap().is_none(), "setup");
+    let pool = Pool::new(Direct { addr: addr.clone(), dials: AtomicUsize::new(0) }, 2);
+    let cancel = DirectCancel { addr: addr.clone(), sent: AtomicUsize::new(0) };
+    let dials = || pool_dials(&pool);
+    let second = Duration::from_secs(5);
+
+    // A plain read; the new connection's version comes with it.
+    let ran = run(&pool, &cancel, &request("SELECT * FROM t", false, second)).await.unwrap();
+    assert_eq!(ran.version.as_deref(), Some(&b"e:1"[..]));
+    assert_eq!(columns(&ran), 1);
+
+    // DDL in between: 0A000, statements dropped, sent once more on the same connection.
+    assert!(admin.simple("ALTER TABLE run_test.t ADD COLUMN b int").await.unwrap().is_none());
+    let ran = run(&pool, &cancel, &request("SELECT * FROM t", false, second)).await.unwrap();
+    assert!(ran.outcome.answered.is_ok(), "{:?}", ran.outcome.answered);
+    assert_eq!(columns(&ran), 2);
+    assert_eq!(dials(), 1, "the same connection");
+
+    // A function's DEALLOCATE ALL took the settings statement too: 26000, then once more.
+    let ran = run(&pool, &cancel, &request("SELECT dealloc()", false, second)).await.unwrap();
+    assert!(ran.outcome.answered.is_ok(), "{:?}", ran.outcome.answered);
+    let ran = run(&pool, &cancel, &request("SELECT * FROM t", false, second)).await.unwrap();
+    assert!(ran.outcome.answered.is_ok(), "after DEALLOCATE ALL: {:?}", ran.outcome.answered);
+    assert_eq!(dials(), 1, "still the same connection");
+
+    // The connection breaks after the request was sent: a read goes once more, then gives up.
+    let kill = "SELECT pg_terminate_backend(pg_backend_pid())";
+    let before = dials();
+    let lost = run(&pool, &cancel, &request(kill, false, second)).await;
+    assert!(matches!(lost, Err(Failure::Lost(_))), "{lost:?}");
+    assert_eq!(dials() - before, 2, "a read is sent twice");
+    // A write is not sent again: it may have committed.
+    let before = dials();
+    let lost = run(&pool, &cancel, &request(kill, true, second)).await;
+    assert!(matches!(lost, Err(Failure::Lost(_))), "{lost:?}");
+    assert_eq!(dials() - before, 1, "a write is sent once");
+
+    // The deadline: cancelled from outside although the statement timeout is longer.
+    let started = Instant::now();
+    let late = run(&pool, &cancel, &request("SELECT pg_sleep(5)", false, Duration::from_millis(300))).await;
+    assert!(matches!(late, Err(Failure::Deadline)), "{late:?}");
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert_eq!(cancel.sent.load(Ordering::Relaxed), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let busy = admin
+        .query_value(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = '{APP}' AND query LIKE '%pg_sleep%' AND state = 'active'"
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&busy[..], b"0", "the query ended and its connection is not handed on");
+    eprintln!("deadline: {took:?} from start to the answer");
+
+    admin.simple("DROP SCHEMA run_test CASCADE; DROP SCHEMA _platform CASCADE").await.unwrap();
+    admin.close().await.unwrap();
+}
+
+fn pool_dials(pool: &Pool<Direct>) -> usize {
+    pool.dialer().dials.load(Ordering::Relaxed)
+}

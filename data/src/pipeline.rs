@@ -164,6 +164,9 @@ pub struct Exchange {
     stage: Stage,
     /// `ParseComplete` messages seen in A: the statements that are now prepared.
     pub parsed: u8,
+    /// `CloseComplete` seen in A: the statement that made room is gone. After an error the server
+    /// skips the `Close` with the rest of the segment.
+    pub closed: bool,
     error: Option<Box<ServerError>>,
     b_clean: bool,
 }
@@ -176,7 +179,7 @@ impl Default for Exchange {
 
 impl Exchange {
     pub fn new() -> Self {
-        Self { stage: Stage::A(0), parsed: 0, error: None, b_clean: true }
+        Self { stage: Stage::A(0), parsed: 0, closed: false, error: None, b_clean: true }
     }
 
     /// Whether segment B has ended.
@@ -215,7 +218,11 @@ impl Exchange {
                 self.parsed += 1;
                 Ok(Step::Nothing)
             }
-            (Stage::A(_), b'2' | b'3') => Ok(Step::Nothing),
+            (Stage::A(_), b'2') => Ok(Step::Nothing),
+            (Stage::A(_), b'3') => {
+                self.closed = true;
+                Ok(Step::Nothing)
+            }
             // The settings statement's one row.
             (Stage::A(0), b'D') => Ok(Step::Nothing),
             (Stage::A(1), b'D') => Ok(Step::Row(m.body.clone())),

@@ -79,6 +79,10 @@ pub struct Outcome {
     /// Segment B ended cleanly: the connection may serve again.
     pub clean: bool,
     pub schema_changed: bool,
+    /// The planned statement's `Parse` completed (it was sent and is prepared now).
+    pub parsed: bool,
+    /// The `Close` sent in front of it completed.
+    pub closed: bool,
 }
 
 pub struct Conn<S> {
@@ -149,7 +153,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         crate::pipeline::write(&mut self.wbuf, self.settings_prepared, settings, statement, params)?;
         self.flush().await?;
         let mut x = Exchange::new();
-        let mut out = Outcome { rows: Vec::new(), tag: None, answered: Ok(()), clean: false, schema_changed: false };
+        let mut out = Outcome {
+            rows: Vec::new(),
+            tag: None,
+            answered: Ok(()),
+            clean: false,
+            schema_changed: false,
+            parsed: false,
+            closed: false,
+        };
+        let settings_parse = u8::from(!self.settings_prepared);
         while !x.done() {
             let m = self.recv().await?;
             match x.on(&m)? {
@@ -165,6 +178,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         if !self.settings_prepared && x.parsed > 0 {
             self.settings_prepared = true;
         }
+        out.parsed = statement.prepare && x.parsed > settings_parse;
+        out.closed = x.closed;
         Ok(out)
     }
 

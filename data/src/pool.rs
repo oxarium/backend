@@ -170,6 +170,11 @@ impl<D: Dial> Pool<D> {
         (self.size - self.places.available_permits()).saturating_sub(idle)
     }
 
+    /// What opens its connections.
+    pub fn dialer(&self) -> &D {
+        &self.dial
+    }
+
     /// Idle connections now.
     pub fn idle(&self) -> usize {
         lock(&self.idle).len()

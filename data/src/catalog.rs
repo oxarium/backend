@@ -79,6 +79,55 @@ SELECT pg_catalog.json_build_object(
                  LEFT JOIN uq ON uq.indrelid OPERATOR(pg_catalog.=) r.oid), '[]'::pg_catalog.json),
   'foreign_keys', COALESCE((SELECT fks FROM fk), '[]'::pg_catalog.json))::pg_catalog.text";
 
+/// The `statement_timeout` that each of the three roles sets for itself (`ALTER ROLE … SET`, in this
+/// database or in all), as one JSON object `{role: value}`; a role without one is left out.
+pub const ROLE_TIMEOUTS_SQL: &str = "\
+SELECT COALESCE(pg_catalog.json_object_agg(r.rolname, t.value), '{}'::pg_catalog.json)::pg_catalog.text
+  FROM pg_catalog.pg_roles r
+  CROSS JOIN LATERAL (
+    SELECT pg_catalog.substr(c, 19) AS value
+      FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) c
+     WHERE s.setrole OPERATOR(pg_catalog.=) r.oid
+       AND s.setdatabase IN (0, (SELECT d.oid FROM pg_catalog.pg_database d
+                                  WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()))
+       AND pg_catalog.starts_with(c, 'statement_timeout=')
+     ORDER BY s.setdatabase DESC LIMIT 1) t
+ WHERE r.rolname IN ('anon', 'authenticated', 'service_role')";
+
+/// A `statement_timeout` value as Postgres reads it (no unit: milliseconds), in milliseconds.
+/// `None` for what cannot be read.
+pub fn timeout_ms(value: &str) -> Option<u64> {
+    let v = value.trim().trim_matches('\'').trim();
+    let split = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
+    let (number, unit) = v.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let ms = match unit.trim() {
+        "" | "ms" => number,
+        "us" => number / 1000.0,
+        "s" => number * 1000.0,
+        "min" => number * 60_000.0,
+        "h" => number * 3_600_000.0,
+        "d" => number * 86_400_000.0,
+        _ => return None,
+    };
+    // Postgres rounds to whole milliseconds; anything below one millisecond but above zero is one.
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    let rounded = ms.round();
+    Some(if rounded < 1.0 && ms > 0.0 { 1 } else { rounded.min(u64::MAX as f64) as u64 })
+}
+
+/// The statement timeout of a request: the role's own replaces the default; never more than the
+/// project's deadline (`0`, none, means the deadline).
+pub fn statement_timeout_ms(role_own: Option<u64>, default_ms: u64, deadline_ms: u64) -> u64 {
+    match role_own {
+        Some(0) => deadline_ms,
+        Some(ms) => ms.min(deadline_ms),
+        None => default_ms.min(deadline_ms),
+    }
+}
+
 /// The exposed schemas of a setting that may be asked for: the system's are never among them.
 pub fn exposed(schemas: &[String]) -> Vec<String> {
     schemas.iter().filter(|s| !s.starts_with("pg_") && !SYSTEM_SCHEMAS.contains(&s.as_str())).cloned().collect()
@@ -143,7 +192,24 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{build, exposed};
+    use super::{build, exposed, statement_timeout_ms, timeout_ms};
+
+    #[test]
+    fn role_timeouts_are_read_as_postgres_reads_them() {
+        assert_eq!(timeout_ms("10s"), Some(10_000));
+        assert_eq!(timeout_ms("2500"), Some(2500));
+        assert_eq!(timeout_ms("1.5s"), Some(1500));
+        assert_eq!(timeout_ms("1min"), Some(60_000));
+        assert_eq!(timeout_ms("500us"), Some(1));
+        assert_eq!(timeout_ms("0"), Some(0));
+        assert_eq!(timeout_ms("'5s'"), Some(5000));
+        assert_eq!(timeout_ms("5 parsecs"), None);
+        assert_eq!(timeout_ms(""), None);
+        assert_eq!(statement_timeout_ms(Some(10_000), 3000, 60_000), 10_000, "the role's own replaces the default");
+        assert_eq!(statement_timeout_ms(Some(120_000), 3000, 60_000), 60_000, "never past the deadline");
+        assert_eq!(statement_timeout_ms(Some(0), 3000, 60_000), 60_000, "off means the deadline");
+        assert_eq!(statement_timeout_ms(None, 3000, 60_000), 3000);
+    }
 
     #[test]
     fn the_catalogue_answer_becomes_the_cache() {

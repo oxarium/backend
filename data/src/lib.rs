@@ -8,9 +8,9 @@
 //! The statement then goes to the database: `wire` is the protocol's framing, `pipeline` one
 //! request's exchange (pure as well), `catalog` the schema cache's loader, `statements` what a
 //! connection has prepared, `conn` a connection through a DB router, `pool` the connections of a
-//! database and login. Who calls: `snapshot` (the addresses served and their keys), `jws` (the
-//! token check, shared with the backend by path) and `token` (the role); `tls` the fleet's
-//! certificates.
+//! database and login, `run` one request with what may be tried again. Who calls: `snapshot` (the
+//! addresses served and their keys), `jws` (the token check, shared with the backend by path) and
+//! `token` (the role); `tls` the fleet's certificates.
 
 pub mod catalog;
 pub mod conn;
@@ -19,6 +19,7 @@ pub mod parse;
 pub mod pipeline;
 pub mod plan;
 pub mod pool;
+pub mod run;
 pub mod schema;
 pub mod snapshot;
 pub mod statements;
