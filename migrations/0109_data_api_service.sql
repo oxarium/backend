@@ -94,3 +94,45 @@ CREATE TRIGGER data_generation_data_api_state AFTER UPDATE OF postgres ON instan
 DROP TRIGGER IF EXISTS data_generation_routers ON instances;
 CREATE TRIGGER data_generation_routers AFTER INSERT OR DELETE ON instances
     FOR EACH ROW EXECUTE FUNCTION data_generation_bump_router();
+
+-- The HTTP routers' snapshot names the `data` platform service (its instances as upstreams) and,
+-- on the API hosts of projects with the API on, the paths `/rest/v1` and `/preview/<name>/rest/v1`
+-- of each preview with a database. What changes them moves the HTTP routes generation, whoever
+-- wrote it: the setting, a database coming or going, an instance of `data` changing.
+CREATE OR REPLACE FUNCTION http_routes_bump() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    g bigint;
+BEGIN
+    UPDATE fleet_state SET http_routes_generation = http_routes_generation + 1 RETURNING http_routes_generation INTO g;
+    PERFORM pg_notify('oxarium_http_routes', g::text);
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION http_routes_bump_data_instance() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    g bigint;
+BEGIN
+    IF EXISTS (SELECT 1 FROM system_workloads w
+                WHERE w.id = COALESCE(NEW.workload_id, OLD.workload_id) AND w.name = 'data') THEN
+        UPDATE fleet_state SET http_routes_generation = http_routes_generation + 1 RETURNING http_routes_generation INTO g;
+        PERFORM pg_notify('oxarium_http_routes', g::text);
+    END IF;
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS http_routes_data_api ON project_data_api;
+CREATE TRIGGER http_routes_data_api AFTER INSERT OR UPDATE OF enabled OR DELETE ON project_data_api
+    FOR EACH STATEMENT EXECUTE FUNCTION http_routes_bump();
+DROP TRIGGER IF EXISTS http_routes_databases ON databases;
+CREATE TRIGGER http_routes_databases AFTER INSERT OR UPDATE OF deleted_at OR DELETE ON databases
+    FOR EACH STATEMENT EXECUTE FUNCTION http_routes_bump();
+DROP TRIGGER IF EXISTS http_routes_data_instances ON instances;
+CREATE TRIGGER http_routes_data_instances AFTER INSERT OR DELETE ON instances
+    FOR EACH ROW EXECUTE FUNCTION http_routes_bump_data_instance();
+DROP TRIGGER IF EXISTS http_routes_data_instance_state ON instances;
+CREATE TRIGGER http_routes_data_instance_state AFTER UPDATE OF state, address, healthy ON instances
+    FOR EACH ROW WHEN (OLD.state IS DISTINCT FROM NEW.state OR OLD.address IS DISTINCT FROM NEW.address
+                       OR OLD.healthy IS DISTINCT FROM NEW.healthy)
+    EXECUTE FUNCTION http_routes_bump_data_instance();

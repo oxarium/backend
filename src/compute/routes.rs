@@ -96,6 +96,9 @@ struct HostEntry {
     service_id: Uuid,
     certificate_id: Option<Uuid>,
     redirect_to: Option<String>,
+    /// Path routes of this host alone (the Data API's on a project's API host); else those of
+    /// its service.
+    paths: Vec<PathRoute>,
 }
 
 /// The id of the auth runtime's platform service (fixed: routers key their
@@ -178,6 +181,70 @@ fn platform_service(
             .map(|a| PlatformUpstream { address: a.ip().to_string(), port: a.port(), state: "running", wake_url: None })
             .collect(),
     }
+}
+
+/// The id of the Data API's platform service (`oxa-data`).
+pub const DATA_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_6461_7461_0001);
+/// fleet-protocol.md "Data API service": 1 MiB, and 30 s because the database may have to wake.
+const DATA_MAX_BODY_BYTES: u64 = 1024 * 1024;
+const DATA_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
+
+fn data_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
+    platform_service(DATA_SERVICE_ID, "data", upstreams, DATA_MAX_BODY_BYTES, DATA_RESPONSE_HEAD_TIMEOUT_S)
+}
+
+/// The running instances of the workload `data`, at their HTTP port.
+async fn data_upstreams(conn: &mut sqlx::PgConnection) -> Result<Vec<std::net::SocketAddr>, sqlx::Error> {
+    let addresses: Vec<String> = sqlx::query_scalar(
+        "SELECT i.address FROM instances i JOIN system_workloads w ON w.id = i.workload_id \
+          WHERE w.name = $1 AND i.state = 'running' AND i.address IS NOT NULL ORDER BY i.id",
+    )
+    .bind(crate::service::data_workload::WORKLOAD)
+    .fetch_all(conn)
+    .await?;
+    Ok(addresses
+        .iter()
+        .filter_map(|a| a.split('/').next()?.parse::<std::net::IpAddr>().ok())
+        .map(|ip| std::net::SocketAddr::new(ip, crate::service::data_workload::PORT))
+        .collect())
+}
+
+/// `<label>.<apps_domain>` → its Data API paths, for every project that has the API on and whose
+/// host is served (sign-in on, not suspended): `/rest/v1`, and `/preview/<name>/rest/v1` of each
+/// preview (not suspended) with a database.
+async fn data_api_paths(
+    conn: &mut sqlx::PgConnection,
+    apps_domain: &str,
+) -> Result<std::collections::HashMap<String, Vec<PathRoute>>, sqlx::Error> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT l.label, coalesce((SELECT array_agg(e.name ORDER BY e.name) FROM environments e \
+                  WHERE e.project_id = p.id AND e.kind = 'preview' AND e.suspended_at IS NULL \
+                    AND EXISTS (SELECT 1 FROM databases d WHERE d.environment_id = e.id \
+                                   AND d.kind = 'project' AND d.deleted_at IS NULL)), '{}') \
+           FROM projects p \
+           JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
+           JOIN project_data_api s ON s.project_id = p.id AND s.enabled \
+          CROSS JOIN LATERAL (VALUES (p.ref), (p.api_label)) AS l(label) \
+          WHERE p.suspended_at IS NULL AND l.label IS NOT NULL",
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut out = std::collections::HashMap::new();
+    for (label, previews) in rows {
+        if !crate::enduser::is_api_label(&label) {
+            continue;
+        }
+        let mut paths = vec![PathRoute { prefix: "/rest/v1".to_owned(), service_id: DATA_SERVICE_ID }];
+        // A name the API host would not resolve gets no path (enduser::api_preview).
+        paths.extend(
+            previews
+                .into_iter()
+                .filter(|n| n.len() <= 63 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+                .map(|name| PathRoute { prefix: format!("/preview/{name}/rest/v1"), service_id: DATA_SERVICE_ID }),
+        );
+        out.insert(format!("{label}.{apps_domain}"), paths);
+    }
+    Ok(out)
 }
 
 /// A service as the mount rules see it.
@@ -344,7 +411,13 @@ impl Writer {
             let kind = EnvironmentKind::parse(env.1).unwrap_or(EnvironmentKind::Preview);
             let hostname = hostnames::hostname(&service.name, env.0, kind, project_ref, &self.apps_domain);
             let certificate_id = self.certificate_for(&hostname);
-            self.hosts.push(HostEntry { hostname, service_id: service.id, certificate_id, redirect_to: None });
+            self.hosts.push(HostEntry {
+                hostname,
+                service_id: service.id,
+                certificate_id,
+                redirect_to: None,
+                paths: Vec::new(),
+            });
         }
         Ok(())
     }
@@ -523,6 +596,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     }
     // The auth runtime behind the sign-in hosts, when sign-in is usable.
     let mut comma = out.services > 0;
+    let mut data_paths: std::collections::HashMap<String, Vec<PathRoute>> = std::collections::HashMap::new();
     let sign_in = match (state.config.auth_enabled(), state.config.auth.domain.as_deref()) {
         (true, Some(domain)) if !state.config.auth.upstreams.is_empty() => {
             if std::mem::replace(&mut comma, true) {
@@ -541,6 +615,14 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
                         .filter(|label| crate::enduser::is_api_label(label))
                         .map(|label| format!("{label}.{apps_domain}")),
                 );
+                // The Data API under the API hosts of projects that have it on, served by the
+                // `data` instances (fleet-protocol.md "Data API service").
+                data_paths = data_api_paths(&mut tx, apps_domain).await?;
+                if !data_paths.is_empty() {
+                    out.body.push(b',');
+                    let upstreams = data_upstreams(&mut tx).await?;
+                    serde_json::to_writer(&mut out.body, &data_service(&upstreams)).map_err(AppError::internal)?;
+                }
             }
             hosts
         }
@@ -564,18 +646,25 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
     out.body.extend_from_slice(b"]");
     for hostname in sign_in {
         let certificate_id = out.certificate_for(&hostname);
-        out.hosts.push(HostEntry { hostname, service_id: AUTH_SERVICE_ID, certificate_id, redirect_to: None });
+        let paths = data_paths.remove(&hostname).unwrap_or_default();
+        out.hosts.push(HostEntry { hostname, service_id: AUTH_SERVICE_ID, certificate_id, redirect_to: None, paths });
     }
     if let Some(hostname) = console {
         let certificate_id = out.certificate_for(&hostname);
-        out.hosts.push(HostEntry { hostname, service_id: CONSOLE_SERVICE_ID, certificate_id, redirect_to: None });
+        out.hosts.push(HostEntry {
+            hostname,
+            service_id: CONSOLE_SERVICE_ID,
+            certificate_id,
+            redirect_to: None,
+            paths: Vec::new(),
+        });
     }
     // Custom domains of services that are in the snapshot.
     for (hostname, runtime_id, certificate_id, redirect_to) in custom_hosts {
         if !out.public.contains(&runtime_id) {
             continue;
         }
-        out.hosts.push(HostEntry { hostname, service_id: runtime_id, certificate_id, redirect_to });
+        out.hosts.push(HostEntry { hostname, service_id: runtime_id, certificate_id, redirect_to, paths: Vec::new() });
     }
     let mut paths = path_routes(&routed, &mounts);
     if registry.is_some() {
@@ -591,6 +680,7 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         }
         // A redirecting host never serves, so it carries no path routes.
         let routes = match host.redirect_to {
+            None if !host.paths.is_empty() => host.paths.as_slice(),
             None => paths.get(&host.service_id).map_or(&[][..], Vec::as_slice),
             Some(_) => &[][..],
         };

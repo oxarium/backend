@@ -4641,6 +4641,37 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
     let api_host = format!("{}.{APPS_DOMAIN}", c.project_ref(project).await);
     let api_route = routes.host(&api_host).unwrap_or_else(|| panic!("no API host: {routes:?}"));
     assert_eq!(api_route["service_id"], auth["id"]);
+    assert!(api_route.get("paths").is_none(), "no Data API yet: {api_route}");
+    assert!(routes.0["services"].as_array().unwrap().iter().all(|s| s["platform"] != "data"), "{routes:?}");
+
+    // The Data API on (written straight, as the setting's PATCH would): its platform service, and
+    // `/rest/v1` of the project's API host goes to it; the sign-in host stays as it was. A preview
+    // without a database gets no path.
+    app.create_environment(owner, project, "pr-1").await;
+    let mut conn = app.owner_db.acquire().await.unwrap();
+    let row = oxarium_backend::repo::data_api::DataApiRow {
+        enabled: true,
+        server_bypasses_rls: Some(false),
+        ..oxarium_backend::repo::data_api::DataApiRow::defaults(project)
+    };
+    oxarium_backend::repo::data_api::put(&mut conn, &row).await.unwrap();
+    drop(conn);
+    let on = c.router.snapshot().await;
+    assert!(on.generation() > routes.generation(), "the setting moves the HTTP routes");
+    let data = on.0["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["platform"] == "data")
+        .unwrap_or_else(|| panic!("no data service: {on:?}"))
+        .clone();
+    assert_eq!(data["upstreams"], json!([]), "no data instance placed here");
+    assert_eq!(data["limits"]["max_body_bytes"], 1024 * 1024);
+    assert_eq!(data["limits"]["response_head_timeout_s"], 30);
+    let api_route = on.host(&api_host).unwrap_or_else(|| panic!("no API host: {on:?}"));
+    assert_eq!(api_route["service_id"], auth["id"]);
+    assert_eq!(api_route["paths"], json!([{ "prefix": "/rest/v1", "service_id": data["id"] }]));
+    assert!(on.host(&sign_in).unwrap().get("paths").is_none());
     let service = app.get(&format!("/v1/projects/{project}/services"), owner).await;
     let api_config =
         service.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "api").unwrap()["config"].clone();
