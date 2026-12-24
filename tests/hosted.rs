@@ -15,6 +15,8 @@ use data_encoding::{BASE64, BASE64URL_NOPAD};
 use http::{Method, StatusCode};
 use oxarium_backend::enduser::keys::KeyKind;
 use oxarium_backend::enduser::project_key_set;
+use oxarium_backend::repo::data_api::{self, DataApiRow};
+use oxarium_backend::service::data_revocations;
 use serde_json::{Value, json};
 use two_projects::{Answer, CALLBACK, EMAIL, PASSWORD, Site, claims_of, issuer, site};
 use uuid::Uuid;
@@ -653,6 +655,88 @@ async fn nobody_signs_in_again_when_an_app_moves() {
             assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         }
     }
+    hosted.site.stack.teardown().await;
+}
+
+/// What a preview's code does with its visitors' tokens ends nothing that they hold elsewhere: neither the single
+/// sign-on of the pages nor production's tokens, which hang on the same session. The Data API hears that much.
+#[tokio::test]
+async fn a_preview_signs_nobody_out_of_production() {
+    let hosted = hosted().await;
+    let (site, shop, pr_7, peer) = (&hosted.site, &hosted.shop, &hosted.pr_7, "198.51.100.74:40000");
+    let app = &site.stack.app;
+    let row = DataApiRow { enabled: true, server_bypasses_rls: Some(false), ..DataApiRow::defaults(site.a_id) };
+    data_api::put(&mut *app.owner_db.acquire().await.unwrap(), &row).await.unwrap();
+    data_revocations::refresh(&app.state).await;
+    // The entries since the last time, for one session.
+    let told = || async {
+        sqlx::query_as::<_, (Uuid, Vec<Uuid>, Option<String>)>(
+            "WITH gone AS (DELETE FROM data_revocations RETURNING *) \
+             SELECT project_id, session_ids, env FROM gone ORDER BY seq",
+        )
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap()
+    };
+    // An old refresh token is theft half a minute after its rotation.
+    let later = || async {
+        let mut admin = site.stack.admin().await;
+        sqlx::query("UPDATE auth_private.refresh_tokens SET rotated_at = rotated_at - interval '31 seconds'")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        admin.close().await.ok();
+    };
+
+    let mut browser = Browser::new(site, peer);
+    let tokens = browser.tokens(shop).await;
+    let session = text(&claims_of(text(&tokens, "access_token")), "sid").to_owned();
+    let session_id = Uuid::parse_str(&session).unwrap();
+    let mut productions = text(&tokens, "refresh_token").to_owned();
+    for way in ["local", "others", "global", "an old refresh token"] {
+        let tokens = browser.tokens(pr_7).await;
+        let (access, mut refresh) = (text(&tokens, "access_token"), text(&tokens, "refresh_token").to_owned());
+        assert_eq!(claims_of(access)["sid"], session.as_str(), "{way}: the same single sign-on");
+        if way == "an old refresh token" {
+            let r = pr_7.token(site, peer, &refreshing(&refresh)).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            let old = std::mem::replace(&mut refresh, text(&r.body, "refresh_token").to_owned());
+            later().await;
+            let r = pr_7.token(site, peer, &refreshing(&old)).await;
+            assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"));
+        } else {
+            let (host, path) = split(&pr_7.at(&format!("/logout?scope={way}")));
+            let asks = bearer(access);
+            let headers = [("apikey", pr_7.client.as_str()), ("authorization", asks.as_str())];
+            let r = site.call_from(peer, &host, Method::POST, &path, &headers, None).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{way}: {}", r.text);
+        }
+        // Nobody else is signed in at the preview, so `others` finds nothing.
+        let (left, entries) = match way {
+            "others" => (StatusCode::OK, vec![]),
+            _ => (StatusCode::BAD_REQUEST, vec![(site.a_id, vec![session_id], Some("preview".to_owned()))]),
+        };
+        let r = pr_7.token(site, peer, &refreshing(&refresh)).await;
+        assert_eq!(r.status, left, "{way}: the preview's own: {}", r.text);
+        assert_eq!(told().await, entries, "{way}");
+        assert!(browser.is_signed_in(shop).await, "{way}: the single sign-on");
+        let r = shop.token(site, peer, &refreshing(&productions)).await;
+        assert_eq!(r.status, StatusCode::OK, "{way}: production's: {}", r.text);
+        productions = text(&r.body, "refresh_token").to_owned();
+    }
+
+    // Production's old one ends the session, and with it what hangs on it.
+    let previews = browser.tokens(pr_7).await;
+    let r = shop.token(site, peer, &refreshing(&productions)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    later().await;
+    let r = shop.token(site, peer, &refreshing(&productions)).await;
+    assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"));
+    assert!(!browser.is_signed_in(shop).await);
+    let r = pr_7.token(site, peer, &refreshing(text(&previews, "refresh_token"))).await;
+    assert_eq!((r.status.as_u16(), text(&r.body, "error")), (400, "invalid_grant"));
+    let entry = |env: Option<&str>| (site.a_id, vec![session_id], env.map(str::to_owned));
+    assert_eq!(told().await, [entry(Some("production")), entry(None)]);
     hosted.site.stack.teardown().await;
 }
 

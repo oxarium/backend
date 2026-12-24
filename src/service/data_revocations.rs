@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use crate::domain::EnvironmentKind;
 use crate::enduser::token::TOKEN_TTL_S;
 use crate::state::AppState;
 
@@ -100,18 +101,19 @@ pub async fn refresh(state: &AppState) {
 }
 
 enum Entry {
-    Sessions(Scope, Arc<[Uuid]>),
+    Sessions(Scope, Option<EnvironmentKind>, Arc<[Uuid]>),
     Account(Uuid, Uuid),
 }
 
 /// Sessions ended (sign-out, a new password, a reused refresh token, ended on the account page or in
-/// the console): `oxa-data` refuses their tokens issued up to now. Call it after the change is
-/// committed, with the ids the statement returned.
-pub async fn sessions_ended(state: &AppState, scope: Scope, session_ids: &[Uuid]) {
+/// the console): `oxa-data` refuses their tokens issued up to now, with `env` only those of that
+/// kind of environment: a preview ends what was signed in there, and production's tokens may hang
+/// on the same session. Call it after the change is committed, with the ids the statement returned.
+pub async fn sessions_ended(state: &AppState, scope: Scope, env: Option<EnvironmentKind>, session_ids: &[Uuid]) {
     if session_ids.is_empty() || !state.data_on.may_have(scope) {
         return;
     }
-    record(state, Entry::Sessions(scope, session_ids.into())).await;
+    record(state, Entry::Sessions(scope, env, session_ids.into())).await;
 }
 
 /// An account is banned or deleted: every token of it issued up to now is refused. Call it before
@@ -170,23 +172,25 @@ async fn retry(state: &AppState, entry: &Entry) {
 async fn write(state: &AppState, entry: &Entry) -> Result<(), sqlx::Error> {
     const NOTIFY: &str = "SELECT pg_notify($1, max(seq)::text) FROM written HAVING count(*) > 0";
     let query = match entry {
-        Entry::Sessions(Scope::Project(project), ids) => sqlx::query(sqlx::AssertSqlSafe(format!(
-            "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
-               SELECT d.project_id, $3, now() FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \
+        Entry::Sessions(Scope::Project(project), env, ids) => sqlx::query(sqlx::AssertSqlSafe(format!(
+            "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, env, before) \
+               SELECT d.project_id, $3, $4, now() FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \
                RETURNING seq) {NOTIFY}"
         )))
         .bind(REVOCATIONS_CHANNEL)
         .bind(*project)
-        .bind(ids.to_vec()),
-        Entry::Sessions(Scope::Workspace(workspace), ids) => sqlx::query(sqlx::AssertSqlSafe(format!(
-            "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, before) \
-               SELECT d.project_id, $3, now() FROM project_data_api d JOIN projects p ON p.id = d.project_id \
+        .bind(ids.to_vec())
+        .bind(env.map(EnvironmentKind::as_str)),
+        Entry::Sessions(Scope::Workspace(workspace), env, ids) => sqlx::query(sqlx::AssertSqlSafe(format!(
+            "WITH written AS (INSERT INTO data_revocations (project_id, session_ids, env, before) \
+               SELECT d.project_id, $3, $4, now() FROM project_data_api d JOIN projects p ON p.id = d.project_id \
                WHERE p.workspace_id = $2 AND d.enabled \
                RETURNING seq) {NOTIFY}"
         )))
         .bind(REVOCATIONS_CHANNEL)
         .bind(*workspace)
-        .bind(ids.to_vec()),
+        .bind(ids.to_vec())
+        .bind(env.map(EnvironmentKind::as_str)),
         Entry::Account(project, sub) => sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH written AS (INSERT INTO data_revocations (project_id, sub, before) \
                SELECT d.project_id, $3, now() FROM project_data_api d WHERE d.project_id = $2 AND d.enabled \

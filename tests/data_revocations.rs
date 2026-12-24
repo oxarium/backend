@@ -7,6 +7,7 @@
 mod common;
 
 use common::TestApp;
+use oxarium_backend::domain::EnvironmentKind;
 use oxarium_backend::repo::data_api::DataApiRow;
 use oxarium_backend::service::data_revocations::{self as revocations, Scope};
 use sqlx::postgres::PgListener;
@@ -18,9 +19,9 @@ async fn switch(app: &TestApp, project_id: Uuid, enabled: bool) {
     oxarium_backend::repo::data_api::put(&mut conn, &row).await.unwrap();
 }
 
-/// (project, session_ids, sub, before <= created_at) of every entry, oldest first.
-async fn entries(app: &TestApp) -> Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>, bool)> {
-    sqlx::query_as("SELECT project_id, session_ids, sub, before <= created_at FROM data_revocations ORDER BY seq")
+/// (project, session_ids, sub, env, before <= created_at) of every entry, oldest first.
+async fn entries(app: &TestApp) -> Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>, Option<String>, bool)> {
+    sqlx::query_as("SELECT project_id, session_ids, sub, env, before <= created_at FROM data_revocations ORDER BY seq")
         .fetch_all(&app.owner_db)
         .await
         .unwrap()
@@ -46,20 +47,22 @@ async fn entries_only_where_the_data_api_is_on() {
     listener.listen(revocations::REVOCATIONS_CHANNEL).await.unwrap();
 
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-    revocations::sessions_ended(&app.state, Scope::Project(off), &[a]).await;
+    revocations::sessions_ended(&app.state, Scope::Project(off), None, &[a]).await;
     assert!(entries(&app).await.is_empty(), "a project with the API off gets nothing");
-    revocations::sessions_ended(&app.state, Scope::Project(on), &[]).await;
+    revocations::sessions_ended(&app.state, Scope::Project(on), None, &[]).await;
     assert!(entries(&app).await.is_empty(), "no sessions, no entry");
 
-    revocations::sessions_ended(&app.state, Scope::Project(on), &[a, b]).await;
+    revocations::sessions_ended(&app.state, Scope::Project(on), Some(EnvironmentKind::Preview), &[a, b]).await;
     let got = entries(&app).await;
-    assert_eq!(got, vec![(on, Some(vec![a, b]), None, true)]);
+    assert_eq!(got, vec![(on, Some(vec![a, b]), None, Some("preview".to_owned()), true)]);
     let note = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await.unwrap().unwrap();
     assert!(note.payload().parse::<i64>().is_ok(), "the long-poll learns the newest seq: {}", note.payload());
 
     // A session of the whole workspace: one entry in each project with the API on.
-    revocations::sessions_ended(&app.state, Scope::Workspace(owner.workspace_id), &[b]).await;
-    let mut workspace: Vec<Uuid> = entries(&app).await[1..].iter().map(|e| e.0).collect();
+    revocations::sessions_ended(&app.state, Scope::Workspace(owner.workspace_id), None, &[b]).await;
+    let got = entries(&app).await;
+    assert!(got[1..].iter().all(|e| e.3.is_none()), "production's tokens and the previews': {got:?}");
+    let mut workspace: Vec<Uuid> = got[1..].iter().map(|e| e.0).collect();
     workspace.sort();
     let mut expected = vec![on, also_on];
     expected.sort();
@@ -70,12 +73,12 @@ async fn entries_only_where_the_data_api_is_on() {
     revocations::account_closed(&app.state, off, sub).await;
     let got = entries(&app).await;
     assert_eq!(got.len(), 4);
-    assert_eq!(got[3], (on, None, Some(sub), true));
+    assert_eq!(got[3], (on, None, Some(sub), None, true));
 
     // A stale cache that says off writes nothing (the setting's NOTIFY reads it again at once);
     // a cache that is not known yet asks the database, which says off.
     switch(&app, on, false).await;
-    revocations::sessions_ended(&app.state, Scope::Project(on), &[a]).await;
+    revocations::sessions_ended(&app.state, Scope::Project(on), None, &[a]).await;
     assert_eq!(entries(&app).await.len(), 4, "the statement checks the setting itself");
     revocations::refresh(&app.state).await;
     assert!(!app.state.data_on.may_have(Scope::Project(on)));

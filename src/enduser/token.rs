@@ -571,14 +571,14 @@ pub(crate) async fn refresh(
     }
     if !g.user.active() {
         let refused = if g.user.status == "banned" { OAuthError::banned() } else { OAuthError::invalid_grant() };
-        let ended = store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+        let ended = store::revoke_family(&mut conn, g, true).await?;
         drop(conn);
         ended.tell(state, ctx.tenant.workspace_id).await;
         return Err(refused);
     }
     if g.project_banned {
         // Only this project's tokens end; the person stays signed in to others.
-        let ended = store::revoke_family(&mut conn, g.family_id, None).await?;
+        let ended = store::revoke_family(&mut conn, g, false).await?;
         drop(conn);
         ended.tell(state, ctx.tenant.workspace_id).await;
         return Err(OAuthError::banned());
@@ -616,8 +616,8 @@ pub(crate) async fn refresh(
         }
         Some(_) => {
             // Used again after the grace period: treated as theft.
-            tracing::info!(workspace = %ctx.tenant.workspace_id, "refresh token reused; family and session revoked");
-            let ended = store::revoke_family(&mut conn, g.family_id, Some(g.session_id)).await?;
+            tracing::info!(workspace = %ctx.tenant.workspace_id, env = %g.env, "refresh token reused: its family ends");
+            let ended = store::revoke_family(&mut conn, g, true).await?;
             drop(conn);
             ended.tell(state, ctx.tenant.workspace_id).await;
             Err(OAuthError::invalid_grant())

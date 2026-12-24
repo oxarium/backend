@@ -1682,11 +1682,13 @@ fn sign_out_sql_if(guard: &str) -> String {
     sign_out_sql_of(guard, "true")
 }
 
-/// [`sign_out_sql`] for a project's key (`updateUserById`): it ends this
-/// project's refresh tokens and the sessions of this project only; a
-/// workspace session (`project_id` null, the person's single sign-on)
-/// stays, whatever hung on it. A leaked key reaches no other project.
-pub(crate) fn key_sign_out_sql() -> String {
+/// [`sign_out_sql`] that ends this project's refresh tokens and the
+/// sessions of this project only; a workspace session (`project_id` null,
+/// the person's single sign-on) stays, whatever hung on it. For a project's
+/// key (`updateUserById`): a leaked one reaches no other project. And for a
+/// preview's address: its code holds what its visitors' sessions gave it,
+/// and must not sign them out of production.
+pub(crate) fn project_sign_out_sql() -> String {
     sign_out_sql_of("true", "s.project_id = $2::uuid")
 }
 
@@ -1709,8 +1711,9 @@ fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
          UNION ALL \
          SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended)",
         person = crate::enduser::users::person_of("$2::uuid", "$1::uuid"),
-        session = crate::enduser::ended::ended_row("e.id", "e.project_id"),
-        token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid"),
+        session = crate::enduser::ended::ended_row("e.id", "e.project_id", "NULL"),
+        // Not the tokens' own kind: at production's address both ended.
+        token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid", "$5::text"),
     )
 }
 
@@ -1722,11 +1725,14 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         if !matches!(scope.as_str(), "local" | "global" | "others") {
             return Err(Error::validation("scope must be local, global or others"));
         }
-        // Below a preview's path only previews' tokens go; production's
-        // scopes reach the previews' too.
-        let env = ctx.preview().map(|_| "preview");
+        // Below a preview's path only previews' tokens go, and no single
+        // sign-on; production's scopes reach the previews' too.
+        let (sql, env) = match ctx.preview() {
+            Some(_) => (project_sign_out_sql(), Some("preview")),
+            None => (sign_out_sql(), None),
+        };
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        let results = conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
+        let results = conn.run(&[statement(&sql, params![user, project, sid, scope, env])]).await?;
         drop(conn);
         Ended::of(results.first())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())

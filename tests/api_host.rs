@@ -4472,13 +4472,15 @@ async fn every_way_out_tells_the_data_api_what_ended() {
             }
         };
         assert!(r.status.is_success(), "{way:?}: {}", r.text);
-        let rows: Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>)> =
-            sqlx::query_as("SELECT project_id, session_ids, sub FROM data_revocations WHERE seq > $1 ORDER BY seq")
-                .bind(since)
-                .fetch_all(&app.owner_db)
-                .await
-                .unwrap();
+        let rows: Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>, Option<String>)> = sqlx::query_as(
+            "SELECT project_id, session_ids, sub, env FROM data_revocations WHERE seq > $1 ORDER BY seq",
+        )
+        .bind(since)
+        .fetch_all(&app.owner_db)
+        .await
+        .unwrap();
         assert!(rows.iter().all(|r| r.0 == site.a_id), "{way:?}: only A has the API on: {rows:?}");
+        assert!(rows.iter().all(|r| r.3.is_none()), "{way:?}: at a preview's address too: {rows:?}");
         let mut told: Vec<Uuid> = rows.iter().flat_map(|r| r.1.clone().unwrap_or_default()).collect();
         told.sort();
         told.dedup();
