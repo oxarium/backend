@@ -289,6 +289,15 @@ impl AsRef<[u8]> for SharedSlice {
     }
 }
 
+async fn data_report(
+    State(state): State<AppState>,
+    DataCaller(_, _): DataCaller,
+    ApiJson(report): ApiJson<crate::service::data_report::DataReport>,
+) -> AppResult<StatusCode> {
+    crate::service::data_report::record(&state, report).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn data_revocations(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
@@ -392,6 +401,7 @@ pub fn data_router(state: AppState) -> Router {
     Router::new()
         .route("/agent/v1/data/projects", get(data_projects))
         .route("/agent/v1/data/revocations", get(data_revocations))
+        .route("/agent/v1/data/report", post(data_report))
         .fallback(|| async { AppError::not_found().into_response() })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT))

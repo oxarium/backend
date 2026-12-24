@@ -5566,7 +5566,10 @@ fn spec_role<'a>(spec: &'a Value, name: &str) -> &'a Value {
 
 #[tokio::test]
 async fn the_data_api_switch_reaches_the_spec() {
-    let c = Cluster::start().await;
+    let c = Cluster::start_with(|env| {
+        env.insert("APPS_DOMAIN".to_owned(), "apps.example.test".to_owned());
+    })
+    .await;
     let app = &c.app;
     let auth = &c.owner.auth;
     let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
@@ -5738,6 +5741,86 @@ async fn the_data_api_switch_reaches_the_spec() {
     let r = app.get(&path, auth).await;
     let prod_env = r.body["environments"].as_array().unwrap().iter().find(|e| e["kind"] == "production").cloned();
     assert_eq!(prod_env.unwrap()["state"], "on", "{}", r.text);
+
+    // What oxa-data serves: nothing while the project's host is not served (sign-in off).
+    let snapshot = || async {
+        let body = oxarium_backend::service::data_snapshot::long_poll(&app.state, 0, std::time::Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("a snapshot");
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    assert_eq!(snapshot().await["databases"], json!([]));
+    sqlx::query(
+        "INSERT INTO workspace_auth (workspace_id, enabled) VALUES ($1, true) \
+         ON CONFLICT (workspace_id) DO UPDATE SET enabled = true",
+    )
+    .bind(c.owner.workspace_id)
+    .execute(&app.owner_db)
+    .await
+    .unwrap();
+    // A secret key as the console makes one: only its hash is kept.
+    let secret = "oxs_test-secret-key-of-production";
+    let sha256: String = sqlx::query_scalar(
+        "INSERT INTO auth_secret_keys (id, workspace_id, project_id, environment_id, key_hash) \
+         VALUES ($1, $2, $3, $4, sha256(convert_to($5, 'UTF8'))) RETURNING encode(key_hash, 'hex')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(c.owner.workspace_id)
+    .bind(project)
+    .bind(prod)
+    .bind(secret)
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    let project_ref: String = sqlx::query_scalar("SELECT ref FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let served = snapshot().await;
+    let entry = &served["databases"][0];
+    assert_eq!(served["databases"].as_array().unwrap().len(), 1, "{served}");
+    assert_eq!(entry["ref"], db_ref.as_str());
+    assert_eq!(entry["host"], format!("{project_ref}.apps.example.test"));
+    assert_eq!(entry["path"], "");
+    assert!(
+        entry["issuer"].as_str().unwrap().ends_with(&format!("{project_ref}.apps.example.test/auth/v1")),
+        "{entry}"
+    );
+    assert_eq!(entry["publishable_key"], project_ref.as_str());
+    assert_eq!(entry["secret_keys"], json!([{ "sha256": sha256, "expires_at": null }]));
+    assert!(!served.to_string().contains(secret), "no secret in the snapshot");
+    assert!(entry["jwks"][0]["kid"].is_string() && entry["jwks"][0].get("d").is_none(), "{entry}");
+    assert_eq!(entry["settings"]["schemas"], json!(["public", "api"]));
+    assert!(entry["memory_bytes"].as_i64().unwrap() > 0);
+
+    // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
+    // project's key tells its admins once.
+    let told = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_events WHERE action = 'data_api.key_in_browser'")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    let report = |db: &str, sha: &str| {
+        serde_json::from_value::<oxarium_backend::service::data_report::DataReport>(json!({
+            "version": "0.1.0",
+            "databases": [{ "ref": db, "requests": 3, "status_2xx": 2, "status_4xx": 1, "status_5xx": 0,
+                            "latency_p50_ms": 1.5, "latency_p95_ms": 4.0, "queued": 0, "shed": 0, "connections": 1 }],
+            "exposed_keys": [{ "ref": db, "sha256": sha, "at": "2026-12-24T10:00:00Z" }],
+        }))
+        .unwrap()
+    };
+    for (db, sha) in [(db_ref.as_str(), "ab".repeat(32)), ("aaaaaaaaaaaaaa", sha256.clone())] {
+        oxarium_backend::service::data_report::record(&app.state, report(db, &sha)).await.unwrap();
+    }
+    assert_eq!(told().await, 0, "nobody raises the alarm without the key");
+    for _ in 0..2 {
+        oxarium_backend::service::data_report::record(&app.state, report(&db_ref, &sha256)).await.unwrap();
+    }
+    assert_eq!(told().await, 1, "once a day");
+
     let listed = app.get(&objects, auth).await;
     listed.assert(StatusCode::OK, "");
     let object = |name: &str| {
@@ -5789,7 +5872,8 @@ async fn the_data_api_switch_reaches_the_spec() {
     assert_ne!(spec["data_api"]["authenticator_verifier"], first);
 
     let actions: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND project_id = $1 ORDER BY id",
+        "SELECT action FROM audit_events WHERE action LIKE 'data_api.%' AND action <> 'data_api.key_in_browser' \
+           AND project_id = $1 ORDER BY id",
     )
     .bind(project)
     .fetch_all(&app.owner_db)
