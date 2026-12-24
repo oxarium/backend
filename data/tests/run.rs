@@ -118,7 +118,7 @@ async fn a_request_is_tried_again_only_where_that_is_safe() {
     let before = dials();
     let lost = run(&pool, &cancel, &request(kill, false, second)).await;
     assert!(matches!(lost, Err(Failure::Lost(_))), "{lost:?}");
-    assert_eq!(dials() - before, 2, "a read is sent twice");
+    assert_eq!(dials() - before, 1, "a read is sent twice: on the pooled connection, then on a new one");
     // A write is not sent again: it may have committed.
     let before = dials();
     let lost = run(&pool, &cancel, &request(kill, true, second)).await;
