@@ -122,6 +122,9 @@ jobs:
       # The cloud journey has its own workflow (journey.yml).
       - name: Tests
         run: cargo test --locked --all-targets --no-fail-fast -- --skip cloud_journey
+      - name: What Pebble said
+        if: failure()
+        run: docker logs --tail 60 pebble
 
   # Auth conformance (tests/conformance.rs): one supabase-js script against a throwaway GoTrue
   # v2.200.0 and against the sign-in host; status, error code and JSON shape per call.

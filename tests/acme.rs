@@ -29,6 +29,8 @@ fn authority(url: &str) -> String {
 }
 
 async fn app_for(directory: &str, ca_file: &str, management: &str) -> TestApp {
+    // Why a step is tried again stands only in the log.
+    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
     let allow = format!("{},{}", authority(directory), authority(management));
     let (directory, ca_file) = (directory.to_owned(), ca_file.to_owned());
     TestApp::spawn_with(move |env| {
