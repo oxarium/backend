@@ -468,7 +468,7 @@ async fn unlink(state: &AppState, ctx: &Ctx, id: &str) -> Result<(), Refused> {
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let user = match store::gotrue_user(&mut conn, token.user_id, token.session_id, project, false).await? {
         Some(found) if found.banned => return Err(Error::banned_bearer().into()),
-        Some(found) => found.user,
+        Some(found) => serde_json::from_str::<Value>(found.user.get()).map_err(AppError::internal)?,
         None => return Err(Error::session_not_found().into()),
     };
     let look = store::password_change_look(&mut conn, project, token.user_id, token.session_id, false)

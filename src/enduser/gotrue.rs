@@ -208,6 +208,17 @@ fn answer(status: StatusCode, body: &Value) -> Response {
     response
 }
 
+/// [`answer`] of a JSON text that is already whole.
+fn answer_raw(status: StatusCode, body: Box<serde_json::value::RawValue>) -> Response {
+    let headers = [(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
+    let mut response = (status, headers, Box::<str>::from(body).into_string()).into_response();
+    response.extensions_mut().insert(crate::http::middleware::ProtocolError);
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-supabase-api-version", HeaderValue::from_static(API_VERSION));
+    response
+}
+
 fn reply(result: Result<Value, Error>) -> Response {
     match result {
         Ok(body) => answer(StatusCode::OK, &body),
@@ -1261,7 +1272,10 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
             None => Err(Error::session_not_found()),
         }
     };
-    reply(result.await)
+    match result.await {
+        Ok(user) => answer_raw(StatusCode::OK, user),
+        Err(err) => err.into_response(),
+    }
 }
 
 /// `POST /auth/v1/logout?scope=local|global|others`, inside the project:

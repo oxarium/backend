@@ -2144,10 +2144,12 @@ pub async fn signup_offer(conn: &mut Conn, id: Uuid, pkce: Option<&str>) -> DbRe
 }
 
 /// The user of a GoTrue bearer token: its object, or that a ban (the
-/// person's or the project's) keeps it out.
+/// person's or the project's) keeps it out. The object stays the text the
+/// database wrote: `getUser` answers it as it is, without decoding it and
+/// writing it again.
 #[derive(Debug, Deserialize)]
 pub struct BearerUser {
-    pub user: Value,
+    pub user: Box<serde_json::value::RawValue>,
     pub banned: bool,
 }
 

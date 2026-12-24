@@ -37,7 +37,7 @@ oxa-rollup = { path = "analytics/rollup" }
 
 # Serialisation & observability
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 serde_path_to_error = { version = "0.1.20", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std", "ansi"] }
