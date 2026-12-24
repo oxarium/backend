@@ -3996,7 +3996,8 @@ async fn a_key_leaves_the_persons_workspace_session() {
     sqlx::query(
         "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
                                                   project_id, scope, env, expires_at) \
-         VALUES ($1, $1, sha256(gen_random_uuid()::text::bytea), $2, $3, 'x', $4, 'openid', 'production', now() + interval '1 day')",
+         VALUES ($1, $1, sha256(gen_random_uuid()::text::bytea), $2, $3, 'x', $4, 'openid', 'production', \
+                 now() + interval '1 day')",
     )
     .bind(token)
     .bind(person)
@@ -4012,6 +4013,44 @@ async fn a_key_leaves_the_persons_workspace_session() {
     let left = |table: &str, id: uuid::Uuid| format!("SELECT count(*) FROM auth_private.{table} WHERE id = '{id}'");
     assert_eq!(site.stack.scalar(&left("refresh_tokens", token)).await, 0, "this project's token ends");
     assert_eq!(site.stack.scalar(&left("sessions", session)).await, 1, "the workspace session stays");
+    site.stack.teardown().await;
+}
+
+/// A5: an error writes nothing, also when the account leaves its person: a unique violation after the leave (two
+/// changes to one address at once) leaves the account with its person.
+#[tokio::test]
+async fn a_failed_address_change_keeps_the_account_with_its_person() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let person = site.stack.user("both@example.test").await;
+    site.stack.join(site.a_id, &[person]).await;
+    site.stack.join(site.b_id, &[person]).await;
+    let mut admin = site.stack.admin().await;
+    for sql in [
+        "CREATE FUNCTION public.boom() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.email = 'boom@example.test' THEN RAISE unique_violation; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER boom BEFORE UPDATE ON auth.consents FOR EACH ROW EXECUTE FUNCTION public.boom()",
+    ] {
+        sqlx::query(sql).execute(&mut admin).await.unwrap();
+    }
+    let path = format!("/auth/v1/admin/users/{person}");
+    let r = site.call(&host, Method::PUT, &path, &auth, Some(json!({ "email": "boom@example.test" }))).await;
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("email_exists")),
+        "{}",
+        r.text
+    );
+    let kept = format!(
+        "SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.user_id = '{person}' AND c.project_id = '{}' AND u.email = 'both@example.test'",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&kept).await, 1, "the account is still the person's");
+    sqlx::query("DROP TRIGGER boom ON auth.consents").execute(&mut admin).await.unwrap();
+    admin.close().await.ok();
     site.stack.teardown().await;
 }
 

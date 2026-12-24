@@ -283,6 +283,18 @@ pub enum Left {
 /// round trips, one transaction: the lock first, then the question, so that
 /// the answer is read after the lock was granted.
 pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Left> {
+    let left = leave_open(conn, project, person).await?;
+    if left != Left::NoAccount {
+        conn.commit().await?;
+    }
+    Ok(left)
+}
+
+/// [`leave`] in a transaction left open: the caller's statements that
+/// follow commit with it, or an error rolls the leave back too (an admin
+/// call writes nothing when it fails). With [`Left::NoAccount`] nothing is
+/// open.
+pub async fn leave_open(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Left> {
     #[derive(serde::Deserialize)]
     struct Found {
         account: bool,
@@ -316,7 +328,6 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
             ),
         ])
         .await?;
-        conn.commit().await?;
         return Ok(Left::Kept);
     }
     let holder = Uuid::now_v7();
@@ -337,7 +348,6 @@ pub async fn leave(conn: &mut Conn, project: Uuid, person: Uuid) -> DbResult<Lef
     // The balances of the project's own ledgers go along; shared ones stay.
     statements.extend(move_balances(project, person, Some(holder), BalanceMove::Leave));
     run(conn, &statements).await?;
-    conn.commit().await?;
     Ok(Left::Holder(holder))
 }
 

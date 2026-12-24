@@ -520,15 +520,16 @@ async fn update(
     let mut current = current;
     let mut again = true;
     let (user, old) = loop {
-        // A new address: the account leaves its person first (rule 1), in a
-        // transaction of its own that only moves rows between holders.
-        let holder = match &new_email {
-            Some(_) if current.person => match member::leave(&mut conn, project, current.holder).await? {
-                member::Left::Holder(holder) => holder,
-                member::Left::Kept => current.holder,
-                member::Left::NoAccount => current.holder,
+        // A new address: the account leaves its person first (rule 1), in
+        // the transaction of the change: an error after it writes nothing,
+        // and the account keeps its person.
+        let (holder, open) = match &new_email {
+            Some(_) if current.person => match member::leave_open(&mut conn, project, current.holder).await? {
+                member::Left::Holder(holder) => (holder, true),
+                member::Left::Kept => (current.holder, true),
+                member::Left::NoAccount => (current.holder, false),
             },
-            _ => current.holder,
+            _ => (current.holder, false),
         };
         let old = current.email.clone();
         let address = new_email.as_deref().or(old.as_deref()).unwrap_or("");
@@ -563,8 +564,15 @@ async fn update(
         statements.push(statement(&answer, params![project, holder]));
         let results = match conn.run(&statements).await {
             Ok(results) => results,
-            Err(err) if err.unique_violation().is_some() && new_email.is_some() => return Err(email_exists().into()),
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                if open {
+                    conn.rollback().await.ok();
+                }
+                if err.unique_violation().is_some() && new_email.is_some() {
+                    return Err(email_exists().into());
+                }
+                return Err(err.into());
+            }
         };
         let user = results
             .last()
@@ -572,7 +580,13 @@ async fn update(
             .transpose()?
             .and_then(|r| r.into_iter().next());
         if let Some(user) = user {
+            if open {
+                conn.commit().await?;
+            }
             break (user, old);
+        }
+        if open {
+            conn.rollback().await?;
         }
         if !std::mem::take(&mut again) {
             return Err(not_found().into());
@@ -659,16 +673,18 @@ async fn delete(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
     // account leaves its person first (whose other accounts and ways in stay
     // theirs), then loses its address, ways in, sessions, what waits and both
     // metadata objects: nobody can sign in to it, and its address is free.
-    let holder = if found.person {
-        match member::leave(&mut conn, project, found.holder).await? {
-            member::Left::Holder(holder) => holder,
-            member::Left::Kept => found.holder,
+    // In one transaction with the leave: a delete that fails leaves the
+    // account with its person.
+    let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
+    let (holder, open) = if found.person {
+        match member::leave_open(&mut conn, project, found.holder).await? {
+            member::Left::Holder(holder) => (holder, true),
+            member::Left::Kept => (found.holder, true),
             member::Left::NoAccount => return Err(not_found()),
         }
     } else {
-        found.holder
+        (found.holder, false)
     };
-    let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
     let gone = events_sql("user.deleted", "c.project_id = $1 AND c.user_id = $2", true);
     let mut statements: Vec<Statement<'_>> =
         vec![statement(&gone, params![project, holder]), audit::event(project, holder, "auth.user_deleted", &told)];
@@ -688,7 +704,16 @@ async fn delete(state: &AppState, ctx: &Ctx, key: &AdminKey, id: &str, raw_body:
           WHERE project_id = $1 AND user_id = $2",
         params![project, holder],
     ));
-    conn.run(&statements).await?;
+    match conn.run(&statements).await {
+        Ok(_) if open => conn.commit().await?,
+        Ok(_) => {}
+        Err(err) => {
+            if open {
+                conn.rollback().await.ok();
+            }
+            return Err(err.into());
+        }
+    }
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
     Ok(())
 }
