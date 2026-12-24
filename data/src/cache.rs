@@ -20,12 +20,16 @@ pub const VERSION_SQL: &str = "SELECT _platform.data_api_version()";
 
 /// Whether the function a level calls past its cap is there for the API's three roles: `ok`, or
 /// the error the project's state shows (a missing function would otherwise answer an embed with
-/// `42501` or `42883`, as if the caller had done something wrong).
-pub const EMBED_CHECK_SQL: &str = "SELECT CASE \
-WHEN pg_catalog.to_regprocedure('auth.data_api_embed_too_large()') IS NULL THEN 'embed_function_missing' \
-WHEN NOT (SELECT pg_catalog.bool_and(pg_catalog.has_schema_privilege(r, 'auth', 'USAGE') \
-AND pg_catalog.has_function_privilege(r, 'auth.data_api_embed_too_large()', 'EXECUTE')) \
-FROM pg_catalog.unnest(ARRAY['anon', 'authenticated', 'service_role']) r) THEN 'embed_function_denied' \
+/// `42501` or `42883`, as if the caller had done something wrong). By the catalogue and by oid:
+/// a name like `'auth.…'::regprocedure` needs USAGE on `auth` for the login that loads, which it
+/// does not have.
+pub const EMBED_CHECK_SQL: &str = "WITH f AS (SELECT p.oid, p.pronamespace FROM pg_catalog.pg_proc p \
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+WHERE n.nspname = 'auth' AND p.proname = 'data_api_embed_too_large' AND p.pronargs = 0) \
+SELECT CASE WHEN NOT EXISTS (SELECT FROM f) THEN 'embed_function_missing' \
+WHEN NOT (SELECT pg_catalog.bool_and(pg_catalog.has_schema_privilege(r, f.pronamespace, 'USAGE') \
+AND pg_catalog.has_function_privilege(r, f.oid, 'EXECUTE')) \
+FROM f, pg_catalog.unnest(ARRAY['anon', 'authenticated', 'service_role']) r) THEN 'embed_function_denied' \
 ELSE 'ok' END";
 
 /// The three roles' own `statement_timeout` in milliseconds, where they set one.

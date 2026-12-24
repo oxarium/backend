@@ -73,6 +73,8 @@ impl Connect for Straight {
 }
 
 fn main() {
+    // Warnings to stderr: a schema cache that does not load is otherwise only a 503.
+    tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).init();
     let args: Vec<String> = std::env::args().collect();
     let [_, pg, login, listen, pool, schema] = args.as_slice() else {
         eprintln!("direct <postgres host:port> <login> <listen addr> <pool> <schema>");
