@@ -137,16 +137,9 @@ impl Ctx {
     /// no API host (sign-in off, suspended).
     pub async fn console(state: &AppState, project_ref: &str, raw_ip: Option<IpAddr>) -> AppResult<Option<Self>> {
         let Some(project) = crate::enduser::api_project(state, project_ref).await? else { return Ok(None) };
-        let Some(origin) = crate::enduser::api_url(&state.config, &project.label) else { return Ok(None) };
         let tenant = project.tenant.clone();
+        let Some(api) = ApiHost::new(&state.config, project, None) else { return Ok(None) };
         let key = flow::runtime_key(state).await?;
-        let api = ApiHost {
-            project,
-            preview: None,
-            issuer: format!("{origin}/auth/v1"),
-            base: origin,
-            prefix: String::new(),
-        };
         Ok(Some(Self {
             macs: Macs::new(key, tenant.workspace_id),
             tenant,
