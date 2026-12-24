@@ -11,7 +11,7 @@ use crate::enduser::accounts::{self, Filter};
 use crate::enduser::gotrue::admin::write::{Invite, InviteFailure, Who, invite_account};
 use crate::enduser::store::{self, KeyAccount, NewAccount};
 use crate::enduser::web::{self, Ctx};
-use crate::enduser::{member, relay, signin};
+use crate::enduser::{ended, member, relay, signin};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::policy::{Access, Action};
 use crate::principal::Caller;
@@ -224,6 +224,9 @@ pub async fn delete(
     admin_only(&access)?;
     let confirm = req.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty());
     let Some(confirm) = confirm else { return Err(AppError::field("confirm", "required")) };
+    // Closed for the Data API before and after (an entry for a deletion
+    // that is then refused is harmless).
+    ended::account_closed(state, project.id, id).await;
     let mut conn = open(state, project.workspace_id).await?;
     let found: Found = conn
         .query_opt(&accounts::holder_sql(), crate::params![project.id, id])
@@ -237,6 +240,7 @@ pub async fn delete(
         return Err(AppError::not_found());
     }
     drop(conn);
+    ended::account_closed(state, project.id, id).await;
     relay::relay_soon(state, project.workspace_id);
     audit(state, caller, &project, "auth.user_deleted", id, json!({ "soft": false })).await;
     Ok(())
@@ -312,6 +316,11 @@ async fn apply_ban(
     id: Uuid,
     ban: Option<&accounts::Ban<'_>>,
 ) -> AppResult<(Value, accounts::BanState)> {
+    // A ban closes the account for the Data API before and after it; the
+    // sessions it ends are of this project, inside that.
+    if ban.is_some() {
+        ended::account_closed(state, project.id, id).await;
+    }
     let mut conn = open(state, project.workspace_id).await?;
     let found = ban_state(&mut conn, project.id, id).await?;
     if ban.is_none() && !found.project && found.person {
@@ -324,6 +333,9 @@ async fn apply_ban(
         .await?
         .ok_or_else(AppError::not_found)?;
     drop(conn);
+    if ban.is_some() {
+        ended::account_closed(state, project.id, id).await;
+    }
     relay::relay_soon(state, project.workspace_id);
     Ok((account, found))
 }
@@ -461,10 +473,9 @@ async fn end_sessions(
     let (project, access) = project_access(state, caller, project_id).await?;
     access.require(Action::EndUserModerate)?;
     let mut conn = open(state, project.workspace_id).await?;
-    if !accounts::end_sessions(&mut conn, project.id, id, one).await? {
-        return Err(AppError::not_found());
-    }
+    let ended = accounts::end_sessions(&mut conn, project.id, id, one).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
+    ended.tell(state, project.workspace_id).await;
     audit(state, caller, &project, "user.sessions_revoked", id, json!({ "session": one.is_some() })).await;
     Ok(())
 }

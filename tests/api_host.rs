@@ -4476,6 +4476,154 @@ async fn the_console_mails_a_password_link_writes_attributes_and_exports() {
     site.stack.teardown().await;
 }
 
+/// Every way out tells the Data API exactly what ended (fleet-protocol.md "Data API service"): with the API on
+/// for A, the account signs in twice, leaves by one way, and the entries written since name exactly the sessions
+/// that ended (the one that must stay is not among them); a ban and a deletion close the account before and after.
+#[tokio::test]
+async fn every_way_out_tells_the_data_api_what_ended() {
+    #[derive(Clone, Copy, Debug)]
+    enum Way {
+        LogoutLocal,
+        LogoutOthers,
+        LogoutGlobal,
+        OwnPassword,
+        KeyPassword,
+        KeyBan,
+        ConsoleEndOne,
+        ConsoleRevoke,
+        ConsoleBan,
+        WorkspaceRevoke,
+        KeyDelete,
+    }
+    // (way, the sessions of the two that end, whether the account is closed)
+    let table: &[(Way, &[usize], bool)] = &[
+        (Way::LogoutLocal, &[0], false),
+        (Way::LogoutOthers, &[1], false),
+        (Way::LogoutGlobal, &[0, 1], false),
+        (Way::OwnPassword, &[1], false),
+        (Way::KeyPassword, &[0, 1], false),
+        (Way::KeyBan, &[0, 1], true),
+        (Way::ConsoleEndOne, &[0], false),
+        (Way::ConsoleRevoke, &[0, 1], false),
+        (Way::ConsoleBan, &[], true),
+        (Way::WorkspaceRevoke, &[0, 1], false),
+        (Way::KeyDelete, &[], true),
+    ];
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    {
+        let mut conn = app.owner_db.acquire().await.unwrap();
+        let row = oxarium_backend::repo::data_api::DataApiRow {
+            enabled: true,
+            server_bypasses_rls: Some(false),
+            ..oxarium_backend::repo::data_api::DataApiRow::defaults(site.a_id)
+        };
+        oxarium_backend::repo::data_api::put(&mut conn, &row).await.unwrap();
+    }
+    oxarium_backend::service::data_revocations::refresh(&app.state).await;
+    let host = api_host(&site.a);
+    let secret = format!("Bearer {}", site.a_secret);
+    let newer = "another long and unusual pass";
+    let last_seq = || async {
+        sqlx::query_scalar::<_, i64>("SELECT coalesce(max(seq), 0) FROM data_revocations")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    for &(way, ending, closed) in table {
+        // Each way starts with exactly the two sessions it signs in.
+        let mut admin = site.stack.admin().await;
+        sqlx::query("DELETE FROM auth_private.sessions").execute(&mut admin).await.unwrap();
+        admin.close().await.ok();
+        let first = site.sign_in(&site.a, "").await;
+        let second = site.sign_in(&site.a, "").await;
+        assert_eq!((first.status, second.status), (StatusCode::OK, StatusCode::OK), "{way:?}: {}", second.text);
+        let claims = [
+            claims_of(first.body["access_token"].as_str().unwrap()),
+            claims_of(second.body["access_token"].as_str().unwrap()),
+        ];
+        let sessions: Vec<Uuid> =
+            claims.iter().map(|c| Uuid::parse_str(c["session_id"].as_str().unwrap()).unwrap()).collect();
+        let sub = Uuid::parse_str(claims[0]["sub"].as_str().unwrap()).unwrap();
+        let access = first.body["access_token"].as_str().unwrap().to_owned();
+        let bearer = format!("Bearer {access}");
+        let user = [("apikey", site.a.as_str()), ("authorization", bearer.as_str())];
+        let key = [("authorization", secret.as_str())];
+        let account = format!("/v1/projects/{}/users/{sub}", site.a_id);
+        let since = last_seq().await;
+        let r = match way {
+            Way::LogoutLocal => site.call(&host, Method::POST, "/auth/v1/logout?scope=local", &user, None).await,
+            Way::LogoutOthers => site.call(&host, Method::POST, "/auth/v1/logout?scope=others", &user, None).await,
+            Way::LogoutGlobal => site.call(&host, Method::POST, "/auth/v1/logout?scope=global", &user, None).await,
+            Way::OwnPassword => {
+                site.call(&host, Method::PUT, "/auth/v1/user", &user, Some(json!({ "password": newer }))).await
+            }
+            Way::KeyPassword => {
+                let path = format!("/auth/v1/admin/users/{sub}");
+                site.call(&host, Method::PUT, &path, &key, Some(json!({ "password": newer }))).await
+            }
+            Way::KeyBan => {
+                let path = format!("/auth/v1/admin/users/{sub}");
+                site.call(&host, Method::PUT, &path, &key, Some(json!({ "ban_duration": "24h" }))).await
+            }
+            Way::KeyDelete => {
+                let path = format!("/auth/v1/admin/users/{sub}");
+                site.call(&host, Method::DELETE, &path, &key, Some(json!({ "should_soft_delete": true }))).await
+            }
+            Way::ConsoleEndOne | Way::ConsoleRevoke | Way::ConsoleBan | Way::WorkspaceRevoke => {
+                let r = match way {
+                    Way::ConsoleEndOne => app.delete(&format!("{account}/sessions/{}", sessions[0]), &owner.auth).await,
+                    Way::ConsoleRevoke => app.post_empty(&format!("{account}/sessions/revoke"), &owner.auth).await,
+                    Way::ConsoleBan => {
+                        app.post(&format!("{account}/ban"), &owner.auth, json!({ "reason": "spam" })).await
+                    }
+                    _ => {
+                        let path = format!("/v1/workspaces/{}/users/{sub}/sessions/revoke", owner.workspace_id);
+                        app.post_empty(&path, &owner.auth).await
+                    }
+                };
+                assert!(r.status.is_success(), "{way:?}: {}", r.text);
+                Answer { status: r.status, headers: HeaderMap::new(), body: Value::Null, text: r.text }
+            }
+        };
+        assert!(r.status.is_success(), "{way:?}: {}", r.text);
+        let rows: Vec<(Uuid, Option<Vec<Uuid>>, Option<Uuid>)> =
+            sqlx::query_as("SELECT project_id, session_ids, sub FROM data_revocations WHERE seq > $1 ORDER BY seq")
+                .bind(since)
+                .fetch_all(&app.owner_db)
+                .await
+                .unwrap();
+        assert!(rows.iter().all(|r| r.0 == site.a_id), "{way:?}: only A has the API on: {rows:?}");
+        let mut told: Vec<Uuid> = rows.iter().flat_map(|r| r.1.clone().unwrap_or_default()).collect();
+        told.sort();
+        told.dedup();
+        let mut expected: Vec<Uuid> = ending.iter().map(|&i| sessions[i]).collect();
+        expected.sort();
+        assert_eq!(told, expected, "{way:?}: exactly the sessions that ended");
+        let subs: Vec<Uuid> = rows.iter().filter_map(|r| r.2).collect();
+        assert_eq!(subs, if closed { vec![sub, sub] } else { vec![] }, "{way:?}: closed before and after");
+        // Back to where the next way starts.
+        match way {
+            Way::OwnPassword | Way::KeyPassword => {
+                let path = format!("/auth/v1/admin/users/{sub}");
+                let r = site.call(&host, Method::PUT, &path, &key, Some(json!({ "password": PASSWORD }))).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            }
+            Way::KeyBan => {
+                let path = format!("/auth/v1/admin/users/{sub}");
+                let r = site.call(&host, Method::PUT, &path, &key, Some(json!({ "ban_duration": "none" }))).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            }
+            Way::ConsoleBan => {
+                let r = app.post_empty(&format!("{account}/unban"), &owner.auth).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            }
+            _ => {}
+        }
+    }
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

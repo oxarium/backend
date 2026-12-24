@@ -446,7 +446,9 @@ async fn hint_audience(state: &AppState, ctx: &Ctx, hint: Option<&String>) -> Op
 async fn end_session(state: &AppState, ctx: &Ctx) -> AppResult<()> {
     if let Some(token) = ctx.sso_token() {
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
-        store::end_session(&mut conn, &token_hash(&token)).await?;
+        let ended = store::end_session(&mut conn, &token_hash(&token)).await?;
+        drop(conn);
+        ended.tell(state, ctx.tenant.workspace_id).await;
     }
     Ok(())
 }

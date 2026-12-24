@@ -114,7 +114,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
 
     // Leaving, with a ban of the person that still lasts: a holder of its own takes the account,
     // the person keeps the other project, and the ban is on both.
-    oxarium_backend::enduser::users::set_ban(&mut conn, person, Some("spam")).await.unwrap().unwrap();
+    let _ = oxarium_backend::enduser::users::set_ban(&mut conn, person, Some("spam")).await.unwrap().unwrap();
     let Left::Holder(new) = member::leave(&mut conn, p, person).await.unwrap() else { panic!("a holder") };
     let row: (Uuid, Option<Uuid>) = sqlx::query_as(
         "SELECT user_id, subject FROM auth.consents WHERE project_id = $1 AND email = 'vera@example.test'",
@@ -175,7 +175,7 @@ async fn an_account_joins_and_leaves_with_its_rows() {
     // A person with a lasting ban keeps their address: the account gets a holder.
     let banned = stack.user("banned@example.test").await;
     stack.join(p, &[banned]).await;
-    oxarium_backend::enduser::users::set_ban(&mut conn, banned, Some("spam")).await.unwrap().unwrap();
+    let _ = oxarium_backend::enduser::users::set_ban(&mut conn, banned, Some("spam")).await.unwrap().unwrap();
     assert!(matches!(member::leave(&mut conn, p, banned).await.unwrap(), Left::Holder(_)));
 
     // A person with nothing but this account is not left: the row loses its address.

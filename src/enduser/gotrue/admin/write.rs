@@ -24,6 +24,7 @@ use super::audit;
 use super::{USER_BY_ID, admin_user_json, project_of};
 use crate::crypto::{random_array, sha256};
 use crate::db::pgwire::Statement;
+use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::signin::{CodeError, CodeRequest};
@@ -425,6 +426,11 @@ async fn update(
     let api = ctx.api.as_ref().ok_or_else(super::invalid_api_key)?;
     let client = web::client_of(state, ctx, &api.project.project_ref).await?.ok_or_else(super::invalid_api_key)?;
     let not_found = || Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found");
+    // A ban closes the account for the Data API before and after it.
+    let banning = matches!(ban, Some(Some(_)));
+    if banning {
+        crate::enduser::ended::account_closed(state, project, id).await;
+    }
 
     let mut conn = connect(state, ctx.tenant.workspace_id).await?;
     let read = format!(
@@ -526,7 +532,7 @@ async fn update(
     // account is read again and the writes go once more.
     let mut current = current;
     let mut again = true;
-    let (user, old) = loop {
+    let (user, old, ended) = loop {
         // A new address: the account leaves its person first (rule 1), in
         // the transaction of the change: an error after it writes nothing,
         // and the account keeps its person.
@@ -541,6 +547,7 @@ async fn update(
         let old = current.email.clone();
         let address = new_email.as_deref().or(old.as_deref()).unwrap_or("");
         let mut statements: Vec<Statement<'_>> = Vec::new();
+        let mut sign_out_at = None;
         if let Some(new) = &new_email {
             statements.push(statement(END_CODES, params![project, holder, old.as_deref(), client_id]));
             statements.push(statement(END_WAITING, params![project, holder]));
@@ -551,6 +558,7 @@ async fn update(
         }
         if let Some(hash) = &hash {
             statements.push(statement(set_password, params![project, holder, hash.as_str()]));
+            sign_out_at = Some(statements.len());
             statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
             statements.push(statement(END_WAITING, params![project, holder]));
             statements.push(statement(END_CODES, params![project, holder, address, client_id]));
@@ -563,6 +571,7 @@ async fn update(
         if let Some(until) = ban {
             statements.push(statement(set_ban, params![project, holder, until]));
             if until.is_some() && hash.is_none() {
+                sign_out_at = Some(statements.len());
                 statements.push(statement(&sign_out, params![id, project, nil, "global", None::<&str>]));
             }
         }
@@ -590,7 +599,7 @@ async fn update(
             if open {
                 conn.commit().await?;
             }
-            break (user, old);
+            break (user, old, Ended::of(sign_out_at.and_then(|i| results.get(i)))?);
         }
         if open {
             conn.rollback().await?;
@@ -603,6 +612,11 @@ async fn update(
             return Err(email_exists().into());
         }
     };
+    drop(conn);
+    ended.tell(state, ctx.tenant.workspace_id).await;
+    if banning {
+        crate::enduser::ended::account_closed(state, project, id).await;
+    }
     crate::enduser::relay::relay_soon(state, ctx.tenant.workspace_id);
     let old = old.as_deref();
     // Told at the address the account had: a new address, a new password.
@@ -639,8 +653,19 @@ pub(super) async fn delete_user(
     Path(id): Path<String>,
     raw_body: Bytes,
 ) -> Response {
+    // Closed for the Data API before the deletion and after its commit
+    // (`delete` holds no connection once it returns).
+    let closed = project_of(&ctx).ok().zip(Uuid::try_parse(&id).ok());
+    if let Some((project, sub)) = closed {
+        crate::enduser::ended::account_closed(&state, project, sub).await;
+    }
     match delete(&state, &ctx, &key, &id, &raw_body).await {
-        Ok(()) => answer(StatusCode::OK, &serde_json::json!({})),
+        Ok(()) => {
+            if let Some((project, sub)) = closed {
+                crate::enduser::ended::account_closed(&state, project, sub).await;
+            }
+            answer(StatusCode::OK, &serde_json::json!({}))
+        }
         Err(err) => err.into_response(),
     }
 }

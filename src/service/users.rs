@@ -205,8 +205,9 @@ pub async fn ban(
         return Err(AppError::field("reason", "invalid_format"));
     }
     let mut conn = open(state, workspace_id).await?;
-    let user = users::set_ban(&mut conn, user_id, Some(reason)).await?.ok_or_else(AppError::not_found)?;
+    let (user, ended) = users::set_ban(&mut conn, user_id, Some(reason)).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
+    ended.tell(state, workspace_id).await;
     relay::relay_soon(state, workspace_id);
     audit(state, caller, workspace_id, "user.banned", user_id, json!({ "reason": reason })).await?;
     Ok(user)
@@ -218,7 +219,7 @@ pub async fn unban(state: &AppState, caller: &Caller, workspace_id: Uuid, user_i
     access.require(Action::EndUserModerate)?;
     moderation_by_humans(&access)?;
     let mut conn = open(state, workspace_id).await?;
-    let user = users::set_ban(&mut conn, user_id, None).await?.ok_or_else(AppError::not_found)?;
+    let (user, _) = users::set_ban(&mut conn, user_id, None).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
     relay::relay_soon(state, workspace_id);
     audit(state, caller, workspace_id, "user.unbanned", user_id, json!({})).await?;
@@ -231,10 +232,9 @@ pub async fn revoke_sessions(state: &AppState, caller: &Caller, workspace_id: Uu
     let access = workspace_access(&state.db, &caller.principal, workspace_id).await?;
     access.require(Action::EndUserModerate)?;
     let mut conn = open(state, workspace_id).await?;
-    if !users::revoke_sessions(&mut conn, user_id).await? {
-        return Err(AppError::not_found());
-    }
+    let ended = users::revoke_sessions(&mut conn, user_id).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
+    ended.tell(state, workspace_id).await;
     audit(state, caller, workspace_id, "user.sessions_revoked", user_id, json!({})).await
 }
 
@@ -258,6 +258,10 @@ pub async fn erase(
     let macs = crate::enduser::flow::Macs::new(crate::enduser::flow::runtime_key(state).await?, workspace_id);
     let erased = users::erase(&mut conn, &macs, user_id).await?.ok_or_else(AppError::not_found)?;
     drop(conn);
+    // Every token of each account ends for the Data API too.
+    for account in &erased.accounts {
+        crate::enduser::ended::account_closed(state, account.project_id, account.id).await;
+    }
     // Their analytics too, one erasure per account (insights.md "Who erases").
     crate::analytics::erasure::request_accounts(&state.db, workspace_id, &erased.accounts).await?;
     relay::relay_soon(state, workspace_id);

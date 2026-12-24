@@ -26,6 +26,7 @@ pub mod attributes;
 pub mod authorize;
 pub mod clients;
 pub mod device;
+pub mod ended;
 pub mod flow;
 pub mod google;
 pub mod gotrue;
@@ -617,13 +618,17 @@ pub async fn revoke_restored_sessions(state: &AppState) -> AppResult<usize> {
             .first()
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let mut ended = ended::Ended::default();
         if with_sign_in {
             conn.begin().await?;
             conn.execute("DELETE FROM auth_private.refresh_tokens", Vec::new()).await?;
-            conn.execute("DELETE FROM auth_private.sessions", Vec::new()).await?;
+            let results = conn.run(&[crate::wsdb::statement(&ended::sessions_sql("true"), Vec::new())]).await?;
+            ended = ended::Ended::of(results.first())?;
             conn.commit().await?;
         }
         drop(conn);
+        // Tokens of the revived sessions issued before the restore.
+        ended.tell(state, workspace_id).await;
         crate::repo::enduser::sessions_revoked(&state.db, database_id).await?;
         state.enduser.forget_workspace(workspace_id);
         let sessions = counts.first().and_then(serde_json::Value::as_i64).unwrap_or(0);

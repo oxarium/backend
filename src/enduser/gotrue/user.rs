@@ -143,7 +143,9 @@ async fn run(state: &AppState, ctx: &Ctx, raw_query: Option<&str>, raw_body: &[u
         };
         let mut conn = connect(state, ctx.tenant.workspace_id).await?;
         match store::update_account(&mut conn, &update, others).await? {
-            store::Updated::Done(mut user) => {
+            store::Updated::Done(mut user, ended) => {
+                drop(conn);
+                ended.tell(state, ctx.tenant.workspace_id).await;
                 if let Some(new) = &asked_change {
                     let now = time::OffsetDateTime::now_utc();
                     let now = now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();

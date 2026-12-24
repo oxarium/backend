@@ -419,9 +419,14 @@ pub async fn set_ban(
 /// Ends the sessions of the account `id` of `project` in this project: all
 /// of them (`session` `None`) or one. Its refresh tokens of this project
 /// go, and the sessions of this project; a workspace session stays, without
-/// this project's tokens. `false` when the account, or that session of it
-/// in this project, is not there. One round trip.
-pub async fn end_sessions(conn: &mut Conn, project: Uuid, id: Uuid, session: Option<Uuid>) -> DbResult<bool> {
+/// this project's tokens. `None` when the account, or that session of it
+/// in this project, is not there; else what ended. One round trip.
+pub async fn end_sessions(
+    conn: &mut Conn,
+    project: Uuid,
+    id: Uuid,
+    session: Option<Uuid>,
+) -> DbResult<Option<crate::enduser::ended::Ended>> {
     let found = format!(
         "SELECT jsonb_build_object('n', count(*)) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {} \
@@ -450,5 +455,8 @@ pub async fn end_sessions(conn: &mut Conn, project: Uuid, id: Uuid, session: Opt
         ])
         .await?;
     let found = results.first().map(rows::<Found>).transpose()?.and_then(|r| r.into_iter().next());
-    Ok(found.is_some_and(|f| f.n > 0))
+    if !found.is_some_and(|f| f.n > 0) {
+        return Ok(None);
+    }
+    Ok(Some(crate::enduser::ended::Ended::of(results.get(1))?))
 }

@@ -33,6 +33,7 @@ use crate::crypto::sha256;
 use crate::domain::EnvironmentKind;
 use crate::enduser::clients::Client;
 use crate::enduser::connect;
+use crate::enduser::ended::Ended;
 use crate::enduser::flow::{new_token, token_hash};
 use crate::enduser::mail::Purpose;
 use crate::enduser::member::Waiting;
@@ -521,7 +522,8 @@ async fn open(
     code_challenge: &str,
 ) -> Result<String, Error> {
     let session_id = Uuid::now_v7();
-    store::create_session(
+    // It replaces no session: nothing ends.
+    let _ = store::create_session(
         conn,
         &NewSession {
             id: session_id,
@@ -1665,6 +1667,7 @@ async fn user(State(state): State<AppState>, ctx: Ctx) -> Response {
 /// (`local`, `global`) and those that lost one. A session that another
 /// project's or production's token hangs on stays.
 /// `$1` is the token's `sub`, the account's id; the rows hold the person's.
+/// It returns what it ended ([`crate::enduser::ended`]).
 fn sign_out_sql() -> String {
     sign_out_sql_if("true")
 }
@@ -1690,13 +1693,19 @@ fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
                           AND ($5::text IS NULL OR env = $5::text) \
                           AND CASE $4::text WHEN 'local' THEN session_id = $3::uuid \
                                             WHEN 'others' THEN session_id <> $3::uuid ELSE true END \
-                        RETURNING id, session_id) \
-         DELETE FROM auth_private.sessions s \
-          WHERE s.user_id = (SELECT user_id FROM who) AND {sessions} \
-            AND (s.id IN (SELECT session_id FROM gone) OR ($4::text <> 'others' AND s.id = $3::uuid)) \
-            AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
-                             WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone))",
-        person = crate::enduser::users::person_of("$2::uuid", "$1::uuid")
+                        RETURNING id, session_id), \
+              ended AS (DELETE FROM auth_private.sessions s \
+                         WHERE s.user_id = (SELECT user_id FROM who) AND {sessions} \
+                           AND (s.id IN (SELECT session_id FROM gone) OR ($4::text <> 'others' AND s.id = $3::uuid)) \
+                           AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                            WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone)) \
+                        RETURNING s.id, s.project_id) \
+         SELECT {session} FROM ended e \
+         UNION ALL \
+         SELECT DISTINCT {token} FROM gone g WHERE g.session_id NOT IN (SELECT id FROM ended)",
+        person = crate::enduser::users::person_of("$2::uuid", "$1::uuid"),
+        session = crate::enduser::ended::ended_row("e.id", "e.project_id"),
+        token = crate::enduser::ended::ended_row("g.session_id", "$2::uuid"),
     )
 }
 
@@ -1712,7 +1721,9 @@ async fn logout(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery
         // scopes reach the previews' too.
         let env = ctx.preview().map(|_| "preview");
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
-        conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
+        let results = conn.run(&[statement(&sign_out_sql(), params![user, project, sid, scope, env])]).await?;
+        drop(conn);
+        Ended::of(results.first())?.tell(&state, ctx.tenant.workspace_id).await;
         Ok(())
     };
     match result.await {

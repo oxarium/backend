@@ -528,37 +528,54 @@ pub async fn admin_detail(conn: &mut Conn, user_id: Uuid, project: Option<Uuid>)
 /// with its refresh tokens at once (auth.md "Revocation"); a change of
 /// status is announced (`user.banned`, `user.unbanned`). Returns the user
 /// (control-plane shape), `None` when there is no such user.
-pub async fn set_ban(conn: &mut Conn, user_id: Uuid, reason: Option<&str>) -> DbResult<Option<Value>> {
+/// With what the ban ended ([`crate::enduser::ended`]).
+pub async fn set_ban(
+    conn: &mut Conn,
+    user_id: Uuid,
+    reason: Option<&str>,
+) -> DbResult<Option<(Value, crate::enduser::ended::Ended)>> {
     let (status, event) = if reason.is_some() { ("banned", "user.banned") } else { ("active", "user.unbanned") };
     let update = format!(
         "UPDATE auth.users SET status = '{status}', banned_reason = $2, \
                 updated_at = CASE WHEN status <> '{status}' THEN now() ELSE updated_at END WHERE id = $1"
     );
-    let end_sessions =
-        if reason.is_some() { "DELETE FROM auth_private.sessions WHERE user_id = $1" } else { "SELECT 1" };
+    let end_sessions = if reason.is_some() { ended_sessions_sql() } else { "SELECT 1 WHERE false".to_owned() };
     let announce = events_sql(event, "c.user_id = $1 AND u.updated_at = now()", false);
     let select = format!("SELECT {} FROM auth.users u WHERE u.id = $1", admin_object("NULL::timestamptz"));
     let results = conn
         .run(&[
             statement(&update, params![user_id, reason]),
-            statement(end_sessions, if reason.is_some() { params![user_id] } else { Vec::new() }),
+            statement(&end_sessions, if reason.is_some() { params![user_id] } else { Vec::new() }),
             statement(&announce, params![user_id]),
             statement(&select, params![user_id]),
         ])
         .await?;
-    Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next()))
+    let ended = if reason.is_some() { crate::enduser::ended::Ended::of(results.get(1))? } else { Default::default() };
+    let user = results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(user.map(|user| (user, ended)))
+}
+
+/// Ends every session of the person `$1` and returns them
+/// ([`crate::enduser::ended`]).
+fn ended_sessions_sql() -> String {
+    crate::enduser::ended::sessions_sql("user_id = $1")
 }
 
 /// Signs the user out everywhere: every SSO session, with its refresh
-/// tokens and unused authorization codes. Returns whether the user exists.
-pub async fn revoke_sessions(conn: &mut Conn, user_id: Uuid) -> DbResult<bool> {
+/// tokens and unused authorization codes. `None` when there is no such
+/// user; else what ended.
+pub async fn revoke_sessions(conn: &mut Conn, user_id: Uuid) -> DbResult<Option<crate::enduser::ended::Ended>> {
+    let end = ended_sessions_sql();
     let results = conn
         .run(&[
-            statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
+            statement(&end, params![user_id]),
             statement("SELECT jsonb_build_object('id', id) FROM auth.users WHERE id = $1", params![user_id]),
         ])
         .await?;
-    Ok(results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty()))
+    if !results.last().map(rows::<Value>).transpose()?.is_some_and(|r| !r.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(crate::enduser::ended::Ended::of(results.first())?))
 }
 
 /// The email of a user (the erase confirmation compares it).

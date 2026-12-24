@@ -515,23 +515,29 @@ pub(crate) fn person_event(kind: &'static str, by: &'static str, way: Option<&'s
 /// Sets the user's password; every session of the user ends (auth.md
 /// "Recovery": a new password signs the user out everywhere else; the
 /// caller opens the new session afterwards).
-pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &str) -> DbResult<()> {
-    conn.run(&[
-        statement(
-            "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
+pub async fn set_password(conn: &mut Conn, user_id: Uuid, hash: &str, email: &str) -> DbResult<super::ended::Ended> {
+    let sign_out = format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE user_id = $1 RETURNING id, project_id) \
+         SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    );
+    let results = conn
+        .run(&[
+            statement(
+                "INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2) \
              ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, updated_at = now()",
-            params![user_id, hash],
-        ),
-        statement(
-            "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
+                params![user_id, hash],
+            ),
+            statement(
+                "INSERT INTO auth.identities (user_id, provider, subject, set_by) VALUES ($1, 'password', $2, 'user') \
              ON CONFLICT DO NOTHING",
-            params![user_id, email],
-        ),
-        statement(&person_event("password_set", "user", None), params![user_id]),
-        statement("DELETE FROM auth_private.sessions WHERE user_id = $1", params![user_id]),
-    ])
-    .await
-    .map(|_| ())
+                params![user_id, email],
+            ),
+            statement(&person_event("password_set", "user", None), params![user_id]),
+            statement(&sign_out, params![user_id]),
+        ])
+        .await?;
+    super::ended::Ended::of(results.last())
 }
 
 // ------------------------------------------------------------------ sessions
@@ -593,8 +599,14 @@ static SESSION_INSERT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static SESSION_REPLACED: LazyLock<String> =
-    LazyLock::new(|| format!("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED}"));
+static SESSION_REPLACED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') AND {OPENED} \
+                        RETURNING id, project_id) \
+         SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    )
+});
 
 static SESSION_USER_SEEN: LazyLock<String> =
     LazyLock::new(|| format!("UPDATE auth.users SET last_seen_at = now() WHERE id = $1 AND {OPENED}"));
@@ -613,12 +625,13 @@ fn preview_seen(env: &str) -> String {
 const OPENED: &str = "EXISTS (SELECT 1 FROM auth_private.sessions WHERE id = $2::uuid)";
 
 /// Opens a browser's session; `false` when the failure limits were reached
-/// meanwhile (nothing written).
-pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<bool> {
+/// meanwhile (nothing written). With the session it replaced, ended.
+pub async fn create_session(conn: &mut Conn, s: &NewSession<'_>) -> DbResult<(bool, super::ended::Ended)> {
     let parts = session_statements(s);
     let statements: Vec<_> = parts.iter().map(|(sql, params)| statement(sql, params.clone())).collect();
     let results = conn.run(&statements).await?;
-    Ok(results.first().is_some_and(|r| affected(r) == 1))
+    let replaced = if s.replaces.is_some() { results.get(1) } else { None };
+    Ok((results.first().is_some_and(|r| affected(r) == 1), super::ended::Ended::of(replaced)?))
 }
 
 /// A sign-in that opens a session for a project's app (docs/auth-parity.md
@@ -739,9 +752,16 @@ pub async fn session(conn: &mut Conn, token_hash: &str, project: Option<Uuid>) -
 }
 
 /// Ends a session; its refresh tokens and unused codes go with it (foreign
-/// keys `ON DELETE CASCADE`).
-pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<u64> {
-    conn.execute("DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex')", params![token_hash]).await
+/// keys `ON DELETE CASCADE`). Returns what ended.
+pub async fn end_session(conn: &mut Conn, token_hash: &str) -> DbResult<super::ended::Ended> {
+    let sql = format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE token_hash = decode($1, 'hex') \
+                        RETURNING id, project_id) \
+         SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    );
+    let results = conn.run(&[statement(&sql, params![token_hash])]).await?;
+    super::ended::Ended::of(results.first())
 }
 
 // ------------------------------------------------------------------ consent
@@ -1592,7 +1612,11 @@ pub struct Account {
 /// (then every token issued from it is revoked: RFC 6749 4.1.2) or does
 /// not exist. With `env`, a code of another environment does not exist:
 /// it is neither used up nor are its tokens revoked.
-pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -> DbResult<Option<Granted>> {
+pub async fn redeem_grant(
+    conn: &mut Conn,
+    code_hash: &str,
+    env: Option<&str>,
+) -> DbResult<Result<Granted, super::ended::Ended>> {
     // The provider's tokens kept with the code go with any use of it,
     // whatever follows ([`keep_provider_tokens`]).
     let sql = format!(
@@ -1615,16 +1639,18 @@ pub async fn redeem_grant(conn: &mut Conn, code_hash: &str, env: Option<&str>) -
         profile = gotrue_user_json("g.project_id", "g.env = 'preview'"),
     );
     if let Some(granted) = conn.query_opt::<Granted>(&sql, params![code_hash, env]).await? {
-        return Ok(Some(granted));
+        return Ok(Ok(granted));
     }
-    conn.execute(
-        "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-           (SELECT family_id FROM auth_private.grants \
-             WHERE code_hash = decode($1, 'hex') AND ($2::text IS NULL OR env = $2::text))",
-        params![code_hash, env],
-    )
-    .await?;
-    Ok(None)
+    let revoke = format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = \
+                         (SELECT family_id FROM auth_private.grants \
+                           WHERE code_hash = decode($1, 'hex') AND ($2::text IS NULL OR env = $2::text)) \
+                       RETURNING session_id, project_id) \
+         SELECT DISTINCT {} FROM gone",
+        super::ended::ended_row("session_id", "project_id")
+    );
+    let results = conn.run(&[statement(&revoke, params![code_hash, env])]).await?;
+    Ok(Err(super::ended::Ended::of(results.first())?))
 }
 
 // ------------------------------------------------------------------ refresh tokens
@@ -1783,25 +1809,53 @@ static SESSION_SLIDE: LazyLock<String> = LazyLock::new(|| {
 
 /// Theft (an old token used after the grace period), or a token of a
 /// banned user: the family and the SSO session end. Commits.
-pub async fn revoke_family(conn: &mut Conn, family_id: Uuid, session_id: Option<Uuid>) -> DbResult<()> {
-    conn.run(&[
-        statement("DELETE FROM auth_private.refresh_tokens WHERE family_id = $1", params![family_id]),
-        statement("DELETE FROM auth_private.sessions WHERE id = $1", params![session_id]),
-        statement("COMMIT", Vec::new()),
-    ])
-    .await
-    .map(|_| ())
+/// Returns what ended: the family's session in its project, and the
+/// session itself when it goes (all of its projects).
+pub async fn revoke_family(
+    conn: &mut Conn,
+    family_id: Uuid,
+    session_id: Option<Uuid>,
+) -> DbResult<super::ended::Ended> {
+    let family = format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = $1 RETURNING session_id, project_id) \
+         SELECT DISTINCT {} FROM gone",
+        super::ended::ended_row("session_id", "project_id")
+    );
+    let session = format!(
+        "WITH ended AS (DELETE FROM auth_private.sessions WHERE id = $1 RETURNING id, project_id) SELECT {} FROM ended",
+        super::ended::ended_row("id", "project_id")
+    );
+    let results = conn
+        .run(&[
+            statement(&family, params![family_id]),
+            statement(&session, params![session_id]),
+            statement("COMMIT", Vec::new()),
+        ])
+        .await?;
+    let mut ended = super::ended::Ended::of(results.first())?;
+    ended.add(super::ended::Ended::of(results.get(1))?);
+    Ok(ended)
 }
 
 /// RFC 7009: revokes the family of a refresh token of `client_id`.
-pub async fn revoke(conn: &mut Conn, token_hash: &str, client_id: &str, env: Option<&str>) -> DbResult<u64> {
-    conn.execute(
-        "DELETE FROM auth_private.refresh_tokens WHERE family_id = \
-           (SELECT family_id FROM auth_private.refresh_tokens \
-             WHERE token_hash = decode($1, 'hex') AND client_id = $2 AND ($3::text IS NULL OR env = $3::text))",
-        params![token_hash, client_id, env],
-    )
-    .await
+/// Returns what ended: the family's session in its project.
+pub async fn revoke(
+    conn: &mut Conn,
+    token_hash: &str,
+    client_id: &str,
+    env: Option<&str>,
+) -> DbResult<super::ended::Ended> {
+    let sql = format!(
+        "WITH gone AS (DELETE FROM auth_private.refresh_tokens WHERE family_id = \
+                         (SELECT family_id FROM auth_private.refresh_tokens \
+                           WHERE token_hash = decode($1, 'hex') AND client_id = $2 \
+                             AND ($3::text IS NULL OR env = $3::text)) \
+                       RETURNING session_id, project_id) \
+         SELECT DISTINCT {} FROM gone",
+        super::ended::ended_row("session_id", "project_id")
+    );
+    let results = conn.run(&[statement(&sql, params![token_hash, client_id, env])]).await?;
+    super::ended::Ended::of(results.first())
 }
 
 /// The account of an access token (`sub`, session) as `userinfo` shows it,
@@ -1982,8 +2036,8 @@ pub struct AccountUpdate<'a> {
 
 /// What [`update_account`] did.
 pub enum Updated {
-    /// Written; GoTrue's user object.
-    Done(Value),
+    /// Written; GoTrue's user object, and the sessions the sign-out ended.
+    Done(Value, crate::enduser::ended::Ended),
     /// The session is gone: nothing was written.
     Gone,
     /// The metadata changed since it was read: nothing was written.
@@ -2031,6 +2085,8 @@ pub async fn update_account(
     );
     let answer = gotrue_user_sql();
     let mut statements = vec![statement(&lock, params![u.project, u.sub, u.session, read])];
+    // The sign-out's place in the run, after the lock and the password.
+    let sign_out_at = (u.hash.is_some() && sign_out.is_some()).then_some(2);
     if let Some(hash) = u.hash {
         statements.push(statement(&password, params![u.project, u.sub, u.session, read, hash]));
         statements.extend(sign_out);
@@ -2052,6 +2108,7 @@ pub async fn update_account(
     match user {
         Some(found) => Ok(Updated::Done(
             serde_json::from_str(found.user.get()).map_err(|e| crate::wsdb::DbError::Decode(e.to_string()))?,
+            crate::enduser::ended::Ended::of(sign_out_at.and_then(|i| results.get(i)))?,
         )),
         None => Ok(Updated::Gone),
     }

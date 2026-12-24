@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::crypto::random_array;
 use crate::enduser::authorize::csrf_ok;
+use crate::enduser::ended::{self, Ended};
 use crate::enduser::flow::{self, token_hash};
 use crate::enduser::pages::{Lang, Page, T, esc, html};
 use crate::enduser::signin::{PasswordOutcome, Recheck, check_password};
@@ -838,6 +839,7 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
         Err(err) => return failure_page(&ctx, lang, err),
     };
     let user_id = me.session.user.id;
+    let others = ended::sessions_sql("user_id = $1 AND id <> $2");
     let result = me
         .conn
         .run(&[
@@ -852,18 +854,18 @@ pub async fn password(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
                 params![user_id, email],
             ),
             statement(&crate::enduser::store::person_event("password_set", "user", None), params![user_id]),
-            statement(
-                "DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2",
-                params![user_id, me.session.id],
-            ),
+            statement(&others, params![user_id, me.session.id]),
         ])
         .await;
-    match result {
-        Ok(_) => {
-            crate::enduser::notices::password_changed(&state, &ctx.tenant, me.lang, &email);
+    let lang = me.lang;
+    drop(me);
+    match result.and_then(|results| Ended::of(results.last())) {
+        Ok(ended) => {
+            ended.tell(&state, ctx.tenant.workspace_id).await;
+            crate::enduser::notices::password_changed(&state, &ctx.tenant, lang, &email);
             back("password")
         }
-        Err(err) => failure_page(&ctx, me.lang, err.into()),
+        Err(err) => failure_page(&ctx, lang, err.into()),
     }
 }
 
@@ -878,25 +880,29 @@ pub async fn revoke_session(State(state): State<AppState>, ctx: Ctx, body: Bytes
     };
     let user_id = me.session.user.id;
     let current = me.session.id;
-    let result = match form.get("session_id").map(String::as_str) {
-        Some("others") => {
-            me.conn
-                .execute("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id <> $2", params![user_id, current])
-                .await
-        }
+    let which = match form.get("session_id").map(String::as_str) {
+        Some("others") => Some(("user_id = $1 AND id <> $2", current)),
         Some(raw) => match Uuid::try_parse(raw) {
-            Ok(id) if id != current => {
-                me.conn
-                    .execute("DELETE FROM auth_private.sessions WHERE user_id = $1 AND id = $2", params![user_id, id])
-                    .await
-            }
-            _ => Ok(0),
+            Ok(id) if id != current => Some(("user_id = $1 AND id = $2", id)),
+            _ => None,
         },
-        None => Ok(0),
+        None => None,
     };
+    let result = match which {
+        Some((condition, id)) => {
+            let sql = ended::sessions_sql(condition);
+            me.conn.run(&[statement(&sql, params![user_id, id])]).await.and_then(|r| Ended::of(r.first()))
+        }
+        None => Ok(Ended::default()),
+    };
+    let lang = me.lang;
+    drop(me);
     match result {
-        Ok(_) => back("sessions"),
-        Err(err) => failure_page(&ctx, me.lang, err.into()),
+        Ok(ended) => {
+            ended.tell(&state, ctx.tenant.workspace_id).await;
+            back("sessions")
+        }
+        Err(err) => failure_page(&ctx, lang, err.into()),
     }
 }
 
@@ -915,6 +921,10 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
     };
     let user_id = me.session.user.id;
     let announce = users::events_sql("user.disconnected", "c.user_id = $1 AND c.project_id = $2", false);
+    let (tokens, sessions) = (
+        ended::tokens_sql("user_id = $1 AND project_id = $2"),
+        ended::sessions_sql("user_id = $1 AND project_id = $2"),
+    );
     let result = me
         .conn
         .run(&[
@@ -924,14 +934,8 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
                   WHERE user_id = $1 AND project_id = $2 AND withdrawn_at IS NULL",
                 params![user_id, project_id],
             ),
-            statement(
-                "DELETE FROM auth_private.refresh_tokens WHERE user_id = $1 AND project_id = $2",
-                params![user_id, project_id],
-            ),
-            statement(
-                "DELETE FROM auth_private.sessions WHERE user_id = $1 AND project_id = $2",
-                params![user_id, project_id],
-            ),
+            statement(&tokens, params![user_id, project_id]),
+            statement(&sessions, params![user_id, project_id]),
             statement(
                 "DELETE FROM auth_private.grants WHERE user_id = $1 AND project_id = $2",
                 params![user_id, project_id],
@@ -942,12 +946,20 @@ pub async fn withdraw(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
             ),
         ])
         .await;
-    match result {
-        Ok(_) => {
+    let lang = me.lang;
+    drop(me);
+    let ended = result.and_then(|results| {
+        let mut ended = Ended::of(results.get(2))?;
+        ended.add(Ended::of(results.get(3))?);
+        Ok(ended)
+    });
+    match ended {
+        Ok(ended) => {
+            ended.tell(&state, ctx.tenant.workspace_id).await;
             relay::relay_soon(&state, ctx.tenant.workspace_id);
             back("projects")
         }
-        Err(err) => failure_page(&ctx, me.lang, err.into()),
+        Err(err) => failure_page(&ctx, lang, err.into()),
     }
 }
 
@@ -997,8 +1009,14 @@ pub async fn delete(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
         Ok(erased) => erased,
         Err(err) => return failure_page(&ctx, me.lang, err.into()),
     };
+    let lang = me.lang;
+    drop(me);
     relay::relay_soon(&state, ctx.tenant.workspace_id);
     let accounts = erased.as_ref().map_or(&[][..], |e| e.accounts.as_slice());
+    // Every token of each account ends for the Data API too.
+    for account in accounts {
+        ended::account_closed(&state, account.project_id, account.id).await;
+    }
     // Their analytics too, one erasure per account (insights.md "Who erases").
     if let Err(err) = crate::analytics::erasure::request_accounts(&state.db, ctx.tenant.workspace_id, accounts).await {
         tracing::error!(error = %err, "analytics erasure of a self-deletion was not recorded");
@@ -1021,7 +1039,6 @@ pub async fn delete(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> Res
     if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
         tracing::error!(error = %err, "audit of a self-deletion failed");
     }
-    let lang = me.lang;
     let mut page = Page::new(lang);
     let title = a(lang, A::DeleteTitle);
     page.h1(title).p(a(lang, A::Deleted));

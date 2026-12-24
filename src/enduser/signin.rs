@@ -406,7 +406,7 @@ async fn open_session(
     let opened = async {
         let token = flow::new_token()?;
         let replaced = ctx.sso_token().map(|t| token_hash(&t));
-        let opened = store::create_session(
+        let (opened, replaced) = store::create_session(
             conn,
             &store::NewSession {
                 id: Uuid::now_v7(),
@@ -421,6 +421,9 @@ async fn open_session(
             },
         )
         .await?;
+        // The browser's previous session went with this commit; the
+        // connection stays with the flow, so it is told from a task.
+        replaced.tell_later(state, ctx.tenant.workspace_id);
         AppResult::Ok(opened.then_some(token))
     };
     match opened.await {
@@ -1070,13 +1073,17 @@ pub async fn set_password(State(state): State<AppState>, ctx: Ctx, body: Bytes) 
         Ok(_) => return message_page(&ctx, c.client.as_deref(), c.lang, StatusCode::FORBIDDEN, T::CannotSignIn),
         Err(err) => return failure_page(&ctx, c.lang, err.into()),
     };
-    if let Err(err) = store::set_password(&mut conn, user.id, &hash, &ticket.email).await {
-        return failure_page(&ctx, c.lang, err.into());
-    }
+    let ended = match store::set_password(&mut conn, user.id, &hash, &ticket.email).await {
+        Ok(ended) => ended,
+        Err(err) => return failure_page(&ctx, c.lang, err.into()),
+    };
     if ticket.intent == "reset" {
         crate::enduser::notices::password_changed(&state, &ctx.tenant, c.lang, &user.email);
     }
-    signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await
+    let page = signed_in(&state, &ctx, &mut conn, &c, &user, "pwd").await;
+    drop(conn);
+    ended.tell(&state, ctx.tenant.workspace_id).await;
+    page
 }
 
 #[cfg(test)]
