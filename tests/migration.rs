@@ -898,21 +898,18 @@ impl World {
     async fn run_cutover(&self) -> usize {
         let state = self.stack.app.state.clone();
         let job = tokio::spawn(async move { oxarium_backend::imports::run_pending(&state).await });
-        if self.db_ref_of(self.prod).await.is_none() || !self.provisioned_prod().await {
-            for _ in 0..200 {
-                if self.db_ref_of(self.prod).await.is_some() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The fake fleet moves only when the test moves it: one pass could come before the new
+        // database's placement and leave the job waiting its full time. So it moves every 50 ms
+        // until the job has finished, for 60 s at most.
+        let started = std::time::Instant::now();
+        while !job.is_finished() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the cutover did not finish in 60 s");
+            if self.db_ref_of(self.prod).await.is_some() {
+                self.converge().await;
             }
-            self.converge().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         job.await.unwrap()
-    }
-
-    async fn provisioned_prod(&self) -> bool {
-        let Some(db_ref) = self.db_ref_of(self.prod).await else { return false };
-        self.provisioned.lock().unwrap().contains(&db_ref)
     }
 
     async fn approve_cutover(&self, id: Uuid) -> Uuid {
