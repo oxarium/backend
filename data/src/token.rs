@@ -60,11 +60,6 @@ pub struct Presented<'a> {
     pub from_browser: bool,
 }
 
-/// The token's session and when it was issued, for the revocations.
-pub fn session_of(claims: &Value) -> (Option<&str>, Option<i64>) {
-    (claims.get("session_id").and_then(Value::as_str), claims.get("iat").and_then(Value::as_i64))
-}
-
 fn bearer(authorization: &str) -> Option<&str> {
     let (scheme, value) = authorization.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| value.trim())
@@ -89,13 +84,14 @@ fn secret_of(served: &Served, key: &str, now_rfc3339: &str) -> Option<String> {
 }
 
 /// The caller of a request to `served`, at `now` (Unix seconds and the same instant in RFC 3339).
-/// `revoked(session_id, iat)` says whether the token's session ended after it was issued.
+/// `revoked(claims)` says whether the token was refused after it was issued (its session or its
+/// account, [`crate::revocations`]).
 pub fn resolve(
     served: &Served,
     presented: &Presented<'_>,
     now: i64,
     now_rfc3339: &str,
-    revoked: impl FnOnce(Option<&str>, Option<i64>) -> bool,
+    revoked: impl FnOnce(&Value) -> bool,
 ) -> Result<Caller, Refused> {
     let token = match presented.authorization {
         Some(a) => Some(bearer(a).ok_or(Refused::Unauthorized)?),
@@ -121,8 +117,7 @@ pub fn resolve(
             if !crate::jws::claims_valid(&claims, &served.db.issuer, Some(AUDIENCE), now, true) {
                 return Err(Refused::Unauthorized);
             }
-            let (session, iat) = session_of(&claims);
-            if revoked(session, iat) {
+            if revoked(&claims) {
                 return Err(Refused::Unauthorized);
             }
             Ok(Caller::User { claims })
@@ -138,7 +133,7 @@ mod tests {
 
     use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
     use ring::digest::{SHA256, digest};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{Caller, Presented, Refused, resolve};
     use crate::snapshot::{Database, Jwk, SecretKey, Served, Settings};
@@ -176,7 +171,7 @@ mod tests {
 
     fn call(s: &Served, apikey: Option<&str>, auth: Option<&str>, browser: bool) -> Result<Caller, Refused> {
         let p = Presented { apikey, authorization: auth, from_browser: browser };
-        resolve(s, &p, NOW, NOW_TEXT, |session, _| session == Some("ended"))
+        resolve(s, &p, NOW, NOW_TEXT, |claims| claims.get("session_id").and_then(Value::as_str) == Some("ended"))
     }
 
     #[test]
