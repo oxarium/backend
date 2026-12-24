@@ -1,0 +1,461 @@
+//! GoTrue's admin calls (auth.md "Phase A admin calls (A5)"), under
+//! `/auth/v1` on a project's API host.
+//!
+//! Who may call is asked once, by [`guard`] around every route of
+//! [`ROUTES`], never by a handler: this project's production secret key, in
+//! `Authorization: Bearer …`, or in `apikey` when there is no
+//! `Authorization`. A browser's call is refused before anything is read,
+//! and the routes send no CORS headers.
+//!
+//! The user is the one of `getUser` ([`store::gotrue_user_json`]): it tells
+//! nothing of the account's person, who they are or that the workspace
+//! banned them (rule 6).
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, any, get};
+use http::header::{AUTHORIZATION, ORIGIN};
+use http::{HeaderValue, Method, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use super::{BODY_MAX, Error, answer};
+use crate::crypto::looks_like_secret_key;
+use crate::enduser::users::{ACCOUNT_ID, consented};
+use crate::enduser::web::{Ctx, pairs};
+use crate::enduser::{connect, store, token};
+use crate::params;
+use crate::repo::enduser::SecretKeyOwner;
+use crate::state::AppState;
+use crate::wsdb::statement;
+
+/// Every admin route and the methods it serves: [`routes`] builds the
+/// router from this list, and the tests walk it.
+pub const ROUTES: &[(&str, &[Method])] = &[
+    ("/auth/v1/admin/users", &[Method::GET]),
+    ("/auth/v1/admin/users/{id}", &[Method::GET]),
+    // The providers are the workspace's (docs/auth-parity.md section 5).
+    ("/auth/v1/admin/custom-providers", &[Method::GET, Method::POST]),
+    // Factors, passkeys, OAuth clients, SSO and the audit come later.
+    ("/auth/v1/admin/{*rest}", &[Method::GET, Method::POST, Method::PUT, Method::DELETE]),
+];
+
+/// `per_page` of `listUsers` when none is given, and the most it takes.
+const PER_PAGE: u64 = 50;
+const PER_PAGE_MAX: u64 = 1000;
+/// How long a second list of the same project waits for the first.
+const LIST_WAIT: Duration = Duration::from_secs(5);
+
+/// The key an admin call was made with (a request extension set by
+/// [`guard`]).
+#[derive(Clone, Debug)]
+pub struct AdminKey {
+    pub owner: Arc<SecretKeyOwner>,
+}
+
+fn handlers(path: &str) -> MethodRouter<AppState> {
+    match path {
+        "/auth/v1/admin/users" => get(list_users),
+        "/auth/v1/admin/users/{id}" => get(get_user_by_id),
+        "/auth/v1/admin/custom-providers" => any(|| async { not_admin().into_response() }),
+        _ => any(|| async { Error::new(StatusCode::NOT_FOUND, "not_found", "Not found").into_response() }),
+    }
+}
+
+/// The admin routes, each behind [`guard`]; no CORS layer.
+pub fn routes(state: &AppState) -> Router<AppState> {
+    ROUTES
+        .iter()
+        .fold(Router::new(), |router, (path, _)| router.route(path, handlers(path)))
+        .route_layer(from_fn_with_state(state.clone(), guard))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
+}
+
+const fn not_admin() -> Error {
+    Error::new(StatusCode::FORBIDDEN, "not_admin", "User not allowed")
+}
+
+const fn invalid_api_key() -> Error {
+    Error::new(StatusCode::UNAUTHORIZED, "invalid_api_key", "Invalid API key")
+}
+
+const fn no_authorization() -> Error {
+    Error::new(StatusCode::UNAUTHORIZED, "no_authorization", "This endpoint requires a Bearer token")
+}
+
+/// Lets only this project's production secret key through.
+async fn guard(State(state): State<AppState>, ctx: Ctx, mut req: Request, next: Next) -> Response {
+    match admit(&state, &ctx).await {
+        Ok(key) => {
+            req.extensions_mut().insert(key);
+            next.run(req).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn admit(state: &AppState, ctx: &Ctx) -> Result<AdminKey, Error> {
+    // A browser's call: the key is in a page, so it is public. Nothing is
+    // read; the workspace's admins hear of it once a day.
+    if ctx.headers.contains_key(ORIGIN) || ctx.headers.contains_key("sec-fetch-site") {
+        key_in_browser(state, ctx);
+        return Err(Error::new(StatusCode::UNAUTHORIZED, "no_authorization", "Admin calls come from a server"));
+    }
+    let header = |name| ctx.headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    let (credential, bearer) = match header(AUTHORIZATION.as_str()) {
+        Some(value) => match value.trim().split_once(' ') {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => (rest.trim(), true),
+            _ => return Err(invalid_api_key()),
+        },
+        None => (header("apikey").unwrap_or("").trim(), false),
+    };
+    if credential.is_empty() {
+        return Err(no_authorization());
+    }
+    let Some(api) = &ctx.api else { return Err(invalid_api_key()) };
+    if credential == api.project.project_ref {
+        return Err(not_admin());
+    }
+    if looks_like_secret_key(credential) {
+        let owner = if state.enduser.limits.token_blocked(ctx.ip) {
+            crate::enduser::api::owner_at_blocked(state, credential).await?
+        } else {
+            let found = crate::enduser::api::key_owner(state, credential).await?;
+            if found.is_none() {
+                state.enduser.limits.token_failed(ctx.ip);
+            }
+            found
+        };
+        return match owner {
+            Some(owner) if owner.project_id == api.project.project_id => {
+                // A preview runs unreviewed branch code: its key, and any
+                // key at a preview's path, is no admin.
+                if owner.environment_kind != "production" || api.preview.is_some() {
+                    Err(not_admin())
+                } else {
+                    Ok(AdminKey { owner })
+                }
+            }
+            _ => Err(invalid_api_key()),
+        };
+    }
+    if bearer && token::access_token(state, ctx).await?.is_some() {
+        return Err(not_admin());
+    }
+    Err(invalid_api_key())
+}
+
+/// The day a workspace's admins were last told that a key came from a
+/// browser.
+static TOLD: LazyLock<Mutex<HashMap<Uuid, i64>>> = LazyLock::new(Mutex::default);
+
+/// Tells the workspace's admins, at most once a day, that a secret key (or
+/// what was sent as one) came from a browser: an audit event, and a mail
+/// from the instance's sender. Nothing of the key is written.
+fn key_in_browser(state: &AppState, ctx: &Ctx) {
+    let workspace_id = ctx.tenant.workspace_id;
+    let day = time::OffsetDateTime::now_utc().unix_timestamp() / 86_400;
+    let first = TOLD.lock().is_ok_and(|mut told| {
+        told.retain(|_, d| *d == day);
+        told.insert(workspace_id, day) != Some(day)
+    });
+    if !first {
+        return;
+    }
+    let project = ctx.api.as_ref().map(|api| (api.project.project_id, api.project.project_ref.clone()));
+    let state = state.clone();
+    tokio::spawn(async move {
+        let event = crate::service::AuditCtx::system()
+            .event(Some(workspace_id), "auth.key_in_browser")
+            .meta(json!({ "project_id": project.as_ref().map(|p| p.0) }));
+        if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
+            tracing::warn!(%workspace_id, error = %err, "auth.key_in_browser not recorded");
+        }
+        let auth = &state.config.auth;
+        let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
+        let admins = match crate::repo::webhooks::workspace_admin_emails(&state.db, workspace_id).await {
+            Ok(admins) => admins,
+            Err(err) => return tracing::warn!(%workspace_id, error = %err, "key notice: no admins read"),
+        };
+        let name = project.map_or_else(String::new, |p| p.1);
+        let subject = format!("A secret key of project {name} was sent from a browser");
+        let paragraphs = [
+            format!(
+                "An admin call to the auth API of project {name} came from a web browser, so its secret key is \
+                 probably in a public page or app. The call was refused."
+            ),
+            "Rotate the project's secret key in the dashboard (Project settings, Auth) and keep the new one on \
+             your server only."
+                .to_owned(),
+        ];
+        let html = format!(
+            "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
+            paragraphs.iter().map(|p| format!("<p>{}</p>", crate::enduser::pages::esc(p))).collect::<String>()
+        );
+        for to in admins {
+            let mail = crate::mailer::Mail {
+                smtp: smtp.clone(),
+                from: from.clone(),
+                to,
+                subject: subject.clone(),
+                text: paragraphs.join("\n\n"),
+                html: html.clone(),
+            };
+            if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
+                tracing::warn!(%workspace_id, "key notice not queued");
+            }
+        }
+    });
+}
+
+/// A session alias for the user object, which names the way in of a
+/// session: an admin call has none.
+const NO_SESSION: &str =
+    "LEFT JOIN (SELECT NULL::uuid AS id, NULL::text[] AS amr, NULL::timestamptz AS auth_time) s ON true";
+
+/// The user object of an admin answer: `getUser`'s, with the project's ban
+/// when there is one (never the person's).
+fn admin_user_json() -> String {
+    format!(
+        "({} || jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until)))",
+        store::gotrue_user_json("$1::uuid", "false")
+    )
+}
+
+static USER_BY_ID: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {consented}",
+        user = admin_user_json(),
+        consented = consented("c"),
+    )
+});
+
+fn project_of(ctx: &Ctx) -> Result<Uuid, Error> {
+    ctx.api.as_ref().map(|api| api.project.project_id).ok_or_else(invalid_api_key)
+}
+
+/// `GET /admin/users/{id}`: the account `id` of this project. Another
+/// project's account, a person's id and an unknown one are the same
+/// `404`, from the same one query.
+async fn get_user_by_id(State(state): State<AppState>, ctx: Ctx, Path(id): Path<String>) -> Response {
+    let result = async {
+        let project = project_of(&ctx)?;
+        let id = Uuid::try_parse(&id)
+            .map_err(|_| Error::new(StatusCode::NOT_FOUND, "validation_failed", "user_id must be an UUID"))?;
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        let found: Option<Box<serde_json::value::RawValue>> = conn.query_opt(&USER_BY_ID, params![project, id]).await?;
+        found.ok_or(Error::new(StatusCode::NOT_FOUND, "user_not_found", "User not found"))
+    };
+    match result.await {
+        Ok(user) => super::answer_raw(StatusCode::OK, user),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// One list at a time per project ([`LIST_WAIT`]).
+static LISTS: LazyLock<Mutex<HashMap<Uuid, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
+
+fn list_slot(project: Uuid) -> Arc<Semaphore> {
+    let Ok(mut lists) = LISTS.lock() else { return Arc::new(Semaphore::new(1)) };
+    // Slots nobody holds or waits for go, so the map stays small.
+    lists.retain(|_, slot| Arc::strong_count(slot) > 1);
+    lists.entry(project).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
+}
+
+/// `LIKE` pattern for "contains `text`", `%`, `_` and `\` escaped.
+fn contains(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('%');
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+fn list_sql(descending: bool) -> String {
+    let dir = if descending { "DESC" } else { "ASC" };
+    let matching = format!(
+        "c.project_id = $1 AND {consented} \
+         AND ($2::text IS NULL OR coalesce(c.email, u.email) ILIKE $2 ESCAPE '\\' \
+              OR c.user_metadata ->> 'full_name' ILIKE $2 ESCAPE '\\')",
+        consented = consented("c"),
+    );
+    format!(
+        "SELECT jsonb_build_object( \
+           'total', (SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id WHERE {matching}), \
+           'users', coalesce((SELECT jsonb_agg(p.x ORDER BY p.at {dir}, p.id {dir}) \
+                                FROM (SELECT {user} AS x, c.granted_at AS at, {ACCOUNT_ID} AS id \
+                                        FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
+                                       WHERE {matching} \
+                                       ORDER BY c.granted_at {dir}, {ACCOUNT_ID} {dir} \
+                                       LIMIT $3 OFFSET $4) p), '[]'::jsonb))",
+        user = admin_user_json(),
+    )
+}
+
+static LIST_DESC: LazyLock<String> = LazyLock::new(|| list_sql(true));
+static LIST_ASC: LazyLock<String> = LazyLock::new(|| list_sql(false));
+
+#[derive(Deserialize)]
+struct Listed {
+    total: u64,
+    users: Vec<Box<serde_json::value::RawValue>>,
+}
+
+/// What `listUsers` asked for.
+#[derive(Debug, PartialEq, Eq)]
+struct ListQuery {
+    page: u64,
+    per_page: u64,
+    filter: Option<String>,
+    descending: bool,
+}
+
+fn list_query(raw: Option<&str>) -> Result<ListQuery, Error> {
+    let q = pairs(raw.unwrap_or("").as_bytes()).ok_or(Error::validation("Bad Pagination Parameters"))?;
+    let number = |name: &str, default: u64| match q.get(name).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        None => Ok(default),
+        Some(v) => v.parse::<u64>().map_err(|_| Error::validation("Bad Pagination Parameters")),
+    };
+    let (page, per_page) = (number("page", 1)?, number("per_page", PER_PAGE)?);
+    // More than the most is refused, never a shorter list: a job that
+    // believes it saw everyone would skip the rest.
+    if page == 0 || page > 1_000_000 || per_page == 0 || per_page > PER_PAGE_MAX {
+        return Err(Error::validation("Bad Pagination Parameters"));
+    }
+    let filter = q.get("filter").map(|f| f.trim()).filter(|f| !f.is_empty()).map(str::to_owned);
+    if filter.as_ref().is_some_and(|f| f.len() > 254) {
+        return Err(Error::validation("filter is too long"));
+    }
+    let descending = match q.get("sort").map(|s| s.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(sort) => match sort.as_str() {
+            "" | "created_at" | "created_at desc" => true,
+            "created_at asc" => false,
+            _ => return Err(Error::validation("sort must be created_at asc or created_at desc")),
+        },
+    };
+    Ok(ListQuery { page, per_page, filter, descending })
+}
+
+/// GoTrue's `Link`: `page` first, because auth-js reads the number after
+/// the first `=`.
+fn link_header(base: &str, q: &ListQuery, total: u64) -> String {
+    let last = total.div_ceil(q.per_page).max(1);
+    let mut rest = String::new();
+    if let Some(filter) = &q.filter {
+        rest.push_str("&filter=");
+        rest.extend(url::form_urlencoded::byte_serialize(filter.as_bytes()));
+    }
+    if !q.descending {
+        rest.push_str("&sort=created_at%20asc");
+    }
+    let link = |page: u64, rel: &str| {
+        format!("<{base}/auth/v1/admin/users?page={page}&per_page={}{rest}>; rel=\"{rel}\"", q.per_page)
+    };
+    let mut links = Vec::new();
+    if q.page < last {
+        links.push(link(q.page + 1, "next"));
+    }
+    links.push(link(last, "last"));
+    links.join(", ")
+}
+
+/// `GET /admin/users?page=&per_page=&filter=&sort=`: one page and the
+/// count in one round trip, at most 5 s of the database.
+async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuery) -> Response {
+    let result = async {
+        let project = project_of(&ctx)?;
+        let q = list_query(raw.as_deref())?;
+        let slot = list_slot(project);
+        let _held = tokio::time::timeout(LIST_WAIT, slot.acquire())
+            .await
+            .map_err(|_| Error::rate_limited())?
+            .map_err(|_| Error::rate_limited())?;
+        let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
+        let sql = if q.descending { &*LIST_DESC } else { &*LIST_ASC };
+        let offset = (q.page - 1) * q.per_page;
+        let filter = q.filter.as_deref().map(contains);
+        let results = conn
+            .run(&[
+                statement("SET LOCAL statement_timeout = '5s'", vec![]),
+                statement(sql, params![project, filter, q.per_page.to_string(), offset.to_string()]),
+            ])
+            .await?;
+        let listed = results
+            .last()
+            .map(crate::wsdb::rows::<Listed>)
+            .transpose()?
+            .and_then(|r| r.into_iter().next())
+            .ok_or_else(|| Error::from(crate::error::AppError::internal("no list")))?;
+        Ok((q, listed))
+    };
+    let (q, listed) = match result.await {
+        Ok(found) => found,
+        Err(err) => return err.into_response(),
+    };
+    let users: Vec<&serde_json::value::RawValue> = listed.users.iter().map(AsRef::as_ref).collect();
+    let mut response = answer(StatusCode::OK, &json!({ "users": users, "aud": "authenticated" }));
+    let base = ctx.api.as_ref().map_or("", |api| api.base.as_str());
+    let headers = response.headers_mut();
+    if let Ok(total) = HeaderValue::from_str(&listed.total.to_string()) {
+        headers.insert("x-total-count", total);
+    }
+    if let Ok(link) = HeaderValue::from_str(&link_header(base, &q, listed.total)) {
+        headers.insert(http::header::LINK, link);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_pages_are_refused_beyond_the_most_never_cut() {
+        let q = list_query(None).unwrap();
+        assert_eq!(q, ListQuery { page: 1, per_page: 50, filter: None, descending: true });
+        let q = list_query(Some("page=3&per_page=1000&filter=%20Ana%25&sort=created_at%20asc")).unwrap();
+        assert_eq!(q, ListQuery { page: 3, per_page: 1000, filter: Some("Ana%".into()), descending: false });
+        for bad in ["per_page=1001", "page=0", "per_page=0", "page=x", "sort=email"] {
+            assert!(list_query(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(contains("a%b_c\\"), "%a\\%b\\_c\\\\%");
+    }
+
+    #[test]
+    fn the_link_header_has_the_page_first() {
+        let q = ListQuery { page: 1, per_page: 2, filter: Some("a b".into()), descending: true };
+        assert_eq!(
+            link_header("https://x.test", &q, 5),
+            "<https://x.test/auth/v1/admin/users?page=2&per_page=2&filter=a+b>; rel=\"next\", \
+             <https://x.test/auth/v1/admin/users?page=3&per_page=2&filter=a+b>; rel=\"last\""
+        );
+        let q = ListQuery { page: 1, per_page: 50, filter: None, descending: false };
+        assert_eq!(
+            link_header("https://x.test", &q, 0),
+            "<https://x.test/auth/v1/admin/users?page=1&per_page=50&sort=created_at%20asc>; rel=\"last\""
+        );
+    }
+
+    #[test]
+    fn every_listed_route_has_its_handler() {
+        for (path, methods) in ROUTES {
+            assert!(!methods.is_empty(), "{path}");
+            let _ = handlers(path);
+        }
+    }
+}

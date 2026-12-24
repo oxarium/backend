@@ -48,9 +48,11 @@ use crate::service::enduser_auth::Methods;
 use crate::state::AppState;
 use crate::wsdb::{Conn, statement};
 
-/// Every token of the adapter carries these scopes.
+pub mod admin;
 mod signup;
 mod user;
+
+/// Every token of the adapter carries these scopes.
 
 const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.

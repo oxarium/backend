@@ -35,6 +35,8 @@ struct Site {
     /// The secret keys of A's production and of A's preview `pr-7`.
     a_secret: String,
     preview_secret: String,
+    /// B's production secret key.
+    b_secret: String,
 }
 
 struct Answer {
@@ -97,7 +99,7 @@ async fn site_with(more: impl FnOnce(&mut std::collections::HashMap<String, Stri
         .await
         .unwrap();
     let (b, a) = (keys.pop().unwrap(), keys.pop().unwrap());
-    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret }
+    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret, b_secret: b.2 }
 }
 
 impl Site {
@@ -3045,4 +3047,123 @@ async fn me_and_introspection_plans() {
         println!("generic {:>3} custom {:>3}  {}", plan["generic"], plan["custom"], plan["sql"]);
     }
     site.stack.teardown().await;
+}
+
+/// A5 "Who may call": every admin route, walked from the router's own list, takes this project's
+/// production secret key and nothing else; a browser's call is refused before anything is read.
+#[tokio::test]
+async fn admin_calls_take_only_the_projects_production_secret_key() {
+    use oxarium_backend::enduser::gotrue::admin::ROUTES;
+    let site = site().await;
+    let host = api_host(&site.a);
+    let access = site.sign_in(&site.a, "").await.body["access_token"].as_str().unwrap().to_owned();
+    let user = format!("Bearer {access}");
+    let (preview, other, good) = (
+        format!("Bearer {}", site.preview_secret),
+        format!("Bearer {}", site.b_secret),
+        format!("Bearer {}", site.a_secret),
+    );
+    let refused = vec![
+        (vec![], StatusCode::UNAUTHORIZED, "no_authorization"),
+        (vec![("apikey", site.a.as_str())], StatusCode::FORBIDDEN, "not_admin"),
+        (vec![("authorization", user.as_str())], StatusCode::FORBIDDEN, "not_admin"),
+        // `Authorization` goes first: a user's token next to the secret key is that user.
+        (
+            vec![("authorization", user.as_str()), ("apikey", site.a_secret.as_str())],
+            StatusCode::FORBIDDEN,
+            "not_admin",
+        ),
+        (vec![("authorization", preview.as_str())], StatusCode::FORBIDDEN, "not_admin"),
+        (vec![("authorization", other.as_str())], StatusCode::UNAUTHORIZED, "invalid_api_key"),
+        (vec![("authorization", "Bearer oxs_not-a-key")], StatusCode::UNAUTHORIZED, "invalid_api_key"),
+        (
+            vec![("authorization", good.as_str()), ("origin", "https://app.example.test")],
+            StatusCode::UNAUTHORIZED,
+            "no_authorization",
+        ),
+        (
+            vec![("apikey", site.a_secret.as_str()), ("sec-fetch-site", "cross-site")],
+            StatusCode::UNAUTHORIZED,
+            "no_authorization",
+        ),
+    ];
+    let nil = Uuid::nil().to_string();
+    for (route, methods) in ROUTES {
+        let path = route.replace("{id}", &nil).replace("{*rest}", "audit");
+        for method in methods.iter() {
+            let body =
+                (*method == Method::POST || *method == Method::PUT).then(|| json!({ "email": "x@example.test" }));
+            for (headers, status, code) in &refused {
+                let r = site.call(&host, method.clone(), &path, headers, body.clone()).await;
+                assert_eq!(
+                    (r.status, r.body["code"].as_str()),
+                    (*status, Some(*code)),
+                    "{method} {path} {headers:?}: {}",
+                    r.text
+                );
+                assert!(r.headers.get("access-control-allow-origin").is_none(), "{method} {path}: no CORS");
+            }
+        }
+    }
+    // A's production key at A's preview is no admin either.
+    let r = site.call(&host, Method::GET, "/preview/pr-7/auth/v1/admin/users", &[("authorization", &good)], None).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin")), "{}", r.text);
+
+    // The good key, in `Authorization` or in `apikey` alone.
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/users", &[("authorization", &good)], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["aud"], "authenticated");
+    assert_eq!(r.headers["x-total-count"], "1");
+    let link = r.headers["link"].to_str().unwrap();
+    assert!(
+        link.starts_with(&format!("<https://{host}/auth/v1/admin/users?page=1&per_page=50>; rel=\"last\"")),
+        "{link}"
+    );
+    let listed = &r.body["users"][0];
+    assert_eq!(listed["email"], EMAIL);
+    let id = listed["id"].as_str().unwrap().to_owned();
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/users", &[("apikey", &site.a_secret)], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let get = |id: String| {
+        let good = good.clone();
+        let host = host.clone();
+        let site = &site;
+        async move {
+            site.call(&host, Method::GET, &format!("/auth/v1/admin/users/{id}"), &[("authorization", &good)], None)
+                .await
+        }
+    };
+    let r = get(id.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!((r.body["id"].as_str(), r.body["email"].as_str()), (Some(id.as_str()), Some(EMAIL)));
+    assert!(r.body.get("banned_until").is_none(), "{}", r.text);
+    // The same person's account in B, and an unknown id: the same answer.
+    let b_host = api_host(&site.b);
+    let b_good = format!("Bearer {}", site.b_secret);
+    let r = site.call(&b_host, Method::GET, "/auth/v1/admin/users", &[("authorization", &b_good)], None).await;
+    let b_id = r.body["users"][0]["id"].as_str().unwrap().to_owned();
+    for unknown in [b_id, nil.clone()] {
+        let r = get(unknown.clone()).await;
+        assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::NOT_FOUND, Some("user_not_found")), "{unknown}");
+    }
+    let r = get("not-a-uuid".to_owned()).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::NOT_FOUND, Some("validation_failed")), "{}", r.text);
+
+    // More than the most is refused, never a shorter list; a filter that matches nobody is an empty page.
+    let r =
+        site.call(&host, Method::GET, "/auth/v1/admin/users?per_page=1001", &[("authorization", &good)], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let r =
+        site.call(&host, Method::GET, "/auth/v1/admin/users?filter=nobody%25", &[("authorization", &good)], None).await;
+    assert_eq!((r.status, r.body["users"].clone()), (StatusCode::OK, json!([])), "{}", r.text);
+    assert_eq!(r.headers["x-total-count"], "0");
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/users?filter=ANA", &[("authorization", &good)], None).await;
+    assert_eq!(r.headers["x-total-count"], "1", "{}", r.text);
+
+    // Providers are the workspace's; what comes later is not there yet.
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/custom-providers", &[("authorization", &good)], None).await;
+    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin")));
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/audit", &[("authorization", &good)], None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
