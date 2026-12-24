@@ -54,13 +54,15 @@ pub struct Settings<'a> {
     pub read_only: bool,
 }
 
-/// The planned statement: prepared under `name` unless the connection has it already.
+/// The planned statement: prepared under `name` unless the connection has it already
+/// ([`crate::statements`]), after closing the one that makes room for it.
 #[derive(Debug, Clone, Copy)]
 pub struct Statement<'a> {
     pub name: &'a str,
     pub sql: &'a str,
     pub types: &'a [u32],
     pub prepare: bool,
+    pub close: Option<&'a str>,
 }
 
 /// Writes the whole exchange of a request: segment A, then segment B.
@@ -106,6 +108,9 @@ fn write_inner<'p>(
     ];
     frontend::bind(buf, SETTINGS, values.iter().map(|v| Some(v.as_bytes())))?;
     frontend::execute(buf);
+    if let Some(old) = statement.close {
+        frontend::close_statement(buf, old)?;
+    }
     if statement.prepare {
         frontend::parse(buf, statement.name, statement.sql, statement.types)?;
     }
@@ -210,7 +215,7 @@ impl Exchange {
                 self.parsed += 1;
                 Ok(Step::Nothing)
             }
-            (Stage::A(_), b'2') => Ok(Step::Nothing),
+            (Stage::A(_), b'2' | b'3') => Ok(Step::Nothing),
             // The settings statement's one row.
             (Stage::A(0), b'D') => Ok(Step::Nothing),
             (Stage::A(1), b'D') => Ok(Step::Row(m.body.clone())),
@@ -275,7 +280,7 @@ mod tests {
     #[test]
     fn the_exchange_is_two_segments_without_begin_or_commit() {
         let mut buf = BytesMut::new();
-        let st = Statement { name: "q1", sql: "SELECT $1::int8", types: &[20], prepare: true };
+        let st = Statement { name: "q1", sql: "SELECT $1::int8", types: &[20], prepare: true, close: Some("q0") };
         write(&mut buf, false, &settings(), &st, [Some(&b"7"[..])].into_iter()).unwrap();
         let mut tags = Vec::new();
         while let Some(m) = take(&mut buf).unwrap() {
@@ -286,9 +291,9 @@ mod tests {
             let text = String::from_utf8_lossy(&m.body).to_uppercase();
             assert!(!text.contains("BEGIN") && !text.contains("COMMIT"));
         }
-        assert_eq!(tags, b"PBEPBESQ");
+        assert_eq!(tags, b"PBECPBESQ", "the statement that makes room is closed before the Parse");
         let mut again = BytesMut::new();
-        let st = Statement { prepare: false, ..st };
+        let st = Statement { prepare: false, close: None, ..st };
         write(&mut again, true, &settings(), &st, [Some(&b"7"[..])].into_iter()).unwrap();
         let mut tags = Vec::new();
         while let Some(m) = take(&mut again).unwrap() {

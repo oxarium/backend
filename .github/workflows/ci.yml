@@ -173,6 +173,8 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked --all-targets --no-fail-fast
+      - name: The pipeline on Postgres 18, with what it measured
+        run: cargo test --locked --test pg18 -- --nocapture
 
   analytics:
     # ci/data is the Data API crate's own branch: lint and data only.

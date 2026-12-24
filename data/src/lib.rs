@@ -13,4 +13,5 @@ pub mod parse;
 pub mod pipeline;
 pub mod plan;
 pub mod schema;
+pub mod statements;
 pub mod wire;

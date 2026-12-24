@@ -45,7 +45,7 @@ const USER: &str = r#"{"role":"authenticated","sub":"u1"}"#;
 
 /// A statement without parameters, prepared every time under a name of its own.
 async fn run(c: &mut Conn<TcpStream>, s: &Settings<'_>, name: &str, sql: &str) -> Outcome {
-    c.exchange(s, &Statement { name, sql, types: &[], prepare: true }, std::iter::empty()).await.unwrap()
+    c.exchange(s, &Statement { name, sql, types: &[], prepare: true, close: None }, std::iter::empty()).await.unwrap()
 }
 
 fn text(row: &Bytes, i: usize) -> String {
@@ -151,7 +151,7 @@ async fn the_pipeline_on_postgres() {
     // 6. 1 000 refused requests: one server connection, the same one.
     let started = Instant::now();
     for i in 0..1000 {
-        let st = Statement { name: "refused", sql: "SELECT v FROM t", types: &[], prepare: i == 0 };
+        let st = Statement { name: "refused", sql: "SELECT v FROM t", types: &[], prepare: i == 0, close: None };
         let o = c.exchange(&anon, &st, std::iter::empty()).await.unwrap();
         assert_eq!(code(&o), "42501");
         assert!(o.clean);
@@ -170,7 +170,7 @@ async fn the_pipeline_on_postgres() {
     eprintln!("1000 refused requests on one connection, {per:?} each");
 
     // 7. A prepared statement after DDL, and after DEALLOCATE ALL.
-    let st = Statement { name: "star", sql: "SELECT * FROM t LIMIT 0", types: &[], prepare: true };
+    let st = Statement { name: "star", sql: "SELECT * FROM t LIMIT 0", types: &[], prepare: true, close: None };
     let pg = settings("postgres", "{}", true, 3000);
     assert_eq!(code(&c.exchange(&pg, &st, std::iter::empty()).await.unwrap()), "ok");
     assert!(admin.simple("ALTER TABLE t ADD COLUMN w int").await.unwrap().is_none());
