@@ -1070,8 +1070,8 @@ async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
     // More than a free plan, within what the server has: no plan says no.
     app.patch(&path, owner, json!({ "replicas": 3, "sleep_after_s": null })).await.assert(StatusCode::OK, "");
     // What the server answers when it has no room: the field to change, what is short, and the
-    // largest value of that field that fits now (`limit`). The server holds about 16.5 GiB for
-    // services (8 GiB with the compute pool's overcommit).
+    // largest value of that field that fits now (`limit`). The server's 8 GiB count twice for
+    // services (the compute pool's overcommit): about 16 GiB, and 4 000 millicores.
     const GIB: i64 = 1 << 30;
     let no_room = |replicas: i64, memory_bytes: i64| {
         let body = json!({ "replicas": replicas, "resources": { "cpu_millis": cpu, "memory_bytes": memory_bytes } });
