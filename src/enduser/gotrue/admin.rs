@@ -23,7 +23,7 @@ use axum::routing::{MethodRouter, any, get};
 use http::header::{AUTHORIZATION, ORIGIN};
 use http::{HeaderValue, Method, StatusCode};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -173,7 +173,8 @@ fn key_in_browser(state: &AppState, ctx: &Ctx) {
     let project = ctx.api.as_ref().map(|api| (api.project.project_id, api.project.project_ref.clone()));
     let state = state.clone();
     tokio::spawn(async move {
-        let event = crate::service::AuditCtx::system()
+        let audit = crate::service::AuditCtx::system();
+        let event = audit
             .event(Some(workspace_id), "auth.key_in_browser")
             .meta(json!({ "project_id": project.as_ref().map(|p| p.0) }));
         if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
@@ -401,7 +402,7 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
             .transpose()?
             .and_then(|r| r.into_iter().next())
             .ok_or_else(|| Error::from(crate::error::AppError::internal("no list")))?;
-        Ok((q, listed))
+        Ok::<_, Error>((q, listed))
     };
     let (q, listed) = match result.await {
         Ok(found) => found,

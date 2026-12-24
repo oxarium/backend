@@ -53,7 +53,6 @@ mod signup;
 mod user;
 
 /// Every token of the adapter carries these scopes.
-
 const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
