@@ -4093,12 +4093,13 @@ async fn costly_imported_hashes_cost_the_other_projects_nothing() {
     for _ in 0..ROUNDS {
         alone.push(at_b().await);
     }
+    let (site, host) = (&site, host.as_str());
     let wrong = (0..50).map(|i| {
         let (peer, body) = (format!("198.51.100.{}:40000", i + 1), json!({ "email": email(i), "password": "wrong" }));
         let path = "/auth/v1/token?grant_type=password";
         async move {
             let key = [("apikey", site.a.as_str())];
-            site.call_from(&peer, &host, Method::POST, path, &key, Some(body.to_string())).await.status
+            site.call_from(&peer, host, Method::POST, path, &key, Some(body.to_string())).await.status
         }
     });
     let b = async {

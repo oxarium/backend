@@ -15,7 +15,8 @@
 //! - A stored hash that needs more than [`ALONE_KIB`] (an imported Argon2id
 //!   may ask for up to 64 MiB) is verified alone, with every slot held, so the
 //!   slots together never need more than one such hash. It takes the slots
-//!   only while no ordinary verification waits, one at a time per project;
+//!   only in a quiet moment, when no ordinary verification waits and none
+//!   came or ended within [`ALONE_QUIET`], one at a time per project;
 //!   after one, the project's next waits [`ALONE_SPACING`] times as long as
 //!   it took, and none waits longer than [`ALONE_WAIT`]: then `503
 //!   overloaded`. Fifty wrong passwords against such accounts cost their
@@ -57,6 +58,11 @@ pub const ALONE_WAIT: Duration = Duration::from_secs(5);
 /// After a verification alone, its project's next waits this many times as
 /// long as it took.
 pub const ALONE_SPACING: u32 = 3;
+/// A verification alone starts only when no ordinary one came or ended
+/// within this: between the sign-ins of a client that signs in one after
+/// another the slots are free for a moment, and one that started there
+/// would hold up the next by its whole length.
+pub const ALONE_QUIET: Duration = Duration::from_millis(50);
 
 pub struct PasswordService {
     permits: Arc<Semaphore>,
@@ -75,6 +81,8 @@ pub struct PasswordService {
     /// Woken when a slot is given back or a sign-in stops waiting: what
     /// waits for free slots ([`Self::free_slots`]) looks again.
     wake: Arc<Notify>,
+    /// When a verification last came or ended ([`ALONE_QUIET`]).
+    stirred: Arc<Mutex<Instant>>,
     params: Params,
     /// Hash of a random password, verified when the account does not exist so
     /// that unknown emails take as long as wrong passwords.
@@ -215,6 +223,7 @@ impl PasswordService {
             behind: Arc::default(),
             alone: Arc::default(),
             wake: Arc::default(),
+            stirred: Arc::new(Mutex::new(Instant::now())),
             params,
             dummy_hash: dummy.into(),
             done: Arc::default(),
@@ -230,6 +239,7 @@ impl PasswordService {
 
     /// [`Self::admit`] for `slots` slots at once (a hash verified alone).
     async fn admit_many(&self, slots: u32) -> AppResult<Admitted> {
+        stir(&self.stirred);
         let ahead = self.queued.fetch_add(1, Ordering::AcqRel);
         let slot = Slot(self.queued.clone());
         if ahead >= self.limit {
@@ -243,25 +253,38 @@ impl PasswordService {
     }
 
     fn admitted(&self, permit: OwnedSemaphorePermit, slot: Slot, project: Option<OwnedSemaphorePermit>) -> Admitted {
-        Admitted { permit: Some(permit), _slot: slot, _project: project, wake: self.wake.clone() }
+        Admitted {
+            permit: Some(permit),
+            _slot: slot,
+            _project: project,
+            wake: self.wake.clone(),
+            stirred: self.stirred.clone(),
+        }
     }
 
-    /// `slots` slots, taken once no sign-in waits and they are free; looks
-    /// again at each change ([`Self::wake`]) until `until`, then `503`.
-    async fn free_slots(&self, slots: u32, until: Instant) -> AppResult<OwnedSemaphorePermit> {
+    /// `slots` slots, taken once no sign-in waits, none came or ended
+    /// within `quiet`, and they are free; looks again at each change
+    /// ([`Self::wake`]) and when the quiet is long enough, until `until`,
+    /// then `503`.
+    async fn free_slots(&self, slots: u32, quiet: Duration, until: Instant) -> AppResult<OwnedSemaphorePermit> {
         loop {
             let changed = self.wake.notified();
             tokio::pin!(changed);
             // Registered before the look: a change between the two wakes it.
             changed.as_mut().enable();
-            if self.waiting.load(Ordering::Acquire) == 0
+            let calm_at = *self.stirred.lock().unwrap_or_else(PoisonError::into_inner) + quiet;
+            let now = Instant::now();
+            if now >= calm_at
+                && self.waiting.load(Ordering::Acquire) == 0
                 && let Ok(permit) = self.permits.clone().try_acquire_many_owned(slots)
             {
                 return Ok(permit);
             }
-            if tokio::time::timeout_at(tokio::time::Instant::from_std(until), changed).await.is_err() {
+            if now >= until {
                 return Err(AppError::overloaded());
             }
+            let look_again = if calm_at > now { calm_at.min(until) } else { until };
+            let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(look_again), changed).await;
         }
     }
 
@@ -292,7 +315,7 @@ impl PasswordService {
         if ahead >= self.limit {
             return Err(AppError::overloaded());
         }
-        let permit = self.free_slots(self.concurrency, until).await?;
+        let permit = self.free_slots(self.concurrency, ALONE_QUIET, until).await?;
         Ok((self.admitted(permit, slot, None), place, turn))
     }
 
@@ -310,7 +333,7 @@ impl PasswordService {
             .await
             .map_err(|_| AppError::overloaded())?
             .map_err(AppError::internal)?;
-        let permit = self.free_slots(1, until).await?;
+        let permit = self.free_slots(1, Duration::ZERO, until).await?;
         self.queued.fetch_add(1, Ordering::AcqRel);
         let slot = Slot(self.queued.clone());
         Ok(self.admitted(permit, slot, Some(project_permit)))
@@ -447,14 +470,20 @@ struct Admitted {
     /// The project's place of a hash behind the sign-ins.
     _project: Option<OwnedSemaphorePermit>,
     wake: Arc<Notify>,
+    stirred: Arc<Mutex<Instant>>,
 }
 
 impl Drop for Admitted {
     fn drop(&mut self) {
         // The slot first, then the wake: who wakes finds it free.
         drop(self.permit.take());
+        stir(&self.stirred);
         self.wake.notify_waiters();
     }
+}
+
+fn stir(stirred: &Mutex<Instant>) {
+    *stirred.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
 }
 
 /// A project's turn of the verifications alone.
@@ -557,7 +586,7 @@ mod tests {
         // A turn later than the longest wait: 503 at once.
         service.alone.lock().unwrap().get(&a).expect("a turn").ran(ALONE_WAIT);
         let refused = service.verify_in(a, "pw".into(), Some(big)).await;
-        assert!(refused.is_err_and(|e| e.status == http::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(refused.is_err_and(|e| e.status() == http::StatusCode::SERVICE_UNAVAILABLE));
         assert_eq!((service.queued(), service.waiting.load(Ordering::Acquire)), (0, 0));
     }
 
