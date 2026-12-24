@@ -360,6 +360,88 @@ fn list_sql(descending: bool) -> String {
 static LIST_DESC: LazyLock<String> = LazyLock::new(|| list_sql(true));
 static LIST_ASC: LazyLock<String> = LazyLock::new(|| list_sql(false));
 
+/// How long an answer of `listUsers` may wait to be read.
+const PAGE_UNREAD: Duration = Duration::from_secs(30);
+/// What an answer of `listUsers` gives at a time.
+const PAGE_CHUNK: usize = 64 * 1024;
+
+type Places = (tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit);
+
+/// What is left of a page, and the list's places, until its last byte is
+/// taken or [`PAGE_UNREAD`] has passed.
+struct Left {
+    text: String,
+    at: usize,
+    places: Option<Places>,
+    expired: bool,
+}
+
+/// The body of `listUsers`'s answer: the text in copies of
+/// [`PAGE_CHUNK`], so the connection holds no view of the whole page, and
+/// the places with it. A client that does not read keeps the page no
+/// longer than [`PAGE_UNREAD`]: a timer that holds only a weak reference
+/// then lets go of the text and the places, and the connection ends.
+struct Page(Arc<Mutex<Left>>);
+
+impl Page {
+    fn new(text: String, places: Places) -> Self {
+        let left = Arc::new(Mutex::new(Left { text, at: 0, places: Some(places), expired: false }));
+        let timer = Arc::downgrade(&left);
+        tokio::spawn(async move {
+            tokio::time::sleep(PAGE_UNREAD).await;
+            let Some(left) = timer.upgrade() else { return };
+            if let Ok(mut left) = left.lock()
+                && left.places.is_some()
+            {
+                *left = Left { text: String::new(), at: 0, places: None, expired: true };
+            }
+        });
+        Self(left)
+    }
+}
+
+impl hyper::body::Body for Page {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, axum::Error>>> {
+        let Ok(mut left) = self.0.lock() else {
+            return std::task::Poll::Ready(Some(Err(axum::Error::new("page lost"))));
+        };
+        if left.expired {
+            return std::task::Poll::Ready(Some(Err(axum::Error::new("the page was not read in time"))));
+        }
+        let end = left.text.len().min(left.at + PAGE_CHUNK);
+        let chunk = bytes::Bytes::copy_from_slice(&left.text.as_bytes()[left.at..end]);
+        left.at = end;
+        if left.at >= left.text.len() {
+            left.text = String::new();
+            left.at = 0;
+            left.places = None;
+        }
+        if chunk.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.lock().is_ok_and(|left| !left.expired && left.places.is_none() && left.text.is_empty())
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self.0.lock() {
+            Ok(left) if !left.expired => {
+                hyper::body::SizeHint::with_exact(left.text.len().saturating_sub(left.at) as u64)
+            }
+            _ => hyper::body::SizeHint::default(),
+        }
+    }
+}
+
 /// One page and the count, as the database wrote them.
 struct Listed {
     total: u64,
@@ -431,12 +513,13 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
     let result = async {
         let project = project_of(&ctx)?;
         let q = list_query(raw.as_deref())?;
-        let slot = list_slot(project);
-        let _held = tokio::time::timeout(LIST_WAIT, slot.acquire())
+        // Both places are the answer's: they end when its last byte has
+        // been taken, or when it was not read within PAGE_UNREAD.
+        let held = tokio::time::timeout(LIST_WAIT, list_slot(project).acquire_owned())
             .await
             .map_err(|_| Error::rate_limited())?
             .map_err(|_| Error::rate_limited())?;
-        let _running = tokio::time::timeout(LIST_WAIT, ALL_LISTS.acquire())
+        let running = tokio::time::timeout(LIST_WAIT, ALL_LISTS.clone().acquire_owned())
             .await
             .map_err(|_| Error::rate_limited())?
             .map_err(|_| Error::rate_limited())?;
@@ -444,35 +527,36 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
         let sql = if q.descending { &*LIST_DESC } else { &*LIST_ASC };
         let offset = (q.page - 1) * q.per_page;
         let filter = q.filter.as_deref().map(contains);
-        let results = conn
+        let mut results = conn
             .run(&[
                 statement("SET LOCAL statement_timeout = '5s'", vec![]),
                 statement(sql, params![project, filter, q.per_page.to_string(), offset.to_string()]),
             ])
             .await?;
-        let row = results.last().and_then(|r| r.rows.first()).cloned().unwrap_or_default();
-        let column = |i: usize| row.get(i).cloned().flatten();
+        drop(conn);
+        // Taken out of the results, never copied: a page is held once.
+        let mut row = results.pop().and_then(|r| r.rows.into_iter().next()).unwrap_or_default();
+        drop(results);
+        let mut column = |i: usize| row.get_mut(i).and_then(Option::take);
         let total = column(0).and_then(|t| t.parse::<u64>().ok());
         let Some(total) = total else { return Err(Error::from(crate::error::AppError::internal("no list"))) };
         // Too long: refused, never cut (`per_page` asks for fewer).
         let body = column(2).ok_or(Error::validation("The page is larger than 8 MiB: ask for fewer with per_page"))?;
-        Ok::<_, Error>((q, Listed { total, body }))
+        Ok::<_, Error>((q, Listed { total, body }, (held, running)))
     };
-    let (q, listed) = match result.await {
+    let (q, listed, places) = match result.await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
-    // The text the database wrote, passed on as it is.
-    let Ok(body) = serde_json::value::RawValue::from_string(listed.body) else {
-        return Error::from(crate::error::AppError::internal("list not JSON")).into_response();
-    };
-    let mut response = super::answer_raw(StatusCode::OK, body);
+    let total = listed.total;
+    // The text the database wrote (jsonb's own output), passed on as it is.
+    let mut response = super::answer_body(StatusCode::OK, axum::body::Body::new(Page::new(listed.body, places)));
     let base = ctx.api.as_ref().map_or("", |api| api.base.as_str());
     let headers = response.headers_mut();
-    if let Ok(total) = HeaderValue::from_str(&listed.total.to_string()) {
+    if let Ok(total) = HeaderValue::from_str(&total.to_string()) {
         headers.insert("x-total-count", total);
     }
-    if let Ok(link) = HeaderValue::from_str(&link_header(base, &q, listed.total)) {
+    if let Ok(link) = HeaderValue::from_str(&link_header(base, &q, total)) {
         headers.insert(http::header::LINK, link);
     }
     response

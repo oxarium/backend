@@ -211,8 +211,14 @@ fn answer(status: StatusCode, body: &Value) -> Response {
 
 /// [`answer`] of a JSON text that is already whole.
 fn answer_raw(status: StatusCode, body: Box<serde_json::value::RawValue>) -> Response {
-    let headers = [(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
-    let mut response = (status, headers, Box::<str>::from(body).into_string()).into_response();
+    answer_body(status, axum::body::Body::from(Box::<str>::from(body).into_string()))
+}
+
+/// A JSON answer whose body is already written (by the database).
+fn answer_body(status: StatusCode, body: axum::body::Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response.extensions_mut().insert(crate::http::middleware::ProtocolError);
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

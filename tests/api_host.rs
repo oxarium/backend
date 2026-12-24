@@ -3192,6 +3192,25 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     let r = site.call(&host, Method::GET, "/auth/v1/admin/users?filter=ANA", &[("authorization", &good)], None).await;
     assert_eq!(r.headers["x-total-count"], "1", "{}", r.text);
 
+    // A page holds the project's place until it has been read: a client that reads nothing keeps it for 30 s at most.
+    let mut req = Request::builder()
+        .uri("/auth/v1/admin/users")
+        .header("host", host.as_str())
+        .header("authorization", good.as_str())
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(PeerAddr("203.0.113.7:40000".parse::<SocketAddr>().unwrap()));
+    let started = std::time::Instant::now();
+    let unread = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(unread.status(), StatusCode::OK);
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/users", &[("authorization", &good)], None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    tokio::time::sleep(std::time::Duration::from_secs(31).saturating_sub(started.elapsed())).await;
+    let r = site.call(&host, Method::GET, "/auth/v1/admin/users", &[("authorization", &good)], None).await;
+    assert_eq!(r.status, StatusCode::OK, "after 30 s the place is free again: {}", r.text);
+    assert!(axum::body::to_bytes(unread.into_body(), 1 << 20).await.is_err(), "the unread page is gone");
+
     // Providers are the workspace's; what comes later is not there yet.
     let r = site.call(&host, Method::GET, "/auth/v1/admin/custom-providers", &[("authorization", &good)], None).await;
     assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin")));
