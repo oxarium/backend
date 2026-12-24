@@ -54,7 +54,7 @@ mod signup;
 mod user;
 
 /// Every token of the adapter carries these scopes.
-const SCOPE: &str = "openid email profile offline_access attributes";
+pub(crate) const SCOPE: &str = "openid email profile offline_access attributes";
 /// The GoTrue API version whose error shape (`code`) supabase-js reads.
 const API_VERSION: &str = "2024-01-01";
 /// Largest JSON body: room for `data` of 16 KiB
@@ -94,7 +94,7 @@ pub fn routes() -> Router<AppState> {
 
 /// A GoTrue error: `{ code, error_code, msg }`.
 #[derive(Debug)]
-struct Error {
+pub(crate) struct Error {
     status: StatusCode,
     code: &'static str,
     msg: std::borrow::Cow<'static, str>,
@@ -103,6 +103,11 @@ struct Error {
 impl Error {
     const fn new(status: StatusCode, code: &'static str, msg: &'static str) -> Self {
         Self { status, code, msg: std::borrow::Cow::Borrowed(msg) }
+    }
+
+    /// GoTrue's `error_code`.
+    pub(crate) const fn code(&self) -> &'static str {
+        self.code
     }
 
     /// `400 validation_failed` with a message made for the call (one that
@@ -344,7 +349,7 @@ fn methods(ctx: &Ctx, client: &Client) -> Methods {
 
 /// Whether the project's API creates accounts: its own `signup`, else the
 /// workspace's (auth.md "Phase A client calls (A4)").
-fn signup_open(ctx: &Ctx, client: &Client) -> bool {
+pub(crate) fn signup_open(ctx: &Ctx, client: &Client) -> bool {
     client.row.signup.as_deref().unwrap_or(ctx.tenant.settings.signup.as_str()) == "open"
 }
 
@@ -1271,18 +1276,8 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
             return Err(Error::otp_expired());
         }
         let user = verified_user(&state, &mut conn, &ctx, &live, &flow, &client).await?;
-        let location = match &flow.ch {
-            Some(challenge) => {
-                let code = open(&ctx, &mut conn, &client, &user, flow.amr(), flow.env(), &flow.r, challenge).await?;
-                web::redirect_with(&flow.r, &[("code", &code)])
-            }
-            None => {
-                let proof = Proof { user: &user, amr: flow.amr(), limits: None, rehash: None };
-                let session = signed_in(&state, &ctx, &mut conn, &client, proof, flow.env()).await?;
-                implicit_location(&flow.r, &session, flow.kind())
-            }
-        };
-        location.ok_or(Error::otp_expired())
+        let end = AppEnd { redirect: &flow.r, back_to: &flow.r, challenge: flow.ch.as_deref(), amr: flow.amr() };
+        app_end(&state, &ctx, &mut conn, &client, &user, &end, Some(flow.kind())).await
     };
     match result.await {
         Ok(location) => web::to_app(&ctx, lang, &location, &[]),
@@ -1295,6 +1290,62 @@ async fn link(State(state): State<AppState>, ctx: Ctx, raw_body: Bytes) -> Respo
         }
         Err(_) => bad(StatusCode::UNAUTHORIZED),
     }
+}
+
+/// Where a sign-in that left the app ends at it: A4's mailed links and
+/// A6's providers.
+pub(crate) struct AppEnd<'a> {
+    /// The redirect URI the code is bound to.
+    pub redirect: &'a str,
+    /// Where the browser goes: the same, with what the app added that the
+    /// comparison left out (`sb_flow_id`).
+    pub back_to: &'a str,
+    /// The app's S256 challenge: a code in the query; else the tokens in
+    /// the fragment.
+    pub challenge: Option<&'a str>,
+    pub amr: &'a str,
+}
+
+/// Opens the session of `user` for the app of `ctx` (an API host's) and
+/// gives the address of its end: `?code=` for PKCE, else
+/// `#access_token=…&type=<kind>`.
+pub(crate) async fn app_end(
+    state: &AppState,
+    ctx: &Ctx,
+    conn: &mut Conn,
+    client: &Client,
+    user: &User,
+    end: &AppEnd<'_>,
+    kind: Option<&str>,
+) -> Result<String, Error> {
+    let location = match end.challenge {
+        Some(challenge) => {
+            let code = open(ctx, conn, client, user, end.amr, env_of(ctx), end.redirect, challenge).await?;
+            web::redirect_with(end.back_to, &[("code", &code)])
+        }
+        None => {
+            let proof = Proof { user, amr: end.amr, limits: None, rehash: None };
+            let session = signed_in(state, ctx, conn, client, proof, env_of(ctx)).await?;
+            implicit_location(end.back_to, &session, kind)
+        }
+    };
+    location.ok_or(Error::otp_expired())
+}
+
+/// An error for the app at `redirect`, in the query and in the fragment,
+/// as auth-js reads both: `error`, `error_code` when there is one, and
+/// `error_description`. Every value is ours, never a provider's text.
+pub(crate) fn error_location(redirect: &str, error: &str, code: Option<&str>, description: &str) -> Option<String> {
+    let mut url = url::Url::parse(redirect).ok()?;
+    let mut pairs = vec![("error", error)];
+    if let Some(code) = code {
+        pairs.push(("error_code", code));
+    }
+    pairs.push(("error_description", description));
+    url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+    let fragment = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.iter().copied()).finish();
+    url.set_fragment(Some(&fragment));
+    Some(url.into())
 }
 
 /// A form POST of this host's own page. No cookie exists here, so this is
@@ -1311,21 +1362,25 @@ fn same_origin(ctx: &Ctx) -> bool {
     header("origin").is_some_and(|origin| origin_of(ctx.base()).as_deref() == Some(origin))
 }
 
-/// `redirect_to#access_token=…` as GoTrue's implicit links answer.
-fn implicit_location(redirect: &str, session: &Value, kind: &str) -> Option<String> {
+/// `redirect_to#access_token=…` as GoTrue's implicit links answer; `type`
+/// names a mailed link's kind, a provider's end has none.
+fn implicit_location(redirect: &str, session: &Value, kind: Option<&str>) -> Option<String> {
     let mut url = url::Url::parse(redirect).ok()?;
     let text = |name: &str| match &session[name] {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let fragment = url::form_urlencoded::Serializer::new(String::new())
+    let mut fragment = url::form_urlencoded::Serializer::new(String::new());
+    fragment
         .append_pair("access_token", &text("access_token"))
         .append_pair("expires_at", &text("expires_at"))
         .append_pair("expires_in", &text("expires_in"))
         .append_pair("refresh_token", &text("refresh_token"))
-        .append_pair("token_type", "bearer")
-        .append_pair("type", kind)
-        .finish();
+        .append_pair("token_type", "bearer");
+    if let Some(kind) = kind {
+        fragment.append_pair("type", kind);
+    }
+    let fragment = fragment.finish();
     url.set_fragment(Some(&fragment));
     Some(url.into())
 }
@@ -1478,7 +1533,7 @@ mod tests {
         let session = json!({ "access_token": "a.b.c", "expires_at": 1700000600, "expires_in": 600,
                               "refresh_token": "r-1", "token_type": "bearer" });
         let location =
-            implicit_location("https://app.example.test/auth/callback?x=1", &session, "magiclink").expect("url");
+            implicit_location("https://app.example.test/auth/callback?x=1", &session, Some("magiclink")).expect("url");
         let url = url::Url::parse(&location).expect("parses");
         assert_eq!(url.query(), Some("x=1"));
         let fragment: HashMap<String, String> =

@@ -300,6 +300,79 @@ pub async fn app_host(state: &AppState, ctx: &Ctx, flow: &AppFlow) -> crate::err
     }))
 }
 
+/// The request's context as the flow's API host would see it: sessions,
+/// codes and tokens are the project's, with its issuer and keys.
+pub fn app_ctx(ctx: &Ctx, api: ApiHost) -> Ctx {
+    Ctx {
+        tenant: ctx.tenant.clone(),
+        macs: ctx.macs.clone(),
+        ip: ctx.ip,
+        raw_ip: ctx.raw_ip,
+        headers: ctx.headers.clone(),
+        api: Some(api),
+        server_key: None,
+    }
+}
+
+/// The app of a flow that came back from its provider: its API host's
+/// context and client, while the project, the environment and the
+/// redirect URI are all still there; `None` when one went away.
+pub async fn app_of(
+    state: &AppState,
+    ctx: &Ctx,
+    flow: &AppFlow,
+) -> crate::error::AppResult<Option<(Ctx, std::sync::Arc<Client>)>> {
+    let Some(api) = app_host(state, ctx, flow).await? else { return Ok(None) };
+    let found = web::client_of(state, ctx, &api.project.project_ref).await?;
+    let preview = api.preview.as_ref().map(|(id, _)| *id);
+    let Some(client) = found.filter(|c| c.row.project_id == flow.project && c.redirect_in(&flow.redirect, preview))
+    else {
+        return Ok(None);
+    };
+    Ok(Some((app_ctx(ctx, api), client)))
+}
+
+/// The end of an app's flow that went wrong, at the app.
+pub enum Failed {
+    /// The person said no at the provider: `access_denied` alone.
+    Declined,
+    /// The provider could not be reached, or its answer was wrong.
+    Provider,
+    /// `access_denied` with this `error_code`.
+    Denied(&'static str),
+    /// Ours could not finish it (the database).
+    Unavailable,
+}
+
+/// Where the browser goes for `failed`: the app's redirect URI with the
+/// error, in our words; the provider is named by its record.
+pub fn failed_location(flow: &AppFlow, provider: &str, failed: &Failed) -> Option<String> {
+    let (error, code, description) = match failed {
+        Failed::Declined => ("access_denied", None, format!("The sign-in with {provider} was not allowed")),
+        Failed::Provider => (
+            "server_error",
+            Some("unexpected_failure"),
+            format!("{provider} could not be reached or gave a wrong answer"),
+        ),
+        Failed::Denied(code) => ("access_denied", Some(*code), denied_text(code).to_owned()),
+        Failed::Unavailable => {
+            ("server_error", Some("unexpected_failure"), "The sign-in could not be finished, try again".to_owned())
+        }
+    };
+    super::error_location(&flow.redirect(), error, code, &description)
+}
+
+fn denied_text(code: &str) -> &'static str {
+    match code {
+        "signup_disabled" => "Signups not allowed for this instance",
+        "user_banned" => "User is banned",
+        "provider_email_needs_verification" => "The provider gave no verified email address",
+        "identity_already_exists" => "Identity is already linked to another user",
+        "email_exists" => "Email address already exists in the system",
+        _ => "The sign-in was not allowed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +404,15 @@ mod tests {
             issued_at: 0,
         };
         assert_eq!(flow.redirect(), "https://app.example/cb?a=1&sb_flow_id=abcd1234");
+        let to = failed_location(&flow, "GitHub", &Failed::Denied("user_banned")).unwrap();
+        assert_eq!(
+            to,
+            "https://app.example/cb?a=1&sb_flow_id=abcd1234&error=access_denied&error_code=user_banned\
+             &error_description=User+is+banned#error=access_denied&error_code=user_banned\
+             &error_description=User+is+banned"
+        );
+        let to = failed_location(&flow, "GitHub", &Failed::Declined).unwrap();
+        assert!(!to.contains("error_code") && to.contains("error=access_denied"), "{to}");
     }
 
     #[test]

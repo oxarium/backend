@@ -26,8 +26,10 @@ use uuid::Uuid;
 
 use super::{Context, PasswordOutcome, Post, Recheck, check_password, context, post, signed_in, six_digits};
 use crate::crypto::{random_array, sha256};
+use crate::enduser::clients::Client;
 use crate::enduser::flow::{self, token_hash};
-use crate::enduser::gotrue::oauth::{self, AppFlow};
+use crate::enduser::gotrue::oauth::{self, AppFlow, Failed};
+use crate::enduser::gotrue::{AppEnd, app_end};
 use crate::enduser::pages::{Page, T, html_to};
 use crate::enduser::provider::{self, Callback, Configured, Pending, Person, STATE_TTL_S};
 use crate::enduser::store::{self, USER_JSON, User};
@@ -227,14 +229,14 @@ pub async fn callback(
     let (Some(pre), Some(pending)) = (pre, pending.filter(fresh)) else {
         return expired();
     };
-    // An app's flow ends at the app, not on these pages; until that end is
-    // served, it ends here.
-    if pending.app.is_some() {
-        return expired();
-    }
     let given = q.get("state").map(String::as_str).unwrap_or("");
     if given.len() != pending.state.len() || !bool::from(given.as_bytes().ct_eq(pending.state.as_bytes())) {
         return expired();
+    }
+    // An app's flow ends at the app, never on these pages.
+    if let Some(app) = &pending.app {
+        let answer = app_callback(&state, &ctx, lang, &q, &pending, app).await;
+        return web::with_cookies(answer, &[clear]);
     }
     let c = match context(&state, &ctx, Some(&pending.flow), None).await {
         Ok(c) => c,
@@ -289,7 +291,7 @@ async fn finish(
     // A session on these pages always means a proven address
     // (docs/auth-parity.md rule 5): where the provider is not authoritative
     // for it, or the person's address is unproven, a code proves it first.
-    match known(&mut conn, &ctx.macs, &person, c.signup_open(ctx)).await {
+    match known(&mut conn, &ctx.macs, &person, Place::Pages { signup_open: c.signup_open(ctx) }).await {
         Ok(Known::Linked(user)) | Ok(Known::Created(user)) if user.active() && user.email_verified => {
             signed_in(state, ctx, &mut conn, c, &user, "fed").await
         }
@@ -304,15 +306,137 @@ async fn finish(
     }
 }
 
+/// The provider's answer to an app's flow ([`oauth::authorize`]): the end
+/// at the app, a code or tokens or an error; a page only when there is no
+/// app left to go to (project, environment or redirect URI gone).
+async fn app_callback(
+    state: &AppState,
+    ctx: &Ctx,
+    lang: crate::enduser::pages::Lang,
+    q: &std::collections::HashMap<String, String>,
+    pending: &Pending,
+    app: &AppFlow,
+) -> Response {
+    let (app_ctx, client) = match oauth::app_of(state, ctx, app).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return message_page(ctx, None, lang, StatusCode::BAD_REQUEST, T::Expired),
+        Err(err) => return failure_page(ctx, lang, err),
+    };
+    let to_app = |location: Option<String>| match location {
+        Some(location) => see_other(&location, &[]),
+        None => message_page(ctx, Some(&*client), lang, StatusCode::BAD_REQUEST, T::BadRequest),
+    };
+    let Some(configured) = oauth::provider_on(&ctx.tenant, &client, &pending.key) else {
+        return to_app(oauth::failed_location(app, &pending.key, &Failed::Provider));
+    };
+    let name = configured.record.name.to_string();
+    let fail = |failed: Failed| to_app(oauth::failed_location(app, &name, &failed));
+    let Some(code) = q.get("code") else { return fail(Failed::Declined) };
+    if code.is_empty() || code.len() > CODE_MAX {
+        return fail(Failed::Provider);
+    }
+    let apple_name = configured.form_post().then(|| q.get("user").and_then(|u| provider::apple_name(u))).flatten();
+    let redirect = redirect_uri(ctx, &pending.key);
+    let back = Callback { redirect_uri: &redirect, code, pending, apple_name };
+    // No connection is held while the provider is waited for.
+    let person = match configured.redeem(state, ctx.tenant.workspace_id, back).await {
+        Ok(person) => person,
+        Err(err) => {
+            let ws = ctx.tenant.workspace_id;
+            match &err {
+                provider::Error::Unavailable(_) => {
+                    tracing::warn!(workspace = %ws, provider = %pending.key, error = %err, "app provider sign-in")
+                }
+                provider::Error::Rejected(why) => {
+                    tracing::info!(workspace = %ws, provider = %pending.key, why, "app provider sign-in rejected")
+                }
+            }
+            return fail(Failed::Provider);
+        }
+    };
+    app_signed_in(state, &app_ctx, &client, app, &person, &name).await
+}
+
+/// Who the person of an app's flow is ([`known`] in the app's place), and
+/// the end at the app: its session, or why there is none.
+async fn app_signed_in(
+    state: &AppState,
+    app_ctx: &Ctx,
+    client: &Client,
+    app: &AppFlow,
+    person: &Person,
+    name: &str,
+) -> Response {
+    let fail = |failed: Failed| match oauth::failed_location(app, name, &failed) {
+        Some(location) => see_other(&location, &[]),
+        None => message_page(app_ctx, Some(client), app_ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
+    };
+    let mut conn = match connect(state, app_ctx.tenant.workspace_id).await {
+        Ok(conn) => conn,
+        Err(_) => return fail(Failed::Unavailable),
+    };
+    let place = Place::App {
+        project: client.row.project_id,
+        open: crate::enduser::gotrue::signup_open(app_ctx, client),
+        preview: app.preview.is_some(),
+    };
+    let user = match known(&mut conn, &app_ctx.macs, person, place).await {
+        Ok(Known::Account(user) | Known::Linked(user)) if user.active() => user,
+        Ok(Known::Created(user)) => user,
+        Ok(Known::Account(_) | Known::Linked(_) | Known::Banned) => return fail(Failed::Denied("user_banned")),
+        Ok(Known::Closed) => return fail(Failed::Denied("signup_disabled")),
+        // The code page of an app's flow is not served yet.
+        Ok(Known::NoAddress | Known::Exists | Known::Unproven) => {
+            return fail(Failed::Denied("provider_email_needs_verification"));
+        }
+        Err(err) => {
+            tracing::warn!(workspace = %app_ctx.tenant.workspace_id, error = %err, "app provider sign-in");
+            return fail(Failed::Unavailable);
+        }
+    };
+    let back_to = app.redirect();
+    let end = AppEnd { redirect: &app.redirect, back_to: &back_to, challenge: app.challenge.as_deref(), amr: "oauth" };
+    match app_end(state, app_ctx, &mut conn, client, &user, &end, None).await {
+        Ok(location) => see_other(&location, &[]),
+        // A closed project that the person has no account in, as GoTrue's
+        // `signup_disabled`; a ban of the project.
+        Err(err) if err.code() == "otp_expired" => fail(Failed::Denied("signup_disabled")),
+        Err(err) if err.code() == "user_banned" => fail(Failed::Denied("user_banned")),
+        Err(_) => fail(Failed::Unavailable),
+    }
+}
+
+/// Where a provider's person signs in: the workspace's pages, or an app's
+/// own flow in its project (auth.md "Phase A provider calls (A6)", who
+/// signs in).
+#[derive(Clone, Copy)]
+enum Place {
+    /// A session there means a proven address (docs/auth-parity.md rule 5).
+    Pages { signup_open: bool },
+    App {
+        project: Uuid,
+        /// New people and accounts may be made.
+        open: bool,
+        /// Made at a preview's address.
+        preview: bool,
+    },
+}
+
 enum Known {
-    /// The identity is known: its user.
+    /// The identity is an account's of the app's project: its holder.
+    Account(User),
+    /// The identity is a person's: that person.
     Linked(User),
     /// A new user, created with the identity.
     Created(User),
     /// The email has an account without this identity: proof needed.
     Exists,
-    /// Unknown, and sign-up is closed; or unknown without an address.
+    /// Unknown, and sign-up is closed.
     Closed,
+    /// Unknown, and the provider gave no address.
+    NoAddress,
+    /// A ban kept for the address came back with the new account.
+    Banned,
     /// Unknown, and the provider is not authoritative for the address: a
     /// code proves it, then the person is made ([`link_verify`]).
     Unproven,
@@ -324,33 +448,118 @@ fn identity(p: &Person) -> Vec<Option<String>> {
     params![p.key, p.issuer, p.subject]
 }
 
-/// Finds the identity's user (the person's identity, not an account's) and
-/// keeps its address and last sign-in current in the same statement;
-/// creates the user (email verified as the provider says) when the email is
-/// unknown, the provider owns it and sign-up is open, and gives a ban kept
-/// for it back.
-async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, signup_open: bool) -> AppResult<Known> {
+/// Who the provider's person is, in this order (auth.md "Phase A provider
+/// calls (A6)", who signs in): in an app's place first the identity of an
+/// account of its project; then a person's identity, whose address and last
+/// sign-in are kept current in the same statement; then by the address.
+///
+/// - On the pages a new person is made (email verified as the provider
+///   says) when the provider owns the address, it is unknown and sign-up is
+///   open; any other address needs proof first.
+/// - In an app's place an owned address is a sign-in with proof (the
+///   person is found or made, and the identity becomes theirs); a verified
+///   one that no account of the project has makes a new account at once,
+///   confirmed outside, which joins nobody; any other needs proof first.
+async fn known(conn: &mut Conn, macs: &flow::Macs, p: &Person, place: Place) -> AppResult<Known> {
+    let project = match place {
+        Place::App { project, .. } => Some(project),
+        Place::Pages { .. } => None,
+    };
     let mut values = identity(p);
-    values.extend(params![p.email]);
+    values.extend(params![p.email, project]);
     let found: Value = conn
         .query_one(
             &format!(
-                "WITH i AS (UPDATE auth.identities SET email = coalesce($4, email), last_sign_in_at = now(), \
+                "WITH a AS (UPDATE auth.identities SET email = coalesce($4, email), last_sign_in_at = now(), \
+                                   updated_at = now() \
+                             WHERE $5::uuid IS NOT NULL AND provider = $1 AND issuer IS NOT DISTINCT FROM $2 \
+                               AND subject = $3 AND project_id = $5::uuid RETURNING user_id), \
+                      i AS (UPDATE auth.identities SET email = coalesce($4, email), last_sign_in_at = now(), \
                                    updated_at = now() \
                              WHERE provider = $1 AND issuer IS NOT DISTINCT FROM $2 AND subject = $3 \
-                               AND project_id IS NULL RETURNING user_id) \
+                               AND project_id IS NULL AND NOT EXISTS (SELECT 1 FROM a) RETURNING user_id) \
                  SELECT jsonb_build_object( \
+                   'account', (SELECT {account} FROM a JOIN auth.users u ON u.id = a.user_id LIMIT 1), \
                    'linked', (SELECT {USER_JSON} FROM i JOIN auth.users u ON u.id = i.user_id LIMIT 1), \
-                   'exists', EXISTS (SELECT 1 FROM auth.users WHERE email = $4))"
+                   'exists', EXISTS (SELECT 1 FROM auth.users WHERE email = $4), \
+                   'here', EXISTS (SELECT 1 FROM auth.consents WHERE project_id = $5::uuid AND email = $4))",
+                account = store::user_json_in("$5::uuid"),
             ),
             values,
         )
         .await?;
-    if let Some(user) = found.get("linked").filter(|u| !u.is_null()) {
-        return Ok(Known::Linked(serde_json::from_value(user.clone()).map_err(AppError::internal)?));
+    let user = |name: &str| -> AppResult<Option<User>> {
+        match found.get(name).filter(|u| !u.is_null()) {
+            Some(user) => Ok(Some(serde_json::from_value(user.clone()).map_err(AppError::internal)?)),
+            None => Ok(None),
+        }
+    };
+    if let Some(user) = user("account")? {
+        return Ok(Known::Account(user));
+    }
+    if let Some(user) = user("linked")? {
+        return Ok(Known::Linked(user));
     }
     // An identity nobody knows needs an address to join or make a person.
-    let Some(email) = p.email.as_deref() else { return Ok(Known::Closed) };
+    let Some(email) = p.email.as_deref() else { return Ok(Known::NoAddress) };
+    let (project, open, preview) = match place {
+        Place::Pages { signup_open } => return pages_person(conn, macs, p, email, &found, signup_open).await,
+        Place::App { project, open, preview } => (project, open, preview),
+    };
+    // No word on the address that counts: proof first, always.
+    if !p.email_verified {
+        return Ok(Known::Unproven);
+    }
+    if p.authoritative {
+        // A sign-in with proof (rules 2 and 3); an account that waits for
+        // the address makes its person even when sign-up is closed.
+        if store::user_by_verified_email(conn, macs, email, open, "email", Some(project)).await?.is_none() {
+            return Ok(Known::Closed);
+        }
+        return Ok(link(conn, p).await?.map_or(Known::Exists, Known::Linked));
+    }
+    // Verified, not owned: an account here (a waiting one too) needs the
+    // code; else a new account, which opens nothing that is there.
+    if found["here"].as_bool().unwrap_or(true) {
+        return Ok(Known::Exists);
+    }
+    if !open {
+        return Ok(Known::Closed);
+    }
+    let nothing = serde_json::json!({});
+    let account = store::NewAccount {
+        project,
+        email: Some(email),
+        metadata: &nothing,
+        password_hash: None,
+        scopes: crate::enduser::gotrue::SCOPE,
+        preview,
+        outside: Some(store::Outside { provider: &p.key, issuer: p.issuer.as_deref(), subject: &p.subject }),
+    };
+    Ok(match store::create_account(conn, macs, &account).await? {
+        Some(made) if made.banned => Known::Banned,
+        Some(made) => Known::Created(User {
+            id: made.holder,
+            email: email.to_owned(),
+            email_verified: false,
+            name: None,
+            picture: None,
+            status: "active".to_owned(),
+        }),
+        // Made in the meantime by another sign-in: proven like any other.
+        None => Known::Exists,
+    })
+}
+
+/// [`known`] on the pages, for an unknown identity with an address.
+async fn pages_person(
+    conn: &mut Conn,
+    macs: &flow::Macs,
+    p: &Person,
+    email: &str,
+    found: &Value,
+    signup_open: bool,
+) -> AppResult<Known> {
     // Where the provider is no proof, the answer must not tell whether the
     // address has a person or sign-up is closed (rule 6): the same code page
     // for all, and "cannot sign in" only after the code.

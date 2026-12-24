@@ -138,7 +138,7 @@ fn providers(project: &str) -> String {
 }
 
 /// [`USER_JSON`] whose status is also `banned` while `project` bans them.
-fn user_json_in(project: &str) -> String {
+pub(crate) fn user_json_in(project: &str) -> String {
     // A holder has no address of its own: its account's in the project.
     format!(
         "jsonb_build_object('id', u.id, \
@@ -1081,6 +1081,19 @@ pub struct NewAccount<'a> {
     pub scopes: &'a str,
     /// Made at a preview's address: seen there (`preview_seen_at`).
     pub preview: bool,
+    /// Made by a provider's word in an app's own flow (auth.md "Phase A
+    /// provider calls (A6)", who signs in 4): confirmed outside, with this
+    /// identity of the account's own.
+    pub outside: Option<Outside<'a>>,
+}
+
+/// The identity a provider's account is made with: key, issuer (`None`
+/// for a preset), subject.
+#[derive(Clone, Copy)]
+pub struct Outside<'a> {
+    pub provider: &'a str,
+    pub issuer: Option<&'a str>,
+    pub subject: &'a str,
 }
 
 /// What [`create_account`] made.
@@ -1127,6 +1140,15 @@ pub async fn create_account(
         "INSERT INTO auth_private.project_passwords (project_id, user_id, hash) \
          SELECT $2::uuid, $1::uuid, $3::text WHERE $3::text IS NOT NULL AND {mine}"
     );
+    // A provider's word: confirmed outside, so it joins no person, and the
+    // identity is the account's, in the same transaction.
+    let outside = a.outside.map(|o| (o.provider, o.issuer, o.subject));
+    let confirm = "WITH acc AS (UPDATE auth.consents SET email_confirmed_at = now(), confirmed_by = 'outside' \
+                       WHERE user_id = $1 AND project_id = $2 AND $3::boolean RETURNING user_id, project_id, email) \
+         INSERT INTO auth.identities (user_id, provider, issuer, subject, email, project_id, last_sign_in_at) \
+         SELECT acc.user_id, $4::text, $5::text, $6::text, acc.email, acc.project_id, now() FROM acc \
+         ON CONFLICT DO NOTHING";
+    let (provider, issuer, subject) = outside.unwrap_or_default();
     // A ban is kept for an address: an anonymous account has none to get back.
     let (give_back, give_params) = match a.email {
         Some(email) => give_back_bans(macs, email, Some(a.project)),
@@ -1141,6 +1163,7 @@ pub async fn create_account(
             ),
             statement(&password, params![holder, a.project, a.password_hash]),
             statement(&give_back, give_params),
+            statement(confirm, params![holder, a.project, outside.is_some(), provider, issuer, subject]),
             statement(
                 "DELETE FROM auth.users u WHERE u.id = $1 \
                    AND NOT EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id)",

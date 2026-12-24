@@ -3450,3 +3450,158 @@ async fn authorize_seals_the_apps_flow_and_the_start_sends_it_to_the_provider() 
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
     assert!(r.headers.get("location").is_none());
 }
+
+/// The provider's answer to an app's flow ends at the app (auth.md "Phase A provider calls (A6)"):
+/// a code for PKCE or the tokens in the fragment, errors in our words in the query and the
+/// fragment, and a page only without the browser that left. A new GitHub login whose address no
+/// account of the project has is a new account at once, confirmed outside, and joins nobody.
+#[tokio::test]
+async fn an_apps_provider_flow_ends_at_the_app_with_a_code_tokens_or_an_error() {
+    let github = common::github::GitHub::start().await;
+    let (origin, host) = (github.base.clone(), github.host().to_owned());
+    let site = site_with(move |vars| {
+        vars.insert("AUTH_PROVIDER_ORIGIN".into(), origin);
+        vars.insert("OUTBOUND_ALLOW_HOSTS".into(), host);
+    })
+    .await;
+    let (app, owner, ws) = (&site.stack.app, &site.stack.owner, site.stack.owner.workspace_id);
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": [{ "key": "github", "enabled": true, "client_id": "gh-client",
+                                       "client_secret": "gh-secret" }] });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    let api = api_host(&site.a);
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let back_to = format!("{CALLBACK}?sb_flow_id=flow-0123456789");
+
+    // To GitHub and back: the authorization URL, and the cookies of the browser that left.
+    struct Left {
+        authorize: String,
+        cookies: String,
+    }
+    let leave = |pkce: bool| {
+        let (site, api, back_to) = (&site, api.as_str(), back_to.as_str());
+        async move {
+            let mut query = format!("provider=github&redirect_to={}", enc(back_to));
+            if pkce {
+                query.push_str(&format!("&code_challenge={challenge}&code_challenge_method=S256"));
+            }
+            let r = site.call(api, Method::GET, &format!("/auth/v1/authorize?{query}"), &[], None).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{}", r.text);
+            let start = r.headers["location"].to_str().unwrap().replace(&format!("https://{HOST}"), "");
+            let r = site.call(HOST, Method::GET, &start, &[], None).await;
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+            let cookies: Vec<String> = r
+                .headers
+                .get_all("set-cookie")
+                .iter()
+                .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+                .collect();
+            Left { authorize: r.headers["location"].to_str().unwrap().to_owned(), cookies: cookies.join("; ") }
+        }
+    };
+    let back = |left: &Left, query: String| {
+        let (site, cookies) = (&site, left.cookies.clone());
+        async move {
+            let path = format!("/signin/github/callback?{query}");
+            site.call(HOST, Method::GET, &path, &[("cookie", cookies.as_str())], None).await
+        }
+    };
+    let state_of = |left: &Left| {
+        let url = url::Url::parse(&left.authorize).unwrap();
+        url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned()
+    };
+    let accounts = "SELECT count(*) FROM auth.consents";
+    let before = site.stack.scalar(accounts).await;
+
+    // Another browser than the one that left: A3's page, nothing made, no app to go to.
+    let left = leave(true).await;
+    let answer = github.approve(&left.authorize, 501, "new@example.test", true);
+    let r = site.call(HOST, Method::GET, &format!("/signin/github/callback?{answer}"), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.headers.get("location").is_none());
+    assert_eq!(site.stack.scalar(accounts).await, before);
+
+    // The person says no at GitHub: `access_denied` without a code, in our words, `sb_flow_id` kept.
+    let left = leave(true).await;
+    let query = format!("state={}&error=access_denied&error_description=%3Cscript%3Eevil", state_of(&left));
+    let r = back(&left, query).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    assert!(to.as_str().starts_with(&format!("{back_to}&error=access_denied&error_description=")), "{to}");
+    assert!(!to.as_str().contains("evil") && !to.as_str().contains("error_code"), "{to}");
+    let fragment: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(to.fragment().unwrap().as_bytes()).into_owned().collect();
+    assert_eq!(fragment["error"], "access_denied");
+    assert_eq!(fragment["error_description"], "The sign-in with GitHub was not allowed");
+
+    // GitHub cannot redeem the code: `server_error`, `unexpected_failure`.
+    let left = leave(true).await;
+    let answer = github.approve(&left.authorize, 501, "new@example.test", true);
+    let r = back(&left, answer.replace("code=ghcode-", "code=other-")).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = r.headers["location"].to_str().unwrap();
+    assert!(to.contains("?sb_flow_id=flow-0123456789&error=server_error&error_code=unexpected_failure"), "{to}");
+
+    // A new GitHub login with PKCE: a code, no page and no code by mail; the session is the app's alone.
+    let left = leave(true).await;
+    let answer = github.approve(&left.authorize, 501, "new@example.test", true);
+    let r = back(&left, answer).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let set: Vec<&str> = r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert!(set.iter().all(|c| c.starts_with("__Host-oxa_g=;")), "no session of the pages: {set:?}");
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    assert!(to.as_str().starts_with(&format!("{back_to}&code=")), "{to}");
+    assert!(to.fragment().is_none());
+    let code = to.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let exchange = json!({ "auth_code": code, "code_verifier": verifier });
+    let key = [("apikey", site.a.as_str())];
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["user"]["email"], "new@example.test", "{}", r.text);
+    let mails = site.stack.app.state.mailer.captured();
+    assert!(mails.iter().all(|m| m.to != "new@example.test"), "no mail");
+    let mut admin = site.stack.admin().await;
+    let (confirmed, person): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT c.confirmed_by, u.email FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND c.email = 'new@example.test'",
+    )
+    .bind(site.a_id)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!((confirmed.as_deref(), person), (Some("outside"), None), "an account of its own, joined to nobody");
+    let identities = format!(
+        "SELECT count(*) FROM auth.identities WHERE provider = 'github' AND subject = '501' AND project_id = '{}'",
+        site.a_id
+    );
+    assert_eq!(site.stack.scalar(&identities).await, 1);
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.users WHERE email = 'new@example.test'").await, 0);
+
+    // The identity again, without PKCE: the same account, the tokens in the fragment, no `type`.
+    let left = leave(false).await;
+    let answer = github.approve(&left.authorize, 501, "renamed@example.test", true);
+    let r = back(&left, answer).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text);
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let fragment: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(to.fragment().unwrap().as_bytes()).into_owned().collect();
+    assert!(fragment.contains_key("access_token") && fragment.contains_key("refresh_token"), "{to}");
+    assert!(!fragment.contains_key("type"), "{to}");
+    assert_eq!(to.query(), Some("sb_flow_id=flow-0123456789"));
+    let r = site.get_user(&site.a, "", &fragment["access_token"]).await;
+    assert_eq!(r.body["email"], "new@example.test", "the account keeps its address: {}", r.text);
+    assert_eq!(site.stack.scalar(&identities).await, 1);
+
+    // A closed project makes no account: `signup_disabled`, and nothing is left behind.
+    let set = json!({ "api_auth": { "signup": "closed" } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let before = site.stack.scalar(accounts).await;
+    let left = leave(true).await;
+    let answer = github.approve(&left.authorize, 502, "closed@example.test", true);
+    let r = back(&left, answer).await;
+    let to = r.headers["location"].to_str().unwrap();
+    assert!(to.contains("error=access_denied&error_code=signup_disabled"), "{to}");
+    assert_eq!(site.stack.scalar(accounts).await, before);
+}

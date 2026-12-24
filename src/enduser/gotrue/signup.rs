@@ -159,8 +159,15 @@ async fn run(state: &AppState, ctx: &Ctx, raw: Option<&str>, raw_body: &[u8]) ->
     // A sign-up that waits keeps its `data` in its challenge: the account
     // takes it only when the sign-up is confirmed (and not contested).
     let nothing = json!({});
-    let mut account =
-        NewAccount { project, email: Some(&email), metadata: &nothing, password_hash: None, scopes: SCOPE, preview };
+    let mut account = NewAccount {
+        project,
+        email: Some(&email),
+        metadata: &nothing,
+        password_hash: None,
+        scopes: SCOPE,
+        preview,
+        outside: None,
+    };
 
     if !confirm {
         // Confirmations off: a session at once, for an address nobody
@@ -373,6 +380,7 @@ async fn anonymous(state: &AppState, ctx: &Ctx, client: &Client, metadata: &Valu
         password_hash: None,
         scopes: SCOPE,
         preview: env_of(ctx) == EnvironmentKind::Preview,
+        outside: None,
     };
     let made = store::create_account(&mut conn, &ctx.macs, &account).await?.ok_or(Error::unavailable())?;
     let holder = holder_user(made.holder, "");
