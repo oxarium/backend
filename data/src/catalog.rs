@@ -53,7 +53,7 @@ uq AS (
          pg_catalog.json_agg((SELECT pg_catalog.json_agg(a.attname ORDER BY k.n)
                                 FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY k(attnum, n)
                                 JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) i.indrelid \
-AND a.attnum OPERATOR(pg_catalog.=) k.attnum)) AS keys
+AND a.attnum OPERATOR(pg_catalog.=) k.attnum) ORDER BY i.indisprimary DESC, i.indexrelid) AS keys
     FROM pg_catalog.pg_index i JOIN col ON col.attrelid OPERATOR(pg_catalog.=) i.indrelid
    WHERE i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL
    GROUP BY i.indrelid),

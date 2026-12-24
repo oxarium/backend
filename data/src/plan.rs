@@ -1160,5 +1160,8 @@ impl<'q> Writer<'_, 'q> {
     }
 }
 
+mod write;
+pub use write::{BODY_MAX, Body, Conflict, Write, WriteKind, plan_write, read_body};
+
 #[cfg(test)]
 mod tests;

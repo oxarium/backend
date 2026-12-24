@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use crate::cache::{self, Cache};
 use crate::parse::{Limits, parse_query};
-use crate::plan::{Count, PlanLimits, Read, Role, plan_read};
+use crate::plan::{Conflict, Count, PlanLimits, Read, Role, Write, WriteKind, plan_read, plan_write};
 use crate::pool::{Dial, Pool, Room};
 use crate::report::Report;
 use crate::revocations::Revocations;
@@ -43,6 +43,8 @@ const CANCEL_AFTER: Duration = Duration::from_millis(250);
 pub const QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// How long loading a schema cache may take.
 const LOAD_WITHIN: Duration = Duration::from_secs(10);
+/// How long a write's body may take to arrive.
+const BODY_WITHIN: Duration = Duration::from_secs(10);
 /// A database found not set up for the API is looked at again after this long.
 const SETUP_AGAIN: Duration = Duration::from_secs(5);
 /// Connections per database, both logins together, when the snapshot carries no `pool_data`.
@@ -242,11 +244,39 @@ impl<C: Connect> Service<C> {
     }
 
     /// One request (its body is not read: reads have none).
-    pub async fn handle<B>(&self, req: Request<B>) -> Result<Answer, Infallible> {
-        let (parts, _body) = req.into_parts();
+    pub async fn handle<B>(&self, req: Request<B>) -> Result<Answer, Infallible>
+    where
+        B: hyper::body::Body,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (parts, body) = req.into_parts();
         let started = Instant::now();
         let mut db_ref = None;
-        let answer = self.answer(&parts.method, &parts.uri, &parts.headers, &mut db_ref).await.unwrap_or_else(|a| a);
+        // Only a write has a body: read before a connection is taken, within its bounds.
+        let body = if parts.method == Method::POST || parts.method == Method::PATCH {
+            let limited = http_body_util::Limited::new(body, crate::plan::BODY_MAX);
+            match tokio::time::timeout(BODY_WITHIN, limited.collect()).await {
+                Ok(Ok(collected)) => Some(collected.to_bytes()),
+                Ok(Err(_)) => {
+                    return Ok(error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "PGRST413",
+                        "The request body is too large or could not be read".to_owned(),
+                    ));
+                }
+                Err(_) => {
+                    return Ok(error(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "PGRST000",
+                        "The request body did not arrive in time".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let answer =
+            self.answer(&parts.method, &parts.uri, &parts.headers, body, &mut db_ref).await.unwrap_or_else(|a| a);
         if let Some(db_ref) = db_ref {
             let status = answer.status().as_u16();
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
@@ -259,6 +289,7 @@ impl<C: Connect> Service<C> {
         method: &Method,
         uri: &hyper::Uri,
         headers: &HeaderMap,
+        body: Option<Bytes>,
         db_ref: &mut Option<String>,
     ) -> Result<Answer, Answer> {
         let path = uri.path();
@@ -276,9 +307,13 @@ impl<C: Connect> Service<C> {
         let served = target.served.clone();
         *db_ref = Some(served.db.db_ref.clone());
         let relation = relation_of(target.rest).ok_or_else(not_found)?;
-        if method != Method::GET && method != Method::HEAD {
+        let writes = if method == Method::GET || method == Method::HEAD {
+            false
+        } else if method == Method::POST || method == Method::PATCH || method == Method::DELETE {
+            true
+        } else {
             return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
-        }
+        };
         let media = media(headers).map_err(|asked| {
             error(StatusCode::NOT_ACCEPTABLE, "PGRST107", format!("None of these media types are available: {asked}"))
         })?;
@@ -290,7 +325,8 @@ impl<C: Connect> Service<C> {
         };
 
         let exposed = crate::catalog::exposed(&served.db.settings.schemas);
-        let schema = match headers.get("accept-profile").and_then(|v| v.to_str().ok()) {
+        let profile = if writes { "content-profile" } else { "accept-profile" };
+        let schema = match headers.get(profile).and_then(|v| v.to_str().ok()) {
             Some(p) if exposed.iter().any(|s| s == p) => p.to_owned(),
             Some(p) => {
                 return Err(error_full(
@@ -337,11 +373,38 @@ impl<C: Connect> Service<C> {
             Count::None
         };
         let limits = PlanLimits { max_rows: served.db.settings.max_rows, ..PlanLimits::default() };
-        let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };
-        let plan = plan_read(schema_cache, &read_spec, &limits).map_err(|e| {
+        let refused = |e: crate::plan::PlanError| {
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
             error_full(status, e.code, e.message, e.details, e.hint)
-        })?;
+        };
+        let representation = prefer(headers, "return=representation");
+        let plan = if writes {
+            let columns = query.columns.as_deref();
+            let read = |array| crate::plan::read_body(body.as_deref().unwrap_or_default(), columns, array);
+            let insert_body;
+            let update_body;
+            let kind = if method == Method::POST {
+                insert_body = read(true).map_err(refused)?;
+                let conflict = if prefer(headers, "resolution=merge-duplicates") {
+                    Some(Conflict::Merge)
+                } else if prefer(headers, "resolution=ignore-duplicates") {
+                    Some(Conflict::Ignore)
+                } else {
+                    None
+                };
+                WriteKind::Insert { body: &insert_body, conflict }
+            } else if method == Method::PATCH {
+                update_body = read(false).map_err(refused)?;
+                WriteKind::Update { body: &update_body }
+            } else {
+                WriteKind::Delete
+            };
+            let spec = Write { schema: &schema, relation: &relation, query: &query, role, kind, representation };
+            plan_write(schema_cache, &spec, &limits).map_err(refused)?
+        } else {
+            let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };
+            plan_read(schema_cache, &read_spec, &limits).map_err(refused)?
+        };
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
         let claims = match &caller {
@@ -365,7 +428,7 @@ impl<C: Connect> Service<C> {
             statement_timeout_ms: timeout_ms,
             search_path: &search_path,
             work_mem: "4MB",
-            read_only: true,
+            read_only: !writes,
         };
         let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
         let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
@@ -375,7 +438,7 @@ impl<C: Connect> Service<C> {
             sql: &plan.sql,
             types: &types,
             params: &values,
-            write: false,
+            write: writes,
             queue: started + QUEUE_WAIT,
             deadline: started + Duration::from_millis(timeout_ms) + CANCEL_AFTER,
         };
@@ -404,7 +467,7 @@ impl<C: Connect> Service<C> {
         if let Err(e) = &ran.outcome.answered {
             return Err(server_error(e, role));
         }
-        let offset = query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value);
+        let offset = if writes { 0 } else { query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value) };
         let page = rows_body(&ran.outcome.rows, offset).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -412,6 +475,9 @@ impl<C: Connect> Service<C> {
                 "the database answered what the plan did not ask".into(),
             )
         })?;
+        if writes {
+            return write_answer(method, representation, page, media);
+        }
         // As PostgREST: with a known total, a page that does not hold every row is partial, and one
         // that starts past the end cannot be given.
         let status = match page.total {
@@ -628,6 +694,42 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
     if let Some(to) = to {
         query.limit.push(crate::parse::Scoped { path: Vec::new(), value: to.saturating_sub(from) });
     }
+}
+
+/// The answer of a write: `201` for an insert, else `200`, or `204` without the rows.
+fn write_answer(method: &Method, representation: bool, page: Page, media: Media) -> Result<Answer, Answer> {
+    let status = if *method == Method::POST {
+        StatusCode::CREATED
+    } else if representation {
+        StatusCode::OK
+    } else {
+        StatusCode::NO_CONTENT
+    };
+    let (body, content_type) = match (representation, media) {
+        (false, _) => (Bytes::new(), None),
+        (true, Media::Json) => (page.body, Some("application/json; charset=utf-8")),
+        (true, Media::Object) => {
+            if page.rows != 1 {
+                return Err(error_with(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "PGRST116",
+                    "Cannot coerce the result to a single JSON object".to_owned(),
+                    Some(format!("The result contains {} rows", page.rows)),
+                ));
+            }
+            (page.body.slice(1..page.body.len() - 1), Some("application/vnd.pgrst.object+json; charset=utf-8"))
+        }
+    };
+    let mut answer = Response::new(Full::new(body));
+    *answer.status_mut() = status;
+    let h = answer.headers_mut();
+    if let Some(content_type) = content_type {
+        h.insert("content-type", HeaderValue::from_static(content_type));
+    }
+    if let Ok(v) = HeaderValue::from_str(&page.range) {
+        h.insert("content-range", v);
+    }
+    Ok(answer)
 }
 
 /// One page of a read.

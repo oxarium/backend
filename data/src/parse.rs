@@ -93,6 +93,10 @@ pub struct Query {
     pub order: Vec<Scoped<Vec<OrderTerm>>>,
     pub limit: Vec<Scoped<u64>>,
     pub offset: Vec<Scoped<u64>>,
+    /// `columns` of a write: the keys of the body that are written (the others are not read).
+    pub columns: Option<Vec<String>>,
+    /// `on_conflict` of an upsert: the columns of the unique key it merges on.
+    pub on_conflict: Option<Vec<String>>,
 }
 
 /// A value that applies to an embedded resource (`path` of aliases or names; empty: the top level).
@@ -276,6 +280,46 @@ pub struct OrderTerm {
 /// Parses a query string (without the `?`). Keys and values are percent-decoded, and `+` is a
 /// space (`URLSearchParams` writes a space as `+`, a plus as `%2B`). A key without `=` is ignored;
 /// the first `select` wins.
+/// `a,b,"c d"`: names, each plain or in double quotes (`""` inside is one quote); at most `max`.
+fn column_list(value: &str, max: usize) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start();
+        let name = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut name = String::new();
+            let mut chars = quoted.char_indices();
+            let end = loop {
+                match chars.next()? {
+                    (i, '"') if quoted[i + 1..].starts_with('"') => {
+                        name.push('"');
+                        chars.next();
+                    }
+                    (i, '"') => break i + 1,
+                    (_, c) => name.push(c),
+                }
+            };
+            rest = &quoted[end..];
+            name
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            let name = rest[..end].trim();
+            rest = &rest[end..];
+            name.to_owned()
+        };
+        if name.is_empty() || names.len() == max {
+            return None;
+        }
+        names.push(name);
+        rest = rest.trim_start();
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more,
+            None if rest.is_empty() => return Some(names),
+            None => return None,
+        }
+    }
+}
+
 pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
     let mut q = Query::default();
     let mut budget = Budget { limits, filters: 0, select_items: 0, order_terms: 0 };
@@ -296,7 +340,17 @@ pub fn parse_query(query: &str, limits: &Limits) -> Result<Query, ParseError> {
             continue;
         }
         if matches!(key.as_str(), "columns" | "on_conflict") {
-            // Parameters of writes; the planner of a read refuses nothing for them.
+            // Parameters of writes; a read ignores them.
+            let names = column_list(&value, limits.max_select_items).ok_or_else(|| ParseError {
+                code: "PGRST100",
+                message: format!("\"failed to parse {key} parameter ({value})\""),
+                details: Some("expecting a list of column names".to_owned()),
+            })?;
+            if key == "columns" {
+                q.columns = Some(names)
+            } else {
+                q.on_conflict = Some(names)
+            }
             continue;
         }
         // As in PostgREST, the text after the key's last `.` says what the parameter is.

@@ -95,7 +95,7 @@ async fn get(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let answer = service.handle(req.body(()).unwrap()).await.unwrap();
+    let answer = service.handle(req.body(http_body_util::Full::new(Bytes::new())).unwrap()).await.unwrap();
     let status = answer.status().as_u16();
     let range = answer.headers().get("content-range").map(|v| v.to_str().unwrap().to_owned());
     let body = answer.into_body().collect().await.unwrap().to_bytes();
@@ -172,7 +172,7 @@ async fn a_request_goes_from_its_address_to_its_rows() {
     assert_eq!(get(&service, "GET", "/rest/v1/notes", &[("apikey", "oxs_wrong")]).await.0, 401);
     // A schema that is not exposed, a write, another address, a bad query.
     assert_eq!(get(&service, "GET", "/rest/v1/notes", &[("apikey", "pk1"), ("accept-profile", "auth")]).await.0, 406);
-    assert_eq!(get(&service, "POST", "/rest/v1/notes", &anon).await.0, 405);
+    assert_eq!(get(&service, "PUT", "/rest/v1/notes", &anon).await.0, 405);
     assert_eq!(get(&service, "GET", "/preview/x/rest/v1/notes", &anon).await.0, 404);
     assert_eq!(get(&service, "GET", "/rest/v1/notes?id=zz.1", &anon).await.0, 400);
     let (status, body, _) = get(&service, "GET", "/healthz", &[]).await;

@@ -393,3 +393,15 @@ fn the_conformance_cases_parse_or_fail_without_panicking() {
     assert_eq!(error("select=count()").code, "PGRST123");
     assert!(parse_query(&format!("id=in.({})", ["1"; 300].join(",")), &Limits::default()).is_ok());
 }
+
+#[test]
+fn columns_and_on_conflict_are_lists_of_names() {
+    let q = parse("columns=id,%22full%20name%22,%22a%22%22b%22&on_conflict=id");
+    assert_eq!(q.columns, Some(vec!["id".to_owned(), "full name".to_owned(), "a\"b".to_owned()]));
+    assert_eq!(q.on_conflict, Some(vec!["id".to_owned()]));
+    assert!(q.conditions.is_empty(), "neither is a filter");
+    for bad in ["columns=", "columns=a,,b", "on_conflict=a,", "columns=%22a"] {
+        let e = parse_query(bad, &Limits::default()).unwrap_err();
+        assert_eq!(e.code, "PGRST100", "{bad}");
+    }
+}

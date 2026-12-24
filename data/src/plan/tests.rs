@@ -415,3 +415,135 @@ fn an_embed_of_empty_embeds_is_not_in_the_answer() {
     assert_eq!(p.sql.matches("LEFT JOIN LATERAL").count(), 1, "{}", p.sql);
     assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"comments\""), "{}", p.sql);
 }
+
+fn write_plan(
+    relation: &str,
+    q: &str,
+    role: Role,
+    kind: WriteKind<'_>,
+    representation: bool,
+) -> Result<Plan, PlanError> {
+    let query = parse_query(q, &Limits::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
+    let write = Write { schema: "public", relation, query: &query, role, kind, representation };
+    plan_write(&fixture(), &write, &PlanLimits::default())
+}
+
+#[test]
+fn a_body_is_one_object_or_objects_with_the_same_keys() {
+    let one = read_body(br#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
+    assert_eq!((one.keys.clone(), one.array), (vec!["email".to_owned(), "name".to_owned()], false), "sorted");
+    let many = read_body(br#"[{"name":"Ann","id":1},{"id":2,"name":"Bo"}]"#, None, true).unwrap();
+    assert_eq!((many.keys.len(), many.array), (2, true));
+    let e = read_body(br#"[{"name":"Ann"},{"id":2}]"#, None, true).unwrap_err();
+    assert_eq!((e.code, e.details), ("PGRST102", Some(serde_json::json!("All object keys must match"))));
+    let named = read_body(br#"[{"name":"Ann"},{"id":2}]"#, Some(&["name".to_owned()]), true).unwrap();
+    assert_eq!(named.keys, ["name"], "columns names what is read");
+    for bad in [&b""[..], b"nope", b"1", b"[1]", b"\"x\""] {
+        assert_eq!(read_body(bad, None, true).unwrap_err().code, "PGRST102");
+    }
+    assert_eq!(read_body(b"[]", None, false).unwrap_err().code, "PGRST102", "an update takes one object");
+    assert!(read_body(b"[]", None, true).unwrap().keys.is_empty());
+}
+
+#[test]
+fn an_insert_reads_the_body_into_the_row_type() {
+    let body = read_body(br#"{"name":"Ann","email":"a@x"}"#, None, true).unwrap();
+    let p = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap();
+    assert!(
+        p.sql.starts_with(
+            "WITH w AS (INSERT INTO \"public\".\"users\" AS t1 (\"email\", \"name\") SELECT x2.\"email\", x2.\"name\" \
+             FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2)"
+        ),
+        "{}",
+        p.sql
+    );
+    assert!(!p.sql.contains("RETURNING"), "without the rows nothing is returned: {}", p.sql);
+    assert_eq!(p.params, [Param { value: body.json.clone(), type_oid: oid::JSON }]);
+    assert!(!p.sql.contains("Ann"), "no byte of the body in the SQL");
+
+    // The rows back: RETURNING what the answer reads, and the embed reads its own table.
+    let p = write_plan(
+        "posts",
+        "select=id,title,users(name)",
+        Role::Authenticated,
+        WriteKind::Insert { body: &read_body(br#"[{"title":"a","user_id":1}]"#, None, true).unwrap(), conflict: None },
+        true,
+    )
+    .unwrap();
+    assert!(p.sql.contains("json_populate_recordset(NULL::\"public\".\"posts\", $1)"), "{}", p.sql);
+    assert!(p.sql.contains("RETURNING t1.\"id\", t1.\"title\", t1.\"user_id\")"), "{}", p.sql);
+    assert!(p.sql.contains("FROM \"public\".\"users\""), "{}", p.sql);
+
+    // A key that is not a column the caller may read.
+    let body = read_body(br#"{"nope":1}"#, None, true).unwrap();
+    let e = write_plan("users", "", Role::Anon, WriteKind::Insert { body: &body, conflict: None }, false).unwrap_err();
+    assert_eq!((e.status, e.code), (400, "PGRST204"));
+    assert_eq!(e.message, "Could not find the 'nope' column of 'users' in the schema cache");
+}
+
+#[test]
+fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
+    let body = read_body(br#"{"id":1,"name":"Ann"}"#, None, true).unwrap();
+    let merge =
+        |q: &str, c| write_plan("users", q, Role::Service, WriteKind::Insert { body: &body, conflict: Some(c) }, false);
+    let p = merge("", Conflict::Merge).unwrap();
+    assert!(
+        p.sql.contains(" ON CONFLICT (\"id\") DO UPDATE SET \"id\" = EXCLUDED.\"id\", \"name\" = EXCLUDED.\"name\")"),
+        "{}",
+        p.sql
+    );
+    let p = merge("on_conflict=email", Conflict::Ignore).unwrap();
+    assert!(p.sql.contains(" ON CONFLICT (\"email\") DO NOTHING)"), "{}", p.sql);
+    assert_eq!(merge("on_conflict=nope", Conflict::Merge).unwrap_err().code, "PGRST204");
+    let e = write_plan(
+        "wide",
+        "",
+        Role::Service,
+        WriteKind::Insert { body: &read_body(b"{}", None, true).unwrap(), conflict: Some(Conflict::Merge) },
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "PGRST100", "no unique key to merge on");
+}
+
+#[test]
+fn updates_and_deletes_need_a_filter_from_visitors() {
+    let body = read_body(br#"{"name":"Bo"}"#, None, false).unwrap();
+    let update = |q: &str, role| write_plan("users", q, role, WriteKind::Update { body: &body }, false);
+    let p = update("id=eq.1", Role::Anon).unwrap();
+    assert!(
+        p.sql.starts_with(
+            "WITH w AS (UPDATE \"public\".\"users\" AS t1 SET \"name\" = x2.\"name\" \
+             FROM pg_catalog.json_populate_record(NULL::\"public\".\"users\", $1) x2 WHERE t1.\"id\" = $2)"
+        ),
+        "{}",
+        p.sql
+    );
+    assert_eq!(update("", Role::Anon).unwrap_err().code, "21000");
+    assert_eq!(update("", Role::Authenticated).unwrap_err().message, "UPDATE requires a WHERE clause");
+    assert!(update("", Role::Service).is_ok(), "the server may update every row");
+    assert_eq!(
+        update("id=eq.1&limit=1", Role::Service).unwrap_err().code,
+        "PGRST100",
+        "a limit is refused, not ignored"
+    );
+
+    let delete = |q: &str, role| write_plan("users", q, role, WriteKind::Delete, true);
+    let p = delete("id=eq.1&select=id", Role::Authenticated).unwrap();
+    assert!(
+        p.sql
+            .starts_with("WITH w AS (DELETE FROM \"public\".\"users\" AS t1 WHERE t1.\"id\" = $1 RETURNING t1.\"id\")"),
+        "{}",
+        p.sql
+    );
+    assert_eq!(delete("", Role::Anon).unwrap_err().message, "DELETE requires a WHERE clause");
+    let nothing = write_plan(
+        "users",
+        "id=eq.1",
+        Role::Anon,
+        WriteKind::Update { body: &read_body(b"{}", None, false).unwrap() },
+        false,
+    )
+    .unwrap();
+    assert!(nothing.sql.contains("WHERE false"), "{}", nothing.sql);
+}
