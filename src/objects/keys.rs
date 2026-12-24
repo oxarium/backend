@@ -12,6 +12,9 @@ use super::sigv4::hmac_sha256;
 
 /// The longest key S3 takes, in bytes.
 pub const KEY_MAX: usize = 1024;
+/// The most parts a key has: a list without a delimiter holds one open folder a part, and two
+/// lists of keys 512 folders deep would hold a thousand.
+pub const PARTS_MAX: usize = 16;
 /// The longest part between two slashes: a file name on disk, and with the folder's mark (`~`)
 /// still within the 255 bytes a name may have.
 pub const SEGMENT_MAX: usize = 254;
@@ -92,11 +95,14 @@ impl Root {
 }
 
 /// Checks an object key: at most 1 024 bytes, only `A-Z a-z 0-9 . _ -` and `/`, no empty, `.` or
-/// `..` part, no part over 254 bytes. Every key our clients write fits (uuids, WAL file names,
+/// `..` part, no part over 254 bytes, at most 16 parts. Every key our clients write fits (uuids, WAL file names,
 /// `base_…/tar_partitions/part_1.tar.lz4`, `….ndjson.zst`); the rule keeps a key a plain path.
 pub fn check_key(key: &str) -> Result<(), S3Error> {
     if key.is_empty() || key.len() > KEY_MAX {
         return Err(S3Error::new(Code::InvalidObjectName, "a key has 1 to 1024 bytes"));
+    }
+    if key.split('/').count() > PARTS_MAX {
+        return Err(S3Error::new(Code::InvalidObjectName, "a key has at most 16 parts"));
     }
     for segment in key.split('/') {
         check_segment(segment)?;
@@ -125,7 +131,7 @@ fn key_byte(b: u8) -> bool {
 /// one (which may be cut anywhere, even to `.`, which longer names start with).
 pub fn check_prefix(prefix: &str) -> Result<(), S3Error> {
     let bad = || S3Error::new(Code::InvalidArgument, "a prefix is the start of a key");
-    if prefix.len() > KEY_MAX {
+    if prefix.len() > KEY_MAX || prefix.split('/').count() > PARTS_MAX {
         return Err(bad());
     }
     let (whole, partial) = match prefix.rsplit_once('/') {
@@ -213,6 +219,10 @@ mod tests {
         }
         let long_segment = "a".repeat(255);
         let long_key = "a/".repeat(512) + "a";
+        let deep = "a/".repeat(16) + "a";
+        assert_eq!(check_key(&("a/".repeat(15) + "a")), Ok(()));
+        assert!(check_prefix(&("a/".repeat(15) + "a")).is_ok());
+        assert!(check_prefix(&"a/".repeat(16)).is_err());
         for bad in [
             "",
             "/a",
@@ -228,6 +238,7 @@ mod tests {
             "a\0b",
             long_segment.as_str(),
             long_key.as_str(),
+            deep.as_str(),
         ] {
             assert_eq!(check_key(bad).map_err(|e| e.code), Err(Code::InvalidObjectName), "{bad:?}");
         }
