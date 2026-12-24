@@ -3971,6 +3971,50 @@ async fn generated_address_change_links_prove_only_their_side() {
     site.stack.teardown().await;
 }
 
+/// A5: a key ends only what is its project's. `updateUserById({ password })` of a person's account deletes this
+/// project's refresh tokens and its sessions; the person's workspace session (`project_id` null) stays, even when only
+/// this project's token hung on it.
+#[tokio::test]
+async fn a_key_leaves_the_persons_workspace_session() {
+    let site = site().await;
+    let host = api_host(&site.a);
+    let good = format!("Bearer {}", site.a_secret);
+    let auth = [("authorization", good.as_str())];
+    let person = site.stack.user("sso@example.test").await;
+    site.stack.join(site.a_id, &[person]).await;
+    let (session, token) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    let mut admin = site.stack.admin().await;
+    sqlx::query(
+        "INSERT INTO auth_private.sessions (id, user_id, token_hash, expires_at, project_id) \
+         VALUES ($1, $2, sha256(gen_random_uuid()::text::bytea), now() + interval '1 day', NULL)",
+    )
+    .bind(session)
+    .bind(person)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_private.refresh_tokens (id, family_id, token_hash, user_id, session_id, client_id, \
+                                                  project_id, scope, env, expires_at) \
+         VALUES ($1, $1, sha256(gen_random_uuid()::text::bytea), $2, $3, 'x', $4, 'openid', 'production', now() + interval '1 day')",
+    )
+    .bind(token)
+    .bind(person)
+    .bind(session)
+    .bind(site.a_id)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    admin.close().await.ok();
+    let path = format!("/auth/v1/admin/users/{person}");
+    let r = site.call(&host, Method::PUT, &path, &auth, Some(json!({ "password": "a new long password 42" }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let left = |table: &str, id: uuid::Uuid| format!("SELECT count(*) FROM auth_private.{table} WHERE id = '{id}'");
+    assert_eq!(site.stack.scalar(&left("refresh_tokens", token)).await, 0, "this project's token ends");
+    assert_eq!(site.stack.scalar(&left("sessions", session)).await, 1, "the workspace session stays");
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

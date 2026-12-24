@@ -1639,6 +1639,18 @@ fn sign_out_sql() -> String {
 
 /// [`sign_out_sql`] that ends nothing unless `guard` (SQL) holds.
 fn sign_out_sql_if(guard: &str) -> String {
+    sign_out_sql_of(guard, "true")
+}
+
+/// [`sign_out_sql`] for a project's key (`updateUserById`): it ends this
+/// project's refresh tokens and the sessions of this project only; a
+/// workspace session (`project_id` null, the person's single sign-on)
+/// stays, whatever hung on it. A leaked key reaches no other project.
+fn key_sign_out_sql() -> String {
+    sign_out_sql_of("true", "s.project_id = $2::uuid")
+}
+
+fn sign_out_sql_of(guard: &str, sessions: &str) -> String {
     format!(
         "WITH who AS (SELECT {person} AS user_id), \
               gone AS (DELETE FROM auth_private.refresh_tokens \
@@ -1648,7 +1660,7 @@ fn sign_out_sql_if(guard: &str) -> String {
                                             WHEN 'others' THEN session_id <> $3::uuid ELSE true END \
                         RETURNING id, session_id) \
          DELETE FROM auth_private.sessions s \
-          WHERE s.user_id = (SELECT user_id FROM who) \
+          WHERE s.user_id = (SELECT user_id FROM who) AND {sessions} \
             AND (s.id IN (SELECT session_id FROM gone) OR ($4::text <> 'others' AND s.id = $3::uuid)) \
             AND NOT EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
                              WHERE t.session_id = s.id AND t.id NOT IN (SELECT id FROM gone))",
