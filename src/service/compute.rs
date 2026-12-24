@@ -640,30 +640,68 @@ fn check_tier(limits: crate::limits::AppLimits, change: &RuntimeChange) -> AppRe
 /// A self-hosted server has no plan limits (self-host.md "No plans, no plan limits"): what it has
 /// no room for is `422 does_not_fit` before anything changes, by the databases' fit check. The
 /// growth is probed as one piece: on one server that is exact, across several a little strict.
+/// Instances count as fleet-protocol.md "Fit on a `system` node" says (a quarter while they may
+/// sleep, half otherwise), and each has to fit by itself with its whole memory. An app that should
+/// stop sleeping and has no room to count half is told on `sleep_after_s`, with 86400.
 async fn fits_on_the_server(
     conn: &mut sqlx::PgConnection,
     rt: &repo::compute::RuntimeRow,
     replicas: i32,
     cpu_millis: i32,
     memory_bytes: i64,
+    sleep_after_s: Option<i32>,
 ) -> AppResult<()> {
-    let total = |n: i32, cpu: i32, memory: i64| (i64::from(n) * i64::from(cpu), i64::from(n).saturating_mul(memory));
-    let (cpu_now, memory_now) = total(rt.replicas, rt.cpu_millis, rt.memory_bytes);
-    let (cpu_new, memory_new) = total(replicas, cpu_millis, memory_bytes);
+    use crate::fleet::scheduler::{Placed, Share};
+    const MIB: i64 = 1 << 20;
+    let room = crate::db::controller::free_room(conn, crate::domain::Pool::Compute).await?;
+    // Only web and api sleep (compute/spec.rs); what they count is the node's pool's to say.
+    let share = |sleep: Option<i32>| {
+        let placed = if rt.kind.routed() && sleep.is_some() { Placed::Sleeps } else { Placed::App };
+        Share::on(room.pool(crate::domain::Pool::Compute), placed)
+    };
+    let (share_now, share_new) = (share(rt.sleep_after_s), share(sleep_after_s));
+    let total = |share: Share, n: i32, cpu: i32, memory: i64| {
+        let (cpu, memory) = share.count(i64::from(cpu), memory);
+        (i64::from(n) * cpu, i64::from(n).saturating_mul(memory))
+    };
+    let (cpu_now, memory_now) = total(share_now, rt.replicas, rt.cpu_millis, rt.memory_bytes);
+    let (cpu_new, memory_new) = total(share_new, replicas, cpu_millis, memory_bytes);
     let (cpu_more, memory_more) = ((cpu_new - cpu_now).max(0), (memory_new - memory_now).max(0));
+    // By itself, whole (only what grows is checked: an app that is already larger stays).
+    if memory_bytes > rt.memory_bytes && replicas > 0 && memory_bytes > room.alone_memory {
+        let limit = (room.alone_memory / MIB * MIB).min(crate::limits::SELF_HOST_MAX_MEMORY_BYTES).max(rt.memory_bytes);
+        let detail = format!("This server has no room for that: at most {} MiB per instance.", limit / MIB);
+        return Err(AppError::validation(vec![FieldError::does_not_fit("resources.memory_bytes", "memory", limit)])
+            .with_detail(detail));
+    }
     if cpu_more == 0 && memory_more == 0 {
         return Ok(());
     }
-    let Err(_) = crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more).await?
+    // The growth is already counted: probed whole.
+    let Err(_) =
+        crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more, Placed::Other)
+            .await?
     else {
         return Ok(());
     };
+    let resized = replicas != rt.replicas || cpu_millis != rt.cpu_millis || memory_bytes != rt.memory_bytes;
+    if !resized {
+        return Err(AppError::validation(vec![FieldError::does_not_fit("sleep_after_s", "memory", 86_400)])
+            .with_detail(
+                "This server has no room for this service awake all the time, so it keeps sleeping when idle. Free \
+             memory (shrink or delete another service or database) or let it sleep after up to a day.",
+            ));
+    }
     // The answer to "how much can I have then?" (compute.md, `does_not_fit`): with r, s the wanted
     // number and size and r0, s0 today's, (1) r of s0 fit: the size is too big, the largest size
     // for r; (2) else r0 of s fit: the number is, how many of s fit; (3) else the size for r0.
     // Every answer is true and none is below today's value.
-    let (free_cpu, free_memory) = crate::db::controller::free_room(conn, crate::domain::Pool::Compute).await?;
-    let room = Room { cpu: free_cpu.max(0) + cpu_now, memory: free_memory.max(0) + memory_now };
+    let room = Room {
+        cpu: room.cpu.max(0) + cpu_now,
+        memory: room.memory.max(0) + memory_now,
+        alone_memory: room.alone_memory,
+        share: share_new,
+    };
     let (r, r0) = (i64::from(replicas.max(1)), i64::from(rt.replicas.max(1)));
     let (cpu, memory) = (i64::from(cpu_millis), memory_bytes);
     let (cpu0, memory0) = (i64::from(rt.cpu_millis), rt.memory_bytes);
@@ -675,7 +713,6 @@ async fn fits_on_the_server(
     } else {
         room.largest_size(r0, (cpu, memory), (cpu0, memory0))
     };
-    const MIB: i64 = 1 << 20;
     let detail = match field {
         "replicas" => format!("This server has no room for that: at most {limit} instances of this size now."),
         "resources.cpu_millis" => {
@@ -687,15 +724,20 @@ async fn fits_on_the_server(
 }
 
 /// What a service may hold on the server: what is free plus what it holds now, as the fit
-/// check counts it (with the pool's overcommit).
+/// check counts it (with the pool's overcommit and what an instance counts there), and the most
+/// one instance may have by itself.
 struct Room {
     cpu: i64,
     memory: i64,
+    alone_memory: i64,
+    /// What one instance of the new setting counts.
+    share: crate::fleet::scheduler::Share,
 }
 
 impl Room {
     fn fits(&self, n: i64, cpu: i64, memory: i64) -> bool {
-        n.saturating_mul(cpu) <= self.cpu && n.saturating_mul(memory) <= self.memory
+        let (cpu, counted) = self.share.count(cpu, memory);
+        n.saturating_mul(cpu) <= self.cpu && n.saturating_mul(counted) <= self.memory && memory <= self.alone_memory
     }
 
     /// The largest size for `n` instances in what is short (`(field, resource, limit)`), never
@@ -709,10 +751,13 @@ impl Room {
     ) -> (&'static str, &'static str, i64) {
         const MIB: i64 = 1 << 20;
         let n = n.max(1);
-        let memory_limit = (self.memory / n / MIB * MIB).min(crate::limits::SELF_HOST_MAX_MEMORY_BYTES).max(memory0);
-        let cpu_limit = (self.cpu / n).max(cpu0);
-        let memory_short = n.saturating_mul(memory) > self.memory;
-        let cpu_short = n.saturating_mul(cpu) > self.cpu;
+        let memory_limit = (self.share.largest(self.memory / n).min(self.alone_memory) / MIB * MIB)
+            .min(crate::limits::SELF_HOST_MAX_MEMORY_BYTES)
+            .max(memory0);
+        let cpu_limit = self.share.largest(self.cpu / n).min(i64::from(i32::MAX)).max(cpu0);
+        let (counted_cpu, counted_memory) = self.share.count(cpu, memory);
+        let memory_short = n.saturating_mul(counted_memory) > self.memory || memory > self.alone_memory;
+        let cpu_short = n.saturating_mul(counted_cpu) > self.cpu;
         // Shares of what was asked for, compared without floats: limit_m / memory vs limit_c / cpu.
         let cpu_smaller =
             i128::from(cpu_limit) * i128::from(memory.max(1)) < i128::from(memory_limit) * i128::from(cpu.max(1));
@@ -725,6 +770,7 @@ impl Room {
 
     /// How many instances of a size fit, by memory and by CPU: the smaller, at most the server's 10.
     fn how_many(&self, cpu: i64, memory: i64) -> (&'static str, i64) {
+        let (cpu, memory) = self.share.count(cpu, memory);
         let by_memory = self.memory / memory.max(1);
         let by_cpu = self.cpu / cpu.max(1);
         let most = i64::from(crate::limits::SELF_HOST_MAX_REPLICAS);
@@ -886,7 +932,8 @@ async fn apply_change(
     let cpu = change.cpu_millis.unwrap_or(rt.cpu_millis);
     let memory = change.memory_bytes.unwrap_or(rt.memory_bytes);
     if state.config.console.edition == crate::config::Edition::SelfHost {
-        fits_on_the_server(&mut *conn, &rt, change.replicas.unwrap_or(rt.replicas), cpu, memory).await?;
+        let sleep = if change.set_sleep { change.sleep_after_s } else { rt.sleep_after_s };
+        fits_on_the_server(&mut *conn, &rt, change.replicas.unwrap_or(rt.replicas), cpu, memory, sleep).await?;
     }
     repo::compute::set_runtime_settings(
         &mut *conn,

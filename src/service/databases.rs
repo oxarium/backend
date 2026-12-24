@@ -1056,8 +1056,8 @@ pub async fn update(
         let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
         let Some((sizing, resized)) = resize_locked(&mut tx, state, &row, &change).await? else {
             let tier = change.tier.unwrap_or(row.tier);
-            let (_, free) = controller::free_room(&mut tx, tier.pool()).await?;
-            return Err(does_not_fit(&row, &change, free));
+            let room = controller::free_room(&mut tx, tier.pool()).await?;
+            return Err(does_not_fit(&row, &change, &room));
         };
         audit_db(
             &mut tx,
@@ -1080,12 +1080,21 @@ pub async fn update(
 }
 
 /// `422 does_not_fit` for a size the server has no room for (database.md
-/// "Self-hosted servers"): on the field that asked for it, with `limit`, the largest memory that
-/// fits now (what the server has free plus the database's present size, at most 32 GiB), so a
-/// console can say it in its own words.
-fn does_not_fit(row: &DatabaseRow, change: &SizeChange, free: i64) -> AppError {
+/// "Self-hosted servers"): on the field that asked for it, with `limit`, the largest value that
+/// passes both checks of fleet-protocol.md "Fit on a `system` node": counted as the database will
+/// count (what the server has free plus what it counts now), and by itself (the server's memory
+/// less the reserve); at most 32 GiB. A database that should stop sleeping and has no room to count
+/// whole is told on `sleep_after_s`, with 86400: it may still sleep, after up to a day.
+fn does_not_fit(row: &DatabaseRow, change: &SizeChange, room: &crate::fleet::scheduler::Room) -> AppError {
     let tier = change.tier.filter(|t| *t != row.tier);
     let mib = change.memory_bytes.map(|m| m / (1024 * 1024));
+    let never = change.sleep_after_s == Some(None) && row.sleep_after_s.is_some();
+    if tier.is_none() && never && change.memory_bytes.is_none_or(|m| m <= row.memory_bytes) {
+        return AppError::validation(vec![FieldError::does_not_fit("sleep_after_s", "memory", 86_400)]).with_detail(
+            "This server has no room for this database awake all the time, so it keeps sleeping when idle. \
+             Free memory (shrink or delete another database or app) or let it sleep after up to a day.",
+        );
+    }
     let detail = match (tier, mib) {
         (Some(t), _) => format!(
             "No server here takes this database in the {} tier{}, so it stays as it is.",
@@ -1103,7 +1112,16 @@ fn does_not_fit(row: &DatabaseRow, change: &SizeChange, free: i64) -> AppError {
         return AppError::field("tier", "does_not_fit").with_detail(detail);
     }
     const MIB: i64 = 1 << 20;
-    let limit = ((free.max(0) + row.memory_bytes) / MIB * MIB).min(32 << 30).max(row.memory_bytes);
+    use crate::fleet::scheduler::{Placed, Share};
+    let pool = room.pool(row.tier.pool());
+    let (_, counted_now) = Share::on(pool, controller::placed(row)).count(row.cpu_millis, row.memory_bytes);
+    let sleeps = match change.sleep_after_s {
+        Some(value) => value.is_some(),
+        None => row.sleep_after_s.is_some(),
+    };
+    let then = if sleeps { Placed::Sleeps } else { Placed::Other };
+    let fits = Share::on(pool, then).largest(room.memory.max(0) + counted_now).min(room.alone_memory);
+    let limit = (fits / MIB * MIB).min(32 << 30).max(row.memory_bytes);
     AppError::validation(vec![FieldError::does_not_fit("memory_bytes", "memory", limit)]).with_detail(detail)
 }
 
@@ -3031,8 +3049,11 @@ async fn resize_locked(
         if tier_changed { controller::Resize::Move } else { controller::Resize::InPlace }
     } else if tier_changed {
         controller::plan_resize(&mut *tx, row, &resized(row, &sizing)).await?
-    } else if sizing.memory_bytes > row.memory_bytes && row.inst_node_id.is_some() {
-        // More memory on the same tier: on its node, or not at all.
+    } else if row.inst_node_id.is_some()
+        && (sizing.memory_bytes > row.memory_bytes || (row.sleep_after_s.is_some() && sizing.sleep_after_s.is_none()))
+    {
+        // More memory on the same tier, or no more sleep (it counts whole then: fleet-protocol.md
+        // "Fit on a `system` node"): on its node, or not at all.
         match controller::plan_resize(&mut *tx, row, &resized(row, &sizing)).await? {
             controller::Resize::InPlace => controller::Resize::InPlace,
             controller::Resize::Move | controller::Resize::NoTarget => controller::Resize::NoTarget,
@@ -3063,7 +3084,13 @@ async fn resize_locked(
 
 /// `row` with the tier, CPU and memory of `sizing`, for [`controller::plan_resize`].
 fn resized(row: &DatabaseRow, sizing: &repo::databases::Sizing) -> DatabaseRow {
-    DatabaseRow { tier: sizing.tier, cpu_millis: sizing.cpu_millis, memory_bytes: sizing.memory_bytes, ..row.clone() }
+    DatabaseRow {
+        tier: sizing.tier,
+        cpu_millis: sizing.cpu_millis,
+        memory_bytes: sizing.memory_bytes,
+        sleep_after_s: sizing.sleep_after_s,
+        ..row.clone()
+    }
 }
 
 /// `503 capacity` for a tier change no node has room for, logged for the operator.

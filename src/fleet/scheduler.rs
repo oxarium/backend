@@ -50,6 +50,97 @@ pub fn is_builtin_router(workload_name: &str) -> bool {
     workload_name == crate::db::ROUTER_WORKLOAD || workload_name == crate::compute::ROUTER_WORKLOAD
 }
 
+/// What an instance is, as far as its fit is concerned (fleet-protocol.md "Fit on a `system` node").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// A built-in router: the reserve holds it.
+    BuiltinRouter,
+    /// May sleep (`sleep_after_s` set): an app or a database.
+    Sleeps,
+    /// An app, a static service, a cron run or a release command that does not sleep.
+    App,
+    /// Everything else: a database that never sleeps, a build, a verification, a dump, a system workload.
+    Other,
+}
+
+/// What an instance counts of its CPU and memory limits on a node: on a `system` node by what it
+/// is, on every other node whole. The one table behind `placed_instances!` (whose SQL a test
+/// holds to [`Share::of_instance`]) and every placement in Rust.
+impl Placed {
+    /// What a stored instance is, read as `placed_instances!` reads it: its `kind`, its system
+    /// workload's name, and whether its own `spec` lets it sleep or makes it an app.
+    pub fn of_instance(kind: &str, workload_name: Option<&str>, spec: &serde_json::Value) -> Self {
+        if workload_name.is_some_and(is_builtin_router) {
+            Placed::BuiltinRouter
+        } else if kind != "build" && spec.get("sleep_after_s").is_some_and(serde_json::Value::is_number) {
+            Placed::Sleeps
+        } else if kind == "container" && spec.get("service").is_some_and(serde_json::Value::is_object) {
+            Placed::App
+        } else {
+            Placed::Other
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    Nothing,
+    Quarter,
+    Half,
+    Whole,
+}
+
+impl Share {
+    pub fn on(pool: Pool, placed: Placed) -> Self {
+        if pool != Pool::System {
+            return Share::Whole;
+        }
+        match placed {
+            Placed::BuiltinRouter => Share::Nothing,
+            Placed::Sleeps => Share::Quarter,
+            Placed::App => Share::Half,
+            Placed::Other => Share::Whole,
+        }
+    }
+
+    /// The same for a stored instance ([`Placed::of_instance`]).
+    pub fn of_instance(pool: Pool, kind: &str, workload_name: Option<&str>, spec: &serde_json::Value) -> Self {
+        Self::on(pool, Placed::of_instance(kind, workload_name, spec))
+    }
+
+    /// What one counts in for a limit: 0 for nothing, else the divisor (integer division, as in SQL).
+    fn divisor(self) -> i64 {
+        match self {
+            Share::Nothing => 0,
+            Share::Quarter => 4,
+            Share::Half => 2,
+            Share::Whole => 1,
+        }
+    }
+
+    /// `(cpu, memory)` counted.
+    pub fn count(self, cpu_millis: i64, memory_bytes: i64) -> (i64, i64) {
+        match self.divisor() {
+            0 => (0, 0),
+            d => (cpu_millis / d, memory_bytes / d),
+        }
+    }
+
+    /// The largest limit whose count is at most `room`.
+    pub fn largest(self, room: i64) -> i64 {
+        match self.divisor() {
+            0 => i64::MAX,
+            d => room.max(0).saturating_mul(d).saturating_add(d - 1),
+        }
+    }
+}
+
+/// The most memory one instance may have on `node` by itself: on a `system` node its memory less
+/// the reserve, whatever its share; elsewhere what the pool may place there.
+fn alone(node: &SchedNode) -> i64 {
+    if node.pool == Pool::System { node.memory_bytes - node.pool.reserve_bytes() } else { node.limits().1 }
+}
+
 #[derive(Clone, Debug)]
 pub struct SchedNode {
     pub id: Uuid,
@@ -218,6 +309,12 @@ impl<'a> Fleet<'a> {
 
     /// Picks a node for one more replica of `w`.
     fn place(&self, w: &SchedWorkload, exclude: Option<Uuid>) -> Result<Uuid, NoPlacement> {
+        self.place_as(w, exclude, None)
+    }
+
+    /// As [`Fleet::place`]; `placed` says what the instance is (`None`: a system workload, by
+    /// [`Fleet::cost`]). By itself it has to fit with its whole memory on a `system` node.
+    fn place_as(&self, w: &SchedWorkload, exclude: Option<Uuid>, placed: Option<Placed>) -> Result<Uuid, NoPlacement> {
         let (mut in_pool, mut eligible) = (false, false);
         let (mut short_on_cpu_only, mut short_on_memory) = (false, false);
         let mut best: Option<((u8, u32, i64, Uuid), Uuid)> = None;
@@ -231,11 +328,16 @@ impl<'a> Fleet<'a> {
             }
             eligible = true;
             let (cpu, memory) = self.used.get(&node.id).copied().unwrap_or((0, 0));
-            let (want_cpu, want_memory) = self.cost(Some(w.id), node.id, w.cpu_millis, w.memory_bytes);
+            let (want_cpu, want_memory) = match placed {
+                Some(p) => Share::on(node.pool, p).count(w.cpu_millis, w.memory_bytes),
+                None => self.cost(Some(w.id), node.id, w.cpu_millis, w.memory_bytes),
+            };
             let (cpu_limit, memory_limit) = node.limits();
             // A router that costs nothing here always has its place.
             let cpu_fits = cpu + want_cpu <= cpu_limit || want_cpu == 0;
-            let memory_fits = memory + want_memory <= memory_limit || want_memory == 0;
+            let memory_fits = want_memory == 0
+                || (memory + want_memory <= memory_limit
+                    && (node.pool != Pool::System || w.memory_bytes <= alone(node)));
             if !cpu_fits || !memory_fits {
                 short_on_memory |= !memory_fits;
                 short_on_cpu_only |= memory_fits;
@@ -270,6 +372,20 @@ pub fn place_database(
     memory_bytes: i64,
     exclude: &[Uuid],
 ) -> Result<Uuid, &'static str> {
+    place_as(nodes, used, pool, cpu_millis, memory_bytes, Placed::Other, exclude)
+}
+
+/// [`place_database`] for an instance that counts by what it is ([`Share`]): `used` holds what
+/// is placed as `placed_instances!` counts it; the node's own count is [`Share::on`] its pool.
+pub fn place_as(
+    nodes: &[SchedNode],
+    used: &HashMap<Uuid, (i64, i64)>,
+    pool: Pool,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    placed: Placed,
+    exclude: &[Uuid],
+) -> Result<Uuid, &'static str> {
     let fleet = Fleet::new(nodes, used.clone(), &[]);
     let probe = SchedWorkload {
         id: Uuid::nil(),
@@ -286,16 +402,49 @@ pub fn place_database(
     for id in exclude {
         excluded.nodes.remove(id);
     }
-    excluded.place(&probe, None).map_err(NoPlacement::code)
+    excluded.place_as(&probe, None, Some(placed)).map_err(NoPlacement::code)
+}
+
+/// The pool of `node` (`None`: not among `nodes`).
+pub fn pool_of(nodes: &[SchedNode], node: Uuid) -> Option<Pool> {
+    nodes.iter().find(|n| n.id == node).map(|n| n.pool)
 }
 
 /// The most CPU and memory one ready node of `pool` still has room for, each on its own
 /// (`does_not_fit`'s `free`): on a single server exactly what is left.
 pub fn most_free(nodes: &[SchedNode], used: &HashMap<Uuid, (i64, i64)>, pool: Pool) -> (i64, i64) {
-    nodes.iter().filter(|n| n.accepts(pool)).fold((0, 0), |(cpu, memory), n| {
+    let free = most_room(nodes, used, pool);
+    (free.cpu, free.memory)
+}
+
+/// What one ready node of `pool` still has: counted ([`Share`]), and the most memory one instance
+/// may have by itself; `system` when that node is a `system` node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    pub cpu: i64,
+    pub memory: i64,
+    pub alone_memory: i64,
+    pub system: bool,
+}
+
+impl Room {
+    /// The pool whose [`Share`] applies there.
+    pub fn pool(&self, pool: Pool) -> Pool {
+        if self.system { Pool::System } else { pool }
+    }
+}
+
+/// [`most_free`] with what one instance may have by itself (a single server: exactly its numbers).
+pub fn most_room(nodes: &[SchedNode], used: &HashMap<Uuid, (i64, i64)>, pool: Pool) -> Room {
+    nodes.iter().filter(|n| n.accepts(pool)).fold(Room::default(), |room, n| {
         let (used_cpu, used_memory) = used.get(&n.id).copied().unwrap_or((0, 0));
         let (cpu_limit, memory_limit) = n.limits();
-        (cpu.max(cpu_limit - used_cpu), memory.max(memory_limit - used_memory))
+        Room {
+            cpu: room.cpu.max(cpu_limit - used_cpu),
+            memory: room.memory.max(memory_limit - used_memory),
+            alone_memory: room.alone_memory.max(alone(n)),
+            system: room.system || n.pool == Pool::System,
+        }
     })
 }
 
@@ -864,6 +1013,112 @@ mod tests {
         // Other pools have no reserve.
         let compute = vec![node(1, Pool::DbPaid, 2000, GIB)];
         assert!(place_database(&compute, &none, Pool::DbPaid, 250, GIB, &[]).is_ok());
+    }
+
+    /// What an instance counts: on a `system` node by what it is, elsewhere whole; integer division.
+    #[test]
+    fn what_an_instance_counts() {
+        use serde_json::json;
+        let app = json!({ "service": { "kind": "web" }, "sleep_after_s": null });
+        let sleeping_app = json!({ "service": { "kind": "web" }, "sleep_after_s": 1800 });
+        let db = json!({ "database_id": "d", "sleep_after_s": 3600 });
+        let never = json!({ "database_id": "d", "sleep_after_s": null });
+        let cases = [
+            ("container", None, &sleeping_app, Share::Quarter),
+            ("container", None, &app, Share::Half),
+            ("postgres", None, &db, Share::Quarter),
+            ("postgres", None, &never, Share::Whole),
+            ("build", None, &sleeping_app, Share::Whole),
+            ("container", Some("http-router"), &app, Share::Nothing),
+            ("container", Some("db-router"), &never, Share::Nothing),
+            ("container", Some("analytics"), &never, Share::Whole),
+        ];
+        for (kind, workload, spec, share) in cases {
+            assert_eq!(Share::of_instance(Pool::System, kind, workload, spec), share, "{kind} {workload:?} {spec}");
+            for pool in [Pool::Compute, Pool::DbFree, Pool::DbPaid, Pool::Edge, Pool::Builder] {
+                assert_eq!(Share::of_instance(pool, kind, workload, spec), Share::Whole, "{pool:?}");
+            }
+        }
+        assert_eq!(Share::Quarter.count(250, 128 << 20), (62, 32 << 20));
+        assert_eq!(Share::Half.count(251, 3), (125, 1));
+        assert_eq!(Share::Nothing.count(250, 128), (0, 0));
+        // The largest limit whose count still fits, and one more does not.
+        for share in [Share::Quarter, Share::Half, Share::Whole] {
+            let most = share.largest(1000);
+            assert!(share.count(0, most).1 <= 1000 && share.count(0, most + 1).1 > 1000, "{share:?}");
+        }
+    }
+
+    /// The promise of fleet-protocol.md "Fit on a `system` node": on 990 872 KiB and one vCPU the
+    /// Workspace DB, eight projects with a database and an app each (128 MiB, 250 millicores, all
+    /// may sleep) and the second instance of one app during a deployment. By itself an instance
+    /// still needs its whole memory: a 900 MiB database stays refused, even though it may sleep.
+    #[test]
+    fn a_one_gigabyte_server_holds_eight_projects_that_may_sleep() {
+        const MIB: i64 = 1 << 20;
+        let server = vec![node(1, Pool::System, 1000, 990_872 * 1024)];
+        let mut used: HashMap<Uuid, (i64, i64)> = HashMap::new();
+        let take = |used: &mut HashMap<Uuid, (i64, i64)>, pool: Pool, cpu: i64, memory: i64, what: Placed| {
+            let placed = place_as(&server, used, pool, cpu, memory, what, &[]);
+            if let Ok(node) = placed {
+                let (cpu, memory) = Share::on(Pool::System, what).count(cpu, memory);
+                let entry = used.entry(node).or_insert((0, 0));
+                entry.0 += cpu;
+                entry.1 += memory;
+            }
+            placed.is_ok()
+        };
+        assert!(take(&mut used, Pool::DbFree, 250, 128 * MIB, Placed::Sleeps), "the Workspace DB");
+        for project in 1..=8 {
+            assert!(take(&mut used, Pool::DbFree, 250, 128 * MIB, Placed::Sleeps), "project {project}'s database");
+            assert!(take(&mut used, Pool::Compute, 250, 128 * MIB, Placed::Sleeps), "project {project}'s app");
+        }
+        assert!(take(&mut used, Pool::Compute, 250, 128 * MIB, Placed::Sleeps), "a second instance while deployed");
+        assert_eq!(used[&server[0].id], (18 * 62, 18 * 32 * MIB));
+        assert_eq!(
+            place_as(&server, &HashMap::new(), Pool::DbFree, 250, 900 * MIB, Placed::Sleeps, &[]),
+            Err("insufficient_memory"),
+            "by itself"
+        );
+        // What is left, counted, and what one instance may have by itself.
+        let room = most_room(&server, &used, Pool::DbFree);
+        assert_eq!(room.memory, 990_872 * 1024 - SYSTEM_RESERVE_BYTES - 18 * 32 * MIB);
+        assert_eq!(room.alone_memory, 990_872 * 1024 - SYSTEM_RESERVE_BYTES);
+        assert!(room.system);
+    }
+
+    /// A mixed server: a database that never sleeps counts whole (its size is a guarantee), an app
+    /// that never sleeps half; and the other pools count limits whole, as before.
+    #[test]
+    fn a_database_that_never_sleeps_counts_whole_and_other_pools_are_unchanged() {
+        const MIB: i64 = 1 << 20;
+        let server = vec![node(1, Pool::System, 1000, 990_872 * 1024)];
+        let none = HashMap::new();
+        // 711 MiB placeable: a 512 MiB database that never sleeps fits alone ...
+        assert!(place_as(&server, &none, Pool::DbFree, 250, 512 * MIB, Placed::Other, &[]).is_ok());
+        // ... but not beside an app of 512 MiB that never sleeps (256 counted), while one that
+        // sleeps (128 counted) leaves room.
+        let app_awake = HashMap::from([(server[0].id, (125, 256 * MIB))]);
+        let app_asleep = HashMap::from([(server[0].id, (62, 128 * MIB))]);
+        assert_eq!(
+            place_as(&server, &app_awake, Pool::DbFree, 250, 512 * MIB, Placed::Other, &[]),
+            Err("insufficient_memory")
+        );
+        assert!(place_as(&server, &app_asleep, Pool::DbFree, 250, 512 * MIB, Placed::Other, &[]).is_ok());
+        // Other pools: whole, with their overcommit, whatever the instance is.
+        for pool in [Pool::DbFree, Pool::Compute, Pool::DbPaid] {
+            let nodes = vec![node(2, pool, 1000, GIB)];
+            let (_, memory) = nodes[0].limits();
+            for what in [Placed::Sleeps, Placed::App, Placed::Other] {
+                assert!(place_as(&nodes, &none, pool, 250, memory, what, &[]).is_ok(), "{pool:?} {what:?}");
+                let full = HashMap::from([(nodes[0].id, (0, memory - MIB))]);
+                assert_eq!(
+                    place_as(&nodes, &full, pool, 250, 2 * MIB, what, &[]),
+                    Err("insufficient_memory"),
+                    "{pool:?} {what:?}"
+                );
+            }
+        }
     }
 
     /// A fresh server with 1 GB and one vCPU (fleet-protocol.md "Fit on a `system` node"): the
