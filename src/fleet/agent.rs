@@ -515,6 +515,7 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         conn.done();
         inject_backup_secrets(state, &mut instances, &keys)?;
         inject_cpu_share(state, &mut instances, node.agent_version.as_deref());
+        inject_database_memory(state, &mut instances, node.agent_version.as_deref(), node.memory_bytes);
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
             .iter_mut()
@@ -565,6 +566,26 @@ fn inject_cpu_share(state: &AppState, instances: &mut [DesiredInstance], agent_v
             && let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut)
         {
             resources.insert("cpu_max_millis".to_owned(), json!(max));
+        }
+    }
+}
+
+/// `resources.memory_max_bytes` for the databases of a self-hosted server: their size stays the
+/// guarantee, the limit is up to half of the node (`crate::limits::database_memory_max`). Added
+/// when the state is sent, like the CPU share, so a stored spec never changes with the node.
+fn inject_database_memory(
+    state: &AppState,
+    instances: &mut [DesiredInstance],
+    agent_version: Option<&str>,
+    node_memory_bytes: i64,
+) {
+    let knows = crate::fleet::agent_knows(agent_version, crate::fleet::CPU_SHARE_SINCE);
+    let edition = state.config.console.edition;
+    for inst in instances.iter_mut().filter(|i| i.kind == "postgres") {
+        let Some(resources) = inst.spec.get_mut("resources").and_then(Value::as_object_mut) else { continue };
+        let Some(memory_bytes) = resources.get("memory_bytes").and_then(Value::as_i64) else { continue };
+        if let Some(max) = crate::limits::database_memory_max(edition, memory_bytes, node_memory_bytes, knows) {
+            resources.insert("memory_max_bytes".to_owned(), json!(max));
         }
     }
 }

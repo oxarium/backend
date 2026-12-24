@@ -86,6 +86,25 @@ pub fn cpu_max_millis(cpu_cap: bool, agent_knows_it: bool) -> Option<i64> {
     (!cpu_cap && agent_knows_it).then_some(0)
 }
 
+/// `resources.memory_max_bytes` of a database's spec (fleet-protocol.md, "A self-hosted
+/// database's memory is a guarantee"): on a self-hosted server the container may grow to half
+/// of the node's memory, in whole 64 MiB, as page cache the kernel takes back when anybody else
+/// needs it; never below `memory_bytes`, which stays the guarantee. Absent in the cloud (the size
+/// is what was sold) and for agents that do not know the field.
+pub fn database_memory_max(
+    edition: Edition,
+    memory_bytes: i64,
+    node_memory_bytes: i64,
+    agent_knows_it: bool,
+) -> Option<i64> {
+    const STEP: i64 = 64 << 20;
+    if edition != Edition::SelfHost || !agent_knows_it {
+        return None;
+    }
+    let half = node_memory_bytes.max(0) / 2 / STEP * STEP;
+    Some(half.max(memory_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +169,22 @@ mod tests {
         assert_eq!(cpu_max_millis(false, true), Some(0));
         assert_eq!(cpu_max_millis(false, false), None);
         assert_eq!(cpu_max_millis(true, true), None);
+    }
+
+    #[test]
+    fn a_self_hosted_database_may_grow_to_half_of_the_server() {
+        let gib = 1i64 << 30;
+        // 4 GB: half, in whole 64 MiB.
+        assert_eq!(database_memory_max(Edition::SelfHost, 256 << 20, 4 * gib, true), Some(2 * gib));
+        // A node's odd size is rounded down: 3.9 GiB -> 1 984 MiB (31 x 64 MiB).
+        assert_eq!(
+            database_memory_max(Edition::SelfHost, 256 << 20, 4 * gib - 100 * (1 << 20), true),
+            Some(31 * (64 << 20))
+        );
+        // Never below the guarantee.
+        assert_eq!(database_memory_max(Edition::SelfHost, 768 << 20, gib, true), Some(768 << 20));
+        // The cloud and an older agent: absent.
+        assert_eq!(database_memory_max(Edition::Cloud, 256 << 20, 4 * gib, true), None);
+        assert_eq!(database_memory_max(Edition::SelfHost, 256 << 20, 4 * gib, false), None);
     }
 }
