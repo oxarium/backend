@@ -54,6 +54,13 @@ deleted_in() { # first key
   echo $((DELETE_RANGE - left))
 }
 
+# The server's connections to Postgres: "pid" lines (oxa-data names itself; PostgREST's start with
+# "PostgREST").
+backends() { # server
+  local like=oxa-data; [ "$1" = postgrest ] && like='PostgREST%'
+  psql -tA "$PGURI" -c "SELECT pid FROM pg_stat_activity WHERE application_name LIKE '$like' ORDER BY pid" || true
+}
+
 run() { # server url pid query-name query connections [write kind]
   local name=$1 base=$2 pid=$3 q_name=$4 q=$5 c=$6 kind=${7:-} extra=() first=0
   if [ "$name" = oxa-data ]; then extra=(-H "Host: bench.local" -H "apikey: bench"); fi
@@ -63,9 +70,11 @@ run() { # server url pid query-name query connections [write kind]
   KIND=$kind BASE=$first THREADS=4 wrk -t4 -c"$c" -d2s "${extra[@]}" "$base/$q" > /dev/null
   local cpu0 pg0 cpu1 pg1 out
   if [ "$kind" = delete ]; then take_keys; first=$FIRST_KEY; fi
+  local b0 b1; b0=$(backends "$name")
   cpu0=$(cpu_of "$pid"); pg0=$(pg_cpu)
   out=$(KIND=$kind BASE=$first THREADS=4 wrk -t4 -c"$c" -d"${SECONDS_PER_RUN}s" --latency "${extra[@]}" "$base/$q")
   cpu1=$(cpu_of "$pid"); pg1=$(pg_cpu)
+  b1=$(backends "$name")
   local n rps p50 p99 bad
   n=$(echo "$out" | awk '/requests in/ {print $1}')
   rps=$(echo "$out" | awk '/Requests\/sec/ {print $2}')
@@ -79,6 +88,8 @@ run() { # server url pid query-name query connections [write kind]
   us=$(awk -v d=$((cpu1 - cpu0)) -v t="$TICK" -v n="$n" 'BEGIN { printf "%.1f", n ? d / t * 1e6 / n : 0 }')
   pgus=$(awk -v d="$(pg_delta "$pg0" "$pg1")" -v t="$TICK" -v n="$n" 'BEGIN { printf "%.1f", n ? d / t * 1e6 / n : 0 }')
   echo "bench $name $q_name $c $rps $p50 $p95 $p99 $bad $errs $us $pgus"
+  # Connections opened during the run (their CPU is not in pg-cpu: only processes alive at both ends).
+  echo "conns $name $q_name $c at_start=$(echo "$b0" | grep -c . || true) at_end=$(echo "$b1" | grep -c . || true) new=$(comm -13 <(echo "$b0") <(echo "$b1") | grep -c . || true)"
   if [ "$kind" = delete ]; then
     local gone; gone=$(deleted_in "$first")
     echo "deleted $name $c $gone rows of $n answers$([ "$gone" -ge "$DELETE_RANGE" ] && echo ' (range used up)')"

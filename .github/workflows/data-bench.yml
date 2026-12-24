@@ -121,6 +121,7 @@ jobs:
             http://127.0.0.1:8080/rest/v1 http://127.0.0.1:3000 "$OXA_PID" "$PGRST_PID" | tee bench.txt
           kill "$OXA_PID" "$PGRST_PID"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
           name: data-bench
           path: |
