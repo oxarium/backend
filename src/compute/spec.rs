@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::compute::config::ServiceConfig;
-use crate::crypto::Aad;
+use crate::crypto::{Aad, Keyring};
 use crate::domain::{EnvironmentKind, ServiceKind};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -186,12 +186,12 @@ pub fn env_source(spec: &Value) -> Option<Uuid> {
 
 /// Seals the variables a release takes (a JSON object of key → value).
 pub fn seal_env(
-    state: &AppState,
+    keyring: &Keyring,
     deployment_id: Uuid,
     env: &BTreeMap<String, String>,
 ) -> AppResult<crate::crypto::Sealed> {
     let mut plain = serde_json::to_vec(env).map_err(AppError::internal)?;
-    let sealed = state.keyring.seal(&plain, Aad::DeploymentEnv { deployment_id });
+    let sealed = keyring.seal(&plain, Aad::DeploymentEnv { deployment_id });
     plain.fill(0);
     sealed
 }

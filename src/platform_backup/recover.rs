@@ -11,6 +11,7 @@
 //! - a service whose image was in the server's own registry says `image_lost` and starts
 //!   nothing until a deployment (`--registry-was`: that registry's host, when the names of the
 //!   restored server are others because they are made of its address);
+//! - apps get the address of the sign-in pages under the names this server has now;
 //! - an operation under way at backup time (a move, a resize, a restore) ends with an audit line
 //!   and its database is queued like the others; a restore into a new database starts again;
 //!   a database whose deletion was under way goes on being deleted;
@@ -35,6 +36,7 @@ use uuid::Uuid;
 use super::run::{OWNER, Owner, owner_verdict};
 use super::tables;
 use crate::config::Config;
+use crate::crypto::Keyring;
 use crate::db::controller::{KEEP_VOLUME_H, NODE_LOST, UNARCHIVE};
 use crate::db::s3::S3Client;
 use crate::db::{spec, window};
@@ -297,6 +299,11 @@ pub async fn recover(
     .map_err(database)?
     .rows_affected();
 
+    let keyring = Keyring::new(&config.encryption_key, &config.previous_encryption_keys);
+    let sign_in_renamed = crate::service::enduser_auth::rename_issuers(&mut tx, config, &keyring)
+        .await
+        .map_err(|e| format!("the apps' sign-in address: {e:?} (nothing changed)"))?;
+
     // Above the bucket's too: another restore of this backup that already wrote its record loses.
     let next = epoch.max(theirs.map_or(0, |t| t.epoch)) + 1;
     let mut random = [0u8; 16];
@@ -322,6 +329,7 @@ pub async fn recover(
             "no_backup": no_backup,
             "operations_ended": ended,
             "image_lost": image_lost,
+            "sign_in_renamed": sign_in_renamed,
         })),
     )
     .await

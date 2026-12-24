@@ -547,7 +547,7 @@ async fn advance(
                 // environment's variables as they are now.
                 let sealed = repo::compute::sealed_variables(&mut *conn, world.env.id).await?;
                 let variables = spec::open_variables(cx.state, world.env.id, sealed)?;
-                let snapshot = spec::seal_env(cx.state, d.id, &variables)?;
+                let snapshot = spec::seal_env(&cx.state.keyring, d.id, &variables)?;
                 drop(variables);
                 repo::compute::put_deployment_env(&mut *conn, d.id, &snapshot).await?;
                 repo::compute::set_deployment_variables_version(&mut *conn, d.id, world.env.variables_version).await?;

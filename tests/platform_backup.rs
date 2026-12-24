@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -660,6 +661,72 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
         .await
         .unwrap();
     assert_eq!(events, 1);
+}
+
+/// A restore under other names: an app comes back with the address the sign-in pages have now,
+/// its other variables as they were, and nothing asks for a restart on that account.
+#[tokio::test]
+async fn a_restore_under_other_names_gives_apps_the_new_sign_in_address() {
+    use oxarium_backend::crypto::Aad;
+    use oxarium_backend::{compute::spec, enduser, repo};
+    const KEY: &str = "OXARIUM_AUTH_ISSUER";
+    let app = TestApp::spawn_with(|env| {
+        env.insert("AUTH_DOMAIN".to_owned(), "auth.example.com".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (_, prod) = app.create_project(&owner.auth, owner.workspace_id, "shop").await;
+    let keyring = &app.state.keyring;
+    let was = "https://main.auth.203-0-113-5.nip.io";
+    let sealed = keyring.seal(was.as_bytes(), Aad::Variable { environment_id: prod, key: KEY }).unwrap();
+    repo::variables::upsert_managed(&app.owner_db, prod, KEY, &sealed).await.unwrap();
+    let release = Uuid::now_v7();
+    let mut taken: BTreeMap<String, String> =
+        [(KEY, was), ("GREETING", "hello")].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+    let mut tx = app.owner_db.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
+    repo::compute::put_deployment_env(&mut *tx, release, &spec::seal_env(keyring, release, &taken).unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, \
+                                       deployment_id, variables_version) \
+         SELECT uuidv7(), uuidv7(), environment_id, uuidv7(), 250, 268435456, $2, variables \
+           FROM environment_versions WHERE environment_id = $1",
+    )
+    .bind(prod)
+    .bind(release)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let at = time::OffsetDateTime::from_unix_timestamp(1_798_092_000).unwrap();
+    recover::recover(&app.state.config, &app.db, at, None).await.unwrap();
+
+    let slug: String = sqlx::query_scalar("SELECT slug FROM workspaces WHERE id = $1")
+        .bind(owner.workspace_id)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    let now = enduser::issuer(&app.state.config, &slug).unwrap();
+    assert_eq!(now, format!("https://{slug}.auth.example.com"));
+    let stored = repo::compute::sealed_managed_variables(&app.owner_db, prod).await.unwrap();
+    assert_eq!(
+        spec::open_variables(&app.state, prod, stored).unwrap(),
+        BTreeMap::from([(KEY.to_owned(), now.clone())])
+    );
+    let (_, key_id, blob) = repo::compute::running_envs(&app.owner_db, prod).await.unwrap().remove(0);
+    let plain = keyring.open(&key_id, &blob, Aad::DeploymentEnv { deployment_id: release }).unwrap();
+    taken.insert(KEY.to_owned(), now);
+    assert_eq!(serde_json::from_slice::<BTreeMap<String, String>>(&plain).unwrap(), taken);
+    let behind: bool = sqlx::query_scalar(
+        "SELECT v.variables > r.variables_version FROM service_runtimes r JOIN environment_versions v USING (environment_id)",
+    )
+    .fetch_one(&app.owner_db)
+    .await
+    .unwrap();
+    assert!(!behind, "the console asks for no restart");
 }
 
 #[tokio::test]

@@ -2,14 +2,17 @@
 //! workspace's sign-in settings, each project's OIDC client settings, and
 //! the secret keys of project backends.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::config::{is_domain_name, is_mail_from};
-use crate::crypto::{Aad, new_secret_key, sha256};
+use crate::compute::spec;
+use crate::config::{Config, is_domain_name, is_mail_from};
+use crate::crypto::{Aad, Keyring, new_secret_key, sha256};
 use crate::effects::Effects;
 use crate::enduser::{self, Method};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
@@ -519,12 +522,12 @@ fn has_users(row: &WorkspaceAuthRow) -> bool {
 
 async fn write_managed(
     conn: &mut PgConnection,
-    state: &AppState,
+    keyring: &Keyring,
     environment_id: Uuid,
     key: &str,
     value: &str,
 ) -> AppResult<()> {
-    let sealed = state.keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
+    let sealed = keyring.seal(value.as_bytes(), Aad::Variable { environment_id, key })?;
     repo::variables::upsert_managed(conn, environment_id, key, &sealed).await?;
     Ok(())
 }
@@ -541,7 +544,7 @@ async fn issue_secret_key(
     let key = new_secret_key()?;
     repo::enduser::insert_secret_key(&mut *conn, workspace_id, project_id, environment_id, &sha256(key.as_bytes()))
         .await?;
-    write_managed(conn, state, environment_id, VAR_SECRET_KEY, &key).await?;
+    write_managed(conn, &state.keyring, environment_id, VAR_SECRET_KEY, &key).await?;
     Ok(key)
 }
 
@@ -556,12 +559,40 @@ async fn provision_environment(
     environment_id: Uuid,
     issuer: &str,
 ) -> AppResult<()> {
-    write_managed(conn, state, environment_id, VAR_ISSUER, issuer).await?;
-    write_managed(conn, state, environment_id, VAR_CLIENT_ID, project_ref).await?;
+    write_managed(conn, &state.keyring, environment_id, VAR_ISSUER, issuer).await?;
+    write_managed(conn, &state.keyring, environment_id, VAR_CLIENT_ID, project_ref).await?;
     if !repo::enduser::has_secret_key(&mut *conn, environment_id).await? {
         issue_secret_key(conn, state, workspace_id, project_id, environment_id).await?;
     }
     Ok(())
+}
+
+/// The server's names changed (a restore under other ones): `OXARIUM_AUTH_ISSUER` names the
+/// sign-in pages' new address in every environment and in what its running releases took, which
+/// have it from their next start on. Returns how many environments changed.
+pub async fn rename_issuers(conn: &mut PgConnection, config: &Config, keyring: &Keyring) -> AppResult<usize> {
+    let mut renamed = 0;
+    for (environment_id, key_id, blob, slug) in repo::variables::managed_everywhere(&mut *conn, VAR_ISSUER).await? {
+        let Some(issuer) = enduser::issuer(config, &slug) else { continue };
+        if keyring.open(&key_id, &blob, Aad::Variable { environment_id, key: VAR_ISSUER })? == issuer.as_bytes() {
+            continue;
+        }
+        write_managed(conn, keyring, environment_id, VAR_ISSUER, &issuer).await?;
+        for (deployment_id, key_id, blob) in repo::compute::running_envs(&mut *conn, environment_id).await? {
+            let mut plain = keyring.open(&key_id, &blob, Aad::DeploymentEnv { deployment_id })?;
+            let taken = serde_json::from_slice::<BTreeMap<String, String>>(&plain);
+            plain.fill(0);
+            let mut env = taken.map_err(AppError::internal)?;
+            if let Some(value) = env.get_mut(VAR_ISSUER) {
+                value.clone_from(&issuer);
+                let sealed = spec::seal_env(keyring, deployment_id, &env)?;
+                repo::compute::put_deployment_env(&mut *conn, deployment_id, &sealed).await?;
+            }
+        }
+        repo::compute::variable_followed(&mut *conn, environment_id).await?;
+        renamed += 1;
+    }
+    Ok(renamed)
 }
 
 /// A provider (a method, the Google client), the sender (address and mail server) or the sign-in

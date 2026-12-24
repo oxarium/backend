@@ -1188,6 +1188,29 @@ pub async fn deployment_envs(
         .await
 }
 
+/// The sealed variable snapshots of the releases an environment runs.
+pub async fn running_envs(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+) -> Result<Vec<(Uuid, String, Vec<u8>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT deployment_id, key_id, sealed FROM deployment_env WHERE deployment_id IN \
+           (SELECT deployment_id FROM service_runtimes WHERE environment_id = $1)",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
+/// One variable changed and so did [`running_envs`]: what runs is as far behind as before.
+pub async fn variable_followed(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET variables_version = variables_version + 1 WHERE environment_id = $1")
+        .bind(environment_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// Every variable of an environment, sealed (managed ones included).
 pub async fn sealed_variables(
     db: impl PgExecutor<'_>,
