@@ -576,7 +576,7 @@ async fn check_storage(state: &AppState, config: &Config) -> AppResult<String> {
     };
     // Backups are encrypted before they leave; what the apps print is not.
     if !crate::outbound::stays_private(&storage.endpoint).await {
-        return Err(failed(
+        return Err(AppError::field("endpoint", "https_required").with_detail(
             "A bucket on the internet needs an https:// endpoint; http:// is for one in your own network.",
         ));
     }
