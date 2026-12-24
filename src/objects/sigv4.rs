@@ -146,6 +146,13 @@ pub fn verify_with(
     if headers.contains_key("x-amz-security-token") || query_has(query, "X-Amz-Security-Token") {
         return Err(S3Error::new(Code::InvalidArgument, "there are no session tokens here"));
     }
+    // As S3: an `x-amz-*` header the signature does not cover is refused, not taken.
+    if headers
+        .keys()
+        .any(|name| name.as_str().starts_with("x-amz-") && !auth.signed_headers.iter().any(|h| h == name.as_str()))
+    {
+        return Err(S3Error::new(Code::AccessDenied, "every x-amz- header must be signed"));
+    }
 
     let canonical = canonical_request(method, uri, headers, &auth)?;
     let scope = format!("{}/{}/s3/aws4_request", auth.date, auth.region);
@@ -545,6 +552,13 @@ mod tests {
         assert_eq!(check("GET", "/test.txt", &changed, at()).unwrap_err().code, Code::SignatureDoesNotMatch);
         // The path's escape spelled otherwise is the same path.
         assert!(check("GET", "/test%2etxt", &headers, at()).is_ok());
+        // An x-amz- header the signature does not cover is refused; another header is not.
+        let mut more = headers.to_vec();
+        more.push(("x-amz-meta-note", "x"));
+        assert_eq!(check("GET", "/test.txt", &more, at()).unwrap_err().code, Code::AccessDenied);
+        more.pop();
+        more.push(("user-agent", "x"));
+        assert!(check("GET", "/test.txt", &more, at()).is_ok());
     }
 
     // AWS's "PUT Object" example: an escaped `$` in the path, a Date header, the body's hash.
