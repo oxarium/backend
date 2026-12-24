@@ -233,6 +233,28 @@ PATCH /notes?id=eq.1 ## body: {"nope":2}
 DELETE /notes?id=eq.13
 DELETE /notes?id=in.(12,15)&select=id&order=id ## Prefer: return=representation
 DELETE /notes?id=eq.1&select=id ## Prefer: return=representation
+# --- rpc
+GET /rpc/add?a=1&b=2
+GET /rpc/add?a=5
+POST /rpc/add ## body: {"a":1,"b":2}
+POST /rpc/add ## body: {"b":2}
+GET /rpc/nope
+GET /rpc/authors_named?q=A&select=id,name&order=id
+POST /rpc/authors_named?select=id,name&id=gt.1&order=id&limit=2 ## body: {"q":""}
+GET /rpc/authors_named?q=C&select=name,books(title)&order=id
+GET /rpc/first_author?select=id,name
+GET /rpc/pairs?n=3
+GET /rpc/pairs?n=3&x=gte.2&select=label
+POST /rpc/echo ## body: {"k":[1,2],"s":"x"}
+POST /rpc/ping
+GET /rpc/ping
+POST /rpc/sum_all ## body: {"xs":[1,2,3]}
+GET /rpc/sum_all?xs={1,2,3}
+POST /rpc/add_note ## body: {"body":"by rpc"}
+GET /rpc/add_note?body=read+only
+GET /rpc/hidden
+GET /rpc/add?a=x
+POST /rpc/add ## body: [1]
 GET /notes?select=id,author_id,body,tag,created&order=id
 # Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
 DELETE /notes

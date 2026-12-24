@@ -147,6 +147,24 @@ CREATE POLICY add ON api.drop_box FOR INSERT WITH CHECK (true);
 GRANT SELECT, INSERT, UPDATE, DELETE ON api.notes TO anon, authenticated, service_role;
 GRANT SELECT, INSERT ON api.drop_box TO anon, authenticated, service_role;
 
+-- rpc: a function is switched on for the API's roles by a grant of their own; hidden is not.
+CREATE FUNCTION api.add(a int, b int DEFAULT 10) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT a + b $$;
+CREATE FUNCTION api.authors_named(q text) RETURNS SETOF api.authors LANGUAGE sql STABLE
+    AS $$ SELECT * FROM api.authors WHERE name LIKE q || '%' $$;
+CREATE FUNCTION api.first_author() RETURNS api.authors LANGUAGE sql STABLE
+    AS $$ SELECT * FROM api.authors ORDER BY id LIMIT 1 $$;
+CREATE FUNCTION api.pairs(n int) RETURNS TABLE (x int, label text) LANGUAGE sql IMMUTABLE
+    AS $$ SELECT g, 'n' || g FROM generate_series(1, n) g $$;
+CREATE FUNCTION api.ping() RETURNS void LANGUAGE sql VOLATILE AS $$ SELECT $$;
+CREATE FUNCTION api.echo(jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$;
+CREATE FUNCTION api.sum_all(xs int[]) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT sum(x)::int FROM unnest(xs) x $$;
+CREATE FUNCTION api.add_note(body text) RETURNS int8 LANGUAGE sql VOLATILE
+    AS $$ INSERT INTO api.notes (id, body) VALUES (1000 + (SELECT count(*) FROM api.notes), body) RETURNING id $$;
+CREATE FUNCTION api.hidden() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA api FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.add, api.authors_named, api.first_author, api.pairs, api.ping, api.echo, api.sum_all,
+    api.add_note TO anon, authenticated, service_role;
+
 -- What the platform gives every database with the API on (plan::EMBED_TOO_LARGE_SQL).
 CREATE SCHEMA auth;
 GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
