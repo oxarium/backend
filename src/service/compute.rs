@@ -651,17 +651,34 @@ async fn fits_on_the_server(
     let (cpu_now, memory_now) = total(rt.replicas, rt.cpu_millis, rt.memory_bytes);
     let (cpu_new, memory_new) = total(replicas, cpu_millis, memory_bytes);
     let (cpu_more, memory_more) = ((cpu_new - cpu_now).max(0), (memory_new - memory_now).max(0));
-    if (cpu_more == 0 && memory_more == 0)
-        || crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more).await?
-    {
+    if cpu_more == 0 && memory_more == 0 {
         return Ok(());
     }
-    let field = if replicas > rt.replicas { "replicas" } else { "resources.memory_bytes" };
-    Err(AppError::field(field, "does_not_fit").with_detail(format!(
-        "This server has no room for {} MiB more for this service, so it stays as it is. Free memory \
-         (scale down or delete something else) or choose less.",
-        memory_more / (1024 * 1024)
-    )))
+    let Err(reason) =
+        crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more).await?
+    else {
+        return Ok(());
+    };
+    // Say what is missing: the server's CPU, or its memory.
+    let cpu = reason == "insufficient_cpu";
+    let field = match (replicas > rt.replicas, cpu) {
+        (true, _) => "replicas",
+        (false, true) => "resources.cpu_millis",
+        (false, false) => "resources.memory_bytes",
+    };
+    let detail = if cpu {
+        format!(
+            "This server has no CPU left for {cpu_more} millicores more for this service, so it stays as it \
+             is. Scale down or delete something else, or choose less."
+        )
+    } else {
+        format!(
+            "This server has no room for {} MiB more for this service, so it stays as it is. Free memory \
+             (scale down or delete something else) or choose less.",
+            memory_more / (1024 * 1024)
+        )
+    };
+    Err(AppError::field(field, "does_not_fit").with_detail(detail))
 }
 
 /// `size` in a PATCH (compute.md "Compute sizes"): with platform billing on, the
