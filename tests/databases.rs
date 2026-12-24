@@ -5481,7 +5481,7 @@ async fn self_hosted_operators_size_a_database_from_its_settings() {
     let e = &r.body["errors"][0];
     assert_eq!(e["resource"], "memory", "{}", r.text);
     let limit = e["limit"].as_i64().unwrap_or(-1);
-    assert!(limit >= 256 * MIB && limit < 32 << 30 && limit % MIB == 0, "{}", r.text);
+    assert!((256 * MIB..32 << 30).contains(&limit) && limit % MIB == 0, "{}", r.text);
     assert_eq!(c.admin_db(id).await["memory_bytes"], 256 * MIB);
 
     // It fits: in place, same instance, the new limit in its spec.
