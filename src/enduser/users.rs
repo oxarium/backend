@@ -9,6 +9,8 @@
 //! created_at }`, built by Postgres ([`user_object`]) so that every caller
 //! gets the same shape.
 
+use std::sync::LazyLock;
+
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -173,24 +175,28 @@ pub fn like_prefix(prefix: &str) -> String {
 /// the token's session lasts, the person may sign in, and the account is
 /// still in the token's project and not banned there.
 pub async fn me(conn: &mut Conn, sub: Uuid, session_id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
-    let sql = format!(
-        "SELECT {} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-          WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-            AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 AND {act})",
-        user_object("$3::uuid"),
-        act = may_act(Some("$1")),
-    );
-    conn.query_opt(&sql, params![sub, session_id, project_id]).await
+    static ME: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT {} FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+              WHERE s.id = $2 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+                AND EXISTS (SELECT 1 FROM auth.consents c WHERE c.user_id = u.id AND c.project_id = $3 AND {act})",
+            user_object("$3::uuid"),
+            act = may_act(Some("$1")),
+        )
+    });
+    conn.query_opt(&ME, params![sub, session_id, project_id]).await
 }
 
 /// The account `id` of the project, else `None`.
 pub async fn of_project(conn: &mut Conn, id: Uuid, project_id: Uuid) -> DbResult<Option<Value>> {
-    let sql = format!(
-        "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
-          WHERE c.project_id = $2 AND {ACCOUNT_ID} = $1 AND {IN_VIEW}",
-        user_object("$2::uuid")
-    );
-    conn.query_opt(&sql, params![id, project_id]).await
+    static OF_PROJECT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+              WHERE c.project_id = $2 AND {ACCOUNT_ID} = $1 AND {IN_VIEW}",
+            user_object("$2::uuid")
+        )
+    });
+    conn.query_opt(&OF_PROJECT, params![id, project_id]).await
 }
 
 /// Filters of a user list (AT-05: one attribute, exact value).
@@ -283,19 +289,17 @@ pub async fn session_user(conn: &mut Conn, session_id: Uuid, project_id: Uuid) -
     struct Row {
         user_id: Uuid,
     }
-    let row: Option<Row> = conn
-        .query_opt(
-            &format!(
-                "SELECT jsonb_build_object('user_id', {ACCOUNT_ID}) \
-                   FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
-                   JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $2 \
-                  WHERE s.id = $1 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
-                    AND {act} AND {IN_VIEW}",
-                act = may_act(None),
-            ),
-            params![session_id, project_id],
+    static SESSION_USER: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT jsonb_build_object('user_id', {ACCOUNT_ID}) \
+               FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \
+               JOIN auth.consents c ON c.user_id = u.id AND c.project_id = $2 \
+              WHERE s.id = $1 AND s.expires_at > now() AND {PERSON_STATUS} = 'active' \
+                AND {act} AND {IN_VIEW}",
+            act = may_act(None),
         )
-        .await?;
+    });
+    let row: Option<Row> = conn.query_opt(&SESSION_USER, params![session_id, project_id]).await?;
     Ok(row.map(|r| r.user_id))
 }
 

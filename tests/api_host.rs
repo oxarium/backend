@@ -2826,3 +2826,29 @@ async fn get_user_cpu() {
     );
     site.stack.teardown().await;
 }
+
+/// Measures (not a check): `/v1/me` and introspection (`/v1/sessions/verify`) turn to a generic
+/// plan on one connection.
+#[tokio::test]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn me_and_introspection_plans() {
+    use oxarium_backend::enduser::users;
+    let site = site().await;
+    let (mut conn, sub, session) = platform(&site).await;
+    for _ in 0..8 {
+        assert!(users::me(&mut conn, sub, session, site.a_id).await.unwrap().is_some());
+        assert!(users::session_user(&mut conn, session, site.a_id).await.unwrap().is_some());
+    }
+    let plans: Value = conn
+        .query_one(
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('generic', generic_plans, 'custom', custom_plans, \
+                    'sql', left(regexp_replace(statement, '\\s+', ' ', 'g'), 100))), '[]') FROM pg_prepared_statements",
+            vec![],
+        )
+        .await
+        .unwrap();
+    for plan in plans.as_array().unwrap() {
+        println!("generic {:>3} custom {:>3}  {}", plan["generic"], plan["custom"], plan["sql"]);
+    }
+    site.stack.teardown().await;
+}
