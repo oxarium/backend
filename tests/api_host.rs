@@ -2779,10 +2779,12 @@ fn process_cpu() -> std::time::Duration {
     std::time::Duration::from_millis(ticks * 10)
 }
 
-/// Measures (not a check): the control plane's CPU per `getUser` in this process (the server and
-/// the test's client; Postgres is another process), and what the token's signature check and a
-/// SHA-256 of the token take of it. For numbers that count, a release build:
-/// `cargo test --release --test api_host get_user_cpu -- --ignored --nocapture`.
+/// Measures (not a check): the control plane's CPU per `getUser` in this process, and what the
+/// token's signature check and a SHA-256 of the token take of it. The router is built once; the
+/// test's client (`get_user_once`) and the fake DB router (`common::router`) run in this process
+/// too, on the same thread: a profile tells them apart by their frames. Postgres is another
+/// process. `GET_USER_CALLS` sets the number of calls (2 000). For numbers that count, a release
+/// build: `cargo test --release --test api_host get_user_cpu -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "a measurement; run with --ignored --nocapture"]
 async fn get_user_cpu() {
@@ -2790,21 +2792,21 @@ async fn get_user_cpu() {
     let site = site().await;
     let r = site.sign_in(&site.a, "").await;
     let access = r.body["access_token"].as_str().unwrap().to_owned();
+    let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
+    let (host, bearer) = (api_host(&site.a), format!("Bearer {access}"));
     for _ in 0..50 {
-        assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+        get_user_once(&router, &host, &site.a, &bearer).await;
     }
-    let calls = 2_000u32;
+    let calls: u32 = std::env::var("GET_USER_CALLS").ok().and_then(|n| n.parse().ok()).unwrap_or(2_000);
     let (cpu, wall) = (process_cpu(), std::time::Instant::now());
     for _ in 0..calls {
-        assert_eq!(site.get_user(&site.a, "", &access).await.status, StatusCode::OK);
+        get_user_once(&router, &host, &site.a, &bearer).await;
     }
     let (cpu, wall) = (process_cpu() - cpu, wall.elapsed());
     // A token of the same size, signed by a key of the same kind.
     let key = generate().unwrap();
-    let set = KeySet {
-        signer: Signer::from_pkcs8(key.kid.clone(), &key.pkcs8).unwrap(),
-        public: vec![(key.kid, key.public_key)],
-    };
+    let signer = Signer::from_pkcs8(key.kid.clone(), &key.pkcs8).unwrap();
+    let set = KeySet { signer, public: vec![(key.kid, key.public_key)] };
     let token = set.signer.sign(&claims_of(&access)).unwrap();
     let started = std::time::Instant::now();
     for _ in 0..calls {
@@ -2817,7 +2819,8 @@ async fn get_user_cpu() {
     }
     let hash = started.elapsed();
     println!(
-        "getUser: {} µs CPU, {} µs wall per call; signature check {} µs, SHA-256 of the token {} µs ({} bytes)",
+        "getUser: {} µs CPU, {} µs wall per call ({calls} calls); signature check {} µs, SHA-256 of the token {} µs \
+         ({} bytes)",
         cpu.as_micros() / u128::from(calls),
         wall.as_micros() / u128::from(calls),
         verify.as_micros() / u128::from(calls),
@@ -2825,6 +2828,22 @@ async fn get_user_cpu() {
         token.len(),
     );
     site.stack.teardown().await;
+}
+
+/// One `GET /auth/v1/user` through a router built once (the client side of [`get_user_cpu`]).
+async fn get_user_once(router: &axum::Router, host: &str, key: &str, bearer: &str) {
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/v1/user")
+        .header("host", host)
+        .header("apikey", key)
+        .header("authorization", bearer)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(PeerAddr("203.0.113.7:40000".parse::<SocketAddr>().unwrap()));
+    let response = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    std::hint::black_box(axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap());
 }
 
 /// Measures (not a check): `/v1/me` and introspection (`/v1/sessions/verify`) turn to a generic
