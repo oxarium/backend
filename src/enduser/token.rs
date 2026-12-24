@@ -662,7 +662,8 @@ pub async fn access_token(state: &AppState, ctx: &Ctx) -> Result<Option<AccessTo
     if aud != audience {
         return Ok(None);
     }
-    if !claims_valid(&claims, ctx.issuer(), None, OffsetDateTime::now_utc(), true) {
+    let ours = |iss: &str| crate::names::is_issuer(&state.config, iss, ctx.issuer());
+    if !claims_valid(&claims, ours, None, OffsetDateTime::now_utc(), true) {
         return Ok(None);
     }
     let (Ok(user_id), Ok(session_id)) = (Uuid::try_parse(sub), Uuid::try_parse(sid)) else { return Ok(None) };

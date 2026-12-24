@@ -793,6 +793,25 @@ pub async fn open_deployments(
     .await
 }
 
+/// Whether a restart the platform made in the environment ([`DeploymentRow::is_rotation_restart`])
+/// is under way.
+pub async fn rotation_restart_open(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(open_deployments(db, environment_id).await?.iter().any(DeploymentRow::is_rotation_restart))
+}
+
+/// The registry on this server is reached under another host: the images in it are named after it.
+pub async fn rename_registry(conn: &mut PgConnection, was: &str, now: &str) -> Result<u64, sqlx::Error> {
+    let mut renamed = 0;
+    for statement in [
+        "UPDATE service_runtimes SET image = $2 || substr(image, char_length($1) + 1) WHERE starts_with(image, $1)",
+        "UPDATE deployment_services SET image = $2 || substr(image, char_length($1) + 1) WHERE starts_with(image, $1)",
+    ] {
+        let done = sqlx::query(statement).bind(format!("{was}/")).bind(format!("{now}/")).execute(&mut *conn).await?;
+        renamed += done.rows_affected();
+    }
+    Ok(renamed)
+}
+
 /// The newest `ready` deployment before `before_number` (or at all).
 pub async fn previous_ready(
     db: impl PgExecutor<'_>,

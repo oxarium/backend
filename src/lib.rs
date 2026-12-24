@@ -27,6 +27,7 @@ pub mod lang;
 pub mod limits;
 pub mod mailer;
 pub mod models;
+pub mod names;
 pub mod netutil;
 pub mod outbound;
 pub mod password;

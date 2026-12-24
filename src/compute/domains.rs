@@ -266,7 +266,13 @@ fn backoff_s(age: time::Duration) -> f64 {
 
 async fn routing_found(state: &AppState, resolver: &dyn Resolver, row: &DomainRow) -> Result<bool, String> {
     let target = default_hostname(state, row);
-    if resolver.lookup(state, &row.hostname, "CNAME").await?.contains(&target) {
+    let leads_here = |name: &String| {
+        *name == target
+            || crate::names::Names::of(&state.config).is_some_and(|now| {
+                state.config.former().any(|was| was.host_among(&now, name).as_deref() == Some(target.as_str()))
+            })
+    };
+    if resolver.lookup(state, &row.hostname, "CNAME").await?.iter().any(leads_here) {
         return Ok(true);
     }
     let edge = edge_addresses(state).await.map_err(|e| e.to_string())?;
