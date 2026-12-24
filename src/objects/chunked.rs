@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn unsigned_chunks_bring_their_checksum_in_the_trailer() {
         let data = b"hello, chunks";
-        let mut h = Hasher::new(Some(Algorithm::Crc32));
+        let mut h = Hasher::new(Some(Algorithm::Crc32), false);
         h.update(data);
         let crc = h.finish(false).checksum.unwrap();
         let line = format!("x-amz-checksum-crc32:{}\r\n", data_encoding::BASE64.encode(&crc.value));

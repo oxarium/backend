@@ -126,11 +126,19 @@ impl Wanted {
     }
 }
 
+/// An ETag (without quotes) from a SHA-256: its first 16 bytes in hex, as long as an MD5. ETags are
+/// opaque to every client we serve, and the SHA-256 is computed anyway; for an object of parts it
+/// is taken from the SHA-256 of the parts' SHA-256s, with `-<parts>`.
+pub fn etag_of(sha256: &[u8; 32]) -> String {
+    data_encoding::HEXLOWER.encode(sha256.get(..16).unwrap_or_default())
+}
+
 /// The hashes of a body, fed as it comes.
 #[derive(Clone)]
 pub struct Hasher {
     sha256: Sha256,
-    md5: Md5,
+    /// Only for a client that sent `Content-MD5`: a third of the work per byte otherwise.
+    md5: Option<Md5>,
     extra: Extra,
     len: u64,
 }
@@ -148,26 +156,30 @@ enum Extra {
 pub struct Sums {
     pub len: u64,
     pub sha256: [u8; 32],
-    pub md5: [u8; 16],
+    /// When `Content-MD5` asked for it.
+    pub md5: Option<[u8; 16]>,
     /// The client's checksum, as it computed it, if it named one.
     pub checksum: Option<Expected>,
 }
 
 impl Hasher {
-    /// Hashes SHA-256 and MD5, and `algorithm` if a client named one.
-    pub fn new(algorithm: Option<Algorithm>) -> Self {
+    /// Hashes SHA-256, MD5 if `md5` (the client sent `Content-MD5`), and `algorithm` if a client
+    /// named one.
+    pub fn new(algorithm: Option<Algorithm>, md5: bool) -> Self {
         let extra = match algorithm {
             None | Some(Algorithm::Sha256) => Extra::None,
             Some(Algorithm::Crc32) => Extra::Crc32(CRC32.digest()),
             Some(Algorithm::Crc32c) => Extra::Crc32c(CRC32C.digest()),
             Some(Algorithm::Crc64Nvme) => Extra::Crc64Nvme(CRC64NVME.digest()),
         };
-        Self { sha256: Sha256::new(), md5: Md5::new(), extra, len: 0 }
+        Self { sha256: Sha256::new(), md5: md5.then(Md5::new), extra, len: 0 }
     }
 
     pub fn update(&mut self, data: &[u8]) {
         self.sha256.update(data);
-        self.md5.update(data);
+        if let Some(md5) = &mut self.md5 {
+            md5.update(data);
+        }
         self.len += data.len() as u64;
         match &mut self.extra {
             Extra::None => {}
@@ -180,8 +192,11 @@ impl Hasher {
     pub fn finish(self, sha256_named: bool) -> Sums {
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(&self.sha256.finalize());
-        let mut md5 = [0u8; 16];
-        md5.copy_from_slice(&self.md5.finalize());
+        let md5 = self.md5.map(|m| {
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&m.finalize());
+            out
+        });
         let checksum = match self.extra {
             Extra::None if sha256_named => Some(Expected { algorithm: Algorithm::Sha256, value: sha256.to_vec() }),
             Extra::None => None,
@@ -200,9 +215,9 @@ impl Hasher {
 }
 
 impl Sums {
-    /// The ETag of a whole object: its MD5 in hex, in quotes.
+    /// The ETag of a whole object, in quotes: see [`etag_of`].
     pub fn etag(&self) -> String {
-        format!("\"{}\"", data_encoding::HEXLOWER.encode(&self.md5))
+        format!("\"{}\"", etag_of(&self.sha256))
     }
 
     /// Checks what the client said against what came: `Content-MD5`, the checksum (from a header
@@ -218,10 +233,11 @@ impl Sums {
         {
             return Err(S3Error::new(Code::XAmzContentSHA256Mismatch, "the body's SHA-256 is not the one signed"));
         }
-        if let Some(md5) = &wanted.md5
-            && !bool::from(md5.ct_eq(&self.md5))
-        {
-            return Err(S3Error::new(Code::BadDigest, "the body's MD5 is not Content-MD5"));
+        if let Some(md5) = &wanted.md5 {
+            let ours = self.md5.ok_or_else(|| S3Error::new(Code::InternalError, "the MD5 was not computed"))?;
+            if !bool::from(md5.ct_eq(&ours)) {
+                return Err(S3Error::new(Code::BadDigest, "the body's MD5 is not Content-MD5"));
+            }
         }
         let expected = match (&wanted.checksum, wanted.trailer, trailer) {
             (Some(header), _, None) => Some(header),
@@ -255,7 +271,7 @@ mod tests {
     }
 
     fn sums(body: &[u8], algorithm: Option<Algorithm>) -> Sums {
-        let mut h = Hasher::new(algorithm);
+        let mut h = Hasher::new(algorithm, true);
         // In pieces, as a body comes.
         for piece in body.chunks(7) {
             h.update(piece);
@@ -273,7 +289,17 @@ mod tests {
         let s = sums(b"123456789", Some(Algorithm::Crc64Nvme));
         assert_eq!(s.checksum.unwrap().value, 0xae8b_1486_0a79_9888u64.to_be_bytes());
         let s = sums(b"", None);
-        assert_eq!(s.etag(), "\"d41d8cd98f00b204e9800998ecf8427e\"");
+        assert_eq!(
+            s.md5.map(|m| data_encoding::HEXLOWER.encode(&m)).as_deref(),
+            Some("d41d8cd98f00b204e9800998ecf8427e")
+        );
+        assert_eq!(s.etag(), "\"e3b0c44298fc1c149afbf4c8996fb924\"", "the SHA-256's first half");
+        let mut no_md5 = Hasher::new(None, false);
+        no_md5.update(b"x");
+        let no_md5 = no_md5.finish(false);
+        assert_eq!(no_md5.md5, None);
+        let asked = Wanted { md5: Some([0; 16]), ..Wanted::default() };
+        assert_eq!(no_md5.check(&asked, None, None).unwrap_err().code, Code::InternalError);
         assert_eq!(data_encoding::HEXLOWER.encode(&s.sha256), super::super::sigv4::EMPTY_SHA256);
         assert_eq!(s.len, 0);
     }
@@ -282,7 +308,7 @@ mod tests {
     fn headers_name_what_is_checked() {
         let body = b"Welcome to Amazon S3.";
         let crc = data_encoding::BASE64.encode(&sums(body, Some(Algorithm::Crc32)).checksum.unwrap().value);
-        let md5 = data_encoding::BASE64.encode(&sums(body, None).md5);
+        let md5 = data_encoding::BASE64.encode(&sums(body, None).md5.unwrap());
         let wanted = Wanted::from_headers(&headers(&[
             ("x-amz-checksum-crc32", crc.as_str()),
             ("content-md5", md5.as_str()),

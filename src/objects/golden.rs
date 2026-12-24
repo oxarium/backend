@@ -75,7 +75,7 @@ fn check(r: &Recorded, root: &Root) -> Result<Operation, Code> {
     let Some(bytes) = &r.body else { return Ok(parsed.operation) };
     let wanted = Wanted::from_headers(&r.headers).map_err(|e| e.code)?;
     let algorithm = wanted.checksum.as_ref().map(|c| c.algorithm).or(wanted.trailer);
-    let mut hasher = Hasher::new(algorithm);
+    let mut hasher = Hasher::new(algorithm, wanted.md5.is_some());
     let trailer = match body {
         Body::Chunked { decoded_len, .. } => {
             let mode = match verified.payload {
@@ -254,7 +254,7 @@ fn the_backends_presigned_urls() {
     let sent = presigned(&url, Method::POST, &[("content-md5", md5.as_str()), ("content-length", length.as_str())]);
     assert_eq!(run(sent.clone()), Ok(Operation::DeleteObjects));
     let wanted = Wanted::from_headers(&sent.2).unwrap();
-    let mut hasher = Hasher::new(None);
+    let mut hasher = Hasher::new(None, wanted.md5.is_some());
     hasher.update(body.as_bytes());
     assert_eq!(hasher.finish(false).check(&wanted, None, None), Ok(()));
     assert_eq!(xml::parse_delete(body.as_bytes()).unwrap().keys, ["a/1", "a/2"]);
