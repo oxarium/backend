@@ -13,10 +13,12 @@
 //! login burst can neither grow memory nor pile up unbounded waiters.
 //!
 //! - A stored hash that needs more than [`ALONE_KIB`] (an imported Argon2id
-//!   may ask for up to 64 MiB) is verified alone, with every slot held, so the
-//!   slots together never need more than one such hash. It takes the slots
-//!   only in a quiet moment, when no ordinary verification waits and none
-//!   came or ended within [`ALONE_QUIET`], one at a time per project;
+//!   may ask for up to 64 MiB) is verified alone: one such verification at a
+//!   time in the whole process, in one slot, so the ordinary ones go on in the
+//!   others and memory stays at one such hash beside the ordinary ones. It
+//!   takes its slot only in a quiet moment, when no ordinary verification
+//!   waits and none came or ended within [`ALONE_QUIET`], one at a time per
+//!   project;
 //!   after one, the project's next waits [`ALONE_SPACING`] times as long as
 //!   it took, and none waits longer than [`ALONE_WAIT`]: then `503
 //!   overloaded`. Fifty wrong passwords against such accounts cost their
@@ -69,8 +71,8 @@ pub struct PasswordService {
     /// Requests holding or waiting for a permit, capped at `limit`.
     queued: Arc<AtomicUsize>,
     limit: usize,
-    /// The slots: a hash verified alone takes all of them.
-    concurrency: u32,
+    /// One verification alone ([`ALONE_KIB`]) at a time in the process.
+    costly: Arc<Semaphore>,
     /// Sign-ins waiting for a slot (not holding one yet).
     waiting: Arc<AtomicUsize>,
     /// The one place per project of the hashes behind the sign-ins.
@@ -218,7 +220,7 @@ impl PasswordService {
             permits: Arc::new(Semaphore::new(concurrency)),
             queued: Arc::new(AtomicUsize::new(0)),
             limit: concurrency * (1 + QUEUE_PER_PERMIT),
-            concurrency: u32::try_from(concurrency).unwrap_or(u32::MAX),
+            costly: Arc::new(Semaphore::new(1)),
             waiting: Arc::default(),
             behind: Arc::default(),
             alone: Arc::default(),
@@ -237,7 +239,7 @@ impl PasswordService {
         self.admit_many(1).await
     }
 
-    /// [`Self::admit`] for `slots` slots at once (a hash verified alone).
+    /// [`Self::admit`] for `slots` slots at once.
     async fn admit_many(&self, slots: u32) -> AppResult<Admitted> {
         stir(&self.stirred);
         let ahead = self.queued.fetch_add(1, Ordering::AcqRel);
@@ -289,10 +291,10 @@ impl PasswordService {
     }
 
     /// The turn of a verification alone for `project`: its place (one at a
-    /// time), the wait after the last, then every slot while no ordinary
-    /// verification waits. `503 overloaded` if that is not within
-    /// [`ALONE_WAIT`].
-    async fn admit_alone(&self, project: Option<Uuid>) -> AppResult<(Admitted, OwnedSemaphorePermit, Arc<AloneTurn>)> {
+    /// time), the wait after the last, the process's one place for such
+    /// verifications, then one slot while no ordinary verification waits.
+    /// `503 overloaded` if that is not within [`ALONE_WAIT`].
+    async fn admit_alone(&self, project: Option<Uuid>) -> AppResult<(Admitted, AlonePlaces, Arc<AloneTurn>)> {
         let until = Instant::now() + ALONE_WAIT;
         let turn = {
             let mut alone = self.alone.lock().unwrap_or_else(PoisonError::into_inner);
@@ -310,13 +312,18 @@ impl PasswordService {
             }
             tokio::time::sleep_until(tokio::time::Instant::from_std(next)).await;
         }
+        let costly =
+            tokio::time::timeout_at(tokio::time::Instant::from_std(until), self.costly.clone().acquire_owned())
+                .await
+                .map_err(|_| AppError::overloaded())?
+                .map_err(AppError::internal)?;
         let ahead = self.queued.fetch_add(1, Ordering::AcqRel);
         let slot = Slot(self.queued.clone());
         if ahead >= self.limit {
             return Err(AppError::overloaded());
         }
-        let permit = self.free_slots(self.concurrency, ALONE_QUIET, until).await?;
-        Ok((self.admitted(permit, slot, None), place, turn))
+        let permit = self.free_slots(1, ALONE_QUIET, until).await?;
+        Ok((self.admitted(permit, slot, None), AlonePlaces { _project: place, _process: costly }, turn))
     }
 
     /// A slot for a hash of an admin call of `project`: only while no
@@ -428,7 +435,7 @@ impl PasswordService {
             self.done.fetch_add(1, Ordering::Relaxed);
             return self.blocking(permit, work).await;
         }
-        let (permit, place, turn) = self.admit_alone(project).await?;
+        let (permit, places, turn) = self.admit_alone(project).await?;
         self.done.fetch_add(1, Ordering::Relaxed);
         // Timed and spaced where it runs: a request that goes away does not
         // spare its project the wait.
@@ -436,7 +443,7 @@ impl PasswordService {
             let started = Instant::now();
             let done = work(params, memory);
             turn.ran(started.elapsed());
-            drop(place);
+            drop(places);
             done
         })
         .await
@@ -484,6 +491,13 @@ impl Drop for Admitted {
 
 fn stir(stirred: &Mutex<Instant>) {
     *stirred.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+}
+
+/// The places of a verification alone, held until it ends: its project's
+/// and the process's.
+struct AlonePlaces {
+    _project: OwnedSemaphorePermit,
+    _process: OwnedSemaphorePermit,
 }
 
 /// A project's turn of the verifications alone.
@@ -588,6 +602,50 @@ mod tests {
         let refused = service.verify_in(a, "pw".into(), Some(big)).await;
         assert!(refused.is_err_and(|e| e.status() == http::StatusCode::SERVICE_UNAVAILABLE));
         assert_eq!((service.queued(), service.waiting.load(Ordering::Acquire)), (0, 0));
+    }
+
+    /// Runs the other tasks for a while; no time is measured.
+    async fn others_run() {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verification_alone_takes_one_slot_and_one_runs_at_a_time() {
+        let service = Arc::new(PasswordService::with_params(2, 64, 1, 1).await.unwrap());
+        let (a, b) = (Some(Uuid::now_v7()), Some(Uuid::now_v7()));
+        // Held where it would run: one slot and the process's place.
+        let (first, places, _turn) = service.admit_alone(a).await.unwrap();
+        assert_eq!(service.permits.available_permits(), 1, "one slot, not all");
+        // An ordinary one gets the other slot at once, beside it.
+        let s = service.clone();
+        let ordinary = tokio::spawn(async move { s.admit().await.map(drop) });
+        others_run().await;
+        assert!(ordinary.is_finished(), "the ordinary one did not wait");
+        ordinary.await.unwrap().unwrap();
+        // A second one alone, of another project, does not start before the first has ended.
+        let s = service.clone();
+        let second =
+            tokio::spawn(async move { s.admit_alone(b).await.map(|(permit, places, _)| drop((permit, places))) });
+        others_run().await;
+        assert!(!second.is_finished(), "one at a time in the process");
+        assert_eq!(service.permits.available_permits(), 1, "and it holds no slot meanwhile");
+        drop((first, places));
+        second.await.unwrap().unwrap();
+        assert_eq!((service.queued(), service.permits.available_permits()), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn with_one_slot_a_verification_alone_holds_up_the_ordinary_ones() {
+        let service = Arc::new(PasswordService::with_params(1, 64, 1, 1).await.unwrap());
+        let (first, places, _turn) = service.admit_alone(Some(Uuid::now_v7())).await.unwrap();
+        let s = service.clone();
+        let ordinary = tokio::spawn(async move { s.admit().await.map(drop) });
+        others_run().await;
+        assert!(!ordinary.is_finished(), "its one slot is taken");
+        drop((first, places));
+        ordinary.await.unwrap().unwrap();
     }
 
     #[tokio::test]
