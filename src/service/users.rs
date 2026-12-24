@@ -19,9 +19,8 @@ use crate::policy::{Access, Action, workspace_access};
 use crate::principal::Caller;
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
-use crate::service::projects::project_access;
 use crate::state::AppState;
-use crate::validation::{Page, PageRequest, TimePageRequest, Validator};
+use crate::validation::{Page, PageRequest, Validator};
 use crate::wsdb::Conn;
 
 const REASON_MAX: usize = 200;
@@ -55,7 +54,7 @@ pub struct EraseRequest {
 /// Sign-in configured on the instance and enabled for the workspace; then
 /// a connection to its Workspace DB (`409 database_not_ready` while it is
 /// being prepared, `503` when it does not answer).
-async fn open(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
+pub(crate) async fn open(state: &AppState, workspace_id: Uuid) -> AppResult<Conn> {
     if !state.config.auth_enabled() {
         return Err(AppError::auth_not_ready());
     }
@@ -100,20 +99,6 @@ pub async fn list_workspace(
     let mut conn = open(state, workspace_id).await?;
     let rows = users::admin_list(&mut conn, None, &f).await?;
     Ok(Page::from_rows(rows, page, crate::enduser::api::value_id))
-}
-
-/// `GET /v1/projects/{id}/users`: people who use the project.
-pub async fn list_project(state: &AppState, caller: &Caller, project_id: Uuid, q: ListQuery) -> AppResult<Page<Value>> {
-    let (project, access) = project_access(state, caller, project_id).await?;
-    access.require_in_project(Action::EndUserRead, project.id)?;
-    let mut v = Validator::new();
-    let page = TimePageRequest::parse(&mut v, q.limit.as_deref(), q.cursor.as_deref());
-    let f = Filter { before_joined: page.before, limit: page.fetch_limit(), ..filter(&mut v, q) };
-    v.finish()?;
-    let mut conn = open(state, project.workspace_id).await?;
-    let rows = users::admin_list(&mut conn, Some(project.id), &f).await?;
-    // By `joined_at`, then `id`.
-    Ok(Page::from_rows_by_time(rows, page, |row| Page::<Value>::json_key(row, "joined_at")))
 }
 
 /// A project of the workspace the caller may see (`404` otherwise).

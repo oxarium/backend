@@ -15,6 +15,17 @@ pub fn utc_minute(t: OffsetDateTime) -> String {
 /// "Firefox on Linux", from a User-Agent; "Unknown browser" when it says
 /// nothing we know.
 pub fn label(user_agent: Option<&str>) -> String {
+    match browser_and_os(user_agent) {
+        (None, None) => "Unknown browser".to_owned(),
+        (None, Some(os)) => format!("Browser on {os}"),
+        (Some(browser), None) => browser.to_owned(),
+        (Some(browser), Some(os)) => format!("{browser} on {os}"),
+    }
+}
+
+/// The browser and the system a `User-Agent` names, coarsely; `None` for
+/// what it does not tell.
+pub fn browser_and_os(user_agent: Option<&str>) -> (Option<&'static str>, Option<&'static str>) {
     let ua = user_agent.unwrap_or("");
     let browser = if ua.contains("Edg/") {
         "Edge"
@@ -46,12 +57,8 @@ pub fn label(user_agent: Option<&str>) -> String {
     } else {
         ""
     };
-    match (browser, os) {
-        ("", "") => "Unknown browser".to_owned(),
-        ("", os) => format!("Browser on {os}"),
-        (browser, "") => browser.to_owned(),
-        (browser, os) => format!("{browser} on {os}"),
-    }
+    let named = |s: &'static str| (!s.is_empty()).then_some(s);
+    (named(browser), named(os))
 }
 
 /// The address shortened: IPv4 to its /24 (`198.51.100.0/24`), IPv6 to

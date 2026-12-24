@@ -4160,6 +4160,73 @@ async fn costly_imported_hashes_cost_the_other_projects_nothing() {
     site.stack.teardown().await;
 }
 
+/// An account that `createUser` made at the project of publishable key `key` with its secret key; its id.
+async fn made_by_key(site: &Site, key: &str, secret: &str, email: &str) -> String {
+    let auth = format!("Bearer {secret}");
+    let body = json!({ "email": email, "email_confirm": false });
+    let headers = [("authorization", auth.as_str())];
+    let r = site.call(&api_host(key), Method::POST, "/auth/v1/admin/users", &headers, Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    r.body["id"].as_str().unwrap().to_owned()
+}
+
+/// The console's accounts of a project (openapi `EndUserAccount`, `EndUserAccountDetail`): the list and one account
+/// by its id in this project. Another project's account, a person's id there and an unknown id are the same 404.
+#[tokio::test]
+async fn the_console_lists_a_projects_accounts_and_shows_one() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut admin = site.stack.admin().await;
+    let person: Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE email = $1")
+        .bind(EMAIL)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    admin.close().await.ok();
+    let made = made_by_key(&site, &site.a, &site.a_secret, "made@example.test").await;
+    let only_b = made_by_key(&site, &site.b, &site.b_secret, "elsewhere@example.test").await;
+
+    let r = app.get(&format!("/v1/projects/{}/users", site.a_id), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["total"], 2, "{}", r.text);
+    let rows = r.body["data"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], made.as_str(), "the newest first: {}", r.text);
+    assert_eq!((rows[0]["status"].as_str(), rows[1]["status"].as_str()), (Some("unconfirmed"), Some("active")));
+    for key in ["email_confirmed_at", "invitation", "phone", "name", "picture_url", "ban", "methods", "last_seen_at"] {
+        assert!(rows[0].get(key).is_some(), "{key}: {}", rows[0]);
+    }
+    assert_eq!(rows[1]["methods"], json!(["email_code", "password"]), "{}", rows[1]);
+    let r = app.get(&format!("/v1/projects/{}/users?status=unconfirmed", site.a_id), &owner.auth).await;
+    assert_eq!(r.body["data"].as_array().map(Vec::len), Some(1), "{}", r.text);
+    let r = app.get(&format!("/v1/projects/{}/users?search=MADE", site.a_id), &owner.auth).await;
+    assert_eq!(r.body["data"][0]["id"], made.as_str(), "{}", r.text);
+    let r = app.get(&format!("/v1/projects/{}/users?status=gone", site.a_id), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+
+    let account = |project: Uuid, id: &str| format!("/v1/projects/{project}/users/{id}");
+    let r = app.get(&account(site.a_id, &person.to_string()), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["person"], json!({ "id": person.to_string(), "accounts": 2 }), "{}", r.text);
+    assert_eq!(r.body["sessions"].as_array().map(Vec::len), Some(1), "{}", r.text);
+    assert!(r.body["sessions"][0].get("user_agent").is_none(), "{}", r.text);
+    assert!(r.body["sessions"][0].get("browser").is_some(), "{}", r.text);
+    let kinds: Vec<&str> = r.body["ways_in"].as_array().unwrap().iter().filter_map(|w| w["kind"].as_str()).collect();
+    assert_eq!(kinds, ["email_code", "password"], "{}", r.text);
+    for key in ["events", "attributes", "user_metadata", "app_metadata"] {
+        assert!(r.body.get(key).is_some(), "{key}: {}", r.text);
+    }
+    let r = app.get(&account(site.a_id, &made), &owner.auth).await;
+    assert_eq!(r.body["person"], Value::Null, "an account a key made has no person: {}", r.text);
+    let unknown = Uuid::now_v7().to_string();
+    for (project, id) in [(site.a_id, only_b.as_str()), (site.a_id, unknown.as_str()), (site.b_id, made.as_str())] {
+        let r = app.get(&account(project, id), &owner.auth).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{project} {id}: {}", r.text);
+    }
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

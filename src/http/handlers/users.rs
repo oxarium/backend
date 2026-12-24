@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
 use crate::http::handlers::path_id;
+use crate::service::accounts;
 use crate::service::users::{self as service, BanRequest, DetailQuery, EraseRequest, ListQuery};
 use crate::state::AppState;
 
@@ -28,7 +29,15 @@ pub async fn list_project(
     Path(project_id): Path<String>,
     Query(q): Query<ListQuery>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(service::list_project(&state, &caller, path_id(&project_id)?, q).await?))
+    Ok(Json(accounts::list(&state, &caller, path_id(&project_id)?, q).await?))
+}
+
+pub async fn account(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    Ok(Json(accounts::detail(&state, &caller, path_id(&project_id)?, path_id(&user_id)?).await?))
 }
 
 pub async fn detail(

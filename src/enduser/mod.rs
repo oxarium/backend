@@ -20,6 +20,7 @@
 //!   [`signin::provider`].
 
 pub mod account;
+pub mod accounts;
 pub mod api;
 pub mod attributes;
 pub mod authorize;

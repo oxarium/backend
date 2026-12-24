@@ -44,8 +44,6 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
     let pair = |a: usize, b: usize, ids: &[Uuid]| if ids[a] > ids[b] { [a, b] } else { [b, a] };
     let first = pair(0, 3, &subjects);
     let expected_accounts: Vec<Uuid> = [first[0], first[1], 1, 2].iter().map(|i| subjects[*i]).collect();
-    let first = pair(0, 3, &people);
-    let expected_people: Vec<Uuid> = [first[0], first[1], 1, 2].iter().map(|i| people[*i]).collect();
 
     // The server API, one at a time.
     let mut seen = Vec::new();
@@ -74,7 +72,7 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
     }
     assert_eq!(seen, expected_accounts);
 
-    // The console's list of the project, two at a time.
+    // The console's list of the project, two at a time, with the total on the first page.
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..3 {
@@ -84,6 +82,7 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
         };
         let r = app.get(&path, &owner.auth).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body.get("total").and_then(Value::as_i64), cursor.is_none().then_some(4), "{}", r.text);
         for row in r.body["data"].as_array().unwrap() {
             seen.push(Uuid::try_parse(row["id"].as_str().unwrap()).unwrap());
         }
@@ -92,7 +91,7 @@ async fn accounts_page_by_when_they_joined_then_by_id() {
             break;
         }
     }
-    assert_eq!(seen, expected_people);
+    assert_eq!(seen, expected_accounts, "the console lists accounts, by their ids in the project");
     // A cursor of the other kind (an id alone) is not one of these lists.
     let bad = data_encoding::BASE64URL_NOPAD.encode(people[0].as_bytes());
     let r = app.get(&format!("/v1/projects/{project}/users?cursor={bad}"), &owner.auth).await;
