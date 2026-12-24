@@ -978,6 +978,30 @@ async fn settings_and_health_follow_the_projects_settings() {
     assert_eq!(r.body["disable_signup"], true, "{}", r.text);
     assert_eq!(r.body["mailer_autoconfirm"], true);
     assert_eq!(r.body["external"]["anonymous_users"], true);
+
+    // Providers by GoTrue's names: on where the workspace has them and the project did not turn them off.
+    let providers = json!([
+        { "key": "github", "enabled": true, "client_id": "Iv1.abc", "client_secret": "github-secret-value-1" },
+        { "key": "microsoft", "enabled": true, "client_id": "ms-app", "client_secret": "ms-secret-value-1" },
+        { "key": "custom-acme", "enabled": true, "client_id": "acme", "client_secret": "acme-secret-value-1",
+          "name": "Acme", "kind": "oidc", "issuer": "https://id.acme.example", "scopes": ["openid"],
+          "claims": { "sub": "/sub" }, "email_trust": "never" },
+    ]);
+    let ws = owner.workspace_id;
+    let body = json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true },
+                       "providers": providers });
+    app.put(&format!("/v1/workspaces/{ws}/auth"), &owner.auth, body).await.assert(StatusCode::OK, "");
+    let r = site.call(&host, Method::GET, "/auth/v1/settings", &[("apikey", site.a.as_str())], None).await;
+    let external = &r.body["external"];
+    assert_eq!((external["github"].clone(), external["azure"].clone()), (json!(true), json!(true)), "{}", r.text);
+    assert_eq!((external["custom:acme"].clone(), external["google"].clone()), (json!(true), json!(false)));
+    let set = json!({ "disabled_methods": ["github"] });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let r = site.call(&host, Method::GET, "/auth/v1/settings", &[("apikey", site.a.as_str())], None).await;
+    assert_eq!(
+        (r.body["external"]["github"].clone(), r.body["external"]["azure"].clone()),
+        (json!(false), json!(true))
+    );
     // A closed project's API makes no account: no code goes to a new address.
     let r = site
         .call(

@@ -333,9 +333,21 @@ async fn settings(State(state): State<AppState>, ctx: Ctx) -> Response {
         Err(err) => return reply(Err(err)),
     };
     let m = methods(&ctx, &client);
+    // Each name GoTrue knows, `true` where its provider is on for this
+    // project; on custom records, `custom:<slug>` as well.
+    let disabled = &client.row.disabled_methods;
+    let on: Vec<String> = crate::enduser::provider::Configured::all(&ctx.tenant)
+        .into_iter()
+        .map(|p| p.record.key.into_owned())
+        .filter(|key| !disabled.contains(key) && (key != "google" || m.google))
+        .collect();
     let mut external = serde_json::Map::new();
     for provider in GOTRUE_PROVIDERS {
-        external.insert((*provider).to_owned(), json!(*provider == "google" && m.google));
+        let key = crate::enduser::providers::from_gotrue(provider);
+        external.insert((*provider).to_owned(), json!(key.is_some_and(|k| on.contains(&k))));
+    }
+    for key in on.iter().filter(|k| k.starts_with("custom-")) {
+        external.insert(crate::enduser::providers::gotrue_name(key).into_owned(), json!(true));
     }
     external.insert("email".to_owned(), json!(m.email_code || m.password));
     external.insert("phone".to_owned(), json!(false));

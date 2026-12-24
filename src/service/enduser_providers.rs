@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::crypto::Aad;
 use crate::enduser::providers::{self, Custom, PRESETS};
 use crate::error::{AppResult, FieldError};
-use crate::repo::enduser::{ProviderRow, WorkspaceAuthRow};
+use crate::repo::enduser::{ProviderAppRow, ProviderRow, WorkspaceAuthRow};
 use crate::state::AppState;
 
 /// The most entries `providers` may have.
@@ -63,6 +63,52 @@ pub struct ProviderUpdate {
     pub scopes: Option<Vec<String>>,
     pub claims: Option<ClaimsUpdate>,
     pub email_trust: Option<String>,
+    // What an app may ask (auth.md "Phase A provider calls (A6)").
+    pub extra_client_ids: Option<Vec<String>>,
+    pub id_token_without_nonce: Option<bool>,
+    pub app_scopes: Option<Vec<String>>,
+    pub app_tokens: Option<bool>,
+}
+
+/// The most client ids of an app's own (`extra_client_ids`).
+const MAX_EXTRA_CLIENT_IDS: usize = 10;
+/// The most scopes an app may add (`app_scopes`).
+const MAX_APP_SCOPES: usize = 20;
+
+/// An entry's [`ProviderAppRow`]; `oidc`: whether the provider is of kind
+/// `oidc`, which ID tokens need.
+fn app_row(key: &str, entry: &ProviderUpdate, oidc: bool, err: &mut dyn FnMut(&str, &'static str)) -> ProviderAppRow {
+    let list = |values: Option<&Vec<String>>, field: &str, max: usize, err: &mut dyn FnMut(&str, &'static str)| {
+        let values = values.cloned().unwrap_or_default();
+        let mut seen = HashSet::new();
+        let bad = values.iter().any(|v| {
+            v.is_empty()
+                || v.len() > 200
+                || v.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !seen.insert(v.as_str())
+        });
+        if values.len() > max {
+            err(field, "too_many");
+        } else if bad {
+            err(field, "invalid_format");
+        }
+        values
+    };
+    let row = ProviderAppRow {
+        key: key.to_owned(),
+        extra_client_ids: list(entry.extra_client_ids.as_ref(), "extra_client_ids", MAX_EXTRA_CLIENT_IDS, &mut *err),
+        id_token_without_nonce: entry.id_token_without_nonce.unwrap_or(false),
+        app_scopes: list(entry.app_scopes.as_ref(), "app_scopes", MAX_APP_SCOPES, &mut *err),
+        app_tokens: entry.app_tokens.unwrap_or(false),
+    };
+    // ID tokens come only from a provider of kind oidc.
+    if !oidc && !row.extra_client_ids.is_empty() {
+        err("extra_client_ids", "invalid_format");
+    }
+    if !oidc && row.id_token_without_nonce {
+        err("id_token_without_nonce", "invalid_format");
+    }
+    row
 }
 
 /// Google's entry of the list, for the old fields.
@@ -102,6 +148,8 @@ pub struct Planned {
     pub rows: Vec<ProviderRow>,
     pub secrets: Vec<NewSecret>,
     pub google: Option<GoogleEntry>,
+    /// What an app may ask of each entry's provider.
+    pub apps: Vec<ProviderAppRow>,
 }
 
 /// The associated data's name of a provider's secret.
@@ -152,6 +200,11 @@ pub fn plan(
             }
             other => other.map(str::to_owned),
         };
+        let oidc = match key.strip_prefix("custom-") {
+            Some(_) => entry.kind.as_deref() == Some("oidc"),
+            None => providers::preset(key).is_some_and(|r| r.kind == providers::Kind::Oidc),
+        };
+        planned.apps.push(app_row(key, entry, oidc, &mut err));
         if key == "google" {
             planned.google = Some(GoogleEntry { enabled: entry.enabled, client_id, client_secret: secret });
             continue;
@@ -296,7 +349,25 @@ pub fn seal(state: &AppState, workspace_id: Uuid, planned: &mut Planned) -> AppR
 
 /// The list as `GET` shows it: Google first, then the others by key; no
 /// secret, `has_*` instead; `redirect_uri` is what to register.
-pub fn views(issuer: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRow]) -> Vec<Value> {
+pub fn views(
+    issuer: Option<&str>,
+    google: &WorkspaceAuthRow,
+    rows: &[ProviderRow],
+    apps: &[ProviderAppRow],
+) -> Vec<Value> {
+    let mut list = entries(issuer, google, rows);
+    for view in &mut list {
+        let key = view["key"].as_str().unwrap_or_default().to_owned();
+        let app = apps.iter().find(|a| a.key == key).cloned().unwrap_or_default();
+        view["extra_client_ids"] = json!(app.extra_client_ids);
+        view["id_token_without_nonce"] = json!(app.id_token_without_nonce);
+        view["app_scopes"] = json!(app.app_scopes);
+        view["app_tokens"] = json!(app.app_tokens);
+    }
+    list
+}
+
+fn entries(issuer: Option<&str>, google: &WorkspaceAuthRow, rows: &[ProviderRow]) -> Vec<Value> {
     let callback = |key: &str| issuer.map(|i| format!("{i}/signin/{key}/callback"));
     let mut list = vec![json!({
         "key": "google", "enabled": google.method_google, "client_id": google.google_client_id,

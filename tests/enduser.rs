@@ -421,6 +421,29 @@ async fn workspace_providers_are_a_list_with_write_only_secrets() {
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_providers").fetch_one(&app.owner_db).await.unwrap();
     assert_eq!(rows, 1, "custom-acme went with its row");
 
+    // What an app may ask: off by default, for Google too; a row only where it differs, replaced with the list.
+    assert_eq!(r.body["providers"][0]["app_tokens"], false, "{}", r.text);
+    assert_eq!(r.body["providers"][0]["extra_client_ids"], json!([]));
+    let apps = json!([
+        { "key": "google", "enabled": false, "extra_client_ids": ["ios.apps.googleusercontent.com"],
+          "id_token_without_nonce": true },
+        { "key": "github", "enabled": true, "client_id": "Iv1.abc", "app_scopes": ["repo"], "app_tokens": true },
+    ]);
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi", "providers": apps })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (google, github) = (&r.body["providers"][0], &r.body["providers"][1]);
+    assert_eq!(google["extra_client_ids"], json!(["ios.apps.googleusercontent.com"]), "{}", r.text);
+    assert_eq!((google["id_token_without_nonce"].clone(), google["app_tokens"].clone()), (json!(true), json!(false)));
+    assert_eq!((github["app_scopes"].clone(), github["app_tokens"].clone()), (json!(["repo"]), json!(true)));
+    let r = app.get(&path, &owner.auth).await;
+    assert_eq!(r.body["providers"][1]["app_scopes"], json!(["repo"]), "{}", r.text);
+    let r = app.put(&path, &owner.auth, json!({ "enabled": true, "slug": "kopi", "providers": shorter })).await;
+    assert_eq!(r.body["providers"][1]["app_tokens"], false, "{}", r.text);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_provider_app").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(rows, 0, "defaults are not stored");
+
+    let many_scopes: Vec<String> = (0..21).map(|i| format!("s{i}")).collect();
     for (list, field) in [
         (json!([{ "key": "discord", "enabled": true, "client_id": "d" }]), "providers[0].client_secret"),
         (json!([{ "key": "apple", "enabled": true, "client_id": "com.kopi" }]), "providers[0].apple"),
@@ -431,6 +454,14 @@ async fn workspace_providers_are_a_list_with_write_only_secrets() {
             "providers[0].email_trust",
         ),
         (json!([{ "key": "google", "enabled": false }]), "providers"),
+        (json!([{ "key": "github", "enabled": false, "extra_client_ids": ["ios"] }]), "providers[0].extra_client_ids"),
+        (
+            json!([{ "key": "github", "enabled": false, "id_token_without_nonce": true }]),
+            "providers[0].id_token_without_nonce",
+        ),
+        (json!([{ "key": "github", "enabled": false, "app_scopes": many_scopes }]), "providers[0].app_scopes"),
+        (json!([{ "key": "github", "enabled": false, "app_scopes": ["repo user"] }]), "providers[0].app_scopes"),
+        (json!([{ "key": "github", "enabled": false, "app_scopes": ["repo", "repo"] }]), "providers[0].app_scopes"),
     ] {
         let body = json!({ "enabled": true, "slug": "kopi", "methods": { "google": true }, "providers": list });
         let r = app.put(&path, &owner.auth, body).await;

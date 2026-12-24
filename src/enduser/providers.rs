@@ -88,6 +88,37 @@ pub struct Record<'a> {
 /// The presets' keys, in the order the pages show them.
 pub const PRESETS: [&str; 8] = ["google", "apple", "github", "microsoft", "facebook", "discord", "x", "linkedin"];
 
+/// GoTrue's names of the presets (auth.md "Names"): an app knows those.
+/// The first of each is the one shown in `app_metadata` and `identities`.
+const GOTRUE_NAMES: [(&str, &[&str]); 8] = [
+    ("google", &["google"]),
+    ("apple", &["apple"]),
+    ("github", &["github"]),
+    ("microsoft", &["azure"]),
+    ("facebook", &["facebook"]),
+    ("discord", &["discord"]),
+    ("x", &["x", "twitter"]),
+    ("linkedin", &["linkedin_oidc", "linkedin"]),
+];
+
+/// The name GoTrue gives the provider `key` (`custom-acme` is
+/// `custom:acme`).
+pub fn gotrue_name(key: &str) -> Cow<'_, str> {
+    if let Some(slug) = key.strip_prefix("custom-") {
+        return Cow::Owned(format!("custom:{slug}"));
+    }
+    GOTRUE_NAMES.iter().find(|(k, _)| *k == key).map_or(Cow::Borrowed(key), |(_, names)| Cow::Borrowed(names[0]))
+}
+
+/// Our key of a name an app sends; `None` for a name we do not know.
+pub fn from_gotrue(name: &str) -> Option<String> {
+    if let Some(slug) = name.strip_prefix("custom:") {
+        let key = format!("custom-{slug}");
+        return is_key(&key).then_some(key);
+    }
+    GOTRUE_NAMES.iter().find(|(_, names)| names.contains(&name)).map(|(key, _)| (*key).to_owned())
+}
+
 fn b(s: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(s)
 }
@@ -369,6 +400,22 @@ impl Custom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gotrue_names_go_both_ways() {
+        for key in PRESETS {
+            assert_eq!(from_gotrue(&gotrue_name(key)).as_deref(), Some(key), "{key}");
+        }
+        assert_eq!(gotrue_name("microsoft"), "azure");
+        assert_eq!(gotrue_name("linkedin"), "linkedin_oidc");
+        assert_eq!(gotrue_name("custom-acme"), "custom:acme");
+        for (name, key) in [("twitter", "x"), ("linkedin", "linkedin"), ("custom:acme", "custom-acme")] {
+            assert_eq!(from_gotrue(name).as_deref(), Some(key), "{name}");
+        }
+        for name in ["microsoft", "Google", "custom:", "custom:ACME", "custom-acme", "workos", ""] {
+            assert_eq!(from_gotrue(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn every_preset_is_whole_and_only_google_and_apple_are_authoritative() {

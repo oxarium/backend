@@ -15,7 +15,7 @@ use crate::enduser::{self, Method};
 use crate::error::{AppError, AppResult, ErrorCode, FieldError, unique_violation};
 use crate::policy::{Action, workspace_access};
 use crate::principal::Caller;
-use crate::repo::enduser::{ProjectAuthRow, ProviderRow, UserCounts, WorkspaceAuthRow};
+use crate::repo::enduser::{ProjectAuthRow, ProviderAppRow, ProviderRow, UserCounts, WorkspaceAuthRow};
 use crate::repo::{self, audit::Resource};
 use crate::service::AuditCtx;
 use crate::service::enduser_providers::{self, ProviderUpdate};
@@ -185,7 +185,7 @@ fn workspace_view(
     state: &AppState,
     slug: &str,
     row: &WorkspaceAuthRow,
-    providers: &[ProviderRow],
+    providers: (&[ProviderRow], &[ProviderAppRow]),
     readiness: (Option<&'static str>, Option<&'static str>),
 ) -> WorkspaceAuth {
     let issuer = row.enabled.then(|| enduser::issuer(&state.config, slug)).flatten();
@@ -206,7 +206,7 @@ fn workspace_view(
             has_client_secret: row.google_secret_sealed.is_some(),
             redirect_uri: issuer.as_deref().map(enduser::google_redirect_uri),
         },
-        providers: enduser_providers::views(issuer.as_deref(), row, providers),
+        providers: enduser_providers::views(issuer.as_deref(), row, providers.0, providers.1),
         issuer,
         custom_domain: None,
         signup: row.signup.clone(),
@@ -244,8 +244,9 @@ pub async fn get_workspace(state: &AppState, caller: &Caller, workspace_id: Uuid
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
     let providers = repo::enduser::providers(&state.db, workspace_id).await?;
+    let apps = repo::enduser::provider_apps(&state.db, workspace_id).await?;
     let ready = readiness(state, workspace_id, row.enabled).await?;
-    Ok(workspace_view(state, &workspace.slug, &row, &providers, ready))
+    Ok(workspace_view(state, &workspace.slug, &row, (&providers, &apps), ready))
 }
 
 /// The sender domain's records (auth.md "Sender domain check").
@@ -632,6 +633,7 @@ pub async fn put_workspace(
         .await?
         .unwrap_or_else(|| WorkspaceAuthRow::defaults(workspace_id));
     let stored_providers = repo::enduser::providers(&mut *tx, workspace_id).await?;
+    let stored_apps = repo::enduser::provider_apps(&mut *tx, workspace_id).await?;
     let mut planned = match req.providers.take() {
         Some(list) => {
             let mut errors = Vec::new();
@@ -647,7 +649,11 @@ pub async fn put_workspace(
         None => None,
     };
     let (mut row, google_secret, smtp_password) = apply_update(state, &current, &req)?;
-    let providers_change = planned.as_ref().is_some_and(|p| !p.secrets.is_empty() || p.rows != stored_providers);
+    // What an app may ask counts too: `app_tokens` gives the provider's tokens away.
+    let providers_change = planned.as_ref().is_some_and(|p| {
+        let apps: Vec<&ProviderAppRow> = p.apps.iter().filter(|a| !a.is_default()).collect();
+        !p.secrets.is_empty() || p.rows != stored_providers || apps != stored_apps.iter().collect::<Vec<_>>()
+    });
     // The whole document comes each time: ask for a recent sign-in only when it really changes who
     // can sign in as the users (README "Recent sign-in").
     if providers_change
@@ -685,13 +691,15 @@ pub async fn put_workspace(
         return Err(AppError::field("slug", "invalid_format"));
     }
     repo::enduser::put_settings(&mut *tx, &row).await?;
-    let providers = match planned.as_mut() {
+    let (providers, apps) = match planned.as_mut() {
         Some(planned) => {
             enduser_providers::seal(state, workspace_id, planned)?;
             repo::enduser::put_providers(&mut tx, workspace_id, &planned.rows).await?;
-            std::mem::take(&mut planned.rows)
+            repo::enduser::put_provider_apps(&mut tx, workspace_id, &planned.apps).await?;
+            planned.apps.retain(|a| !a.is_default());
+            (std::mem::take(&mut planned.rows), std::mem::take(&mut planned.apps))
         }
-        None => stored_providers,
+        None => (stored_providers, stored_apps),
     };
 
     let mut effects = Effects::default();
@@ -744,7 +752,7 @@ pub async fn put_workspace(
     state.enduser.forget_host(&workspace.slug);
     state.enduser.forget_host(&slug);
     let ready = readiness(state, workspace_id, row.enabled).await?;
-    Ok(workspace_view(state, &slug, &row, &providers, ready))
+    Ok(workspace_view(state, &slug, &row, (&providers, &apps), ready))
 }
 
 /// Hook (inside the environment-create transaction, also for a new

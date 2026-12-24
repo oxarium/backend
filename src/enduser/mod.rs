@@ -285,6 +285,8 @@ pub struct Tenant {
     pub settings: crate::repo::enduser::WorkspaceAuthRow,
     /// The sign-in providers besides Google (`auth_providers`), by key.
     pub providers: Vec<crate::repo::enduser::ProviderRow>,
+    /// What an app may ask of each provider (`auth_provider_app`), by key.
+    pub provider_apps: Vec<crate::repo::enduser::ProviderAppRow>,
 }
 
 /// Whose signing keys a cached key set holds.
@@ -494,6 +496,7 @@ async fn load_tenant(state: &AppState, slug: &str) -> AppResult<Option<Arc<Tenan
                     slug: host.slug,
                     issuer,
                     providers: crate::repo::enduser::providers(&state.db, host.workspace_id).await?,
+                    provider_apps: crate::repo::enduser::provider_apps(&state.db, host.workspace_id).await?,
                     settings,
                 })),
                 _ => None,

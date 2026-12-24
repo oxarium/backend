@@ -80,6 +80,58 @@ pub struct ProviderRow {
     pub custom: Option<serde_json::Value>,
 }
 
+/// What an app may ask of a provider (`auth_provider_app`); a row only
+/// where something differs from the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct ProviderAppRow {
+    pub key: String,
+    pub extra_client_ids: Vec<String>,
+    pub id_token_without_nonce: bool,
+    pub app_scopes: Vec<String>,
+    pub app_tokens: bool,
+}
+
+impl ProviderAppRow {
+    pub fn is_default(&self) -> bool {
+        *self == Self { key: self.key.clone(), ..Self::default() }
+    }
+}
+
+/// The workspace's [`ProviderAppRow`]s, by key.
+pub async fn provider_apps(db: impl PgExecutor<'_>, workspace_id: Uuid) -> Result<Vec<ProviderAppRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT key, extra_client_ids, id_token_without_nonce, app_scopes, app_tokens \
+           FROM auth_provider_app WHERE workspace_id = $1 ORDER BY key",
+    )
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Replaces the workspace's [`ProviderAppRow`]s; default ones are not stored.
+pub async fn put_provider_apps(
+    db: &mut PgConnection,
+    workspace_id: Uuid,
+    rows: &[ProviderAppRow],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM auth_provider_app WHERE workspace_id = $1").bind(workspace_id).execute(&mut *db).await?;
+    for row in rows.iter().filter(|r| !r.is_default()) {
+        sqlx::query(
+            "INSERT INTO auth_provider_app (workspace_id, key, extra_client_ids, id_token_without_nonce, app_scopes, \
+                    app_tokens) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(workspace_id)
+        .bind(&row.key)
+        .bind(&row.extra_client_ids)
+        .bind(row.id_token_without_nonce)
+        .bind(&row.app_scopes)
+        .bind(row.app_tokens)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
 const PROVIDER_COLUMNS: &str = "workspace_id, key, enabled, client_id, secret_key_id, secret_sealed, apple_team_id, \
     apple_key_id, apple_private_key_key_id, apple_private_key_sealed, microsoft_tenant, custom";
 
