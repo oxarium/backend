@@ -2482,13 +2482,13 @@ async fn proofs_and_notifications_look_before_they_read() {
     assert!(r.is_ok(), "a proof nobody waits for is answered without its body");
     let mut statuses = Vec::new();
     for _ in 0..32 {
-        let path = format!("/webhooks/{}", Uuid::new_v4());
+        let path = format!("/webhooks/{}", Uuid::now_v7());
         let req = slow(host, Method::POST, &path, "198.51.100.42:40000", &[]);
         let r = tokio::time::timeout(wait, router.clone().oneshot(req)).await;
         statuses.push(r.expect("answered without its body").unwrap().status());
     }
     assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS), "made-up ids are guesses of the address");
-    let path = format!("/webhooks/{}", Uuid::new_v4());
+    let path = format!("/webhooks/{}", Uuid::now_v7());
     let req = slow(host, Method::POST, &path, "198.51.100.43:40000", &[]);
     let r = tokio::time::timeout(wait, router.clone().oneshot(req)).await.expect("answered").unwrap();
     assert_ne!(r.status(), StatusCode::TOO_MANY_REQUESTS, "another address is not blocked");
