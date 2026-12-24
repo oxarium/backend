@@ -14,6 +14,9 @@ use tokio::net::TcpStream;
 
 const APP: &str = "oxa-pool-test";
 
+/// One test at a time: they share the schema `_platform` and count the connections of [`APP`].
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Direct {
     addr: String,
 }
@@ -46,6 +49,7 @@ async fn the_pool_reuses_looks_and_closes_idle_ones() {
         eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
         return;
     };
+    let _alone = ALONE.lock().await;
     let mut a = admin(&addr).await;
     let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
         CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:7'$$";
@@ -115,6 +119,7 @@ async fn two_logins_share_one_cap_and_visitors_keep_the_last_place() {
         eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
         return;
     };
+    let _alone = ALONE.lock().await;
     let mut a = admin(&addr).await;
     let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
         CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:7'$$";
@@ -168,6 +173,7 @@ async fn a_connection_that_comes_back_goes_to_the_request_that_waited_longest() 
         eprintln!("OXA_DATA_TEST_PG is not set: nothing tested");
         return;
     };
+    let _alone = ALONE.lock().await;
     let mut a = admin(&addr).await;
     let setup = "CREATE SCHEMA IF NOT EXISTS _platform; \
         CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:7'$$";

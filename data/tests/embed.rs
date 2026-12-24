@@ -52,7 +52,8 @@ impl Cancel for DirectCancel {
 const SETUP: &str = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
     DO $$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
     DO $$BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-    DROP SCHEMA IF EXISTS embed_test CASCADE; CREATE SCHEMA embed_test; \
+    DO $$BEGIN CREATE ROLE embed_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+    DROP SCHEMA IF EXISTS embed_test CASCADE; CREATE SCHEMA embed_test AUTHORIZATION embed_owner; \
     GRANT USAGE ON SCHEMA embed_test TO service_role; \
     CREATE TABLE embed_test.parents (id int8 PRIMARY KEY, name text NOT NULL); \
     CREATE TABLE embed_test.children (id int8 PRIMARY KEY, parent_id int8 NOT NULL REFERENCES embed_test.parents, \

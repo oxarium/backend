@@ -279,7 +279,8 @@ async fn a_thousand_slow_or_silent_connections_do_not_take_the_memory() {
     let setup = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
         DO $$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
         DO $$BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DROP SCHEMA IF EXISTS atk CASCADE; CREATE SCHEMA atk; \
+        DO $$BEGIN CREATE ROLE atk_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
+        DROP SCHEMA IF EXISTS atk CASCADE; CREATE SCHEMA atk AUTHORIZATION atk_owner; \
         GRANT USAGE ON SCHEMA atk TO anon, authenticated, service_role; \
         CREATE TABLE atk.notes (id int8 PRIMARY KEY, body text); INSERT INTO atk.notes VALUES (1, 'a'); \
         ALTER TABLE atk.notes ENABLE ROW LEVEL SECURITY; CREATE POLICY everyone ON atk.notes FOR SELECT USING (true); \
