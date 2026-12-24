@@ -654,39 +654,82 @@ async fn fits_on_the_server(
     if cpu_more == 0 && memory_more == 0 {
         return Ok(());
     }
-    let Err(reason) =
-        crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more).await?
+    let Err(_) = crate::db::controller::room_for(conn, crate::domain::Pool::Compute, cpu_more, memory_more).await?
     else {
         return Ok(());
     };
-    // The answer to "how much can I have then?": the largest value of the field that grew that
-    // fits now (what the server has free plus what the service holds), never below today's.
-    let cpu_short = reason == "insufficient_cpu";
+    // The answer to "how much can I have then?" (compute.md, `does_not_fit`): with r, s the wanted
+    // number and size and r0, s0 today's, (1) r of s0 fit: the size is too big, the largest size
+    // for r; (2) else r0 of s fit: the number is, how many of s fit; (3) else the size for r0.
+    // Every answer is true and none is below today's value.
     let (free_cpu, free_memory) = crate::db::controller::free_room(conn, crate::domain::Pool::Compute).await?;
-    let (cpu_room, memory_room) = (free_cpu.max(0) + cpu_now, free_memory.max(0) + memory_now);
-    const MIB: i64 = 1 << 20;
-    let (field, resource, limit, detail) = if replicas > rt.replicas {
-        let by_memory = memory_room / memory_bytes.max(1);
-        let by_cpu = cpu_room / i64::from(cpu_millis.max(1));
-        let fit = by_memory.min(by_cpu).min(i64::from(crate::limits::SELF_HOST_MAX_REPLICAS));
-        let limit = fit.max(i64::from(rt.replicas));
-        let resource = if by_cpu < by_memory { "cpu" } else { "memory" };
-        let detail = format!("This server has no room for that: at most {limit} instances of this size now.");
-        ("replicas", resource, limit, detail)
+    let room = Room { cpu: free_cpu.max(0) + cpu_now, memory: free_memory.max(0) + memory_now };
+    let (r, r0) = (i64::from(replicas.max(1)), i64::from(rt.replicas.max(1)));
+    let (cpu, memory) = (i64::from(cpu_millis), memory_bytes);
+    let (cpu0, memory0) = (i64::from(rt.cpu_millis), rt.memory_bytes);
+    let (field, resource, limit) = if room.fits(r, cpu0, memory0) {
+        room.largest_size(r, (cpu, memory), (cpu0, memory0))
+    } else if room.fits(r0, cpu, memory) {
+        let (resource, n) = room.how_many(cpu, memory);
+        ("replicas", resource, n.max(i64::from(rt.replicas)))
     } else {
-        let n = i64::from(replicas.max(1));
-        if cpu_short {
-            let limit = (cpu_room / n).max(i64::from(rt.cpu_millis));
-            let detail = format!("This server has no CPU to spare: at most {limit} millicores per instance now.");
-            ("resources.cpu_millis", "cpu", limit, detail)
-        } else {
-            let per = (memory_room / n / MIB * MIB).min(crate::limits::SELF_HOST_MAX_MEMORY_BYTES);
-            let limit = per.max(rt.memory_bytes);
-            let detail = format!("This server has no room for that: at most {} MiB per instance now.", limit / MIB);
-            ("resources.memory_bytes", "memory", limit, detail)
+        room.largest_size(r0, (cpu, memory), (cpu0, memory0))
+    };
+    const MIB: i64 = 1 << 20;
+    let detail = match field {
+        "replicas" => format!("This server has no room for that: at most {limit} instances of this size now."),
+        "resources.cpu_millis" => {
+            format!("This server has no CPU to spare: at most {limit} millicores per instance now.")
         }
+        _ => format!("This server has no room for that: at most {} MiB per instance now.", limit / MIB),
     };
     Err(AppError::validation(vec![FieldError::does_not_fit(field, resource, limit)]).with_detail(detail))
+}
+
+/// What a service may hold on the server: what is free plus what it holds now, as the fit
+/// check counts it (with the pool's overcommit).
+struct Room {
+    cpu: i64,
+    memory: i64,
+}
+
+impl Room {
+    fn fits(&self, n: i64, cpu: i64, memory: i64) -> bool {
+        n.saturating_mul(cpu) <= self.cpu && n.saturating_mul(memory) <= self.memory
+    }
+
+    /// The largest size for `n` instances in what is short (`(field, resource, limit)`), never
+    /// below today's; when CPU and memory are both short, the one that gives the smaller share
+    /// of what was asked for.
+    fn largest_size(
+        &self,
+        n: i64,
+        (cpu, memory): (i64, i64),
+        (cpu0, memory0): (i64, i64),
+    ) -> (&'static str, &'static str, i64) {
+        const MIB: i64 = 1 << 20;
+        let n = n.max(1);
+        let memory_limit = (self.memory / n / MIB * MIB).min(crate::limits::SELF_HOST_MAX_MEMORY_BYTES).max(memory0);
+        let cpu_limit = (self.cpu / n).max(cpu0);
+        let memory_short = n.saturating_mul(memory) > self.memory;
+        let cpu_short = n.saturating_mul(cpu) > self.cpu;
+        // Shares of what was asked for, compared without floats: limit_m / memory vs limit_c / cpu.
+        let cpu_smaller =
+            i128::from(cpu_limit) * i128::from(memory.max(1)) < i128::from(memory_limit) * i128::from(cpu.max(1));
+        if cpu_short && (!memory_short || cpu_smaller) {
+            ("resources.cpu_millis", "cpu", cpu_limit)
+        } else {
+            ("resources.memory_bytes", "memory", memory_limit)
+        }
+    }
+
+    /// How many instances of a size fit, by memory and by CPU: the smaller, at most the server's 10.
+    fn how_many(&self, cpu: i64, memory: i64) -> (&'static str, i64) {
+        let by_memory = self.memory / memory.max(1);
+        let by_cpu = self.cpu / cpu.max(1);
+        let most = i64::from(crate::limits::SELF_HOST_MAX_REPLICAS);
+        if by_cpu < by_memory { ("cpu", by_cpu.min(most)) } else { ("memory", by_memory.min(most)) }
+    }
 }
 
 /// `size` in a PATCH (compute.md "Compute sizes"): with platform billing on, the
