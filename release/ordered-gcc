@@ -4,13 +4,14 @@
 # Cargo calls this as the linker (CARGO_TARGET_<triple>_LINKER, see the Dockerfile); its name
 # ends in -gcc because rustc picks the form of the arguments by the linker's name (a name "link"
 # gets bare ld arguments). Only the program named by $ORDER_FOR (default oxarium_backend) is
-# linked differently: with the toolchain's lld, --strip-debug (the C start files of the system
-# carry zlib-compressed debug sections that this lld cannot read; a release has no debug info
-# anyway) and lld's --symbol-ordering-file. Build scripts and proc macros, which are not part of
-# the program, are linked by `cc` as before. The ordering file holds the symbols of the functions
-# in $HOT_FUNCTIONS (default: hot-functions.txt beside this script), in the list's order: the
-# paths there are turned into the symbols of the objects this link is given. A path that is new or
-# gone is not moved, so an old list does no harm.
+# linked differently: with the toolchain's lld, --strip-debug (a release has no debug info; the
+# option only keeps it out of the file, lld still reads every section, so the Dockerfile builds
+# the C parts with uncompressed debug sections: this lld has no zlib) and lld's
+# --symbol-ordering-file. Build scripts and proc macros, which are not part of the program, are
+# linked by `cc` as before. The ordering file holds the symbols of the functions in $HOT_FUNCTIONS
+# (default: hot-functions.txt beside this script), in the list's order: the paths there are turned
+# into the symbols of the objects this link is given. A path that is new or gone is not moved, so
+# an old list does no harm.
 #
 # Only the place of the functions changes, never their code: no profile is used for compiling,
 # nothing else is passed. Without the list (or with an empty one) it links with lld the same way.
