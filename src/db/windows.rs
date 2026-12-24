@@ -22,6 +22,9 @@ pub struct Windows {
 /// backups the agent keeps by default ([`crate::db::spec::RETAIN_FULL`], one a day)
 /// and the WAL between them, so the specs need no other retention.
 pub const SELF_HOST: Windows = Windows { pitr_days: 7, download_days: 7 };
+/// The same with the backups on the server itself (`oxarium-backend storage`), which share the
+/// databases' disk: two full backups, and restore points of at most 3 days (from the older one on).
+pub const OWN_STORAGE: Windows = Windows { pitr_days: 3, download_days: 2 };
 // Restore points need their base backup: never a longer PITR window than downloads keep.
 const _: () = assert!(SELF_HOST.pitr_days <= SELF_HOST.download_days);
 
