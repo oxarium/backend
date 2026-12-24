@@ -2656,9 +2656,9 @@ async fn a_named_statement_follows_a_migration() {
     site.stack.teardown().await;
 }
 
-/// At most 32 names a connection: the least recently used one is closed in the same pipeline.
+/// At most `NAMED_MAX` names a connection: the least recently used one is closed in the same pipeline.
 #[tokio::test]
-async fn a_connection_holds_at_most_32_names() {
+async fn a_connection_holds_a_bounded_number_of_names() {
     let site = site().await;
     let (mut conn, _, _) = platform(&site).await;
     let texts: Vec<String> = (0..40).map(|i| format!("SELECT to_jsonb($1::int + {i})")).collect();
@@ -2669,7 +2669,7 @@ async fn a_connection_holds_at_most_32_names() {
         }
     }
     assert_eq!(conn.statements().1, oxarium_backend::db::pgwire::NAMED_MAX);
-    assert_eq!(held(&mut conn).await, 32, "the server holds no more");
+    assert_eq!(held(&mut conn).await, oxarium_backend::db::pgwire::NAMED_MAX as i64, "the server holds no more");
     site.stack.teardown().await;
 }
 

@@ -167,8 +167,10 @@ pub struct PgConn<S> {
 }
 
 /// Names a connection keeps at most: the least recently used one is closed
-/// when another is made.
-pub const NAMED_MAX: usize = 32;
+/// when another is made. A name's plans take about 170 KB in the server
+/// process (400 KB for a 6 KB statement), so 20 stay under 4 MiB per
+/// connection; getUser, refresh and a password sign-in need 17.
+pub const NAMED_MAX: usize = 20;
 /// Texts seen once that are remembered, by a hash, to be named at their
 /// second use.
 const SEEN_MAX: usize = 256;
@@ -1046,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn the_least_recently_used_name_is_closed_at_32() {
+    fn the_least_recently_used_name_is_closed_at_the_limit() {
         let mut named = Named::default();
         let texts: Vec<String> = (0..=NAMED_MAX).map(|i| format!("SELECT {i}")).collect();
         let mut names = Vec::new();
