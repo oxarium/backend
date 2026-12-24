@@ -1,0 +1,71 @@
+# The list of functions that run, for release/link.sh: from the profile an instrumented control
+# plane wrote during the one-server traffic (oxarium/oxarium, workflow one-server, input
+# profile_functions; its binary from a release dry run with profile_generate, on a branch other
+# than main). Writes release/hot-functions.txt as an artifact: the paths of the functions that ran
+# at least once, without hashes, sorted. It goes into the repo by hand, by pull request, never by
+# a release; an old list does no harm (a function that is new or gone is just not moved).
+# By hand with the run id, or on a push to the branch ci/hot-functions/<run id> (until the workflow
+# is on main, GitHub offers no button for it).
+name: hot-functions
+
+on:
+  workflow_dispatch:
+    inputs:
+      one_server_run:
+        description: Run id of oxarium/oxarium's one-server run with profile_functions
+        required: true
+  push:
+    branches: ["ci/hot-functions/*"]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.one_server_run || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The profile of that run
+        run: |
+          set -euo pipefail
+          RUN=${RUN#ci/hot-functions/}
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::not a run id: $RUN"; exit 1; }
+          echo "RUN=$RUN" >> "$GITHUB_ENV"
+          gh run download "$RUN" -R "${{ github.repository_owner }}/oxarium" -n "backend-profile-$RUN" -D profile
+          ls -l profile
+
+      # In the build's own image, so that llvm-profdata reads what this rustc's LLVM wrote.
+      - name: The functions that ran, as paths
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^ARG CHEF_IMAGE=//p' Dockerfile)
+          docker run --rm -v "$PWD:/w" -w /w "$image" sh -euc '
+            rustup component add llvm-tools >/dev/null 2>&1
+            tools=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
+            "$tools/llvm-profdata" merge -o /tmp/merged.profdata profile/*.profraw
+            "$tools/llvm-profdata" show --all-functions /tmp/merged.profdata > /tmp/functions.txt
+            awk "/^  [^ ]/ { name = substr(\$0, 3); sub(/:\$/, \"\", name); next }
+                 /^    Function count: / { if (\$3 + 0 > 0) print name }" /tmp/functions.txt |
+              awk -f release/symbol-paths.awk | grep -v "\\.cold" | LC_ALL=C sort -u > hot-functions.txt
+            echo "$(grep -c "^  [^ ]" /tmp/functions.txt) functions in the profile, $(wc -l < hot-functions.txt) paths ran"
+          '
+          {
+            echo "### release/hot-functions.txt"
+            echo
+            echo "$(wc -l < hot-functions.txt) paths of functions that ran (one-server run $RUN)."
+            if [ -f release/hot-functions.txt ]; then
+              echo "Against the list in the repo: $(comm -13 <(LC_ALL=C sort -u release/hot-functions.txt) hot-functions.txt | wc -l) new, $(comm -23 <(LC_ALL=C sort -u release/hot-functions.txt) hot-functions.txt | wc -l) gone."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hot-functions-${{ env.RUN }}
+          path: hot-functions.txt
+          retention-days: 30
