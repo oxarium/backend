@@ -1968,13 +1968,13 @@ async fn self_hosted_databases_get_more_connections_once_postgres_runs_with_them
     assert!(spec["resources"].get("memory_max_bytes").is_none(), "{spec}");
     assert_eq!(pool(&c.sync_routes().await), (Some(5), Some(4)));
 
-    // 0.4.0: the server's settings are sent, but the running Postgres still has 17.
+    // 0.4.0: the server's settings are sent (107: room for the Data API), but the running Postgres still has 17.
     report_as("0.4.0").await;
     let spec = postgres(&c.db_node.desired(0, 0).await.body)["spec"].clone();
     let settings = &spec["settings"];
     assert_eq!(
         (&settings["max_connections"], &settings["work_mem"], &settings["max_wal_size"]),
-        (&json!(75), &json!("4MB"), &json!("1GB")),
+        (&json!(107), &json!("4MB"), &json!("1GB")),
         "{spec}"
     );
     assert_eq!(settings["autovacuum_max_workers"], 3);
