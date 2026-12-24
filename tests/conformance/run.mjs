@@ -149,6 +149,12 @@ async function record() {
 			headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin: url.origin },
 			body: new URLSearchParams({ csrf: field('csrf') ?? '', token: field('token') ?? '' })
 		});
+		// Ours ends a form at the app with a page that refreshes to it, which a browser follows
+		// as it does GoTrue's 303.
+		if (done.status === 200) {
+			const refresh = (await done.text()).match(/http-equiv="refresh" content="0;url=([^"]*)"/)?.[1];
+			return refresh ? refresh.replaceAll('&amp;', '&').replaceAll('&#39;', "'") : null;
+		}
 		return done.headers.get('location');
 	}
 

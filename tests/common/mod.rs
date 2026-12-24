@@ -578,7 +578,7 @@ pub fn follow_app_refresh(status: StatusCode, headers: &mut HeaderMap, body: &st
     let Some(start) = body.find(MARKER).map(|i| i + MARKER.len()) else { return status };
     let Some(end) = body[start..].find('"') else { return status };
     let url = body[start..start + end].replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&");
-    let app = ["https://app.example.test", "http://localhost", "http://127.0.0.1"];
+    let app = ["https://app.example.test/", "http://localhost:3000/"];
     if !app.iter().any(|origin| url.starts_with(origin)) {
         return status;
     }

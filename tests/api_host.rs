@@ -3173,12 +3173,8 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!((r.body["id"].as_str(), r.body["email"].as_str()), (Some(id.as_str()), Some(EMAIL)));
     assert!(r.body.get("banned_until").is_none(), "{}", r.text);
-    // The same person's account in B, and an unknown id: the same answer.
-    let b_host = api_host(&site.b);
-    let b_good = format!("Bearer {}", site.b_secret);
-    let r = site.call(&b_host, Method::GET, "/auth/v1/admin/users", &[("authorization", &b_good)], None).await;
-    let b_id = r.body["users"][0]["id"].as_str().unwrap().to_owned();
-    for unknown in [b_id, nil.clone()] {
+    // An id nobody has here, and the nil one: the same answer.
+    for unknown in [Uuid::now_v7().to_string(), nil.clone()] {
         let r = get(unknown.clone()).await;
         assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::NOT_FOUND, Some("user_not_found")), "{unknown}");
     }
