@@ -160,7 +160,7 @@ async fn a_backup_goes_to_the_bucket_once_and_opens_with_its_key_only() {
     let owner: run::Owner = serde_json::from_slice(&s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
     let (installation, epoch): (Uuid, i64) =
         sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
-    assert_eq!(owner, run::Owner { installation, epoch });
+    assert_eq!(owner, run::Owner { installation, epoch, claim: None });
 
     let entries = open(&body, &key).unwrap();
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
@@ -213,8 +213,8 @@ async fn a_later_epoch_or_another_installation_in_the_bucket_stops_backups() {
     let (installation, epoch): (Uuid, i64) =
         sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
     for (theirs, says) in [
-        (run::Owner { installation, epoch: epoch + 1 }, "recovered on another server"),
-        (run::Owner { installation: Uuid::now_v7(), epoch }, "another installation"),
+        (run::Owner { installation, epoch: epoch + 1, claim: None }, "recovered on another server"),
+        (run::Owner { installation: Uuid::now_v7(), epoch, claim: None }, "another installation"),
     ] {
         s3.put(run::OWNER);
         s3.bodies.lock().unwrap().insert(run::OWNER.to_owned(), serde_json::to_vec(&theirs).unwrap());
@@ -646,7 +646,8 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
         .unwrap();
     assert_eq!(events, 1);
     let owner: run::Owner = serde_json::from_slice(&s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
-    assert_eq!(owner, run::Owner { installation, epoch: epoch + 1 });
+    assert_eq!((owner.installation, owner.epoch), (installation, epoch + 1));
+    assert!(owner.claim.is_some(), "a claim of its own");
 
     // Again for the same backup (a restore that was started twice): nothing changes.
     let again =

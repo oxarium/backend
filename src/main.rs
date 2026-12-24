@@ -191,6 +191,12 @@ fn recover() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        // The restored dump is at the backup's last migration: this release's migrations and the
+        // runtime role's grants (the installer restores without owners and grants) first.
+        if let Err(err) = prepare_database(&config, &db, Duration::from_secs(30)).await {
+            eprintln!("recover: {err}");
+            return ExitCode::FAILURE;
+        }
         let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
         match oxarium_backend::platform_backup::recover::recover(&config, &db, backup_time).await {
             Ok(done) => {
@@ -204,6 +210,8 @@ fn recover() -> ExitCode {
                         "again": done.again,
                         "nodes_removed": done.nodes,
                         "databases_restoring": done.databases,
+                        "no_backup": done.no_backup,
+                        "operations_ended": done.ended,
                         "image_lost": done.image_lost,
                     })
                 );

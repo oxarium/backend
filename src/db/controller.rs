@@ -403,7 +403,7 @@ pub fn revert_params(row: &DatabaseRow) -> Value {
     })
 }
 
-async fn revert_sizing(conn: &mut PgConnection, id: Uuid, params: &Value) -> AppResult<()> {
+pub(crate) async fn revert_sizing(conn: &mut PgConnection, id: Uuid, params: &Value) -> AppResult<()> {
     let Some(r) = params.get("revert") else { return Ok(()) };
     let Some(tier) = r["tier"].as_str().and_then(DatabaseTier::parse) else { return Ok(()) };
     let num = |k: &str| r[k].as_i64().unwrap_or_default();
