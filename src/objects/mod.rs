@@ -11,6 +11,8 @@
 pub mod checksum;
 pub mod chunked;
 pub mod error;
+#[cfg(test)]
+mod golden;
 pub mod keys;
 pub mod request;
 pub mod sigv4;
