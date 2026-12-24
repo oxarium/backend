@@ -298,6 +298,7 @@ async fn check_fields(
             writable_by: writable_by.clone(),
             validation: validation.clone(),
             pattern_ok,
+            project_writes: false,
         };
         if let Err(code) = attributes::check(&def, value) {
             return Err(AppError::field("default", code));

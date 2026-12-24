@@ -162,3 +162,29 @@ pub async fn end_account_session(
     accounts::end_session(&state, &caller, project, user, session).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+pub async fn account_password_link(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+) -> AppResult<impl IntoResponse> {
+    accounts::password_link(&state, &caller, path_id(&project_id)?, path_id(&user_id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn write_account_attributes(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<Value>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(accounts::write_attributes(&state, &caller, path_id(&project_id)?, path_id(&user_id)?, body).await?))
+}
+
+pub async fn export_account(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((project_id, user_id)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(accounts::export(&state, &caller, path_id(&project_id)?, path_id(&user_id)?).await?))
+}

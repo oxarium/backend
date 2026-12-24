@@ -4385,6 +4385,83 @@ async fn the_console_bans_unbans_and_signs_out_accounts() {
     site.stack.teardown().await;
 }
 
+/// The console mails an account the password link (never in the answer, under the address's limit), writes its
+/// attributes (a token only shared ones that name the project as a writer; another project's are unknown) and
+/// exports it: human-only, nothing of another project or of the person alone, and audited before the answer.
+#[tokio::test]
+async fn the_console_mails_a_password_link_writes_attributes_and_exports() {
+    let site = site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let ws = owner.workspace_id;
+    assert_eq!(site.sign_in(&site.a, "").await.status, StatusCode::OK);
+    assert_eq!(site.sign_in(&site.b, "").await.status, StatusCode::OK);
+    let mut admin = site.stack.admin().await;
+    let person: Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE email = $1")
+        .bind(EMAIL)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let account = format!("/v1/projects/{}/users/{person}", site.a_id);
+
+    let r = app.post_empty(&format!("{account}/password-link"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert!(r.text.is_empty(), "{}", r.text);
+    let (_, link) = site.mail(EMAIL);
+    assert!(link.starts_with(&format!("https://{}/auth/v1/verify", api_host(&site.a))), "{link}");
+    let r = app.post_empty(&format!("{account}/password-link"), &owner.auth).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    let unknown = format!("/v1/projects/{}/users/{}/password-link", site.a_id, Uuid::now_v7());
+    assert_eq!(app.post_empty(&unknown, &owner.auth).await.status, StatusCode::NOT_FOUND);
+
+    let define = |path: String, name: &'static str| async move {
+        let r = app.post(&path, &owner.auth, json!({ "name": name, "type": "string" })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    };
+    define(format!("/v1/workspaces/{ws}/attributes"), "plan").await;
+    define(format!("/v1/projects/{}/attributes", site.a_id), "theme").await;
+    define(format!("/v1/projects/{}/attributes", site.b_id), "b_only").await;
+    let attributes = format!("{account}/attributes");
+    let r = app.patch(&attributes, &owner.auth, json!({ "plan": "pro", "theme": "dark" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro", "theme": "dark" }), "{}", r.text);
+    assert_eq!(r.body["id"], json!(person), "the account's page");
+    let r = app.patch(&attributes, &owner.auth, json!({ "b_only": "x" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert!(r.text.contains("unknown_attribute"), "{}", r.text);
+    let (_, token) = app.create_token(&owner.auth, ws, &["auth:read", "auth:write"], None).await;
+    let r = app.patch(&attributes, &token, json!({ "plan": "free" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert!(r.text.contains("not_writable"), "{}", r.text);
+    let r = app.patch(&attributes, &token, json!({ "theme": null })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro" }), "{}", r.text);
+
+    let export = format!("{account}/export");
+    assert_eq!(app.get(&export, &token).await.status, StatusCode::FORBIDDEN);
+    let r = app.get(&export, &owner.auth).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account"]["id"], json!(person));
+    assert_eq!(r.body["project_id"], json!(site.a_id));
+    assert_eq!(r.body["attributes"], json!({ "plan": "pro" }));
+    assert!(!r.body["sessions"].as_array().unwrap().is_empty(), "{}", r.text);
+    assert!(r.body["sessions"][0].get("user_agent").is_some(), "{}", r.text);
+    assert!(r.body.get("person").is_none() && r.body["account"].get("methods").is_none(), "{}", r.text);
+    assert!(!r.text.contains(&site.b_id.to_string()), "nothing of B: {}", r.text);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE project_id = $1 AND resource_type = 'end_user' ORDER BY occurred_at, id",
+    )
+    .bind(site.a_id)
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        ["user.password_link_sent", "user.attributes_updated", "user.attributes_updated", "user.exported"]
+    );
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
 /// A5 `deleteUser`: soft, the id stays and the account has no way in, its address free for a new one;
 /// for good, nothing of it stays. A person's account in B is not touched.
 #[tokio::test]

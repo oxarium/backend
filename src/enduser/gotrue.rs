@@ -1009,36 +1009,7 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
         let email = b.email.as_deref().and_then(web::email).ok_or(Error::validation("Unable to validate email"))?;
         let q = query(raw.as_deref());
         let redirect = redirect_of(&ctx, &client, q.get("redirect_to").map(String::as_str))?;
-        let flow = LinkFlow {
-            c: client.id().to_owned(),
-            r: redirect,
-            e: env_of(&ctx).as_str().to_owned(),
-            ch: challenge_of(&b)?,
-            n: false,
-            p: ctx.preview(),
-            s: None,
-            t: Some("recovery".to_owned()),
-            x: None,
-            a: false,
-        };
-        let request = CodeRequest {
-            code_id: Uuid::now_v7(),
-            email: &email,
-            purpose: Purpose::Reset,
-            flow: &flow.encode(),
-            browser_hash: &token_hash(&new_token()?),
-            // Only an address with an account here, joined or waiting; nobody
-            // else gets a mail (the call is counted all the same).
-            allow_new: false,
-            // A recovery link lives an hour (auth.md "Mails and their limits").
-            link_minutes: 60,
-            project: Some(client.row.project_id),
-            lang: ctx.lang(None),
-            app: &client.branding.app_name,
-            link_path: "/auth/v1/verify",
-            note: None,
-        };
-        match signin::mail_code(&state, &ctx, &request).await {
+        match mail_reset(&state, &ctx, &client, &email, redirect, challenge_of(&b)?).await {
             Ok(store::CodeWritten::Limited) => Err(Error::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "over_email_send_rate_limit",
@@ -1050,6 +1021,56 @@ async fn recover(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQuer
         }
     };
     reply(result.await)
+}
+
+/// Whether the project offers passwords to its app (`client`).
+pub(crate) fn offers_passwords(ctx: &Ctx, client: &Client) -> bool {
+    methods(ctx, client).password
+}
+
+/// Mails `email` the link to set a new password, as `resetPasswordForEmail`
+/// (the console's password link too): only to an address with an account
+/// of the project, under the address's limits; the link never leaves the
+/// mail.
+pub(crate) async fn mail_reset(
+    state: &AppState,
+    ctx: &Ctx,
+    client: &Client,
+    email: &str,
+    redirect: String,
+    challenge: Option<String>,
+) -> Result<store::CodeWritten, CodeError> {
+    let flow = LinkFlow {
+        c: client.id().to_owned(),
+        r: redirect,
+        e: env_of(ctx).as_str().to_owned(),
+        ch: challenge,
+        n: false,
+        p: ctx.preview(),
+        s: None,
+        t: Some("recovery".to_owned()),
+        x: None,
+        a: false,
+    };
+    let browser = new_token()?;
+    let request = CodeRequest {
+        code_id: Uuid::now_v7(),
+        email,
+        purpose: Purpose::Reset,
+        flow: &flow.encode(),
+        browser_hash: &token_hash(&browser),
+        // Only an address with an account here, joined or waiting; nobody
+        // else gets a mail (the call is counted all the same).
+        allow_new: false,
+        // A recovery link lives an hour (auth.md "Mails and their limits").
+        link_minutes: 60,
+        project: Some(client.row.project_id),
+        lang: ctx.lang(None),
+        app: &client.branding.app_name,
+        link_path: "/auth/v1/verify",
+        note: None,
+    };
+    signin::mail_code(state, ctx, &request).await
 }
 
 /// A live code of the adapter, with one attempt counted: by id (links) or

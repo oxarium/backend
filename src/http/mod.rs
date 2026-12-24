@@ -255,6 +255,12 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/users/{user_id}", get(users::account).delete(users::delete_account))
         .route("/v1/projects/{project_id}/users/{user_id}/ban", post(users::ban_account))
         .route("/v1/projects/{project_id}/users/{user_id}/unban", post(users::unban_account))
+        .route("/v1/projects/{project_id}/users/{user_id}/password-link", post(users::account_password_link))
+        .route(
+            "/v1/projects/{project_id}/users/{user_id}/attributes",
+            axum::routing::patch(users::write_account_attributes),
+        )
+        .route("/v1/projects/{project_id}/users/{user_id}/export", get(users::export_account))
         .route("/v1/projects/{project_id}/users/{user_id}/sessions/revoke", post(users::revoke_account_sessions))
         .route(
             "/v1/projects/{project_id}/users/{user_id}/sessions/{session_id}",

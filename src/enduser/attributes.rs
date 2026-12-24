@@ -46,6 +46,10 @@ pub struct Definition {
     /// `pattern` (Postgres evaluates it); `None` without a pattern.
     #[serde(default)]
     pub pattern_ok: Option<bool>,
+    /// The project asking may write it: its own, or a shared one that
+    /// names it as a writer (rule 8).
+    #[serde(default)]
+    pub project_writes: bool,
 }
 
 /// One checked write.
@@ -186,6 +190,7 @@ mod tests {
             writable_by: "backend".into(),
             validation,
             pattern_ok: None,
+            project_writes: false,
         }
     }
 

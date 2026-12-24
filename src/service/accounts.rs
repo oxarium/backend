@@ -468,3 +468,94 @@ async fn end_sessions(
     audit(state, caller, &project, "user.sessions_revoked", id, json!({ "session": one.is_some() })).await;
     Ok(())
 }
+
+/// `POST /v1/projects/{id}/users/{user_id}/password-link`: mails the
+/// account's address the link to set a new password, the same mail as
+/// `resetPasswordForEmail` under the same limits; the answer never holds
+/// the link. `409` when the account has no address or the project offers
+/// no passwords.
+pub async fn password_link(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<()> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require(Action::EndUserModerate)?;
+    let ctx = console_ctx(state, caller, &project).await?;
+    let client = web::client_of(state, &ctx, &project.project_ref).await?.ok_or_else(AppError::auth_disabled)?;
+    if !crate::enduser::gotrue::offers_passwords(&ctx, &client) {
+        return Err(AppError::conflict(ErrorCode::Conflict, "The project offers no passwords."));
+    }
+    let mut conn = open(state, project.workspace_id).await?;
+    let email = accounts::address_of(&mut conn, project.id, id).await?.ok_or_else(AppError::not_found)?;
+    drop(conn);
+    let email = email.ok_or_else(|| AppError::conflict(ErrorCode::Conflict, "The account has no address."))?;
+    let redirect = crate::enduser::gotrue::redirect_of(&ctx, &client, None)
+        .map_err(|_| AppError::conflict(ErrorCode::Conflict, "The project has no redirect URI for the link."))?;
+    match crate::enduser::gotrue::mail_reset(state, &ctx, &client, &email, redirect, None).await {
+        Ok(store::CodeWritten::Limited) => return Err(AppError::rate_limited(60)),
+        Ok(_) => {}
+        Err(signin::CodeError::Mail) => return Err(AppError::overloaded()),
+        Err(signin::CodeError::App(err)) => return Err(err),
+    }
+    audit(state, caller, &project, "user.password_link_sent", id, json!({})).await;
+    Ok(())
+}
+
+/// `PATCH /v1/projects/{id}/users/{user_id}/attributes` `{ name: value |
+/// null }`: the project's own attributes and the shared ones (rule 8): a
+/// person may write every shared one, a token only those that name this
+/// project as a writer. Answers the account's page.
+pub async fn write_attributes(
+    state: &AppState,
+    caller: &Caller,
+    project_id: Uuid,
+    id: Uuid,
+    body: Value,
+) -> AppResult<Value> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    access.require_in_project(Action::EndUserAttributesWrite, project.id)?;
+    let requested = crate::enduser::attributes::requested(&body, false)?;
+    let mut conn = open(state, project.workspace_id).await?;
+    let writable = crate::enduser::users::writable(&mut conn, id, requested, Some(project.id), true).await?;
+    let Some(person) = writable.person.filter(|_| writable.visible) else {
+        return Err(AppError::not_found());
+    };
+    if access.is_token() {
+        let refused: Vec<crate::error::FieldError> = writable
+            .definitions
+            .iter()
+            .filter(|d| requested.contains_key(&d.name) && !d.project_writes)
+            .map(|d| crate::error::FieldError::new(&d.name, "not_writable"))
+            .collect();
+        if !refused.is_empty() {
+            return Err(AppError::validation(refused));
+        }
+    }
+    let writes = crate::enduser::attributes::check_all(
+        requested,
+        &writable.definitions,
+        crate::enduser::attributes::Writer::Admin,
+    )?;
+    let page = accounts::write_attributes(&mut conn, project.id, (id, person), &writes)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    drop(conn);
+    relay::relay_soon(state, project.workspace_id);
+    let names: Vec<&String> = requested.keys().collect();
+    audit(state, caller, &project, "user.attributes_updated", id, json!({ "attributes": names })).await;
+    Ok(page)
+}
+
+/// `GET /v1/projects/{id}/users/{user_id}/export` (humans only):
+/// everything stored about the account in this project. A read of personal
+/// data: its audit event is written before the answer, and without it
+/// there is no answer.
+pub async fn export(state: &AppState, caller: &Caller, project_id: Uuid, id: Uuid) -> AppResult<Value> {
+    let (project, access) = project_access(state, caller, project_id).await?;
+    admin_only(&access)?;
+    let mut conn = open(state, project.workspace_id).await?;
+    let export = accounts::export(&mut conn, project.id, id).await?.ok_or_else(AppError::not_found)?;
+    drop(conn);
+    let ctx = AuditCtx::from_caller(caller);
+    let mut event = ctx.event(Some(project.workspace_id), "user.exported").resource(Resource::new("end_user", id, ""));
+    event.project_id = Some(project.id);
+    repo::audit::insert(&state.db, &event).await?;
+    Ok(export)
+}

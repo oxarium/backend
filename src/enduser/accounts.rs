@@ -151,13 +151,97 @@ fn finish_detail(mut detail: Value) -> Value {
 
 /// The page of the account `id` of `project`, or `None`.
 pub async fn detail(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Value>> {
-    let sql = format!(
+    Ok(conn.query_opt::<Value>(&detail_sql(), params![project, id]).await?.map(finish_detail))
+}
+
+/// The SQL of [`detail`] (`$1` the project, `$2` the account's id).
+fn detail_sql() -> String {
+    format!(
         "SELECT {} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
           WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {}",
         detail_object("$1::uuid"),
         live()
+    )
+}
+
+/// Writes checked attribute values of `person` (the account's holder or
+/// its person) and answers the page of the account `id` of `project`, in
+/// one round trip.
+pub async fn write_attributes(
+    conn: &mut Conn,
+    project: Uuid,
+    (id, person): (Uuid, Uuid),
+    writes: &[crate::enduser::attributes::Write],
+) -> DbResult<Option<Value>> {
+    let w = crate::enduser::users::AttributeWrites::new(writes);
+    let [change, announce] = w.statements(person);
+    let detail = detail_sql();
+    let results = conn.run(&[change, announce, statement(&detail, params![project, id])]).await?;
+    let page = results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next());
+    Ok(page.map(finish_detail))
+}
+
+/// The address of the live account `id` of `project`: `None` when there is
+/// no such account, `Some(None)` when it has no address.
+pub async fn address_of(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Option<String>>> {
+    #[derive(serde::Deserialize)]
+    struct Found {
+        email: Option<String>,
+    }
+    let sql = format!(
+        "SELECT jsonb_build_object('email', c.email) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {}",
+        live()
     );
-    Ok(conn.query_opt::<Value>(&sql, params![project, id]).await?.map(finish_detail))
+    Ok(conn.query_opt::<Found>(&sql, params![project, id]).await?.map(|f| f.email))
+}
+
+/// Everything stored about the account `id` in `project` (UU PDP): what
+/// its page shows, with its consent, its own password's date, its own
+/// identities, every session of this project with its address and agent,
+/// and every event of this project. Nothing of another project and
+/// nothing of the person's alone (their password, their identities,
+/// their other accounts). Never a hash, code or token. One round trip.
+pub async fn export(conn: &mut Conn, project: Uuid, id: Uuid) -> DbResult<Option<Value>> {
+    let sql = format!(
+        "SELECT jsonb_build_object( \
+           'exported_at', now(), 'project_id', c.project_id, \
+           'account', {account} - 'methods', \
+           'consent', jsonb_build_object('joined_at', c.granted_at, 'scopes', c.scopes, 'made_by', c.made_by, \
+                                         'confirmed_by', c.confirmed_by, 'invited_at', c.invited_at, \
+                                         'last_seen_at', c.last_seen_at), \
+           'password', (SELECT jsonb_build_object('set_by', pp.set_by, 'updated_at', pp.updated_at) \
+                          FROM auth_private.project_passwords pp \
+                         WHERE pp.project_id = $1 AND pp.user_id = c.user_id), \
+           'identities', coalesce((SELECT jsonb_agg(jsonb_build_object('provider', i.provider, 'subject', i.subject, \
+                                                      'email', i.email, 'created_at', i.created_at, \
+                                                      'last_sign_in_at', i.last_sign_in_at) ORDER BY i.created_at) \
+                                     FROM auth.identities i \
+                                    WHERE i.user_id = c.user_id AND i.project_id = $1), '[]'::jsonb), \
+           'sessions', coalesce((SELECT jsonb_agg(jsonb_build_object('id', s.id, 'created_at', s.created_at, \
+                                                    'last_active_at', s.last_seen_at, 'expires_at', s.expires_at, \
+                                                    'ip', s.ip, 'user_agent', s.user_agent, 'methods', s.amr) \
+                                  ORDER BY s.created_at) \
+                                   FROM auth_private.sessions s \
+                                  WHERE s.user_id = c.user_id \
+                                    AND (s.project_id = $1 \
+                                         OR EXISTS (SELECT 1 FROM auth_private.refresh_tokens t \
+                                                     WHERE t.session_id = s.id AND t.project_id = $1))), '[]'::jsonb), \
+           'events', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('kind', e.kind, 'at', e.at, \
+                                                    'by', e.data ->> 'by', 'way', e.data ->> 'way')) \
+                                ORDER BY e.at) \
+                                 FROM auth_private.account_events e \
+                                WHERE e.project_id = $1 AND e.user_id = c.user_id), '[]'::jsonb), \
+           'attributes', {attributes}, \
+           'user_metadata', coalesce(c.user_metadata, '{{}}'::jsonb), \
+           'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb)) \
+           FROM auth.consents c JOIN auth.users u ON u.id = c.user_id \
+          WHERE c.project_id = $1 AND {ACCOUNT_ID} = $2 AND {live}",
+        account = account_object("$1::uuid"),
+        attributes = crate::enduser::users::attributes_sql("c.user_id", "$1::uuid"),
+        live = live(),
+    );
+    conn.query_opt(&sql, params![project, id]).await
 }
 
 /// The filters of the list.

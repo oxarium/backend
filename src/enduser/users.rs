@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::db::pgwire::Statement;
 use crate::enduser::attributes::{Definition, Write};
 use crate::enduser::store::PERSON_STATUS;
 use crate::params;
@@ -339,6 +340,7 @@ pub async fn writable(
                SELECT DISTINCT ON (a.name) jsonb_build_object('id', a.id, 'name', a.name, 'type', a.type, \
                         'scope', a.scope, 'project_id', a.project_id, 'writable_by', a.writable_by, \
                         'validation', a.validation, \
+                        'project_writes', a.scope = 'project' OR coalesce($3::uuid = ANY(a.writers), false), \
                         'pattern_ok', CASE WHEN a.validation ? 'pattern' AND jsonb_typeof(r.value) = 'string' \
                                            THEN (r.value #>> '{{}}') ~ ('^(?:' || (a.validation ->> 'pattern') || ')$') END) AS def \
                  FROM jsonb_each($2::jsonb) r \
@@ -365,44 +367,65 @@ pub async fn write_attributes(
     writes: &[Write],
     view: Option<Uuid>,
 ) -> DbResult<Option<Value>> {
-    let input: Vec<Value> = writes
-        .iter()
-        .map(|w| {
-            let mut e = json!({ "attribute_id": w.attribute_id, "project_id": w.project_id });
-            if let Some(v) = &w.value {
-                e["value"] = v.clone();
-            }
-            e
-        })
-        .collect();
-    let workspace_scope = writes.iter().any(|w| w.project_id.is_none());
-    let projects: Vec<String> = writes.iter().filter_map(|w| w.project_id).map(|p| p.to_string()).collect();
-    let projects = format!("{{{}}}", projects.join(","));
-    // The user's `updated_at` moves only when a value changed; the outbox
-    // statement of the same transaction sees it equal to `now()`.
-    let change = "WITH input AS (SELECT (e->>'attribute_id')::uuid AS attribute_id, (e->>'project_id')::uuid AS project_id, \
-                                        e->'value' AS value FROM jsonb_array_elements($2::jsonb) e), \
-                       cleared AS (DELETE FROM auth.user_attributes ua USING input i \
-                                    WHERE ua.user_id = $1 AND ua.attribute_id = i.attribute_id AND i.value IS NULL \
-                                   RETURNING 1), \
-                       stored AS (INSERT INTO auth.user_attributes (user_id, attribute_id, project_id, value) \
-                                  SELECT $1, attribute_id, project_id, value FROM input WHERE value IS NOT NULL \
-                                  ON CONFLICT (user_id, attribute_id) DO UPDATE SET value = EXCLUDED.value, updated_at = now() \
-                                   WHERE auth.user_attributes.value IS DISTINCT FROM EXCLUDED.value RETURNING 1) \
-                  UPDATE auth.users SET updated_at = now() \
-                   WHERE id = $1 AND (EXISTS (SELECT 1 FROM cleared) OR EXISTS (SELECT 1 FROM stored))";
-    let announce = updated_events("c.user_id = $1 AND ($2::boolean OR c.project_id = ANY($3::uuid[]))");
+    let w = AttributeWrites::new(writes);
     let view_sql = format!("SELECT {} FROM auth.users u WHERE u.id = $1", user_object("$2::uuid"));
-    let results = conn
-        .run(&[
-            statement(change, params![user_id, Value::Array(input).to_string()]),
-            statement(&announce, params![user_id, workspace_scope, projects]),
-            statement(&view_sql, params![user_id, view]),
-        ])
-        .await?;
+    let [change, announce] = w.statements(user_id);
+    let results = conn.run(&[change, announce, statement(&view_sql, params![user_id, view])]).await?;
     match view {
         Some(_) => Ok(results.last().map(rows::<Value>).transpose()?.and_then(|r| r.into_iter().next())),
         None => Ok(None),
+    }
+}
+
+// The user's `updated_at` moves only when a value changed; the outbox
+// statement of the same transaction sees it equal to `now()`.
+const ATTRIBUTE_CHANGE: &str = "WITH input AS (SELECT (e->>'attribute_id')::uuid AS attribute_id, \
+                                        (e->>'project_id')::uuid AS project_id, \
+                                e->'value' AS value FROM jsonb_array_elements($2::jsonb) e), \
+               cleared AS (DELETE FROM auth.user_attributes ua USING input i \
+                            WHERE ua.user_id = $1 AND ua.attribute_id = i.attribute_id AND i.value IS NULL \
+                           RETURNING 1), \
+               stored AS (INSERT INTO auth.user_attributes (user_id, attribute_id, project_id, value) \
+                          SELECT $1, attribute_id, project_id, value FROM input WHERE value IS NOT NULL \
+                          ON CONFLICT (user_id, attribute_id) DO UPDATE SET value = EXCLUDED.value, updated_at = now() \
+                           WHERE auth.user_attributes.value IS DISTINCT FROM EXCLUDED.value RETURNING 1) \
+          UPDATE auth.users SET updated_at = now() \
+           WHERE id = $1 AND (EXISTS (SELECT 1 FROM cleared) OR EXISTS (SELECT 1 FROM stored))";
+
+/// The two statements of [`write_attributes`] (the change, then
+/// `user.updated` to every project that sees a changed value), for a caller
+/// that pipelines its answer behind them.
+pub struct AttributeWrites {
+    input: String,
+    workspace_scope: bool,
+    projects: String,
+    announce: String,
+}
+
+impl AttributeWrites {
+    pub fn new(writes: &[Write]) -> Self {
+        let input: Vec<Value> = writes
+            .iter()
+            .map(|w| {
+                let mut e = json!({ "attribute_id": w.attribute_id, "project_id": w.project_id });
+                if let Some(v) = &w.value {
+                    e["value"] = v.clone();
+                }
+                e
+            })
+            .collect();
+        let workspace_scope = writes.iter().any(|w| w.project_id.is_none());
+        let projects: Vec<String> = writes.iter().filter_map(|w| w.project_id).map(|p| p.to_string()).collect();
+        let projects = format!("{{{}}}", projects.join(","));
+        let announce = updated_events("c.user_id = $1 AND ($2::boolean OR c.project_id = ANY($3::uuid[]))");
+        Self { input: Value::Array(input).to_string(), workspace_scope, projects, announce }
+    }
+
+    pub fn statements(&self, user_id: Uuid) -> [Statement<'_>; 2] {
+        [
+            statement(ATTRIBUTE_CHANGE, params![user_id, self.input.clone()]),
+            statement(&self.announce, params![user_id, self.workspace_scope, self.projects.clone()]),
+        ]
     }
 }
 
