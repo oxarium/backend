@@ -3016,6 +3016,8 @@ async fn deploy_settings_and_image_retention() {
 struct FakeIssuer {
     asked: Mutex<HashMap<String, u32>>,
     revoked: Mutex<Vec<String>>,
+    /// The CA still knows every name from an order before: an order has no challenge.
+    known: std::sync::atomic::AtomicBool,
 }
 
 impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
@@ -3033,6 +3035,9 @@ impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
             let n = asked.entry(hostname.to_owned()).or_default();
             *n += 1;
             if *n % 2 == 1 {
+                if self.known.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Issued::Pending(Vec::new());
+                }
                 return Issued::Pending(vec![Challenge {
                     token: format!("tok-{hostname}-{n}"),
                     key_authorization: format!("tok-{hostname}-{n}.thumbprint"),
@@ -4931,7 +4936,8 @@ async fn platform_hosts_get_their_own_certificates() {
 }
 
 /// The sweep takes a step the CA is waiting on again within the same minute: one sweep takes a
-/// platform host from new to active (challenge, then the certificate 5 s later).
+/// platform host from new to active (challenge, then the certificate 5 s later), and another one
+/// renews it, also when the CA still knows the name and there is no challenge to publish.
 #[tokio::test]
 async fn one_sweep_takes_a_certificate_through_its_steps() {
     let _ = logs();
@@ -4956,6 +4962,15 @@ async fn one_sweep_takes_a_certificate_through_its_steps() {
     assert_eq!(status, "active", "one sweep, two steps");
     assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(2));
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+
+    issuer.known.store(true, std::sync::atomic::Ordering::Relaxed);
+    sqlx::query("UPDATE platform_hosts SET next_check_at = now() WHERE hostname = $1")
+        .bind(&host)
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    oxarium_backend::compute::domains::maintenance(&app.state).await;
+    assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(4), "one sweep renews");
 }
 
 /// A name that the CA could not reach is asked for again after a quarter of an hour, then after as

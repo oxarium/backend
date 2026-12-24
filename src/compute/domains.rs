@@ -56,8 +56,11 @@ pub struct Challenge {
 }
 
 pub enum Issued {
-    /// The order is under way: these HTTP-01 challenges must be answered.
+    /// The order is under way: these HTTP-01 challenges must be answered (none when the CA still
+    /// knows the name from an order before).
     Pending(Vec<Challenge>),
+    /// No order could be made now (the CA is silent, a budget is spent): asked again later.
+    Later,
     Ready {
         chain_pem: String,
         key_pem: String,
@@ -83,7 +86,7 @@ struct NoIssuer;
 
 impl Issuer for NoIssuer {
     fn issue<'a>(&'a self, _: &'a AppState, _: &'a str) -> BoxFut<'a, Issued> {
-        Box::pin(async { Issued::Pending(Vec::new()) })
+        Box::pin(async { Issued::Later })
     }
     fn revoke<'a>(&'a self, _: &'a AppState, _: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async {})
@@ -348,8 +351,9 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
                         .await?;
             }
             // The CA is waiting: look again soon.
-            next = Some(if challenges.is_empty() { backoff_s(age) } else { 5.0 });
+            next = Some(ROUND_GAP.as_secs_f64());
         }
+        Some(Issued::Later) => {}
         Some(Issued::Ready { chain_pem, key_pem, not_after }) => {
             let certificate_id = Uuid::now_v7();
             let sealed = state.keyring.seal(key_pem.as_bytes(), Aad::CertificateKey { certificate_id })?;
@@ -422,7 +426,7 @@ async fn step(state: &AppState, domain_id: Uuid, may_issue: bool) -> AppResult<O
 /// How long one sweep starts new domain steps.
 const SWEEP_FOR: std::time::Duration = std::time::Duration::from_secs(50);
 /// How soon a step the CA is waiting on is taken again within a sweep.
-const ROUND_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const ROUND_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Starts [`maintenance`] beside the minute job (its rounds must not hold up the jobs after it),
 /// unless the last one is still running.

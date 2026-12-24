@@ -20,6 +20,8 @@ const RETRY_FAILED_AT_MOST_S: f64 = 86_400.0;
 /// The same for what does not wait a day: an address (its certificate lives six), and a used-up
 /// limit of the name's registered domain, which frees a place every few seconds or minutes.
 const RETRY_SOON_AT_MOST_S: f64 = 3600.0;
+/// Until a name for which no order could be made is looked at again (the next minute's sweep).
+const LATER_S: f64 = 30.0;
 
 /// How long a new certificate serves before the next one is asked for (Let's Encrypt's advice):
 /// until a third of its lifetime is left, or half of it when that is under ten days.
@@ -111,9 +113,13 @@ async fn record(state: &AppState, hostname: &str, issued: Issued) -> AppResult<b
                 changed |=
                     repo::platform_hosts::put_challenge(&state.db, hostname, &c.token, &c.key_authorization).await?;
             }
-            // The CA is waiting: look again soon (the next minute's sweep).
-            repo::platform_hosts::wait(&state.db, hostname, if challenges.is_empty() { 30.0 } else { 5.0 }).await?;
+            // The CA is waiting: look again in the next round.
+            repo::platform_hosts::wait(&state.db, hostname, super::domains::ROUND_GAP.as_secs_f64()).await?;
             Ok(changed)
+        }
+        Issued::Later => {
+            repo::platform_hosts::wait(&state.db, hostname, LATER_S).await?;
+            Ok(false)
         }
         Issued::Ready { chain_pem, key_pem, not_after } => {
             let certificate_id = Uuid::now_v7();

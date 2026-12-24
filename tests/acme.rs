@@ -46,6 +46,7 @@ async fn app_for(directory: &str, ca_file: &str, management: &str) -> TestApp {
 fn describe(issued: &Issued) -> String {
     match issued {
         Issued::Pending(c) => format!("pending({})", c.len()),
+        Issued::Later => "later".to_owned(),
         Issued::Ready { not_after, .. } => format!("ready(until {not_after})"),
         Issued::Failed(reason, detail) => format!("failed({reason}: {detail})"),
         Issued::Limited(detail) => format!("limited({detail})"),
@@ -58,7 +59,7 @@ async fn finish(app: &TestApp, issuer: &AcmeIssuer, hostname: &str) -> Issued {
     for _ in 0..40 {
         let issued = issuer.issue(&app.state, hostname).await;
         seen.push(describe(&issued));
-        if !matches!(issued, Issued::Pending(_)) {
+        if !matches!(issued, Issued::Pending(_) | Issued::Later) {
             return issued;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;

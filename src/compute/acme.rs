@@ -246,7 +246,7 @@ impl AcmeIssuer {
         if !repo::acme::claim(&state.db, hostname, LEASE).await? {
             // Another replica is at it: keep the pace of a waiting order.
             let order = repo::acme::order(&state.db, hostname).await?;
-            return Ok(Issued::Pending(order.map(|o| published(&o.challenges)).unwrap_or_default()));
+            return Ok(order.map_or(Issued::Later, |o| Issued::Pending(published(&o.challenges))));
         }
         let result = self.leased_step(state, hostname).await;
         if let Err(e) = repo::acme::release(&state.db, hostname).await {
@@ -419,11 +419,10 @@ impl Issuer for AcmeIssuer {
                 Err(Stop::Limited(detail)) => Issued::Limited(detail),
                 Err(Stop::Retry(why)) => {
                     tracing::warn!(hostname, reason = %why, "ACME step failed; tried again at the next check");
-                    let challenges = match repo::acme::order(&state.db, hostname).await {
-                        Ok(Some(o)) => published(&o.challenges),
-                        _ => Vec::new(),
-                    };
-                    Issued::Pending(challenges)
+                    match repo::acme::order(&state.db, hostname).await {
+                        Ok(Some(o)) => Issued::Pending(published(&o.challenges)),
+                        _ => Issued::Later,
+                    }
                 }
             }
         })
