@@ -69,7 +69,7 @@ fn settings(read_only: bool) -> Settings<'static> {
 
 fn request(sql: &'static str, write: bool, within: Duration) -> Request<'static> {
     let deadline = Instant::now() + within;
-    Request { settings: settings(!write), sql, types: &[], params: &[], write, queue: deadline, deadline }
+    Request { settings: settings(!write), sql, types: &[], params: &[], write, queue: deadline, deadline, rows: None }
 }
 
 fn columns(ran: &oxa_data::run::Ran) -> usize {

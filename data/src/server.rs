@@ -21,6 +21,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use crate::budget::{BodyError, Budget, Charge, Charged, Ledger, SMALL};
 use crate::cache::{self, Cache};
 use crate::parse::{Limits, parse_query};
 use crate::plan::{
@@ -80,6 +81,8 @@ pub trait Connect: Send + Sync + 'static {
 }
 
 struct Db<D: Dial> {
+    /// The project's share of the budget of bytes.
+    bytes: Arc<tokio::sync::Semaphore>,
     /// `pool_data`: the cap of both pools together.
     size: usize,
     user: Arc<Pool<D>>,
@@ -102,9 +105,25 @@ pub struct Service<C: Connect> {
     /// Connections per database when the snapshot names none.
     pool_data: usize,
     report: Report,
+    /// Bodies being read and answers not yet sent ([`crate::budget`]).
+    budget: Arc<Budget>,
 }
 
+/// What an answer leaves behind for the one who sends it.
+#[derive(Default)]
+struct Kept {
+    /// The database it was for (counted in the report).
+    db_ref: Option<String>,
+    /// Its project's share of the budget of bytes.
+    project: Option<Arc<tokio::sync::Semaphore>>,
+    /// What its rows hold in the budget.
+    held: Charge,
+}
+
+/// An answer as it is built.
 type Answer = Response<Full<Bytes>>;
+/// An answer as it is sent: charged to the budget until the client has taken it.
+pub type Sent = Response<Charged>;
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(PoisonError::into_inner)
@@ -120,7 +139,15 @@ impl<C: Connect> Service<C> {
             parse_limits: Limits::default(),
             pool_data: POOL_DATA,
             report: Report::new(),
+            budget: Arc::new(Budget::new(crate::budget::BYTES)),
         }
+    }
+
+    /// Another budget of bytes (tests).
+    #[must_use]
+    pub fn with_budget(mut self, bytes: usize) -> Self {
+        self.budget = Arc::new(Budget::new(bytes));
+        self
     }
 
     /// Another cap where the snapshot names none (a measurement beside another server's pool).
@@ -190,6 +217,7 @@ impl<C: Connect> Service<C> {
                 user.give_room(Arc::downgrade(&s));
                 service.give_room(Arc::downgrade(&u));
                 Arc::new(Db {
+                    bytes: self.budget.project(),
                     size,
                     user,
                     service,
@@ -246,55 +274,76 @@ impl<C: Connect> Service<C> {
         Ok(loaded)
     }
 
-    /// One request (its body is not read: reads have none).
-    pub async fn handle<B>(&self, req: Request<B>) -> Result<Answer, Infallible>
+    /// One request. Its body is read only once the request is known to be planned; the answer is
+    /// charged to the budget of bytes until it is written, through the connection's
+    /// [`Ledger`] when the request carries one in its extensions.
+    pub async fn handle<B>(&self, req: Request<B>) -> Result<Sent, Infallible>
     where
-        B: hyper::body::Body,
+        B: hyper::body::Body<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = req.into_parts();
         let started = Instant::now();
-        let mut db_ref = None;
-        // Only a write has a body: read before a connection is taken, within its bounds.
-        let body = if parts.method == Method::POST || parts.method == Method::PATCH {
-            let limited = http_body_util::Limited::new(body, crate::plan::BODY_MAX);
-            match tokio::time::timeout(BODY_WITHIN, limited.collect()).await {
-                Ok(Ok(collected)) => Some(collected.to_bytes()),
-                Ok(Err(_)) => {
-                    return Ok(error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "PGRST413",
-                        "The request body is too large or could not be read".to_owned(),
-                    ));
-                }
-                Err(_) => {
-                    return Ok(error(
-                        StatusCode::REQUEST_TIMEOUT,
-                        "PGRST000",
-                        "The request body did not arrive in time".to_owned(),
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        let ledger = parts.extensions.get::<Arc<Ledger>>().cloned();
+        let mut kept = Kept::default();
+        // Only a write has a body; it is read once the request is known to be planned (`answer`).
+        let body = (parts.method == Method::POST || parts.method == Method::PATCH).then_some(body);
         let answer =
-            self.answer(&parts.method, &parts.uri, &parts.headers, body, &mut db_ref).await.unwrap_or_else(|a| a);
-        if let Some(db_ref) = db_ref {
-            let status = answer.status().as_u16();
+            self.answer(&parts.method, &parts.uri, &parts.headers, body, &mut kept).await.unwrap_or_else(|a| a);
+        let sent = self.charged(answer, kept.project.as_ref(), kept.held, ledger).await;
+        if let Some(db_ref) = kept.db_ref {
+            let status = sent.status().as_u16();
             self.report.answered(&db_ref, status, started.elapsed(), status == 503);
         }
-        Ok(answer)
+        Ok(sent)
     }
 
-    async fn answer(
+    /// The answer, charged to the budget (to its project's share) until it is taken; `503` when
+    /// there is no room within the queue's wait. `held`: what its rows were charged as they came.
+    async fn charged(
+        &self,
+        answer: Answer,
+        project: Option<&Arc<tokio::sync::Semaphore>>,
+        mut held: Charge,
+        ledger: Option<Arc<Ledger>>,
+    ) -> Sent {
+        let (head, body) = answer.into_parts();
+        let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+        if bytes.len() < SMALL {
+            return Response::from_parts(head, Charged::plain(bytes));
+        }
+        let more = bytes.len().saturating_sub(held.bytes());
+        held.give_back(held.bytes().saturating_sub(bytes.len()));
+        let rest = if more == 0 {
+            Some(Charge::default())
+        } else {
+            self.budget.charge(project, more, Instant::now() + QUEUE_WAIT).await
+        };
+        match rest {
+            Some(rest) => {
+                held.merge(rest);
+                Response::from_parts(head, Charged::new(bytes, held, ledger))
+            }
+            None => {
+                drop(bytes);
+                let (head, body) = busy().into_parts();
+                let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+                Response::from_parts(head, Charged::plain(bytes))
+            }
+        }
+    }
+
+    async fn answer<B>(
         &self,
         method: &Method,
         uri: &hyper::Uri,
         headers: &HeaderMap,
-        body: Option<Bytes>,
-        db_ref: &mut Option<String>,
-    ) -> Result<Answer, Answer> {
+        body: Option<B>,
+        kept: &mut Kept,
+    ) -> Result<Answer, Answer>
+    where
+        B: hyper::body::Body<Data = Bytes>,
+    {
         let path = uri.path();
         if path == "/healthz" {
             let routes = self.routes();
@@ -308,7 +357,7 @@ impl<C: Connect> Service<C> {
         let host = host_of(headers).ok_or_else(not_found)?;
         let target = routes.target(&host, path).ok_or_else(not_found)?;
         let served = target.served.clone();
-        *db_ref = Some(served.db.db_ref.clone());
+        kept.db_ref = Some(served.db.db_ref.clone());
         // `/rpc/<function>`, else `/<relation>`.
         let function = target.rest.strip_prefix("/rpc/").map(|f| relation_of(&format!("/{f}")).ok_or_else(not_found));
         let function = function.transpose()?;
@@ -352,11 +401,57 @@ impl<C: Connect> Service<C> {
             None => exposed.first().cloned().ok_or_else(not_found)?,
         };
         let db = self.db(&served.db.db_ref, served.db.pool_data);
+        kept.project = Some(db.bytes.clone());
         let cache = self.cache(&db, &served.db.db_ref, &served.db.settings.schemas).await?;
         let (schema_cache, own_timeout, default_timeout) = match role {
             Role::Anon => (&cache.anon, cache.timeouts.anon, ANON_TIMEOUT_MS),
             Role::Authenticated => (&cache.authenticated, cache.timeouts.authenticated, USER_TIMEOUT_MS),
             Role::Service => (&cache.service_role, cache.timeouts.service_role, USER_TIMEOUT_MS),
+        };
+
+        // The body last, and only for a request that will be planned: host, path, method, media
+        // type, key, token and schema are known, and so is the table. What arrives is charged to
+        // the project's share of the budget; the charge is held until the answer is built.
+        let (body, _body_charge) = match body {
+            None => (None, Charge::default()),
+            Some(_) if function.is_none() && schema_cache.find(&schema, &relation).is_none() => {
+                return Err(error_with(
+                    StatusCode::NOT_FOUND,
+                    "PGRST205",
+                    format!("Could not find the table '{schema}.{relation}' in the schema cache"),
+                    None,
+                ));
+            }
+            Some(body) => {
+                let until = Instant::now() + BODY_WITHIN;
+                match crate::budget::read_body(&self.budget, &db.bytes, body, crate::plan::BODY_MAX, until, QUEUE_WAIT)
+                    .await
+                {
+                    Ok((bytes, charge)) => (Some(bytes), charge),
+                    Err(BodyError::NoRoom) => return Err(busy()),
+                    Err(BodyError::TooLarge) => {
+                        return Err(error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "PGRST413",
+                            "The request body is too large".to_owned(),
+                        ));
+                    }
+                    Err(BodyError::Late) => {
+                        return Err(error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "PGRST000",
+                            "The request body did not arrive in time".to_owned(),
+                        ));
+                    }
+                    Err(BodyError::Broken) => {
+                        return Err(error(
+                            StatusCode::BAD_REQUEST,
+                            "PGRST102",
+                            "The request body could not be read".to_owned(),
+                        ));
+                    }
+                }
+            }
         };
 
         // A call by GET: the parameters named like an argument of the function are its arguments.
@@ -529,6 +624,7 @@ impl<C: Connect> Service<C> {
         let pool = if role == Role::Service { db.service.clone() } else { db.user.clone() };
         let cancel = self.connect.canceller();
         let (db_run, cache_version) = (db.clone(), cache.version.clone());
+        let (budget, bytes) = (self.budget.clone(), db.bytes.clone());
         // Once taken, a connection finishes its request in a task of its own, even when the client
         // goes away meanwhile (hyper then drops this future): it goes back to the pool clean instead
         // of being closed mid-exchange, and a write that was sent runs to its end. The deadline still
@@ -549,8 +645,16 @@ impl<C: Connect> Service<C> {
             };
             let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
             let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
-            let request =
-                RunRequest { settings, sql: &plan.sql, types: &types, params: &values, write, queue, deadline };
+            let request = RunRequest {
+                settings,
+                sql: &plan.sql,
+                types: &types,
+                params: &values,
+                write,
+                queue,
+                deadline,
+                rows: Some(crate::budget::Rows { budget: &budget, project: &bytes, wait: QUEUE_WAIT }),
+            };
             let ran = run(&pool, &*cancel, &request).await;
             if let Ok(ran) = &ran
                 && (ran.version.as_ref().is_some_and(|v| cache_version.as_ref() != Some(v))
@@ -563,7 +667,7 @@ impl<C: Connect> Service<C> {
         let Ok(ran) = task.await else {
             return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "PGRST000", "the request's task failed".into()));
         };
-        let ran = match ran {
+        let mut ran = match ran {
             Ok(ran) => ran,
             // No connection within the queue's wait, or none could be opened.
             Err(Failure::Unavailable(_)) => return Err(unavailable(2)),
@@ -576,9 +680,14 @@ impl<C: Connect> Service<C> {
                 ));
             }
         };
+        if ran.outcome.over_budget {
+            return Err(busy());
+        }
         if let Err(e) = &ran.outcome.answered {
             return Err(server_error(e, role));
         }
+        // The rows' charge goes on with the answer built from them.
+        kept.held = std::mem::take(&mut ran.outcome.charge);
         let offset = if writes && called.is_none() {
             0
         } else {
@@ -983,6 +1092,17 @@ fn not_set_up() -> Answer {
         "The Data API is not set up on this database yet. Retrying.".to_owned(),
     );
     a.headers_mut().insert("retry-after", HeaderValue::from(SETUP_AGAIN.as_secs()));
+    a
+}
+
+/// No room in the budget of bytes within the queue's wait.
+fn busy() -> Answer {
+    let mut a = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PGRST001",
+        "Too much is being sent or answered at once; try again".to_owned(),
+    );
+    a.headers_mut().insert("retry-after", HeaderValue::from(1u32));
     a
 }
 

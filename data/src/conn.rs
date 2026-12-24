@@ -83,6 +83,10 @@ pub struct Outcome {
     pub parsed: bool,
     /// The `Close` sent in front of it completed.
     pub closed: bool,
+    /// What the rows hold in the budget of bytes (when they were charged).
+    pub charge: crate::budget::Charge,
+    /// No room in the budget for the rows: they were read and dropped, the answer is `503`.
+    pub over_budget: bool,
 }
 
 pub struct Conn<S> {
@@ -153,6 +157,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         statement: &Statement<'_>,
         params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
     ) -> Result<Outcome, ConnError> {
+        self.exchange_charged(settings, statement, params, None).await
+    }
+
+    /// One whole exchange, its rows charged to the budget of bytes as they arrive. Waiting for room
+    /// leaves the rest in the socket (Postgres waits); without room in time the rows are dropped as
+    /// they come and the exchange is read to its end, so the connection stays usable.
+    pub async fn exchange_charged<'p>(
+        &mut self,
+        settings: &Settings<'_>,
+        statement: &Statement<'_>,
+        params: impl ExactSizeIterator<Item = Option<&'p [u8]>>,
+        rows: Option<crate::budget::Rows<'_>>,
+    ) -> Result<Outcome, ConnError> {
         crate::pipeline::write(&mut self.wbuf, self.settings_prepared, settings, statement, params)?;
         self.flush().await?;
         let mut x = Exchange::new();
@@ -164,13 +181,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             schema_changed: false,
             parsed: false,
             closed: false,
+            charge: crate::budget::Charge::default(),
+            over_budget: false,
         };
+        let mut uncharged = 0usize;
         let settings_parse = u8::from(!self.settings_prepared);
         while !x.done() {
             let m = self.recv().await?;
             match x.on(&m)? {
                 Step::Nothing => {}
-                Step::Row(body) => out.rows.push(body),
+                Step::Row(body) => {
+                    if out.over_budget {
+                        continue;
+                    }
+                    uncharged += body.len();
+                    out.rows.push(body);
+                    if let Some(r) = rows
+                        && uncharged >= crate::budget::PART
+                    {
+                        let until = tokio::time::Instant::now() + r.wait;
+                        match r.budget.charge(Some(r.project), uncharged, until).await {
+                            Some(c) => out.charge.merge(c),
+                            None => {
+                                out.over_budget = true;
+                                out.rows = Vec::new();
+                                out.charge = crate::budget::Charge::default();
+                            }
+                        }
+                        uncharged = 0;
+                    }
+                }
                 Step::Completed(tag) => out.tag = Some(tag),
                 Step::Answered(r) => out.answered = r,
                 Step::Cleared(clean) => out.clean = clean,

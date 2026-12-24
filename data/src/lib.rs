@@ -14,6 +14,7 @@
 //! plane), `report` (what goes back to it), `jws` (the token check, shared with the backend by
 //! path) and `token` (the role); `tls` the fleet's certificates.
 
+pub mod budget;
 pub mod cache;
 pub mod catalog;
 pub mod conn;

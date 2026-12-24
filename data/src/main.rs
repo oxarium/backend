@@ -154,8 +154,12 @@ async fn serve(listen: SocketAddr, control_addr: SocketAddr, url: &str, identity
         let mut stopping = stopping.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let svc = service_fn(move |req| {
+            // A client that does not take its answer for this long loses the connection.
+            let tcp = oxa_data::budget::Timed::new(tcp, oxa_data::budget::UNREAD);
+            let ledger = tcp.ledger();
+            let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                 let service = service.clone();
+                req.extensions_mut().insert(ledger.clone());
                 async move { service.handle(req).await }
             });
             let conn = http1::Builder::new()
