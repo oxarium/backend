@@ -1,14 +1,18 @@
 //! Connection handling: HTTP/1.1 only, with header read timeout and header
 //! size/count limits, the peer address recorded per request, WebSocket
-//! upgrades (the database tunnel), and graceful shutdown (stop accepting,
-//! drain in-flight requests for up to 30 s), and listening sockets passed by
+//! upgrades (the database tunnel), graceful shutdown (for a moment every
+//! answer is the last one of its connection, then stop accepting and drain
+//! in-flight requests for up to 30 s), and listening sockets passed by
 //! systemd (socket activation).
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::{HeaderValue, StatusCode, header};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -24,6 +28,11 @@ const MAX_HEADERS: usize = 64;
 /// Bounds the request head (request line + headers).
 const MAX_BUF_SIZE: usize = 64 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a server that stops still takes requests. A proxy in front keeps idle connections for its
+/// next requests; when all of them end at once, one is on its way in that moment, and nobody may send
+/// a request again that changes something. So the connections end one by one, each with an answer that
+/// says so, and only those that nobody used in this time are closed.
+const LEAVING: Duration = Duration::from_millis(250);
 
 /// Raises the open-files soft limit to the hard limit (as the Go runtime
 /// does): container and systemd defaults are a soft 1024, which a few hundred
@@ -83,6 +92,12 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
     // shutdown) and of `alive` (dropped when they finish).
     let (stop_tx, stop_rx) = watch::channel(false);
     let (alive_tx, alive_rx) = watch::channel(());
+    let leaving = Arc::new(AtomicBool::new(false));
+    let shutdown = async {
+        shutdown.await;
+        leaving.store(true, Ordering::Relaxed);
+        tokio::time::sleep(LEAVING).await;
+    };
     tokio::pin!(shutdown);
 
     loop {
@@ -100,10 +115,17 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Out
                 if let Err(err) = stream.set_nodelay(true) {
                     tracing::debug!(error = %err, "set_nodelay failed");
                 }
-                let app = app.clone();
+                let (app, leaving) = (app.clone(), leaving.clone());
                 let service = tower::service_fn(move |mut req: http::Request<Incoming>| {
                     req.extensions_mut().insert(PeerAddr(peer));
-                    app.clone().oneshot(req)
+                    let (answer, leaving) = (app.clone().oneshot(req), leaving.clone());
+                    async move {
+                        let mut answer = answer.await?;
+                        if leaving.load(Ordering::Relaxed) && answer.status() != StatusCode::SWITCHING_PROTOCOLS {
+                            answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+                        }
+                        Ok::<_, std::convert::Infallible>(answer)
+                    }
                 });
                 let conn = builder
                     .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
