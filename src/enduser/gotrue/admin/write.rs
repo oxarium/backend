@@ -1017,15 +1017,19 @@ async fn generate(state: &AppState, ctx: &Ctx, key: &AdminKey, raw_body: &[u8]) 
     // and the side this link is for: its address and its half.
     let (to, half) = match (&new_email, account) {
         (Some(new), Some((holder, confirmed))) => {
+            // Refused before anything is written: the change that waits stays.
+            if kind == "email_change_current" && !confirmed {
+                return Err(
+                    unprocessable("validation_failed", "The account has no confirmed address to confirm").into()
+                );
+            }
             let current = confirmed.then_some(email.as_str());
             let (new_half, current_half) =
                 store::admin_email_change(&mut conn, project, holder, current, new, kind == "email_change_new").await?;
-            if kind == "email_change_new" {
-                (new.clone(), Some(new_half))
-            } else {
-                let half = current_half
-                    .ok_or(unprocessable("validation_failed", "The account has no confirmed address to confirm"))?;
-                (email.clone(), Some(half))
+            match (kind, current_half) {
+                ("email_change_new", _) => (new.clone(), Some(new_half)),
+                (_, Some(half)) => (email.clone(), Some(half)),
+                (_, None) => return Err(Error::unavailable().into()),
             }
         }
         _ => (email.clone(), None),

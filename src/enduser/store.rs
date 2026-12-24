@@ -87,7 +87,8 @@ fn token_account(project: &str, preview: &str) -> String {
 /// While an address change waits: `new_email` and `email_change_sent_at`
 /// (apps show "waiting for …" from it), from its row of this project.
 /// An account a key made has not signed in while `last_seen_at` is still
-/// the time it was made: `null`, as GoTrue, so apps can list who never came.
+/// the time it was made: no `last_sign_in_at`, as GoTrue leaves it out, so
+/// apps can list who never came.
 const LAST_SIGN_IN: &str =
     "CASE WHEN c.made_by = 'key' AND c.last_seen_at = c.granted_at THEN NULL ELSE c.last_seen_at END";
 /// What GoTrue keeps in `user_metadata` of an account a key made: only
@@ -98,7 +99,7 @@ const KEY_MADE_METADATA: &str = "CASE WHEN c.invited_at IS NOT NULL AND c.email_
 
 fn account_fields(project: &str, preview: &str) -> String {
     format!(
-        "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), \
+        "(SELECT (jsonb_build_object('id', coalesce(c.subject, u.id), \
                    'email', CASE WHEN {open} THEN coalesce(c.email, u.email) ELSE '' END, \
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
                    'created_at', c.granted_at, 'last_sign_in_at', {last_sign_in}, 'updated_at', c.updated_at, \
@@ -121,7 +122,8 @@ fn account_fields(project: &str, preview: &str) -> String {
                                 FROM auth_private.challenges ch \
                                WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
                                  AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
-                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb) \
+                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb)) \
+                 - CASE WHEN c.made_by = 'key' AND c.last_seen_at = c.granted_at THEN 'last_sign_in_at' ELSE '' END \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
         last_sign_in = LAST_SIGN_IN,

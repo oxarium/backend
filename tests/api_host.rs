@@ -3347,7 +3347,7 @@ async fn create_user_makes_an_account_of_this_project_only() {
     assert!(made.body["user_metadata"].get("gone").is_none(), "null removes a key: {}", made.text);
     // As GoTrue: only email_verified beside what the caller gave, and no sign-in yet.
     assert_eq!(made.body["user_metadata"], json!({ "email_verified": true, "plan": "pro" }), "{}", made.text);
-    assert_eq!(made.body["last_sign_in_at"], Value::Null, "{}", made.text);
+    assert!(made.body.get("last_sign_in_at").is_none(), "left out, as GoTrue: {}", made.text);
     assert_eq!(made.body["app_metadata"]["tier"], "gold");
     assert_ne!(made.body["app_metadata"]["provider"], "x", "ours");
     assert!(made.body["email_confirmed_at"].is_string(), "{}", made.text);
@@ -3910,6 +3910,25 @@ async fn generated_address_change_links_prove_only_their_side() {
     let user = site.call(&host, Method::GET, &format!("/auth/v1/admin/users/{id}"), &auth, None).await;
     assert_eq!(user.body["email"], "new@example.test", "{}", user.text);
     assert!(site.stack.app.state.mailer.captured().iter().all(|m| m.to != "new@example.test"), "nothing mailed to it");
+
+    // An account without a confirmed address: email_change_current is refused and the change that waits stays.
+    let r = site
+        .call(&host, Method::POST, "/auth/v1/admin/users", &auth, Some(json!({ "email": "unc@example.test" })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r =
+        generate(json!({ "type": "email_change_new", "email": "unc@example.test", "new_email": "unc2@example.test" }))
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let waiting = "SELECT count(*) FROM auth_private.challenges \
+                    WHERE kind = 'email_change_new' AND email = 'unc2@example.test' AND consumed_at IS NULL";
+    assert_eq!(site.stack.scalar(waiting).await, 1);
+    let r = generate(
+        json!({ "type": "email_change_current", "email": "unc@example.test", "new_email": "unc3@example.test" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(site.stack.scalar(waiting).await, 1, "a refused call changes nothing");
     site.stack.teardown().await;
 }
 
