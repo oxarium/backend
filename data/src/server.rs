@@ -87,6 +87,8 @@ pub struct Service<C: Connect> {
     revocations: Arc<RwLock<Revocations>>,
     dbs: Mutex<HashMap<String, Arc<Db<C::D>>>>,
     parse_limits: Limits,
+    /// Connections per database: `(authenticator, oxa_service)`.
+    pools: (usize, usize),
 }
 
 type Answer = Response<Full<Bytes>>;
@@ -103,7 +105,14 @@ impl<C: Connect> Service<C> {
             revocations,
             dbs: Mutex::new(HashMap::new()),
             parse_limits: Limits::default(),
+            pools: (POOL_USER, POOL_SERVICE),
         }
+    }
+
+    /// Other pool sizes (a measurement that compares with another server's pool).
+    pub fn with_pools(mut self, user: usize, service: usize) -> Self {
+        self.pools = (user, service);
+        self
     }
 
     /// A new snapshot; databases no longer in it lose their pools.
@@ -135,8 +144,8 @@ impl<C: Connect> Service<C> {
         dbs.entry(db_ref.to_owned())
             .or_insert_with(|| {
                 Arc::new(Db {
-                    user: Pool::new(self.connect.dialer(db_ref, Login::Authenticator), POOL_USER),
-                    service: Pool::new(self.connect.dialer(db_ref, Login::Service), POOL_SERVICE),
+                    user: Pool::new(self.connect.dialer(db_ref, Login::Authenticator), self.pools.0),
+                    service: Pool::new(self.connect.dialer(db_ref, Login::Service), self.pools.1),
                     cache: RwLock::new(None),
                     loading: tokio::sync::Mutex::new(()),
                     stale: AtomicBool::new(false),
