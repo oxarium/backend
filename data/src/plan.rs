@@ -762,7 +762,7 @@ impl<'q> Writer<'_, 'q> {
                     if json.is_empty()
                         && let Some(f) = size
                     {
-                        out.sizes.push(format!("pg_catalog.coalesce({f}({raw})::pg_catalog.int8, 0)"));
+                        out.sizes.push(format!("COALESCE({f}({raw})::pg_catalog.int8, 0)"));
                     }
                     let mut value = self.field(raw, *type_oid, json);
                     if let Some(t) = cast {
@@ -787,13 +787,13 @@ impl<'q> Writer<'_, 'q> {
                             out.pairs.push((k, format!("{alias}.s{}", i + 1)));
                         }
                         if sized {
-                            out.sizes.push(format!("pg_catalog.coalesce({alias}.z, 0)"));
+                            out.sizes.push(format!("COALESCE({alias}.z, 0)"));
                         }
                     } else {
                         let sql = self.embed(e, row)?;
                         let _ = write!(joins, " LEFT JOIN LATERAL ({sql}) {alias} ON true");
                         let value = if e.link.many() && count_key(&e.node).is_none() {
-                            format!("pg_catalog.coalesce({alias}.j, '[]'::pg_catalog.json)")
+                            format!("COALESCE({alias}.j, '[]'::pg_catalog.json)")
                         } else {
                             format!("{alias}.j")
                         };

@@ -157,7 +157,7 @@ fn embeds_of_every_kind() {
     assert!(p.sql.contains("FROM \"public\".\"users\" t"), "{}", p.sql);
     assert!(p.sql.contains(" = a2.c2 LIMIT 1)"), "the author by posts.user_id, one row: {}", p.sql);
     assert!(p.sql.contains("EXISTS (SELECT 1 FROM \"public\".\"post_tags\" j"), "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.coalesce(e"), "{}", p.sql);
+    assert!(p.sql.contains("COALESCE(e"), "{}", p.sql);
     // One-to-one through a unique key is an object.
     let p = plan("select=id,profiles(bio)");
     assert!(!p.sql.contains("json_agg"), "{}", p.sql);
@@ -316,8 +316,8 @@ fn stored_sizes_are_checked_before_a_row_is_built() {
     let p = plan("select=name,data,posts(title)");
     assert!(
         p.sql.contains(
-            "CASE WHEN (pg_catalog.coalesce(pg_catalog.octet_length(a2.c1)::pg_catalog.int8, 0) + \
-             pg_catalog.coalesce(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)) > 8388608 \
+            "CASE WHEN (COALESCE(pg_catalog.octet_length(a2.c1)::pg_catalog.int8, 0) + \
+             COALESCE(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)) > 8388608 \
              THEN auth.data_api_embed_too_large() ELSE pg_catalog.json_build_object("
         ),
         "{}",
@@ -399,8 +399,8 @@ fn a_repeated_filter_reuses_its_parameter() {
 fn every_value_of_variable_length_is_sized() {
     // An array is as large as text; only octet_length is cheaper, and only text and bytea have it.
     let p = plan_on("posts", "select=id,tags,title");
-    assert!(p.sql.contains("pg_catalog.coalesce(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)"), "{}", p.sql);
-    assert!(p.sql.contains("pg_catalog.coalesce(pg_catalog.octet_length(a2.c3)::pg_catalog.int8, 0)"), "{}", p.sql);
+    assert!(p.sql.contains("COALESCE(pg_catalog.pg_column_size(a2.c2)::pg_catalog.int8, 0)"), "{}", p.sql);
+    assert!(p.sql.contains("COALESCE(pg_catalog.octet_length(a2.c3)::pg_catalog.int8, 0)"), "{}", p.sql);
     assert!(!p.sql.contains("(a2.c1)"), "an integer has no size to check: {}", p.sql);
 }
 
