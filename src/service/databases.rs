@@ -1080,8 +1080,9 @@ pub async fn update(
 }
 
 /// `422 does_not_fit` for a size the server has no room for (database.md
-/// "Self-hosted servers"): on the field that asked for it, with the memory it needs more and what
-/// the server has free (`free`, bytes), so a console can say it in its own words.
+/// "Self-hosted servers"): on the field that asked for it, with `limit`, the largest memory that
+/// fits now (what the server has free plus the database's present size, at most 32 GiB), so a
+/// console can say it in its own words.
 fn does_not_fit(row: &DatabaseRow, change: &SizeChange, free: i64) -> AppError {
     let tier = change.tier.filter(|t| *t != row.tier);
     let mib = change.memory_bytes.map(|m| m / (1024 * 1024));
@@ -1101,8 +1102,9 @@ fn does_not_fit(row: &DatabaseRow, change: &SizeChange, free: i64) -> AppError {
     if tier.is_some() {
         return AppError::field("tier", "does_not_fit").with_detail(detail);
     }
-    let needed = (change.memory_bytes.unwrap_or(row.memory_bytes) - row.memory_bytes).max(0);
-    AppError::validation(vec![FieldError::does_not_fit("memory_bytes", "memory", needed, free)]).with_detail(detail)
+    const MIB: i64 = 1 << 20;
+    let limit = ((free.max(0) + row.memory_bytes) / MIB * MIB).min(32 << 30).max(row.memory_bytes);
+    AppError::validation(vec![FieldError::does_not_fit("memory_bytes", "memory", limit)]).with_detail(detail)
 }
 
 /// The size part of a settings PATCH (database.md "Self-hosted servers"):

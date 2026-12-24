@@ -659,28 +659,34 @@ async fn fits_on_the_server(
     else {
         return Ok(());
     };
-    // Say what is missing: the server's CPU, or its memory, with both numbers.
-    let cpu = reason == "insufficient_cpu";
+    // The answer to "how much can I have then?": the largest value of the field that grew that
+    // fits now (what the server has free plus what the service holds), never below today's.
+    let cpu_short = reason == "insufficient_cpu";
     let (free_cpu, free_memory) = crate::db::controller::free_room(conn, crate::domain::Pool::Compute).await?;
-    let (resource, needed, free) = if cpu { ("cpu", cpu_more, free_cpu) } else { ("memory", memory_more, free_memory) };
-    let field = match (replicas > rt.replicas, cpu) {
-        (true, _) => "replicas",
-        (false, true) => "resources.cpu_millis",
-        (false, false) => "resources.memory_bytes",
-    };
-    let detail = if cpu {
-        format!(
-            "This server has no CPU left for {cpu_more} millicores more for this service, so it stays as it \
-             is. Scale down or delete something else, or choose less."
-        )
+    let (cpu_room, memory_room) = (free_cpu.max(0) + cpu_now, free_memory.max(0) + memory_now);
+    const MIB: i64 = 1 << 20;
+    let (field, resource, limit, detail) = if replicas > rt.replicas {
+        let by_memory = memory_room / memory_bytes.max(1);
+        let by_cpu = cpu_room / i64::from(cpu_millis.max(1));
+        let fit = by_memory.min(by_cpu).min(i64::from(crate::limits::SELF_HOST_MAX_REPLICAS));
+        let limit = fit.max(i64::from(rt.replicas));
+        let resource = if by_cpu < by_memory { "cpu" } else { "memory" };
+        let detail = format!("This server has no room for that: at most {limit} instances of this size now.");
+        ("replicas", resource, limit, detail)
     } else {
-        format!(
-            "This server has no room for {} MiB more for this service, so it stays as it is. Free memory \
-             (scale down or delete something else) or choose less.",
-            memory_more / (1024 * 1024)
-        )
+        let n = i64::from(replicas.max(1));
+        if cpu_short {
+            let limit = (cpu_room / n).max(i64::from(rt.cpu_millis));
+            let detail = format!("This server has no CPU to spare: at most {limit} millicores per instance now.");
+            ("resources.cpu_millis", "cpu", limit, detail)
+        } else {
+            let per = (memory_room / n / MIB * MIB).min(crate::limits::SELF_HOST_MAX_MEMORY_BYTES);
+            let limit = per.max(rt.memory_bytes);
+            let detail = format!("This server has no room for that: at most {} MiB per instance now.", limit / MIB);
+            ("resources.memory_bytes", "memory", limit, detail)
+        }
     };
-    Err(AppError::validation(vec![FieldError::does_not_fit(field, resource, needed, free)]).with_detail(detail))
+    Err(AppError::validation(vec![FieldError::does_not_fit(field, resource, limit)]).with_detail(detail))
 }
 
 /// `size` in a PATCH (compute.md "Compute sizes"): with platform billing on, the
