@@ -52,7 +52,10 @@ async function follow(link) {
 		headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin: url.origin },
 		body: new URLSearchParams({ csrf: field('csrf'), token: field('token') })
 	});
-	return { status: done.status, location: done.headers.get('location'), csp: page.headers.get('content-security-policy') };
+	// The app's end is a page of ours that refreshes to it (auth.md "Pages"): a browser follows it as a redirect.
+	const body = await done.text();
+	const refresh = body.match(/http-equiv="refresh" content="0;url=([^"]*)"/)?.[1]?.replaceAll('&amp;', '&');
+	return { status: done.status, location: refresh ?? null, csp: page.headers.get('content-security-policy') };
 }
 
 // 1. Email + password.
@@ -90,8 +93,8 @@ let m = await mail(EMAIL_LINK);
 check(m.link?.startsWith('https://') && m.link.includes('/auth/v1/verify?token='), 'mail has the link', m);
 let back = await follow(m.link);
 const callback = new URL(CALLBACK);
-check(back.csp?.includes(callback.origin), 'confirmation page allows the app in form-action', back.csp);
-check(back.status === 303 && back.location?.startsWith(`${CALLBACK}?code=`), 'link redirects with a code', back);
+check(back.csp?.includes("form-action 'self';") && !back.csp.includes(callback.origin), 'form-action names only self', back.csp);
+check(back.status === 200 && back.location?.startsWith(`${CALLBACK}?code=`), 'link refreshes to the app with a code', back);
 const code = new URL(back.location).searchParams.get('code');
 r = await sb.auth.exchangeCodeForSession(code);
 check(!r.error && r.data.session?.user?.email === EMAIL_LINK, 'exchangeCodeForSession (new user)', r.error);
@@ -118,7 +121,7 @@ r = await sb.auth.signInWithOtp({ email: EMAIL_IMPLICIT, options: { emailRedirec
 check(!r.error, 'signInWithOtp (implicit)', r.error);
 m = await mail(EMAIL_IMPLICIT);
 back = await follow(m.link);
-check(back.status === 303 && back.location?.startsWith(`${CALLBACK}#`), 'implicit link puts tokens in the fragment', back);
+check(back.status === 200 && back.location?.startsWith(`${CALLBACK}#`), 'implicit link puts tokens in the fragment', back);
 const fragment = new URLSearchParams(new URL(back.location).hash.slice(1));
 r = await sb.auth.setSession({ access_token: fragment.get('access_token'), refresh_token: fragment.get('refresh_token') });
 check(!r.error && r.data.user?.email === EMAIL_IMPLICIT, 'setSession from the fragment', r.error);
