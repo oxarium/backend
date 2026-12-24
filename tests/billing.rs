@@ -3365,3 +3365,42 @@ async fn a_notification_waits_for_a_pending_migration() {
     sqlx::query(rename).bind(&pending).bind(last).execute(&state.db).await.unwrap();
     shop.close().await;
 }
+
+/// Measures (not a check): which statements of the server API turn to a generic plan on one
+/// connection (`GET /v1/users/{id}`, balances, entitlements, a debit).
+#[tokio::test]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn server_api_plans() {
+    let shop = Shop::open().await;
+    let (app, owner, ws) = (&shop.stack.app, &shop.stack.owner, shop.stack.owner.workspace_id);
+    app.post(&format!("/v1/workspaces/{ws}/ledgers"), &owner.auth, json!({ "name": "credits", "unit": "credit" }))
+        .await
+        .assert(StatusCode::CREATED, "");
+    let bob = shop.account("bob@example.com").await;
+    for i in 0..8 {
+        for path in
+            [format!("/v1/users/{bob}"), format!("/v1/users/{bob}/balances"), format!("/v1/users/{bob}/entitlements")]
+        {
+            let r = shop.api(Method::GET, &path, None, None).await;
+            assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        }
+        let debit = json!({ "user_id": bob, "amount": 1, "reason": "render" });
+        let key = format!("job-{i:06}");
+        let r = shop.api(Method::POST, "/v1/ledgers/credits/debit", Some(debit), Some(&key)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    }
+    let mut conn = oxarium_backend::enduser::connect(&shop.stack.app.state, ws).await.unwrap();
+    let plans: Value = conn
+        .query_one(
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('generic', generic_plans, 'custom', custom_plans, \
+                    'bytes', length(statement), 'sql', left(regexp_replace(statement, '\\s+', ' ', 'g'), 100)) \
+                    ORDER BY generic_plans + custom_plans DESC), '[]') FROM pg_prepared_statements",
+            vec![],
+        )
+        .await
+        .unwrap();
+    for plan in plans.as_array().unwrap() {
+        println!("generic {:>3} custom {:>3} {:>6} B  {}", plan["generic"], plan["custom"], plan["bytes"], plan["sql"]);
+    }
+    shop.stack.teardown().await;
+}
