@@ -449,7 +449,14 @@ fn storage() -> ExitCode {
         eprintln!("storage: no socket from systemd and no --listen");
         return ExitCode::from(2);
     }
-    let settings = server::Settings { data, bucket, root, idle_exit: activated.then_some(server::IDLE_EXIT) };
+    let settings = server::Settings {
+        data,
+        bucket,
+        root,
+        idle_exit: activated.then_some(server::IDLE_EXIT),
+        clock_skew: 0,
+        reserve: None,
+    };
     match server::run(settings, listeners) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

@@ -22,18 +22,18 @@ use super::request::{self, Body, OBJECT_MAX, Operation};
 use super::sigv4::{self, Payload};
 use super::xml;
 
-const ROOT: &[u8; 32] = b"oxarium-storage-golden-root-0000";
-const DB: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f";
+pub(super) const ROOT: &[u8; 32] = b"oxarium-storage-golden-root-0000";
+pub(super) const DB: &str = "0190f0e0-7a3b-7c11-9d2e-4b5a6c7d8e9f";
 
-struct Recorded {
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body_len: u64,
-    body: Option<Vec<u8>>,
+pub(super) struct Recorded {
+    pub(super) method: Method,
+    pub(super) uri: Uri,
+    pub(super) headers: HeaderMap,
+    pub(super) body_len: u64,
+    pub(super) body: Option<Vec<u8>>,
 }
 
-fn recorded(text: &str) -> Vec<Recorded> {
+pub(super) fn recorded(text: &str) -> Vec<Recorded> {
     text.lines()
         .map(|line| {
             let r: Value = serde_json::from_str(line).unwrap();
@@ -53,7 +53,7 @@ fn recorded(text: &str) -> Vec<Recorded> {
         .collect()
 }
 
-fn time_of(headers: &HeaderMap) -> i64 {
+pub(super) fn time_of(headers: &HeaderMap) -> i64 {
     sigv4::parse_amz_date(headers["x-amz-date"].to_str().unwrap()).unwrap()
 }
 

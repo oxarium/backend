@@ -64,6 +64,10 @@ pub struct Settings {
     pub root: Root,
     /// Exit after this long without a connection (socket activation).
     pub idle_exit: Option<Duration>,
+    /// Seconds added to the clock: 0, but for replaying recorded requests in tests.
+    pub clock_skew: i64,
+    /// The disk's reserve in bytes; `None`: the agent's (5 % of the file system, 1-10 GiB).
+    pub reserve: Option<u64>,
 }
 
 /// The disk's room, as the agent counts its read-only line: 5 % of the file system, between
@@ -79,6 +83,7 @@ fn is_wal(key: &str) -> bool {
 
 struct Room {
     data: PathBuf,
+    reserve: Option<u64>,
     /// Bytes the storage holds, counted at start and by each sweep, grown by each write.
     used: AtomicU64,
 }
@@ -93,7 +98,8 @@ impl Room {
     fn check(&self, key: &str, len: u64) -> Result<(), S3Error> {
         let full = || S3Error::new(Code::InsufficientStorage, "the server's disk is too full for this");
         let Some((total, free)) = self.disk() else { return Ok(()) };
-        let line = if is_wal(key) { reserve(total) } else { reserve(total).saturating_mul(2) };
+        let reserve = self.reserve.unwrap_or_else(|| reserve(total));
+        let line = if is_wal(key) { reserve } else { reserve.saturating_mul(2) };
         if free.saturating_sub(len) < line {
             return Err(full());
         }
@@ -132,6 +138,7 @@ struct Shared {
     room: Room,
     bucket: String,
     root: Root,
+    clock_skew: i64,
     connections: AtomicUsize,
     last_seen: std::sync::Mutex<Instant>,
 }
@@ -152,9 +159,10 @@ async fn serve(settings: Settings, listeners: Vec<std::net::TcpListener>) -> Res
         .map_err(|e| format!("cannot open {}: {e}", settings.data.display()))?;
     let shared = Arc::new(Shared {
         store,
-        room: Room { data: settings.data.clone(), used: AtomicU64::new(0) },
+        room: Room { data: settings.data.clone(), reserve: settings.reserve, used: AtomicU64::new(0) },
         bucket: settings.bucket,
         root: settings.root,
+        clock_skew: settings.clock_skew,
         connections: AtomicUsize::new(0),
         last_seen: std::sync::Mutex::new(Instant::now()),
     });
@@ -348,7 +356,7 @@ async fn on_file_thread<T: Send + 'static>(
 async fn answer_request(shared: &Arc<Shared>, req: Request<Incoming>, id: &str) -> Result<Response<Out>, S3Error> {
     let (parts, incoming) = req.into_parts();
     let Verified { principal, payload, chunks } =
-        sigv4::verify(&shared.root, &parts.method, &parts.uri, &parts.headers, store::now())?;
+        sigv4::verify(&shared.root, &parts.method, &parts.uri, &parts.headers, store::now() + shared.clock_skew)?;
     let parsed = request::parse(&parts.method, &parts.uri, &parts.headers)?;
     if parsed.bucket != shared.bucket {
         return Err(S3Error::new(Code::NoSuchBucket, "there is no such bucket"));
@@ -649,7 +657,222 @@ async fn write(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use super::super::golden::{self, Recorded};
+    use super::super::keys::CONTROL_ID;
     use super::*;
+
+    /// A server on a loopback port with a data root of its own (left in the temporary folder).
+    fn start(clock_skew: i64) -> SocketAddr {
+        let data = std::env::temp_dir().join(format!("oxarium-storage-{}", request_id()));
+        std::fs::create_dir(&data).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let settings = Settings {
+            data,
+            bucket: "oxarium-backups".to_owned(),
+            root: Root::new(*golden::ROOT),
+            idle_exit: None,
+            clock_skew,
+            // The test machine's disk may be small: the lines are tested on their own.
+            reserve: Some(0),
+        };
+        std::thread::spawn(move || run(settings, vec![listener]).unwrap());
+        addr
+    }
+
+    struct Answer {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Answer {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// One request on a connection of its own, as the bytes given.
+    fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> Answer {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut head = format!("{method} {target} HTTP/1.1\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 65536];
+        let split = loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "the server closed before answering");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+        };
+        let text = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let mut lines = text.split("\r\n");
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let headers: Vec<(String, String)> =
+            lines.filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned())).collect();
+        let mut body = raw[split + 4..].to_vec();
+        let len: usize = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, v)| v.parse().unwrap());
+        let expect = if method == "HEAD" || status == 204 { 0 } else { len };
+        while body.len() < expect {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "the body ended early");
+            body.extend_from_slice(&buf[..n]);
+        }
+        Answer { status, headers, body }
+    }
+
+    fn replay(addr: SocketAddr, r: &Recorded) -> Answer {
+        let headers: Vec<(String, String)> =
+            r.headers.iter().map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned())).collect();
+        let body = r.body.clone().unwrap_or_default();
+        assert_eq!(body.len() as u64, r.body_len);
+        send(addr, r.method.as_str(), &r.uri.to_string(), &headers, &body)
+    }
+
+    // WAL-G's own requests, recorded byte for byte, sent to the server: a segment pushed (after its
+    // eight probes) and fetched back, a backup's absence asked, the versioning, two lists, a delete
+    // of many. Over http the body is plain; over https it came in aws-chunked with a trailer.
+    #[test]
+    fn walg_against_the_server() {
+        for text in [include_str!("golden/walg-http.jsonl"), include_str!("golden/walg-https.jsonl")] {
+            let all = golden::recorded(text);
+            let addr = start(golden::time_of(&all[0].headers) - store::now());
+            let mut statuses = Vec::new();
+            let mut pushed = 0;
+            for r in &all {
+                let query = r.uri.query().unwrap_or("");
+                if query.contains("uploads") || query.contains("uploadId") {
+                    continue; // Multipart: the recorder's upload id and ETags are not ours.
+                }
+                let answer = replay(addr, r);
+                if r.method == Method::PUT {
+                    pushed = r
+                        .headers
+                        .get("x-amz-decoded-content-length")
+                        .or_else(|| r.headers.get("content-length"))
+                        .map(|v| v.to_str().unwrap().parse::<usize>().unwrap())
+                        .unwrap();
+                    assert!(answer.header("etag").is_some_and(|e| e.starts_with('"')));
+                    assert!(answer.header("x-amz-checksum-crc32").is_some(), "the checksum given back");
+                }
+                if r.method == Method::GET && answer.status == 200 && query.contains("GetObject") {
+                    assert_eq!(answer.body.len(), pushed, "wal-fetch gets what wal-push put");
+                }
+                statuses.push((r.method.as_str().to_owned(), answer.status));
+            }
+            let codes: Vec<u16> = statuses.iter().map(|(_, s)| *s).collect();
+            assert_eq!(
+                codes,
+                [404, 404, 404, 404, 404, 404, 404, 404, 200, 200, 200, 404, 200, 200, 200, 200],
+                "{statuses:?}"
+            );
+        }
+    }
+
+    fn presigned_send(addr: SocketAddr, url: &url::Url, method: &str, extra: &[(&str, &str)], body: &[u8]) -> Answer {
+        let mut headers = vec![("Host".to_owned(), format!("{}:{}", url.host_str().unwrap(), url.port().unwrap()))];
+        headers.extend(extra.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())));
+        send(addr, method, &url[url::Position::BeforePath..], &headers, body)
+    }
+
+    // The backend's presigned URLs (rusty-s3): a log chunk put and read, its size, a list page, a
+    // multipart upload completed twice, a delete of many; a database's key outside its prefix.
+    #[test]
+    fn the_backends_urls_against_the_server() {
+        use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+        let addr = start(0);
+        let root = Root::new(*golden::ROOT);
+        let endpoint: url::Url = format!("http://{addr}").parse().unwrap();
+        let bucket = Bucket::new(endpoint, UrlStyle::Path, "oxarium-backups", "garage").unwrap();
+        let control = Credentials::new(CONTROL_ID, root.secret_for(CONTROL_ID));
+        let valid = Duration::from_secs(300);
+        let key = "logs/2026/12/24/0190f0e0.ndjson.zst";
+        let data = b"a log chunk".repeat(100);
+        let length = data.len().to_string();
+        let mut put = bucket.put_object(Some(&control), key);
+        put.headers_mut().insert("content-length", length.clone());
+        let put = put.sign(valid);
+        let answer = presigned_send(addr, &put, "PUT", &[("content-length", &length)], &data);
+        assert_eq!(answer.status, 200);
+        let get = bucket.get_object(Some(&control), key).sign(valid);
+        let got = presigned_send(addr, &get, "GET", &[], &[]);
+        assert_eq!((got.status, got.body.as_slice()), (200, data.as_slice()));
+        assert_eq!(got.header("etag"), answer.header("etag"));
+        let head = bucket.head_object(Some(&control), key).sign(valid);
+        let head = presigned_send(addr, &head, "HEAD", &[], &[]);
+        assert_eq!((head.status, head.header("content-length")), (200, Some(length.as_str())));
+        let mut list = bucket.list_objects_v2(Some(&control));
+        list.with_prefix("logs/");
+        let listed = presigned_send(addr, &list.sign(valid), "GET", &[], &[]);
+        let text = String::from_utf8(listed.body).unwrap();
+        assert!(text.contains(&format!("<Key>{key}</Key>")) && text.contains("<KeyCount>1</KeyCount>"), "{text}");
+
+        // Multipart: a part of 5 MiB and a short one, completed, and completed again.
+        let big_key = "platform/backup-1.tar";
+        let create = bucket.create_multipart_upload(Some(&control), big_key).sign(valid);
+        let created = presigned_send(addr, &create, "POST", &[("content-length", "0")], &[]);
+        let text = String::from_utf8(created.body).unwrap();
+        let upload_id = text.split("<UploadId>").nth(1).unwrap().split('<').next().unwrap().to_owned();
+        let parts: [Vec<u8>; 2] = [vec![7u8; 5 << 20], b"tail".to_vec()];
+        let mut etags = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let number = i as u16 + 1;
+            let url = bucket.upload_part(Some(&control), big_key, number, &upload_id).sign(valid);
+            let len = part.len().to_string();
+            let sent = presigned_send(addr, &url, "PUT", &[("content-length", &len)], part);
+            assert_eq!(sent.status, 200);
+            etags.push(sent.header("etag").unwrap().to_owned());
+        }
+        let complete =
+            bucket.complete_multipart_upload(Some(&control), big_key, &upload_id, etags.iter().map(String::as_str));
+        let url = complete.sign(valid);
+        let body = complete.body();
+        let len = body.len().to_string();
+        let first = presigned_send(addr, &url, "POST", &[("content-length", &len)], body.as_bytes());
+        let again = presigned_send(addr, &url, "POST", &[("content-length", &len)], body.as_bytes());
+        assert_eq!((first.status, again.status), (200, 200));
+        assert_eq!(first.body, again.body, "the same answer twice");
+        let get = bucket.get_object(Some(&control), big_key).sign(valid);
+        let got = presigned_send(addr, &get, "GET", &[], &[]);
+        assert_eq!(got.body.len(), (5 << 20) + 4);
+        assert!(got.header("etag").unwrap().ends_with("-2\""));
+
+        // A database's key: its own prefix only.
+        let db = format!("db-{}", golden::DB);
+        let creds = Credentials::new(&db, root.secret_for(&db));
+        let outside = bucket.get_object(Some(&creds), key).sign(valid);
+        assert_eq!(presigned_send(addr, &outside, "GET", &[], &[]).status, 403);
+
+        // A delete of many, with Content-MD5.
+        let ids: Vec<_> = [key, big_key, "never"]
+            .into_iter()
+            .map(|k| rusty_s3::actions::ObjectIdentifier::new(k.to_owned()))
+            .collect();
+        let delete = bucket.delete_objects(Some(&control), ids.iter());
+        let url = delete.sign(valid);
+        let (body, md5) = delete.body_with_md5();
+        let len = body.len().to_string();
+        let deleted =
+            presigned_send(addr, &url, "POST", &[("content-md5", &md5), ("content-length", &len)], body.as_bytes());
+        let text = String::from_utf8(deleted.body).unwrap();
+        assert_eq!(deleted.status, 200, "{text}");
+        assert_eq!(text.matches("<Deleted>").count(), 3, "{text}");
+        assert_eq!(presigned_send(addr, &get, "GET", &[], &[]).status, 404);
+    }
 
     #[test]
     fn room_lines() {
