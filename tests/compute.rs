@@ -1082,8 +1082,10 @@ async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
         r.text
     );
     assert_eq!(e["needed"].as_i64(), Some(10 * (8_i64 << 30) - 3 * memory), "{}", r.text);
+    // Free as the fit check counts it: with the compute pool's overcommit, so it may pass the
+    // node's 8 GiB; never what was asked for.
     let free = e["free"].as_i64().unwrap();
-    assert!((0..8_i64 << 30).contains(&free), "{}", r.text);
+    assert!(free > 0 && free < 10 * (8_i64 << 30) - 3 * memory, "{}", r.text);
     let web = c.runtime(prod, "web").await;
     assert_eq!((web["replicas"].as_i64(), web["resources"]["memory_bytes"].as_i64()), (Some(3), Some(memory)), "{web}");
 }
