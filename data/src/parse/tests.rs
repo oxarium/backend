@@ -275,12 +275,10 @@ fn errors_are_pgrst100_with_the_column() {
         ("x=in.(1,2", "filter"),
         ("x=is.maybe", "filter"),
         ("a-=eq.1", "tree path (a-)"),
-        ("or=x.eq.1", "logic tree (orx.eq.1)"),
+        ("or=x.eq.1", "logic tree (x.eq.1)"),
         ("or=(x.eq.1", "logic tree"),
-        ("not.and=(x.eq.1))", "logic tree (not.and(x.eq.1)))"),
+        ("not.and=(x.eq.1))", "logic tree ((x.eq.1)))"),
         ("order=a.b.c", "order (a.b.c)"),
-        ("limit=-1", "limit parameter"),
-        ("offset=x", "offset parameter"),
     ] {
         let e = error(q);
         assert_eq!(e.code, "PGRST100", "{q}");
@@ -289,6 +287,22 @@ fn errors_are_pgrst100_with_the_column() {
     }
     let e = error("x=nope.1");
     assert!(e.message.ends_with("(line 1, column 1)"), "{}", e.message);
+    let e = error("order=id.sideways");
+    assert!(e.message.ends_with("(line 1, column 4)"), "{}", e.message);
+    assert_eq!(e.details.as_deref(), Some(r#"unexpected "s" expecting "asc", "desc", "nullsfirst" or "nullslast""#));
+    let e = error("order=id.desc.x");
+    assert_eq!(e.details.as_deref(), Some(r#"unexpected "x" expecting "nullsfirst" or "nullslast""#));
+}
+
+#[test]
+fn limit_and_offset_are_read_as_postgrest_reads_them() {
+    let q = parse("limit=x&offset=y");
+    assert!(q.limit.is_empty() && q.offset.is_empty(), "not a number: no limit");
+    let q = parse("limit=99999999999999999999999&offset=-3");
+    assert_eq!((q.limit[0].value, q.offset[0].value), (u64::MAX, 0));
+    let e = error("limit=-1");
+    assert_eq!((e.code, e.details.as_deref()), ("PGRST103", Some("Limit should be greater than or equal to zero.")));
+    assert_eq!(parse("limit=-0").limit[0].value, 0);
 }
 
 #[test]

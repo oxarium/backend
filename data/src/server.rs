@@ -240,6 +240,9 @@ impl<C: Connect> Service<C> {
         if method != Method::GET && method != Method::HEAD {
             return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
         }
+        let media = media(headers).map_err(|asked| {
+            error(StatusCode::NOT_ACCEPTABLE, "PGRST107", format!("None of these media types are available: {asked}"))
+        })?;
         let caller = self.caller(&served, headers)?;
         let role = match caller {
             Caller::Anon => Role::Anon,
@@ -250,7 +253,15 @@ impl<C: Connect> Service<C> {
         let exposed = crate::catalog::exposed(&served.db.settings.schemas);
         let schema = match headers.get("accept-profile").and_then(|v| v.to_str().ok()) {
             Some(p) if exposed.iter().any(|s| s == p) => p.to_owned(),
-            Some(p) => return Err(error(StatusCode::NOT_ACCEPTABLE, "PGRST106", format!("Invalid schema: {p}"))),
+            Some(p) => {
+                return Err(error_full(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "PGRST106",
+                    format!("Invalid schema: {p}"),
+                    None,
+                    Some(format!("Only the following schemas are exposed: {}", exposed.join(", "))),
+                ));
+            }
             None => exposed.first().cloned().ok_or_else(not_found)?,
         };
         let db = self.db(&served.db.db_ref);
@@ -261,8 +272,13 @@ impl<C: Connect> Service<C> {
             Role::Service => (&cache.service_role, cache.timeouts.service_role, USER_TIMEOUT_MS),
         };
 
-        let query = parse_query(uri.query().unwrap_or(""), &self.parse_limits)
-            .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+        let mut query = parse_query(uri.query().unwrap_or(""), &self.parse_limits).map_err(|e| {
+            let status = if e.code == RANGE_CODE { StatusCode::RANGE_NOT_SATISFIABLE } else { StatusCode::BAD_REQUEST };
+            error_with(status, e.code, e.message, e.details)
+        })?;
+        if let Some(range) = range_header(headers) {
+            apply_range(&mut query, range);
+        }
         let wants_count = prefer(headers, "count=exact");
         let count = if wants_count && (role != Role::Anon || served.db.settings.anon_exact_count) {
             Count::Exact
@@ -272,7 +288,8 @@ impl<C: Connect> Service<C> {
         let limits = PlanLimits { max_rows: served.db.settings.max_rows, ..PlanLimits::default() };
         let read_spec = Read { schema: &schema, relation: &relation, query: &query, count, role };
         let plan = plan_read(schema_cache, &read_spec, &limits).map_err(|e| {
-            error_with(StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), e.code, e.message, e.details)
+            let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
+            error_full(status, e.code, e.message, e.details, e.hint)
         })?;
 
         let timeout_ms = crate::catalog::statement_timeout_ms(own_timeout, default_timeout, DEADLINE_MS);
@@ -337,17 +354,51 @@ impl<C: Connect> Service<C> {
             return Err(server_error(e, role));
         }
         let offset = query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value);
-        let (body, range) = rows_body(&ran.outcome.rows, offset).ok_or_else(|| {
+        let page = rows_body(&ran.outcome.rows, offset).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "PGRST000",
                 "the database answered what the plan did not ask".into(),
             )
         })?;
+        // As PostgREST: with a known total, a page that does not hold every row is partial, and one
+        // that starts past the end cannot be given.
+        let status = match page.total {
+            Some(total) if offset > total => {
+                let mut a = error_with(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    RANGE_CODE,
+                    "Requested range not satisfiable".to_owned(),
+                    Some(format!("An offset of {offset} was requested, but there are only {total} rows.")),
+                );
+                if let Ok(v) = HeaderValue::from_str(&format!("*/{total}")) {
+                    a.headers_mut().insert("content-range", v);
+                }
+                return Err(a);
+            }
+            Some(total) if page.rows < total => StatusCode::PARTIAL_CONTENT,
+            _ => StatusCode::OK,
+        };
+        let (body, content_type) = match media {
+            Media::Json => (page.body, "application/json; charset=utf-8"),
+            Media::Object => {
+                if page.rows != 1 {
+                    return Err(error_with(
+                        StatusCode::NOT_ACCEPTABLE,
+                        "PGRST116",
+                        "Cannot coerce the result to a single JSON object".to_owned(),
+                        Some(format!("The result contains {} rows", page.rows)),
+                    ));
+                }
+                // The array of one row without its brackets.
+                (page.body.slice(1..page.body.len() - 1), "application/vnd.pgrst.object+json; charset=utf-8")
+            }
+        };
         let mut answer = Response::new(Full::new(if method == Method::HEAD { Bytes::new() } else { body }));
+        *answer.status_mut() = status;
         let h = answer.headers_mut();
-        h.insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
-        if let Ok(v) = HeaderValue::from_str(&range) {
+        h.insert("content-type", HeaderValue::from_static(content_type));
+        if let Ok(v) = HeaderValue::from_str(&page.range) {
             h.insert("content-range", v);
         }
         Ok(answer)
@@ -461,8 +512,81 @@ fn search_path(schema: &str) -> String {
     if schema == "public" { quoted } else { format!("{quoted}, \"public\"") }
 }
 
-/// The JSON array of the rows `(total, n, j)` and the `Content-Range`.
-fn rows_body(rows: &[Bytes], offset: u64) -> Option<(Bytes, String)> {
+/// The SQLSTATE-like code of a range that cannot be given (416).
+const RANGE_CODE: &str = "PGRST103";
+
+/// What a read may give back: JSON, or one object (`application/vnd.pgrst.object+json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Media {
+    Json,
+    Object,
+}
+
+/// The media type of the answer from `Accept`, the first in the list this server makes (no
+/// `Accept` is JSON); `Err` with the list when it makes none of them (CSV is not made yet).
+fn media(headers: &HeaderMap) -> Result<Media, String> {
+    let Some(accept) = headers.get("accept") else { return Ok(Media::Json) };
+    let text = accept.to_str().unwrap_or("");
+    if text.trim().is_empty() {
+        return Ok(Media::Json);
+    }
+    for item in text.split(',') {
+        let mt = item.split(';').next().unwrap_or("").trim();
+        if ["application/json", "*/*", "application/*"].iter().any(|m| mt.eq_ignore_ascii_case(m)) {
+            return Ok(Media::Json);
+        }
+        if ["application/vnd.pgrst.object+json", "application/vnd.pgrst.object"]
+            .iter()
+            .any(|m| mt.eq_ignore_ascii_case(m))
+        {
+            return Ok(Media::Object);
+        }
+    }
+    Err(text.chars().filter(|c| !c.is_control()).take(200).collect())
+}
+
+/// The `Range` header (`0-9`, `items=0-9`, `5-`): the first row and the last, if given.
+fn range_header(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
+    let v = headers.get("range")?.to_str().ok()?.trim();
+    let v = v.strip_prefix("items=").unwrap_or(v);
+    let (first, last) = v.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last = last.trim();
+    let last = if last.is_empty() { None } else { Some(last.parse::<u64>().ok()?) };
+    last.is_none_or(|l| l >= first).then_some((first, last))
+}
+
+/// Narrows the top level's `limit` and `offset` to `range`, as PostgREST intersects the two.
+fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>)) {
+    let top = |list: &[crate::parse::Scoped<u64>]| list.iter().find(|s| s.path.is_empty()).map(|s| s.value);
+    let offset = top(&query.offset).unwrap_or(0);
+    let end = top(&query.limit).map(|l| offset.saturating_add(l)); // one past the last row
+    let from = offset.max(first);
+    let to = match (end, last) {
+        (Some(e), Some(l)) => Some(e.min(l.saturating_add(1))),
+        (Some(e), None) => Some(e),
+        (None, Some(l)) => Some(l.saturating_add(1)),
+        (None, None) => None,
+    };
+    query.offset.retain(|s| !s.path.is_empty());
+    query.limit.retain(|s| !s.path.is_empty());
+    query.offset.push(crate::parse::Scoped { path: Vec::new(), value: from });
+    if let Some(to) = to {
+        query.limit.push(crate::parse::Scoped { path: Vec::new(), value: to.saturating_sub(from) });
+    }
+}
+
+/// One page of a read.
+struct Page {
+    /// The JSON array of the rows.
+    body: Bytes,
+    range: String,
+    rows: u64,
+    total: Option<u64>,
+}
+
+/// The page of the rows `(total, n, j)` and its `Content-Range`.
+fn rows_body(rows: &[Bytes], offset: u64) -> Option<Page> {
     let mut body = BytesMut::with_capacity(rows.iter().map(Bytes::len).sum::<usize>() + 2);
     body.put_u8(b'[');
     let mut total: Option<String> = None;
@@ -486,12 +610,13 @@ fn rows_body(rows: &[Bytes], offset: u64) -> Option<(Bytes, String)> {
         }
     }
     body.put_u8(b']');
+    let counted = total.as_deref().and_then(|t| t.parse::<u64>().ok());
     let total = total.unwrap_or_else(|| "*".to_owned());
     let range = match n {
         Some(n) if n > 0 => format!("{offset}-{}/{total}", offset + n - 1),
         _ => format!("*/{total}"),
     };
-    Some((body.freeze(), range))
+    Some(Page { body: body.freeze(), range, rows: n.unwrap_or(0), total: counted })
 }
 
 fn json_answer(status: StatusCode, body: &Value) -> Answer {
@@ -502,7 +627,11 @@ fn json_answer(status: StatusCode, body: &Value) -> Answer {
 }
 
 fn error_with(status: StatusCode, code: &str, message: String, details: Option<String>) -> Answer {
-    json_answer(status, &json!({ "code": code, "message": message, "details": details, "hint": null }))
+    error_full(status, code, message, details.map(Value::String), None)
+}
+
+fn error_full(status: StatusCode, code: &str, message: String, details: Option<Value>, hint: Option<String>) -> Answer {
+    json_answer(status, &json!({ "code": code, "message": message, "details": details, "hint": hint }))
 }
 
 fn error(status: StatusCode, code: &str, message: String) -> Answer {
@@ -542,7 +671,10 @@ mod tests {
     use bytes::{BufMut, Bytes, BytesMut};
     use hyper::header::{HeaderMap, HeaderValue};
 
-    use super::{host_of, prefer, relation_of, request_cookies, request_headers, rows_body, search_path};
+    use super::{
+        Media, apply_range, host_of, media, prefer, range_header, relation_of, request_cookies, request_headers,
+        rows_body, search_path,
+    };
 
     fn row(values: &[Option<&str>]) -> Bytes {
         let mut b = BytesMut::new();
@@ -562,13 +694,40 @@ mod tests {
     #[test]
     fn rows_become_the_array_and_the_range() {
         let rows = [row(&[None, Some("2"), Some(r#"{"id":1}"#)]), row(&[None, Some("2"), Some(r#"{"id":2}"#)])];
-        let (body, range) = rows_body(&rows, 10).unwrap();
-        assert_eq!(&body[..], br#"[{"id":1},{"id":2}]"#);
-        assert_eq!(range, "10-11/*");
-        let (body, range) = rows_body(&[row(&[Some("0"), None, None])], 0).unwrap();
-        assert_eq!(&body[..], b"[]");
-        assert_eq!(range, "*/0");
+        let page = rows_body(&rows, 10).unwrap();
+        assert_eq!(&page.body[..], br#"[{"id":1},{"id":2}]"#);
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("10-11/*", 2, None));
+        let page = rows_body(&[row(&[Some("0"), None, None])], 0).unwrap();
+        assert_eq!(&page.body[..], b"[]");
+        assert_eq!((page.range.as_str(), page.rows, page.total), ("*/0", 0, Some(0)));
         assert!(rows_body(&[row(&[Some("1")])], 0).is_none(), "not the plan's three columns");
+    }
+
+    #[test]
+    fn accept_and_range_are_read_as_postgrest_reads_them() {
+        let with = |name: &'static str, value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static(value));
+            h
+        };
+        assert_eq!(media(&HeaderMap::new()), Ok(Media::Json));
+        assert_eq!(media(&with("accept", "*/*")), Ok(Media::Json));
+        assert_eq!(media(&with("accept", "application/vnd.pgrst.object+json;nulls=stripped")), Ok(Media::Object));
+        assert_eq!(media(&with("accept", "text/html, application/json;q=0.9")), Ok(Media::Json));
+        assert_eq!(media(&with("accept", "text/csv")), Err("text/csv".to_owned()));
+        assert_eq!(range_header(&with("range", "0-4")), Some((0, Some(4))));
+        assert_eq!(range_header(&with("range", "items=5-")), Some((5, None)));
+        assert_eq!(range_header(&with("range", "4-2")), None);
+        assert_eq!(range_header(&with("range", "x")), None);
+        let mut q = crate::parse::parse_query("limit=3", &crate::parse::Limits::default()).unwrap();
+        apply_range(&mut q, (1, Some(10)));
+        assert_eq!((q.offset[0].value, q.limit[0].value), (1, 2), "rows 1 and 2 of 0..3");
+        let mut q = crate::parse::parse_query("offset=2&limit=10", &crate::parse::Limits::default()).unwrap();
+        apply_range(&mut q, (0, Some(4)));
+        assert_eq!((q.offset[0].value, q.limit[0].value), (2, 3), "rows 2..5");
+        let mut q = crate::parse::parse_query("", &crate::parse::Limits::default()).unwrap();
+        apply_range(&mut q, (5, None));
+        assert_eq!((q.offset[0].value, q.limit.len()), (5, 0));
     }
 
     #[test]

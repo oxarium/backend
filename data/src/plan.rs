@@ -104,11 +104,13 @@ pub struct PlanError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
-    pub details: Option<String>,
+    /// Text, or for `PGRST201` the list of the relationships found.
+    pub details: Option<serde_json::Value>,
+    pub hint: Option<String>,
 }
 
 fn refuse(status: u16, code: &'static str, message: String) -> PlanError {
-    PlanError { status, code, message, details: None }
+    PlanError { status, code, message, details: None, hint: None }
 }
 
 fn too_many(what: &str, limit: usize) -> PlanError {
@@ -286,10 +288,11 @@ fn build<'q>(
                         status: 400,
                         code: "PGRST119",
                         message: format!("A spread operation on '{target}' is not possible"),
-                        details: Some(format!(
+                        details: Some(serde_json::Value::String(format!(
                             "'{}' and '{target}' do not form a many-to-one or one-to-one relationship",
                             relation.name
-                        )),
+                        ))),
+                        hint: None,
                     });
                 }
                 let node = build(schema, child, select, counts)?;
@@ -378,6 +381,11 @@ fn relationship(
         |a: &[String], b: &[String]| -> Vec<(String, String)> { a.iter().cloned().zip(b.iter().cloned()).collect() };
     let fks = schema.foreign_keys();
     let mut found: Vec<(RelationId, Link)> = Vec::new();
+    // For PGRST201, as PostgREST lists them: cardinality, relationship, the name a hint would use,
+    // the related table.
+    let mut described: Vec<(&'static str, String, String, String)> = Vec::new();
+    let cols = |c: &[String]| c.join(", ");
+    let parent_name = &schema.relation(parent).name;
     for fk in fks {
         if !hinted(fk) {
             continue;
@@ -387,11 +395,36 @@ fn relationship(
         // The parent holds the key.
         if fk.from == parent && (by_key || (!itself && schema.relation(fk.to).name == target)) {
             found.push((fk.to, Link::Direct { pairs: pairs(&fk.from_columns, &fk.to_columns), many: false }));
+            let to = &schema.relation(fk.to).name;
+            let one = schema.relation(fk.from).is_unique(&fk.from_columns);
+            described.push((
+                if one { "one-to-one" } else { "many-to-one" },
+                format!(
+                    "{} using {parent_name}({}) and {to}({})",
+                    fk.name,
+                    cols(&fk.from_columns),
+                    cols(&fk.to_columns)
+                ),
+                fk.name.clone(),
+                to.clone(),
+            ));
         }
         // The child holds the key.
         if fk.to == parent && (schema.relation(fk.from).name == target || (!itself && by_key)) {
             let many = !schema.relation(fk.from).is_unique(&fk.from_columns);
             found.push((fk.from, Link::Direct { pairs: pairs(&fk.to_columns, &fk.from_columns), many }));
+            let from = &schema.relation(fk.from).name;
+            described.push((
+                if many { "one-to-many" } else { "one-to-one" },
+                format!(
+                    "{} using {parent_name}({}) and {from}({})",
+                    fk.name,
+                    cols(&fk.to_columns),
+                    cols(&fk.from_columns)
+                ),
+                fk.name.clone(),
+                from.clone(),
+            ));
         }
     }
     for (i, a) in fks.iter().enumerate() {
@@ -419,21 +452,64 @@ fn relationship(
                     child: pairs(&b.from_columns, &b.to_columns),
                 },
             ));
+            described.push((
+                "many-to-many",
+                format!(
+                    "{} using {}({}) and {}({})",
+                    junction.name,
+                    a.name,
+                    cols(&a.from_columns),
+                    b.name,
+                    cols(&b.from_columns)
+                ),
+                junction.name.clone(),
+                schema.relation(b.to).name.clone(),
+            ));
         }
     }
-    let name = &schema.relation(parent).name;
+    let name = parent_name;
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => Err(refuse(
-            400,
-            "PGRST200",
-            format!("Could not find a relationship between '{name}' and '{target}' in the schema cache"),
-        )),
-        _ => Err(refuse(
-            300,
-            "PGRST201",
-            format!("Could not embed because more than one relationship was found for '{name}' and '{target}'"),
-        )),
+        0 => {
+            let using = hint.map(|h| format!("' using the hint '{h}")).unwrap_or_default();
+            let mut e = refuse(
+                400,
+                "PGRST200",
+                format!("Could not find a relationship between '{name}' and '{target}' in the schema cache"),
+            );
+            e.details = Some(serde_json::Value::String(format!(
+                "Searched for a foreign key relationship between '{name}' and '{target}{using}' in the schema '{}', \
+                 but no matches were found.",
+                schema.relation(parent).schema
+            )));
+            Err(e)
+        }
+        _ => {
+            let mut e = refuse(
+                300,
+                "PGRST201",
+                format!("Could not embed because more than one relationship was found for '{name}' and '{target}'"),
+            );
+            let listed = described
+                .iter()
+                .map(|(cardinality, relationship, _, to)| {
+                    serde_json::json!({
+                        "cardinality": cardinality,
+                        "embedding": format!("{name} with {to}"),
+                        "relationship": relationship,
+                    })
+                })
+                .collect();
+            e.details = Some(serde_json::Value::Array(listed));
+            let names: Vec<String> = described.iter().map(|(_, _, h, to)| format!("'{to}!{h}'")).collect();
+            let first = described.first().map_or(target, |d| d.3.as_str());
+            e.hint = Some(format!(
+                "Try changing '{first}' to one of the following: {}. Find the desired relationship in the 'details' \
+                 key.",
+                names.join(", ")
+            ));
+            Err(e)
+        }
     }
 }
 
@@ -1038,10 +1114,11 @@ impl<'q> Writer<'_, 'q> {
                             status: 400,
                             code: "PGRST118",
                             message: format!("A related order on '{r}' is not possible"),
-                            details: Some(format!(
+                            details: Some(serde_json::Value::String(format!(
                                 "'{}' and '{r}' do not form a many-to-one or one-to-one relationship in this request",
                                 relation.name
-                            )),
+                            ))),
+                            hint: None,
                         });
                     };
                     let child = schema.relation(e.node.rel);
