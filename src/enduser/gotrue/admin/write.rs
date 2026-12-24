@@ -241,7 +241,7 @@ async fn create(state: &AppState, ctx: &Ctx, raw_body: &[u8]) -> Result<Box<serd
             if !reasons.is_empty() {
                 return Err(Refused::Weak(reasons, min));
             }
-            Some(state.passwords.hash(password.to_owned()).await?)
+            Some(state.passwords.hash_behind(password.to_owned(), project).await?)
         }
     };
     let account = NewAccount {
@@ -409,7 +409,7 @@ async fn update(
             if !reasons.is_empty() {
                 return Err(Refused::Weak(reasons, min));
             }
-            Some(state.passwords.hash(password.to_owned()).await?)
+            Some(state.passwords.hash_behind(password.to_owned(), project).await?)
         }
     };
 

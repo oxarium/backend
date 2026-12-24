@@ -11,16 +11,26 @@
 //! queue of `QUEUE_PER_PERMIT` waiters per permit. When the queue is full
 //! the request fails at once with `503 overloaded` and `Retry-After`, so a
 //! login burst can neither grow memory nor pile up unbounded waiters.
+//!
+//! - A stored hash that needs more than [`ALONE_KIB`] (an imported Argon2id
+//!   may ask for up to 64 MiB) is verified alone, with every slot held, so the
+//!   slots together never need more than one such hash.
+//! - Sign-ins go first: a hash for an admin call ([`PasswordService::hash_behind`])
+//!   takes a slot only while no sign-in waits for one, and a project holds
+//!   one at most.
 
 mod memory;
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use argon2::password_hash::phc::{Output, ParamsString, PasswordHash, Salt};
 use argon2::{Algorithm, Argon2, Block, Params, PasswordVerifier, Version};
 use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 use self::memory::Memory;
 use crate::crypto::random_array;
@@ -32,12 +42,24 @@ const P_COST: u32 = 1;
 /// Requests allowed to wait for each hashing permit before new ones are
 /// refused.
 pub const QUEUE_PER_PERMIT: usize = 16;
+/// A stored hash that needs more memory than this (KiB) is verified alone.
+pub const ALONE_KIB: u32 = 19 * 1024;
+/// How long a hash behind the sign-ins waits for a slot before `503`.
+const BEHIND_WAIT: Duration = Duration::from_secs(30);
+/// How often a hash behind the sign-ins looks again.
+const BEHIND_POLL: Duration = Duration::from_millis(5);
 
 pub struct PasswordService {
     permits: Arc<Semaphore>,
     /// Requests holding or waiting for a permit, capped at `limit`.
     queued: Arc<AtomicUsize>,
     limit: usize,
+    /// The slots: a hash verified alone takes all of them.
+    concurrency: u32,
+    /// Sign-ins waiting for a slot (not holding one yet).
+    waiting: Arc<AtomicUsize>,
+    /// The one place per project of the hashes behind the sign-ins.
+    behind: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
     params: Params,
     /// Hash of a random password, verified when the account does not exist so
     /// that unknown emails take as long as wrong passwords.
@@ -143,6 +165,12 @@ fn is_ours(hash: &PasswordHash) -> bool {
         && hash.hash.as_ref().is_some_and(|hash| hash.len() == Params::DEFAULT_OUTPUT_LEN)
 }
 
+/// Whether `stored` is an Argon2 hash that needs more than [`ALONE_KIB`].
+fn needs_alone(stored: &str) -> bool {
+    !stored.starts_with("$2")
+        && PasswordHash::new(stored).is_ok_and(|h| h.params.get_decimal("m").is_some_and(|m| m > ALONE_KIB))
+}
+
 /// The `password_hash` of an account that has no password (a console
 /// account made by a GitHub, Google or email-link sign-in): no password
 /// verifies against it, exactly like a wrong one.
@@ -167,6 +195,9 @@ impl PasswordService {
             permits: Arc::new(Semaphore::new(concurrency)),
             queued: Arc::new(AtomicUsize::new(0)),
             limit: concurrency * (1 + QUEUE_PER_PERMIT),
+            concurrency: u32::try_from(concurrency).unwrap_or(u32::MAX),
+            waiting: Arc::default(),
+            behind: Arc::default(),
             params,
             dummy_hash: dummy.into(),
             done: Arc::default(),
@@ -177,13 +208,50 @@ impl PasswordService {
     /// Takes a place in the bounded queue, then waits for a permit. A full
     /// queue answers `503 overloaded` without waiting.
     async fn admit(&self) -> AppResult<Admitted> {
+        self.admit_many(1).await
+    }
+
+    /// [`Self::admit`] for `slots` slots at once (a hash verified alone).
+    async fn admit_many(&self, slots: u32) -> AppResult<Admitted> {
         let ahead = self.queued.fetch_add(1, Ordering::AcqRel);
         let slot = Slot(self.queued.clone());
         if ahead >= self.limit {
             return Err(AppError::overloaded());
         }
-        let permit = self.permits.clone().acquire_owned().await.map_err(AppError::internal)?;
-        Ok(Admitted { _permit: permit, _slot: slot })
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let waiting = Slot(self.waiting.clone());
+        let permit = self.permits.clone().acquire_many_owned(slots).await.map_err(AppError::internal)?;
+        drop(waiting);
+        Ok(Admitted { _permit: permit, _slot: slot, _project: None })
+    }
+
+    /// A slot for a hash of an admin call of `project`: only while no
+    /// sign-in waits for one, and one per project at a time. `503
+    /// overloaded` after [`BEHIND_WAIT`].
+    async fn admit_behind(&self, project: Uuid) -> AppResult<Admitted> {
+        let place = {
+            let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+            behind.retain(|_, place| Arc::strong_count(place) > 1);
+            behind.entry(project).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
+        };
+        let until = Instant::now() + BEHIND_WAIT;
+        let project_permit = tokio::time::timeout_at(tokio::time::Instant::from_std(until), place.acquire_owned())
+            .await
+            .map_err(|_| AppError::overloaded())?
+            .map_err(AppError::internal)?;
+        loop {
+            if self.waiting.load(Ordering::Acquire) == 0
+                && let Ok(permit) = self.permits.clone().try_acquire_owned()
+            {
+                self.queued.fetch_add(1, Ordering::AcqRel);
+                let slot = Slot(self.queued.clone());
+                return Ok(Admitted { _permit: permit, _slot: slot, _project: Some(project_permit) });
+            }
+            if Instant::now() >= until {
+                return Err(AppError::overloaded());
+            }
+            tokio::time::sleep(BEHIND_POLL).await;
+        }
     }
 
     /// Takes one hashing slot until the returned permit is dropped, so a
@@ -214,6 +282,16 @@ impl PasswordService {
         self.blocking(permit, move |params, memory| hash_blocking(params, password.as_bytes(), &salt, memory)).await
     }
 
+    /// [`Self::hash`] for an admin call of `project`, behind the sign-ins
+    /// ([`Self::admit_behind`]).
+    pub async fn hash_behind(&self, password: String, project: Uuid) -> AppResult<String> {
+        crate::turns::outside();
+        let permit = self.admit_behind(project).await?;
+        self.done.fetch_add(1, Ordering::Relaxed);
+        let salt = random_array::<16>()?;
+        self.blocking(permit, move |params, memory| hash_blocking(params, password.as_bytes(), &salt, memory)).await
+    }
+
     /// Runs `work`, one hash, on the blocking pool with memory for it.
     async fn blocking<T: Send + 'static>(
         &self,
@@ -237,7 +315,8 @@ impl PasswordService {
     pub async fn verify(&self, password: String, stored: Option<String>) -> AppResult<Verification> {
         let stored = stored.filter(|hash| hash != NO_PASSWORD);
         crate::turns::outside();
-        let permit = self.admit().await?;
+        let alone = stored.as_deref().is_some_and(needs_alone);
+        let permit = if alone { self.admit_many(self.concurrency).await? } else { self.admit().await? };
         self.done.fetch_add(1, Ordering::Relaxed);
         let dummy = self.dummy_hash.clone();
         self.blocking(permit, move |params, memory| match stored {
@@ -265,11 +344,46 @@ impl Drop for Slot {
 struct Admitted {
     _permit: OwnedSemaphorePermit,
     _slot: Slot,
+    /// The project's place of a hash behind the sign-ins.
+    _project: Option<OwnedSemaphorePermit>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hash_of_more_than_19_mib_is_verified_alone() {
+        let argon = |m: u32| {
+            format!("$argon2id$v=19$m={m},t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG9XS9wMjOF1Q")
+        };
+        assert!(needs_alone(&argon(65_536)));
+        assert!(needs_alone(&argon(ALONE_KIB + 1)));
+        assert!(!needs_alone(&argon(ALONE_KIB)));
+        assert!(!needs_alone(&argon(M_COST_KIB)));
+        assert!(!needs_alone("$2b$10$abcdefghijklmnopqrstuuJ0WGX6.0nYFKkV2uCFpdeVyf0T5jvTm"));
+    }
+
+    #[tokio::test]
+    async fn a_hash_behind_the_sign_ins_waits_while_one_waits() {
+        let service = Arc::new(PasswordService::with_params(1, 64, 1, 1).await.unwrap());
+        let held = service.hold_slot().await.unwrap();
+        let s = service.clone();
+        let sign_in = tokio::spawn(async move { s.hash("first".into()).await.map(|_| Instant::now()) });
+        while service.waiting.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let s = service.clone();
+        let behind =
+            tokio::spawn(async move { s.hash_behind("second".into(), Uuid::nil()).await.map(|_| Instant::now()) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!behind.is_finished(), "no slot while the sign-in waits");
+        drop(held);
+        let (sign_in, behind) = (sign_in.await.unwrap().unwrap(), behind.await.unwrap().unwrap());
+        assert!(sign_in <= behind, "the sign-in went first");
+        assert_eq!(service.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(service.queued(), 0);
+    }
 
     #[tokio::test]
     async fn hash_and_verify() {
