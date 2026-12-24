@@ -21,12 +21,19 @@ pub const URI_MAX: usize = 500;
 /// Path of the automatic redirect URI on a project's own hostnames.
 pub const CALLBACK_PATH: &str = "/auth/callback";
 
+/// An environment of the project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub environment_id: Uuid,
+    pub name: String,
+    pub kind: EnvironmentKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoUri {
     pub uri: String,
-    pub env: EnvironmentKind,
     /// The environment whose hostname it is on.
-    pub environment_id: Uuid,
+    pub place: Place,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,13 +86,13 @@ fn is_loopback(uri: &str) -> bool {
 /// under the path of every service mounted on it (a Hono API at `/api`: `…/api/auth/callback`).
 pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult<Automatic> {
     let mut out = Automatic::default();
-    let mut add = |host: &str, env: EnvironmentKind, environment_id: Uuid, mounts: &[String]| {
+    let mut add = |host: &str, place: Place, mounts: &[String]| {
         let base = state.config.edge_url(host);
-        out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), env, environment_id });
+        out.redirect.push(AutoUri { uri: format!("{base}{CALLBACK_PATH}"), place: place.clone() });
         for path in mounts {
-            out.redirect.push(AutoUri { uri: format!("{base}{path}{CALLBACK_PATH}"), env, environment_id });
+            out.redirect.push(AutoUri { uri: format!("{base}{path}{CALLBACK_PATH}"), place: place.clone() });
         }
-        out.logout.push(AutoUri { uri: format!("{base}/"), env, environment_id });
+        out.logout.push(AutoUri { uri: format!("{base}/"), place });
     };
     if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
         for service in repo::enduser::service_hosts(&state.db, row.project_id).await? {
@@ -97,12 +104,14 @@ pub async fn automatic_uris(state: &AppState, row: &ProjectAuthRow) -> AppResult
                 &row.project_ref,
                 apps_domain,
             );
-            add(&host, kind, service.environment_id, &service.mount_paths);
+            let place = Place { environment_id: service.environment_id, name: service.environment_name, kind };
+            add(&host, place, &service.mount_paths);
         }
     }
-    for (hostname, kind, environment_id, mounts) in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
-        if let Some(kind) = EnvironmentKind::parse(&kind) {
-            add(&hostname, kind, environment_id, &mounts);
+    for domain in repo::enduser::custom_hosts(&state.db, row.project_id).await? {
+        if let Some(kind) = EnvironmentKind::parse(&domain.environment_kind) {
+            let place = Place { environment_id: domain.environment_id, name: domain.environment_name, kind };
+            add(&domain.hostname, place, &domain.mount_paths);
         }
     }
     Ok(out)
@@ -130,14 +139,24 @@ impl Client {
         move |ours| ours == uri || now.as_deref() == Some(ours)
     }
 
-    /// The environment kind a redirect URI belongs to, when it is one of the
-    /// client's: registered by hand (production) or automatic.
-    pub fn redirect_env(&self, uri: &str) -> Option<EnvironmentKind> {
+    /// The preview whose hostname a redirect URI is on; `Some(None)` for
+    /// production's, which are the ones registered by hand too. `None` when it
+    /// is not one of the client's.
+    pub fn redirect_preview(&self, uri: &str) -> Option<Option<&Place>> {
         let is = self.is(uri);
         if let Some(auto) = self.automatic.redirect.iter().find(|a| is(&a.uri)) {
-            return Some(auto.env);
+            return Some((auto.place.kind == EnvironmentKind::Preview).then_some(&auto.place));
         }
-        self.row.redirect_uris.iter().any(|r| is(r)).then_some(EnvironmentKind::Production)
+        self.row.redirect_uris.iter().any(|r| is(r)).then_some(None)
+    }
+
+    /// The environment kind a redirect URI belongs to, when it is one of the
+    /// client's.
+    pub fn redirect_env(&self, uri: &str) -> Option<EnvironmentKind> {
+        self.redirect_preview(uri).map(|preview| match preview {
+            Some(_) => EnvironmentKind::Preview,
+            None => EnvironmentKind::Production,
+        })
     }
 
     /// Whether a redirect URI belongs to the environment an API host's path
@@ -149,11 +168,12 @@ impl Client {
         let by_hand = self.row.redirect_uris.iter().any(|r| is(r));
         match preview {
             None => {
-                by_hand || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.env == EnvironmentKind::Production)
+                by_hand
+                    || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.place.kind == EnvironmentKind::Production)
             }
             Some(environment) => {
                 (by_hand && is_loopback(uri))
-                    || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.environment_id == environment)
+                    || self.automatic.redirect.iter().any(|a| is(&a.uri) && a.place.environment_id == environment)
             }
         }
     }

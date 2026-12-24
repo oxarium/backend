@@ -489,8 +489,8 @@ pub(crate) fn redirect_of(ctx: &Ctx, client: &Client, asked: Option<&str>) -> Re
         .redirect
         .iter()
         .find(|a| match preview {
-            Some(environment) => a.environment_id == environment,
-            None => a.env == EnvironmentKind::Production,
+            Some(environment) => a.place.environment_id == environment,
+            None => a.place.kind == EnvironmentKind::Production,
         })
         .map(|a| a.uri.clone())
         .ok_or(Error::validation("The environment has no redirect URI"))

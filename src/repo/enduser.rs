@@ -489,17 +489,23 @@ pub async fn service_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<
     .await
 }
 
-/// Active custom domains of the project: (hostname, environment kind, environment, paths of
-/// the services mounted on the domain's service).
-pub async fn custom_hosts(
-    db: impl PgExecutor<'_>,
-    project_id: Uuid,
-) -> Result<Vec<(String, String, Uuid, Vec<String>)>, sqlx::Error> {
+/// An active custom domain of the project.
+#[derive(Clone, Debug, FromRow)]
+pub struct CustomHostRow {
+    pub hostname: String,
+    pub environment_id: Uuid,
+    pub environment_name: String,
+    pub environment_kind: String,
+    /// Paths of the services mounted on the domain's service.
+    pub mount_paths: Vec<String>,
+}
+
+pub async fn custom_hosts(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<CustomHostRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.hostname, e.kind, e.id, \
+        "SELECT d.hostname, e.id AS environment_id, e.name AS environment_name, e.kind AS environment_kind, \
                 ARRAY(SELECT m.config->'mount'->>'path' FROM service_runtimes m \
                        WHERE m.environment_id = d.environment_id AND m.config->'mount'->>'service' = s.name \
-                         AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) \
+                         AND m.config->'mount'->>'path' IS NOT NULL ORDER BY 1) AS mount_paths \
            FROM domains d JOIN environments e ON e.id = d.environment_id JOIN services s ON s.id = d.service_id \
           WHERE d.project_id = $1 AND d.status = 'active' AND d.redirect_to IS NULL ORDER BY d.hostname LIMIT 500",
     )
