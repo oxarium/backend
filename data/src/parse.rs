@@ -440,7 +440,7 @@ impl Stop {
 
 /// Percent-decoding, with `+` as a space (`parseQueryReplacePlus True`). A `%` that does not
 /// start a valid escape stays as it is.
-fn decode(text: &str) -> Result<String, ParseError> {
+pub fn decode(text: &str) -> Result<String, ParseError> {
     if !text.bytes().any(|b| b == b'%' || b == b'+') {
         return Ok(text.to_owned());
     }

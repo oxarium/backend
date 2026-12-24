@@ -146,8 +146,16 @@ pub fn plan_read(schema: &Schema, read: &Read<'_>, limits: &PlanLimits) -> Resul
     let mut counts = Counts { limits, values: 0, embeds: 0 };
     let mut node = build(schema, root, &read.query.select, &mut counts)?;
     attach(&mut node, read.query)?;
-    let mut w =
-        Writer { schema, limits, role: read.role, params: Vec::new(), aliases: 0, conditions: 0, placed: Vec::new() };
+    let mut w = Writer {
+        schema,
+        limits,
+        role: read.role,
+        params: Vec::new(),
+        aliases: 0,
+        conditions: 0,
+        placed: Vec::new(),
+        source: None,
+    };
     let sql = w.statement(&node, read.count)?;
     if w.params.len() > limits.max_values {
         return Err(too_many("parameters", limits.max_values));
@@ -742,6 +750,8 @@ struct Writer<'s, 'q> {
     /// parameters never hold more bytes than the request. By place, not by value: `a=eq.1&b=eq.1`
     /// and `a=eq.1&b=eq.2` stay one statement text.
     placed: Vec<(Place<'q>, String)>,
+    /// What the top level reads instead of its relation: a function's call (`rpc`).
+    source: Option<String>,
 }
 
 /// Where a parameter's value stands in the request: the address of the parsed value and which
@@ -802,7 +812,7 @@ impl<'q> Writer<'_, 'q> {
 
     fn statement(&mut self, node: &Node<'q>, count: Count) -> Result<String, PlanError> {
         let t = self.alias("t");
-        let table = self.table(node.rel);
+        let table = self.source.clone().unwrap_or_else(|| self.table(node.rel));
         if let Some(key) = count_key(node) {
             let k = self.param(key, oid::TEXT);
             let w = self.conditions(node, &t, None)?;
@@ -1162,6 +1172,8 @@ impl<'q> Writer<'_, 'q> {
 
 mod write;
 pub use write::{BODY_MAX, Body, Conflict, Write, WriteKind, plan_write, read_body};
+mod rpc;
+pub use rpc::{ArgValue, Call, Called, Shape, plan_call};
 
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use crate::schema::{Column, ForeignKey, Relation, RelationId, Schema};
+use crate::schema::{Arg, Column, ForeignKey, Function, Relation, RelationId, Returns, Schema};
 
 /// Schemas that are never exposed, whatever the setting says (besides `pg_*` and those the
 /// bootstrap superuser owns).
@@ -70,14 +70,53 @@ AND a.attnum OPERATOR(pg_catalog.=) x.attnum),
 AND a.attnum OPERATOR(pg_catalog.=) x.attnum)) ORDER BY k.conname) AS fks
     FROM pg_catalog.pg_constraint k
    WHERE k.contype OPERATOR(pg_catalog.=) 'f'
-     AND k.conrelid IN (SELECT attrelid FROM col) AND k.confrelid IN (SELECT attrelid FROM col))
+     AND k.conrelid IN (SELECT attrelid FROM col) AND k.confrelid IN (SELECT attrelid FROM col)),
+f AS (
+  SELECT p.oid, s.nspname, p.proname, p.provolatile OPERATOR(pg_catalog.=) 'v' AS volatile, p.proretset,
+         p.prorettype, rt.typrelid, p.pronargdefaults,
+         COALESCE(p.proallargtypes, p.proargtypes::pg_catalog.oid[]) AS types, p.proargmodes AS modes,
+         p.proargnames AS names
+    FROM pg_catalog.pg_proc p
+    JOIN s ON s.oid OPERATOR(pg_catalog.=) p.pronamespace
+    JOIN pg_catalog.pg_type rt ON rt.oid OPERATOR(pg_catalog.=) p.prorettype
+   WHERE p.prokind OPERATOR(pg_catalog.=) 'f'
+     AND EXISTS (SELECT FROM pg_catalog.aclexplode(p.proacl) a
+                  WHERE a.privilege_type OPERATOR(pg_catalog.=) 'EXECUTE'
+                    AND a.grantee OPERATOR(pg_catalog.=) (SELECT o.oid FROM pg_catalog.pg_roles o \
+WHERE o.rolname OPERATOR(pg_catalog.=) $1))
+     AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
+                      WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass
+                        AND d.objid OPERATOR(pg_catalog.=) p.oid AND d.deptype OPERATOR(pg_catalog.=) 'e'))
 SELECT pg_catalog.json_build_object(
   'relations', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
                   'oid', r.oid::pg_catalog.int8, 'schema', r.nspname, 'name', r.relname, 'columns', col.cols,
                   'unique', COALESCE(uq.keys, '[]'::pg_catalog.json)) ORDER BY r.nspname, r.relname)
                  FROM r JOIN col ON col.attrelid OPERATOR(pg_catalog.=) r.oid
                  LEFT JOIN uq ON uq.indrelid OPERATOR(pg_catalog.=) r.oid), '[]'::pg_catalog.json),
-  'foreign_keys', COALESCE((SELECT fks FROM fk), '[]'::pg_catalog.json))::pg_catalog.text";
+  'foreign_keys', COALESCE((SELECT fks FROM fk), '[]'::pg_catalog.json),
+  'functions', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
+      'schema', f.nspname, 'name', f.proname, 'volatile', f.volatile, 'set', f.proretset,
+      'returns', f.prorettype::pg_catalog.int8, 'relation', f.typrelid::pg_catalog.int8, 'defaults', f.pronargdefaults,
+      'of_table', EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) f.typrelid \
+AND c.relkind OPERATOR(pg_catalog.<>) 'c'),
+      'args', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_array(COALESCE(f.names[i], ''), \
+f.types[i]::pg_catalog.int8) ORDER BY i)
+                          FROM pg_catalog.generate_subscripts(f.types, 1) i
+                         WHERE COALESCE(f.modes[i], 'i') IN ('i', 'b', 'v')), '[]'::pg_catalog.json),
+      'columns', COALESCE(CASE WHEN f.typrelid OPERATOR(pg_catalog.<>) 0 THEN
+          (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(a.attname, a.atttypid::pg_catalog.int8, \
+t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY a.attnum)
+             FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid
+            WHERE a.attrelid OPERATOR(pg_catalog.=) f.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 \
+AND NOT a.attisdropped)
+        ELSE
+          (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(f.names[i], f.types[i]::pg_catalog.int8, \
+t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY i)
+             FROM pg_catalog.generate_subscripts(f.types, 1) i
+             JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) f.types[i]
+            WHERE f.modes[i] IN ('o', 'b', 't'))
+        END, '[]'::pg_catalog.json)) ORDER BY f.nspname, f.proname, f.oid)
+     FROM f), '[]'::pg_catalog.json))::pg_catalog.text";
 
 /// The `statement_timeout` that each of the three roles sets for itself (`ALTER ROLE … SET`, in this
 /// database or in all), as one JSON object `{role: value}`; a role without one is left out.
@@ -137,7 +176,31 @@ pub fn exposed(schemas: &[String]) -> Vec<String> {
 struct Loaded {
     relations: Vec<LoadedRelation>,
     foreign_keys: Vec<LoadedKey>,
+    #[serde(default)]
+    functions: Vec<LoadedFunction>,
 }
+
+#[derive(Deserialize)]
+struct LoadedFunction {
+    schema: String,
+    name: String,
+    volatile: bool,
+    set: bool,
+    returns: u32,
+    /// The relation of its row type (`pg_type.typrelid`), 0 for none.
+    relation: u32,
+    defaults: usize,
+    /// Its rows are those of a table or view (not of a composite type).
+    #[serde(default)]
+    of_table: bool,
+    /// `[name, type oid]` of each input argument.
+    args: Vec<(String, u32)>,
+    /// The columns of its rows (a composite type's, or the `OUT` / `TABLE` arguments).
+    columns: Vec<(Option<String>, u32, u32, bool)>,
+}
+
+/// `void`
+const VOID: u32 = 2278;
 
 #[derive(Deserialize)]
 struct LoadedRelation {
@@ -174,6 +237,42 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
             by_oid.insert(r.oid, id);
         }
     }
+    for f in loaded.functions {
+        let returns = if f.returns == VOID && !f.set {
+            Returns::Void
+        } else if let Some(&id) = by_oid.get(&f.relation) {
+            Returns::Rows { relation: id }
+        } else if f.of_table {
+            // Rows of a relation the role may not read: not callable for it.
+            continue;
+        } else if !f.columns.is_empty() {
+            let columns = f
+                .columns
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, type_oid, array_oid, variable_length))| Column {
+                    name: name.filter(|n| !n.is_empty()).unwrap_or_else(|| format!("column{}", i + 1)),
+                    type_oid,
+                    array_oid,
+                    variable_length,
+                })
+                .collect();
+            let shape = Relation { schema: f.schema.clone(), name: f.name.clone(), columns, unique: Vec::new() };
+            Returns::Rows { relation: schema.add_shape(shape) }
+        } else {
+            Returns::Scalar { type_oid: f.returns }
+        };
+        let args = f.args.into_iter().map(|(name, type_oid)| Arg { name, type_oid }).collect();
+        schema.add_function(Function {
+            schema: f.schema,
+            name: f.name,
+            args,
+            defaults: f.defaults,
+            volatile: f.volatile,
+            set: f.set,
+            returns,
+        });
+    }
     for k in loaded.foreign_keys {
         let (Some(&from), Some(&to)) = (by_oid.get(&k.from), by_oid.get(&k.to)) else { continue };
         // A key over a column the role may not read is left out by `add_foreign_key`.
@@ -192,7 +291,7 @@ pub fn build(json: &[u8]) -> Result<Schema, serde_json::Error> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{build, exposed, statement_timeout_ms, timeout_ms};
+    use super::{Returns, build, exposed, statement_timeout_ms, timeout_ms};
 
     #[test]
     fn role_timeouts_are_read_as_postgres_reads_them() {
@@ -229,6 +328,35 @@ mod tests {
         assert_eq!(s.foreign_keys().len(), 1, "keys over unreadable columns or other relations are left out");
         assert_eq!(s.foreign_keys()[0].name, "posts_author_id_fkey");
         assert!(build(b"{}").is_err());
+    }
+
+    #[test]
+    fn functions_return_nothing_a_value_or_rows() {
+        let json = br#"{"relations": [
+            {"oid": 10, "schema": "api", "name": "authors", "columns": [["id", 20, 1016, false]], "unique": [["id"]]}],
+          "foreign_keys": [],
+          "functions": [
+            {"schema": "api", "name": "ping", "volatile": true, "set": false, "returns": 2278, "relation": 0,
+             "defaults": 0, "args": [], "columns": []},
+            {"schema": "api", "name": "add", "volatile": false, "set": false, "returns": 23, "relation": 0,
+             "defaults": 1, "args": [["a", 23], ["b", 23]], "columns": []},
+            {"schema": "api", "name": "authors_of", "volatile": false, "set": true, "returns": 99, "relation": 10,
+             "defaults": 0, "args": [["n", 25]], "columns": [["id", 20, 1016, false], ["secret", 25, 1009, true]]},
+            {"schema": "api", "name": "pairs", "volatile": false, "set": true, "returns": 2249, "relation": 0,
+             "defaults": 0, "args": [], "columns": [["x", 23, 1007, false], [null, 25, 1009, true]]},
+            {"schema": "api", "name": "closed_rows", "volatile": false, "set": true, "returns": 98, "relation": 77, "of_table": true,
+             "defaults": 0, "args": [], "columns": [["id", 20, 1016, false]]}]}"#;
+        let s = build(json).unwrap();
+        assert_eq!(s.functions("api", "ping").next().unwrap().returns, Returns::Void);
+        let add = s.functions("api", "add").next().unwrap();
+        assert_eq!((add.returns.clone(), add.args.len(), add.defaults), (Returns::Scalar { type_oid: 23 }, 2, 1));
+        let authors = s.find("api", "authors").unwrap();
+        assert_eq!(s.functions("api", "authors_of").next().unwrap().returns, Returns::Rows { relation: authors });
+        let Returns::Rows { relation } = s.functions("api", "pairs").next().unwrap().returns else { panic!() };
+        let names: Vec<&str> = s.relation(relation).columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["x", "column2"]);
+        assert!(s.find("api", "pairs").is_none(), "a function's rows are no relation by name");
+        assert!(s.functions("api", "closed_rows").next().is_none(), "rows of a closed table: not callable");
     }
 
     #[test]

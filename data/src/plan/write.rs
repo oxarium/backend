@@ -119,8 +119,16 @@ pub fn plan_write(schema: &Schema, write: &Write<'_>, limits: &PlanLimits) -> Re
     if !matches!(write.kind, WriteKind::Insert { .. }) && (node.limit.is_some() || node.offset.is_some()) {
         return Err(refuse(400, "PGRST100", "limit and offset are not supported on an update or a delete".to_owned()));
     }
-    let mut w =
-        Writer { schema, limits, role: write.role, params: Vec::new(), aliases: 0, conditions: 0, placed: Vec::new() };
+    let mut w = Writer {
+        schema,
+        limits,
+        role: write.role,
+        params: Vec::new(),
+        aliases: 0,
+        conditions: 0,
+        placed: Vec::new(),
+        source: None,
+    };
     let sql = w.write_statement(&node, write)?;
     if w.params.len() > limits.max_values {
         return Err(too_many("parameters", limits.max_values));

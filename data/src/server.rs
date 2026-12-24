@@ -23,7 +23,9 @@ use tokio::time::Instant;
 
 use crate::cache::{self, Cache};
 use crate::parse::{Limits, parse_query};
-use crate::plan::{Conflict, Count, PlanLimits, Read, Role, Write, WriteKind, plan_read, plan_write};
+use crate::plan::{
+    ArgValue, Call, Conflict, Count, PlanLimits, Read, Role, Shape, Write, WriteKind, plan_call, plan_read, plan_write,
+};
 use crate::pool::{Dial, Pool, Room};
 use crate::report::Report;
 use crate::revocations::Revocations;
@@ -306,7 +308,16 @@ impl<C: Connect> Service<C> {
         let target = routes.target(&host, path).ok_or_else(not_found)?;
         let served = target.served.clone();
         *db_ref = Some(served.db.db_ref.clone());
-        let relation = relation_of(target.rest).ok_or_else(not_found)?;
+        // `/rpc/<function>`, else `/<relation>`.
+        let function = target.rest.strip_prefix("/rpc/").map(|f| relation_of(&format!("/{f}")).ok_or_else(not_found));
+        let function = function.transpose()?;
+        let relation = match &function {
+            Some(_) => String::new(),
+            None => relation_of(target.rest).ok_or_else(not_found)?,
+        };
+        if function.is_some() && method != Method::GET && method != Method::HEAD && method != Method::POST {
+            return Err(error(StatusCode::METHOD_NOT_ALLOWED, "PGRST117", "Unsupported HTTP method".to_owned()));
+        }
         let writes = if method == Method::GET || method == Method::HEAD {
             false
         } else if method == Method::POST || method == Method::PATCH || method == Method::DELETE {
@@ -347,7 +358,40 @@ impl<C: Connect> Service<C> {
             Role::Service => (&cache.service_role, cache.timeouts.service_role, USER_TIMEOUT_MS),
         };
 
-        let mut query = parse_query(uri.query().unwrap_or(""), &self.parse_limits).map_err(|e| {
+        // A call by GET: the parameters named like an argument of the function are its arguments.
+        let mut get_args: Vec<(String, ArgValue)> = Vec::new();
+        let query_text = match &function {
+            Some(name) if !writes => {
+                let names: Vec<&str> = schema_cache
+                    .functions(&schema, name)
+                    .flat_map(|f| f.args.iter().map(|a| a.name.as_str()))
+                    .collect();
+                let mut rest = Vec::new();
+                for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    let key = crate::parse::decode(k)
+                        .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+                    if !key.is_empty() && names.contains(&key.as_str()) {
+                        let value = crate::parse::decode(v)
+                            .map_err(|e| error_with(StatusCode::BAD_REQUEST, e.code, e.message, e.details))?;
+                        // A repeated one is an array.
+                        match get_args.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, ArgValue::Json(Value::Array(items)))) => items.push(Value::String(value)),
+                            Some((_, first)) => {
+                                let ArgValue::Text(text) = std::mem::replace(first, ArgValue::Null) else { continue };
+                                *first = ArgValue::Json(Value::Array(vec![Value::String(text), Value::String(value)]));
+                            }
+                            None => get_args.push((key, ArgValue::Text(value))),
+                        }
+                    } else {
+                        rest.push(pair);
+                    }
+                }
+                rest.join("&")
+            }
+            _ => uri.query().unwrap_or("").to_owned(),
+        };
+        let mut query = parse_query(&query_text, &self.parse_limits).map_err(|e| {
             let status = if e.code == RANGE_CODE { StatusCode::RANGE_NOT_SATISFIABLE } else { StatusCode::BAD_REQUEST };
             error_with(status, e.code, e.message, e.details)
         })?;
@@ -378,7 +422,43 @@ impl<C: Connect> Service<C> {
             error_full(status, e.code, e.message, e.details, e.hint)
         };
         let representation = prefer(headers, "return=representation");
-        let plan = if writes {
+        let mut called = None;
+        let plan = if let Some(name) = &function {
+            let raw = body.as_deref().filter(|b| !b.iter().all(u8::is_ascii_whitespace));
+            let mut args = get_args;
+            let text = match raw {
+                Some(bytes) => {
+                    let value: Value = serde_json::from_slice(bytes)
+                        .map_err(|_| error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned()))?;
+                    if let Value::Object(map) = value {
+                        for (k, v) in map {
+                            args.push((k, if v.is_null() { ArgValue::Null } else { ArgValue::Json(v) }));
+                        }
+                    }
+                    Some(
+                        std::str::from_utf8(bytes).map_err(|_| {
+                            error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned())
+                        })?,
+                    )
+                }
+                None if writes => Some("{}"),
+                None => None,
+            };
+            let call = Call {
+                schema: &schema,
+                name,
+                args: &args,
+                body: text,
+                single_object: prefer(headers, "params=single-object"),
+                query: &query,
+                count,
+                role,
+            };
+            let crate::plan::Called { plan, shape, volatile } =
+                plan_call(schema_cache, &call, &limits).map_err(refused)?;
+            called = Some((shape, volatile));
+            plan
+        } else if writes {
             let columns = query.columns.as_deref();
             let read = |array| crate::plan::read_body(body.as_deref().unwrap_or_default(), columns, array);
             let insert_body;
@@ -428,7 +508,8 @@ impl<C: Connect> Service<C> {
             statement_timeout_ms: timeout_ms,
             search_path: &search_path,
             work_mem: "4MB",
-            read_only: !writes,
+            // A call runs read-only unless it is a POST of a volatile function.
+            read_only: called.map_or(!writes, |(_, volatile)| !(writes && volatile)),
         };
         let types: Vec<u32> = plan.params.iter().map(|p| p.type_oid).collect();
         let values: Vec<Option<&[u8]>> = plan.params.iter().map(|p| Some(p.value.as_bytes())).collect();
@@ -438,7 +519,7 @@ impl<C: Connect> Service<C> {
             sql: &plan.sql,
             types: &types,
             params: &values,
-            write: writes,
+            write: called.map_or(writes, |(_, volatile)| writes && volatile),
             queue: started + QUEUE_WAIT,
             deadline: started + Duration::from_millis(timeout_ms) + CANCEL_AFTER,
         };
@@ -467,7 +548,11 @@ impl<C: Connect> Service<C> {
         if let Err(e) = &ran.outcome.answered {
             return Err(server_error(e, role));
         }
-        let offset = if writes { 0 } else { query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value) };
+        let offset = if writes && called.is_none() {
+            0
+        } else {
+            query.offset.iter().find(|o| o.path.is_empty()).map_or(0, |o| o.value)
+        };
         let page = rows_body(&ran.outcome.rows, offset).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -475,6 +560,9 @@ impl<C: Connect> Service<C> {
                 "the database answered what the plan did not ask".into(),
             )
         })?;
+        if let Some((shape, _)) = called {
+            return call_answer(method, shape, page, media);
+        }
         if writes {
             let merged = method == Method::POST && prefer(headers, "resolution=merge-duplicates");
             return write_answer(method, representation, merged, page, media);
@@ -695,6 +783,46 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
     if let Some(to) = to {
         query.limit.push(crate::parse::Scoped { path: Vec::new(), value: to.saturating_sub(from) });
     }
+}
+
+/// The answer of a call: nothing (`204`), the one value or row itself, or the rows.
+fn call_answer(method: &Method, shape: Shape, page: Page, media: Media) -> Result<Answer, Answer> {
+    let body = match shape {
+        Shape::Void => {
+            let mut answer = Response::new(Full::new(Bytes::new()));
+            *answer.status_mut() = StatusCode::NO_CONTENT;
+            return Ok(answer);
+        }
+        // The array of one without its brackets; `null` when there was no row.
+        Shape::One if page.rows == 1 && page.body.len() > 2 => page.body.slice(1..page.body.len() - 1),
+        Shape::One => Bytes::from_static(b"null"),
+        Shape::Many => match media {
+            Media::Json => page.body,
+            Media::Object => {
+                if page.rows != 1 {
+                    return Err(error_with(
+                        StatusCode::NOT_ACCEPTABLE,
+                        "PGRST116",
+                        "Cannot coerce the result to a single JSON object".to_owned(),
+                        Some(format!("The result contains {} rows", page.rows)),
+                    ));
+                }
+                page.body.slice(1..page.body.len() - 1)
+            }
+        },
+    };
+    let content_type = if shape == Shape::Many && media == Media::Object {
+        "application/vnd.pgrst.object+json; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    let mut answer = Response::new(Full::new(if *method == Method::HEAD { Bytes::new() } else { body }));
+    let h = answer.headers_mut();
+    h.insert("content-type", HeaderValue::from_static(content_type));
+    if let Ok(v) = HeaderValue::from_str(&page.range) {
+        h.insert("content-range", v);
+    }
+    Ok(answer)
 }
 
 /// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
