@@ -55,6 +55,8 @@ pub struct Databases {
     pub routes_dirty: controller::RoutesDirty,
     /// Post-commit routes-generation bumps, shared by concurrent changes.
     pub bumper: crate::coalesce::Coalescer,
+    /// Every database's spec named the configured backup storage.
+    pub storage_agreed: storage::Agreed,
 }
 
 impl Databases {
@@ -72,6 +74,7 @@ impl Databases {
             cursor: std::sync::Mutex::new(None),
             routes_dirty: controller::RoutesDirty::default(),
             bumper: crate::coalesce::Coalescer::default(),
+            storage_agreed: storage::Agreed::default(),
         })
     }
 }

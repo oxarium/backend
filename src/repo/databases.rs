@@ -1376,6 +1376,33 @@ pub async fn on_node(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<Vec<Uuid>
     .await
 }
 
+/// Databases with an instance whose spec backs up somewhere else than `place` (`db::spec::place`;
+/// `None`: nowhere) under `databases_prefix`.
+pub async fn backed_up_elsewhere(
+    db: impl PgExecutor<'_>,
+    place: Option<&Value>,
+    databases_prefix: &str,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT d.id FROM databases d WHERE d.status <> 'deleting' AND EXISTS (\
+           SELECT 1 FROM instances i WHERE i.database_id = d.id AND i.spec #> '{backup,storage}' IS DISTINCT FROM \
+             $1::jsonb || jsonb_build_object('prefix', $2 || d.id::text || '/')) \
+         ORDER BY d.id LIMIT $3",
+    )
+    .bind(place)
+    .bind(databases_prefix)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Its backups go to another place from now on.
+pub async fn backup_place_changed(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET backup_since = now() WHERE id = $1").bind(id).execute(db).await?;
+    Ok(())
+}
+
 pub async fn instances_of(conn: &mut PgConnection, database_id: Uuid) -> Result<Vec<DbInstanceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, node_id, volume_id, generation, desired_state, state, state_generation, message, address, spec, \

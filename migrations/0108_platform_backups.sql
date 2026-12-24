@@ -40,6 +40,10 @@ CREATE TABLE platform_installation (
 );
 INSERT INTO platform_installation DEFAULT VALUES;
 
+-- Since when a database's backups go where they go now, when that came or changed after the
+-- database was made (db/storage.rs); its first backup there has 26 hours before anybody is alerted.
+ALTER TABLE databases ADD COLUMN backup_since timestamptz;
+
 -- recover (self-host.md "Getting a server back"): a database that no backup in the bucket can
 -- bring back says so instead of waiting in the restore queue.
 ALTER TABLE databases DROP CONSTRAINT databases_status_message_check;

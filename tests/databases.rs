@@ -22,8 +22,10 @@ use common::router::{FakeRouter, pg_database, pg_role};
 use common::s3::{BUCKET, FakeS3};
 use common::{Auth, Fleet, Resp, TestApp, User};
 use http::StatusCode;
+use oxarium_backend::config::BackupStorage;
 use oxarium_backend::db::controller;
 use oxarium_backend::fleet::{health, scheduler};
+use oxarium_backend::password::PasswordService;
 use oxarium_backend::state::AppState;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -4934,6 +4936,71 @@ async fn without_a_bucket_databases_run_and_have_no_backups() {
     c.drop_test_databases().await;
 }
 
+/// The bucket that comes later (`oxa settings storage`, then a restart) is used by the databases
+/// that exist, and so is the one after that.
+#[tokio::test]
+async fn databases_follow_the_bucket_that_comes_later() {
+    use oxarium_backend::db::storage::follow;
+    let c = Cluster::start_with(|env| env.retain(|k, _| !k.starts_with("BACKUP_S3_"))).await;
+    let app = &c.app;
+    let (_, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "later").await;
+    let id = uuid_at(&c.ready_db(&c.owner.auth, prod).await, "/id");
+    // The control plane as it starts again with this bucket, or without one.
+    let started = |bucket: Option<&'static str>| async move {
+        let mut config = app.state.config.clone();
+        config.databases.backup = bucket.map(|bucket| BackupStorage {
+            endpoint: "https://s3.example.com".to_owned(),
+            region: "auto".to_owned(),
+            bucket: bucket.to_owned(),
+            access_key_id: "test-access-key".to_owned(),
+            secret_access_key: "test-secret-key-0123456789".to_owned(),
+            force_path_style: true,
+            prefix: "here/".to_owned(),
+        });
+        let passwords = PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+        AppState::new(config, app.db.clone(), passwords).await.unwrap()
+    };
+    let generation = || async {
+        sqlx::query_scalar::<_, i64>("SELECT max(generation) FROM instances WHERE database_id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    };
+
+    let bare = generation().await;
+    follow(&started(None).await).await;
+    assert_eq!(generation().await, bare, "nothing to follow yet");
+    let first = started(Some("first")).await;
+    follow(&first).await;
+    let expected = json!({
+        "endpoint": "https://s3.example.com", "region": "auto", "bucket": "first",
+        "prefix": format!("here/databases/{id}/"), "access_key_id": "test-access-key", "force_path_style": true,
+    });
+    let spec = c.spec_backup(id).await;
+    assert_eq!((&spec["mode"], &spec["storage"]), (&json!("daily"), &expected), "{spec}");
+    let told = generation().await;
+    assert!(told > bare, "its agent is told");
+    follow(&started(Some("first")).await).await;
+    assert_eq!(generation().await, told, "a restart changes nothing");
+
+    // Its first backup there has 26 hours, however old the database is.
+    sqlx::query("UPDATE databases SET created_at = now() - interval '9 days'").execute(&app.owner_db).await.unwrap();
+    assert!(database_alerts(&first).await.is_empty());
+    sqlx::query("UPDATE databases SET backup_since = now() - interval '27 hours'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    assert!(database_alerts(&first).await[0].ends_with("has no backup newer than 26 hours"));
+
+    follow(&started(Some("second")).await).await;
+    assert_eq!(c.spec_backup(id).await["storage"]["bucket"], "second");
+    // Taken away: what cannot be archived must not stay on the disk.
+    follow(&started(None).await).await;
+    assert_eq!(c.spec_backup(id).await, Value::Null);
+    c.drop_test_databases().await;
+}
+
 /// Backup downloads (database.md "Retention by plan"): a throwaway restore of
 /// the backup dumps it to a presigned URL; the link is handed out only from
 /// the download itself, admin+ only, one at a time and three a day.
@@ -6021,7 +6088,7 @@ async fn recover_ends_operations_queues_their_databases_and_passes_over_one_with
 #[tokio::test]
 async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
     use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
-    use oxarium_backend::platform_backup::{RecoveryKey, epoch, recover};
+    use oxarium_backend::platform_backup::{RecoveryKey, recover};
     let pg_dump = std::env::var_os("PG_DUMP")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/usr/lib/postgresql/18/bin/pg_dump".into());
@@ -6091,7 +6158,7 @@ async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
     };
     assert!(superseded(c.app.db.clone()).await);
     assert!(!superseded(other.db.clone()).await);
-    epoch::stop_archiving(&c.app.state).await;
+    oxarium_backend::db::storage::follow(&c.app.state).await;
     assert_eq!(c.spec_backup(id).await, Value::Null, "the superseded server's databases archive nothing");
     std::fs::remove_dir_all(&dir).unwrap();
     c.drop_test_databases().await;
