@@ -320,6 +320,9 @@ async fn open(state: &AppState, db_ref: &str) -> DbResult<Wire> {
     wire.startup(&[("user", &user), ("database", DATABASE_NAME), ("application_name", "oxarium-platform")], None)
         .await
         .map_err(|e| DbError::Unavailable(e.to_string()))?;
+    // The DB router gives a platform session a server connection of its own for as long as it lives, so a
+    // statement named on it stays there: each is parsed and planned once, not at every call.
+    wire.name_statements();
     Ok(wire)
 }
 
@@ -444,6 +447,12 @@ impl Conn {
 
     pub async fn rollback(&mut self) -> DbResult<()> {
         self.single("ROLLBACK", Vec::new()).await.map(|_| ())
+    }
+
+    /// Parse messages sent on this connection, and the statements it holds
+    /// named (tests count them).
+    pub fn statements(&self) -> (u64, usize) {
+        self.wire.as_ref().map_or((0, 0), |wire| (wire.parses(), wire.named()))
     }
 }
 

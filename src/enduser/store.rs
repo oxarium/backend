@@ -2124,7 +2124,7 @@ pub async fn gotrue_user(
 
 /// The query of [`gotrue_user`]: `$1` sub, `$2` session, `$3` project,
 /// `$4` at a preview.
-fn gotrue_user_sql() -> String {
+pub fn gotrue_user_sql() -> String {
     format!(
         "SELECT jsonb_build_object('user', {user}, 'banned', {PERSON_STATUS} = 'banned' OR NOT ({act})) \
            FROM auth_private.sessions s JOIN auth.users u ON u.id = s.user_id \

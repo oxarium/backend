@@ -12,6 +12,7 @@
 //! while reading. That is a few hundred lines on top of the wire format.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -158,6 +159,111 @@ pub struct PgConn<S> {
     pub parameters: HashMap<String, String>,
     /// As of the last ReadyForQuery a [`PgConn::pipeline`] read.
     pub tx_status: TxStatus,
+    /// The statements [`PgConn::pipeline`] names on this connection, once
+    /// [`PgConn::name_statements`] turned that on.
+    named: Option<Named>,
+    /// Parse messages [`PgConn::pipeline`] sent (tests count them).
+    parses: u64,
+}
+
+/// Names a connection keeps at most: the least recently used one is closed
+/// when another is made.
+pub const NAMED_MAX: usize = 32;
+/// Texts seen once that are remembered, by a hash, to be named at their
+/// second use.
+const SEEN_MAX: usize = 256;
+
+/// The named statements of one connection. A name lives on its server
+/// connection only: nothing here outlives it or goes to another one.
+#[derive(Default)]
+struct Named {
+    /// A statement's text → its name's number and its last use.
+    names: HashMap<String, (u64, u64)>,
+    /// Hashes of texts used once, with that use. A collision only names a
+    /// text one use early.
+    seen: HashMap<u64, u64>,
+    /// Names whose Close was not confirmed: closed again first in the next
+    /// pipeline (closing a name that does not exist is no error).
+    closing: Vec<u64>,
+    /// Counts uses: what "least recently" compares.
+    clock: u64,
+    /// The last number a name got; numbers are never used twice.
+    last: u64,
+}
+
+/// What [`Named::take`] decided for one statement.
+enum Use {
+    /// Its name exists: Bind only.
+    Bound(u64),
+    /// Second use: Parse under this new name (after closing the evicted one).
+    Make { name: u64, evicted: Option<u64> },
+    /// First use: unnamed, as without names.
+    Once,
+}
+
+impl Named {
+    fn take(&mut self, sql: &str) -> Use {
+        self.clock += 1;
+        let clock = self.clock;
+        if let Some((name, used)) = self.names.get_mut(sql) {
+            *used = clock;
+            return Use::Bound(*name);
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        sql.hash(&mut hasher);
+        let hash = hasher.finish();
+        if self.seen.remove(&hash).is_none() {
+            if self.seen.len() >= SEEN_MAX
+                && let Some(oldest) = self.seen.iter().min_by_key(|(_, used)| **used).map(|(hash, _)| *hash)
+            {
+                self.seen.remove(&oldest);
+            }
+            self.seen.insert(hash, clock);
+            return Use::Once;
+        }
+        let mut evicted = None;
+        if self.names.len() >= NAMED_MAX
+            && let Some(oldest) = self.names.iter().min_by_key(|(_, (_, used))| *used).map(|(sql, _)| sql.clone())
+        {
+            evicted = self.names.remove(&oldest).map(|(name, _)| name);
+        }
+        self.last += 1;
+        self.names.insert(sql.to_owned(), (self.last, clock));
+        Use::Make { name: self.last, evicted }
+    }
+
+    /// Forgets a name whose Parse did not complete.
+    fn forget(&mut self, name: u64) {
+        self.names.retain(|_, (n, _)| *n != name);
+    }
+
+    /// Every name is in doubt: all are closed in the next pipeline and
+    /// forgotten here, and what was seen starts over.
+    fn reset(&mut self) {
+        let names = std::mem::take(&mut self.names);
+        self.closing.extend(names.into_values().map(|(name, _)| name));
+        self.seen.clear();
+    }
+}
+
+fn statement_name(name: u64) -> String {
+    format!("s{name}")
+}
+
+/// The server no longer has a name this connection made (`26000`), or a
+/// named statement's result changed its shape (`0A000` "cached plan must
+/// not change result type").
+fn names_in_doubt(err: &ServerError) -> bool {
+    err.code == "26000" || (err.code == "0A000" && err.message.contains("cached plan"))
+}
+
+/// A statement that opens or ends a transaction block: a pipeline with one
+/// is not run again.
+fn controls_transaction(sql: &str) -> bool {
+    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    ["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
 }
 
 fn put_cstr(out: &mut Vec<u8>, s: &str) {
@@ -257,7 +363,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
             out: Vec::new(),
             parameters: HashMap::new(),
             tx_status: TxStatus::Idle,
+            named: None,
+            parses: 0,
         }
+    }
+
+    /// From now on [`PgConn::pipeline`] names a statement at its second use
+    /// on this connection and then only binds it, so the server parses and
+    /// plans it once, not at every call. Its results carry no columns
+    /// (no Describe). For a connection that is the same server session for
+    /// as long as it lives, and whose statements come from the program.
+    pub fn name_statements(&mut self) {
+        self.named.get_or_insert_with(Named::default);
+    }
+
+    /// Parse messages [`PgConn::pipeline`] sent on this connection.
+    pub fn parses(&self) -> u64 {
+        self.parses
+    }
+
+    /// Named statements this connection holds.
+    pub fn named(&self) -> usize {
+        self.named.as_ref().map_or(0, |named| named.names.len())
     }
 
     pub fn into_inner(self) -> S {
@@ -464,26 +591,83 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
     /// answering more than `max_rows` rows is a protocol error (callers bound
     /// their queries with `LIMIT`). The first server error is returned after
     /// ReadyForQuery, so the connection stays usable.
+    ///
+    /// With [`PgConn::name_statements`]: when the server lost a name, all
+    /// names are forgotten, and a pipeline that ran as its own implicit
+    /// transaction (so nothing of it stayed) runs once more. Inside a
+    /// transaction block that is an error like any other.
     pub async fn pipeline(
         &mut self,
         statements: &[Statement<'_>],
         max_rows: usize,
     ) -> Result<Vec<StatementResult>, PgError> {
+        let started = self.tx_status;
+        match self.pipeline_once(statements, max_rows).await {
+            Err(PgError::Server(err)) if self.named.is_some() && names_in_doubt(&err) => {
+                if let Some(named) = &mut self.named {
+                    named.reset();
+                }
+                let alone = started == TxStatus::Idle
+                    && self.tx_status == TxStatus::Idle
+                    && !statements.iter().any(|s| controls_transaction(s.sql));
+                if alone { self.pipeline_once(statements, max_rows).await } else { Err(PgError::Server(err)) }
+            }
+            other => other,
+        }
+    }
+
+    async fn pipeline_once(
+        &mut self,
+        statements: &[Statement<'_>],
+        max_rows: usize,
+    ) -> Result<Vec<StatementResult>, PgError> {
         let mut out = Vec::with_capacity(256);
+        // The name each Parse makes (`None`: unnamed) and each Close ends, in order.
+        let mut parsed: Vec<Option<u64>> = Vec::with_capacity(statements.len());
+        let mut closed: Vec<u64> = Vec::new();
+        if let Some(named) = &mut self.named {
+            closed = std::mem::take(&mut named.closing);
+        }
+        for name in &closed {
+            Self::queue_close(&mut out, *name);
+        }
+        let describe = self.named.is_none();
         for statement in statements {
-            Self::queue_bound(&mut out, statement)?;
+            let decided = self.named.as_mut().map_or(Use::Once, |named| named.take(statement.sql));
+            match decided {
+                Use::Bound(name) => Self::queue_bound(&mut out, statement, &statement_name(name), describe)?,
+                Use::Make { name, evicted } => {
+                    if let Some(evicted) = evicted {
+                        Self::queue_close(&mut out, evicted);
+                        closed.push(evicted);
+                    }
+                    let text = statement_name(name);
+                    Self::queue_parse(&mut out, &text, statement.sql);
+                    parsed.push(Some(name));
+                    Self::queue_bound(&mut out, statement, &text, describe)?;
+                }
+                Use::Once => {
+                    Self::queue_parse(&mut out, "", statement.sql);
+                    parsed.push(None);
+                    Self::queue_bound(&mut out, statement, "", describe)?;
+                }
+            }
         }
         put_message(&mut out, b'S', &[]);
+        self.parses += parsed.len() as u64;
         self.send(&out).await?;
 
         let mut results: Vec<StatementResult> = Vec::with_capacity(statements.len());
         let mut current = StatementResult::default();
         let mut error: Option<ServerError> = None;
         let mut overflow = false;
+        let (mut parse_completes, mut close_completes) = (0usize, 0usize);
         loop {
             let msg = self.recv().await?;
             match msg.tag {
-                b'1' | b'2' | b'n' => {}
+                b'1' => parse_completes += 1,
+                b'3' => close_completes += 1,
+                b'2' | b'n' => {}
                 b'T' => current.columns = parse_row_description(&msg.body)?,
                 b'D' => {
                     if current.rows.len() >= max_rows {
@@ -505,15 +689,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
                     }
                 }
                 b'Z' => {
-                    self.tx_status = match msg.body.first() {
-                        Some(b'I') => TxStatus::Idle,
-                        Some(b'T') => TxStatus::InTransaction,
-                        _ => TxStatus::Failed,
-                    };
+                    self.set_tx_status(&msg.body);
                     break;
                 }
                 other => return Err(protocol(format!("unexpected message {:?}", char::from(other)))),
             }
+        }
+        // After an error the server skipped the rest: a name whose Parse did
+        // not complete does not exist, one whose Close did not still does.
+        // (A name made in a transaction that rolled back exists.)
+        if let Some(named) = &mut self.named {
+            for name in parsed.iter().skip(parse_completes).flatten() {
+                named.forget(*name);
+            }
+            named.closing.extend(closed.iter().skip(close_completes));
         }
         match error {
             Some(err) => Err(PgError::Server(Box::new(err))),
@@ -523,18 +712,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         }
     }
 
-    /// Queues Parse + Bind (text parameters and results) + Describe portal +
-    /// Execute (all rows) of one statement.
-    fn queue_bound(out: &mut Vec<u8>, statement: &Statement<'_>) -> Result<(), PgError> {
-        let count = u16::try_from(statement.params.len()).map_err(|_| protocol("too many parameters"))?;
-        let mut parse = Vec::with_capacity(statement.sql.len() + 8);
-        put_cstr(&mut parse, "");
-        put_cstr(&mut parse, statement.sql);
+    /// Queues Parse of `sql` as the statement `name` (`""`: unnamed); the
+    /// server infers the parameters' types.
+    fn queue_parse(out: &mut Vec<u8>, name: &str, sql: &str) {
+        let mut parse = Vec::with_capacity(sql.len() + name.len() + 8);
+        put_cstr(&mut parse, name);
+        put_cstr(&mut parse, sql);
         parse.extend_from_slice(&0u16.to_be_bytes());
         put_message(out, b'P', &parse);
+    }
+
+    /// Queues Close of the named statement `name`.
+    fn queue_close(out: &mut Vec<u8>, name: u64) {
+        let mut close = Vec::with_capacity(12);
+        close.push(b'S');
+        put_cstr(&mut close, &statement_name(name));
+        put_message(out, b'C', &close);
+    }
+
+    /// Queues Bind of the statement `name` (text parameters and results),
+    /// Describe portal when `describe`, and Execute (all rows).
+    fn queue_bound(out: &mut Vec<u8>, statement: &Statement<'_>, name: &str, describe: bool) -> Result<(), PgError> {
+        let count = u16::try_from(statement.params.len()).map_err(|_| protocol("too many parameters"))?;
         let mut bind = Vec::with_capacity(16 + statement.params.iter().flatten().map(|p| p.len() + 4).sum::<usize>());
         put_cstr(&mut bind, "");
-        put_cstr(&mut bind, "");
+        put_cstr(&mut bind, name);
         // No parameter format codes: all text.
         bind.extend_from_slice(&0u16.to_be_bytes());
         bind.extend_from_slice(&count.to_be_bytes());
@@ -552,7 +754,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConn<S> {
         bind.extend_from_slice(&1u16.to_be_bytes());
         bind.extend_from_slice(&0u16.to_be_bytes());
         put_message(out, b'B', &bind);
-        put_message(out, b'D', b"P\0");
+        if describe {
+            put_message(out, b'D', b"P\0");
+        }
         let mut exec = Vec::with_capacity(5);
         put_cstr(&mut exec, "");
         exec.extend_from_slice(&0u32.to_be_bytes());
@@ -828,6 +1032,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_statement_is_named_at_its_second_use() {
+        let mut named = Named::default();
+        assert!(matches!(named.take("SELECT 1"), Use::Once));
+        let Use::Make { name, evicted: None } = named.take("SELECT 1") else { panic!("second use: named") };
+        for _ in 0..8 {
+            assert!(matches!(named.take("SELECT 1"), Use::Bound(n) if n == name));
+        }
+        named.forget(name);
+        assert!(matches!(named.take("SELECT 1"), Use::Once), "a forgotten name starts over");
+    }
+
+    #[test]
+    fn the_least_recently_used_name_is_closed_at_32() {
+        let mut named = Named::default();
+        let texts: Vec<String> = (0..=NAMED_MAX).map(|i| format!("SELECT {i}")).collect();
+        let mut names = Vec::new();
+        for text in &texts[..NAMED_MAX] {
+            named.take(text);
+            let Use::Make { name, evicted: None } = named.take(text) else { panic!("{text}: named, none closed") };
+            names.push(name);
+        }
+        // The first one is used again: the second is now the least recently used.
+        assert!(matches!(named.take(&texts[0]), Use::Bound(n) if n == names[0]));
+        named.take(&texts[NAMED_MAX]);
+        let Use::Make { evicted, .. } = named.take(&texts[NAMED_MAX]) else { panic!("the 33rd is named") };
+        assert_eq!(evicted, Some(names[1]));
+        assert_eq!(named.names.len(), NAMED_MAX);
+        named.reset();
+        assert!(named.names.is_empty() && named.closing.len() == NAMED_MAX, "all closed in the next pipeline");
+        assert!(matches!(named.take(&texts[0]), Use::Once));
+    }
+
+    #[test]
+    fn transaction_control_is_recognised() {
+        for sql in ["BEGIN", "begin isolation level serializable", " COMMIT", "ROLLBACK", "SAVEPOINT a", "END"] {
+            assert!(controls_transaction(sql), "{sql}");
+        }
+        for sql in ["SELECT 1", "UPDATE t SET ended = true", "WITH b AS (SELECT 1) SELECT * FROM b"] {
+            assert!(!controls_transaction(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn error_fields() {

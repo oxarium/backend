@@ -2526,3 +2526,184 @@ async fn a_blocked_address_still_knows_the_apps_server() {
     assert_eq!(state.billing.secret_keys.len(), cached, "a made-up key was not looked up");
     site.stack.teardown().await;
 }
+
+/// Measures (not a check): planning against execution of `getUser`'s statement, as Postgres reports them.
+#[tokio::test]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn get_user_planning_and_execution() {
+    let site = site().await;
+    let r = site.sign_in(&site.a, "").await;
+    let claims = claims_of(r.body["access_token"].as_str().unwrap());
+    let (sub, session) =
+        (claims["sub"].as_str().unwrap().to_owned(), claims["session_id"].as_str().unwrap().to_owned());
+    let state = site.stack.app.state.clone();
+    let mut conn = oxarium_backend::enduser::connect(&state, site.stack.owner.workspace_id).await.unwrap();
+    let sql = format!("EXPLAIN (ANALYZE, SUMMARY) {}", oxarium_backend::enduser::store::gotrue_user_sql());
+    let params = vec![Some(sub), Some(session), Some(site.a_id.to_string()), Some("false".to_owned())];
+    println!("statement: {} bytes", sql.len());
+    for round in 0..5 {
+        let statement = oxarium_backend::db::pgwire::Statement { sql: &sql, params: params.clone() };
+        let results = conn.run(&[statement]).await.unwrap();
+        let lines: Vec<String> = results[0].rows.iter().filter_map(|row| row[0].clone()).collect();
+        let times: Vec<&String> = lines.iter().filter(|l| l.contains("Time")).collect();
+        println!("round {round}: {times:?}");
+    }
+    site.stack.teardown().await;
+}
+
+// ------------------------------------------------------------ named statements on a Workspace DB
+
+/// A platform connection to the site's Workspace DB, with the account and session of a sign-in at A.
+async fn platform(site: &Site) -> (oxarium_backend::wsdb::Conn, Uuid, Uuid) {
+    let r = site.sign_in(&site.a, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let claims = claims_of(r.body["access_token"].as_str().unwrap());
+    let sub = Uuid::parse_str(claims["sub"].as_str().unwrap()).unwrap();
+    let session = Uuid::parse_str(claims["session_id"].as_str().unwrap()).unwrap();
+    let conn = oxarium_backend::enduser::connect(&site.stack.app.state, site.stack.owner.workspace_id).await.unwrap();
+    (conn, sub, session)
+}
+
+/// The names the server holds for this connection.
+async fn held(conn: &mut oxarium_backend::wsdb::Conn) -> i64 {
+    let n: Value = conn.query_one("SELECT to_jsonb(count(*)) FROM pg_prepared_statements", vec![]).await.unwrap();
+    n.as_i64().unwrap()
+}
+
+/// Ten `getUser` on one connection: the statement is parsed twice (unnamed, then named), and bound
+/// only from then on.
+#[tokio::test]
+async fn get_user_is_parsed_twice_on_a_connection() {
+    let site = site().await;
+    let (mut conn, sub, session) = platform(&site).await;
+    let (before, _) = conn.statements();
+    for _ in 0..10 {
+        let user = oxarium_backend::enduser::store::gotrue_user(&mut conn, sub, session, site.a_id, false).await;
+        assert!(user.unwrap().is_some_and(|u| !u.banned));
+    }
+    let (after, named) = conn.statements();
+    assert_eq!(after - before, 2, "the first use unnamed, the second makes the name");
+    assert_eq!(held(&mut conn).await, named as i64, "the server holds the names this side knows");
+    site.stack.teardown().await;
+}
+
+/// One connection serves a production key and a preview key in turns, with the same named statement
+/// (and, after five runs, its generic plan): each sees only its own accounts. The preview rule is a
+/// setting read while the statement runs.
+#[tokio::test]
+async fn a_named_statement_keeps_production_and_preview_apart() {
+    use oxarium_backend::enduser::users::IN_VIEW;
+    use oxarium_backend::wsdb::preview_accounts_only;
+    let site = site().await;
+    // Ana signed in at production only: the preview's key does not see her account.
+    let (mut conn, _, _) = platform(&site).await;
+    let sql = format!(
+        "SELECT coalesce(jsonb_agg(c.user_id), '[]') FROM auth.consents c WHERE c.project_id = $1 AND {IN_VIEW}"
+    );
+    for round in 0..10 {
+        let production: Value = conn.query_one(&sql, oxarium_backend::params![site.a_id]).await.unwrap();
+        assert_eq!(production.as_array().map(Vec::len), Some(1), "production, round {round}: {production}");
+        let preview: Value =
+            preview_accounts_only(conn.query_one(&sql, oxarium_backend::params![site.a_id])).await.unwrap();
+        assert_eq!(preview, json!([]), "the preview, round {round}");
+    }
+    let plans: Value = conn
+        .query_one(
+            "SELECT to_jsonb(generic_plans + custom_plans) FROM pg_prepared_statements WHERE statement = $1",
+            oxarium_backend::params![sql],
+        )
+        .await
+        .unwrap();
+    assert_eq!(plans, json!(19), "named at the second of 20 runs");
+    site.stack.teardown().await;
+}
+
+/// A system migration changes a table and replaces a view under named statements: the next call
+/// answers right (a result of another shape is planned again).
+#[tokio::test]
+async fn a_named_statement_follows_a_migration() {
+    let site = site().await;
+    let (mut conn, sub, session) = platform(&site).await;
+    let mut admin = site.stack.admin().await;
+    sqlx::raw_sql(
+        "CREATE SCHEMA probe; GRANT USAGE ON SCHEMA probe TO PUBLIC; \
+         CREATE VIEW probe.shape AS SELECT 1 AS n; GRANT SELECT ON probe.shape TO PUBLIC",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let shape = oxarium_backend::wsdb::statement("SELECT * FROM probe.shape", vec![]);
+    for _ in 0..3 {
+        let user = oxarium_backend::enduser::store::gotrue_user(&mut conn, sub, session, site.a_id, false).await;
+        assert!(user.unwrap().is_some());
+        assert_eq!(conn.run(std::slice::from_ref(&shape)).await.unwrap()[0].rows, vec![vec![Some("1".to_owned())]]);
+    }
+    let (parses, named) = conn.statements();
+    assert_eq!(named, 2);
+    sqlx::raw_sql(
+        "ALTER TABLE auth.users ADD COLUMN probe integer; \
+         CREATE OR REPLACE VIEW probe.shape AS SELECT 2 AS n, 3 AS m",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let user = oxarium_backend::enduser::store::gotrue_user(&mut conn, sub, session, site.a_id, false).await;
+    assert_eq!(user.unwrap().map(|u| u.user["email"].clone()), Some(json!(EMAIL)));
+    let rows = conn.run(std::slice::from_ref(&shape)).await.unwrap().remove(0).rows;
+    assert_eq!(rows, vec![vec![Some("2".to_owned()), Some("3".to_owned())]], "the view's new shape");
+    assert!(conn.statements().0 > parses, "the changed shape was parsed again");
+    admin.close().await.ok();
+    site.stack.teardown().await;
+}
+
+/// At most 32 names a connection: the least recently used one is closed in the same pipeline.
+#[tokio::test]
+async fn a_connection_holds_at_most_32_names() {
+    let site = site().await;
+    let (mut conn, _, _) = platform(&site).await;
+    let texts: Vec<String> = (0..40).map(|i| format!("SELECT to_jsonb($1::int + {i})")).collect();
+    for _ in 0..3 {
+        for (i, text) in texts.iter().enumerate() {
+            let n: Value = conn.query_one(text, oxarium_backend::params![1]).await.unwrap();
+            assert_eq!(n, json!(i + 1), "{text}");
+        }
+    }
+    assert_eq!(conn.statements().1, oxarium_backend::db::pgwire::NAMED_MAX);
+    assert_eq!(held(&mut conn).await, 32, "the server holds no more");
+    site.stack.teardown().await;
+}
+
+/// An error in the middle of a pipeline: a name whose Parse was skipped is forgotten, and the next
+/// call is normal. A name the server lost (`DEALLOCATE ALL`) is made again without an error.
+#[tokio::test]
+async fn names_survive_an_error_and_a_lost_name() {
+    use oxarium_backend::wsdb::statement;
+    let site = site().await;
+    let (mut conn, _, _) = platform(&site).await;
+    let double = "SELECT to_jsonb($1::int * 2)";
+    let n: Value = conn.query_one(double, oxarium_backend::params![1]).await.unwrap();
+    assert_eq!(n, json!(2));
+    // Its second use would make the name, but the statement before it fails.
+    let failed =
+        conn.run(&[statement("SELECT to_jsonb(1 / 0)", vec![]), statement(double, oxarium_backend::params![2])]).await;
+    assert!(failed.is_err());
+    assert_eq!(conn.statements().1 as i64, held(&mut conn).await, "no name this side the server lacks");
+    for i in 0..3 {
+        let n: Value = conn.query_one(double, oxarium_backend::params![i]).await.unwrap();
+        assert_eq!(n, json!(i * 2));
+    }
+    // A name made before an error later in the same pipeline does exist.
+    let first = "SELECT to_jsonb($1::int + 100)";
+    conn.query_one::<Value>(first, oxarium_backend::params![1]).await.unwrap();
+    let failed =
+        conn.run(&[statement(first, oxarium_backend::params![1]), statement("SELECT to_jsonb(1 / 0)", vec![])]).await;
+    assert!(failed.is_err());
+    assert_eq!(conn.statements().1 as i64, held(&mut conn).await);
+    // The server forgets every name: the next call makes it again.
+    conn.execute("DEALLOCATE ALL", vec![]).await.unwrap();
+    let n: Value = conn.query_one(double, oxarium_backend::params![21]).await.unwrap();
+    assert_eq!(n, json!(42));
+    let n: Value = conn.query_one(first, oxarium_backend::params![1]).await.unwrap();
+    assert_eq!(n, json!(101));
+    site.stack.teardown().await;
+}
