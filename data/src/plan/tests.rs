@@ -435,7 +435,7 @@ fn a_body_is_one_object_or_objects_with_the_same_keys() {
     let many = read_body(br#"[{"name":"Ann","id":1},{"id":2,"name":"Bo"}]"#, None, true).unwrap();
     assert_eq!((many.keys.len(), many.array), (2, true));
     let e = read_body(br#"[{"name":"Ann"},{"id":2}]"#, None, true).unwrap_err();
-    assert_eq!((e.code, e.details), ("PGRST102", Some(serde_json::json!("All object keys must match"))));
+    assert_eq!((e.code, e.message.as_str()), ("PGRST102", "All object keys must match"));
     let named = read_body(br#"[{"name":"Ann"},{"id":2}]"#, Some(&["name".to_owned()]), true).unwrap();
     assert_eq!(named.keys, ["name"], "columns names what is read");
     for bad in [&b""[..], b"nope", b"1", b"[1]", b"\"x\""] {

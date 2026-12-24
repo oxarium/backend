@@ -25,6 +25,11 @@
       "reason": "The same hint, for an order."
     },
     {
+      "request": "GET /authors?select=id,nothing(id)",
+      "field": "body",
+      "reason": "PostgREST's hint names a relation with a similar name ('Perhaps you meant …'); oxa-data names none. Code, status, message and details are the same."
+    },
+    {
       "request": "GET /authors?id=nope.1",
       "field": "body",
       "reason": "PostgREST's parser (parser combinators) lists in details every token it would have taken where it stopped; oxa-data's says in its own words what it needed. Code, status, message and column are the same."
@@ -76,12 +81,8 @@
       "reason": "Not served yet: count=estimated."
     },
     {
-      "request": "POST /authors?select=id",
-      "reason": "Not served yet: writes (D3). oxa-data answers 405 PGRST117."
-    },
-    {
-      "request": "DELETE /authors?id=eq.1",
-      "reason": "Not served yet: writes (D3)."
+      "request": "DELETE /notes",
+      "reason": "By design: an update or a delete without a filter is refused for visitors (21000, as the safeupdate extension answers); PostgREST without it changes every row."
     }
   ]
 }

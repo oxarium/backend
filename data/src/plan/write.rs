@@ -82,7 +82,13 @@ pub fn read_body(bytes: &[u8], columns: Option<&[String]>, array_allowed: bool) 
                         if columns.is_none()
                             && (first.len() != o.len() || !first.iter().all(|k| o.contains_key(k))) =>
                     {
-                        return Err(invalid_body(Some("All object keys must match".to_owned())));
+                        return Err(PlanError {
+                            status: 400,
+                            code: "PGRST102",
+                            message: "All object keys must match".to_owned(),
+                            details: None,
+                            hint: None,
+                        });
                     }
                     Some(_) => {}
                 }

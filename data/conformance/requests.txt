@@ -215,6 +215,7 @@ POST /notes?columns=id,body&select=id,body,tag ## Prefer: return=representation 
 POST /notes ## body: {"id":10,"body":"again"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: {"id":10,"body":"ten merged"}
 POST /notes?select=id,body ## Prefer: return=representation,resolution=ignore-duplicates ## body: {"id":10,"body":"ignored"}
+POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: [{"id":21,"body":"new by merge"},{"id":2,"body":"second merged"}]
 POST /notes?on_conflict=tag&select=id,body,tag ## Prefer: return=representation,resolution=merge-duplicates ## body: {"id":17,"body":"by tag","tag":"t11"}
 POST /notes ## body: {"nope":1}
 POST /notes ## body: not json

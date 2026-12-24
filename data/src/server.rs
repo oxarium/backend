@@ -476,7 +476,8 @@ impl<C: Connect> Service<C> {
             )
         })?;
         if writes {
-            return write_answer(method, representation, page, media);
+            let merged = method == Method::POST && prefer(headers, "resolution=merge-duplicates");
+            return write_answer(method, representation, merged, page, media);
         }
         // As PostgREST: with a known total, a page that does not hold every row is partial, and one
         // that starts past the end cannot be given.
@@ -696,9 +697,21 @@ fn apply_range(query: &mut crate::parse::Query, (first, last): (u64, Option<u64>
     }
 }
 
-/// The answer of a write: `201` for an insert, else `200`, or `204` without the rows.
-fn write_answer(method: &Method, representation: bool, page: Page, media: Media) -> Result<Answer, Answer> {
-    let status = if *method == Method::POST {
+/// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
+/// merges), else `200`, or `204` without the rows; `Content-Range` `*/*` for an insert or a delete.
+fn write_answer(
+    method: &Method,
+    representation: bool,
+    merged: bool,
+    mut page: Page,
+    media: Media,
+) -> Result<Answer, Answer> {
+    if *method == Method::POST || *method == Method::DELETE {
+        page.range = "*/*".to_owned();
+    }
+    let status = if merged {
+        StatusCode::OK
+    } else if *method == Method::POST {
         StatusCode::CREATED
     } else if representation {
         StatusCode::OK
