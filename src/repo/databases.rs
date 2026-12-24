@@ -1158,20 +1158,21 @@ pub async fn route_sessions(conn: &mut PgConnection) -> Result<Vec<RouteSessionR
 
 // ------------------------------------------------------------------ routers
 
-/// A running DB router's `control` listener.
+/// The `control` listener of a node with a running DB router.
 #[derive(Clone, Debug, FromRow)]
 pub struct RouterEndpoint {
-    pub instance_id: Uuid,
+    /// Newest first. While a router is replaced there are two: both listen on the port
+    /// (`SO_REUSEPORT`), and either may answer.
+    pub instance_ids: Vec<Uuid>,
     pub advertise_address: String,
 }
 
 pub async fn running_routers(db: impl PgExecutor<'_>) -> Result<Vec<RouterEndpoint>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT i.id AS instance_id, n.advertise_address FROM instances i \
+        "SELECT array_agg(i.id ORDER BY i.id DESC) AS instance_ids, n.advertise_address FROM instances i \
          JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
-         WHERE w.spec->>'identity' = 'db-router' AND i.state = 'running' AND n.status <> 'removed' \
-           AND n.health IN ('healthy', 'suspect') \
-         ORDER BY i.id",
+         WHERE w.spec->>'identity' = 'db-router' AND n.status <> 'removed' AND n.health IN ('healthy', 'suspect') \
+         GROUP BY n.id HAVING bool_or(i.state = 'running') ORDER BY n.id",
     )
     .fetch_all(db)
     .await

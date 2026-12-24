@@ -2,8 +2,9 @@
 //! router"): TLS 1.3 with the control plane's own client certificate (fleet
 //! CA, SAN `urn:oxarium:control-plane`, 24 h, rotated in process), the
 //! router's service certificate verified by chain to the fleet CA plus the
-//! exact SAN URI `urn:oxarium:service:db-router:<instance_id>` of the router
-//! we dial (no hostname verification), then a one-line JSON preamble.
+//! exact SAN URI `urn:oxarium:service:db-router:<instance_id>` of a router
+//! placed on the node we dial (no hostname verification), then a one-line
+//! JSON preamble.
 
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -12,7 +13,7 @@ use std::time::Duration;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::json;
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt;
@@ -29,21 +30,27 @@ use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ROTATION_CHECK: Duration = Duration::from_secs(600);
+/// Pauses before the next try while a router that was just replaced still answers.
+const HANDOVER_PAUSES: [Duration; 4] =
+    [Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(400)];
 pub const PREAMBLE_MAX: usize = 1024;
 
-/// The name the verifier receives for a router: carries the expected
-/// instance id. SNI is off, so it never leaves the process.
-fn router_server_name(instance_id: Uuid) -> Option<ServerName<'static>> {
-    ServerName::try_from(format!("{instance_id}{ROUTER_NAME_SUFFIX}")).ok()
+/// The name the verifier receives for a node's routers: carries the expected
+/// instance ids, one a label. SNI is off, so it never leaves the process.
+fn router_server_name(instance_ids: &[Uuid]) -> Option<ServerName<'static>> {
+    let ids: Vec<String> = instance_ids.iter().take(ROUTERS_PER_NODE).map(ToString::to_string).collect();
+    ServerName::try_from(format!("{}{ROUTER_NAME_SUFFIX}", ids.join("."))).ok()
 }
 
 const ROUTER_NAME_SUFFIX: &str = ".db-router.oxarium.invalid";
+/// A name holds six ids; a replacement needs two.
+const ROUTERS_PER_NODE: usize = 4;
 
 /// Accepts a server certificate only if it chains to the fleet CA (with the
 /// serverAuth usage) and its SAN URI is exactly
-/// `urn:oxarium:service:db-router:<instance_id>` of the router being dialled
-/// (database.md "The DB router"). Failing here aborts the handshake before
-/// the control plane presents its own certificate.
+/// `urn:oxarium:service:db-router:<instance_id>` of a router placed on the
+/// node being dialled (database.md "The DB router"). Failing here aborts the
+/// handshake before the control plane presents its own certificate.
 #[derive(Debug)]
 struct RouterVerifier {
     ca: CertificateDer<'static>,
@@ -72,17 +79,13 @@ impl ServerCertVerifier for RouterVerifier {
             None,
         )
         .map_err(|e| bad(&e.to_string()))?;
-        let expected = match server_name {
-            ServerName::DnsName(name) => {
-                name.as_ref().strip_suffix(ROUTER_NAME_SUFFIX).and_then(|id| Uuid::parse_str(id).ok())
-            }
-            _ => None,
-        }
-        .ok_or_else(|| bad("no expected router instance"))?;
-        if pki::is_service_cert(end_entity, "db-router", expected) {
+        let ServerName::DnsName(name) = server_name else { return Err(bad("no expected router instance")) };
+        let ids = name.as_ref().strip_suffix(ROUTER_NAME_SUFFIX).unwrap_or_default();
+        let mut expected = ids.split('.').filter_map(|id| Uuid::parse_str(id).ok());
+        if expected.any(|id| pki::is_service_cert(end_entity, "db-router", id)) {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(bad(&format!("not the service certificate of db-router instance {expected}")))
+            Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName))
         }
     }
 
@@ -181,7 +184,7 @@ impl ControlClient {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "router connect timed out"))??;
         tcp.set_nodelay(true)?;
         let connector = TlsConnector::from(self.config());
-        let name = router_server_name(router.instance_id).ok_or_else(|| invalid("bad router instance id".into()))?;
+        let name = router_server_name(&router.instance_ids).ok_or_else(|| invalid("bad router instance id".into()))?;
         let mut tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "router handshake timed out"))??;
@@ -204,27 +207,43 @@ pub fn relay_preamble(db_ref: &str) -> serde_json::Value {
     json!({ "mode": "relay", "ref": db_ref })
 }
 
-/// Connects through any running router (starting at a random one).
+/// A router of ours answered that is not placed there (any more).
+fn answered_by_another(err: &std::io::Error) -> bool {
+    matches!(
+        err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(CertificateError::NotValidForName))
+    )
+}
+
+/// Connects through any running router (starting at a random one). A router
+/// that was replaced is forgotten a moment before its agent stops it, and
+/// may answer until then: a short wait and another try.
 pub async fn connect_any(state: &AppState, preamble: &serde_json::Value) -> AppResult<TlsStream<TcpStream>> {
-    let routers = repo::databases::running_routers(&state.db).await?;
-    if routers.is_empty() {
-        return Err(AppError::database_not_ready("No database router is running."));
-    }
-    let start = usize::from(crate::crypto::random_array::<2>().map(u16::from_le_bytes).unwrap_or(0)) % routers.len();
     let listener = super::ControlListener::of(&state.config.databases);
-    let mut last = None;
-    for i in 0..routers.len().min(3) {
-        let router = &routers[(start + i) % routers.len()];
-        match state.databases.control.connect(router, listener, preamble).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => {
-                tracing::warn!(router = %router.instance_id, error = %err, "router control connection failed");
-                last = Some(err);
+    let mut pauses = HANDOVER_PAUSES.iter();
+    loop {
+        let routers = repo::databases::running_routers(&state.db).await?;
+        if routers.is_empty() {
+            return Err(AppError::database_not_ready("No database router is running."));
+        }
+        let start =
+            usize::from(crate::crypto::random_array::<2>().map(u16::from_le_bytes).unwrap_or(0)) % routers.len();
+        let mut handover = false;
+        for i in 0..routers.len().min(3) {
+            let router = &routers[(start + i) % routers.len()];
+            match state.databases.control.connect(router, listener, preamble).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    handover |= answered_by_another(&err);
+                    tracing::warn!(routers = ?router.instance_ids, error = %err, "router control connection failed");
+                }
             }
         }
+        match pauses.next() {
+            Some(pause) if handover => tokio::time::sleep(*pause).await,
+            _ => return Err(AppError::database_not_ready("No database router is reachable.")),
+        }
     }
-    tracing::warn!(error = ?last, "no router reachable");
-    Err(AppError::database_not_ready("No database router is reachable."))
 }
 
 pub async fn run_rotation(state: AppState) {
@@ -271,7 +290,7 @@ mod tests {
         let verifier = RouterVerifier { ca: ca.cert_der.clone(), provider };
         let now = OffsetDateTime::now_utc();
         let (router, other) = (Uuid::now_v7(), Uuid::now_v7());
-        let Some(name) = router_server_name(router) else { panic!("name") };
+        let Some(name) = router_server_name(&[router]) else { panic!("name") };
         let issue = |ca: &FleetCa, identity: &str, id: Uuid| {
             let Ok(issued) = ca.issue_service_cert(&csr(), identity, id, now) else { panic!("issue") };
             der(&issued.certificate_pem)
@@ -281,6 +300,11 @@ mod tests {
         assert!(verify(&verifier, &issue(&ca, "db-router", router), &name));
         // Another router (valid chain, wrong instance).
         assert!(!verify(&verifier, &issue(&ca, "db-router", other), &name));
+        // While it is replaced, either of the two; still no third one.
+        let Some(both) = router_server_name(&[other, router]) else { panic!("name") };
+        assert!(verify(&verifier, &issue(&ca, "db-router", router), &both));
+        assert!(verify(&verifier, &issue(&ca, "db-router", other), &both));
+        assert!(!verify(&verifier, &issue(&ca, "db-router", Uuid::now_v7()), &both));
         // The right instance id under another identity.
         assert!(!verify(&verifier, &issue(&ca, "http-router", router), &name));
         // The right SAN URI from a foreign CA.
