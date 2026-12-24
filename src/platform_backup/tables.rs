@@ -16,6 +16,7 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("acme_challenges", "ACME challenges of an issuance under way"),
     ("acme_leases", "ACME steps under way (a lease per hostname)"),
     ("analytics_salts", "a visitor salt must not outlive its day"),
+    ("analytics_seen", "visitor hashes of the day: as the salt, they must not outlive it"),
     ("database_metrics", "metrics: fill up again"),
     ("service_metrics", "metrics: fill up again"),
     ("service_usage", "CPU and memory series: fill up again"),

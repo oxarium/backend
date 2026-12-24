@@ -525,3 +525,14 @@ async fn visitor_salts_are_left_out() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn visitor_hashes_of_the_day_are_left_out() {
+    left_out(
+        "analytics_seen",
+        "INSERT INTO analytics_seen (environment_id, day, hash, last_at) \
+         VALUES (uuidv7(), current_date, 6838726495713094234, now())",
+        "6838726495713094234",
+    )
+    .await;
+}
