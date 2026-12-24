@@ -3,8 +3,9 @@
 //! connection, no redirects followed.
 //!
 //! SSRF: only `https` on the default resolver, and every address the name
-//! resolves to must be a public unicast address; the connection goes to the
-//! address that was checked (no second lookup). Hosts the operator lists in
+//! resolves to must be a public unicast address; the connection goes to one
+//! of the addresses that were checked (no second lookup), the first that
+//! takes it ([`dial`]). Hosts the operator lists in
 //! `OUTBOUND_ALLOW_HOSTS` (`host[:port]`) are exempt and may use `http`
 //! (a registry on the operator's own network, tests).
 
@@ -12,6 +13,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{HOST, HeaderMap, USER_AGENT};
@@ -24,6 +27,8 @@ use crate::state::AppState;
 
 const AGENT: &str = "oxarium-control-plane";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an address may be silent before the next one is tried beside it (RFC 8305).
+const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FetchError {
@@ -176,8 +181,8 @@ pub fn allowed(allow: &[String], host: &str, port: u16) -> bool {
     allow.iter().any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(&with_port))
 }
 
-/// The checked target of `url`: (host, port, https, address to connect to).
-async fn target(allow: &[String], url: &url::Url) -> Result<(String, u16, bool, SocketAddr), FetchError> {
+/// The checked target of `url`: (host, port, https, addresses to connect to).
+async fn target(allow: &[String], url: &url::Url) -> Result<(String, u16, bool, Vec<SocketAddr>), FetchError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(FetchError::Url("credentials in the URL"));
     }
@@ -192,14 +197,13 @@ async fn target(allow: &[String], url: &url::Url) -> Result<(String, u16, bool, 
     if !https && !allowed(allow, &host, port) {
         return Err(FetchError::Url("only https"));
     }
-    let (addr, _) = resolve(allow, &host, port).await?;
-    Ok((host, port, https, addr))
+    let (addrs, _) = resolve(allow, &host, port).await?;
+    Ok((host, port, https, addrs))
 }
 
-/// The address to connect to for `host:port` and whether the operator
-/// exempted it: every address the name resolves to must be public unless
-/// exempt.
-async fn resolve(allow: &[String], host: &str, port: u16) -> Result<(SocketAddr, bool), FetchError> {
+/// The addresses of `host:port` and whether the operator exempted it: every
+/// address the name resolves to must be public unless exempt.
+async fn resolve(allow: &[String], host: &str, port: u16) -> Result<(Vec<SocketAddr>, bool), FetchError> {
     let exempt = allowed(allow, host, port);
     let addrs: Vec<SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
@@ -211,33 +215,82 @@ async fn resolve(allow: &[String], host: &str, port: u16) -> Result<(SocketAddr,
     if !exempt && !addrs.iter().all(|a| is_public(a.ip())) {
         return Err(FetchError::Blocked);
     }
-    let addr = addrs.into_iter().next().ok_or_else(|| io("the host has no address"))?;
-    Ok((addr, exempt))
+    if addrs.is_empty() {
+        return Err(io("the host has no address"));
+    }
+    Ok((addrs, exempt))
+}
+
+/// `addrs` as the resolver ordered them, but the two families in turns: where
+/// one of them leads nowhere, the second try is already the other.
+fn in_turns(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let six = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (first, second): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == six);
+    let (mut first, mut second) = (first.into_iter(), second.into_iter());
+    let mut turns = Vec::with_capacity(first.len() + second.len());
+    while first.len() + second.len() > 0 {
+        turns.extend(first.next());
+        turns.extend(second.next());
+    }
+    turns
+}
+
+/// A TCP connection to the first of `addrs` that takes one. An address that
+/// refuses makes way for the next at once, a silent one after 250 ms: on a
+/// server whose IPv6 leads nowhere every other server is still reached.
+pub async fn dial(addrs: Vec<SocketAddr>) -> std::io::Result<TcpStream> {
+    let mut left = in_turns(addrs).into_iter();
+    let mut tries = FuturesUnordered::new();
+    let mut failed = None;
+    loop {
+        if let Some(addr) = left.next() {
+            tries.push(TcpStream::connect(addr));
+        }
+        tokio::select! {
+            tried = tries.next() => match tried {
+                Some(Ok(tcp)) => {
+                    let _ = tcp.set_nodelay(true);
+                    return Ok(tcp);
+                }
+                Some(Err(e)) => {
+                    failed.get_or_insert(e);
+                }
+                None => return Err(failed.unwrap_or_else(|| std::io::Error::other("the host has no address"))),
+            },
+            () = tokio::time::sleep(NEXT_ADDRESS), if left.len() > 0 => {}
+        }
+    }
+}
+
+/// [`dial`] for a host of the operator's own settings (their bucket, their
+/// mail server): any address will do.
+pub async fn dial_host(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    dial(tokio::net::lookup_host((host.trim_start_matches('[').trim_end_matches(']'), port)).await?.collect()).await
+}
+
+/// [`dial`] with this module's limit.
+async fn reach(addrs: Vec<SocketAddr>) -> Result<TcpStream, FetchError> {
+    tokio::time::timeout(CONNECT_TIMEOUT, dial(addrs)).await.map_err(|_| FetchError::Timeout)?.map_err(io)
 }
 
 /// A TCP connection to `host:port` that a user named for a protocol other
 /// than HTTP (a Postgres database to import from, migration.md), under the
-/// address rule of [`fetch`]; the connection goes to the checked address.
+/// address rule of [`fetch`]; the connection goes to a checked address.
 /// Returns the stream and whether the operator exempted `host[:port]`
 /// (`OUTBOUND_ALLOW_HOSTS`): only then may a caller go without TLS.
 pub async fn connect(state: &AppState, host: &str, port: u16) -> Result<(TcpStream, bool), FetchError> {
     // Another server: a background pass gives its turn back first (`turns.rs`).
     crate::turns::outside();
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let (addr, exempt) = resolve(&state.config.outbound_allow, host, port).await?;
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| FetchError::Timeout)?
-        .map_err(io)?;
-    let _ = tcp.set_nodelay(true);
-    Ok((tcp, exempt))
+    let (addrs, exempt) = resolve(&state.config.outbound_allow, host, port).await?;
+    Ok((reach(addrs).await?, exempt))
 }
 
-/// The address to connect to for `host:port` when every address the name
+/// The addresses to [`dial`] for `host:port` when every address the name
 /// resolves to is public; no operator exemption applies (a workspace's own
 /// SMTP server, mailer/smtp.rs).
-pub async fn resolve_public(host: &str, port: u16) -> Result<SocketAddr, FetchError> {
-    resolve(&[], host.trim_start_matches('[').trim_end_matches(']'), port).await.map(|(addr, _)| addr)
+pub async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, FetchError> {
+    resolve(&[], host.trim_start_matches('[').trim_end_matches(']'), port).await.map(|(addrs, _)| addrs)
 }
 
 /// Whether [`connect`] would reach `host:port` now; `Ok(exempt)`.
@@ -306,16 +359,12 @@ fn outgoing(
 
 async fn send(allow: &[String], request: Request<'_>) -> Result<Response, FetchError> {
     let url: url::Url = request.url.parse().map_err(|_| FetchError::Url("not a URL"))?;
-    let (host, port, https, addr) = target(allow, &url).await?;
+    let (host, port, https, addrs) = target(allow, &url).await?;
     let default_port = if https { 443 } else { 80 };
     let authority = if port == default_port { host.clone() } else { format!("{host}:{port}") };
     let connector = request.tls.clone();
     let (outgoing, max_bytes) = outgoing(request, &url, authority)?;
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| FetchError::Timeout)?
-        .map_err(io)?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = reach(addrs).await?;
     if https {
         let name = ServerName::try_from(host).map_err(io)?;
         let connector = match connector {
@@ -347,12 +396,7 @@ pub async fn fetch_at(addr: SocketAddr, request: Request<'_>) -> Result<Response
             None => host,
         };
         let (outgoing, max_bytes) = outgoing(request, &url, authority)?;
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| FetchError::Timeout)?
-            .map_err(io)?;
-        let _ = tcp.set_nodelay(true);
-        exchange(tcp, outgoing, max_bytes).await
+        exchange(reach(vec![addr]).await?, outgoing, max_bytes).await
     };
     tokio::time::timeout(timeout, call).await.map_err(|_| FetchError::Timeout)?
 }
@@ -415,6 +459,48 @@ mod tests {
         ] {
             assert!(!is_public(bad.parse::<IpAddr>().unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_families_take_turns() {
+        let parse = |all: &[&str]| -> Vec<SocketAddr> { all.iter().filter_map(|a| a.parse().ok()).collect() };
+        let (a, b, c, d) = ("[2606:4700::1]:443", "[2606:4700::2]:443", "1.1.1.1:443", "1.0.0.1:443");
+        assert_eq!(in_turns(parse(&[a, b, c, d])), parse(&[a, c, b, d]));
+        assert_eq!(in_turns(parse(&[c, a, b])), parse(&[c, a, b]));
+        assert_eq!(in_turns(parse(&[c, d, a])), parse(&[c, a, d]));
+        assert_eq!(in_turns(parse(&[c, d])), parse(&[c, d]));
+        assert!(in_turns(Vec::new()).is_empty());
+    }
+
+    /// A name's first address may refuse or say nothing at all (a server whose IPv6 leads nowhere).
+    #[tokio::test]
+    async fn the_next_address_is_tried_when_one_refuses_or_is_silent() -> std::io::Result<()> {
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        let good = tokio::net::TcpListener::bind(local).await?;
+        let refusing = tokio::net::TcpListener::bind(local).await?.local_addr()?;
+        assert_eq!(dial(vec![refusing, good.local_addr()?]).await?.peer_addr()?, good.local_addr()?);
+
+        // A listener whose queue is full answers no more: the kernel drops what comes.
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(local)?;
+        let full = socket.listen(0)?;
+        let mut queued = Vec::new();
+        while let Ok(held) =
+            tokio::time::timeout(Duration::from_millis(150), TcpStream::connect(full.local_addr()?)).await
+        {
+            queued.push(held?);
+            assert!(queued.len() < 16, "the queue does not fill");
+        }
+        let since = std::time::Instant::now();
+        let addrs = vec![full.local_addr()?, good.local_addr()?];
+        assert_eq!(dial(addrs).await?.peer_addr()?, good.local_addr()?);
+        assert!(since.elapsed() >= NEXT_ADDRESS, "the first address had its time");
+
+        // Nobody takes it: the first reason is told.
+        let refused = dial(vec![refusing, refusing]).await.map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(refused, Err(std::io::ErrorKind::ConnectionRefused));
+        assert!(dial(Vec::new()).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

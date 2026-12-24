@@ -12,7 +12,6 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use rusty_s3::actions::ObjectIdentifier;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -366,8 +365,7 @@ impl S3Client {
         crate::turns::outside();
         let host = url.host_str().ok_or_else(|| err("endpoint without host"))?.to_owned();
         let port = url.port_or_known_default().ok_or_else(|| err("endpoint without port"))?;
-        let tcp = TcpStream::connect((host.trim_start_matches('[').trim_end_matches(']'), port)).await.map_err(err)?;
-        let _ = tcp.set_nodelay(true);
+        let tcp = crate::outbound::dial_host(&host, port).await.map_err(err)?;
         if url.scheme() == "https" {
             let name =
                 ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_owned()).map_err(err)?;
