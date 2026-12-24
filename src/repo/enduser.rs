@@ -365,6 +365,8 @@ pub struct ProjectAuthRow {
     pub workspace_id: Uuid,
     pub project_name: String,
     pub project_ref: String,
+    /// The first label of its API host: the ref, or one moved from Supabase.
+    pub api_label: String,
     pub disabled_methods: Vec<String>,
     pub app_name: Option<String>,
     pub accent: Option<String>,
@@ -388,7 +390,8 @@ pub struct ProjectAuthRow {
 }
 
 const PROJECT_AUTH_SELECT: &str = "SELECT p.id AS project_id, p.workspace_id, p.name AS project_name, \
-    p.ref AS project_ref, COALESCE(a.disabled_methods, '{}') AS disabled_methods, a.app_name, a.accent, a.logo_url, \
+    p.ref AS project_ref, COALESCE(p.api_label, p.ref) AS api_label, \
+    COALESCE(a.disabled_methods, '{}') AS disabled_methods, a.app_name, a.accent, a.logo_url, \
     a.terms_url, a.privacy_url, COALESCE(a.redirect_uris, '{}') AS redirect_uris, \
     COALESCE(a.post_logout_redirect_uris, '{}') AS post_logout_redirect_uris, a.signup, \
     COALESCE(a.confirm_email, true) AS confirm_email, COALESCE(a.anonymous, false) AS anonymous, \

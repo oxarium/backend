@@ -309,7 +309,7 @@ fn reply(result: Result<Value, Error>) -> Response {
 /// app's own (`global.headers`) and the next version's. supabase-js reads
 /// the version header of errors. A preflight is good for two hours, so a
 /// page pays for one and not for one per call.
-async fn cors(req: Request, next: Next) -> Response {
+pub(crate) async fn cors(req: Request, next: Next) -> Response {
     use http::header::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
         ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
