@@ -1,0 +1,420 @@
+//! The platform's own backup (self-host.md "The platform's own backup, and a lost server"):
+//! the two lists of tables, a run against a fake bucket, the epoch, the retention, and one test
+//! per left-out table with a secret or a salt in it (its rows are not in the dump).
+//!
+//! The runs need `pg_dump` and `pg_restore` 18: `PG_DUMP` names `pg_dump` (CI sets it; then it
+//! must be there); without it the default path is tried, and when that is missing too, the
+//! tests that dump say so and pass.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use common::TestApp;
+use common::s3::{BUCKET, FakeS3};
+use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
+use oxarium_backend::platform_backup::{Reader, RecoveryKey, Refused, bundle, retention, tables};
+use uuid::Uuid;
+
+const ENV_FILE: &[u8] = b"DATABASE_URL=postgres://example\nENCRYPTION_KEY=not-a-real-key\n";
+
+fn pg_dump() -> Option<PathBuf> {
+    if let Some(named) = std::env::var_os("PG_DUMP").filter(|v| !v.is_empty()) {
+        let named = PathBuf::from(named);
+        assert!(named.is_file(), "PG_DUMP={} does not exist", named.display());
+        return Some(named);
+    }
+    let default = PathBuf::from("/usr/lib/postgresql/18/bin/pg_dump");
+    if default.is_file() {
+        return Some(default);
+    }
+    eprintln!("skipped: no pg_dump 18 (set PG_DUMP)");
+    None
+}
+
+/// A directory of the test's own, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("oxarium-pb-test-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("backend.env"), ENV_FILE).unwrap();
+        Self(dir)
+    }
+
+    fn options(&self, pg_dump: &Path, key: &RecoveryKey, trigger: Trigger) -> Options {
+        Options {
+            trigger,
+            key: key.clone(),
+            backend_env: self.0.join("backend.env"),
+            work_dir: self.0.clone(),
+            pg_dump: pg_dump.to_owned(),
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn with_bucket(s3: &FakeS3) -> TestApp {
+    let endpoint = s3.endpoint.clone();
+    TestApp::spawn_with(|env| {
+        for (k, v) in [
+            ("BACKUP_S3_ENDPOINT", endpoint),
+            ("BACKUP_S3_BUCKET", BUCKET.to_owned()),
+            ("BACKUP_S3_ACCESS_KEY_ID", "test-access-key".to_owned()),
+            ("BACKUP_S3_SECRET_ACCESS_KEY", "test-secret-key-0123456789".to_owned()),
+        ] {
+            env.insert(k.to_owned(), v);
+        }
+    })
+    .await
+}
+
+/// The entries of an object, opened with `key`.
+fn open(object: &[u8], key: &RecoveryKey) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mut entries = bundle::BundleReader::new(Reader::new(object, key)?);
+    let mut out = Vec::new();
+    while let Some((name, _)) = entries.next_entry()? {
+        let mut content = Vec::new();
+        entries.content().read_to_end(&mut content)?;
+        out.push((name.to_owned(), content));
+    }
+    Ok(out)
+}
+
+/// The rows of a dump as SQL text (`pg_restore --data-only`).
+fn rows_of(pg_dump: &Path, dump: &[u8], dir: &Path) -> String {
+    let file = dir.join("check.dump");
+    std::fs::write(&file, dump).unwrap();
+    let out = std::process::Command::new(pg_dump.with_file_name("pg_restore"))
+        .arg("--data-only")
+        .arg("--file=-")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "pg_restore: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn every_table_is_on_one_of_the_two_lists() {
+    let app = TestApp::spawn().await;
+    let found: Vec<String> =
+        sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1")
+            .fetch_all(&app.owner_db)
+            .await
+            .unwrap();
+    let listed: Vec<&str> = tables::SAVED.iter().copied().chain(tables::LEFT_OUT.iter().map(|(t, _)| *t)).collect();
+    let neither: Vec<&String> = found.iter().filter(|t| !listed.contains(&t.as_str())).collect();
+    assert!(
+        neither.is_empty(),
+        "tables on neither list in platform_backup/tables.rs (saved, or left out with a reason): {neither:?}"
+    );
+    let gone: Vec<&&str> = listed.iter().filter(|t| !found.iter().any(|f| f == *t)).collect();
+    assert!(gone.is_empty(), "listed tables that do not exist: {gone:?}");
+}
+
+#[tokio::test]
+async fn no_saved_table_points_at_a_left_out_one() {
+    let app = TestApp::spawn().await;
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, confrelid::regclass::text FROM pg_constraint \
+         WHERE contype = 'f' AND connamespace = 'public'::regnamespace",
+    )
+    .fetch_all(&app.owner_db)
+    .await
+    .unwrap();
+    let left_out = |t: &str| tables::LEFT_OUT.iter().any(|(l, _)| *l == t);
+    let bad: Vec<&(String, String)> = keys.iter().filter(|(from, to)| !left_out(from) && left_out(to)).collect();
+    assert!(bad.is_empty(), "saved rows would point at rows that are not restored: {bad:?}");
+}
+
+#[tokio::test]
+async fn a_backup_goes_to_the_bucket_once_and_opens_with_its_key_only() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let config = &app.state.config;
+
+    let first = run::run(config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap();
+    let Outcome::Written { object, bytes, deleted: 0 } = first else { panic!("{first:?}") };
+    assert!(retention::time_of(&object).is_some(), "{object}");
+    let body = s3.bodies.lock().unwrap().get(&object).cloned().unwrap();
+    assert_eq!(body.len() as u64, bytes);
+    let owner: run::Owner = serde_json::from_slice(&s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
+    let (installation, epoch): (Uuid, i64) =
+        sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
+    assert_eq!(owner, run::Owner { installation, epoch });
+
+    let entries = open(&body, &key).unwrap();
+    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, [bundle::META, bundle::BACKEND_ENV, bundle::DB_DUMP]);
+    let meta: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
+    assert_eq!(meta["installation"], installation.to_string());
+    assert_eq!(meta["key_id"], key.id_hex());
+    assert_eq!(entries[1].1, ENV_FILE);
+    assert!(entries[2].1.starts_with(b"PGDMP"), "a pg_dump custom archive");
+    // The dump leaves nothing behind: the private directory is gone.
+    let left: Vec<_> = std::fs::read_dir(&scratch.0).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("backend.env")]);
+
+    let other = RecoveryKey::generate().unwrap();
+    let refused = open(&body, &other).unwrap_err();
+    assert!(matches!(Refused::of(&refused), Some(Refused::WrongKey { .. })), "{refused}");
+
+    let (row_key, row_bytes, row_key_id, error): (Option<String>, Option<i64>, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT object_key, bytes, key_id, error FROM platform_backups")
+            .fetch_one(&app.owner_db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (row_key.as_deref(), row_bytes, row_key_id, error),
+        (Some(object.as_str()), Some(bytes as i64), Some(key.id_hex()), None)
+    );
+
+    // Nothing changed and the last one is young: the timer ends at once.
+    let again = run::run(config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap();
+    assert_eq!(again, Outcome::Unchanged);
+    // `--now` writes one all the same (in the next second: names are never used twice).
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let now = run::run(config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap();
+    let Outcome::Written { object: second, .. } = now else { panic!("{now:?}") };
+    assert_ne!(second, object);
+    // Another key is a change worth a backup.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let rotated = run::run(config, &app.db, &scratch.options(&pg_dump, &other, Trigger::Timer)).await.unwrap();
+    assert!(matches!(rotated, Outcome::Written { .. }), "{rotated:?}");
+}
+
+#[tokio::test]
+async fn a_later_epoch_or_another_installation_in_the_bucket_stops_backups() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let (installation, epoch): (Uuid, i64) =
+        sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
+    for (theirs, says) in [
+        (run::Owner { installation, epoch: epoch + 1 }, "recovered on another server"),
+        (run::Owner { installation: Uuid::now_v7(), epoch }, "another installation"),
+    ] {
+        s3.put(run::OWNER);
+        s3.bodies.lock().unwrap().insert(run::OWNER.to_owned(), serde_json::to_vec(&theirs).unwrap());
+        let err =
+            run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap_err();
+        assert!(err.contains(says), "{err}");
+        assert!(s3.keys().iter().all(|k| retention::time_of(k).is_none()), "no object written: {:?}", s3.keys());
+        let error: Option<String> =
+            sqlx::query_scalar("SELECT error FROM platform_backups ORDER BY started_at DESC LIMIT 1")
+                .fetch_one(&app.owner_db)
+                .await
+                .unwrap();
+        assert!(error.is_some_and(|e| e.contains(says)));
+    }
+}
+
+#[tokio::test]
+async fn old_objects_go_only_after_a_new_one_was_written() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let s3 = FakeS3::start().await;
+    let app = with_bucket(&s3).await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let old = |hours: i64| retention::object_key(now - time::Duration::hours(hours));
+    let (recent, day_old_a, day_old_b, ancient) = (old(2), old(49), old(50), old(24 * 9));
+    for k in [&recent, &day_old_a, &day_old_b, &ancient, &"platform/owner-notes.txt".to_owned()] {
+        s3.put(k);
+    }
+    // A failed run deletes nothing.
+    let broken = Options { pg_dump: scratch.0.join("no-pg-dump"), ..scratch.options(&pg_dump, &key, Trigger::Now) };
+    assert!(run::run(&app.state.config, &app.db, &broken).await.is_err());
+    assert!(s3.keys().contains(&ancient));
+
+    let done = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Now)).await.unwrap();
+    let Outcome::Written { object, deleted, .. } = done else { panic!("{done:?}") };
+    let keys = s3.keys();
+    assert!(keys.contains(&object) && keys.contains(&recent), "{keys:?}");
+    assert!(!keys.contains(&ancient), "{keys:?}");
+    // Of the two objects 49 and 50 hours old the later one stays if they share a day.
+    let same_day = retention::time_of(&day_old_a).map(|t| t.date()) == retention::time_of(&day_old_b).map(|t| t.date());
+    assert!(keys.contains(&day_old_a));
+    assert_eq!(keys.contains(&day_old_b), !same_day, "{keys:?}");
+    assert_eq!(deleted, if same_day { 2 } else { 1 });
+    assert!(keys.contains(&"platform/owner-notes.txt".to_owned()), "what is not a backup stays");
+}
+
+#[tokio::test]
+async fn without_a_bucket_only_a_file_is_written_and_never_over_another() {
+    let Some(pg_dump) = pg_dump() else { return };
+    let app = TestApp::spawn().await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let err = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::Timer)).await.unwrap_err();
+    assert!(err.contains("--to"), "{err}");
+    let target = scratch.0.join("platform.oxp");
+    let done = run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::File(target.clone())))
+        .await
+        .unwrap();
+    assert!(matches!(done, Outcome::Written { .. }), "{done:?}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(open(&std::fs::read(&target).unwrap(), &key).is_ok());
+    let again =
+        run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::File(target.clone()))).await;
+    assert!(again.unwrap_err().contains("exists"));
+}
+
+/// Writes a row into `table` (`insert`, run with foreign keys off) and a marker row into a saved
+/// table, backs up to a file and checks the dump: the saved marker is there, `secret` is not.
+async fn left_out(table: &str, insert: &str, secret: &str) {
+    let Some(pg_dump) = pg_dump() else { return };
+    assert!(tables::LEFT_OUT.iter().any(|(t, _)| *t == table), "{table} is not left out");
+    let app = TestApp::spawn().await;
+    let scratch = Scratch::new();
+    let key = RecoveryKey::generate().unwrap();
+    let mut tx = app.owner_db.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(insert.to_owned())).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit_events (actor_type, actor_name, action) VALUES ('system', 'test', 'saved.marker.7f3a')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "the row is in {table} before the backup");
+
+    let target = scratch.0.join("platform.oxp");
+    run::run(&app.state.config, &app.db, &scratch.options(&pg_dump, &key, Trigger::File(target.clone())))
+        .await
+        .unwrap();
+    let entries = open(&std::fs::read(&target).unwrap(), &key).unwrap();
+    let dump = &entries.iter().find(|(n, _)| n == bundle::DB_DUMP).unwrap().1;
+    let rows = rows_of(&pg_dump, dump, &scratch.0);
+    assert!(rows.contains("saved.marker.7f3a"), "the saved table's row is in the dump");
+    assert!(!rows.contains(secret), "{table}'s row is in the dump");
+    assert!(!rows.contains(&format!("COPY public.{table} ")), "{table} has rows in the dump");
+}
+
+/// 32 bytes no other row has, as SQL and as `pg_restore` writes them.
+const SECRET_SQL: &str = "decode(repeat('5ec2e75a', 8), 'hex')";
+const SECRET_HEX: &str = "5ec2e75a5ec2e75a5ec2e75a5ec2e75a";
+
+#[tokio::test]
+async fn console_sessions_are_left_out() {
+    left_out(
+        "sessions",
+        &format!(
+            "INSERT INTO sessions (id, account_id, token_hash, expires_at) \
+             VALUES (uuidv7(), uuidv7(), {SECRET_SQL}, now() + interval '1 day')"
+        ),
+        SECRET_HEX,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn second_factor_tickets_are_left_out() {
+    left_out(
+        "mfa_tickets",
+        &format!(
+            "INSERT INTO mfa_tickets (id, account_id, ticket_hash, expires_at) \
+             VALUES (uuidv7(), uuidv7(), {SECRET_SQL}, now() + interval '5 minutes')"
+        ),
+        SECRET_HEX,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn emailed_sign_in_links_are_left_out() {
+    left_out(
+        "console_email_links",
+        &format!(
+            "INSERT INTO console_email_links (token_hash, email, return_to, expires_at) \
+             VALUES ({SECRET_SQL}, 'someone@example.com', '/', now() + interval '15 minutes')"
+        ),
+        SECRET_HEX,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oauth_flows_are_left_out() {
+    left_out(
+        "console_oauth_flows",
+        &format!(
+            "INSERT INTO console_oauth_flows (state_hash, provider, sealed_key_id, sealed, return_to, expires_at) \
+             VALUES (decode(repeat('00', 32), 'hex'), 'github', 'k1', {SECRET_SQL}, '/', now() + interval '10 minutes')"
+        ),
+        SECRET_HEX,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn github_state_nonces_are_left_out() {
+    left_out(
+        "github_states",
+        "INSERT INTO github_states (nonce, purpose, account_id, expires_at) \
+         VALUES ('nonce-5ec2e75a-secret', 'app', uuidv7(), now() + interval '10 minutes')",
+        "nonce-5ec2e75a-secret",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn temporary_database_logins_are_left_out() {
+    left_out(
+        "database_sessions",
+        &format!(
+            "INSERT INTO database_sessions (id, database_id, login, role, iterations, salt, stored_key, server_key, \
+             created_by_type, created_by_name, expires_at) \
+             VALUES (uuidv7(), uuidv7(), 's_abcdefgh', 'app', 4096, {SECRET_SQL}, {SECRET_SQL}, {SECRET_SQL}, \
+             'system', 'test', now() + interval '1 hour')"
+        ),
+        SECRET_HEX,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn join_tokens_are_left_out() {
+    left_out(
+        "join_tokens",
+        &format!(
+            "INSERT INTO join_tokens (id, secret_hash, pool, expires_at, created_by_type, created_by_name) \
+             VALUES (uuidv7(), {SECRET_SQL}, 'system', now() + interval '30 minutes', 'system', 'test')"
+        ),
+        SECRET_HEX,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn visitor_salts_are_left_out() {
+    left_out(
+        "analytics_salts",
+        &format!("INSERT INTO analytics_salts (day, salt) VALUES (current_date, {SECRET_SQL})"),
+        SECRET_HEX,
+    )
+    .await;
+}

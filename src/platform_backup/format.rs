@@ -37,10 +37,9 @@ pub enum Refused {
     LaterFormat(u8),
     /// Made with another recovery key (its id is in the header).
     WrongKey { object_key_id: String },
-    /// A chunk does not check: changed, moved, repeated, left out, or the object was cut off.
+    /// A chunk does not check: changed, moved, repeated, left out, the object cut off, or bytes
+    /// after its end (they cannot be told from a damaged last chunk).
     Damaged { chunk: u64 },
-    /// More bytes after the last chunk.
-    TrailingData,
 }
 
 impl fmt::Display for Refused {
@@ -54,7 +53,6 @@ impl fmt::Display for Refused {
             Self::Damaged { chunk } => {
                 write!(f, "the backup is damaged or cut off at chunk {chunk}: nothing of that chunk was used")
             }
-            Self::TrailingData => f.write_str("the backup has bytes after its end"),
         }
     }
 }
@@ -87,6 +85,14 @@ fn header(key: &RecoveryKey, prefix: &[u8; PREFIX]) -> [u8; HEADER_LEN] {
     h[5..13].copy_from_slice(&key.id());
     h[13..].copy_from_slice(prefix);
     h
+}
+
+/// The length of the object that holds `content` bytes: known before it is written, so an
+/// upload can announce it.
+pub fn sealed_len(content: u64) -> u64 {
+    let chunk = CHUNK as u64;
+    let chunks = if content == 0 { 1 } else { content.div_ceil(chunk) };
+    HEADER_LEN as u64 + content + TAG as u64 * chunks
 }
 
 /// Encrypts what is written to it into `inner`. [`Writer::finish`] writes the last chunk: an
@@ -351,6 +357,7 @@ mod tests {
             // A full last chunk carries the mark itself: no empty chunk after it.
             let expected_chunks = if len > 0 && len % CHUNK == 0 { full } else { full + 1 };
             assert_eq!(object.len(), HEADER_LEN + len + TAG * expected_chunks, "{len}");
+            assert_eq!(sealed_len(len as u64), object.len() as u64, "{len}");
             assert_eq!(open(&object), Ok(data), "{len}");
         }
     }

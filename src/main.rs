@@ -27,17 +27,119 @@ fn main() -> ExitCode {
         Some("healthcheck") => healthcheck(),
         Some("join-token") => join_token(),
         Some("cloud-switch") => cloud_switch(),
+        Some("platform-backup") => platform_backup(),
         Some("version" | "--version") => {
             println!("oxarium-backend {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some(other) => {
             eprintln!(
-                "unknown command {other:?}; usage: oxarium-backend [serve|healthcheck|join-token|cloud-switch|version]"
+                "unknown command {other:?}; usage: oxarium-backend \
+                 [serve|healthcheck|join-token|cloud-switch|platform-backup|version]"
             );
             ExitCode::from(2)
         }
     }
+}
+
+/// `oxarium-backend platform-backup [--now | --to <file>] [--key <file>] [--env <file>]`
+/// (self-host.md "The platform's own backup, and a lost server"): one run of the timer. The
+/// recovery key and the environment file come from systemd's credentials (`LoadCredential=
+/// recovery.key`, `backend.env`) unless named. Exit 0: written, unchanged or another run under
+/// way; 1: failed or stopped (recorded in `platform_backups`); 2: the command couldn't run.
+fn platform_backup() -> ExitCode {
+    use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
+    const USAGE: &str = "usage: oxarium-backend platform-backup [--now | --to <file>] [--key <file>] [--env <file>]";
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+    let mut trigger = Trigger::Timer;
+    let mut key_path = credentials.as_ref().map(|d| d.join("recovery.key"));
+    let mut env_path = credentials.as_ref().map(|d| d.join("backend.env"));
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--now" if trigger == Trigger::Timer => trigger = Trigger::Now,
+            "--to" if trigger == Trigger::Timer => match args.next() {
+                Some(file) => trigger = Trigger::File(file.into()),
+                None => return usage(USAGE),
+            },
+            "--key" => match args.next() {
+                Some(file) => key_path = Some(file.into()),
+                None => return usage(USAGE),
+            },
+            "--env" => match args.next() {
+                Some(file) => env_path = Some(file.into()),
+                None => return usage(USAGE),
+            },
+            _ => return usage(USAGE),
+        }
+    }
+    let (Some(key_path), Some(env_path)) = (key_path, env_path) else {
+        eprintln!("platform-backup: no credentials directory: name --key and --env");
+        return ExitCode::from(2);
+    };
+    let key = match run::read_key(&key_path) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("platform-backup: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    // The lock's connection and one for the queries: the server keeps the rest.
+    config.db_max_connections = 2;
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("cannot start the async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let work_dir =
+        std::env::var_os("RUNTIME_DIRECTORY").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let pg_dump = std::env::var_os("PG_DUMP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/lib/postgresql/18/bin/pg_dump".into());
+    runtime.block_on(async {
+        let db = match connect(&config, Duration::from_secs(10)).await {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("platform-backup: database: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        // The bucket may be set with `oxa settings storage`: read it the way the server does.
+        let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
+        let opts = Options { trigger, key, backend_env: env_path, work_dir, pg_dump };
+        match run::run(&config, &db, &opts).await {
+            Ok(Outcome::Busy) => {
+                println!("another platform backup is under way");
+                ExitCode::SUCCESS
+            }
+            Ok(Outcome::Unchanged) => {
+                println!("nothing changed since the last backup");
+                ExitCode::SUCCESS
+            }
+            Ok(Outcome::Written { object, bytes, deleted }) => {
+                println!("platform backup written: {object} ({bytes} bytes); {deleted} older deleted");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("platform-backup: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+fn usage(text: &str) -> ExitCode {
+    eprintln!("{text}");
+    ExitCode::from(2)
 }
 
 /// `oxarium-backend cloud-switch [--dry-run]` (cloud-operations.md section 6): checks the

@@ -81,11 +81,27 @@ jobs:
           --health-cmd "pg_isready -U oxarium" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       TEST_DATABASE_URL: postgres://oxarium:ci@127.0.0.1:5480/postgres
+      # tests/platform_backup.rs dumps with the PostgreSQL 18 client, as a server does.
+      PG_DUMP: /usr/lib/postgresql/18/bin/pg_dump
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The PGDG key is checked against its fingerprint, as the self-host installer does.
+      - name: PostgreSQL 18 client
+        run: |
+          # The image may list PGDG already, with another key file: one list only.
+          sudo rm -f /etc/apt/sources.list.d/pgdg*.list
+          key=/usr/share/keyrings/pgdg.asc
+          sudo curl -fsSL -o "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          fpr=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" { print $10; exit }')
+          [ "$fpr" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8 ] || { echo "PGDG key fingerprint $fpr"; exit 1; }
+          echo "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
+            sudo tee /etc/apt/sources.list.d/pgdg-18.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client-18
+          "$PG_DUMP" --version
       # tests/supabase_js.rs drives the real supabase-js client (pinned in its package-lock.json).
       - name: supabase-js for its compatibility test
         run: npm ci --ignore-scripts --prefix tests/supabase-js

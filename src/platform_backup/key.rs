@@ -108,24 +108,21 @@ impl RecoveryKey {
         out
     }
 
-    /// Reads [`Self::to_text`]'s form; case, spaces and dashes do not matter.
+    /// Reads [`Self::to_text`]'s form as people copy it from paper: case, spaces and dashes do not
+    /// matter, anywhere, and `O`, `I`, `L` count as `0`, `1`, `1`, in the prefix too.
     pub fn from_text(text: &str) -> Result<Self, KeyTextError> {
-        let text = text.trim();
-        let rest = match text.get(..PREFIX.len()) {
-            Some(p) if p.eq_ignore_ascii_case(PREFIX) => &text[PREFIX.len()..],
+        let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace() && *c != '-').map(normalise).collect();
+        let rest = match chars.split_at_checked(PREFIX_CHARS.len()) {
+            Some((prefix, rest)) if prefix == PREFIX_CHARS => rest,
             _ => return Err(KeyTextError::Malformed),
         };
+        if rest.len() != CHARS {
+            return Err(KeyTextError::Malformed);
+        }
         let mut all = [0u8; 32 + CHECKSUM];
-        let (mut acc, mut bits, mut n, mut out) = (0u32, 0u32, 0usize, 0usize);
-        for c in rest.chars() {
-            if c == '-' || c.is_whitespace() {
-                continue;
-            }
+        let (mut acc, mut bits, mut out) = (0u32, 0u32, 0usize);
+        for &c in rest {
             let v = value(c).ok_or(KeyTextError::Malformed)?;
-            n += 1;
-            if n > CHARS {
-                return Err(KeyTextError::Malformed);
-            }
             acc = (acc << 5) | v;
             bits += 5;
             if bits >= 8 {
@@ -133,9 +130,6 @@ impl RecoveryKey {
                 all[out] = ((acc >> bits) & 0xff) as u8;
                 out += 1;
             }
-        }
-        if n != CHARS {
-            return Err(KeyTextError::Malformed);
         }
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(&all[..32]);
@@ -146,12 +140,19 @@ impl RecoveryKey {
     }
 }
 
-fn value(c: char) -> Option<u32> {
-    let c = match c.to_ascii_uppercase() {
+/// The prefix as [`normalise`] leaves it (`OXR1` becomes `0XR1`).
+const PREFIX_CHARS: [char; 4] = ['0', 'X', 'R', '1'];
+
+fn normalise(c: char) -> char {
+    match c.to_ascii_uppercase() {
         'O' => '0',
         'I' | 'L' => '1',
         c => c,
-    };
+    }
+}
+
+/// The value of a character [`normalise`]d.
+fn value(c: char) -> Option<u32> {
     ALPHABET.iter().position(|&a| char::from(a) == c).and_then(|p| u32::try_from(p).ok())
 }
 
@@ -174,6 +175,17 @@ mod tests {
         // Case, spaces and look-alikes do not matter.
         let body = text["OXR1-".len()..].to_ascii_lowercase().replace('-', " ").replace('0', "o").replace('1', "l");
         assert_eq!(RecoveryKey::from_text(&format!("  oxr1-{body} ")), Ok(key()));
+        // As people copy it from paper: a zero for the O, a space, no dashes at all.
+        let groups = text["OXR1-".len()..].to_string();
+        for typed in [
+            text.replacen('O', "0", 1),
+            text.replacen('-', " ", 1),
+            format!("OXR1{}", groups.replace('-', "")),
+            format!("oxr1 {}", groups.replace('-', " ")),
+            format!("0XR1-\n{groups}\n"),
+        ] {
+            assert_eq!(RecoveryKey::from_text(&typed), Ok(key()), "{typed}");
+        }
         let fresh = RecoveryKey::generate().unwrap();
         assert_eq!(RecoveryKey::from_text(&fresh.to_text()), Ok(fresh));
     }

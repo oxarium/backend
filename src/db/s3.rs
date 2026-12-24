@@ -138,6 +138,59 @@ impl S3Client {
         if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
     }
 
+    /// Uploads exactly `len` bytes received from `parts` to `key` in one `PUT`, as they come
+    /// (never whole in memory). An error received, or fewer bytes, aborts the upload: S3 keeps
+    /// nothing of it. It may take as long as 256 KiB/s needs.
+    pub async fn put_stream(
+        &self,
+        key: &str,
+        len: u64,
+        parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
+    ) -> Result<(), S3Error> {
+        let url = self.bucket.put_object(Some(&self.credentials), &self.full(key)).sign(SIGN_FOR);
+        let body = ChannelBody { parts, left: len };
+        let request = Self::builder(hyper::Method::PUT, &url)?
+            .header(hyper::header::CONTENT_LENGTH, len)
+            .body(body)
+            .map_err(err)?;
+        let limit = TIMEOUT + Duration::from_secs(len / (256 << 10));
+        let (status, _, _) = tokio::time::timeout(limit, self.dispatch(&url, request))
+            .await
+            .map_err(|_| err(format_args!("put {key}: timed out")))??;
+        if status.is_success() { Ok(()) } else { Err(err(format_args!("put {key}: HTTP {status}"))) }
+    }
+
+    /// The keys under `prefix` (without `BACKUP_S3_PREFIX`), at most `max_pages` pages of 1 000;
+    /// an error when there are more.
+    pub async fn list_keys(&self, prefix: &str, max_pages: usize) -> Result<Vec<String>, S3Error> {
+        let full = &self.full(prefix);
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..max_pages {
+            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+            list.with_prefix(full);
+            list.with_max_keys(DELETE_BATCH);
+            if let Some(token) = &token {
+                list.with_continuation_token(token.clone());
+            }
+            let url = list.sign(SIGN_FOR);
+            let (status, body) = self.send(hyper::Method::GET, &url, None).await?;
+            if !status.is_success() {
+                return Err(err(format_args!("list {prefix}: HTTP {status}")));
+            }
+            let text = std::str::from_utf8(&body).map_err(err)?;
+            let listing = rusty_s3::actions::ListObjectsV2::parse_response(text).map_err(err)?;
+            keys.extend(
+                listing.contents.into_iter().filter_map(|o| o.key.strip_prefix(&self.prefix).map(str::to_owned)),
+            );
+            match listing.next_continuation_token {
+                Some(next) => token = Some(next),
+                None => return Ok(keys),
+            }
+        }
+        Err(err(format_args!("list {prefix}: more than {max_pages} pages")))
+    }
+
     /// Deletes the given objects (missing ones count as deleted).
     pub async fn delete_keys(&self, keys: &[String]) -> Result<(), S3Error> {
         for batch in keys.chunks(DELETE_BATCH) {
@@ -254,17 +307,19 @@ impl S3Client {
             .map_err(|_| err("S3 request timed out"))?
     }
 
-    async fn send_inner(&self, method: hyper::Method, url: &url::Url, body: Payload) -> Result<Answer, S3Error> {
-        // Another server: a background pass gives its turn back first (`turns.rs`).
-        crate::turns::outside();
-        let host = url.host_str().ok_or_else(|| err("endpoint without host"))?.to_owned();
-        let port = url.port_or_known_default().ok_or_else(|| err("endpoint without port"))?;
+    /// A request to `url` with its path and `Host`.
+    fn builder(method: hyper::Method, url: &url::Url) -> Result<hyper::http::request::Builder, S3Error> {
+        let host = url.host_str().ok_or_else(|| err("endpoint without host"))?;
         let authority = match url.port() {
             Some(p) => format!("{host}:{p}"),
-            None => host.clone(),
+            None => host.to_owned(),
         };
         let path = &url[url::Position::BeforePath..];
-        let mut request = hyper::Request::builder().method(method).uri(path).header(hyper::header::HOST, authority);
+        Ok(hyper::Request::builder().method(method).uri(path).header(hyper::header::HOST, authority))
+    }
+
+    async fn send_inner(&self, method: hyper::Method, url: &url::Url, body: Payload) -> Result<Answer, S3Error> {
+        let mut request = Self::builder(method, url)?;
         let payload = match body {
             Payload::Xml(text, md5) => {
                 request = request.header("content-md5", md5).header(hyper::header::CONTENT_TYPE, "application/xml");
@@ -280,6 +335,19 @@ impl S3Client {
             Payload::None => Bytes::new(),
         };
         let request = request.body(Full::new(payload)).map_err(err)?;
+        self.dispatch(url, request).await
+    }
+
+    /// Sends `request` to `url`'s host and reads the answer.
+    async fn dispatch<B>(&self, url: &url::Url, request: hyper::Request<B>) -> Result<Answer, S3Error>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        // Another server: a background pass gives its turn back first (`turns.rs`).
+        crate::turns::outside();
+        let host = url.host_str().ok_or_else(|| err("endpoint without host"))?.to_owned();
+        let port = url.port_or_known_default().ok_or_else(|| err("endpoint without port"))?;
         let tcp = TcpStream::connect((host.trim_start_matches('[').trim_end_matches(']'), port)).await.map_err(err)?;
         let _ = tcp.set_nodelay(true);
         let response = if url.scheme() == "https" {
@@ -309,9 +377,54 @@ enum Payload {
 
 type Answer = (hyper::StatusCode, hyper::HeaderMap, Bytes);
 
-async fn exchange<S>(io: S, request: hyper::Request<Full<Bytes>>) -> Result<Answer, S3Error>
+/// Exactly `left` bytes from a channel as a request body; the channel closing early is an error.
+struct ChannelBody {
+    parts: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
+    left: u64,
+}
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.left == 0 {
+            return Poll::Ready(None);
+        }
+        let fail = |text: &str| Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text))));
+        match this.parts.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => fail("the upload ended before its length"),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Some(Ok(data))) if data.len() as u64 > this.left => {
+                fail("the upload is longer than its length")
+            }
+            Poll::Ready(Some(Ok(data))) => {
+                this.left -= data.len() as u64;
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(data))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.left)
+    }
+}
+
+async fn exchange<S, B>(io: S, request: hyper::Request<B>) -> Result<Answer, S3Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (mut sender, conn) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io)).await.map_err(err)?;
