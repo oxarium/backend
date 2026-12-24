@@ -1,0 +1,42 @@
+# Fuzz targets for the object storage's parsers (cargo-fuzz, nightly). Run in CI only
+# (.github/workflows/fuzz.yml); never part of the shipped binary. Its own workspace and lock file.
+[package]
+name = "oxarium-backend-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+# libFuzzer's harness, what cargo-fuzz drives: the only crate here that the backend does not have.
+libfuzzer-sys = "0.4"
+oxarium-backend = { path = ".." }
+http = "1.6.0"
+uuid = { version = "1.29.3", default-features = false }
+
+[[bin]]
+name = "objects_request"
+path = "fuzz_targets/objects_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "objects_chunked"
+path = "fuzz_targets/objects_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "objects_xml"
+path = "fuzz_targets/objects_xml.rs"
+test = false
+doc = false
+bench = false
