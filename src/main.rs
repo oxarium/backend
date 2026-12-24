@@ -155,20 +155,21 @@ fn platform_backup() -> ExitCode {
     })
 }
 
-/// `oxarium-backend recover --backup-time <RFC 3339>` (self-host.md "Getting a server back"):
-/// after `pg_restore` of a platform backup, before the first start. Prints what it did as JSON.
+/// `oxarium-backend recover --backup-time <RFC 3339> [--registry-was <host>]` (self-host.md
+/// "Getting a server back"): after `pg_restore` of a platform backup, before the first start.
+/// Prints what it did as JSON.
 /// Exit 0: done (or done before for this backup); 1: failed, nothing changed; 2: usage.
 fn recover() -> ExitCode {
     use time::format_description::well_known::Rfc3339;
-    const USAGE: &str = "usage: oxarium-backend recover --backup-time <RFC 3339>";
+    const USAGE: &str = "usage: oxarium-backend recover --backup-time <RFC 3339> [--registry-was <host>]";
     let args: Vec<String> = std::env::args().skip(2).collect();
-    let backup_time = match args.as_slice() {
-        [flag, value] if flag == "--backup-time" => match time::OffsetDateTime::parse(value, &Rfc3339) {
-            Ok(at) => at,
-            Err(_) => return usage(USAGE),
-        },
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (at, registry_was) = match args.as_slice() {
+        ["--backup-time", at] => (*at, None),
+        ["--backup-time", at, "--registry-was", host] => (*at, Some(*host)),
         _ => return usage(USAGE),
     };
+    let Ok(backup_time) = time::OffsetDateTime::parse(at, &Rfc3339) else { return usage(USAGE) };
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(err) => {
@@ -198,7 +199,7 @@ fn recover() -> ExitCode {
             return ExitCode::FAILURE;
         }
         let config = oxarium_backend::service::instance_settings::apply(config, &db).await;
-        match oxarium_backend::platform_backup::recover::recover(&config, &db, backup_time).await {
+        match oxarium_backend::platform_backup::recover::recover(&config, &db, backup_time, registry_was).await {
             Ok(done) => {
                 if let Some(err) = &done.owner_error {
                     eprintln!("recover: platform/owner.json not written ({err}); the first backup run writes it");

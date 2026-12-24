@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use common::TestApp;
 use common::s3::{BUCKET, FakeS3};
 use oxarium_backend::platform_backup::run::{self, Options, Outcome, Trigger};
-use oxarium_backend::platform_backup::{Reader, RecoveryKey, Refused, bundle, retention, tables};
+use oxarium_backend::platform_backup::{Reader, RecoveryKey, Refused, bundle, recover, retention, tables};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -599,7 +599,7 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
     .execute(&mut *tx)
     .await
     .unwrap();
-    for image in ["registry.example.com/p/web@sha256:aa", "ghcr.io/someone/web:1"] {
+    for image in ["registry.example.com/p/web@sha256:aa", "ghcr.io/someone/web:1", "203.0.113.5/p/web@sha256:bb"] {
         sqlx::query(
             "INSERT INTO service_runtimes (id, service_id, environment_id, project_id, cpu_millis, memory_bytes, image) \
              VALUES (uuidv7(), uuidv7(), uuidv7(), uuidv7(), 250, 268435456, $1)",
@@ -619,9 +619,8 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
     let (installation, epoch): (Uuid, i64) =
         sqlx::query_as("SELECT id, epoch FROM platform_installation").fetch_one(&app.owner_db).await.unwrap();
 
-    let done =
-        oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time).await.unwrap();
-    assert_eq!((done.epoch, done.again, done.image_lost, done.owner_error.as_deref()), (epoch + 1, false, 1, None));
+    let done = recover::recover(&app.state.config, &app.db, backup_time, Some("203.0.113.5")).await.unwrap();
+    assert_eq!((done.epoch, done.again, done.image_lost, done.owner_error.as_deref()), (epoch + 1, false, 2, None));
     assert_eq!(done.nodes, ["old-server"]);
     let status: String =
         sqlx::query_scalar("SELECT status FROM nodes WHERE id = $1").bind(old).fetch_one(&app.owner_db).await.unwrap();
@@ -633,8 +632,11 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
             .fetch_all(&app.owner_db)
             .await
             .unwrap();
-    assert_eq!(messages[0].1, None, "{messages:?}");
-    assert_eq!(messages[1].1.as_deref(), Some("image_lost"), "{messages:?}");
+    // The old server's registry was at its address, this one's has a name: both are gone.
+    assert_eq!(messages.iter().filter(|(_, message)| message.is_none()).count(), 1, "{messages:?}");
+    for (image, message) in &messages {
+        assert_eq!(message.as_deref(), (!image.starts_with("ghcr.io/")).then_some("image_lost"), "{messages:?}");
+    }
     let (recovered_from, superseded): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
         sqlx::query_as("SELECT recovered_from, superseded_at FROM platform_installation")
             .fetch_one(&app.owner_db)
@@ -651,8 +653,7 @@ async fn recover_fences_the_old_server_and_raises_the_epoch_once() {
     assert!(owner.restore_id.is_some(), "a restore id of its own");
 
     // Again for the same backup (a restore that was started twice): nothing changes.
-    let again =
-        oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time).await.unwrap();
+    let again = recover::recover(&app.state.config, &app.db, backup_time, None).await.unwrap();
     assert!(again.again && again.epoch == epoch + 1, "{again:?}");
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'platform.recovered'")
         .fetch_one(&app.owner_db)

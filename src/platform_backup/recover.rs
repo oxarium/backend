@@ -1,6 +1,6 @@
-//! `oxarium-backend recover --backup-time <RFC 3339>` (self-host.md "Getting a server back", step
-//! 3): after `pg_restore` of a platform backup and before the backend's first start, in one
-//! transaction:
+//! `oxarium-backend recover --backup-time <RFC 3339> [--registry-was <host>]` (self-host.md "Getting
+//! a server back", step 3): after `pg_restore` of a platform backup and before the backend's first
+//! start, in one transaction:
 //!
 //! - nothing of the old server's sign-ins stays: the rows of every left-out table go (they are
 //!   not in a backup; this makes sure);
@@ -9,7 +9,8 @@
 //! - every database on such a node waits for a restore with `reason: node_lost` (the controller
 //!   restores Workspace DBs first, one at a time, once a node has joined);
 //! - a service whose image was in the server's own registry says `image_lost` and starts
-//!   nothing until a deployment;
+//!   nothing until a deployment (`--registry-was`: that registry's host, when the names of the
+//!   restored server are others because they are made of its address);
 //! - an operation under way at backup time (a move, a resize, a restore) ends with an audit line
 //!   and its database is queued like the others; a restore into a new database starts again;
 //!   a database whose deletion was under way goes on being deleted;
@@ -114,7 +115,12 @@ async fn read_bucket(config: &Config, db: &Db) -> Result<Option<Bucket>, String>
     Ok(Some(Bucket { s3, owner, backed_up }))
 }
 
-pub async fn recover(config: &Config, db: &Db, backup_time: OffsetDateTime) -> Result<Recovered, String> {
+pub async fn recover(
+    config: &Config,
+    db: &Db,
+    backup_time: OffsetDateTime,
+    registry_was: Option<&str>,
+) -> Result<Recovered, String> {
     let bucket = read_bucket(config, db).await?;
     let mut tx = db.begin().await.map_err(database)?;
     let (installation, epoch, restore_id, recovered_from): (Uuid, i64, Option<Uuid>, Option<OffsetDateTime>) =
@@ -272,18 +278,24 @@ pub async fn recover(config: &Config, db: &Db, backup_time: OffsetDateTime) -> R
         .map_err(database)?;
     }
 
-    let image_lost = match &config.compute.registry_host {
-        Some(host) => sqlx::query(
-            "UPDATE service_runtimes SET status_message = $2, updated_at = now() WHERE starts_with(image, $1)",
-        )
-        .bind(format!("{host}/"))
-        .bind(IMAGE_LOST)
-        .execute(&mut *tx)
-        .await
-        .map_err(database)?
-        .rows_affected(),
-        None => 0,
-    };
+    let registries: Vec<String> = config
+        .compute
+        .registry_host
+        .as_deref()
+        .into_iter()
+        .chain(registry_was)
+        .map(|host| format!("{host}/"))
+        .collect();
+    let image_lost = sqlx::query(
+        "UPDATE service_runtimes SET status_message = $2, updated_at = now() \
+         WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) AS registry WHERE starts_with(image, registry))",
+    )
+    .bind(&registries)
+    .bind(IMAGE_LOST)
+    .execute(&mut *tx)
+    .await
+    .map_err(database)?
+    .rows_affected();
 
     // Above the bucket's too: another restore of this backup that already wrote its record loses.
     let next = epoch.max(theirs.map_or(0, |t| t.epoch)) + 1;

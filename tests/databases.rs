@@ -5853,8 +5853,9 @@ async fn recover_ends_operations_queues_their_databases_and_passes_over_one_with
     // The backup was taken here; the server is gone.
     let backup_time =
         time::OffsetDateTime::parse("2026-12-24T06:00:00Z", &time::format_description::well_known::Rfc3339).unwrap();
-    let done =
-        oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time).await.unwrap();
+    let done = oxarium_backend::platform_backup::recover::recover(&app.state.config, &app.db, backup_time, None)
+        .await
+        .unwrap();
     let mut ended = done.ended.clone();
     ended.sort();
     let mut expected: Vec<String> = Vec::new();
@@ -5980,8 +5981,8 @@ async fn two_restores_of_one_backup_leave_one_server_that_backs_up() {
 
     let at =
         time::OffsetDateTime::parse("2026-12-24T06:00:00Z", &time::format_description::well_known::Rfc3339).unwrap();
-    let first = recover::recover(&c.app.state.config, &c.app.db, at).await.unwrap();
-    let second = recover::recover(&other.state.config, &other.db, at).await.unwrap();
+    let first = recover::recover(&c.app.state.config, &c.app.db, at, None).await.unwrap();
+    let second = recover::recover(&other.state.config, &other.db, at, None).await.unwrap();
     assert_eq!((first.epoch, second.epoch), (start + 1, start + 2), "above the bucket's epoch");
     let record: run::Owner = serde_json::from_slice(&c.s3.bodies.lock().unwrap()[run::OWNER]).unwrap();
     let restore_id: Option<Uuid> =
