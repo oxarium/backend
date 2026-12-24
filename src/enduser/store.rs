@@ -2408,6 +2408,11 @@ pub struct LinkIdentity<'a> {
     pub issuer: Option<&'a str>,
     pub subject: &'a str,
     pub email: Option<&'a str>,
+    /// An anonymous account takes this address with the identity: confirmed
+    /// by the provider's word (`provider` where it owns the address, else
+    /// `outside`), joined to nobody now.
+    pub address: Option<&'a str>,
+    pub owned: bool,
 }
 
 /// What [`link_identity`] found.
@@ -2422,6 +2427,8 @@ pub enum Linking {
     Taken,
     /// The session that asked ended, or the account is banned.
     Gone,
+    /// The address an anonymous account would take has an account here.
+    AddressTaken,
 }
 
 /// Looks at, and with `write` writes, the identity of `l` for its account,
@@ -2434,6 +2441,7 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
     struct Found {
         ok: bool,
         taken: bool,
+        address_taken: bool,
         user: Option<User>,
         told: bool,
     }
@@ -2453,6 +2461,15 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                                     AND (i.user_id = $7 OR EXISTS (SELECT 1 FROM auth.consents c2 \
                                                                     WHERE c2.user_id = i.user_id \
                                                                       AND c2.project_id = $5))))), \
+              address_taken AS (SELECT 1 FROM auth.consents o \
+                                 WHERE $9::text IS NOT NULL AND o.project_id = $5 AND o.email = $9), \
+              addr AS (UPDATE auth.consents c \
+                          SET email = $9, email_confirmed_at = now(), is_anonymous = false, updated_at = now(), \
+                              confirmed_by = CASE WHEN $10::boolean THEN 'provider' ELSE 'outside' END \
+                        WHERE $8::boolean AND $9::text IS NOT NULL AND c.user_id = $7 AND c.project_id = $5 \
+                          AND c.is_anonymous AND EXISTS (SELECT 1 FROM ok) \
+                          AND NOT EXISTS (SELECT 1 FROM taken) AND NOT EXISTS (SELECT 1 FROM address_taken) \
+                       RETURNING 1), \
               told AS (SELECT 1 FROM auth_private.account_events e \
                         WHERE e.project_id = $5 AND e.user_id = $7 AND e.kind = 'way_added' \
                           AND e.at > now() - interval '1 day'), \
@@ -2460,6 +2477,8 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                                                    last_sign_in_at) \
                       SELECT ok.user_id, $1, $2, $3, $4, $5::uuid, 'user', now() FROM ok \
                        WHERE $8::boolean AND NOT EXISTS (SELECT 1 FROM taken) \
+                         AND NOT EXISTS (SELECT 1 FROM address_taken) \
+                         AND ($9::text IS NULL OR EXISTS (SELECT 1 FROM addr)) \
                       ON CONFLICT DO NOTHING RETURNING user_id), \
               ev AS (INSERT INTO auth_private.account_events (id, project_id, user_id, kind, data) \
                      SELECT gen_random_uuid(), $5::uuid, ins.user_id, 'way_added', \
@@ -2471,17 +2490,19 @@ pub async fn link_identity(conn: &mut Conn, l: &LinkIdentity<'_>, write: bool) -
                                        WHERE x.project_id = a.project_id AND x.user_id = a.user_id \
                                        ORDER BY x.at DESC OFFSET 99)) \
          SELECT jsonb_build_object('ok', EXISTS (SELECT 1 FROM ok), 'taken', EXISTS (SELECT 1 FROM taken), \
-                'told', EXISTS (SELECT 1 FROM told), \
+                'address_taken', EXISTS (SELECT 1 FROM address_taken), 'told', EXISTS (SELECT 1 FROM told), \
                 'user', (SELECT {user} FROM ins JOIN auth.users u ON u.id = ins.user_id LIMIT 1))",
         user = user_json_in("$5::uuid"),
     );
-    let values = params![l.provider, l.issuer, l.subject, l.email, l.project, l.session, l.user, write];
+    let values =
+        params![l.provider, l.issuer, l.subject, l.email, l.project, l.session, l.user, write, l.address, l.owned];
     let found: Option<Found> = conn.query_opt(&sql, values).await?;
     let Some(found) = found else { return Ok(Linking::Gone) };
     Ok(match found.user {
         Some(user) => Linking::Linked { user, tell: !found.told },
         None if !found.ok => Linking::Gone,
         None if found.taken => Linking::Taken,
+        None if found.address_taken => Linking::AddressTaken,
         None => Linking::Free,
     })
 }
@@ -2500,6 +2521,7 @@ pub async fn wait_link(
 ) -> DbResult<()> {
     let data = serde_json::json!({
         "session": l.session, "provider": l.provider, "issuer": l.issuer, "subject": l.subject, "email": l.email,
+        "address": l.address, "owned": l.owned,
     });
     conn.execute(
         "INSERT INTO auth_private.challenges (id, kind, project_id, user_id, code_hash, pkce_challenge, data, \
@@ -2521,6 +2543,10 @@ pub struct WaitingLink {
     pub issuer: Option<String>,
     pub subject: String,
     pub email: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub owned: bool,
 }
 
 impl WaitingLink {
@@ -2533,6 +2559,8 @@ impl WaitingLink {
             issuer: self.issuer.as_deref(),
             subject: &self.subject,
             email: self.email.as_deref(),
+            address: self.address.as_deref(),
+            owned: self.owned,
         }
     }
 }

@@ -4042,3 +4042,51 @@ async fn googles_word_at_an_app_takes_over_an_account_somebody_set_up_without_pr
     let r = site.refresh(&site.a, "", &squatter_refresh).await;
     assert!(r.status.is_client_error(), "{}", r.text);
 }
+
+/// An anonymous account that links a login becomes a permanent one with the provider's address
+/// (auth.md "Phase A provider calls (A6)"); an address that has an account here is `email_exists`, and
+/// nothing is linked.
+#[tokio::test]
+async fn an_anonymous_account_takes_the_address_of_the_login_it_links() {
+    let (site, github) = github_site().await;
+    let (app, owner) = (&site.stack.app, &site.stack.owner);
+    let set = json!({ "api_auth": { "manual_linking": true, "anonymous": true } });
+    app.patch(&format!("/v1/projects/{}/auth", site.a_id), &owner.auth, set).await.assert(StatusCode::OK, "");
+    let api = api_host(&site.a);
+    let key = [("apikey", site.a.as_str())];
+    let pkce = format!("&code_challenge={CHALLENGE}&code_challenge_method=s256");
+    let anonymous = || async {
+        let r = site.call(&api, Method::POST, "/auth/v1/signup", &key, Some(json!({}))).await;
+        assert_eq!(r.body["user"]["is_anonymous"], true, "{}", r.text);
+        r.body["access_token"].as_str().unwrap().to_owned()
+    };
+
+    // An address that has an account here: refused at the callback, nothing changes.
+    let access = anonymous().await;
+    let start = site.link_url(&access, &pkce).await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, mine) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 920, EMAIL, true);
+    let r = site.github_back(&mine, &answer).await;
+    let to = r.headers["location"].to_str().unwrap();
+    assert!(to.contains("error=access_denied&error_code=email_exists"), "{to}");
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE subject = '920'").await, 0);
+
+    // A free address: the account takes it with the login, confirmed by the provider's word.
+    let access = anonymous().await;
+    let start = site.link_url(&access, &pkce).await.body["url"].as_str().unwrap().to_owned();
+    let (authorize, mine) = through_start(&site, &start).await;
+    let answer = github.approve(&authorize, 921, "guest@example.test", true);
+    let r = site.github_back(&mine, &answer).await;
+    let to = url::Url::parse(r.headers["location"].to_str().unwrap()).unwrap();
+    let code = to.query_pairs().find(|(k, _)| k == "code").expect("a code").1.into_owned();
+    let exchange = json!({ "auth_code": code, "code_verifier": VERIFIER });
+    let r = site.call(&api, Method::POST, "/auth/v1/token?grant_type=pkce", &key, Some(exchange)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        (r.body["user"]["email"].clone(), r.body["user"]["is_anonymous"].clone()),
+        (json!("guest@example.test"), json!(false))
+    );
+    assert_eq!(site.account_identities("guest@example.test").await, vec!["github:921".to_owned()]);
+    let confirmed = site.confirmed_by("guest@example.test").await;
+    assert_eq!(confirmed.as_deref(), Some("outside"), "GitHub's word joins nobody");
+}

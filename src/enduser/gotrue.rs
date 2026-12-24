@@ -695,6 +695,10 @@ async fn link_exchange(
             let msg = "Identity is already linked to another user";
             return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "identity_already_exists", msg));
         }
+        store::Linking::AddressTaken => {
+            let msg = "Email address already exists in the system";
+            return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "email_exists", msg));
+        }
         _ => return Err(Error::session_not_found()),
     };
     let proof = Proof { user: &user, amr: "oauth", limits: None, rehash: None };

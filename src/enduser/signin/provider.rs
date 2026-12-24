@@ -468,10 +468,14 @@ async fn app_link(
         Some(location) => see_other(&location, &[]),
         None => message_page(ctx, Some(client), ctx.lang(None), StatusCode::BAD_REQUEST, T::BadRequest),
     };
-    if link.anonymous {
-        // An anonymous account that takes the provider's address: not yet.
-        return to_app(Failed::Denied("provider_email_needs_verification"));
-    }
+    // An anonymous account becomes a permanent one with the provider's
+    // address, where the provider's word counts for it; an address that
+    // only a code would prove is refused (no page of ours proves it here).
+    let address = match (link.anonymous, &person.email) {
+        (false, _) => None,
+        (true, Some(email)) if person.email_verified => Some(email.as_str()),
+        (true, _) => return to_app(Failed::Denied("provider_email_needs_verification")),
+    };
     let l = store::LinkIdentity {
         project: client.row.project_id,
         user: link.user,
@@ -480,6 +484,8 @@ async fn app_link(
         issuer: person.issuer.as_deref(),
         subject: &person.subject,
         email: person.email.as_deref(),
+        address,
+        owned: person.authoritative,
     };
     let mut conn = match connect(state, app_ctx.tenant.workspace_id).await {
         Ok(conn) => conn,
@@ -488,6 +494,7 @@ async fn app_link(
     match store::link_identity(&mut conn, &l, false).await {
         Ok(store::Linking::Free) => {}
         Ok(store::Linking::Taken) => return to_app(Failed::Denied("identity_already_exists")),
+        Ok(store::Linking::AddressTaken) => return to_app(Failed::Denied("email_exists")),
         Ok(store::Linking::Gone | store::Linking::Linked { .. }) => {
             return to_app(Failed::Denied("session_not_found"));
         }
@@ -615,6 +622,7 @@ pub async fn link_app(State(state): State<AppState>, ctx: Ctx, body: Bytes) -> R
             user
         }
         Ok(store::Linking::Taken) => return end(Failed::Denied("identity_already_exists")),
+        Ok(store::Linking::AddressTaken) => return end(Failed::Denied("email_exists")),
         Ok(_) => return end(Failed::Denied("session_not_found")),
         Err(_) => return end(Failed::Unavailable),
     };
