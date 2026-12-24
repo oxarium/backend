@@ -205,3 +205,33 @@ GET /authors?select=id&meta->>kind=eq.poet&meta->=eq.x
 GET /books?select=id&pages=sl.notarange
 POST /authors?select=id
 DELETE /authors?id=eq.1
+
+# --- Writes (each server writes to its own copy of the database; the order matters)
+POST /notes ## body: {"id":10,"author_id":1,"body":"ten"}
+POST /notes?select=id,body ## Prefer: return=representation ## body: {"id":11,"author_id":2,"body":"eleven","tag":"t11"}
+POST /notes?select=id,body,authors(name) ## Prefer: return=representation ## body: [{"id":12,"author_id":1,"body":"twelve"},{"id":13,"author_id":2,"body":"thirteen"}]
+POST /notes ## body: [{"id":14,"body":"x"},{"body":"y"}]
+POST /notes?columns=id,body&select=id,body,tag ## Prefer: return=representation ## body: [{"id":15,"body":"fifteen","tag":"no"},{"id":16,"body":"sixteen"}]
+POST /notes ## body: {"id":10,"body":"again"}
+POST /notes?select=id,body ## Prefer: return=representation,resolution=merge-duplicates ## body: {"id":10,"body":"ten merged"}
+POST /notes?select=id,body ## Prefer: return=representation,resolution=ignore-duplicates ## body: {"id":10,"body":"ignored"}
+POST /notes?on_conflict=tag&select=id,body,tag ## Prefer: return=representation,resolution=merge-duplicates ## body: {"id":17,"body":"by tag","tag":"t11"}
+POST /notes ## body: {"nope":1}
+POST /notes ## body: not json
+POST /notes ## body: {"id":18,"body":"forbidden"}
+POST /notes?select=id ## Prefer: return=representation ## Accept: application/vnd.pgrst.object+json ## body: {"id":20,"body":"one"}
+POST /notes?select=id ## Prefer: return=representation ## body: []
+POST /drop_box ## body: {"message":"hello"}
+POST /drop_box?select=id ## Prefer: return=representation ## body: {"message":"hi"}
+PATCH /notes?id=eq.11 ## body: {"body":"eleven patched"}
+PATCH /notes?id=eq.11&select=id,body ## Prefer: return=representation ## body: {"body":"eleven again"}
+PATCH /notes?id=gte.12&select=id,body,tag&order=id ## Prefer: return=representation ## body: {"tag":null}
+PATCH /notes?id=eq.999 ## Prefer: return=representation ## body: {"body":"none"}
+PATCH /notes?id=eq.1&select=id,body ## Prefer: return=representation ## body: {}
+PATCH /notes?id=eq.1 ## body: {"nope":2}
+DELETE /notes?id=eq.13
+DELETE /notes?id=in.(12,15)&select=id&order=id ## Prefer: return=representation
+DELETE /notes?id=eq.1&select=id ## Prefer: return=representation
+GET /notes?select=id,author_id,body,tag,created&order=id
+# Without a filter: refused here (as with safeupdate), every row for PostgREST. Last, it changes the state.
+DELETE /notes

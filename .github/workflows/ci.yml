@@ -198,13 +198,15 @@ jobs:
           gh release download "$POSTGREST_VERSION" -R PostgREST/postgrest -p '*linux-static-x86-64.tar.xz' -D "$RUNNER_TEMP/pgrst"
           tar -xJf "$RUNNER_TEMP"/pgrst/*.tar.xz -C "$RUNNER_TEMP/pgrst"
           "$RUNNER_TEMP/pgrst/postgrest" --version
-      - name: The database
-        run: psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -f data/conformance/schema.sql
+      - name: The database, one copy each (writes change it)
+        run: |
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -f data/conformance/schema.sql
+          psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -c 'CREATE DATABASE pgrst TEMPLATE postgres'
       - name: The same requests to both
         run: |
           set -euo pipefail
           data/target/debug/examples/direct 127.0.0.1:5432 authenticator 127.0.0.1:8080 4 api &
-          PGRST_DB_URI=postgres://authenticator@127.0.0.1:5432/postgres PGRST_DB_SCHEMAS=api \
+          PGRST_DB_URI=postgres://authenticator@127.0.0.1:5432/pgrst PGRST_DB_SCHEMAS=api \
             PGRST_DB_ANON_ROLE=anon PGRST_DB_POOL=4 PGRST_DB_MAX_ROWS=1000 PGRST_SERVER_PORT=3000 \
             PGRST_LOG_LEVEL=crit "$RUNNER_TEMP/pgrst/postgrest" &
           for i in $(seq 1 50); do

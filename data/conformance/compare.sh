@@ -4,6 +4,8 @@
 # A difference that known-differences.json does not list fails the run, and so does an entry that
 # no difference needs any more.
 #
+# A line is a request, then ` ## ` and a header, or `body: ` and the JSON body sent with it.
+#
 # compare.sh <oxa-data base url> <postgrest base url> <requests> <known differences> <out dir>
 set -euo pipefail
 OXA=$1 PGRST=$2 REQUESTS=$3 KNOWN=$4 OUT=$5
@@ -61,7 +63,13 @@ while IFS= read -r line || [ -n "$line" ]; do
   parts+=("$rest")
   request=${parts[0]} method=${request%% *} target=${request#* }
   headers=()
-  for h in "${parts[@]:1}"; do headers+=(-H "$h"); done
+  for h in "${parts[@]:1}"; do
+    if [[ $h == 'body: '* ]]; then
+      headers+=(--data-binary "${h#body: }" -H 'Content-Type: application/json')
+    else
+      headers+=(-H "$h")
+    fi
+  done
   target=$(encode "$target")
 
   IFS=$'\t' read -r o_status o_range o_type <<< "$(ask "$OXA" "$method" "$target" -H 'Host: bench.local' -H 'apikey: bench' "${headers[@]}")"
