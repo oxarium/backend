@@ -1081,11 +1081,21 @@ async fn a_self_hosted_service_grows_as_far_as_the_server_has_room() {
         "{}",
         r.text
     );
-    assert_eq!(e["needed"].as_i64(), Some(10 * (8_i64 << 30) - 3 * memory), "{}", r.text);
-    // Free as the fit check counts it: with the compute pool's overcommit, so it may pass the
-    // node's 8 GiB; never what was asked for.
-    let free = e["free"].as_i64().unwrap();
-    assert!(free > 0 && free < 10 * (8_i64 << 30) - 3 * memory, "{}", r.text);
+    // How many of this size fit now: fewer than 3 do, and the answer is never below today's 3.
+    assert_eq!(e["limit"].as_i64(), Some(3), "{}", r.text);
+    assert!(e.get("needed").is_none() && e.get("free").is_none(), "{}", r.text);
+    // Three of 8 GiB: the largest size per instance that fits, in whole MiB, below 8 GiB.
+    let r = app.patch(&path, owner, json!({ "resources": { "cpu_millis": cpu, "memory_bytes": 8_i64 << 30 } })).await;
+    r.assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let e = &r.body["errors"][0];
+    assert_eq!(
+        (e["field"].as_str(), e["resource"].as_str()),
+        (Some("resources.memory_bytes"), Some("memory")),
+        "{}",
+        r.text
+    );
+    let limit = e["limit"].as_i64().unwrap();
+    assert!(limit > memory && limit < 8 << 30 && limit % (1 << 20) == 0, "{}", r.text);
     let web = c.runtime(prod, "web").await;
     assert_eq!((web["replicas"].as_i64(), web["resources"]["memory_bytes"].as_i64()), (Some(3), Some(memory)), "{web}");
 }

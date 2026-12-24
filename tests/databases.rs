@@ -5476,16 +5476,12 @@ async fn self_hosted_operators_size_a_database_from_its_settings() {
     assert_eq!(r.body["errors"][0]["field"], "memory_bytes", "{}", r.text);
     assert_eq!(r.body["errors"][0]["code"], "does_not_fit", "{}", r.text);
     assert!(r.body["detail"].as_str().unwrap().contains("32768 MiB"), "{}", r.text);
-    // The numbers for a console's own sentence: what more it needs and what is free, in bytes.
+    // The number for a console's own sentence: the largest size that fits now, in whole MiB,
+    // never below the present 256 MiB.
     let e = &r.body["errors"][0];
-    assert_eq!(
-        (e["resource"].as_str(), e["needed"].as_i64()),
-        (Some("memory"), Some((32 << 30) - 256 * MIB)),
-        "{}",
-        r.text
-    );
-    let free = e["free"].as_i64().unwrap_or(-1);
-    assert!((0..32 << 30).contains(&free), "{}", r.text);
+    assert_eq!(e["resource"], "memory", "{}", r.text);
+    let limit = e["limit"].as_i64().unwrap_or(-1);
+    assert!(limit >= 256 * MIB && limit < 32 << 30 && limit % MIB == 0, "{}", r.text);
     assert_eq!(c.admin_db(id).await["memory_bytes"], 256 * MIB);
 
     // It fits: in place, same instance, the new limit in its spec.
