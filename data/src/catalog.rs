@@ -20,6 +20,8 @@ pub const SYSTEM_SCHEMAS: [&str; 7] =
 
 /// `$1`: the role (`anon`, `authenticated`, `service_role`); `$2`: the exposed schemas (`text[]`).
 /// Every name is qualified: the statement runs on the tenant's database.
+/// Arguments are read `WITH ORDINALITY`: `proargtypes` (an `oidvector`) counts from 0, the other
+/// argument arrays from 1.
 pub const LOAD_SQL: &str = "\
 WITH s AS (
   SELECT n.oid, n.nspname FROM pg_catalog.pg_namespace n
@@ -99,10 +101,10 @@ SELECT pg_catalog.json_build_object(
       'returns', f.prorettype::pg_catalog.int8, 'relation', f.typrelid::pg_catalog.int8, 'defaults', f.pronargdefaults,
       'of_table', EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) f.typrelid \
 AND c.relkind OPERATOR(pg_catalog.<>) 'c'),
-      'args', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_array(COALESCE(f.names[i], ''), \
-f.types[i]::pg_catalog.int8) ORDER BY i)
-                          FROM pg_catalog.generate_subscripts(f.types, 1) i
-                         WHERE COALESCE(f.modes[i], 'i') IN ('i', 'b', 'v')), '[]'::pg_catalog.json),
+      'args', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_array(COALESCE(f.names[x.i], ''), \
+x.type::pg_catalog.int8) ORDER BY x.i)
+                          FROM pg_catalog.unnest(f.types) WITH ORDINALITY x(type, i)
+                         WHERE COALESCE(f.modes[x.i], 'i') IN ('i', 'b', 'v')), '[]'::pg_catalog.json),
       'columns', COALESCE(CASE WHEN f.typrelid OPERATOR(pg_catalog.<>) 0 THEN
           (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(a.attname, a.atttypid::pg_catalog.int8, \
 t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY a.attnum)
@@ -110,11 +112,11 @@ t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY a.attn
             WHERE a.attrelid OPERATOR(pg_catalog.=) f.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 \
 AND NOT a.attisdropped)
         ELSE
-          (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(f.names[i], f.types[i]::pg_catalog.int8, \
-t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY i)
-             FROM pg_catalog.generate_subscripts(f.types, 1) i
-             JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) f.types[i]
-            WHERE f.modes[i] IN ('o', 'b', 't'))
+          (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(f.names[x.i], x.type::pg_catalog.int8, \
+t.typarray::pg_catalog.int8, t.typlen OPERATOR(pg_catalog.=) -1) ORDER BY x.i)
+             FROM pg_catalog.unnest(f.types) WITH ORDINALITY x(type, i)
+             JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) x.type
+            WHERE f.modes[x.i] IN ('o', 'b', 't'))
         END, '[]'::pg_catalog.json)) ORDER BY f.nspname, f.proname, f.oid)
      FROM f), '[]'::pg_catalog.json))::pg_catalog.text";
 

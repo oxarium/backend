@@ -83,6 +83,21 @@
     {
       "request": "DELETE /notes",
       "reason": "By design: an update or a delete without a filter is refused for visitors (21000, as the safeupdate extension answers); PostgREST without it changes every row."
+    },
+    {
+      "request": "GET /rpc/hidden",
+      "field": "status",
+      "reason": "By design (security): a function is offered only to a role that holds an EXECUTE grant of its own. oxa-data's schema cache does not hold the others, so a call of one is answered 404 PGRST202 as for a function that does not exist; PostgREST knows every function of the schema and lets Postgres refuse it (401 42501), which tells the caller that it exists."
+    },
+    {
+      "request": "GET /rpc/hidden",
+      "field": "body",
+      "reason": "The same: PGRST202 instead of 42501."
+    },
+    {
+      "request": "POST /rpc/add ## body: {\"b\":2}",
+      "field": "body",
+      "reason": "No hint: PostgREST adds a 'Perhaps you meant to call ...' hint found by a fuzzy search over every function of the schema cache; oxa-data does not search, so the hint is null. Status, code, message and details are the same."
     }
   ]
 }

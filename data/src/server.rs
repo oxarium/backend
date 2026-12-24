@@ -430,10 +430,21 @@ impl<C: Connect> Service<C> {
                 Some(bytes) => {
                     let value: Value = serde_json::from_slice(bytes)
                         .map_err(|_| error(StatusCode::BAD_REQUEST, "PGRST102", "Empty or invalid json".to_owned()))?;
-                    if let Value::Object(map) = value {
-                        for (k, v) in map {
-                            args.push((k, if v.is_null() { ArgValue::Null } else { ArgValue::Json(v) }));
+                    match value {
+                        Value::Object(map) => {
+                            for (k, v) in map {
+                                args.push((k, if v.is_null() { ArgValue::Null } else { ArgValue::Json(v) }));
+                            }
                         }
+                        // One call per object (PostgREST's bulk call) is not offered.
+                        Value::Array(_) => {
+                            return Err(error(
+                                StatusCode::BAD_REQUEST,
+                                "PGRST102",
+                                "All object keys must match".to_owned(),
+                            ));
+                        }
+                        _ => {}
                     }
                     Some(
                         std::str::from_utf8(bytes).map_err(|_| {
@@ -450,6 +461,7 @@ impl<C: Connect> Service<C> {
                 args: &args,
                 body: text,
                 single_object: prefer(headers, "params=single-object"),
+                post: writes,
                 query: &query,
                 count,
                 role,
@@ -794,6 +806,7 @@ fn call_answer(method: &Method, shape: Shape, page: Page, media: Media) -> Resul
         Shape::Void => {
             let mut answer = Response::new(Full::new(Bytes::new()));
             *answer.status_mut() = StatusCode::NO_CONTENT;
+            answer.headers_mut().insert("content-range", HeaderValue::from_static("0-0/*"));
             return Ok(answer);
         }
         // The array of one without its brackets; `null` when there was no row.

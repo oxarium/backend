@@ -32,6 +32,8 @@ pub struct Call<'a> {
     /// `single_object` (`Prefer: params=single-object`) also for a named one.
     pub body: Option<&'a str>,
     pub single_object: bool,
+    /// A POST: a JSON body may be the one argument (said so when no function is found).
+    pub post: bool,
     pub query: &'a Query,
     pub count: Count,
     pub role: Role,
@@ -157,24 +159,22 @@ fn choose<'s>(schema: &'s Schema, call: &Call<'_>) -> Result<(&'s Function, bool
     match found.as_slice() {
         [one] => Ok(*one),
         [] => {
+            // PostgREST 14.18's words.
             let qualified = format!("{}.{}", call.schema, call.name);
-            let details = if keys.is_empty() {
-                format!(
-                    "Searched for the function {qualified} without parameters or with a single unnamed json/jsonb \
-                     parameter, but no matches were found in the schema cache."
-                )
-            } else {
-                format!(
-                    "Searched for the function {qualified} with parameters {} or with a single unnamed json/jsonb \
-                     parameter, but no matches were found in the schema cache.",
-                    keys.join(", ")
-                )
+            let (named, searched) = match keys.as_slice() {
+                [] => (" without parameters".to_owned(), " without parameters".to_owned()),
+                [one] => (format!("({one})"), format!(" with parameter {one}")),
+                many => (format!("({})", many.join(", ")), format!(" with parameters {}", many.join(", "))),
             };
+            let single = if call.post { " or with a single unnamed json/jsonb parameter" } else { "" };
             Err(PlanError {
                 status: 404,
                 code: "PGRST202",
-                message: format!("Could not find the function {qualified}({}) in the schema cache", keys.join(", ")),
-                details: Some(serde_json::Value::String(details)),
+                message: format!("Could not find the function {qualified}{named} in the schema cache"),
+                details: Some(serde_json::Value::String(format!(
+                    "Searched for the function {qualified}{searched}{single}, but no matches were found in the schema \
+                     cache."
+                ))),
                 hint: None,
             })
         }
@@ -293,6 +293,7 @@ mod tests {
             args: &args,
             body,
             single_object: false,
+            post: body.is_some(),
             query: &query,
             count: Count::None,
             role: Role::Anon,
@@ -332,7 +333,17 @@ mod tests {
         let e = call("add", &[("b", ArgValue::Text("1".into()))], None, "").unwrap_err();
         assert_eq!((e.status, e.code), (404, "PGRST202"));
         assert_eq!(e.message, "Could not find the function api.add(b) in the schema cache");
-        assert_eq!(call("nope", &[], None, "").unwrap_err().code, "PGRST202");
+        let e = call("nope", &[], None, "").unwrap_err();
+        assert_eq!(e.message, "Could not find the function api.nope without parameters in the schema cache");
+        let e = call("nope", &[("a", ArgValue::Null), ("b", ArgValue::Null)], Some("{}"), "").unwrap_err();
+        assert_eq!(
+            e.details,
+            Some(serde_json::Value::String(
+                "Searched for the function api.nope with parameters a, b or with a single unnamed json/jsonb \
+                 parameter, but no matches were found in the schema cache."
+                    .into()
+            ))
+        );
         let e = call("twice", &[("x", ArgValue::Text("1".into()))], None, "").unwrap_err();
         assert_eq!((e.status, e.code), (300, "PGRST203"));
     }
