@@ -3507,6 +3507,7 @@ async fn auth_schemas_are_created_when_sign_in_is_enabled() {
             oxarium_backend::enduser::schema::WITHDRAWN,
             oxarium_backend::enduser::schema::PREVIEW_METADATA,
             oxarium_backend::enduser::schema::ADMIN,
+            oxarium_backend::enduser::schema::WRITERS,
             "billing_0001_ledger",
             oxarium_backend::billing::schema::LATEST,
             oxarium_backend::db::migrations::VIEWS_BARRIER,

@@ -408,9 +408,16 @@ impl Site {
 
     /// Moves the auth outbox to the webhook queue; the types queued so far.
     async fn events(&self) -> Vec<String> {
-        oxarium_backend::enduser::relay::relay_workspace(&self.stack.app.state, self.stack.owner.workspace_id)
-            .await
-            .unwrap();
+        // The relay that a change starts may hold its rows right now; this one passes over them.
+        for _ in 0..100 {
+            oxarium_backend::enduser::relay::relay_workspace(&self.stack.app.state, self.stack.owner.workspace_id)
+                .await
+                .unwrap();
+            if self.stack.scalar("SELECT count(*) FROM auth_private.outbox").await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         sqlx::query_scalar("SELECT type FROM webhook_events ORDER BY created_at, id")
             .fetch_all(&self.stack.app.db)
             .await
