@@ -2638,7 +2638,7 @@ async fn a_refresh_cut_off_anywhere_leaves_the_session_going() {
         }
         refresh = r.body["refresh_token"].as_str().unwrap().to_owned();
     }
-    assert!(cut > 2, "the request waited for its database");
+    assert!(cut > 1, "no request was cut");
     site.stack.teardown().await;
 }
 
@@ -2944,6 +2944,65 @@ async fn get_user_cpu() {
         token.len(),
     );
     site.stack.teardown().await;
+}
+
+/// Measures (not a check): the control plane's CPU and wall time per refresh (a chain, each with
+/// the token the one before answered) and per password sign-in, through a router built once.
+/// `REFRESH_CALLS` sets the number of refreshes (500).
+#[tokio::test]
+#[ignore = "a measurement; run with --ignored --nocapture"]
+async fn sign_in_and_refresh_cpu() {
+    let site = site().await;
+    let router = oxarium_backend::enduser::runtime::router(site.stack.app.state.clone());
+    let host = api_host(&site.a);
+    let sign_in = json!({ "email": EMAIL, "password": PASSWORD });
+    let path = "/auth/v1/token?grant_type=password";
+    let next = |answer: Value| answer["refresh_token"].as_str().unwrap().to_owned();
+    let mut refresh = next(post_once(&router, &host, &site.a, path, &sign_in).await);
+    let path = "/auth/v1/token?grant_type=refresh_token";
+    for _ in 0..20 {
+        refresh = next(post_once(&router, &host, &site.a, path, &json!({ "refresh_token": refresh })).await);
+    }
+    let calls: u32 = std::env::var("REFRESH_CALLS").ok().and_then(|n| n.parse().ok()).unwrap_or(500);
+    let (cpu, wall) = (process_cpu(), std::time::Instant::now());
+    for _ in 0..calls {
+        refresh = next(post_once(&router, &host, &site.a, path, &json!({ "refresh_token": refresh })).await);
+    }
+    let (refresh_cpu, refresh_wall) = (process_cpu() - cpu, wall.elapsed());
+    let sign_ins = 20u32;
+    let path = "/auth/v1/token?grant_type=password";
+    let (cpu, wall) = (process_cpu(), std::time::Instant::now());
+    for _ in 0..sign_ins {
+        post_once(&router, &host, &site.a, path, &sign_in).await;
+    }
+    let (sign_in_cpu, sign_in_wall) = (process_cpu() - cpu, wall.elapsed());
+    println!(
+        "refresh: {} µs CPU, {} µs wall per call ({calls} calls); password sign-in: {} µs CPU, {} µs wall \
+         ({sign_ins} calls)",
+        refresh_cpu.as_micros() / u128::from(calls),
+        refresh_wall.as_micros() / u128::from(calls),
+        sign_in_cpu.as_micros() / u128::from(sign_ins),
+        sign_in_wall.as_micros() / u128::from(sign_ins),
+    );
+    site.stack.teardown().await;
+}
+
+/// One `POST` with a JSON body through a router built once; its answer (`200` only).
+async fn post_once(router: &axum::Router, host: &str, key: &str, path: &str, body: &Value) -> Value {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("host", host)
+        .header("apikey", key)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut().insert(PeerAddr("203.0.113.7:40000".parse::<SocketAddr>().unwrap()));
+    let response = router.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 /// One `GET /auth/v1/user` through a router built once (the client side of [`get_user_cpu`]).

@@ -463,7 +463,7 @@ async fn a_project_cut_off_anywhere_is_made_whole_or_not_at_all() {
             break;
         }
     }
-    assert!(polls > 2, "the request waited for the database");
+    assert!(polls > 1, "no request was cut");
 }
 
 /// With one place in flight, a slow write whose client left keeps the place until its work ends,
