@@ -22,6 +22,7 @@ pub mod data_api;
 pub mod data_report;
 pub mod data_revocations;
 pub mod data_snapshot;
+pub mod data_workload;
 pub mod databases;
 pub mod deployments;
 pub mod domains;

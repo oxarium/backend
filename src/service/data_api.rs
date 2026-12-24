@@ -597,6 +597,8 @@ pub async fn patch(state: &AppState, caller: &Caller, project_id: Uuid, req: Dat
     .await?;
     Effects { bumped, ..Effects::default() }.commit(state, tx).await?;
     crate::service::data_revocations::switched(state, turning_on).await;
+    // The `data` instances: created with the first project, kept 10 minutes after the last.
+    crate::service::data_workload::maintenance(state).await;
     view(state, &project, &after).await
 }
 

@@ -10,6 +10,7 @@ use common::TestApp;
 use http::StatusCode;
 use oxarium_backend::repo::data_api::DataApiRow;
 use oxarium_backend::service::data_revocations::{self as revocations, Scope};
+use oxarium_backend::service::data_workload;
 use serde_json::json;
 use sqlx::postgres::PgListener;
 use uuid::Uuid;
@@ -203,4 +204,43 @@ async fn switching_on_is_known_here_before_the_answer() {
         .assert(StatusCode::OK, "");
     assert!(app.state.data_on.may_have(Scope::Project(project)), "read again before the answer");
     assert!(generation().await > at_first, "oxa-data hears of it after that");
+}
+
+/// The workload `data` (fleet-protocol.md "Data API service"): there while a project has the API on,
+/// behind its egress list, and gone 10 minutes after the last one.
+#[tokio::test]
+async fn the_data_workload_lives_while_a_project_has_the_api_on() {
+    let app = TestApp::spawn_with(|env| {
+        env.insert("DATA_IMAGE".to_owned(), "registry.example/oxa-data:0.1.0".to_owned());
+        env.insert("DATA_ADDR".to_owned(), "10.90.0.1:18444".to_owned());
+    })
+    .await;
+    let owner = app.setup_owner().await;
+    let (project, _) = app.create_project(&owner.auth, owner.workspace_id, "On").await;
+    let spec = || async {
+        sqlx::query_scalar::<_, serde_json::Value>("SELECT spec FROM system_workloads WHERE name = 'data'")
+            .fetch_optional(&app.owner_db)
+            .await
+            .unwrap()
+    };
+    data_workload::ensure(&app.state).await.unwrap();
+    assert!(spec().await.is_none(), "no project with the API on, no workload");
+
+    switch(&app, project, true).await;
+    data_workload::ensure(&app.state).await.unwrap();
+    let s = spec().await.expect("the workload");
+    assert_eq!(s["identity"], "data");
+    assert_eq!(s["egress_to"], json!([{ "address": "10.90.0.1", "port": 18444 }]), "{s}");
+    assert_eq!(s["env"]["OXARIUM_DATA_CONTROL_PLANE"], "10.90.0.1:18444");
+    assert!(s.get("network").is_none(), "bridge, the default: {s}");
+
+    switch(&app, project, false).await;
+    data_workload::ensure(&app.state).await.unwrap();
+    assert!(spec().await.is_some(), "kept for 10 minutes");
+    sqlx::query("UPDATE fleet_state SET data_unused_since = now() - interval '11 minutes'")
+        .execute(&app.owner_db)
+        .await
+        .unwrap();
+    data_workload::ensure(&app.state).await.unwrap();
+    assert!(spec().await.is_none(), "gone 10 minutes after the last project");
 }

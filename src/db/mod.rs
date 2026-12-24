@@ -166,6 +166,7 @@ fn router_spec_with(ipam: Ipam, control: ControlListener, memory_mb: u32, image:
             HostPort { port: ROUTER_CONTROL_PORT, interface: control.interface().to_owned(), allow_from: Vec::new() },
             HostPort { port: ROUTER_HEALTH_PORT, interface: "loopback".to_owned(), allow_from: Vec::new() },
         ],
+        egress_to: None,
     }
 }
 

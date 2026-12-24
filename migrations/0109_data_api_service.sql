@@ -14,6 +14,9 @@
 -- planes ignore all of it.
 ALTER TABLE fleet_state ADD COLUMN IF NOT EXISTS routes_data boolean NOT NULL DEFAULT false;
 ALTER TABLE fleet_state ADD COLUMN IF NOT EXISTS data_generation bigint NOT NULL DEFAULT 0;
+-- data_unused_since: when the workload `data` was first found without a project that has the API
+-- on; it goes 10 minutes later.
+ALTER TABLE fleet_state ADD COLUMN IF NOT EXISTS data_unused_since timestamptz;
 
 CREATE TABLE IF NOT EXISTS data_revocations (
     -- An identity, not a serial: its nextval needs no grant on a sequence (the runtime role has

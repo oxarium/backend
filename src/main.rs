@@ -269,6 +269,7 @@ async fn run(config: Config) -> Result<(), String> {
 
     if state.config.databases.enabled() {
         oxarium_backend::db::ensure_router_workload(&state).await.map_err(|e| format!("db-router workload: {e}"))?;
+        oxarium_backend::service::data_workload::maintenance(&state).await;
         match oxarium_backend::db::controller::apply_self_host_windows(&state).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(databases = n, "self-hosted restore window applied"),

@@ -106,6 +106,9 @@ pub struct DatabaseConfig {
     pub postgres_image: Option<String>,
     /// Creates the built-in `db-router` system workload when set.
     pub router_image: Option<String>,
+    /// `DATA_IMAGE`: the Data API service (`oxa-data`), a system workload `data` while a project
+    /// has the API on (fleet-protocol.md "Data API service"). Needs `DATA_ADDR` on IPv4.
+    pub data_image: Option<String>,
     /// Replicas of `db-router` when it is first created (operators may change it).
     pub router_replicas: u32,
     /// `db-router`'s memory limit (`ROUTER_MEMORY_MB`): its caps follow from it
@@ -673,6 +676,15 @@ impl Config {
         let databases = parse_databases(&get, &mut errors);
         let compute = parse_compute(&get, &mut errors);
         let auth = parse_auth(&get, &mut errors);
+        // A Data API instance runs on the bridge and reaches only the addresses of its egress
+        // list: the control plane's `data` listener must be an IPv4 address it can reach.
+        if databases.data_image.is_some()
+            && !fleet.data_addr.is_some_and(|a| matches!(a.ip(), std::net::IpAddr::V4(ip) if !ip.is_loopback()))
+        {
+            errors.push(
+                "DATA_IMAGE needs DATA_ADDR on an IPv4 address instances reach (not loopback), e.g. :8444".into(),
+            );
+        }
         // `<slug>.<AUTH_DOMAIN>` and `<ref>.<APPS_DOMAIN>` must never be the
         // same name: a workspace named like a project's ref would get that
         // project's API host, or an app's default hostname.
@@ -953,6 +965,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     };
     let postgres_image = image("POSTGRES_IMAGE", errors);
     let router_image = image("ROUTER_IMAGE", errors);
+    let data_image = image("DATA_IMAGE", errors);
     let router_replicas = parse_num(get("ROUTER_REPLICAS"), 1, 0..=100, "ROUTER_REPLICAS", errors);
     let router_memory_mb = parse_num(get("ROUTER_MEMORY_MB"), 256, 64..=16384, "ROUTER_MEMORY_MB", errors);
     let router_control_port = parse_num(get("ROUTER_CONTROL_PORT"), 7432, 1..=65535, "ROUTER_CONTROL_PORT", errors);
@@ -1088,6 +1101,7 @@ fn parse_databases(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<Strin
     DatabaseConfig {
         postgres_image,
         router_image,
+        data_image,
         router_replicas,
         router_memory_mb,
         router_control_port,
@@ -2038,6 +2052,28 @@ mod tests {
         assert_eq!(parse(Some("10.1.2.3:9000"), "10.90.0.0/16"), (Some("10.1.2.3:9000".into()), 0));
         for bad in [":0", ":x", "8444", "10.1.2.3", "0.0.0.0:8444", "[::]:8444", ":8443", "10.1.2.3:8080"] {
             assert_eq!(parse(Some(bad), "10.90.0.0/16").1, 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_data_image_needs_a_data_listener_instances_reach() {
+        let base = [
+            ("DATABASE_URL", "postgres://u:p@localhost/db"),
+            ("ENCRYPTION_KEY", KEY),
+            ("COOKIE_SECURE", "false"),
+            ("PUBLIC_DASHBOARD_URL", "http://localhost:5180"),
+            ("DATA_IMAGE", "ghcr.io/example/oxa-data:0.1.0"),
+        ];
+        for (addr, ok) in [(None, false), (Some("127.0.0.1:8444"), false), (Some(":8444"), true)] {
+            let mut vars = base.to_vec();
+            if let Some(addr) = addr {
+                vars.push(("DATA_ADDR", addr));
+            }
+            let got = config(&vars);
+            assert_eq!(got.is_ok(), ok, "{addr:?}: {:?}", got.as_ref().err().map(ToString::to_string));
+            if let Ok(cfg) = got {
+                assert_eq!(cfg.databases.data_image.as_deref(), Some("ghcr.io/example/oxa-data:0.1.0"));
+            }
         }
     }
 
