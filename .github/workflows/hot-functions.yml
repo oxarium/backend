@@ -4,8 +4,8 @@
 # than main). Writes release/hot-functions.txt as an artifact: the paths of the functions that ran
 # at least once, without hashes, sorted. It goes into the repo by hand, by pull request, never by
 # a release; an old list does no harm (a function that is new or gone is just not moved).
-# By hand with the run id, or on a push to the branch ci/hot-functions/<run id> (until the workflow
-# is on main, GitHub offers no button for it).
+# By hand with the run id, or on a push to the branch profile/hot-functions/<run id> (until the
+# workflow is on main, GitHub offers no button for it; outside ci/**, so the push starts no CI).
 name: hot-functions
 
 on:
@@ -15,7 +15,7 @@ on:
         description: Run id of oxarium/oxarium's one-server run with profile_functions
         required: true
   push:
-    branches: ["ci/hot-functions/*"]
+    branches: ["profile/hot-functions/*"]
 
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
       - name: The profile of that run
         run: |
           set -euo pipefail
-          RUN=${RUN#ci/hot-functions/}
+          RUN=${RUN#profile/hot-functions/}
           [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::not a run id: $RUN"; exit 1; }
           echo "RUN=$RUN" >> "$GITHUB_ENV"
           gh run download "$RUN" -R "${{ github.repository_owner }}/oxarium" -n "backend-profile-$RUN" -D profile

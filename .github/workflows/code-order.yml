@@ -7,14 +7,14 @@
 #     addresses may differ;
 #   - the size of the stripped file;
 #   - where the listed functions lie: the span of the code they take, against their own size.
-# Publishes nothing. Runs by hand, or on a push to a branch ci/code-order… (until the workflow is on
-# main, GitHub offers no button for it).
+# Publishes nothing. Runs by hand, or on a push to a branch profile/code-order… (until the workflow
+# is on main, GitHub offers no button for it; outside ci/**, so the push starts no CI).
 name: code-order
 
 on:
   workflow_dispatch:
   push:
-    branches: ["ci/code-order**"]
+    branches: ["profile/code-order**"]
 
 permissions:
   contents: read
