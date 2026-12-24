@@ -35,7 +35,8 @@ ask() { # project k (1-based), request index
   if [[ "$BASE" == *"{k}"* ]]; then
     url="${BASE//\{k\}/$k}/$q"
   else
-    local name=bench; [ "$PROJECTS" -gt 1 ] && name="bench$k"
+    local name=bench
+    if [ "$PROJECTS" -gt 1 ]; then name="bench$k"; fi
     url="$BASE/$q"; h=(-H "Host: $name.local" -H "apikey: $name")
   fi
   local code
@@ -58,8 +59,8 @@ while [ "$SECONDS" -lt "$END" ]; do
   i=$((i + 1)); sent=$((sent + 1))
   if [ "$SECONDS" -ge "$NEXT_SAY" ]; then
     read -r pss rss <<< "$(mem)"
-    [ "$pss" -gt "$peak_pss" ] && peak_pss=$pss
-    [ "$rss" -gt "$peak_rss" ] && peak_rss=$rss
+    if [ "$pss" -gt "$peak_pss" ]; then peak_pss=$pss; fi
+    if [ "$rss" -gt "$peak_rss" ]; then peak_rss=$rss; fi
     NEXT_SAY=$((SECONDS + 10))
   fi
   sleep "$GAP"
