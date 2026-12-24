@@ -80,6 +80,12 @@ fn token_account(project: &str, preview: &str) -> String {
 /// session `s` (null where there is none) it is that session's view. Where
 /// `preview` (SQL) holds, a preview's own `data` shows over the account's
 /// (`preview_user_metadata`, auth.md "At a preview's address").
+/// `user_metadata` starts with what GoTrue copies from the address's
+/// identity (`sub`, `email`, `email_verified`, `phone_verified`), under
+/// what the account stored: rendered here and never saved, so that
+/// `updateUser({ data })` does not keep them and they follow the address.
+/// While an address change waits: `new_email` and `email_change_sent_at`
+/// (apps show "waiting for …" from it), from its row of this project.
 fn account_fields(project: &str, preview: &str) -> String {
     format!(
         "(SELECT jsonb_build_object('id', coalesce(c.subject, u.id), \
@@ -87,13 +93,24 @@ fn account_fields(project: &str, preview: &str) -> String {
                    'email_confirmed_at', c.email_confirmed_at, 'confirmed_at', c.email_confirmed_at, \
                    'created_at', c.granted_at, 'last_sign_in_at', c.last_seen_at, 'updated_at', c.updated_at, \
                    'phone', coalesce(c.phone, ''), 'is_anonymous', coalesce(c.is_anonymous, false), \
-                   'user_metadata', jsonb_strip_nulls(jsonb_build_object( \
+                   'user_metadata', CASE WHEN c.email IS NOT NULL AND {open} \
+                                         THEN jsonb_build_object('sub', coalesce(c.subject, u.id)::text, \
+                                                  'email', c.email, \
+                                                  'email_verified', c.email_confirmed_at IS NOT NULL, \
+                                                  'phone_verified', false) \
+                                         ELSE '{{}}'::jsonb END \
+                                    || jsonb_strip_nulls(jsonb_build_object( \
                                         'name', CASE WHEN {open} THEN u.name END, \
                                         'picture', CASE WHEN {open} THEN u.picture_url END)) \
                                     || coalesce(c.user_metadata, '{{}}'::jsonb) \
                                     || CASE WHEN {preview} THEN coalesce(c.preview_user_metadata, '{{}}'::jsonb) \
                                             ELSE '{{}}'::jsonb END, \
                    'app_metadata', coalesce(c.app_metadata, '{{}}'::jsonb) || {providers}) \
+                 || coalesce((SELECT jsonb_build_object('new_email', ch.email, 'email_change_sent_at', ch.created_at) \
+                                FROM auth_private.challenges ch \
+                               WHERE ch.user_id = c.user_id AND ch.project_id = {project} \
+                                 AND ch.kind = 'email_change_new' AND ch.consumed_at IS NULL AND ch.expires_at > now() \
+                               ORDER BY ch.created_at DESC LIMIT 1), '{{}}'::jsonb) \
             FROM (SELECT 1) one LEFT JOIN auth.consents c ON c.user_id = u.id AND c.project_id = {project})",
         providers = providers(project),
         open = format_args!("(c.user_id IS NULL OR {})", super::users::consented("c")),
@@ -1662,6 +1679,16 @@ pub fn gotrue_user_json(project: &str, preview: &str) -> String {
         "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', {identities}) \
          || {account}",
         identities = identities_json(project),
+        account = account_fields(project, preview),
+    )
+}
+
+/// [`gotrue_user_json`] as GoTrue's `listUsers` gives it: `identities`
+/// is `null` there (it does not load them), which also spares a subquery
+/// per user of a page.
+pub fn gotrue_listed_user_json(project: &str, preview: &str) -> String {
+    format!(
+        "jsonb_build_object('aud', 'authenticated', 'role', 'authenticated', 'identities', NULL) || {account}",
         account = account_fields(project, preview),
     )
 }

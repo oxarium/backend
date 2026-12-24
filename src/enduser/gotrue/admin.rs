@@ -277,6 +277,15 @@ fn admin_user_json() -> String {
     )
 }
 
+/// [`admin_user_json`] of a `listUsers` page: `identities` is `null`, as
+/// GoTrue's.
+fn listed_user_json() -> String {
+    format!(
+        "({} || jsonb_strip_nulls(jsonb_build_object('banned_until', c.banned_until)))",
+        store::gotrue_listed_user_json("$1::uuid", "false")
+    )
+}
+
 static USER_BY_ID: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {user} FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
@@ -354,7 +363,7 @@ fn list_sql(descending: bool) -> String {
          SELECT (SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id WHERE {matching}), \
                 octet_length(t), CASE WHEN octet_length(t) <= {PAGE_MAX} THEN t END \
            FROM body",
-        user = admin_user_json(),
+        user = listed_user_json(),
     )
 }
 

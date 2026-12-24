@@ -986,6 +986,7 @@ async fn settings_and_health_follow_the_projects_settings() {
     }
     let r = site.sign_in(&site.a, "").await;
     assert!(r.headers.get("x-supabase-api-version").is_none(), "only errors carry it");
+    assert_eq!(r.body.get("weak_password"), Some(&Value::Null), "as GoTrue's password grant: {}", r.text);
     assert_eq!(r.body["external"]["email"], true);
     assert_eq!(r.body["external"]["github"], false);
     assert_eq!(r.body["external"]["anonymous_users"], false);
@@ -1906,6 +1907,26 @@ async fn reauthentication_and_an_address_change_do_not_wait_for_a_mailed_sign_in
         let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(change.clone())).await;
         assert_eq!(r.status, status, "address change {round}: {}", r.text);
     }
+    // GoTrue's user object: the waiting address, and what it copies from the address into `user_metadata`.
+    let r = site.call(&host, Method::GET, "/auth/v1/user", &headers, None).await;
+    assert_eq!(r.body["new_email"], "ana.new@example.test", "{}", r.text);
+    assert!(r.body["email_change_sent_at"].is_string(), "{}", r.text);
+    let meta = &r.body["user_metadata"];
+    assert_eq!((meta["email"].clone(), meta["email_verified"].clone()), (json!(EMAIL), json!(true)), "{}", r.text);
+    assert_eq!((meta["sub"].clone(), meta["phone_verified"].clone()), (r.body["id"].clone(), json!(false)));
+    // `data` saves none of them: they are rendered, and follow the address.
+    let r = site.call(&host, Method::PUT, "/auth/v1/user", &headers, Some(json!({ "data": { "plan": "free" } }))).await;
+    assert_eq!(r.body["user_metadata"]["plan"], "free", "{}", r.text);
+    let mut admin = site.stack.admin().await;
+    let stored: Value =
+        sqlx::query_scalar("SELECT user_metadata FROM auth.consents WHERE email = $1 AND project_id = $2")
+            .bind(EMAIL)
+            .bind(site.a_id)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+    assert_eq!(stored, json!({ "plan": "free" }));
+    admin.close().await.ok();
     // And a sign-in code still waits for the first one.
     let r = site.call(&host, Method::POST, "/auth/v1/otp", &key, Some(json!({ "email": EMAIL }))).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
@@ -3222,6 +3243,7 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["aud"], "authenticated");
     assert_eq!(r.headers["x-total-count"], "1");
+    assert!(r.body["users"][0]["identities"].is_null(), "as GoTrue's list: {}", r.text);
     let link = r.headers["link"].to_str().unwrap();
     assert!(
         link.starts_with(&format!("<https://{host}/auth/v1/admin/users?page=1&per_page=50>; rel=\"last\"")),

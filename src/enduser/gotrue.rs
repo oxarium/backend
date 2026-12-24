@@ -604,7 +604,12 @@ async fn token_grant(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): Raw
         let client = client(&state, &ctx).await?;
         let b: TokenBody = body(&raw_body)?;
         match grant.as_str() {
-            "password" => password(&state, &ctx, &client, b).await,
+            // GoTrue's password grant names `weak_password` (null: the
+            // password meets the policy, else it would not be stored).
+            "password" => password(&state, &ctx, &client, b).await.map(|mut session| {
+                session["weak_password"] = Value::Null;
+                session
+            }),
             "refresh_token" => {
                 let presented = b.refresh_token.unwrap_or_default();
                 // A refresh token that fails is not counted: nobody guesses
