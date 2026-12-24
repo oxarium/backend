@@ -7,11 +7,13 @@
 mod common;
 #[path = "common/google.rs"]
 mod google_stub;
+#[path = "common/two_projects.rs"]
+mod two_projects;
 
 use std::net::SocketAddr;
 
 use axum::body::Body;
-use common::stack::{HOST, Stack, api_host};
+use common::stack::{HOST, api_host};
 use data_encoding::BASE64URL_NOPAD;
 use http::{HeaderMap, Method, Request, StatusCode};
 use oxarium_backend::enduser::keys::{KeyKind, Signer};
@@ -19,201 +21,8 @@ use oxarium_backend::http::extract::PeerAddr;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
+use two_projects::{Answer, CALLBACK, EMAIL, LOCAL, PASSWORD, Site, claims_of, code_of, issuer, site, site_with};
 use uuid::Uuid;
-
-const PASSWORD: &str = "a long and unusual pass";
-const EMAIL: &str = "ana@example.test";
-const CALLBACK: &str = "https://app.example.test/auth/callback";
-/// Registered by hand: `http` on loopback works at every environment.
-const LOCAL: &str = "http://localhost:3000/auth/callback";
-
-struct Site {
-    stack: Stack,
-    /// Publishable keys (refs) of the projects A and B.
-    a: String,
-    b: String,
-    a_id: Uuid,
-    b_id: Uuid,
-    /// The secret keys of A's production and of A's preview `pr-7`.
-    a_secret: String,
-    preview_secret: String,
-    /// B's production secret key.
-    b_secret: String,
-}
-
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Value,
-    text: String,
-}
-
-/// A workspace with password and email codes on, projects A and B, a preview `pr-7` of A, and a
-/// person with a password and an account in both.
-async fn site() -> Site {
-    site_with(|_| {}).await
-}
-
-/// [`site`] with more of the server's settings.
-async fn site_with(more: impl FnOnce(&mut std::collections::HashMap<String, String>)) -> Site {
-    let stack = Stack::start_with(|vars| {
-        vars.insert("MAIL_CAPTURE".into(), "on".into());
-        more(vars);
-    })
-    .await;
-    let (app, owner, ws) = (&stack.app, &stack.owner, stack.owner.workspace_id);
-    let r = app
-        .put(
-            &format!("/v1/workspaces/{ws}/auth"),
-            &owner.auth,
-            json!({ "enabled": true, "slug": "kopi", "methods": { "password": true, "email_code": true } }),
-        )
-        .await;
-    r.assert(StatusCode::OK, "");
-    let mut keys = Vec::new();
-    for name in ["Shop", "Blog"] {
-        let (project, production) = app.create_project(&owner.auth, ws, name).await;
-        let r = app
-            .patch(&format!("/v1/projects/{project}/auth"), &owner.auth, json!({ "redirect_uris": [CALLBACK, LOCAL] }))
-            .await;
-        r.assert(StatusCode::OK, "");
-        let key = r.body["oidc"]["client_id"].as_str().unwrap().to_owned();
-        let r = app.post_empty(&format!("/v1/environments/{production}/auth/secret-key/rotate"), &owner.auth).await;
-        r.assert(StatusCode::OK, "");
-        keys.push((project, key, r.body["secret_key"].as_str().unwrap().to_owned()));
-    }
-    let r = app.post(&format!("/v1/projects/{}/environments", keys[0].0), &owner.auth, json!({ "name": "pr-7" })).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    let preview = r.id_at("/id");
-    let r = app.post_empty(&format!("/v1/environments/{preview}/auth/secret-key/rotate"), &owner.auth).await;
-    r.assert(StatusCode::OK, "");
-    let preview_secret = r.body["secret_key"].as_str().unwrap().to_owned();
-
-    let person = stack.user(EMAIL).await;
-    stack.join(keys[0].0, &[person]).await;
-    stack.join(keys[1].0, &[person]).await;
-    let hash = stack.app.state.passwords.hash(PASSWORD.to_owned()).await.unwrap();
-    let mut admin = stack.admin().await;
-    sqlx::query("INSERT INTO auth_private.passwords (user_id, hash) VALUES ($1, $2)")
-        .bind(person)
-        .bind(hash)
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    let (b, a) = (keys.pop().unwrap(), keys.pop().unwrap());
-    Site { stack, a: a.1, b: b.1, a_id: a.0, b_id: b.0, a_secret: a.2, preview_secret, b_secret: b.2 }
-}
-
-impl Site {
-    /// One request to the auth runtime as `host`, from a fixed address unless `peer` says another.
-    async fn call(
-        &self,
-        host: &str,
-        method: Method,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> Answer {
-        self.call_from("203.0.113.7:40000", host, method, path, headers, body.map(|b| b.to_string())).await
-    }
-
-    async fn call_from(
-        &self,
-        peer: &str,
-        host: &str,
-        method: Method,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: Option<String>,
-    ) -> Answer {
-        let mut req = Request::builder().method(method).uri(path).header("host", host);
-        // As supabase-js, unless the test names a version (or `none`): errors as `{code, message}`.
-        let version = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-supabase-api-version"));
-        if version.is_none() {
-            req = req.header("x-supabase-api-version", "2024-01-01");
-        }
-        for (name, value) in headers.iter().filter(|(_, value)| *value != "none") {
-            req = req.header(*name, *value);
-        }
-        let body = match body {
-            Some(text) => {
-                if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
-                    req = req.header("content-type", "application/json");
-                }
-                Body::from(text)
-            }
-            None => Body::empty(),
-        };
-        let mut req = req.body(body).unwrap();
-        req.extensions_mut().insert(PeerAddr(peer.parse::<SocketAddr>().unwrap()));
-        let response =
-            oxarium_backend::enduser::runtime::router(self.stack.app.state.clone()).oneshot(req).await.unwrap();
-        let status = response.status();
-        let mut headers = response.headers().clone();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let status = common::follow_app_refresh(status, &mut headers, &text);
-        Answer { status, headers, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text }
-    }
-
-    /// A password sign-in at `host` + `prefix` with the publishable key `key`.
-    async fn sign_in(&self, key: &str, prefix: &str) -> Answer {
-        let path = format!("{prefix}/auth/v1/token?grant_type=password");
-        self.call(
-            &api_host(key),
-            Method::POST,
-            &path,
-            &[("apikey", key)],
-            Some(json!({ "email": EMAIL, "password": PASSWORD })),
-        )
-        .await
-    }
-
-    async fn get_user(&self, key: &str, prefix: &str, access: &str) -> Answer {
-        let bearer = format!("Bearer {access}");
-        let path = format!("{prefix}/auth/v1/user");
-        self.call(&api_host(key), Method::GET, &path, &[("apikey", key), ("authorization", bearer.as_str())], None)
-            .await
-    }
-
-    async fn refresh(&self, key: &str, prefix: &str, token: &str) -> Answer {
-        let path = format!("{prefix}/auth/v1/token?grant_type=refresh_token");
-        self.call(&api_host(key), Method::POST, &path, &[("apikey", key)], Some(json!({ "refresh_token": token })))
-            .await
-    }
-
-    /// The code and the link of the newest mail to `to` that has them: a notice after it (a changed password)
-    /// is passed over.
-    fn mail(&self, to: &str) -> (String, String) {
-        let mail = self
-            .stack
-            .app
-            .state
-            .mailer
-            .captured()
-            .into_iter()
-            .rev()
-            .find(|m| m.to == to && code_of(&m.text).is_some())
-            .expect("a mail with a code");
-        let code = code_of(&mail.text).expect("a code").to_owned();
-        let link = mail.text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("token="));
-        (code, link.expect("a link").to_owned())
-    }
-}
-
-/// The six-digit code of a mail's text, if it has one.
-fn code_of(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn claims_of(token: &str) -> Value {
-    serde_json::from_slice(&BASE64URL_NOPAD.decode(token.split('.').nth(1).unwrap().as_bytes()).unwrap()).unwrap()
-}
-
-/// The issuer of a project's API host in the test stack.
-fn issuer(key: &str, prefix: &str) -> String {
-    format!("https://{}{prefix}/auth/v1", api_host(key))
-}
 
 /// Test 1: one person with an account in A and in B. A's token at B's host is `403 bad_jwt`, also
 /// with `iss`, `kid` and `sub` rewritten to B's and signed with A's key.
@@ -270,12 +79,30 @@ async fn a_token_of_one_project_is_nothing_at_another() {
 async fn no_cookie_and_no_page_on_the_api_host() {
     let site = site().await;
     let host = api_host(&site.a);
-    for path in ["/signin", "/account", "/authorize?client_id=x", "/token", "/.well-known/jwks.json", "/v1/me", "/"] {
+    for path in [
+        "/signin",
+        "/account",
+        "/logout",
+        "/authorize?client_id=x",
+        "/oauth/authorize?client_id=x",
+        "/token",
+        "/userinfo",
+        "/.well-known/jwks.json",
+        "/.well-known/openid-configuration",
+        "/webhooks/0198c0de-0000-7000-8000-000000000000",
+        "/",
+    ] {
         let r = site.call(&host, Method::GET, path, &[("cookie", "oxa_pre=x; oxa_sso=y")], None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
         assert!(r.headers.get("set-cookie").is_none(), "{path}");
     }
-    for path in ["/auth/v1/user", "/auth/v1/.well-known/jwks.json", "/preview/pr-7/auth/v1/user"] {
+    for path in [
+        "/auth/v1/user",
+        "/auth/v1/.well-known/jwks.json",
+        "/auth/v1/.well-known/openid-configuration",
+        "/.well-known/oxarium-webhook-keys",
+        "/preview/pr-7/auth/v1/user",
+    ] {
         let r = site.call(HOST, Method::GET, path, &[("apikey", site.a.as_str())], None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "sign-in host {path}: {}", r.text);
     }
