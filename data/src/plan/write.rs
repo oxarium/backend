@@ -204,8 +204,24 @@ impl<'q> Writer<'_, 'q> {
                 format!("DELETE FROM {table} AS {t} WHERE {w}")
             }
         };
+        // An upsert that merges tells how many rows it inserted (`total`): `201` when any, else `200`.
+        // Its RETURNING changes no row level security: the SELECT policies apply to ON CONFLICT DO
+        // UPDATE anyway.
+        let merges = matches!(write.kind, WriteKind::Insert { conflict: Some(Conflict::Merge), .. });
+        let inserted = format!("({t}.xmax::pg_catalog.text OPERATOR(pg_catalog.=) '0') AS inserted");
+        let total = if merges {
+            "(SELECT pg_catalog.count(*) FROM w WHERE w.inserted)".to_owned()
+        } else {
+            "NULL::pg_catalog.int8".to_owned()
+        };
         if !write.representation {
-            // Run to completion though nothing reads it; no RETURNING.
+            // Run to completion though nothing reads it; no RETURNING but an upsert's.
+            if merges {
+                return Ok(format!(
+                    "WITH w AS ({action} RETURNING {inserted}) SELECT {total} AS total, NULL::pg_catalog.int8 AS n, \
+                     NULL::pg_catalog.json AS j"
+                ));
+            }
             return Ok(format!(
                 "WITH w AS ({action}) SELECT NULL::pg_catalog.int8 AS total, NULL::pg_catalog.int8 AS n, \
                  NULL::pg_catalog.json AS j WHERE false"
@@ -216,13 +232,19 @@ impl<'q> Writer<'_, 'q> {
         let mut joins = String::new();
         let obj = self.row_object(node, &mut row, &mut joins)?;
         let json = checked(object(&obj.pairs), &obj.sizes, self.limits.answer_bytes);
-        let returning: Vec<String> = row.columns.iter().map(|c| format!("{t}.{}", ident(c))).collect();
+        // Every column the caller may read, so that the order may name any of them.
+        let mut returning: Vec<String> =
+            self.schema.relation(node.rel).columns.iter().map(|c| format!("{t}.{}", ident(&c.name))).collect();
+        if merges {
+            returning.push(inserted);
+        }
         let returning = if returning.is_empty() { "1 AS one".to_owned() } else { returning.join(", ") };
         let r = self.alias("t");
+        let order = self.order(node, &r)?;
         Ok(format!(
             "WITH w AS ({action} RETURNING {returning}) \
-             SELECT NULL::pg_catalog.int8 AS total, q.n, q.j FROM (\
-             SELECT {a}.n, {json} AS j FROM (SELECT p.*, pg_catalog.count(*) OVER () AS n FROM (SELECT {} FROM w {r}) p) {a}{joins}\
+             SELECT {total} AS total, q.n, q.j FROM (\
+             SELECT {a}.n, {json} AS j FROM (SELECT p.*, pg_catalog.count(*) OVER () AS n FROM (SELECT {} FROM w {r}{order}) p) {a}{joins}\
              ) q",
             row.projection(&r)
         ))

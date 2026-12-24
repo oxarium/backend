@@ -471,7 +471,11 @@ fn an_insert_reads_the_body_into_the_row_type() {
     )
     .unwrap();
     assert!(p.sql.contains("json_populate_recordset(NULL::\"public\".\"posts\", $1)"), "{}", p.sql);
-    assert!(p.sql.contains("RETURNING t1.\"id\", t1.\"title\", t1.\"user_id\")"), "{}", p.sql);
+    assert!(
+        p.sql.contains("RETURNING t1.\"id\", t1.\"user_id\", t1.\"title\", t1.\"body\", t1.\"tags\")"),
+        "{}",
+        p.sql
+    );
     assert!(p.sql.contains("FROM \"public\".\"users\""), "{}", p.sql);
 
     // A key that is not a column the caller may read.
@@ -488,7 +492,10 @@ fn an_upsert_merges_on_the_primary_key_or_on_conflict() {
         |q: &str, c| write_plan("users", q, Role::Service, WriteKind::Insert { body: &body, conflict: Some(c) }, false);
     let p = merge("", Conflict::Merge).unwrap();
     assert!(
-        p.sql.contains(" ON CONFLICT (\"id\") DO UPDATE SET \"id\" = EXCLUDED.\"id\", \"name\" = EXCLUDED.\"name\")"),
+        p.sql.contains(
+            " ON CONFLICT (\"id\") DO UPDATE SET \"id\" = EXCLUDED.\"id\", \"name\" = EXCLUDED.\"name\" \
+             RETURNING (t1.xmax::pg_catalog.text OPERATOR(pg_catalog.=) '0') AS inserted)"
+        ),
         "{}",
         p.sql
     );
@@ -532,7 +539,7 @@ fn updates_and_deletes_need_a_filter_from_visitors() {
     let p = delete("id=eq.1&select=id", Role::Authenticated).unwrap();
     assert!(
         p.sql
-            .starts_with("WITH w AS (DELETE FROM \"public\".\"users\" AS t1 WHERE t1.\"id\" = $1 RETURNING t1.\"id\")"),
+            .starts_with("WITH w AS (DELETE FROM \"public\".\"users\" AS t1 WHERE t1.\"id\" = $1 RETURNING t1.\"id\", t1.\"name\", t1.\"email\", t1.\"data\", t1.\"manager_id\")"),
         "{}",
         p.sql
     );

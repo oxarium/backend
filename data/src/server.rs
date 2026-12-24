@@ -564,7 +564,10 @@ impl<C: Connect> Service<C> {
             return call_answer(method, shape, page, media);
         }
         if writes {
-            let merged = method == Method::POST && prefer(headers, "resolution=merge-duplicates");
+            // An upsert that merges and inserted nothing: 200.
+            let merged = method == Method::POST
+                && prefer(headers, "resolution=merge-duplicates")
+                && page.total.is_some_and(|inserted| inserted == 0);
             return write_answer(method, representation, merged, page, media);
         }
         // As PostgREST: with a known total, a page that does not hold every row is partial, and one
@@ -826,7 +829,7 @@ fn call_answer(method: &Method, shape: Shape, page: Page, media: Media) -> Resul
 }
 
 /// The answer of a write, as PostgREST gives it: `201` for an insert (`200` for an upsert that
-/// merges), else `200`, or `204` without the rows; `Content-Range` `*/*` for an insert or a delete.
+/// only merged), else `200`, or `204` without the rows; `Content-Range` `*/*` for an insert or a delete.
 fn write_answer(
     method: &Method,
     representation: bool,
