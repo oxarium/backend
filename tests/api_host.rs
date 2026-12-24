@@ -984,9 +984,9 @@ async fn settings_and_health_follow_the_projects_settings() {
         assert_eq!((r.status, r.body.clone()), (StatusCode::BAD_REQUEST, shape), "{version}");
         assert_eq!(r.headers["x-supabase-api-version"], "2024-01-01", "{version}");
     }
-    let r = site.sign_in(&site.a, "").await;
-    assert!(r.headers.get("x-supabase-api-version").is_none(), "only errors carry it");
-    assert_eq!(r.body.get("weak_password"), Some(&Value::Null), "as GoTrue's password grant: {}", r.text);
+    let signed = site.sign_in(&site.a, "").await;
+    assert!(signed.headers.get("x-supabase-api-version").is_none(), "only errors carry it");
+    assert_eq!(signed.body.get("weak_password"), Some(&Value::Null), "the password grant's: {}", signed.text);
     assert_eq!(r.body["external"]["email"], true);
     assert_eq!(r.body["external"]["github"], false);
     assert_eq!(r.body["external"]["anonymous_users"], false);
