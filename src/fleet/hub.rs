@@ -105,6 +105,9 @@ pub async fn resync(state: &AppState) {
 const NODES: u8 = 1;
 const DATABASE_ROUTES: u8 = 2;
 const HTTP_ROUTES: u8 = 4;
+/// Which projects have the Data API on: only on a NOTIFY and after a lost connection, never on the
+/// timer (no query while nothing changes).
+const DATA_PROJECTS: u8 = 8;
 const ALL: u8 = NODES | DATABASE_ROUTES | HTTP_ROUTES;
 
 /// Re-reads asked for by the LISTEN loop. They wait for a background turn
@@ -140,6 +143,9 @@ impl Rereads {
             }
             if what & HTTP_ROUTES != 0 {
                 crate::compute::routes::resync(state).await;
+            }
+            if what & DATA_PROJECTS != 0 {
+                crate::service::data_revocations::refresh(state).await;
             }
         }
     }
@@ -186,6 +192,7 @@ pub async fn run_listener(state: AppState) {
             repo::databases::ROUTES_CHANNEL,
             repo::compute::HTTP_ROUTES_CHANNEL,
             repo::webhooks::WEBHOOKS_CHANNEL,
+            crate::service::data_revocations::PROJECTS_CHANNEL,
         ];
         if let Err(err) = listener.listen_all(channels).await {
             tracing::warn!(error = %err, "LISTEN failed; retrying");
@@ -193,7 +200,7 @@ pub async fn run_listener(state: AppState) {
             continue;
         }
         // Anything published while we were not listening.
-        rereads.ask(ALL);
+        rereads.ask(ALL | DATA_PROJECTS);
         state.fleet.kick_scheduler();
         loop {
             tokio::select! {
@@ -203,6 +210,8 @@ pub async fn run_listener(state: AppState) {
                             state.fleet.kick_scheduler();
                         } else if notification.channel() == repo::webhooks::WEBHOOKS_CHANNEL {
                             state.webhooks.kick();
+                        } else if notification.channel() == crate::service::data_revocations::PROJECTS_CHANNEL {
+                            rereads.ask(DATA_PROJECTS);
                         } else if notification.channel() == repo::databases::ROUTES_CHANNEL {
                             match notification.payload().parse::<i64>() {
                                 Ok(generation) => state.databases.routes.publish(generation),
@@ -222,7 +231,7 @@ pub async fn run_listener(state: AppState) {
                     Ok(None) => {
                         // The connection dropped; sqlx reconnects on the next call.
                         tracing::warn!("LISTEN connection lost; reconnecting");
-                        rereads.ask(ALL);
+                        rereads.ask(ALL | DATA_PROJECTS);
                         state.fleet.kick_scheduler();
                     }
                     Err(err) => {

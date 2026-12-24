@@ -89,6 +89,8 @@ pub struct AppInner {
     pub webhooks: crate::webhooks::Webhooks,
     /// The import worker's wake-up (migration.md).
     pub imports: Arc<crate::imports::Imports>,
+    /// Which projects have the Data API on, for its revocations (read again on a NOTIFY).
+    pub data_on: crate::service::data_revocations::OnProjects,
     /// Ledger and Billing: what this replica caches.
     pub billing: crate::billing::Billing,
     /// `platform` connections to Workspace DBs (billing, ledger).
@@ -175,6 +177,7 @@ impl AppState {
             enduser,
             webhooks: crate::webhooks::Webhooks::default(),
             imports: Arc::default(),
+            data_on: Default::default(),
             billing: crate::billing::Billing::new(cloud),
             wsdb,
             analytics: crate::analytics::Analytics::default(),
