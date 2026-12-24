@@ -22,12 +22,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get};
 use http::header::{AUTHORIZATION, ORIGIN};
 use http::{HeaderValue, Method, StatusCode};
-use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use super::{BODY_MAX, Error, answer};
+use super::{BODY_MAX, Error};
 use crate::crypto::looks_like_secret_key;
 use crate::enduser::users::{ACCOUNT_ID, consented};
 use crate::enduser::web::{Ctx, pairs};
@@ -53,6 +52,10 @@ const PER_PAGE: u64 = 50;
 const PER_PAGE_MAX: u64 = 1000;
 /// How long a second list of the same project waits for the first.
 const LIST_WAIT: Duration = Duration::from_secs(5);
+/// The largest answer of `listUsers`, in bytes; past it `400`.
+const PAGE_MAX: usize = 8 * 1024 * 1024;
+/// Lists running at once in the process, whatever their projects.
+static ALL_LISTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
 /// The key an admin call was made with (a request extension set by
 /// [`guard`]).
@@ -103,20 +106,25 @@ async fn guard(State(state): State<AppState>, ctx: Ctx, mut req: Request, next: 
 }
 
 async fn admit(state: &AppState, ctx: &Ctx) -> Result<AdminKey, Error> {
-    // A browser's call: the key is in a page, so it is public. Nothing is
-    // read; the workspace's admins hear of it once a day.
-    if ctx.headers.contains_key(ORIGIN) || ctx.headers.contains_key("sec-fetch-site") {
-        key_in_browser(state, ctx);
-        return Err(Error::new(StatusCode::UNAUTHORIZED, "no_authorization", "Admin calls come from a server"));
-    }
     let header = |name| ctx.headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
-    let (credential, bearer) = match header(AUTHORIZATION.as_str()) {
+    let authorization = header(AUTHORIZATION.as_str());
+    let (credential, bearer) = match authorization {
         Some(value) => match value.trim().split_once(' ') {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => (rest.trim(), true),
-            _ => return Err(invalid_api_key()),
+            _ => ("", false),
         },
         None => (header("apikey").unwrap_or("").trim(), false),
     };
+    // A browser's call: refused before anything is read. Whether it carried
+    // this project's secret key is found out in a task of its own, and only
+    // then are the workspace's admins told.
+    if ctx.headers.contains_key(ORIGIN) || ctx.headers.contains_key("sec-fetch-site") {
+        key_in_browser(state, ctx, credential);
+        return Err(Error::new(StatusCode::UNAUTHORIZED, "no_authorization", "Admin calls come from a server"));
+    }
+    if authorization.is_some() && !bearer {
+        return Err(invalid_api_key());
+    }
     if credential.is_empty() {
         return Err(no_authorization());
     }
@@ -156,65 +164,102 @@ async fn admit(state: &AppState, ctx: &Ctx) -> Result<AdminKey, Error> {
 /// The day a workspace's admins were last told that a key came from a
 /// browser.
 static TOLD: LazyLock<Mutex<HashMap<Uuid, i64>>> = LazyLock::new(Mutex::default);
+/// Checks of keys sent from a browser running at once; more are dropped.
+static CHECKING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
-/// Tells the workspace's admins, at most once a day, that a secret key (or
-/// what was sent as one) came from a browser: an audit event, and a mail
-/// from the instance's sender. Nothing of the key is written.
-fn key_in_browser(state: &AppState, ctx: &Ctx) {
-    let workspace_id = ctx.tenant.workspace_id;
-    let day = time::OffsetDateTime::now_utc().unix_timestamp() / 86_400;
-    let first = TOLD.lock().is_ok_and(|mut told| {
-        told.retain(|_, d| *d == day);
-        told.insert(workspace_id, day) != Some(day)
-    });
-    if !first {
+/// After a browser's admin call: when what it sent is a secret key of this
+/// project (any environment's, looked up like any other key), the
+/// workspace's admins are told, at most once a day: an audit event, and a
+/// mail from the instance's sender naming the project and the
+/// environment. Anything else (no key, a made-up one, another project's)
+/// tells nobody, so nobody can raise the alarm without the key. Nothing of
+/// the key is written.
+fn key_in_browser(state: &AppState, ctx: &Ctx, credential: &str) {
+    if !looks_like_secret_key(credential) {
         return;
     }
-    let project = ctx.api.as_ref().map(|api| (api.project.project_id, api.project.project_ref.clone()));
-    let state = state.clone();
+    let Some(project) = ctx.api.as_ref().map(|api| api.project.project_id) else { return };
+    let workspace_id = ctx.tenant.workspace_id;
+    let day = time::OffsetDateTime::now_utc().unix_timestamp() / 86_400;
+    if TOLD.lock().is_ok_and(|told| told.get(&workspace_id) == Some(&day)) {
+        return;
+    }
+    let Ok(permit) = CHECKING.clone().try_acquire_owned() else { return };
+    let (state, credential, ip) = (state.clone(), credential.to_owned(), ctx.ip);
     tokio::spawn(async move {
-        let audit = crate::service::AuditCtx::system();
-        let event = audit
-            .event(Some(workspace_id), "auth.key_in_browser")
-            .meta(json!({ "project_id": project.as_ref().map(|p| p.0) }));
-        if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
-            tracing::warn!(%workspace_id, error = %err, "auth.key_in_browser not recorded");
-        }
-        let auth = &state.config.auth;
-        let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
-        let admins = match crate::repo::webhooks::workspace_admin_emails(&state.db, workspace_id).await {
-            Ok(admins) => admins,
-            Err(err) => return tracing::warn!(%workspace_id, error = %err, "key notice: no admins read"),
-        };
-        let name = project.map_or_else(String::new, |p| p.1);
-        let subject = format!("A secret key of project {name} was sent from a browser");
-        let paragraphs = [
-            format!(
-                "An admin call to the auth API of project {name} came from a web browser, so its secret key is \
-                 probably in a public page or app. The call was refused."
-            ),
-            "Rotate the project's secret key in the dashboard (Project settings, Auth) and keep the new one on \
-             your server only."
-                .to_owned(),
-        ];
-        let html = format!(
-            "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
-            paragraphs.iter().map(|p| format!("<p>{}</p>", crate::enduser::pages::esc(p))).collect::<String>()
-        );
-        for to in admins {
-            let mail = crate::mailer::Mail {
-                smtp: smtp.clone(),
-                from: from.clone(),
-                to,
-                subject: subject.clone(),
-                text: paragraphs.join("\n\n"),
-                html: html.clone(),
-            };
-            if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
-                tracing::warn!(%workspace_id, "key notice not queued");
+        let _permit = permit;
+        let owner = if state.enduser.limits.token_blocked(ip) {
+            crate::enduser::api::owner_at_blocked(&state, &credential).await
+        } else {
+            let found = crate::enduser::api::key_owner(&state, &credential).await;
+            if matches!(found, Ok(None)) {
+                state.enduser.limits.token_failed(ip);
             }
+            found
+        };
+        let Ok(Some(owner)) = owner else { return };
+        if owner.project_id != project || owner.workspace_id != workspace_id {
+            return;
         }
+        let first = TOLD.lock().is_ok_and(|mut told| {
+            told.retain(|_, d| *d == day);
+            told.insert(workspace_id, day) != Some(day)
+        });
+        if !first {
+            return;
+        }
+        tell_key_in_browser(&state, &owner).await;
     });
+}
+
+async fn tell_key_in_browser(state: &AppState, owner: &SecretKeyOwner) {
+    let workspace_id = owner.workspace_id;
+    let audit = crate::service::AuditCtx::system();
+    let event = audit.event(Some(workspace_id), "auth.key_in_browser").project(owner.project_id).meta(json!({
+        "environment_id": owner.environment_id,
+        "environment_kind": owner.environment_kind,
+    }));
+    if let Err(err) = crate::repo::audit::insert(&state.db, &event).await {
+        tracing::warn!(%workspace_id, error = %err, "auth.key_in_browser not recorded");
+    }
+    let auth = &state.config.auth;
+    let (Some(smtp), Some(from)) = (auth.mail.as_ref(), auth.mail_from.as_ref()) else { return };
+    let admins = match crate::repo::webhooks::workspace_admin_emails(&state.db, workspace_id).await {
+        Ok(admins) => admins,
+        Err(err) => return tracing::warn!(%workspace_id, error = %err, "key notice: no admins read"),
+    };
+    let name = match crate::repo::projects::get(&state.db, owner.project_id).await {
+        Ok(Some(project)) => format!("{} ({})", project.name, owner.project_ref),
+        _ => owner.project_ref.clone(),
+    };
+    let environment = &owner.environment_kind;
+    let subject = format!("The {environment} secret key of {name} was sent from a browser");
+    let paragraphs = [
+        format!(
+            "An admin call to the auth API of {name} came from a web browser with the project's {environment} \
+             secret key, so the key is probably in a public page or app. The call was refused."
+        ),
+        "Rotate that secret key in the dashboard (Project settings, Auth) and keep the new one on your server \
+         only."
+            .to_owned(),
+    ];
+    let html = format!(
+        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif\">{}</body></html>",
+        paragraphs.iter().map(|p| format!("<p>{}</p>", crate::enduser::pages::esc(p))).collect::<String>()
+    );
+    for to in admins {
+        let mail = crate::mailer::Mail {
+            smtp: smtp.clone(),
+            from: from.clone(),
+            to,
+            subject: subject.clone(),
+            text: paragraphs.join("\n\n"),
+            html: html.clone(),
+        };
+        if state.mailer.send(mail, crate::mailer::Priority::Notice).is_err() {
+            tracing::warn!(%workspace_id, "key notice not queued");
+        }
+    }
 }
 
 /// A session alias for the user object, which names the way in of a
@@ -294,15 +339,20 @@ fn list_sql(descending: bool) -> String {
               OR c.user_metadata ->> 'full_name' ILIKE $2 ESCAPE '\\')",
         consented = consented("c"),
     );
+    // The answer is built here as text, with its size beside it: past
+    // PAGE_MAX nothing of it leaves the database.
     format!(
-        "SELECT jsonb_build_object( \
-           'total', (SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id WHERE {matching}), \
-           'users', coalesce((SELECT jsonb_agg(p.x ORDER BY p.at {dir}, p.id {dir}) \
-                                FROM (SELECT {user} AS x, c.granted_at AS at, {ACCOUNT_ID} AS id \
-                                        FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
-                                       WHERE {matching} \
-                                       ORDER BY c.granted_at {dir}, {ACCOUNT_ID} {dir} \
-                                       LIMIT $3 OFFSET $4) p), '[]'::jsonb))",
+        "WITH page AS (SELECT {user} AS x, c.granted_at AS at, {ACCOUNT_ID} AS id \
+                         FROM auth.consents c JOIN auth.users u ON u.id = c.user_id {NO_SESSION} \
+                        WHERE {matching} \
+                        ORDER BY c.granted_at {dir}, {ACCOUNT_ID} {dir} \
+                        LIMIT $3 OFFSET $4), \
+              body AS (SELECT jsonb_build_object('users', coalesce(jsonb_agg(x ORDER BY at {dir}, id {dir}), \
+                                                                   '[]'::jsonb), \
+                                                 'aud', 'authenticated')::text AS t FROM page) \
+         SELECT (SELECT count(*) FROM auth.consents c JOIN auth.users u ON u.id = c.user_id WHERE {matching}), \
+                octet_length(t), CASE WHEN octet_length(t) <= {PAGE_MAX} THEN t END \
+           FROM body",
         user = admin_user_json(),
     )
 }
@@ -310,10 +360,10 @@ fn list_sql(descending: bool) -> String {
 static LIST_DESC: LazyLock<String> = LazyLock::new(|| list_sql(true));
 static LIST_ASC: LazyLock<String> = LazyLock::new(|| list_sql(false));
 
-#[derive(Deserialize)]
+/// One page and the count, as the database wrote them.
 struct Listed {
     total: u64,
-    users: Vec<Box<serde_json::value::RawValue>>,
+    body: String,
 }
 
 /// What `listUsers` asked for.
@@ -386,6 +436,10 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
             .await
             .map_err(|_| Error::rate_limited())?
             .map_err(|_| Error::rate_limited())?;
+        let _running = tokio::time::timeout(LIST_WAIT, ALL_LISTS.acquire())
+            .await
+            .map_err(|_| Error::rate_limited())?
+            .map_err(|_| Error::rate_limited())?;
         let mut conn = connect(&state, ctx.tenant.workspace_id).await?;
         let sql = if q.descending { &*LIST_DESC } else { &*LIST_ASC };
         let offset = (q.page - 1) * q.per_page;
@@ -396,20 +450,23 @@ async fn list_users(State(state): State<AppState>, ctx: Ctx, RawQuery(raw): RawQ
                 statement(sql, params![project, filter, q.per_page.to_string(), offset.to_string()]),
             ])
             .await?;
-        let listed = results
-            .last()
-            .map(crate::wsdb::rows::<Listed>)
-            .transpose()?
-            .and_then(|r| r.into_iter().next())
-            .ok_or_else(|| Error::from(crate::error::AppError::internal("no list")))?;
-        Ok::<_, Error>((q, listed))
+        let row = results.last().and_then(|r| r.rows.first()).cloned().unwrap_or_default();
+        let column = |i: usize| row.get(i).cloned().flatten();
+        let total = column(0).and_then(|t| t.parse::<u64>().ok());
+        let Some(total) = total else { return Err(Error::from(crate::error::AppError::internal("no list"))) };
+        // Too long: refused, never cut (`per_page` asks for fewer).
+        let body = column(2).ok_or(Error::validation("The page is larger than 8 MiB: ask for fewer with per_page"))?;
+        Ok::<_, Error>((q, Listed { total, body }))
     };
     let (q, listed) = match result.await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
-    let users: Vec<&serde_json::value::RawValue> = listed.users.iter().map(AsRef::as_ref).collect();
-    let mut response = answer(StatusCode::OK, &json!({ "users": users, "aud": "authenticated" }));
+    // The text the database wrote, passed on as it is.
+    let Ok(body) = serde_json::value::RawValue::from_string(listed.body) else {
+        return Error::from(crate::error::AppError::internal("list not JSON")).into_response();
+    };
+    let mut response = super::answer_raw(StatusCode::OK, body);
     let base = ctx.api.as_ref().map_or("", |api| api.base.as_str());
     let headers = response.headers_mut();
     if let Ok(total) = HeaderValue::from_str(&listed.total.to_string()) {

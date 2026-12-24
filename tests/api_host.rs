@@ -3087,6 +3087,30 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
             "no_authorization",
         ),
     ];
+    // From a browser without this project's key (none, a made-up one, B's), nobody is told: nobody
+    // raises the alarm without the key.
+    let ws = site.stack.owner.workspace_id;
+    let told = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = 'auth.key_in_browser'",
+        )
+        .bind(ws)
+        .fetch_one(&site.stack.app.db)
+        .await
+        .unwrap()
+    };
+    let made_up = format!("Bearer oxs_{}", "a".repeat(43));
+    for headers in [
+        vec![("origin", "https://x.example")],
+        vec![("origin", "https://x.example"), ("authorization", made_up.as_str())],
+        vec![("origin", "https://x.example"), ("authorization", other.as_str())],
+    ] {
+        let r = site.call(&host, Method::GET, "/auth/v1/admin/users", &headers, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(told().await, 0, "no key of this project, nobody told");
+
     let nil = Uuid::nil().to_string();
     for (route, methods) in ROUTES {
         let path = route.replace("{id}", &nil).replace("{*rest}", "audit");
@@ -3105,6 +3129,16 @@ async fn admin_calls_take_only_the_projects_production_secret_key() {
             }
         }
     }
+    // With the real key, from a browser on every route: told once this day.
+    for _ in 0..50 {
+        if told().await > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(told().await, 1, "the real key from a browser: one notice a day");
+
     // A's production key at A's preview is no admin either.
     let r = site.call(&host, Method::GET, "/preview/pr-7/auth/v1/admin/users", &[("authorization", &good)], None).await;
     assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin")), "{}", r.text);
