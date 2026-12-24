@@ -96,14 +96,16 @@ impl Google {
         self.approve_with(authorize_url, claims)
     }
 
-    /// [`Self::approve`] with the ID token's own claims (`iss`, `aud` and
-    /// `nonce` are added).
+    /// [`Self::approve`] with the ID token's own claims (`aud` and `nonce`
+    /// are added, and `iss` unless the claims name one).
     pub fn approve_with(&self, authorize_url: &str, mut claims: Value) -> String {
         let url = url::Url::parse(authorize_url).unwrap();
         let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
         assert_eq!(q["client_id"], self.0.client_id);
         assert_eq!((q["code_challenge_method"].as_str(), q["response_type"].as_str()), ("S256", "code"));
-        claims["iss"] = json!(self.0.base);
+        if claims.get("iss").is_none() {
+            claims["iss"] = json!(self.0.base);
+        }
         claims["aud"] = json!(self.0.client_id);
         claims["nonce"] = json!(q["nonce"]);
         let code = format!("code-{}", uuid::Uuid::now_v7());

@@ -2971,6 +2971,33 @@ async fn apple_answers_with_a_form_post_and_its_secret_is_a_signed_jwt() {
             .await,
         1
     );
+
+    // Apple's second issuer is the same Apple and the same identity; a look-alike is not.
+    for (n, iss, ok) in [(65, "https://account.apple.com", true), (66, "https://account.apple.com.evil", false)] {
+        let mut b = Browser::new(&format!("198.51.100.{n}:5000"));
+        let page = site.start(&mut b).await;
+        let r = site
+            .post_form(
+                Some(&mut b),
+                "/signin/apple",
+                &[("csrf", &page.field("csrf")), ("flow", &page.field("flow"))],
+                None,
+            )
+            .await;
+        let claims =
+            json!({ "iss": iss, "sub": "001234.apple", "email": "ana@privaterelay.example", "email_verified": true });
+        let back = apple.approve_with(&r.onward(), claims);
+        let done = site.get(&mut b, &format!("/signin/apple/callback?{back}")).await;
+        if ok {
+            assert_eq!(done.status, StatusCode::SEE_OTHER, "{iss}: {}", done.text);
+            assert!(done.location().starts_with("/consent?flow="), "{iss}: {}", done.location());
+            assert!(b.sso().is_some(), "{iss}: signed in");
+        } else {
+            assert!(b.sso().is_none(), "{iss}: not signed in");
+            assert!(done.headers.get("location").is_none_or(|l| !l.to_str().unwrap().starts_with("/consent")), "{iss}");
+        }
+    }
+    assert_eq!(site.stack.scalar("SELECT count(*) FROM auth.identities WHERE provider = 'apple'").await, 1);
 }
 
 /// Microsoft's tenant is part of its issuer, and the ID token's address is not proof (no

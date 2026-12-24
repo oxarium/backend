@@ -38,6 +38,10 @@ const ANSWER_MAX: usize = 1 << 20;
 pub const STATE_TTL_S: i64 = 600;
 /// Google's issuer, which its ID tokens also write without `https://`.
 const GOOGLE_ISSUER: &str = "https://accounts.google.com";
+/// Apple's other issuer: its ID tokens write either this or the
+/// discovery document's (`https://appleid.apple.com`). Identities are
+/// stored under the preset's key whichever it was.
+const APPLE_ISSUER_ALSO: &str = "https://account.apple.com";
 /// Microsoft's tenant when the settings name none.
 const MICROSOFT_DEFAULT_TENANT: &str = "common";
 
@@ -543,7 +547,12 @@ impl Configured {
                 let tokens = self.exchange(state, workspace_id, &endpoint, &back, now).await?;
                 let id_token = tokens.get("id_token").and_then(Value::as_str).ok_or(Error::Rejected("no id_token"))?;
                 let claims = oidc::verified_claims(state, &issuer, entry.clone(), id_token).await?;
-                let also = (issuer == GOOGLE_ISSUER).then(|| GOOGLE_ISSUER.trim_start_matches("https://"));
+                // Another form of the issuer, never another issuer's keys:
+                // the token is verified with the JWKS of the one configured.
+                let also = match self.record.quirk {
+                    Some(Quirk::AppleFormPost) => Some(APPLE_ISSUER_ALSO),
+                    _ => (issuer == GOOGLE_ISSUER).then(|| GOOGLE_ISSUER.trim_start_matches("https://")),
+                };
                 let expected = oidc::Expected {
                     issuer: &entry.discovery.issuer,
                     also,
