@@ -29,7 +29,7 @@ use crate::db::scram::{self, ScramKeys};
 use crate::db::user_migrations::{self, MigrationPlan};
 use crate::db::{spec, window};
 use crate::domain::{Actor, ApprovalAction, DatabaseKind, DatabaseTier, DbRole, EnvironmentKind, Extension};
-use crate::error::{AppError, AppResult, ErrorCode, check_violation, unique_violation};
+use crate::error::{AppError, AppResult, ErrorCode, FieldError, check_violation, unique_violation};
 use crate::models::Approval;
 use crate::policy::{Access, Action, workspace_access};
 use crate::principal::{Caller, Principal};
@@ -1055,7 +1055,9 @@ pub async fn update(
     if let Some(change) = size {
         let row = repo::databases::lock_one(&mut tx, row.id).await?.ok_or_else(AppError::not_found)?;
         let Some((sizing, resized)) = resize_locked(&mut tx, state, &row, &change).await? else {
-            return Err(does_not_fit(&row, &change));
+            let tier = change.tier.unwrap_or(row.tier);
+            let (_, free) = controller::free_room(&mut tx, tier.pool()).await?;
+            return Err(does_not_fit(&row, &change, free));
         };
         audit_db(
             &mut tx,
@@ -1078,8 +1080,9 @@ pub async fn update(
 }
 
 /// `422 does_not_fit` for a size the server has no room for (database.md
-/// "Self-hosted servers"): on the field that asked for it.
-fn does_not_fit(row: &DatabaseRow, change: &SizeChange) -> AppError {
+/// "Self-hosted servers"): on the field that asked for it, with the memory it needs more and what
+/// the server has free (`free`, bytes), so a console can say it in its own words.
+fn does_not_fit(row: &DatabaseRow, change: &SizeChange, free: i64) -> AppError {
     let tier = change.tier.filter(|t| *t != row.tier);
     let mib = change.memory_bytes.map(|m| m / (1024 * 1024));
     let detail = match (tier, mib) {
@@ -1094,7 +1097,12 @@ fn does_not_fit(row: &DatabaseRow, change: &SizeChange) -> AppError {
         ),
         (None, None) => "This server has no room for this change.".to_owned(),
     };
-    AppError::field(if tier.is_some() { "tier" } else { "memory_bytes" }, "does_not_fit").with_detail(detail)
+    // A tier is a place in the cloud's pools, not an amount: its error has no numbers.
+    if tier.is_some() {
+        return AppError::field("tier", "does_not_fit").with_detail(detail);
+    }
+    let needed = (change.memory_bytes.unwrap_or(row.memory_bytes) - row.memory_bytes).max(0);
+    AppError::validation(vec![FieldError::does_not_fit("memory_bytes", "memory", needed, free)]).with_detail(detail)
 }
 
 /// The size part of a settings PATCH (database.md "Self-hosted servers"):

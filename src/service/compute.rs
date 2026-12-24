@@ -659,8 +659,10 @@ async fn fits_on_the_server(
     else {
         return Ok(());
     };
-    // Say what is missing: the server's CPU, or its memory.
+    // Say what is missing: the server's CPU, or its memory, with both numbers.
     let cpu = reason == "insufficient_cpu";
+    let (free_cpu, free_memory) = crate::db::controller::free_room(conn, crate::domain::Pool::Compute).await?;
+    let (resource, needed, free) = if cpu { ("cpu", cpu_more, free_cpu) } else { ("memory", memory_more, free_memory) };
     let field = match (replicas > rt.replicas, cpu) {
         (true, _) => "replicas",
         (false, true) => "resources.cpu_millis",
@@ -678,7 +680,7 @@ async fn fits_on_the_server(
             memory_more / (1024 * 1024)
         )
     };
-    Err(AppError::field(field, "does_not_fit").with_detail(detail))
+    Err(AppError::validation(vec![FieldError::does_not_fit(field, resource, needed, free)]).with_detail(detail))
 }
 
 /// `size` in a PATCH (compute.md "Compute sizes"): with platform billing on, the

@@ -289,6 +289,16 @@ pub fn place_database(
     excluded.place(&probe, None).map_err(NoPlacement::code)
 }
 
+/// The most CPU and memory one ready node of `pool` still has room for, each on its own
+/// (`does_not_fit`'s `free`): on a single server exactly what is left.
+pub fn most_free(nodes: &[SchedNode], used: &HashMap<Uuid, (i64, i64)>, pool: Pool) -> (i64, i64) {
+    nodes.iter().filter(|n| n.accepts(pool)).fold((0, 0), |(cpu, memory), n| {
+        let (used_cpu, used_memory) = used.get(&n.id).copied().unwrap_or((0, 0));
+        let (cpu_limit, memory_limit) = n.limits();
+        (cpu.max(cpu_limit - used_cpu), memory.max(memory_limit - used_memory))
+    })
+}
+
 pub fn plan(
     nodes: &[SchedNode],
     workloads: &[SchedWorkload],

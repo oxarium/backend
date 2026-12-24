@@ -244,16 +244,36 @@ pub struct FieldError {
     /// `tier_limit` only: the most the tier allows (`null`: no such value).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Option<i64>>,
+    /// `does_not_fit` only: what the server is short of (`memory` or `cpu`), how much more the
+    /// change needs and how much the server has free: bytes for `memory`, millicores for `cpu`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free: Option<i64>,
 }
 
 impl FieldError {
     pub fn new(field: impl Into<String>, code: &'static str) -> Self {
-        Self { field: field.into(), code, limit: None }
+        Self { field: field.into(), code, limit: None, resource: None, needed: None, free: None }
     }
 
     /// A value beyond what the service's tier allows.
     pub fn tier_limit(field: impl Into<String>, limit: Option<i64>) -> Self {
-        Self { field: field.into(), code: "tier_limit", limit: Some(limit) }
+        Self { field: field.into(), code: "tier_limit", limit: Some(limit), resource: None, needed: None, free: None }
+    }
+
+    /// A change the server has no room for: `needed` more of `resource`, `free` left.
+    pub fn does_not_fit(field: impl Into<String>, resource: &'static str, needed: i64, free: i64) -> Self {
+        Self {
+            field: field.into(),
+            code: "does_not_fit",
+            limit: None,
+            resource: Some(resource),
+            needed: Some(needed),
+            free: Some(free.max(0)),
+        }
     }
 }
 

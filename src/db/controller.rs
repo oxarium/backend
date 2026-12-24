@@ -437,6 +437,12 @@ pub async fn room_for(
     Ok(place_database(&cap.nodes, &cap.used, pool, cpu_millis, memory_bytes, &[]).map(|_| ()))
 }
 
+/// The most CPU and memory a node of `pool` has free now (`does_not_fit`'s numbers).
+pub async fn free_room(conn: &mut PgConnection, pool: Pool) -> AppResult<(i64, i64)> {
+    let cap = Capacity::load(conn).await?;
+    Ok(crate::fleet::scheduler::most_free(&cap.nodes, &cap.used, pool))
+}
+
 /// Where `row` goes when it becomes `new` (its tier, CPU and memory).
 pub async fn plan_resize(conn: &mut PgConnection, row: &DatabaseRow, new: &DatabaseRow) -> AppResult<Resize> {
     let cap = Capacity::load(conn).await?;
